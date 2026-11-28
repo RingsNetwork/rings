@@ -204,7 +204,21 @@ admitting server-issued session tickets.
 
 Any client node can discover live `TurnServiceDescriptor` entries from `turn_services`, send `(ephemeral_client_pubkey, ttl_ms)` through a guard-closed Sphinx `invoke` loop matched to the exact `(did, process_epoch, delegatee_public_key)` stage, verify the returned `SignedTurnSessionTicket` against the descriptor's `server_pubkey`, and receive a ready `turn://tkt-…:<pass>@host:port` ICE URL:
 
-- **Native Rust**: call `rings_turn_service::request_turn_ticket` (or install `"lookupTurnServices"` and `"requestTurnTicket"` local RPC handlers via `install_turn_client_rpc(provider)`).
+- **CLI (`rings-turn-service`)** — works out of the box against any running `rings run` or `rings-turn-service run` node (accepting either `~/.rings/config.yaml` or `rings-turn-service.yaml` via `-c`):
+  ```sh
+  # 1. Discover live advertised TURN services (or pass --ice-servers / --json)
+  rings-turn-service lookup -c ~/.rings/config.yaml
+  rings-turn-service lookup -c ~/.rings/config.yaml --ice-servers
+
+  # 2. Acquire an anonymous single-use TURN ticket over a 5-hop Sphinx invoke loop
+  #    (--json includes a decomposed W3C WebRTC `ice_server` { urls, username, credential } object)
+  rings-turn-service ticket -c ~/.rings/config.yaml --ttl-secs 60
+  rings-turn-service ticket -c ~/.rings/config.yaml --json
+
+  # 3. Offline helper: sign `?pubkey=` TURN URLs with a local delegatee_key for external WebRTC stacks
+  rings-turn-service sign -c ~/.rings/config.yaml "turn://turn.example.org:3478?pubkey=<base58>" --json
+  ```
+- **Native Rust**: call `rings_turn_service::request_turn_ticket` in-process, `rings_turn_service::lookup_turn_services_via_rpc` / `rings_turn_service::request_turn_ticket_via_rpc` over `rings_rpc::jsonrpc::Client`, or install `"lookupTurnServices"` and `"requestTurnTicket"` local RPC handlers via `install_turn_client_rpc(provider)` (installed automatically by `rings-turn-service run` on its authenticated internal HTTP API).
 - **C FFI / Browser WASM (`rings-node`)**: call local RPC [`lookupRegistry`](jsonrpc.md#provider-local-rpc-methods) with `{"topic": "turn_services"}` followed by [`onionInvoke`](jsonrpc.md#provider-local-rpc-methods) on backend `"turn.ticket"` at shape `"invoke<64,1024,500ms>"`.
 - **Browser WASM (`rings-turn-service --features browser`)**: call the exported `lookupTurnServices` and `requestTurnTicket` helpers directly.
 

@@ -138,8 +138,9 @@ impl Client {
         Ok(self)
     }
 
-    /// Sends a typed JSON-RPC request and decodes the typed response body.
-    pub async fn call_method<T>(&self, method: Method, req: &impl Serialize) -> Result<T>
+    /// Sends a typed JSON-RPC request for an arbitrary method name (including provider-local or
+    /// hook-registered internal RPC methods) and decodes the typed response body.
+    pub async fn call_raw_method<T>(&self, method: &str, req: &impl Serialize) -> Result<T>
     where T: DeserializeOwned {
         use jsonrpc_core::*;
 
@@ -158,6 +159,12 @@ impl Client {
 
         let result = self.do_jsonrpc_request(&jsonrpc_request).await?;
         serde_json::from_value(result).map_err(|e| RpcError::ParseError(e.to_string(), Box::new(e)))
+    }
+
+    /// Sends a typed JSON-RPC request and decodes the typed response body.
+    pub async fn call_method<T>(&self, method: Method, req: &impl Serialize) -> Result<T>
+    where T: DeserializeOwned {
+        self.call_raw_method(method.as_str(), req).await
     }
 
     /// Serializes a JSON-RPC request, sends it over the configured transport, and decodes the single-response result.

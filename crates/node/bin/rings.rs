@@ -12,7 +12,9 @@ use cli::Cli;
 use cli::ClientArgs;
 use cli::Command;
 use cli::ConnectCommand;
+use cli::OnionCommand;
 use cli::PeerCommand;
+use cli::RegistryCommand;
 use cli::RunCommand;
 use cli::SendCommand;
 use cli::ServiceCommand;
@@ -25,6 +27,7 @@ use rings_node::native::config;
 use rings_node::native::daemon::run_foreground_node;
 use rings_node::native::daemon::NativeNodeRunOptions;
 use rings_node::onion::OnionExitTarget;
+use rings_node::provider::OnionInvokeRpcRequest;
 use rings_node::seed::Seed;
 use rings_node::util::loader::ResourceLoader;
 use tokio::io;
@@ -294,6 +297,44 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        Command::Registry(RegistryCommand::Lookup(args)) => {
+            args.client_args
+                .new_client()
+                .await?
+                .lookup_registry(args.topic.as_str(), args.json)
+                .await?
+                .display();
+            Ok(())
+        }
+        Command::Onion(OnionCommand::Exits(args)) => {
+            let service = args.service.as_ref().map(|svc| svc.as_str());
+            args.client_args
+                .new_client()
+                .await?
+                .lookup_onion_exits(service, args.include_expired, args.json)
+                .await?
+                .display();
+            Ok(())
+        }
+        Command::Onion(OnionCommand::Invoke(args)) => {
+            let eligible_dids = (!args.eligible_dids.is_empty()).then_some(args.eligible_dids);
+            let req = OnionInvokeRpcRequest {
+                shape: args.shape,
+                backend: args.backend,
+                constants_base64: args.constants_base64,
+                input_base64: args.input_base64,
+                eligible_dids,
+                eligible_stages: None,
+                timeout_ms: args.timeout_ms,
+            };
+            args.client_args
+                .new_client()
+                .await?
+                .onion_invoke(&req, args.json)
+                .await?
+                .display();
+            Ok(())
+        }
         Command::Init(args) => {
             let delegatee_key_path = args.delegation_args.new_delegation_then_write_to_fs()?;
             let config = config::Config::new(delegatee_key_path);
@@ -378,6 +419,58 @@ mod tests {
                 log_level: LogLevel::Debug,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn test_cli_parses_registry_and_onion_subcommands() {
+        let reg =
+            parse_without_log_level_env(["rings", "registry", "lookup", "turn_services", "--json"]);
+        assert!(matches!(
+            reg,
+            Ok(Cli {
+                command: super::Command::Registry(super::RegistryCommand::Lookup(args)),
+                ..
+            }) if args.topic == "turn_services" && args.json
+        ));
+
+        let exits = parse_without_log_level_env([
+            "rings",
+            "onion",
+            "exits",
+            "--service",
+            "udp",
+            "--include-expired",
+            "--json",
+        ]);
+        assert!(matches!(
+            exits,
+            Ok(Cli {
+                command: super::Command::Onion(super::OnionCommand::Exits(args)),
+                ..
+            }) if args.include_expired && args.json && args.service.as_ref().map(|s| s.as_str()) == Some("udp")
+        ));
+
+        let invoke = parse_without_log_level_env([
+            "rings",
+            "onion",
+            "invoke",
+            "--shape",
+            "invoke<64,1024,500ms>",
+            "--backend",
+            "turn.ticket",
+            "--input-base64",
+            "AAAA",
+            "--timeout-ms",
+            "5000",
+            "--json",
+        ]);
+        assert!(matches!(
+            invoke,
+            Ok(Cli {
+                command: super::Command::Onion(super::OnionCommand::Invoke(args)),
+                ..
+            }) if args.backend.as_str() == "turn.ticket" && args.timeout_ms == Some(5000) && args.json
         ));
     }
 

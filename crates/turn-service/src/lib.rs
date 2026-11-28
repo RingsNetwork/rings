@@ -837,6 +837,112 @@ impl std::fmt::Debug for AcquiredTurnTicket {
     }
 }
 
+impl AcquiredTurnTicket {
+    /// Convert [`Self::ice_url`] into a W3C WebRTC `RTCIceServer` dictionary projection.
+    pub fn to_webrtc_ice_server(&self) -> Result<WebrtcIceServerJson> {
+        let parsed: rings_transport::ice_server::IceServer = self
+            .ice_url
+            .parse()
+            .map_err(|e| Error::InvalidConfig(format!("invalid TURN ticket ICE URL: {e}")))?;
+        Ok(WebrtcIceServerJson::from(parsed))
+    }
+}
+
+/// W3C WebRTC `RTCIceServer`-compatible JSON projection (`{ urls, username?, credential? }`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebrtcIceServerJson {
+    /// Canonical STUN/TURN URI list (`stun:…`, `turn:…`, `turns:…`).
+    pub urls: Vec<String>,
+    /// Optional authentication username (`tkt-…` or identity claim).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional authentication password / credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+impl std::fmt::Debug for WebrtcIceServerJson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebrtcIceServerJson")
+            .field("urls", &self.urls)
+            .field("username", &self.username)
+            .field(
+                "credential",
+                &self.credential.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl From<rings_transport::ice_server::IceServer> for WebrtcIceServerJson {
+    fn from(server: rings_transport::ice_server::IceServer) -> Self {
+        Self {
+            urls: server.urls,
+            username: (!server.username.is_empty()).then_some(server.username),
+            credential: (!server.credential.is_empty()).then_some(server.credential),
+        }
+    }
+}
+
+/// Signed `;`-delimited ICE server specification together with W3C WebRTC `RTCIceServer` objects.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedIceServersOutput {
+    /// Semicolon-delimited signed ICE server specification (`turn://<username>:<credential>@host:port`).
+    pub ice_servers: String,
+    /// Parsed W3C WebRTC `RTCIceServer` dictionary list ready for `RTCPeerConnection`.
+    pub webrtc_ice_servers: Vec<WebrtcIceServerJson>,
+}
+
+impl std::fmt::Debug for SignedIceServersOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedIceServersOutput")
+            .field("ice_servers", &"<redacted>")
+            .field("webrtc_ice_servers", &self.webrtc_ice_servers)
+            .finish()
+    }
+}
+
+/// Offline helper signing every `?pubkey=<base58>` TURN template in `spec` with `delegatee_key`
+/// at `now_ms`, failing closed if the delegation has reached its signing horizon or if any ICE/TURN
+/// entry is malformed.
+pub fn sign_ice_servers_with_delegatee_key(
+    spec: &str,
+    delegatee_key: &DelegateeKey,
+    now_ms: u128,
+) -> Result<SignedIceServersOutput> {
+    use rings_turn::TurnCredentialSigner as _;
+
+    rings_node::processor::DelegationHorizon::of(&delegatee_key.delegation())
+        .admitted_at(now_ms)?;
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(SignedIceServersOutput {
+            ice_servers: String::new(),
+            webrtc_ice_servers: Vec::new(),
+        });
+    }
+    for entry in trimmed.split(';') {
+        let entry = entry.trim();
+        if rings_turn::has_turn_pubkey_query_param(entry)
+            && extract_turn_server_pubkey(entry).is_none()
+        {
+            return Err(Error::InvalidConfig(format!(
+                "invalid TURN server pubkey in '{entry}'"
+            )));
+        }
+    }
+    let signed = delegatee_key
+        .sign_ice_servers(trimmed)
+        .map_err(Error::CoreError)?;
+    let parsed = rings_transport::ice_server::parse_ice_servers_strict(&signed)
+        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+    let webrtc_ice_servers = parsed.into_iter().map(WebrtcIceServerJson::from).collect();
+    Ok(SignedIceServersOutput {
+        ice_servers: signed,
+        webrtc_ice_servers,
+    })
+}
+
 /// Replace the password component of a TURN ICE URL with `<redacted>` for safe debug output.
 fn redact_ice_url_password(ice_url: &str) -> String {
     let Some((scheme, rest)) = ice_url.split_once("://") else {
@@ -1155,6 +1261,70 @@ pub async fn request_turn_ticket(
     )?;
     let invoke_resp = provider.onion_invoke_raw(invoke_req).await?;
     pending.complete(&invoke_resp, provider.processor().clock().now_ms())
+}
+
+/// Query live (or optionally expired) signed [`TurnServiceDescriptor`]s from a running Rings node
+/// daemon over its authenticated internal HTTP JSON-RPC endpoint (`lookupRegistry` on
+/// [`TURN_SERVICES_TOPIC`]).
+#[cfg(all(
+    any(feature = "native", feature = "dummy"),
+    not(target_family = "wasm")
+))]
+pub async fn lookup_turn_services_via_rpc(
+    client: &rings_rpc::jsonrpc::Client,
+    include_expired: bool,
+) -> Result<Vec<TurnServiceDescriptor>> {
+    let registry: LookupRegistryResponse = client
+        .call_raw_method(
+            "lookupRegistry",
+            &serde_json::json!({ "topic": TURN_SERVICES_TOPIC }),
+        )
+        .await
+        .map_err(|e| Error::RemoteRpcError(e.to_string()))?;
+    decode_turn_services_from_registry_response(&registry, include_expired)
+}
+
+/// Anonymously acquire a single-use [`AcquiredTurnTicket`] (`turn://tkt-…:<pass>@host:port`) over
+/// a guard-closed Sphinx `invoke` loop via a running Rings node daemon's authenticated internal
+/// HTTP JSON-RPC endpoint (`nodeDid` + `lookupRegistry` + `onionInvoke`).
+#[cfg(all(
+    any(feature = "native", feature = "dummy"),
+    not(target_family = "wasm")
+))]
+pub async fn request_turn_ticket_via_rpc(
+    client: &rings_rpc::jsonrpc::Client,
+    ttl: Duration,
+    target_did: Option<Did>,
+) -> Result<AcquiredTurnTicket> {
+    request_turn_ticket_via_rpc_with_now(client, ttl, target_did, rings_core::utils::get_epoch_ms)
+        .await
+}
+
+/// Variant of [`request_turn_ticket_via_rpc`] sampling post-invocation freshness time from
+/// `sample_now_ms` (allowing deterministic simulated-clock testing).
+#[cfg(all(
+    any(feature = "native", feature = "dummy"),
+    not(target_family = "wasm")
+))]
+pub async fn request_turn_ticket_via_rpc_with_now(
+    client: &rings_rpc::jsonrpc::Client,
+    ttl: Duration,
+    target_did: Option<Did>,
+    sample_now_ms: impl FnOnce() -> u128,
+) -> Result<AcquiredTurnTicket> {
+    let node_did_resp = client
+        .node_did(&rings_rpc::protos::rings_node::NodeDidRequest {})
+        .await
+        .map_err(|e| Error::RemoteRpcError(e.to_string()))?;
+    let local_did = Did::from_str(node_did_resp.did.trim())?;
+    let services = lookup_turn_services_via_rpc(client, false).await?;
+    let (pending, invoke_req) =
+        prepare_turn_ticket_onion_invoke(services, Some(local_did), ttl, target_did)?;
+    let invoke_resp: OnionInvokeRpcResponse = client
+        .call_raw_method("onionInvoke", &invoke_req)
+        .await
+        .map_err(|e| Error::RemoteRpcError(e.to_string()))?;
+    pending.complete(&invoke_resp, sample_now_ms())
 }
 
 /// Local RPC handler implementing `"lookupTurnServices"`.
@@ -2709,6 +2879,72 @@ mod tests {
             "ticket whose TTL elapsed during 500ms onion invoke must be rejected on arrival"
         );
 
+        // 6. Serve the client node's real internal HTTP JSON-RPC router (`serve_internal_api_on_listener`)
+        //    on loopback and verify out-of-process CLI helpers (`lookup_turn_services_via_rpc` and
+        //    `request_turn_ticket_via_rpc_with_now`) succeed end-to-end over `rings_rpc::jsonrpc::Client`!
+        let now_wall = rings_core::utils::get_epoch_ms();
+        turn_clock.set(now_wall + 60_001);
+        let api_token = "0123456789abcdef0123456789abcdef";
+        let api_security = Arc::new(
+            rings_node::native::api_auth::ApiSecurity::new(api_token.to_string(), &[], false)
+                .map_err(|e| Error::InvalidConfig(e.to_string()))?,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+        let listen_addr = listener
+            .local_addr()
+            .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+        let mut api_tasks = tokio::task::JoinSet::new();
+        let api_provider = Arc::clone(&client.provider);
+        api_tasks.spawn(async move {
+            rings_node::native::endpoint::serve_internal_api_on_listener(
+                listener,
+                api_provider,
+                None,
+                api_security,
+            )
+            .await
+        });
+
+        let endpoint_url = format!("http://{listen_addr}");
+        let rpc_client = rings_rpc::jsonrpc::Client::new(&endpoint_url)
+            .and_then(|c| c.with_bearer_token(api_token))
+            .map_err(|e| Error::RemoteRpcError(e.to_string()))?;
+
+        let rpc_services = with_hang_guard(
+            "lookup_turn_services_via_rpc over HTTP",
+            Duration::from_secs(10),
+            lookup_turn_services_via_rpc(&rpc_client, false),
+        )
+        .await?;
+        assert_eq!(rpc_services.len(), 1);
+        assert_eq!(rpc_services[0].body.did, turn_node.processor.did());
+
+        let acquired_over_http = with_hang_guard(
+            "request_turn_ticket_via_rpc over HTTP",
+            Duration::from_secs(10),
+            request_turn_ticket_via_rpc_with_now(
+                &rpc_client,
+                Duration::from_secs(30),
+                None,
+                move || now_wall + 60_501,
+            ),
+        )
+        .await?;
+        let webrtc_ice = acquired_over_http.to_webrtc_ice_server()?;
+        assert!(webrtc_ice
+            .username
+            .as_deref()
+            .is_some_and(|u| u.starts_with("tkt-")));
+        assert!(webrtc_ice
+            .credential
+            .as_deref()
+            .is_some_and(|c| !c.is_empty()));
+
+        api_tasks.abort_all();
+        while api_tasks.join_next().await.is_some() {}
+
         turn_server.close().await.unwrap();
         client.shutdown().await?;
         turn_node.shutdown().await?;
@@ -2716,5 +2952,40 @@ mod tests {
             relay.shutdown().await?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn sign_ice_servers_offline_enforces_horizon_and_pubkey_fail_closed() {
+        let account_key = SecretKey::random();
+        let now_ms = 1_700_000_000_000_u128;
+        let delegatee_key =
+            DelegateeKey::new_with_seckey_at(&account_key, 3_600_000, now_ms).unwrap();
+        let server_pk = SecretKey::random().pubkey();
+        let template =
+            format_turn_server_url("turn://203.0.113.10:3478?transport=tcp", server_pk).unwrap();
+
+        let signed = sign_ice_servers_with_delegatee_key(
+            &format!("stun://stun.l.google.com:19302;{template}"),
+            &delegatee_key,
+            now_ms,
+        )
+        .expect("valid template and horizon must sign");
+        assert_eq!(signed.webrtc_ice_servers.len(), 2);
+        assert!(signed.webrtc_ice_servers[0].username.is_none());
+        assert!(signed.webrtc_ice_servers[1].username.is_some());
+        assert!(signed.webrtc_ice_servers[1].credential.is_some());
+
+        // Malformed `?pubkey=` must fail closed rather than silently passing unsigned.
+        let bad_pubkey = sign_ice_servers_with_delegatee_key(
+            "turn://203.0.113.10:3478?pubkey=not-a-valid-pubkey",
+            &delegatee_key,
+            now_ms,
+        );
+        assert!(bad_pubkey.is_err());
+
+        // Past the signing horizon (`e - 25s`), offline credential signing must refuse.
+        let expired =
+            sign_ice_servers_with_delegatee_key(&template, &delegatee_key, now_ms + 3_600_000);
+        assert!(expired.is_err());
     }
 }

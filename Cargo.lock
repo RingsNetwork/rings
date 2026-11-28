@@ -4856,6 +4856,7 @@ dependencies = [
  "rings-core",
  "rings-network-policy",
  "rings-node",
+ "rings-rpc",
  "rings-test-support",
  "rings-transport",
  "rings-turn",
