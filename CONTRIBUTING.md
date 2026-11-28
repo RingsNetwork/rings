@@ -63,21 +63,22 @@ RUSTDOCFLAGS="-Dwarnings" cargo doc --all --no-deps
 RUSTDOCFLAGS="-Dwarnings" cargo doc -p rings-transport --no-default-features --no-deps
 ```
 
-For browser or extension changes:
+For WASM SDK (`@ringsnetwork/rings-node`) changes:
 
 ```sh
 npm ci --ignore-scripts
-npm run build:frontend-extension-scripts
-npm run build:frontend-web
-npm run test:frontend-static-shell
+npm run check:ts
+npm pack --dry-run
 ```
 
-For documentation-book or article changes:
+For documentation-book changes:
 
 ```sh
 mdbook build docs --dest-dir target/site/docs
-python3 examples/frontend/scripts/finish_site.py target/site
 ```
+
+Frontend, article, and Chrome MV3 extension changes live in the standalone
+[`RingsNetwork/rings-frontend`](https://github.com/RingsNetwork/rings-frontend) repository.
 
 If a change touches TOML files or prose, also run `taplo format --check` or `typos`
 when those tools are installed. GitHub Actions runs the complete cross-platform,

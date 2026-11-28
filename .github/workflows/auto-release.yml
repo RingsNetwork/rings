@@ -101,3 +101,13 @@ jobs:
             rings-${{ needs.gen_version.outputs.version }}-aarch64-apple-darwin/*.sha256
             rings-${{ needs.gen_version.outputs.version }}-wasm32-unknown-unknown/*.tgz
             rings-${{ needs.gen_version.outputs.version }}-wasm32-unknown-unknown/*.sha256
+
+      - name: Notify rings-frontend on versioned release
+        if: startsWith(needs.gen_version.outputs.version, 'v') && env.FRONTEND_DISPATCH_TOKEN != ''
+        continue-on-error: true
+        env:
+          FRONTEND_DISPATCH_TOKEN: ${{ secrets.FRONTEND_DISPATCH_TOKEN }}
+        run: |
+          GH_TOKEN="$FRONTEND_DISPATCH_TOKEN" gh api repos/RingsNetwork/rings-frontend/dispatches \
+            -f event_type=rings_released \
+            -f "client_payload[tag]=${{ needs.gen_version.outputs.version }}"
