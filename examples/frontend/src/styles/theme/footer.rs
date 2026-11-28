@@ -158,4 +158,12 @@ fn append_bottom(css: &mut String) {
         ("color", "#667085"),
         ("font-size", "0.8rem"),
     ]);
+    rule(css, ".site-footer-bottom-link", &[
+        ("color", "#98a2b3"),
+        ("text-decoration", "none"),
+    ]);
+    rule(css, ".site-footer-bottom-link:hover", &[
+        ("color", "#fff"),
+        ("text-decoration", "underline"),
+    ]);
 }
