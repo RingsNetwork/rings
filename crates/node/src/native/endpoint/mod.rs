@@ -43,16 +43,19 @@ use crate::native::api_auth::ApiSecurity;
 use crate::native::api_auth::NODE_VERSION_HEADER;
 use crate::observability::OperatorSnapshot;
 use crate::processor::Processor;
+use crate::provider::Provider;
 
-/// JSON-RPC state
+/// JSON-RPC state parameterized by handler metadata `Meta` and middleware `M`.
 #[derive(Clone)]
-pub struct JsonRpcState<M>
-where M: jsonrpc_core::Middleware<Arc<Processor>>
+pub struct JsonRpcState<M, Meta = Arc<Processor>>
+where
+    Meta: jsonrpc_core::Metadata,
+    M: jsonrpc_core::Middleware<Meta>,
 {
-    /// Node processor passed as metadata to JSON-RPC handlers.
-    processor: Arc<Processor>,
+    /// Node metadata (`Arc<Provider>` on internal API, `Arc<Processor>` on external API).
+    meta: Meta,
     /// Configured `jsonrpc_core` dispatcher and middleware stack.
-    io_handler: MetaIoHandler<Arc<Processor>, M>,
+    io_handler: MetaIoHandler<Meta, M>,
 }
 
 /// Status state
@@ -137,23 +140,53 @@ struct ExternalRpcMiddleware;
 /// JSON-RPC middleware dispatching internal operator control methods.
 struct InternalRpcMiddleware;
 
-/// Run the local JSON-RPC server with an optional foreground-gateway status endpoint.
+/// Run the local JSON-RPC server over a newly wrapped [`Provider`] with an optional
+/// foreground-gateway status endpoint.
 pub async fn run_internal_api_with_gateway(
     port: u16,
     processor: Arc<Processor>,
     gateway: Option<GatewayStatusHandle>,
     security: Arc<ApiSecurity>,
 ) -> anyhow::Result<()> {
+    run_internal_api_with_provider_and_gateway(
+        port,
+        Arc::new(Provider::from_processor(processor)),
+        gateway,
+        security,
+    )
+    .await
+}
+
+/// Run the local JSON-RPC server over `provider` (serving all standard
+/// [`rings_rpc::protos::rings_node_handler::InternalRpcHandler`] methods, built-in
+/// [`Provider::request_internal`] methods such as `lookupRegistry` and `onionInvoke`, and
+/// hook-installed [`crate::provider::LocalRpcMethod`] extensions) with an optional
+/// foreground-gateway status endpoint.
+pub async fn run_internal_api_with_provider_and_gateway(
+    port: u16,
+    provider: Arc<Provider>,
+    gateway: Option<GatewayStatusHandle>,
+    security: Arc<ApiSecurity>,
+) -> anyhow::Result<()> {
     let gateway_configured = gateway.is_some();
     let binding_addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let axum_make_service = internal_router(processor, gateway, security)
-        .into_make_service_with_connect_info::<SocketAddr>();
-
     println!("JSON-RPC endpoint: http://{binding_addr}");
     if gateway_configured {
         println!("Gateway status endpoint: http://{binding_addr}/gateway/status");
     }
     let listener = TcpListener::bind(binding_addr).await?;
+    serve_internal_api_on_listener(listener, provider, gateway, security).await
+}
+
+/// Serve the authenticated internal JSON-RPC and status router on a pre-bound `listener`.
+pub async fn serve_internal_api_on_listener(
+    listener: TcpListener,
+    provider: Arc<Provider>,
+    gateway: Option<GatewayStatusHandle>,
+    security: Arc<ApiSecurity>,
+) -> anyhow::Result<()> {
+    let axum_make_service = internal_provider_router(provider, gateway, security)
+        .into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, axum_make_service).await?;
     Ok(())
 }
@@ -175,14 +208,30 @@ pub async fn run_external_api(
     Ok(())
 }
 
-/// Build the operator's control router: JSON-RPC, status, and optional gateway status.
+/// Build the operator's control router from a bare [`Processor`].
+#[cfg(test)]
 fn internal_router(
     processor: Arc<Processor>,
     gateway: Option<GatewayStatusHandle>,
     security: Arc<ApiSecurity>,
 ) -> Router {
+    internal_provider_router(
+        Arc::new(Provider::from_processor(processor)),
+        gateway,
+        security,
+    )
+}
+
+/// Build the operator's control router: JSON-RPC (backed by [`Provider::request_internal`]),
+/// status, and optional gateway status.
+pub(crate) fn internal_provider_router(
+    provider: Arc<Provider>,
+    gateway: Option<GatewayStatusHandle>,
+    security: Arc<ApiSecurity>,
+) -> Router {
+    let processor = Arc::clone(provider.processor());
     let jsonrpc_state = Arc::new(JsonRpcState {
-        processor: processor.clone(),
+        meta: provider,
         io_handler: MetaIoHandler::with_middleware(InternalRpcMiddleware),
     });
     let status_state = Arc::new(StatusState { processor });
@@ -202,7 +251,7 @@ fn internal_router(
 /// Build the peer-facing router: the external JSON-RPC allowlist and the status read.
 fn external_router(processor: Arc<Processor>, security: Arc<ApiSecurity>) -> Router {
     let jsonrpc_state = Arc::new(JsonRpcState {
-        processor: processor.clone(),
+        meta: processor.clone(),
         io_handler: MetaIoHandler::with_middleware(ExternalRpcMiddleware),
     });
     let status_state = Arc::new(StatusState { processor });
@@ -310,12 +359,13 @@ fn has_json_content_type(req: &Request) -> bool {
 }
 
 /// Dispatches a pre-decoded JSON-RPC request extension through the router's `MetaIoHandler`.
-async fn jsonrpc_io_handler<M>(
-    State(state): State<Arc<JsonRpcState<M>>>,
+async fn jsonrpc_io_handler<M, Meta>(
+    State(state): State<Arc<JsonRpcState<M, Meta>>>,
     Extension(DecodedJsonRpc(request)): Extension<DecodedJsonRpc>,
 ) -> Result<JsonResponse, HttpError>
 where
-    M: jsonrpc_core::Middleware<Arc<Processor>>,
+    Meta: jsonrpc_core::Metadata,
+    M: jsonrpc_core::Middleware<Meta>,
 {
     let response = match request {
         Ok(request) => {
@@ -326,7 +376,7 @@ where
             }
             state
                 .io_handler
-                .handle_rpc_request(request, state.processor.clone())
+                .handle_rpc_request(request, state.meta.clone())
                 .await
         }
         // The handlers are built with the default compatibility, whose version is V2.
@@ -394,31 +444,39 @@ mod jsonrpc_middleware_impl {
     use jsonrpc_core::middleware::NoopFuture;
     use jsonrpc_core::*;
     use rings_rpc::protos::rings_node_handler::ExternalRpcHandler;
-    use rings_rpc::protos::rings_node_handler::InternalRpcHandler;
 
     use super::*;
 
-    impl Middleware<Arc<Processor>> for InternalRpcMiddleware {
+    impl Middleware<Arc<Provider>> for InternalRpcMiddleware {
         type Future = NoopFuture;
         type CallFuture = NoopCallFuture;
 
         fn on_call<F, X>(
             &self,
             call: Call,
-            meta: Arc<Processor>,
+            meta: Arc<Provider>,
             next: F,
         ) -> Either<Self::CallFuture, X>
         where
-            F: Fn(Call, Arc<Processor>) -> X + Send + Sync,
+            F: Fn(Call, Arc<Provider>) -> X + Send + Sync,
             X: Future<Output = Option<Output>> + Send + 'static,
         {
             match call {
                 Call::MethodCall(req) => {
-                    let fut = InternalRpcHandler
-                        .handle_request(meta, req.method, req.params.into())
-                        .then(move |res| {
-                            future::ready(Some(Output::from(res, req.id, req.jsonrpc)))
-                        });
+                    let params: serde_json::Value = req.params.into();
+                    let method = req.method;
+                    let id = req.id;
+                    let jsonrpc = req.jsonrpc;
+                    let fut = async move {
+                        let res =
+                            meta.request_internal(method, params)
+                                .await
+                                .map_err(|err| match err {
+                                    crate::error::Error::InternalRpcError(rpc_err) => rpc_err,
+                                    other => jsonrpc_core::Error::from(other),
+                                });
+                        Some(Output::from(res, id, jsonrpc))
+                    };
                     Either::Left(Box::pin(fut))
                 }
                 _ => Either::Left(Box::pin(next(call, meta))),
@@ -930,5 +988,122 @@ mod security_tests {
                 Some(StatusCode::NOT_FOUND)
             );
         }
+    }
+
+    struct EchoLocalRpc;
+
+    #[async_trait::async_trait]
+    impl crate::provider::LocalRpcMethod for EchoLocalRpc {
+        async fn call(&self, params: serde_json::Value) -> crate::error::Result<serde_json::Value> {
+            Ok(serde_json::json!({ "echo": params }))
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_provider_router_serves_provider_local_and_custom_rpc_while_external_refuses()
+    {
+        let Some(security) = security() else {
+            return;
+        };
+        let processor = Arc::new(prepare_processor().await);
+        let provider = Arc::new(Provider::from_processor(processor.clone()));
+        provider
+            .register_local_rpc_method("customEcho", EchoLocalRpc)
+            .expect("register customEcho");
+        let internal = internal_provider_router(provider, None, security.clone());
+        let external = external_router(processor, security);
+
+        // 1. Unauthenticated internal call to `lookupRegistry` is rejected with 401.
+        let unauth_req = jsonrpc_request(
+            r#"{"jsonrpc":"2.0","id":1,"method":"lookupRegistry","params":{"topic":"turn_services"}}"#
+                .to_string(),
+        );
+        assert_eq!(
+            status_of(internal.clone(), unauth_req).await,
+            Some(StatusCode::UNAUTHORIZED)
+        );
+
+        // 2. Authenticated internal `lookupRegistry` succeeds via `Provider::request_internal`.
+        let auth_lookup = bearer(Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"lookupRegistry","params":{"topic":"turn_services"}}"#,
+            )));
+        let lookup_reply = json_reply(internal.clone(), auth_lookup).await;
+        assert_eq!(
+            lookup_reply.as_ref().map(|(status, _)| *status),
+            Some(StatusCode::OK)
+        );
+        assert_eq!(
+            lookup_reply
+                .as_ref()
+                .and_then(|(_, body)| body.pointer("/result/topic")),
+            Some(&serde_json::Value::String("turn_services".to_string()))
+        );
+
+        // 3. Authenticated internal `signingHorizon` and hook-registered `customEcho` succeed.
+        let auth_horizon = bearer(jsonrpc_request(call("signingHorizon")));
+        let horizon_reply = json_reply(internal.clone(), auth_horizon).await;
+        assert_eq!(
+            horizon_reply
+                .as_ref()
+                .and_then(|(_, body)| body.pointer("/result/signs_now")),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        let auth_custom = bearer(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"customEcho","params":{"ok":1}}"#,
+                )),
+        );
+        let custom_reply = json_reply(internal.clone(), auth_custom).await;
+        assert_eq!(
+            custom_reply
+                .as_ref()
+                .and_then(|(_, body)| body.pointer("/result/echo/ok")),
+            Some(&serde_json::Value::from(1))
+        );
+
+        // 4. Malformed `lookupRegistry` params preserve JSON-RPC `-32602` (`InvalidParams`)
+        //    and unknown methods preserve `-32601` (`MethodNotFound`).
+        let bad_params = bearer(jsonrpc_request(call("lookupRegistry")));
+        let bad_params_reply = json_reply(internal.clone(), bad_params).await;
+        assert_eq!(
+            bad_params_reply
+                .as_ref()
+                .and_then(|(_, body)| body.pointer("/error/code")),
+            Some(&serde_json::Value::from(-32602))
+        );
+
+        let unknown = bearer(jsonrpc_request(call("noSuchMethod")));
+        let unknown_reply = json_reply(internal, unknown).await;
+        assert_eq!(
+            unknown_reply
+                .as_ref()
+                .and_then(|(_, body)| body.pointer("/error/code")),
+            Some(&serde_json::Value::from(-32601))
+        );
+
+        // 5. External listener refuses `lookupRegistry` even when Bearer-authenticated (`-32601`).
+        let ext_lookup = bearer(Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"lookupRegistry","params":{"topic":"turn_services"}}"#,
+            )));
+        let ext_reply = json_reply(external, ext_lookup).await;
+        assert_eq!(
+            ext_reply
+                .as_ref()
+                .and_then(|(_, body)| body.pointer("/error/code")),
+            Some(&serde_json::Value::from(-32601))
+        );
     }
 }

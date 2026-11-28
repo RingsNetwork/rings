@@ -34,7 +34,7 @@ use crate::native::bootstrap::BootstrapSupervisor;
 use crate::native::bootstrap::BootstrapTargets;
 use crate::native::config;
 use crate::native::endpoint::run_external_api;
-use crate::native::endpoint::run_internal_api_with_gateway;
+use crate::native::endpoint::run_internal_api_with_provider_and_gateway;
 use crate::native::gateway::NativeGatewayRunner;
 use crate::native::horizon::run_signing_horizon;
 use crate::native::horizon::DelegationRenewalPaths;
@@ -275,6 +275,7 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
         &mut tasks,
         c.internal_api_port,
         c.external_api_addr,
+        provider.clone(),
         processor.clone(),
         gateway_status,
         api_security,
@@ -458,16 +459,16 @@ fn spawn_apis(
     tasks: &mut JoinSet<anyhow::Result<()>>,
     internal: u16,
     external: String,
+    provider: Arc<Provider>,
     processor: Arc<Processor>,
     gateway_status: Option<GatewayStatusHandle>,
     api_security: Arc<ApiSecurity>,
 ) {
-    let internal_processor = processor.clone();
     let internal_security = api_security.clone();
     tasks.spawn(async move {
-        run_internal_api_with_gateway(
+        run_internal_api_with_provider_and_gateway(
             internal,
-            internal_processor,
+            provider,
             gateway_status,
             internal_security,
         )

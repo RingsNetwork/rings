@@ -27,6 +27,8 @@ use rings_rpc::protos::rings_node::CreateOfferRequest;
 use rings_rpc::protos::rings_node::DisconnectRequest;
 use rings_rpc::protos::rings_node::FetchTopicMessagesRequest;
 use rings_rpc::protos::rings_node::ListPeersRequest;
+use rings_rpc::protos::rings_node::LookupOnionExitsRequest;
+use rings_rpc::protos::rings_node::LookupOnionExitsResponse;
 use rings_rpc::protos::rings_node::LookupServiceRequest;
 use rings_rpc::protos::rings_node::NodeInfoRequest;
 use rings_rpc::protos::rings_node::PublishMessageToTopicRequest;
@@ -35,6 +37,9 @@ use rings_rpc::protos::rings_node::SendBackendMessageRequest;
 use rings_rpc::protos::rings_node::SwarmInfo;
 
 pub use crate::processor::handshake::OfferReplyKind;
+use crate::provider::LookupRegistryResponse;
+use crate::provider::OnionInvokeRpcRequest;
+use crate::provider::OnionInvokeRpcResponse;
 use crate::seed::Seed;
 use crate::util::loader::ResourceLoader;
 
@@ -370,6 +375,104 @@ impl Client {
             serde_json::to_string_pretty(&swarm_info).map_err(|e| anyhow::anyhow!("{}", e))?;
 
         ClientOutput::ok(display, swarm_info)
+    }
+
+    /// Return a shared reference to the underlying [`RpcClient`].
+    pub const fn rpc_client(&self) -> &RpcClient {
+        &self.client
+    }
+
+    /// Read raw normalized elements of DHT registry `topic` from the running node (`lookupRegistry`).
+    pub async fn lookup_registry(
+        &self,
+        topic: &str,
+        as_json: bool,
+    ) -> Output<LookupRegistryResponse> {
+        let resp: LookupRegistryResponse = self
+            .client
+            .call_raw_method("lookupRegistry", &serde_json::json!({ "topic": topic }))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let display = if as_json {
+            serde_json::to_string_pretty(&resp).map_err(|e| anyhow::anyhow!("{e}"))?
+        } else {
+            let mut lines = Vec::with_capacity(resp.elements.len().saturating_add(1));
+            lines.push(format!(
+                "Topic: {} (network_id={}, now_ms={}, elements={})",
+                resp.topic,
+                resp.network_id,
+                resp.now_ms,
+                resp.elements.len()
+            ));
+            for elem in &resp.elements {
+                lines.push(format!("{}, {}", elem.heartbeat_at_ms, elem.data_base64));
+            }
+            lines.join("\n")
+        };
+
+        ClientOutput::ok(display, resp)
+    }
+
+    /// Look up signed onion-exit descriptors advertised on the overlay (`lookupOnionExits`).
+    pub async fn lookup_onion_exits(
+        &self,
+        service: Option<&str>,
+        include_expired: bool,
+        as_json: bool,
+    ) -> Output<LookupOnionExitsResponse> {
+        let resp = self
+            .client
+            .lookup_onion_exits(&LookupOnionExitsRequest {
+                service: service.unwrap_or_default().to_owned(),
+                include_expired,
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let display = if as_json {
+            serde_json::to_string_pretty(&resp.exits).map_err(|e| anyhow::anyhow!("{e}"))?
+        } else {
+            let mut lines = Vec::with_capacity(resp.exits.len().saturating_add(1));
+            lines.push("Did, Service, ExpiresAtMs, AllowedTargets".to_owned());
+            for exit in &resp.exits {
+                lines.push(format!(
+                    "{}, {}, {}, [{}]",
+                    exit.did,
+                    exit.service,
+                    exit.expires_at_ms,
+                    exit.policy.allowed_targets.join("; ")
+                ));
+            }
+            lines.join("\n")
+        };
+
+        ClientOutput::ok(display, resp)
+    }
+
+    /// Evaluate a 1-stage Kleisli `invoke` loop through the running node (`onionInvoke`).
+    pub async fn onion_invoke(
+        &self,
+        request: &OnionInvokeRpcRequest,
+        as_json: bool,
+    ) -> Output<OnionInvokeRpcResponse> {
+        let resp: OnionInvokeRpcResponse = self
+            .client
+            .call_raw_method("onionInvoke", request)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        if as_json {
+            let display =
+                serde_json::to_string_pretty(&resp).map_err(|e| anyhow::anyhow!("{e}"))?;
+            ClientOutput::ok(display, resp)
+        } else {
+            let notice = format!(
+                "Invoked stage {} (process_epoch={:?}).",
+                resp.stage_did, resp.stage_process_epoch
+            );
+            ClientOutput::ok_with_stderr(resp.output_base64.clone(), resp, notice)
+        }
     }
 }
 

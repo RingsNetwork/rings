@@ -334,9 +334,11 @@ One page of this node's peer measurements, in DID order.
 
 ## Provider-local RPC methods
 
-In addition to the 21 HTTP JSON-RPC methods above, embedded hosts using
-[`rings_node_request`](ffi.md) (C FFI) or `provider.request(method, params)` (Browser WASM) can
-invoke six built-in local methods handled by `Provider::request_internal`:
+In addition to the 21 `rings_rpc::method::Method` endpoints above, both the native daemon's
+Bearer-authenticated internal HTTP JSON-RPC listener (`internal_api_port`, default `50000`) and
+embedded hosts using [`rings_node_request`](ffi.md) (C FFI) or `provider.request(method, params)`
+(Browser WASM) expose six built-in local methods handled by `Provider::request_internal` (never
+exposed on the peer-facing external listener):
 
 | Method | Params | Result | Purpose |
 |---|---|---|---|

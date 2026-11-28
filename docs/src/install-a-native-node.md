@@ -88,6 +88,8 @@ rings [OPTIONS] <COMMAND>
 * `peer`: manage connected peers (`list`, `disconnect`).
 * `send`: deliver a namespaced payload (`send message <TO_DID> <NAMESPACE> <DATA>`).
 * `service`: register or look up a named service provider (`register`, `lookup`).
+* `registry`: inspect raw normalized elements of a DHT registry topic (`registry lookup <TOPIC>`).
+* `onion`: inspect onion-exit descriptors or evaluate 1-stage Kleisli `invoke` loops (`onion exits`, `onion invoke`).
 * `inspect`: inspect local swarm peers, successor list, predecessor, and finger table.
 
 See [Operate a Node from the CLI](cli.md) for the full CLI reference and [Interactive Terminal UI (TUI)](tui.md) for `rings-tui`.
