@@ -5,19 +5,12 @@ config*.yaml
 **/*.rs.bk
 **/*.ipynb
 **/*.js
-!examples/frontend/assets/webview-worker-navigation.js
-!examples/frontend/assets/webview-worker-request.js
 **/*.mjs
 !crates/webview/src/browser_runtime.mjs
 !crates/webview/src/browser_runtime_transforms.mjs
 !crates/webview/src/browser_runtime_transforms.test.mjs
 !workers/paper-telemetry/src/index.mjs
 !workers/paper-telemetry/test-worker.mjs
-!examples/frontend/assets/webview-host.js
-!examples/frontend/assets/webview-overlay.js
-!examples/frontend/assets/webview-worker-response.js
-!examples/frontend/rings-webview-service-worker.js
-examples/frontend/dist-e2e/
 .ipynb_checkpoints
 # Local environment configuration
 .envrc
@@ -50,11 +43,9 @@ config.yaml
 
 # wasm-pack related
 dist/
-dist-extension/
 node_modules/
 .playwright-cli/
 output/
-examples/frontend/.generated/
 
 # mdBook output of docs/
 docs/book/
