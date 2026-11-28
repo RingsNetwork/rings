@@ -37,7 +37,10 @@ pub(crate) fn site_footer(navigate_page: Callback<ShellPage>) -> Html {
                 { for NOTICES.iter().map(Notice::render) }
             </dl>
             <div class="site-footer-bottom">
-                <span>{ format!("© 2021–{} Rings Network", current_year()) }</span>
+                <span>
+                    { format!("© 2021–{} Rings Network · ", current_year()) }
+                    { ProjectLink::ResearchInstitute.anchor("site-footer-bottom-link") }
+                </span>
                 <span>{ "AGPL-3.0-only · Built with Rust, Yew, and WebAssembly" }</span>
             </div>
         </footer>
@@ -172,6 +175,11 @@ mod tests {
         assert!(
             template.contains(BRAND_STATEMENT),
             "the {name} footer lacks the brand statement"
+        );
+        assert!(
+            template.contains(ProjectLink::ResearchInstitute.href()),
+            "the {name} footer copyright bar lacks {}",
+            ProjectLink::ResearchInstitute.href()
         );
         for notice in NOTICES.iter() {
             assert!(

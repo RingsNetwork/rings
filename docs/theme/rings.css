@@ -745,6 +745,16 @@ ul#mdbook-searchresults li {
     font-size: 1.25rem;
 }
 
+.rings-footer-bottom a {
+    color: #98a2b3;
+    text-decoration: none;
+}
+
+.rings-footer-bottom a:hover {
+    color: #ffffff;
+    text-decoration: underline;
+}
+
 /* Narrow viewports: the header keeps the brand and the controls; the page links live on the
    site itself, and the footer folds to two columns, then one. */
 

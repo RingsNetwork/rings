@@ -327,6 +327,8 @@ a:hover, a:focus-visible { text-decoration: underline; text-underline-offset: 0.
   color: #667085;
   font-size: 0.82rem;
 }
+.rings-footer-bottom a { color: #98a2b3; text-decoration: none; }
+.rings-footer-bottom a:hover { color: #ffffff; text-decoration: underline; }
 @media (max-width: 820px) {
   .rings-header { padding: 12px 6vw; flex-wrap: wrap; }
   .blog-card { grid-template-columns: 1fr; }

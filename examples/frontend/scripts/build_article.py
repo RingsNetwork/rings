@@ -309,7 +309,7 @@ def site_footer_html() -> str:
         <div><dt>Privacy</dt><dd>rings.rs uses no accounts, no tracking cookies, and no third-party analytics; paper pages record anonymous, cookie-free aggregate read and download counts. Browser-node keys, stores, and settings are kept locally in your browser's IndexedDB and local storage.</dd></div>
       </dl>
       <div class="rings-footer-bottom">
-        <span>&copy; 2021&ndash;<span class="rings-footer-year">2026</span> Rings Network</span>
+        <span>&copy; 2021&ndash;<span class="rings-footer-year">2026</span> Rings Network &middot; <a href="https://rings.edu.rs/">Research Institute for Network Geometry &amp; Security (RINGS)</a></span>
         <span>AGPL-3.0-only &middot; Built with Rust, Yew, and WebAssembly</span>
       </div>
       <script>

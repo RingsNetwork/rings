@@ -831,6 +831,8 @@ a:hover, a:focus-visible { text-decoration: underline; text-underline-offset: 0.
   color: #98a2b3;
   font-size: 0.82rem;
 }
+.rings-footer-bottom a { color: #d0d5dd; text-decoration: none; }
+.rings-footer-bottom a:hover { color: #ffffff; text-decoration: underline; }
 
 @media (max-width: 1024px) {
   .paper-workspace {
