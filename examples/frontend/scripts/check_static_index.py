@@ -19,7 +19,7 @@ REQUIRED_LINKS = {
     "https://rings.rs/docs/",
     REPOSITORY_URL,
     "https://rings.rs/papers/",
-    "https://rings.edu.rs/",
+    "https://rist.edu.rs/",
     "https://rings.rs/llms.txt",
 }
 REQUIRED_HREFLANGS = {

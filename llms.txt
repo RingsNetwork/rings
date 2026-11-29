@@ -29,7 +29,7 @@ This file follows https://llmstxt.org/. It is for agents that evaluate Rings, bu
 - [SECURITY.md](https://github.com/RingsNetwork/rings/blob/master/SECURITY.md): security architecture, layer contracts, feature guarantees, deployment models, and vulnerability reporting.
 - [ROADMAP.md](https://github.com/RingsNetwork/rings/blob/master/ROADMAP.md): shipped foundations and the network-layer and privacy-layer tracks.
 - [Whitepaper & Protocol Papers](https://rings.rs/papers/): dedicated web full-text and PDF reading hub for the unified [Rings 1.0 Whitepaper](https://rings.rs/papers/rings/) (`https://rings.rs/papers/rings.pdf`, `papers/rings.tex`) and the [DRanking 2.0 Specification](https://rings.rs/papers/dranking/) (`https://rings.rs/papers/dranking.pdf`, `papers/dranking.tex`).
-- [Research Institute for Network Geometry & Security (RINGS)](https://rings.edu.rs/): open-access academic research institute publishing RINGS technical monographs (`RINGS-TR`), institutional essays, and reference implementations.
+- [Ryan Institute of Science and Technology (RIST)](https://rist.edu.rs/): open-access academic research institute publishing RIST technical monographs (`RIST-TR`), institutional essays, and reference implementations.
 - [JSON-RPC API](https://rings.rs/docs/jsonrpc.html): every method of the node API (plus provider-local RPC extensions) with curl examples.
 - [config.yaml](https://rings.rs/docs/advanced-topic/config.yaml.html): the complete generated node configuration, section by section.
 - [Operate a Node from the CLI](https://rings.rs/docs/cli.html): every `rings` subcommand and delegation rotation mode.

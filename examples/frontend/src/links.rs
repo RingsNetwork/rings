@@ -27,7 +27,7 @@ pub(crate) enum ProjectLink {
     Repository,
     /// Rings Network whitepaper PDF.
     Whitepaper,
-    /// Research Institute for Network Geometry & Security (`rings.edu.rs`).
+    /// Ryan Institute of Science and Technology (`rist.edu.rs`).
     ResearchInstitute,
     /// GitHub releases page.
     Releases,
@@ -65,7 +65,7 @@ impl ProjectLink {
             Self::Docs => "Docs",
             Self::Repository => "GitHub",
             Self::Whitepaper => "Whitepaper",
-            Self::ResearchInstitute => "Research Institute for Network Geometry & Security (RINGS)",
+            Self::ResearchInstitute => "Ryan Institute of Science and Technology (RIST)",
             Self::Releases => "Releases",
             Self::CratesIo => "crates.io",
             Self::Npm => "npm",
@@ -85,7 +85,7 @@ impl ProjectLink {
             Self::Docs => docs_url!(""),
             Self::Repository => "https://github.com/RingsNetwork/rings",
             Self::Whitepaper => "https://rings.rs/papers/",
-            Self::ResearchInstitute => "https://rings.edu.rs/",
+            Self::ResearchInstitute => "https://rist.edu.rs/",
             Self::Releases => "https://github.com/RingsNetwork/rings/releases",
             Self::CratesIo => "https://crates.io/crates/rings-node",
             Self::Npm => "https://www.npmjs.com/package/@ringsnetwork/rings-node",
