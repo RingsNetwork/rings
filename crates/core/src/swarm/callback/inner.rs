@@ -30,7 +30,7 @@ use crate::dht::Did;
 use crate::error::Error;
 use crate::message::MessagePayload;
 use crate::message::MessageVerificationExt;
-use crate::message::PerSlot;
+use crate::message::PacketSlots;
 use crate::swarm::detached::run_detached_or_inline;
 use crate::swarm::session_link::expired_within_grace;
 use crate::swarm::transport::PendingConnectionAttempt;
@@ -400,7 +400,7 @@ impl BoundCallback {
         peer: Option<Did>,
         payload: MessagePayload,
         wire_len: usize,
-        authorization: PerSlot<DelegatorAuthorization>,
+        authorization: PacketSlots<DelegatorAuthorization>,
     ) -> Result<Option<PreparedInboundFrame>, TransportCallbackError> {
         let network_id = self.processor.logical.transport.network_id;
         let now_ms = self.processor.now_ms();
@@ -794,10 +794,11 @@ impl BoundCallback {
 /// the hop's own, expired in flight: at most `G` ago (the expiry law of `swarm::session_link`),
 /// with the hop's proof valid now and the origin's proof valid when its delegation expired.
 fn origin_expired_in_flight(network_id: u32, payload: &MessagePayload, now_ms: u128) -> bool {
-    let delegations = payload.delegations();
-    let expires_at_ms = delegations.origin.expires_at_ms();
-    !delegations.is_diagonal()
-        && expired_within_grace(expires_at_ms, now_ms)
+    if payload.forwarder.is_none() {
+        return false;
+    }
+    let expires_at_ms = payload.transaction.verification.delegation.expires_at_ms();
+    expired_within_grace(expires_at_ms, now_ms)
         && payload.verify_hop_at(network_id, now_ms)
         && payload.transaction.verify_at(network_id, expires_at_ms)
 }

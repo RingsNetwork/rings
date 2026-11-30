@@ -292,7 +292,9 @@ async fn test_reassembled_control_shape_is_verified_before_lane_transition() -> 
         &peer.session,
         transport.dht.did,
     )?;
-    tampered.transaction.data.push(0);
+    let mut tampered_data = tampered.transaction.data.to_vec();
+    tampered_data.push(0);
+    tampered.transaction.data = bytes::Bytes::from(tampered_data);
     assert_eq!(
         crate::message::MessageKind::from_wire(&tampered.transaction.data)?.class(),
         crate::message::MessageCategory::DhtControl

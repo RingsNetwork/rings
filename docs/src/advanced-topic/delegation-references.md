@@ -1,10 +1,13 @@
 # Delegation references on a link
 
-Every `MessagePayload` carries two proofs: the origin's, over the transaction, and the current
-hop's, over the carrier. Both are verified at every hop, not only at the final destination.
-Each proof is a delegatee-key signature plus the `Delegation` that delegates that key to an account:
-about 150 bytes of delegation next to a 65-byte signature. The delegations are the same for the
-lifetime of a connection, so a link sends each of them once and references it afterwards.
+A locally originated `MessagePayload` (`forwarder == None`) carries one proof: the origin's, over
+the transaction (`PacketSlots::OriginOnly`). A forwarded `MessagePayload` (`forwarder == Some`)
+carries two distinct proofs: the origin's, over the transaction, and the current relay hop's, over
+the carrier (`PacketSlots::Forwarded`). Active proofs are verified at every hop, not only at the
+final destination. Each proof is a delegatee-key signature plus the `Delegation` that delegates
+that key to an account: about 150 bytes of delegation next to a 65-byte signature. The delegations
+are the same for the lifetime of a connection, so a link sends each of them once and references it
+afterwards.
 
 ## Wire form
 

@@ -3,7 +3,6 @@
 
 use rings_test_support::with_hang_guard;
 
-use crate::delegation::DelegationDigest;
 use crate::dht::Did;
 use crate::ecc::SecretKey;
 use crate::error::Error;
@@ -14,7 +13,6 @@ use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::message::MessageVerificationExt;
 use crate::message::PayloadSender;
-use crate::message::PerSlot;
 use crate::message::TRANSACTION_REPLAY_WINDOW;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::transport::dispatched_link_control_for_test;
@@ -22,6 +20,7 @@ use crate::swarm::transport::dispatched_link_control_since;
 use crate::swarm::transport::hold_first_frame_deadlines_for_test;
 use crate::swarm::transport::referenced_slots_for_test;
 use crate::swarm::transport::LinkDirection;
+use crate::swarm::transport::RecordedSlotDigests;
 use crate::tests::default::prepare_node;
 use crate::tests::default::wait_for_msgs;
 use crate::tests::default::wait_for_successor;
@@ -43,13 +42,10 @@ const SWITCH_WITHIN_MESSAGES: usize = 8;
 const BACKLOG_BEYOND_REPLAY_WINDOW: usize = TRANSACTION_REPLAY_WINDOW + 8;
 
 /// The digests that went by reference on `link` so far, per slot.
-fn referenced_on(link: LinkDirection) -> PerSlot<Vec<DelegationDigest>> {
+fn referenced_on(link: LinkDirection) -> RecordedSlotDigests {
     referenced_slots_for_test()
         .remove(&link)
-        .unwrap_or(PerSlot {
-            origin: Vec::new(),
-            hop: Vec::new(),
-        })
+        .unwrap_or_default()
 }
 
 /// Whether any reference missed on this test thread since `dispatched_before` control frames had

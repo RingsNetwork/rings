@@ -38,12 +38,15 @@ tag          = u8                 (0 = Payload, 1 = LinkControl, 2 = CompressedP
 Canonical protocol frames (`tag` in `0..=3`) pass directly through `rings-transport` with zero
 extra wrapper bytes and zero buffer copies.
 
-### Compact `WirePayload` & sub-signature fragmentation
+### Compact `WirePayload`, `PacketRoute`, & sub-signature fragmentation
 
-`WirePayload` elides fields that are redundant on initial or direct hops, and link fragmentation runs below signatures:
+`WirePayload` factors routing and forwarding-hop proofs into `PacketRoute`, and link fragmentation runs below signatures:
 
-- **`WireHopVerification`**: elides the duplicate delegation slot and identical `(ttl_ms, ts_ms)` stamps whenever the hop proof shares the origin's `DelegationRef` (`SameDelegationAndStamps` on every locally originated initial-hop frame, `SameDelegation` when only stamps differ, or `Distinct` on multi-hop relays).
-- **`WireRelay`**: elides `destination` when it equals `transaction.destination` (`redirected_destination: None`, saving 20 bytes) and elides `next_hop` when it equals `relay.destination` (`intermediate_next_hop: None`, saving another 20 bytes on direct or final-hop frames).
+- **`PacketRoute`**:
+  - `Direct`: 1-hop direct packet emitted by `origin` directly to `transaction.destination` (`next_hop == destination == transaction.destination`, `hop_budget == HopBudget::MAX`, `stage == RouteStage::TOWARD`, `path == None`, `forwarder == None`), encoded as a single tag byte (`0` carrier fields and `0` hop-signature bytes).
+  - `OriginRouted(WireRelay)`: locally originated Hop 0 multi-hop or path-bearing packet (`forwarder == None`, non-default carrier), carrying `WireRelay` with `0` hop-signature bytes; decoding rejects `OriginRouted` when its carrier matches `Direct`.
+  - `Forwarded { relay, forwarder }`: multi-hop relayed packet re-signed by a distinct intermediate hop (`forwarder.delegation != origin.delegation`) under `PAYLOAD_DOMAIN_TAG`; decoding and verification reject self-relay frames repeating the origin delegation.
+- **`WireRelay`**: elides `destination` when it equals `transaction.destination` (`redirected_destination: None`, saving 20 bytes) and elides `next_hop` when it equals `relay.destination` (`intermediate_next_hop: None`, saving another 20 bytes on final-hop frames).
 - **Sub-signature link fragmentation (`MAX_CHUNK_ENVELOPE_OVERHEAD = 55`)**: oversized payloads are signed once and streamed as `FrameKind::Fragment` link frames (`[u32; 2]` position/total + `ChunkMeta`), reassembled inline before signature verification with zero per-chunk signatures and only a `55`-byte worst-case per-fragment overhead.
 
 ### Version-cutover contract

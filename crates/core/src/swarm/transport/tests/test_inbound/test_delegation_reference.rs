@@ -24,7 +24,7 @@ use crate::error::Result;
 use crate::measure::MeasurementEvent;
 use crate::message::LinkControl;
 use crate::message::MessagePayload;
-use crate::message::PerSlot;
+use crate::message::PacketSlots;
 use crate::message::SlotEncoding;
 use crate::message::WirePayload;
 use crate::swarm::callback::SwarmTransportCallback;
@@ -35,20 +35,20 @@ use crate::swarm::transport::LINK_CONTROL_IN_FLIGHT_CAPACITY;
 use crate::tests::default::dummy_hooks::PausedDispatchGuard;
 use crate::tests::delegatee_key_with_ttl;
 
-/// Both slots by reference.
-const BOTH_REFERENCED: PerSlot<SlotEncoding> = PerSlot {
+/// Every active slot by reference.
+const BOTH_REFERENCED: PacketSlots<SlotEncoding> = PacketSlots::Forwarded {
     origin: SlotEncoding::Referenced,
     hop: SlotEncoding::Referenced,
 };
 
 /// The origin slot inline and the hop slot by reference: a mix only a link can carry.
-const HOP_REFERENCED: PerSlot<SlotEncoding> = PerSlot {
+const HOP_REFERENCED: PacketSlots<SlotEncoding> = PacketSlots::Forwarded {
     origin: SlotEncoding::Inline,
     hop: SlotEncoding::Referenced,
 };
 
 /// The frame bytes of `payload` with its slots travelling as `encoding` says.
-fn wire(payload: &MessagePayload, encoding: PerSlot<SlotEncoding>) -> Result<Vec<u8>> {
+fn wire(payload: &MessagePayload, encoding: PacketSlots<SlotEncoding>) -> Result<Vec<u8>> {
     Ok(WirePayload::encoded(payload, encoding)?.to_wire()?.to_vec())
 }
 
@@ -503,7 +503,11 @@ async fn test_an_origin_expired_in_flight_under_an_invalid_hop_proof_is_charged(
     let pending = &scene.pending;
 
     let mut tampered = scene.just_expired(b"tampered-hop-signature")?;
-    if let Some(byte) = tampered.verification.sig.first_mut() {
+    if let Some(byte) = tampered
+        .forwarder
+        .as_mut()
+        .and_then(|forwarder| forwarder.sig.first_mut())
+    {
         *byte ^= 1;
     }
     scene.deliver(&tampered).await?;
@@ -511,8 +515,9 @@ async fn test_an_origin_expired_in_flight_under_an_invalid_hop_proof_is_charged(
     let charges = failed_receive_count(&scene.measure, pending.peer)?;
 
     let mut garbage = scene.just_expired(b"garbage-hop-delegation")?;
-    garbage.verification.delegation =
-        DelegateeKey::new_with_seckey(&SecretKey::random())?.delegation();
+    if let Some(forwarder) = garbage.forwarder.as_mut() {
+        forwarder.delegation = DelegateeKey::new_with_seckey(&SecretKey::random())?.delegation();
+    }
     scene.deliver(&garbage).await?;
     assert_eq!(
         failed_receive_count(&scene.measure, pending.peer)?,

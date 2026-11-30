@@ -280,7 +280,7 @@ impl Delegation {
     }
 
     /// A second widest delegation distinct from [`Self::widest_for_test`], so non-diagonal
-    /// (`origin != hop`) envelope supremum tests exercise `WireHopVerification::Distinct`.
+    /// (`origin != hop`) envelope supremum tests exercise `PacketRoute::Forwarded`.
     pub(crate) fn widest_distinct_for_test() -> Self {
         Self {
             delegatee_did: Did::from(u32::MAX - 1),

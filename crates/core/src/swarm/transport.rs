@@ -129,6 +129,8 @@ pub(crate) use self::outbound::test_trace::referenced_slots_for_test;
 pub(crate) use self::outbound::test_trace::reset_outbound_submit_count_for_test;
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 pub(crate) use self::outbound::test_trace::LinkDirection;
+#[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+pub(crate) use self::outbound::test_trace::RecordedSlotDigests;
 use self::outbound::OutboundSchedulers;
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 pub(crate) use self::outbound::LINK_CONTROL_IN_FLIGHT_CAPACITY;

@@ -42,7 +42,6 @@ use super::TransportCallbackError;
 use crate::dht::Did;
 use crate::message::LinkControl;
 use crate::message::LinkFrame;
-use crate::message::PerSlot;
 use crate::message::SlotEncoding;
 use crate::message::WirePayload;
 use crate::swarm::session_link::Resolution;
@@ -173,13 +172,9 @@ impl BoundCallback {
                 return Err(error.into());
             }
         };
+        let authorization = payload.full_verification_slots();
         let Some(prepared) = self
-            .verify_frame(
-                peer,
-                payload,
-                lease.uncompressed_bytes,
-                PerSlot::full_verification(),
-            )
+            .verify_frame(peer, payload, lease.uncompressed_bytes, authorization)
             .await?
         else {
             return Ok(());

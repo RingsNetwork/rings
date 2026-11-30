@@ -240,7 +240,7 @@ async fn test_malformed_outbound_payload_is_rejected_before_connection_admission
         peer,
         peer,
     )?;
-    payload.transaction.data = vec![0xff];
+    payload.transaction.data = bytes::Bytes::from_static(&[0xff]);
 
     assert!(matches!(
         transport.application_egress().send_payload(payload).await,
