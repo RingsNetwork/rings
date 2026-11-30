@@ -3,10 +3,10 @@ use rings_transport::core::pool::ChannelLane;
 use crate::message::MessageCategory;
 use crate::message::MessageKind;
 
-/// Total number of inbound lanes (one per [`MessageCategory`] plus chunk reassembly).
-pub(super) const INBOUND_LANE_COUNT: usize = MessageCategory::COUNT + 1;
+/// Total number of inbound lanes (one per [`MessageCategory`]).
+pub(super) const INBOUND_LANE_COUNT: usize = MessageCategory::COUNT;
 
-/// Logical inbound scheduling lane for classified frames and chunk reassembly.
+/// Logical inbound scheduling lane for classified frames (isomorphic to [`MessageCategory`]).
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum InboundLane {
     /// DHT topology and routing control messages.
@@ -17,8 +17,6 @@ pub(crate) enum InboundLane {
     E2e,
     /// Application-layer custom payloads.
     Application,
-    /// Chunk envelopes awaiting reassembly before classification.
-    Reassembly,
 }
 
 impl InboundLane {
@@ -28,7 +26,6 @@ impl InboundLane {
         Self::Storage,
         Self::E2e,
         Self::Application,
-        Self::Reassembly,
     ];
 
     /// Map a [`MessageCategory`] to its corresponding [`InboundLane`].
@@ -41,11 +38,8 @@ impl InboundLane {
         }
     }
 
-    /// Map a [`MessageKind`] to its [`InboundLane`], routing chunks to [`Self::Reassembly`].
+    /// Map a [`MessageKind`] to its [`InboundLane`].
     pub(crate) const fn from_kind(kind: MessageKind) -> Self {
-        if kind.is_chunk() {
-            return Self::Reassembly;
-        }
         Self::from_class(kind.class())
     }
 
@@ -56,56 +50,36 @@ impl InboundLane {
             Self::Storage => 1,
             Self::E2e => 2,
             Self::Application => 3,
-            Self::Reassembly => MessageCategory::COUNT,
         }
     }
 
-    /// The message class this lane carries; the reassembly lane's class is
-    /// unknown until the reassembled message is decoded.
-    pub(in crate::swarm::callback) const fn class(self) -> Option<MessageCategory> {
+    /// Return the [`MessageCategory`] carried by this lane.
+    pub(in crate::swarm::callback) const fn class(self) -> MessageCategory {
         match self {
-            Self::DhtControl => Some(MessageCategory::DhtControl),
-            Self::Storage => Some(MessageCategory::Storage),
-            Self::E2e => Some(MessageCategory::E2e),
-            Self::Application => Some(MessageCategory::Application),
-            Self::Reassembly => None,
+            Self::DhtControl => MessageCategory::DhtControl,
+            Self::Storage => MessageCategory::Storage,
+            Self::E2e => MessageCategory::E2e,
+            Self::Application => MessageCategory::Application,
         }
     }
 
-    /// The lane of the class whose channel lane is `carrier` (one lane per class), or the
-    /// reassembly lane for no carrier: the lane a chunked message's first chunk is charged on,
-    /// so the completed message is dispatched on the lane its reservation sits in (#932).
+    /// The lane of the class whose channel lane is `carrier` (one lane per class), or
+    /// [`Self::Application`] when no transport carrier is supplied: the lane a chunked message's
+    /// first fragment is charged on, so the completed message is dispatched on the lane its
+    /// reservation sits in (#932, #1368).
     pub(super) fn of_carrier(carrier: Option<ChannelLane>) -> Self {
         Self::ALL
             .into_iter()
-            .find(|lane| {
-                lane.class()
-                    .is_some_and(|class| Some(class.channel_lane()) == carrier)
-            })
-            .unwrap_or(Self::Reassembly)
-    }
-
-    /// The category an event of this lane that arrived on `carrier` is ordered in: its own
-    /// lane's for a frame of known class, and its carrier's for a chunk, whose reassembled
-    /// message the lane-mismatch refusal holds to that class; the reassembly lane itself, which
-    /// orders every category, for a chunk on no carrier.
-    pub(super) fn category(self, carrier: Option<ChannelLane>) -> Self {
-        match self {
-            Self::Reassembly => Self::of_carrier(carrier),
-            lane => lane,
-        }
+            .find(|lane| Some(lane.class().channel_lane()) == carrier)
+            .unwrap_or(Self::Application)
     }
 
     /// Whether a frame of this lane may have arrived on `carrier`, the transport lane whose
-    /// credit it took (one lane per class): a lane of known class only on its class's channel
-    /// lane, so the priority lane's credit carries DHT control alone. The reassembly lane's class is
-    /// judged once its message is reassembled; no carrier (a frame handed in without a
-    /// transport) is judged by nothing.
+    /// credit it took (one lane per class): a lane admits only its class's channel lane, so the
+    /// priority lane's credit carries DHT control alone; no carrier (a frame handed in without a
+    /// transport) is unconstrained.
     pub(in crate::swarm::callback) fn admits_carrier(self, carrier: Option<ChannelLane>) -> bool {
-        match (self.class(), carrier) {
-            (Some(class), Some(carrier)) => class.channel_lane() == carrier,
-            (None, _) | (_, None) => true,
-        }
+        carrier.is_none_or(|carrier| self.class().channel_lane() == carrier)
     }
 }
 
@@ -126,18 +100,14 @@ mod tests {
     use rings_transport::core::pool::ChannelLane;
 
     use super::InboundLane;
-    use crate::message::MessageCategory;
 
-    /// A lane of known class admits exactly its class's channel lane; the reassembly lane, and
-    /// a frame without a transport carrier, are judged elsewhere (one lane per class).
+    /// Every lane admits only its own class's channel lane when a carrier is present.
     #[test]
     fn test_a_lane_admits_only_its_class_channel() {
         let channels = [0, 1, 2, 3].map(ChannelLane::new);
         for lane in InboundLane::ALL {
             for carrier in channels {
-                let expected = lane
-                    .class()
-                    .is_none_or(|class: MessageCategory| class.channel_lane() == carrier);
+                let expected = lane.class().channel_lane() == carrier;
                 assert_eq!(lane.admits_carrier(Some(carrier)), expected, "{lane:?}");
             }
             assert!(lane.admits_carrier(None));

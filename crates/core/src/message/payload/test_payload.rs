@@ -655,7 +655,7 @@ fn test_the_frame_header_names_the_wire_version_before_any_decoding() -> Result<
     }
 
     let mut unknown_kind = wire.to_vec();
-    unknown_kind[8] = 3;
+    unknown_kind[8] = 4;
     for bytes in [legacy_body.as_slice(), &wire[..7], unknown_kind.as_slice()] {
         assert!(matches!(
             MessagePayload::from_wire(bytes),

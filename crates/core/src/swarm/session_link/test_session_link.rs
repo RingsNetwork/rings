@@ -103,6 +103,7 @@ fn received(
     match LinkFrame::from_wire(bytes.as_ref())? {
         LinkFrame::Payload(frame) => Ok(frame),
         LinkFrame::Control(control) => panic!("expected a payload frame, decoded {control:?}"),
+        LinkFrame::Fragment(chunk) => panic!("expected a payload frame, decoded {chunk:?}"),
     }
 }
 

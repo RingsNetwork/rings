@@ -87,6 +87,17 @@ impl BoundCallback {
                 self.handle_link_control(peer, control);
                 return Ok(());
             }
+            LinkFrame::Fragment(chunk) => {
+                let lease = InboundFrameLease {
+                    bytes: msg,
+                    uncompressed_bytes,
+                    transport_credit,
+                    carrier,
+                    #[cfg(test)]
+                    in_flight,
+                };
+                return self.gate_fragment(peer, chunk, lease).await;
+            }
             LinkFrame::Payload(frame) => frame,
         };
         let lease = InboundFrameLease {

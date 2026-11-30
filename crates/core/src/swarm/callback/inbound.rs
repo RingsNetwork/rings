@@ -27,11 +27,14 @@ use futures::StreamExt;
 use rings_transport::core::pool::ChannelLane;
 
 use super::logical::Arrival;
+use super::FrameProvenance;
 use super::InboundFrameLease;
 use super::InboundProcessor;
 use super::LogicalInbound;
 use super::PreparedInboundFrame;
 use super::WeakLogical;
+use crate::chunk::ReassemblyOutcome;
+use crate::chunk::ReassemblyRejection;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
@@ -44,7 +47,6 @@ use crate::utils::try_sleep;
 use crate::utils::GenerationWitness;
 use crate::utils::Instant;
 
-mod barrier;
 mod capacity;
 /// Inbound lane classification and carrier-lane mapping.
 mod lane;
@@ -53,7 +55,6 @@ mod reassembly;
 mod reassembly_clock;
 mod ticket;
 
-use self::barrier::UnfinishedReassembly;
 use self::capacity::memory_reservation;
 pub(super) use self::capacity::HeldCharge;
 pub(crate) use self::capacity::InboundCapacity;
@@ -75,7 +76,6 @@ pub(crate) const INBOUND_MODEL_PEER_BYTES: usize = INBOUND_PEER_BYTE_CAPACITY;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) const INBOUND_MODEL_PEER_EVENTS: usize = INBOUND_PEER_CAPACITY;
 use self::lane::INBOUND_LANE_COUNT;
-use self::reassembly::process_chunk_event;
 pub(super) use self::reassembly_clock::ReassemblyClock;
 use self::ticket::InboundCommand;
 use self::ticket::InboundSender;
@@ -85,13 +85,12 @@ use self::ticket::InboundTicket;
 /// Select the element of a per-lane array corresponding to `$lane`.
 macro_rules! inbound_lane_entry {
     ($lanes:expr, $lane:expr) => {{
-        let [control, storage, e2e, application, reassembly] = $lanes;
+        let [control, storage, e2e, application] = $lanes;
         match $lane {
             InboundLane::DhtControl => control,
             InboundLane::Storage => storage,
             InboundLane::E2e => e2e,
             InboundLane::Application => application,
-            InboundLane::Reassembly => reassembly,
         }
     }};
 }
@@ -176,13 +175,8 @@ struct InboundEvent {
     lane: InboundLane,
     /// Whether final transaction admission was already committed before entering the lane.
     admitted_final: bool,
-    /// The transport lane the frame arrived on; a chunk's carrier is checked against its
-    /// message once reassembled.
-    carrier: Option<ChannelLane>,
-    /// Uncompressed wire byte length of the frame.
-    wire_bytes: usize,
-    /// Capacity permit held until this event finishes executing.
-    permit: InboundCapacityPermit,
+    /// Capacity permit held as an RAII drop guard until this event finishes executing.
+    _permit: InboundCapacityPermit,
     /// Completion channel or logging target for the event's logical outcome.
     completion: InboundCompletion,
 }
@@ -311,7 +305,7 @@ impl InboundMailbox {
         Ok(())
     }
 
-    /// Reserve inbound capacity, commit any non-chunk final admission, and enqueue the event.
+    /// Reserve inbound capacity, commit final admission if local, and enqueue a verified whole frame.
     async fn enqueue_to_lane(
         &self,
         processor: &InboundProcessor,
@@ -333,34 +327,20 @@ impl InboundMailbox {
                 },
         } = submission;
         let lane = prepared.lane;
-        if !prepared.kind.is_chunk() && !processor.pending_connection_admits(peer).await? {
+        if !processor.pending_connection_admits(peer).await? {
             finish_completion(completion, Ok(()));
             return Ok(());
         }
         // Capacity before the ticket and durable replay admission: an arrival waiting for
         // capacity holds no sequence and burns no durable replay sequence if dropped or
         // cancelled while waiting.
-        let introducer = Arrival {
-            peer,
-            authentication,
-        }
-        .introducer(processor.logical.transport.dht.edges());
-        let charge = arrival_charge(
-            &prepared.message,
-            uncompressed_bytes,
-            processor.logical.transport.reassembly_limits(),
-            (carrier, introducer),
-        );
+        let charge = InboundCharge::Bytes(memory_reservation(uncompressed_bytes));
         let permit = self.capacity.acquire((peer, lane, carrier), charge).await?;
         let PreparedInboundFrame {
-            payload,
-            message,
-            kind,
-            ..
+            payload, message, ..
         } = prepared;
         // Core now owns both retained decoded representations. Release the raw
         // bytes and their transport lease together at this handoff boundary.
-        let wire_bytes = uncompressed_bytes;
         drop((bytes, transport_credit));
         // Test builds: the actor's capacity permit now covers the frame.
         #[cfg(test)]
@@ -370,28 +350,20 @@ impl InboundMailbox {
             finish_completion(completion, Ok(()));
             return Ok(());
         }
-        let (payload, admitted_final) = if kind.is_chunk() {
-            processor
-                .validate_preverified_payload(peer, authentication, &payload)
-                .await?;
-            (payload, false)
-        } else {
-            let payload = processor
-                .accept_verified_logical_message(peer, authentication, payload)
-                .await?;
-            let arrival = Arrival {
-                peer,
-                authentication,
-            };
-            let admitted_final = processor
-                .admit_final_transaction(&payload, &message, lane, arrival)
-                .await?;
-            (payload, admitted_final)
+        let payload = processor
+            .accept_verified_logical_message(peer, authentication, payload)
+            .await?;
+        let arrival = Arrival {
+            peer,
+            authentication,
         };
+        let admitted_final = processor
+            .admit_final_transaction(&payload, &message, lane, arrival)
+            .await?;
         self.sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .submit_ready(lane.category(carrier), |sequence| InboundEvent {
+            .submit_ready(|sequence| InboundEvent {
                 sequence,
                 peer,
                 authentication,
@@ -399,21 +371,141 @@ impl InboundMailbox {
                 prepared_message: Some(message),
                 lane,
                 admitted_final,
-                carrier,
-                wire_bytes,
-                permit,
+                _permit: permit,
                 completion,
             })?;
         Ok(())
     }
 
-    /// Reserve the next sequence on `lane`, for an event ordered in `category`.
+    /// Admit one sub-signature [`crate::chunk::Chunk`] fragment, reassembling it inline before
+    /// verification and submitting the completed payload to its category lane (#1368).
+    pub(super) async fn submit_fragment(
+        &self,
+        processor: &InboundProcessor,
+        (peer, authentication): (Option<Did>, Authentication),
+        chunk: crate::chunk::Chunk,
+        lease: InboundFrameLease,
+        provenance: FrameProvenance,
+    ) -> Result<()> {
+        self.ensure_actor_available()?;
+        if !processor.pending_connection_admits(peer).await? {
+            return Ok(());
+        }
+        let InboundFrameLease {
+            bytes,
+            uncompressed_bytes,
+            transport_credit,
+            carrier,
+            #[cfg(test)]
+            in_flight,
+        } = lease;
+        let introducer = Arrival {
+            peer,
+            authentication,
+        }
+        .introducer(processor.logical.transport.dht.edges());
+        let lane = InboundLane::of_carrier(carrier);
+        let charge = fragment_arrival_charge(
+            &chunk,
+            uncompressed_bytes,
+            processor.logical.transport.reassembly_limits(),
+            (carrier, introducer),
+        );
+        let mut permit = self.capacity.acquire((peer, lane, carrier), charge).await?;
+        drop((bytes, transport_credit));
+        #[cfg(test)]
+        drop(in_flight);
+        self.handoffs.bump();
+        if !processor.pending_connection_admits(peer).await? {
+            return Ok(());
+        }
+        #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+        crate::simulation::wait_reassembly_service(uncompressed_bytes).await;
+        #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+        let chunk_id = chunk.meta.id;
+        let held_charge = permit.take();
+        let (outcome, max_message_bytes) = processor
+            .handle_chunk((peer, authentication), chunk, held_charge, carrier)
+            .await;
+        #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+        if matches!(
+            &outcome,
+            ReassemblyOutcome::Incomplete | ReassemblyOutcome::Complete(_)
+        ) {
+            crate::simulation::record_reassembly_advance(chunk_id);
+        }
+        let retained = match outcome {
+            ReassemblyOutcome::Complete(retained) => retained,
+            ReassemblyOutcome::Incomplete
+            | ReassemblyOutcome::Rejected(ReassemblyRejection::Replay) => {
+                return Ok(());
+            }
+            ReassemblyOutcome::Rejected(ReassemblyRejection::Invalid) => {
+                processor.record_receive_failure(peer, authentication).await;
+                return Err(Error::InvalidChunkMessage);
+            }
+        };
+        let retained_carrier = retained.carrier();
+        let (reassembled_bytes, charge) = retained.into_parts();
+        permit.restore(charge);
+        let reassembled = processor
+            .complete_reassembled_payload(
+                (peer, authentication),
+                reassembled_bytes.as_ref(),
+                retained_carrier,
+                max_message_bytes,
+            )
+            .await?;
+        match provenance {
+            FrameProvenance::Arrived => {
+                let (reply, completion) = oneshot::channel();
+                self.sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .submit_ready(|sequence| InboundEvent {
+                        sequence,
+                        peer,
+                        authentication,
+                        payload: reassembled.payload,
+                        prepared_message: Some(reassembled.message),
+                        lane: reassembled.lane,
+                        admitted_final: reassembled.admitted_final,
+                        _permit: permit,
+                        completion: InboundCompletion::Await(reply),
+                    })?;
+                match completion.await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(Error::InboundMailboxClosed),
+                }
+            }
+            FrameProvenance::Released => {
+                let log_peer = peer.ok_or(Error::InboundActorInvariantViolation)?;
+                self.sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .submit_ready(|sequence| InboundEvent {
+                        sequence,
+                        peer,
+                        authentication,
+                        payload: reassembled.payload,
+                        prepared_message: Some(reassembled.message),
+                        lane: reassembled.lane,
+                        admitted_final: reassembled.admitted_final,
+                        _permit: permit,
+                        completion: InboundCompletion::LogHeld { peer: log_peer },
+                    })
+            }
+        }
+    }
+
+    /// Reserve the next sequence on `lane`.
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-    fn reserve_ticket(&self, lane: InboundLane, category: InboundLane) -> Result<InboundTicket> {
+    fn reserve_ticket(&self, lane: InboundLane) -> Result<InboundTicket> {
         self.sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reserve(lane, category)
+            .reserve(lane)
     }
 
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
@@ -449,7 +541,7 @@ impl InboundMailbox {
 
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(crate) fn hold_application_admission_for_test(&self) -> Result<impl Drop> {
-        self.reserve_ticket(InboundLane::Application, InboundLane::Application)
+        self.reserve_ticket(InboundLane::Application)
     }
 
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
@@ -561,8 +653,6 @@ struct InboundTaskCompletion {
     lane: InboundLane,
     /// Sequence number of the completed event.
     sequence: u64,
-    /// Follow-up logical event produced when a chunk completed reassembly.
-    next: Option<InboundEvent>,
 }
 
 /// Boxed future representing one executing inbound lane task on non-WASM targets.
@@ -589,8 +679,6 @@ struct InboundActor {
     active: FuturesUnordered<InboundTaskFuture>,
     /// Sequence number currently executing in each lane, if any.
     active_lanes: [Option<u64>; INBOUND_LANE_COUNT],
-    /// The reassembly events not yet completed, which order the later frames of their category.
-    unfinished: UnfinishedReassembly,
     /// Clock used to judge reassembly expiration during cleanup sweeps.
     reassembly_clock: ReassemblyClock,
     /// Next monotonic instant at which to run a reassembly expiration sweep.
@@ -615,7 +703,6 @@ impl InboundActor {
             queues: InboundQueues::new(),
             active: FuturesUnordered::new(),
             active_lanes: [None; INBOUND_LANE_COUNT],
-            unfinished: UnfinishedReassembly::default(),
             reassembly_clock,
             next_reassembly_cleanup: Instant::now() + REASSEMBLY_CLEANUP_INTERVAL,
             input_closed: false,
@@ -677,9 +764,7 @@ impl InboundActor {
         }
     }
 
-    /// Start the front event of every idle lane that may run: a lane of a category waits only
-    /// for earlier unfinished reassembly of that category (load-bounds paper, Def.
-    /// "Per-category barrier", #927).
+    /// Start the front event of every idle lane that has a ready event.
     fn dispatch_runnable(&mut self) {
         for (lane, active_lane) in InboundLane::ALL
             .into_iter()
@@ -691,13 +776,6 @@ impl InboundActor {
             let Some(sequence) = self.queues.front_sequence(lane) else {
                 continue;
             };
-            if lane != InboundLane::Reassembly && self.unfinished.blocks(lane, sequence) {
-                #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-                if lane == InboundLane::from_class(crate::message::MessageCategory::DhtControl) {
-                    crate::simulation::record_control_waited_for_reassembly();
-                }
-                continue;
-            }
             let Some(event) = self.queues.pop(lane) else {
                 continue;
             };
@@ -763,7 +841,6 @@ impl InboundActor {
         self.queues = InboundQueues::new();
         self.active = FuturesUnordered::new();
         self.active_lanes = [None; INBOUND_LANE_COUNT];
-        self.unfinished.clear();
         if !self.processor.prepare_reassembly_for_close().await {
             return;
         }
@@ -793,37 +870,24 @@ impl InboundActor {
         }
     }
 
-    /// Apply one [`InboundCommand`] to the actor's lane queues and reassembly barrier.
+    /// Apply one [`InboundCommand`] to the actor's lane queues.
     fn handle_command(&mut self, command: InboundCommand) {
         match command {
             #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-            InboundCommand::Pending {
-                sequence,
-                lane,
-                category,
-            } => {
-                if lane == InboundLane::Reassembly {
-                    self.unfinished.begin(sequence, category);
-                }
+            InboundCommand::Pending { sequence, lane } => {
                 self.queues.push_pending(sequence, lane);
             }
-            InboundCommand::Ready { category, event } => {
-                if event.lane() == InboundLane::Reassembly {
-                    self.unfinished.begin(event.sequence, category);
-                }
+            InboundCommand::Ready(event) => {
                 self.queues.push_ready(*event);
             }
             #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
             InboundCommand::Cancel { sequence, lane } => {
-                if lane == InboundLane::Reassembly {
-                    self.unfinished.end(sequence);
-                }
                 self.queues.cancel(sequence, lane);
             }
         }
     }
 
-    /// Record completion of an executing lane task and enqueue any follow-up reassembled event.
+    /// Record completion of an executing lane task.
     fn handle_completion(&mut self, completion: InboundTaskCompletion) {
         let active = inbound_lane_entry!(&mut self.active_lanes, completion.lane);
         if active.take() != Some(completion.sequence) {
@@ -833,59 +897,41 @@ impl InboundActor {
                 "inbound actor completed a non-active sequence"
             );
         }
-        // A reassembly event leaves the barrier in the step that hands its message, if any, to
-        // its category's lane, at its own sequence: ahead of every later frame of the category.
-        if completion.lane == InboundLane::Reassembly {
-            self.unfinished.end(completion.sequence);
-        }
-        if let Some(next) = completion.next {
-            self.queues.push_ready(next);
-        }
     }
 }
 
-/// What an arrival of `wire_bytes` carrying `message`, on `carrier` from the slot
-/// `introducer`, reserves on the mailbox ledger (load-bounds paper, Law 4, #932): a chunked
-/// message is charged once, at its first chunk `[0, n]` of `d₀` bytes, for the retained `n·d₀`
-/// its buffer and its completed copy take (never less than its own frame), on the lane of its
-/// carrier's class and in the open-message table; a later chunk is covered by that charge; any
-/// other frame is charged its own retained bytes.
-///
-/// ```text
-/// Chunk [0, n], d₀ ──▶ Message(max(retained(n·d₀), retained(wire)), lane(carrier), introducer)
-/// Chunk [i > 0, n] ──▶ Covered
-/// otherwise ─────────▶ Bytes(retained(wire))
-/// ```
-fn arrival_charge(
-    message: &crate::message::Message,
+/// What a fragment of `wire_bytes` carrying `chunk`, on `carrier` from the slot `introducer`,
+/// reserves on the mailbox ledger (load-bounds paper, Law 4, #932, #1368): a chunked message is
+/// charged once, at its first fragment `[0, n]` of `d₀` bytes, for the retained `n·d₀` its buffer
+/// and its completed copy take (never less than its own frame), on the lane of its carrier's class
+/// and in the open-message table; any later fragment is covered by that charge.
+fn fragment_arrival_charge(
+    chunk: &crate::chunk::Chunk,
     wire_bytes: usize,
     limits: crate::chunk::ReassemblyLimits,
     (carrier, introducer): (Option<ChannelLane>, Principal),
 ) -> InboundCharge {
     let frame = memory_reservation(wire_bytes);
-    match message {
-        crate::message::Message::Chunk(chunk) => match chunk.chunk {
-            [0, total] if limits.admits_first_chunk_shape(chunk) => {
-                let claimed = total.saturating_mul(chunk.data.len());
-                let upper_bound =
-                    if crate::message::may_start_compressed_payload(chunk.data.as_ref()) {
-                        claimed.max(
-                            crate::message::MAX_COMPRESSED_FRAME_WIRE_BYTES
-                                .min(limits.max_message_bytes),
-                        )
-                    } else {
-                        claimed
-                    };
-                InboundCharge::Message {
-                    bytes: memory_reservation(upper_bound).max(frame),
-                    lane: InboundLane::of_carrier(carrier),
-                    introducer,
-                }
+    match chunk.chunk {
+        [0, total] if limits.admits_first_chunk_shape(chunk) => {
+            let claimed = usize::try_from(total)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(chunk.data.len());
+            let upper_bound = if crate::message::may_start_compressed_payload(chunk.data.as_ref()) {
+                claimed.max(
+                    crate::message::MAX_COMPRESSED_FRAME_WIRE_BYTES.min(limits.max_message_bytes),
+                )
+            } else {
+                claimed
+            };
+            InboundCharge::Message {
+                bytes: memory_reservation(upper_bound).max(frame),
+                lane: InboundLane::of_carrier(carrier),
+                introducer,
             }
-            [0, _] => InboundCharge::Bytes(frame),
-            _ => InboundCharge::Covered,
-        },
-        _ => InboundCharge::Bytes(frame),
+        }
+        [0, _] => InboundCharge::Bytes(frame),
+        _ => InboundCharge::Covered,
     }
 }
 
@@ -899,40 +945,18 @@ async fn process_event(
     // The event binds the transport for its span; one whose transport is gone is dropped with
     // its completion, which tells a waiting submitter that the mailbox closed.
     let Some(processor) = processor.upgrade() else {
-        return InboundTaskCompletion {
-            lane,
-            sequence,
-            next: None,
-        };
+        return InboundTaskCompletion { lane, sequence };
     };
     match processor.pending_connection_admits(event.peer).await {
         Ok(true) => processor.logical.tap_inbound(&event.payload),
         Ok(false) => {
             finish_completion(event.completion, Ok(()));
-            return InboundTaskCompletion {
-                lane,
-                sequence,
-                next: None,
-            };
+            return InboundTaskCompletion { lane, sequence };
         }
         Err(error) => {
             finish_completion(event.completion, Err(error));
-            return InboundTaskCompletion {
-                lane,
-                sequence,
-                next: None,
-            };
+            return InboundTaskCompletion { lane, sequence };
         }
-    }
-    if event.lane() == InboundLane::Reassembly {
-        #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-        crate::simulation::wait_reassembly_service(event.wire_bytes).await;
-        let next = process_chunk_event(&processor, event).await;
-        return InboundTaskCompletion {
-            lane,
-            sequence,
-            next,
-        };
     }
 
     processor.logical.pass_tapped_lane(lane).await;
@@ -946,11 +970,7 @@ async fn process_event(
             Ok(message) => message,
             Err(error) => {
                 finish_completion(event.completion, Err(error));
-                return InboundTaskCompletion {
-                    lane,
-                    sequence,
-                    next: None,
-                };
+                return InboundTaskCompletion { lane, sequence };
             }
         },
     };
@@ -960,11 +980,7 @@ async fn process_event(
             .await
         {
             finish_completion(event.completion, Err(error));
-            return InboundTaskCompletion {
-                lane,
-                sequence,
-                next: None,
-            };
+            return InboundTaskCompletion { lane, sequence };
         }
     }
     let introducer = arrival.introducer(processor.logical.transport.dht.edges());
@@ -976,11 +992,7 @@ async fn process_event(
     )
     .await;
     finish_completion(event.completion, result);
-    InboundTaskCompletion {
-        lane,
-        sequence,
-        next: None,
-    }
+    InboundTaskCompletion { lane, sequence }
 }
 
 /// Dispatch `payload`, delivered by `introducer`, then hand its application data, if any, to the

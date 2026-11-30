@@ -133,6 +133,7 @@ fn test_generated_link_frame_decode_boundary_inputs_keep_the_receiver_bounded() 
             // The receiving end acts on no control frame: leases and disclaimers are the
             // sending end's.
             Ok(LinkFrame::Control(LinkControl::Known { .. } | LinkControl::Unknown(_)))
+            | Ok(LinkFrame::Fragment(_))
             | Err(_) => {}
         }
         assert!(receiver.leased_len() <= LESSOR_TABLE_CAPACITY);
@@ -365,19 +366,24 @@ impl DecodeBoundaryGenerator {
         }
     }
 
-    fn total(&mut self) -> usize {
+    fn total(&mut self) -> u32 {
         match self.usize(5) {
             0 => 0,
-            1 => usize::MAX,
-            _ => self.usize(32).saturating_add(1),
+            1 => u32::MAX,
+            _ => u32::try_from(self.usize(32).saturating_add(1)).unwrap_or(u32::MAX),
         }
     }
 
-    fn position(&mut self, total: usize) -> usize {
+    fn position(&mut self, total: u32) -> u32 {
         match self.usize(4) {
             0 => total,
-            1 => usize::MAX,
-            _ => self.usize(total.saturating_add(4)),
+            1 => u32::MAX,
+            _ => {
+                let bound = usize::try_from(total)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(4);
+                u32::try_from(self.usize(bound)).unwrap_or(u32::MAX)
+            }
         }
     }
 

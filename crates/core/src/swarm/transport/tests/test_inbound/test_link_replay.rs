@@ -15,7 +15,6 @@ use std::sync::Arc;
 use super::super::pending_peer_with_key;
 use super::super::relayed_payload;
 use super::super::PendingPeer;
-use super::local_wire;
 use crate::chunk::Chunk;
 use crate::delegation::DelegateeKey;
 use crate::error::Error;
@@ -213,13 +212,12 @@ async fn test_a_reassembled_link_local_transaction_writes_nothing() -> Result<()
     let [local, neighbour] = fixed_secret_keys::<2>()?;
     let harness = Harness::new(&local)?;
     let neighbour = harness.link(&neighbour).await?;
-    let local = harness.swarm.did();
     let original =
         neighbour.custom_payload(&harness.transport, &[LINK_PREFIX, &[7; 512]].concat())?;
     let chunks: Vec<Chunk> = Chunk::stream(original.to_wire()?, 64).collect();
     assert!(chunks.len() > 1);
     for chunk in chunks {
-        let frame = local_wire(Message::Chunk(chunk), &neighbour.session, local)?;
+        let frame = chunk.to_wire()?;
         harness.deliver(&neighbour, &frame).await?;
     }
     assert_eq!(harness.records().await?, 0);

@@ -7,20 +7,21 @@
 //!   tag          = 0 Payload                      protocol uncompressed payload
 //!                | 1 LinkControl                  protocol unsigned link-control (session lease)
 //!                | 2 CompressedPayload            protocol LZ4-compressed payload
-//!                | 3 CreditSignal                 transport-only lane credit signal
-//!                | 4 RawCustom                    opaque custom bytes without a protocol header
+//!                | 3 Fragment                     protocol sub-signature payload fragment
+//!                | 4 CreditSignal                 transport-only lane credit signal
+//!                | 5 RawCustom                    opaque custom bytes without a protocol header
 //! ```
 //!
 //! // Basis: LinkFrameWire (MAGIC ‖ WIRE_VERSION ‖ FrameTag ‖ body)
 //! // Span: Covers every frame exchanged over a transport lane or out-of-band handshake.
 //! // Minimality: Replaces nested `TransportMessage` + `FrameHeader` wrappers with a single 9-byte
-//! //   header; canonical protocol frames (`tag in 0..=2`) pass through transport send/receive with
+//! //   header; canonical protocol frames (`tag in 0..=3`) pass through transport send/receive with
 //! //   zero extra bytes and zero buffer copies.
-//! // Tightness: `CreditSignal` (`tag = 3`) is private to the transport credit pump, while arbitrary
-//! //   non-protocol bytes passed to `encode_custom_frame` are wrapped under `RawCustom` (`tag = 4`),
+//! // Tightness: `CreditSignal` (`tag = 4`) is private to the transport credit pump, while arbitrary
+//! //   non-protocol bytes passed to `encode_custom_frame` are wrapped under `RawCustom` (`tag = 5`),
 //! //   making `CreditSignal` unforgeable through public send APIs (`Law (only the pump signals)`).
 //! // Law: For all `p: Bytes`, `decode_wire(encode_custom_frame(p)) == Admitted(p)`, and for every
-//! //   canonical protocol frame `f` (`tag in 0..=2`), `encode_custom_frame(f) == f` (zero-copy).
+//! //   canonical protocol frame `f` (`tag in 0..=3`), `encode_custom_frame(f) == f` (zero-copy).
 
 use std::fmt;
 
@@ -47,7 +48,7 @@ const WIRE_VERSION_LEN: usize = 2;
 /// Total byte length of the fixed frame header (`FRAME_MAGIC` + `WIRE_VERSION` + `tag`).
 pub const FRAME_HEADER_LEN: usize = FRAME_MAGIC.len() + WIRE_VERSION_LEN + 1;
 
-/// Protocol-layer frame kind carried in byte 8 of a canonical Rings frame (`0..=2`).
+/// Protocol-layer frame kind carried in byte 8 of a canonical Rings frame (`0..=3`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameKind {
     /// Uncompressed protocol message payload (`0`).
@@ -56,6 +57,8 @@ pub enum FrameKind {
     LinkControl = 1,
     /// LZ4-block-compressed protocol message payload (`2`).
     CompressedPayload = 2,
+    /// Sub-signature link fragment of an oversized protocol payload (`3`).
+    Fragment = 3,
 }
 
 impl FrameKind {
@@ -65,28 +68,30 @@ impl FrameKind {
             Self::Payload => 0,
             Self::LinkControl => 1,
             Self::CompressedPayload => 2,
+            Self::Fragment => 3,
         }
     }
 
-    /// Decode a protocol [`FrameKind`] from its wire discriminant byte (`0..=2`).
+    /// Decode a protocol [`FrameKind`] from its wire discriminant byte (`0..=3`).
     pub const fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             0 => Some(Self::Payload),
             1 => Some(Self::LinkControl),
             2 => Some(Self::CompressedPayload),
+            3 => Some(Self::Fragment),
             _ => None,
         }
     }
 }
 
-/// Complete set of wire frame tags recognized by the transport layer (`0..=4`).
+/// Complete set of wire frame tags recognized by the transport layer (`0..=5`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WireFrameTag {
-    /// Canonical protocol frame (`0..=2`), carried through transport with zero re-wrapping.
+    /// Canonical protocol frame (`0..=3`), carried through transport with zero re-wrapping.
     Protocol(FrameKind),
-    /// Transport-private lane credit control frame (`3`).
+    /// Transport-private lane credit control frame (`4`).
     CreditSignal,
-    /// Raw caller payload (`4`) for standalone transport sends not carrying a protocol header.
+    /// Raw caller payload (`5`) for standalone transport sends not carrying a protocol header.
     RawCustom,
 }
 
@@ -95,8 +100,8 @@ impl WireFrameTag {
     pub(crate) const fn byte(self) -> u8 {
         match self {
             Self::Protocol(kind) => kind.byte(),
-            Self::CreditSignal => 3,
-            Self::RawCustom => 4,
+            Self::CreditSignal => 4,
+            Self::RawCustom => 5,
         }
     }
 
@@ -106,8 +111,9 @@ impl WireFrameTag {
             0 => Some(Self::Protocol(FrameKind::Payload)),
             1 => Some(Self::Protocol(FrameKind::LinkControl)),
             2 => Some(Self::Protocol(FrameKind::CompressedPayload)),
-            3 => Some(Self::CreditSignal),
-            4 => Some(Self::RawCustom),
+            3 => Some(Self::Protocol(FrameKind::Fragment)),
+            4 => Some(Self::CreditSignal),
+            5 => Some(Self::RawCustom),
             _ => None,
         }
     }

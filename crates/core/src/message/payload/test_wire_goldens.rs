@@ -86,7 +86,7 @@ use crate::simulation::SimulationRuntimeGuard;
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
     7,
-    "b74cdb201d3e4a8ba1c92b57af52e480109df7d8fe25c392e3661e0b01fe69bc",
+    "b9842fff0221bc0289dcf367583c14d07052d9b6596e1fba0fe9026e0da0910a",
 );
 
 /// The overlay every golden is signed in.
@@ -208,6 +208,24 @@ fn link_control_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
         .collect())
 }
 
+/// One [`crate::chunk::Chunk`] fragment frame (`FrameKind::Fragment`), pinning the sub-signature
+/// link fragmentation layout.
+fn fragment_goldens() -> Result<Vec<Golden>> {
+    let chunk = crate::chunk::Chunk {
+        chunk: [0, 2],
+        data: bytes::Bytes::from_static(b"rings fragment golden"),
+        meta: crate::chunk::ChunkMeta {
+            id: uuid::Uuid::from_u128(0x1368),
+            ts_ms: u64::try_from(GOLDEN_EPOCH_MS).unwrap_or(u64::MAX),
+            ttl_ms: 60_000,
+        },
+    };
+    Ok(vec![(
+        "fragment/chunk".to_owned(),
+        chunk.to_wire()?.to_vec(),
+    )])
+}
+
 /// The transcript of every signing domain tag the workspace declares.
 fn transcript_goldens() -> Result<Vec<Golden>> {
     let mut labels = domain_tag_labels()?;
@@ -304,6 +322,7 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
     trace!(
         WirePayload<'_>,
         LinkControl,
+        crate::chunk::Chunk,
         Message,
         ProbeCompletion,
         super::DelegationRef<'_>,
@@ -349,6 +368,7 @@ fn goldens() -> Result<Vec<Golden>> {
         message_goldens(&session)?,
         signaling_goldens(&session)?,
         link_control_goldens(&session)?,
+        fragment_goldens()?,
         transcript_goldens()?,
         handshake_goldens(&session)?,
     ]

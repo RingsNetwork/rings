@@ -321,31 +321,31 @@ async fn test_closing_inbound_mailbox_cancels_waiting_application_delivery() -> 
     Ok(())
 }
 
-/// One full peer budget of application frames from each of the peers that together fill the
-/// application capacity of `local`'s inbound mailbox, as `(cid, frames)`.
+/// Peers and application frames that together fill the exact application capacity of `local`'s
+/// inbound mailbox without exceeding any single peer's per-peer budget, as `(cid, frames)`.
 fn saturating_application_inputs(local: Did) -> Result<Vec<(String, Vec<bytes::Bytes>)>> {
-    let peer_count = inbound_application_capacity_for_test() / inbound_peer_capacity_for_test();
-    assert_eq!(
-        peer_count * inbound_peer_capacity_for_test(),
-        inbound_application_capacity_for_test()
-    );
-    (0..peer_count)
-        .map(|_| {
-            let key = SecretKey::random();
-            let peer: Did = key.address().into();
-            let session = DelegateeKey::new_with_seckey(&key)?;
-            let frames = (0..inbound_peer_capacity_for_test())
-                .map(|_| {
-                    local_wire(
-                        Message::custom(b"bounded-inbound-mailbox")?,
-                        &session,
-                        local,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok((peer.to_string(), frames))
-        })
-        .collect()
+    let total = inbound_application_capacity_for_test();
+    let per_peer = inbound_peer_capacity_for_test();
+    let mut remaining = total;
+    let mut inputs = Vec::new();
+    while remaining > 0 {
+        let count = remaining.min(per_peer);
+        remaining -= count;
+        let key = SecretKey::random();
+        let peer: Did = key.address().into();
+        let session = DelegateeKey::new_with_seckey(&key)?;
+        let frames = (0..count)
+            .map(|_| {
+                local_wire(
+                    Message::custom(b"bounded-inbound-mailbox")?,
+                    &session,
+                    local,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        inputs.push((peer.to_string(), frames));
+    }
+    Ok(inputs)
 }
 
 /// A storage frame placing one live entry at each of `positions` on `local`.
@@ -379,8 +379,8 @@ fn noop_control_message(did: Did) -> Message {
 async fn deliver_leading_chunks(
     callback: &SwarmTransportCallback,
     (cid, carrier): (&str, Option<ChannelLane>),
-    session: &DelegateeKey,
-    local: Did,
+    _session: &DelegateeKey,
+    _local: Did,
     wire: Bytes,
 ) -> Result<(Bytes, usize)> {
     let mut chunks: Vec<Chunk> = Chunk::stream(wire, 32).collect();
@@ -389,15 +389,11 @@ async fn deliver_leading_chunks(
     assert!(!chunks.is_empty(), "the message spans several chunks");
     for chunk in chunks {
         callback
-            .on_carried_message_for_test(
-                cid,
-                &local_wire(Message::Chunk(chunk), session, local)?,
-                carrier,
-            )
+            .on_carried_message_for_test(cid, &chunk.to_wire()?, carrier)
             .await
             .map_err(|error| Error::InvalidMessage(error.to_string()))?;
     }
-    Ok((local_wire(Message::Chunk(last), session, local)?, count))
+    Ok((last.to_wire()?, count))
 }
 
 /// Deliver `message`, signed by `session` and addressed to `local`, as chunks of 32 bytes on

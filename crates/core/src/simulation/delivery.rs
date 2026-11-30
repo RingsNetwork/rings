@@ -208,6 +208,9 @@ pub(super) fn inspect_message(
     })?;
     let payload = match frame {
         LinkFrame::Control(_) => return Ok((ScheduledDeliveryClass::LinkControl, None)),
+        LinkFrame::Fragment(chunk) => {
+            return Ok((ScheduledDeliveryClass::Reassembly, Some(chunk.meta.id)));
+        }
         LinkFrame::Payload(payload) => payload,
     };
     let transaction_id = Some(payload.transaction_id());
@@ -217,9 +220,6 @@ pub(super) fn inspect_message(
             reason: error.to_string(),
         }
     })?;
-    if kind.is_chunk() {
-        return Ok((ScheduledDeliveryClass::Reassembly, transaction_id));
-    }
     let class = match kind.class() {
         MessageCategory::DhtControl => ScheduledDeliveryClass::Control,
         MessageCategory::Storage => ScheduledDeliveryClass::Storage,

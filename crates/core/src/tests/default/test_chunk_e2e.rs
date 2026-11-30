@@ -718,14 +718,6 @@ async fn test_dht_control_frame_runs_while_storage_transfer_waits_for_delivery()
         1,
         "detached storage send should admit exactly its first frame"
     );
-    let first = node2
-        .listen_once()
-        .await
-        .ok_or_else(|| crate::error::Error::InvalidMessage("expected storage chunk".to_string()))?;
-    assert!(
-        matches!(first.transaction.data::<Message>()?, Message::Chunk(_)),
-        "the first delivered frame should be the storage chunk envelope"
-    );
 
     node1
         .swarm

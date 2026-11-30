@@ -170,11 +170,9 @@ struct FramedOutboundTransfer {
 
 /// Per-transfer parameters passed when framing a payload into an [`OutboundTransfer`].
 struct OutboundTransferProperties {
-    /// Logical transaction sequence number used when framing chunks.
-    logical_sequence: u64,
     /// Useful payload bytes credited on completion.
     useful_bytes: u64,
-    /// Completion policy (detached or tracked) for this transfer.
+    /// Completion policy (detached or tracked) governing this transfer.
     completion: OutboundCompletion,
     /// Caller stop token observed by every frame phase.
     stop: StopToken,
@@ -815,13 +813,11 @@ impl SwarmTransport {
             framing = ?plan,
             "send payload start"
         );
-        let logical_sequence = payload.transaction.sequence;
         let framed = self.frame_outbound_transfer(
             OutboundTransferRoute::new(message_kind.class(), did, admitted.clone(), permit),
             payload,
             plan,
             OutboundTransferProperties {
-                logical_sequence,
                 useful_bytes,
                 completion,
                 stop,
@@ -895,7 +891,6 @@ impl SwarmTransport {
         properties: OutboundTransferProperties,
     ) -> Result<FramedOutboundTransfer> {
         let OutboundTransferProperties {
-            logical_sequence,
             useful_bytes,
             completion,
             stop,
@@ -911,14 +906,16 @@ impl SwarmTransport {
                 detached_admission,
             ),
             Framing::Chunked { chunk_size } => {
-                let chunks: ChunkFrames = Box::new(Chunk::stream_at(
+                let tx_id = payload.transaction.tx_id;
+                let chunks: ChunkFrames = Box::new(Chunk::stream_with_id_at(
                     payload.to_wire()?,
                     chunk_size,
+                    tx_id,
                     self.now_ms(),
                 ));
                 OutboundTransfer::chunked(
                     route,
-                    ChunkedFrameSource::new(self.message_signer(), chunks, logical_sequence),
+                    ChunkedFrameSource::new(chunks),
                     useful_bytes,
                     completion,
                     stop,

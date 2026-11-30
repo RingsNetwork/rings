@@ -192,10 +192,6 @@ impl LogicalInbound {
         };
 
         macro_rules! dispatch_message_body {
-            (Chunk, $msg:expr) => {{
-                let _ = $msg;
-                Err(crate::error::Error::InboundActorInvariantViolation)
-            }};
             (ProbeOffer, $msg:expr) => {
                 self.message_handler.handle(&context, $msg.as_ref()).await
             };
@@ -408,9 +404,7 @@ impl LogicalInbound {
         payload: &MessagePayload,
         lane: crate::swarm::callback::InboundLane,
     ) -> crate::error::Result<RelayAdmission> {
-        let class = lane
-            .class()
-            .ok_or(crate::error::Error::InboundActorInvariantViolation)?;
+        let class = lane.class();
         self.transport
             .admit_relayed_transaction(&payload.transaction, OriginQuotaCharge::from(class))
             .await
@@ -428,9 +422,7 @@ impl LogicalInbound {
         charge: impl FnOnce(MessageCategory) -> OriginQuotaCharge,
     ) -> crate::error::Result<bool> {
         if self.terminates_locally(payload, message).await? {
-            let class = lane
-                .class()
-                .ok_or(crate::error::Error::InboundActorInvariantViolation)?;
+            let class = lane.class();
             self.transport
                 .admit_final_transaction(&payload.transaction, charge(class), introducer)
                 .await?;
@@ -481,9 +473,7 @@ impl LogicalInbound {
         if !self.terminates_locally(payload, message).await? {
             return Ok(false);
         }
-        let class = lane
-            .class()
-            .ok_or(crate::error::Error::InboundActorInvariantViolation)?;
+        let class = lane.class();
         let edge = arrival.edge_relation(payload);
         let introducer = arrival.introducer(self.transport.dht.edges());
         let charge = OriginQuotaCharge::select(class, edge, || self.delegates_admission(message));
