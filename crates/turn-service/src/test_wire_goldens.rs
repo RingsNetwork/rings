@@ -33,8 +33,8 @@ use crate::TURN_TICKET_INVOKE_BACKEND;
 use crate::TURN_TICKET_INVOKE_SHAPE;
 
 const PINNED: (u16, &str) = (
-    6,
-    "6a86b00cd6771cdf4ff2a4f0afc311bb3e82f426aeeae853029d76849d5d6b3f",
+    7,
+    "4ff56b4da3ca4203f26eeda2432ebc02277239f96065d03c08769f7e86ed1085",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -70,7 +70,7 @@ impl GoldenActor {
         let delegatee_did = Did::from(delegatee_secret_key.address());
         let delegator = Account::Secp256k1(did);
         let ttl_ms = DEFAULT_DELEGATION_TTL_MS;
-        let ts_ms = GOLDEN_EPOCH_MS;
+        let ts_ms = u64::try_from(GOLDEN_EPOCH_MS).unwrap();
         let proof =
             format!("rings-delegation-v1\nsecp256k1\n{did}\n{delegatee_did}\n{ts_ms}\n{ttl_ms}");
         let delegator_signature = account_key.sign(&proof).unwrap().to_vec();
@@ -121,7 +121,7 @@ fn turn_service_wire_goldens_match_pinned_version() {
         turn_url: "turn://turn.rings.rs:3478".to_string(),
         server_pubkey,
         fresh_for_ms: 90_000,
-        expires_at_ms: GOLDEN_EPOCH_MS + 90_000,
+        expires_at_ms: u64::try_from(GOLDEN_EPOCH_MS + 90_000).unwrap(),
     };
     let signing_data = body.body_signing_data().unwrap();
     let signature = alice
@@ -151,7 +151,7 @@ fn turn_service_wire_goldens_match_pinned_version() {
     let signed_ticket = SignedTurnSessionTicket::issue(
         [0x77; 16],
         ephemeral_pk,
-        GOLDEN_EPOCH_MS + 60_000,
+        u64::try_from(GOLDEN_EPOCH_MS + 60_000).unwrap(),
         &server_key,
     )
     .unwrap();

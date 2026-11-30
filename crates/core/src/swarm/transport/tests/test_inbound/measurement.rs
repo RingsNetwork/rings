@@ -71,8 +71,9 @@ impl BufferedPartial {
             ttl_ms: 100,
             ..Default::default()
         };
-        self.set_clock(meta.ts_ms);
-        let expiry = meta.ts_ms.saturating_add(u128::from(meta.ttl_ms));
+        let ts_ms = u128::from(meta.ts_ms);
+        self.set_clock(ts_ms);
+        let expiry = ts_ms.saturating_add(u128::from(meta.ttl_ms));
         let frame = local_wire(
             Message::Chunk(Chunk {
                 chunk: [0, 2],

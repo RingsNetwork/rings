@@ -93,7 +93,7 @@ async fn test_a_descriptor_signed_for_another_did_does_not_speak_for_the_owner()
             ports: vec![MAIL_PORT],
             txt: vec![],
             fresh_for_ms: 90_000,
-            expires_at_ms: now_ms + 90_000,
+            expires_at_ms: u64::try_from(now_ms + 90_000).unwrap(),
         },
         MessageSigner::new(&impostor_key, network_id),
     )
@@ -135,7 +135,7 @@ fn test_an_expired_descriptor_announces_nothing() {
             ports: vec![MAIL_PORT],
             txt: vec![],
             fresh_for_ms: 90_000,
-            expires_at_ms: now_ms - 110_000,
+            expires_at_ms: u64::try_from(now_ms - 110_000).unwrap(),
         },
         MessageSigner::new(&key, 0),
     )

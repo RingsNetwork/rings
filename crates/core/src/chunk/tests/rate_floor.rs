@@ -33,7 +33,7 @@ fn floor_limits() -> ReassemblyLimits {
 fn four_chunks(now: u128) -> Vec<Chunk> {
     let mut chunks = chunks_of(&Bytes::from(vec![7_u8; 4 * CHUNK]), CHUNK);
     for chunk in chunks.iter_mut() {
-        chunk.meta.ts_ms = now;
+        chunk.meta.ts_ms = u64::try_from(now).unwrap();
     }
     assert_eq!(chunks.len(), 4);
     chunks

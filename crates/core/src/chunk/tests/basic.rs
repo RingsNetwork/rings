@@ -414,7 +414,7 @@ fn test_expired_single_chunk_is_not_delivered() {
         data: Bytes::from_static(b"x"),
         meta: ChunkMeta {
             id: Uuid::new_v4(),
-            ts_ms: now.saturating_sub(1000),
+            ts_ms: u64::try_from(now.saturating_sub(1000)).unwrap(),
             ttl_ms: 100, // expired 900ms ago
         },
     };
@@ -492,7 +492,10 @@ fn test_the_first_chunk_charge_is_held_and_handed_on_with_its_message() {
     let expiring = chunks_of(&"helloworld".repeat(8).into(), 32);
     r.handle_charged_at(expiring[0].clone(), charge(), (now, |_| 0), true, None);
     assert_eq!(dropped(), 3);
-    assert_eq!(r.remove_expired_at(expiring[0].meta.ts_ms + ttl_ms), 1);
+    assert_eq!(
+        r.remove_expired_at(u128::from(expiring[0].meta.ts_ms) + ttl_ms),
+        1
+    );
     assert_eq!(dropped(), 4, "an expired message drops its charge");
 }
 
@@ -532,7 +535,7 @@ fn test_future_timestamp_is_dropped() {
         data: Bytes::from_static(b"x"),
         meta: ChunkMeta {
             id: Uuid::new_v4(),
-            ts_ms: get_epoch_ms() + 10 * TS_OFFSET_TOLERANCE_MS,
+            ts_ms: u64::try_from(get_epoch_ms() + 10 * TS_OFFSET_TOLERANCE_MS).unwrap(),
             ttl_ms: DEFAULT_TTL_MS,
         },
     });

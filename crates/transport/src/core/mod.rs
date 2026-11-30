@@ -12,6 +12,7 @@ pub mod admission;
 pub mod callback;
 pub mod credit;
 pub mod drop_guard;
+pub mod frame;
 pub mod pool;
 pub mod transport;
 

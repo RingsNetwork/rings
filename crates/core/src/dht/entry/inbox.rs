@@ -162,7 +162,7 @@ impl HeldMessage {
 
     /// The instant the holder received the payload.
     pub(crate) const fn held_at_ms(&self) -> u128 {
-        self.holder.ts_ms
+        self.holder.ts_ms as u128
     }
 
     /// The element witness (see the module documentation).

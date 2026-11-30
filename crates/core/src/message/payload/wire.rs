@@ -231,8 +231,8 @@ pub(crate) struct WireVerification<'a> {
     delegation: DelegationRef<'a>,
     /// The proof's lifetime stamp, in the clear whether or not the slot is resolved.
     ttl_ms: u64,
-    /// The proof's creation stamp.
-    ts_ms: u128,
+    /// The proof's creation stamp in Unix epoch milliseconds.
+    ts_ms: u64,
     /// The delegatee signature.
     sig: Cow<'a, [u8]>,
 }
@@ -252,8 +252,8 @@ pub(crate) enum WireHopVerification<'a> {
     SameDelegation {
         /// The hop proof's lifetime stamp.
         ttl_ms: u64,
-        /// The hop proof's creation stamp.
-        ts_ms: u128,
+        /// The hop proof's creation stamp in Unix epoch milliseconds.
+        ts_ms: u64,
         /// The hop's `PAYLOAD_DOMAIN_TAG` delegatee signature.
         sig: Cow<'a, [u8]>,
     },
@@ -583,8 +583,9 @@ pub(crate) enum LinkControl {
     Known {
         /// The session leased.
         digest: DelegationDigest,
-        /// What is left of the lease when the end that sent this frame granted or renewed it.
-        remaining_ms: u128,
+        /// What is left of the lease in milliseconds when the end that sent this frame granted or
+        /// renewed it.
+        remaining_ms: u64,
     },
     /// "A frame of yours referenced this digest and I do not hold it: the frame was dropped;
     /// send the session inline."

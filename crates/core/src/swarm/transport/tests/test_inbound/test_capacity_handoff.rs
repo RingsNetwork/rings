@@ -73,9 +73,8 @@ async fn test_raw_transport_lease_is_held_until_core_capacity_admission() -> Res
     let transport = default_transport()?;
     let peer = unbound_peer(&transport, &SecretKey::random())?;
     let payload = peer.custom_message_wire(&transport, b"transport-capacity-handoff")?;
-    let raw = bytes::Bytes::from(
-        custom_frame_wire(payload).map_err(|error| Error::InvalidMessage(error.to_string()))?,
-    );
+    let raw =
+        custom_frame_wire(payload).map_err(|error| Error::InvalidMessage(error.to_string()))?;
     let (application, lane_hold) =
         ApplicationRecorder::attach_holding_application_lane(&transport)?;
     let core_callback = Arc::clone(&peer.callback);

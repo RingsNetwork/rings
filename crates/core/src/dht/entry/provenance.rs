@@ -902,7 +902,8 @@ impl Entry {
         let mut verified_batches: Vec<(Did, DataMutationClaim, MessageVerification)> = Vec::new();
         for item in &self.crdt.proofs {
             let proof = &item.proof;
-            if proof.ts_ms > max_ts || item.claim.version.logical_time_ms > max_ts {
+            let proof_ts = u128::from(proof.ts_ms);
+            if proof_ts > max_ts || item.claim.version.logical_time_ms > max_ts {
                 return Err(Error::EntryVersionAheadOfClock);
             }
             let actor = item.key.actor();
@@ -912,7 +913,7 @@ impl Entry {
                 .any(|(a, c, p)| *a == actor && *c == item.claim && p == proof);
             if !already_verified {
                 let data = rings_codec::serialize(&item.claim).map_err(Error::CodecSerialize)?;
-                if !proof.verify_live_at(domain, &data, proof.ts_ms)
+                if !proof.verify_live_at(domain, &data, proof_ts)
                     || proof.delegation.delegator_did() != actor
                 {
                     return Err(Error::DataEntryWriteUnauthorized);

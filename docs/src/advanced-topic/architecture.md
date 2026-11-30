@@ -19,7 +19,7 @@ Peer connectivity is decoupled from `rings-core` behind `TransportInterface`,
 on native, `RTCPeerConnection` in browsers) with STUN, UDP/TCP TURN (the built-in `turn_tcp` TURN-over-TCP/TLS bridge over TCP/TLS
 for UDP-blocked networks), and a generalized `0`–`8` step binary `HandshakeStep` exchange. Every
 link multiplexes four ordered, credit-flow-controlled channels, and wire frames use Postcard
-(`rings-codec`, `WIRE_VERSION = 6`) with bounded static-dictionary LZ4 compression for DHT control
+(`rings-codec`, `WIRE_VERSION = 7`) with bounded static-dictionary LZ4 compression for DHT control
 and storage payloads. See [Transport Abstraction](transport.md) and
 [Wire Protocol & LZ4 Compression](wire-protocol.md).
 

@@ -137,7 +137,7 @@ fn sent(
 fn lease_of(session: &DelegateeKey, remaining_ms: u128) -> Result<Confirmation> {
     Ok(Confirmation {
         digest: session.delegation().digest()?,
-        remaining_ms,
+        remaining_ms: u64::try_from(remaining_ms).unwrap_or(u64::MAX),
     })
 }
 
@@ -811,7 +811,7 @@ fn walk(seed: u64, offset_ms: i128) -> Result<usize> {
                         late_resolved += usize::from(referenced && !within_bound);
                         let leases = admit(&mut receiver, *resolved, receiver_ms)?;
                         for lease in &leases {
-                            let end_ms = receiver_ms + lease.remaining_ms;
+                            let end_ms = receiver_ms + u128::from(lease.remaining_ms);
                             granted
                                 .entry(lease.digest)
                                 .and_modify(|held: &mut u128| *held = (*held).max(end_ms))

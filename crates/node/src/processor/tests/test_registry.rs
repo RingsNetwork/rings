@@ -199,7 +199,7 @@ async fn test_online_node_heartbeat_removes_nothing_and_the_newest_lease_wins() 
     )
     .descriptor_at(&processor.registration_context(), LeaseTerms {
         fresh_for_ms: 90_000,
-        expires_at_ms: now_ms.saturating_sub(15_000) + 90_000,
+        expires_at_ms: u64::try_from(now_ms.saturating_sub(15_000) + 90_000).unwrap(),
     })?;
     assert!(self_older.verify_signature(processor.swarm.network_id()));
     let other_descriptor = other.online_node_descriptor_at(now_ms)?;
@@ -277,7 +277,7 @@ async fn test_online_node_same_millisecond_overwrite_and_heartbeat_keeps_all_ele
     )
     .descriptor_at(&processor.registration_context(), LeaseTerms {
         fresh_for_ms: 90_000,
-        expires_at_ms: now_ms.saturating_sub(15_000) + 90_000,
+        expires_at_ms: u64::try_from(now_ms.saturating_sub(15_000) + 90_000).unwrap(),
     })?;
     assert!(self_older.verify_signature(processor.swarm.network_id()));
     let peer_descriptor = peer.online_node_descriptor_at(now_ms)?;
@@ -429,7 +429,7 @@ async fn test_registry_lease_renews_near_its_end_or_on_a_change() -> Result<()> 
 
     let [first] = publisher.publish_lease(&context, t0, sign).await?;
     assert!(first.verify_signature(processor.swarm.network_id()));
-    assert_eq!(first.expires_at_ms, t0 + lease);
+    assert_eq!(u128::from(first.expires_at_ms), t0 + lease);
     let [kept] = publisher
         .publish_lease(&context, t0 + lease - margin - 1, sign)
         .await?;
@@ -439,14 +439,14 @@ async fn test_registry_lease_renews_near_its_end_or_on_a_change() -> Result<()> 
         .publish_lease(&context, t0 + lease - margin, sign)
         .await?;
     assert!(renewed.verify_signature(processor.swarm.network_id()));
-    assert_eq!(renewed.expires_at_ms, t0 + 2 * lease - margin);
+    assert_eq!(u128::from(renewed.expires_at_ms), t0 + 2 * lease - margin);
 
     let next_epoch = OnionProcessEpoch::random();
     onion_relay.renew(next_epoch);
     let [changed] = publisher.publish_lease(&context, t0 + lease, sign).await?;
     assert!(changed.verify_signature(processor.swarm.network_id()));
     assert_eq!(changed.capabilities.onion_relay, Some(next_epoch));
-    assert_eq!(changed.expires_at_ms, t0 + 2 * lease);
+    assert_eq!(u128::from(changed.expires_at_ms), t0 + 2 * lease);
     Ok(())
 }
 
@@ -471,9 +471,9 @@ async fn test_online_node_lookup_filters_expired_descriptors_by_default() -> Res
             dht_virtual_nodes: expired_processor.swarm.dht_virtual_nodes(),
             capabilities: OnlineNodeCapabilities::default(),
             endpoint_hint: None,
-            started_at_ms: now_ms.saturating_sub(120_000),
+            started_at_ms: u64::try_from(now_ms.saturating_sub(120_000)).unwrap(),
             fresh_for_ms: 60_000,
-            expires_at_ms: now_ms.saturating_sub(30_000),
+            expires_at_ms: u64::try_from(now_ms.saturating_sub(30_000)).unwrap(),
             version: crate::util::build_version(),
         },
         MessageSigner::new(&expired_key, expired_processor.swarm.network_id()),
@@ -563,9 +563,9 @@ async fn test_online_node_lookup_filters_other_storage_redundancy_modes() -> Res
             dht_virtual_nodes: foreign.swarm.dht_virtual_nodes(),
             capabilities: OnlineNodeCapabilities::default(),
             endpoint_hint: None,
-            started_at_ms: now_ms,
+            started_at_ms: u64::try_from(now_ms).unwrap(),
             fresh_for_ms: 60_000,
-            expires_at_ms: now_ms.saturating_add(60_000),
+            expires_at_ms: u64::try_from(now_ms.saturating_add(60_000)).unwrap(),
             version: crate::util::build_version(),
         },
         MessageSigner::new(&foreign_key, foreign.swarm.network_id()),

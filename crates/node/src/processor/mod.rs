@@ -375,7 +375,7 @@ impl Processor {
             &self.registration_context(),
             crate::registration::LeaseTerms {
                 fresh_for_ms: 90_000,
-                expires_at_ms: now_ms + 90_000,
+                expires_at_ms: u64::try_from(now_ms + 90_000).unwrap_or(u64::MAX),
             },
         )
     }

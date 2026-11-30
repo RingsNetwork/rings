@@ -62,8 +62,8 @@ const fn delivery_horizon_ms(class: MessageCategory) -> u128 {
 /// Law (eviction is sound, Lemma 2): at any `t ≥ spent_at`, by a clock up to `σ` behind, the
 /// transaction can no longer be delivered, live or out of a relay inbox, so forgetting the
 /// stream reopens no replay of it.
-pub(crate) fn spent_at(class: MessageCategory, ts_ms: u128, ttl_ms: u64) -> u128 {
-    ts_ms
+pub(crate) fn spent_at(class: MessageCategory, ts_ms: u64, ttl_ms: u64) -> u128 {
+    u128::from(ts_ms)
         .saturating_add(u128::from(ttl_ms))
         .saturating_add(delivery_horizon_ms(class))
         .saturating_add(TS_OFFSET_TOLERANCE_MS)
@@ -144,7 +144,11 @@ impl Admission {
             charge: MessageCategory::Application.into(),
             byte_cost: 0,
             introducer: Principal::Local,
-            spent_at_ms: spent_at(key.class, now_ms, crate::consts::DEFAULT_TTL_MS),
+            spent_at_ms: spent_at(
+                key.class,
+                u64::try_from(now_ms).unwrap_or(u64::MAX),
+                crate::consts::DEFAULT_TTL_MS,
+            ),
         }
     }
 }

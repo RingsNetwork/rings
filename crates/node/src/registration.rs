@@ -361,7 +361,7 @@ pub struct LeaseTerms {
     /// Freshness window `T` in milliseconds.
     pub fresh_for_ms: u64,
     /// Lease end `ℓ` in milliseconds since Unix epoch.
-    pub expires_at_ms: u128,
+    pub expires_at_ms: u64,
 }
 
 /// The descriptors one registration publishes under a lease: one (`[D; 1]`) or one per service
@@ -495,7 +495,7 @@ impl<S: LeaseDescriptors> DhtRegistrationPublisher<S> {
                 Some(lease)
                     if lease.delegatee_public_key == delegatee_public_key
                         && now_ms.saturating_add(self.renewal_margin_ms)
-                            < lease.terms.expires_at_ms =>
+                            < u128::from(lease.terms.expires_at_ms) =>
                 {
                     let bodies = signing_data(descriptors_for(lease.terms)?.as_slice())?;
                     (bodies == lease.bodies).then(|| lease.clone())
@@ -508,13 +508,14 @@ impl<S: LeaseDescriptors> DhtRegistrationPublisher<S> {
                     let nominal_expires_at_ms = now_ms.saturating_add(registry_lease().as_millis());
                     let max_admissible_expires_at_ms = nominal_expires_at_ms
                         .saturating_add(rings_core::consts::TS_OFFSET_TOLERANCE_MS);
+                    let raw_expires_at_ms = nominal_expires_at_ms
+                        .max(held.as_ref().map_or(0, |previous| {
+                            u128::from(previous.terms.expires_at_ms).saturating_add(1)
+                        }))
+                        .min(max_admissible_expires_at_ms);
                     let terms = LeaseTerms {
                         fresh_for_ms: self.fresh_for_ms,
-                        expires_at_ms: nominal_expires_at_ms
-                            .max(held.as_ref().map_or(0, |previous| {
-                                previous.terms.expires_at_ms.saturating_add(1)
-                            }))
-                            .min(max_admissible_expires_at_ms),
+                        expires_at_ms: u64::try_from(raw_expires_at_ms).unwrap_or(u64::MAX),
                     };
                     let descriptors = descriptors_for(terms)?;
                     let lease = HeldLease {
@@ -577,7 +578,7 @@ pub struct OnlineNodeRegistration {
     /// Clock used to timestamp descriptor publication and lease evaluation.
     clock: SharedClock,
     /// Process start timestamp in Unix epoch milliseconds.
-    started_at_ms: u128,
+    started_at_ms: u64,
     /// Optional external endpoint hint advertised in the descriptor.
     endpoint_hint: Option<String>,
     /// The process epoch this node registers `relay` at, if it relays (#834 D2): read at every
@@ -615,7 +616,7 @@ impl OnlineNodeRegistration {
         onion_relay: Option<OnionProcessEpochCell>,
         clock: SharedClock,
     ) -> Self {
-        let started_at_ms = clock.now_ms();
+        let started_at_ms = u64::try_from(clock.now_ms()).unwrap_or(u64::MAX);
         Self {
             heartbeat_interval,
             node_type,

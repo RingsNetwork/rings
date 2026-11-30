@@ -31,10 +31,10 @@ use crate::core::transport::ConnectionInterface;
 use crate::core::transport::ConnectionStateSnapshot;
 use crate::core::transport::HandshakeStep;
 use crate::core::transport::IrrevocableSendGuard;
+use crate::core::transport::OutboundWireFrame;
 use crate::core::transport::SendPermit;
 use crate::core::transport::TransportConnectionState;
 use crate::core::transport::TransportInterface;
-use crate::core::transport::TransportMessage;
 use crate::delivery::DeliveryFuture;
 use crate::error::Error;
 use crate::error::Result;
@@ -696,7 +696,7 @@ impl FrameSink for DummyConnection {
     /// purpose), so the lane needs no channel of its own here.
     async fn send_frame(
         &self,
-        frame: TransportMessage,
+        frame: OutboundWireFrame,
         lane: ChannelLane,
         permit: SendPermit,
     ) -> Result<DeliveryFuture> {
@@ -716,11 +716,11 @@ impl FrameSink for DummyConnection {
             send_gate.notified().await;
             set_parked(&SEND_MESSAGE_GATE_PARKED, false);
         }
-        let count = match frame {
-            TransportMessage::Custom(_) => FrameCount::Payload(Arc::clone(&self.dispatched)),
-            TransportMessage::Signal(_) => FrameCount::Credit,
+        let count = match &frame {
+            OutboundWireFrame::Custom(_) => FrameCount::Payload(Arc::clone(&self.dispatched)),
+            OutboundWireFrame::Signal(_) => FrameCount::Credit,
         };
-        let data = rings_codec::serialize(&frame).map(Bytes::from)?;
+        let data = frame.into_wire_bytes();
         if !permit.allows() {
             return Err(Error::SendPermitRevoked);
         }

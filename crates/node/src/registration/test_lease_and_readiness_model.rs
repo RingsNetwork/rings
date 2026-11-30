@@ -744,13 +744,14 @@ fn test_signed_mail_and_dns_descriptors_refine_lease_freshness_predicates() {
             base_ms,
         ),
     ] {
+        let expires_u64 = u64::try_from(expires_at_ms).unwrap();
         let mail = MailDescriptor::new_signed(
             MailDescriptorBody {
                 did,
                 public_key: pubkey.clone(),
                 network_id: NET_ID,
                 fresh_for_ms,
-                expires_at_ms,
+                expires_at_ms: expires_u64,
             },
             signer,
         )
@@ -768,7 +769,7 @@ fn test_signed_mail_and_dns_descriptors_refine_lease_freshness_predicates() {
                 }],
                 txt: Vec::new(),
                 fresh_for_ms,
-                expires_at_ms,
+                expires_at_ms: expires_u64,
             },
             signer,
         )
@@ -808,7 +809,7 @@ fn test_signed_mail_and_dns_descriptors_refine_lease_freshness_predicates() {
             ports: Vec::new(),
             txt: Vec::new(),
             fresh_for_ms: FRESH_FOR_MS,
-            expires_at_ms: base_ms + 3 * TICK_MS,
+            expires_at_ms: u64::try_from(base_ms + 3 * TICK_MS).unwrap(),
         },
         signer,
     )
@@ -826,7 +827,7 @@ fn test_signed_mail_and_dns_descriptors_refine_lease_freshness_predicates() {
             }],
             txt: Vec::new(),
             fresh_for_ms: FRESH_FOR_MS,
-            expires_at_ms: base_ms + 6 * TICK_MS,
+            expires_at_ms: u64::try_from(base_ms + 6 * TICK_MS).unwrap(),
         },
         signer,
     )

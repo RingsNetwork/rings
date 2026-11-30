@@ -23,12 +23,12 @@ use crate::callback::InnerTransportCallback;
 use crate::callback::NodeFramePool;
 use crate::core::callback::TransportCallback;
 use crate::core::credit::LANE_CREDIT_WINDOW;
+use crate::core::frame::encode_custom_frame;
 use crate::core::pool::ChannelLane;
 use crate::core::transport::ConnectionInterface;
 use crate::core::transport::IrrevocableSendGuard;
 use crate::core::transport::SendPermit;
 use crate::core::transport::TransportConnectionState;
-use crate::core::transport::TransportMessage;
 use crate::core::transport::MAX_CHANNEL_MESSAGE_SIZE;
 use crate::error::Error;
 use crate::notifier::Notifier;
@@ -130,8 +130,7 @@ impl ConnectedReceiver {
             Notifier::default(),
             NodeFramePool::new(),
         );
-        let data = rings_codec::serialize(&TransportMessage::Custom(Bytes::from_static(&[1])))
-            .map(Bytes::from)
+        let data = encode_custom_frame(Bytes::from_static(&[1]))
             .expect("dummy transport frame must serialize");
         Self {
             remote: Arc::new(DummyConnection::new(callback, Arc::default())),

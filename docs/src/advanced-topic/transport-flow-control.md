@@ -68,7 +68,7 @@ What a node holds of received frames is bounded hard, whatever the number of con
   credit carries DHT control alone. Measured over the test suite, one edge had at most 10
   priority frames outstanding under asynchronous delivery and 16 in the sync storms, so a
   smaller floor would make control wait; bursts above 16 wait for credit as they did before, while
-  compact `WIRE_VERSION = 6` framing and static-dictionary LZ4 compression pack DHT control frames
+  compact `WIRE_VERSION = 7` framing and static-dictionary LZ4 compression pack DHT control frames
   well within `MIN_MAX_MESSAGE_SIZE` without ever competing for data-lane pool credits.
 
 Received frames and the mailbox are separate memories: a frame counts here until it is handed to

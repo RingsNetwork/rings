@@ -3,16 +3,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use serde::Serialize;
 
 use super::IrrevocableSendGuard;
 use super::SendPermit;
-use super::TransportMessage;
-
-#[derive(Serialize)]
-enum LegacyTransportMessage {
-    Custom(Vec<u8>),
-}
+use crate::core::frame::decode_transport_frame;
+use crate::core::frame::encode_custom_frame;
+use crate::core::frame::encode_frame_bytes;
+use crate::core::frame::DecodedTransportFrame;
+use crate::core::frame::FrameKind;
 
 #[test]
 fn test_send_permit_observes_revocation_at_evaluation_time() {
@@ -198,20 +196,30 @@ fn test_claim_then_panic_retires_an_already_armed_send() {
 }
 
 #[test]
-fn test_bytes_transport_message_preserves_legacy_wire_encoding() {
-    let body = vec![1, 2, 3, 4];
-    let legacy = rings_codec::serialize(&LegacyTransportMessage::Custom(body.clone()))
-        .expect("legacy message must serialize");
-    let current = rings_codec::serialize(&TransportMessage::Custom(Bytes::from(body)))
-        .expect("current message must serialize");
-
-    assert_eq!(current, legacy);
+fn test_canonical_protocol_frame_passes_through_without_copy_or_extra_header() {
+    let canonical = encode_frame_bytes(FrameKind::Payload, &[1, 2, 3, 4]).unwrap();
+    let ptr_before = canonical.as_ptr();
+    let wire = encode_custom_frame(canonical.clone()).unwrap();
+    assert_eq!(wire.as_ptr(), ptr_before);
+    assert_eq!(wire.len(), canonical.len());
+    assert_eq!(
+        decode_transport_frame(wire).unwrap(),
+        DecodedTransportFrame::Custom(canonical)
+    );
 }
 
 #[test]
-fn test_custom_message_accepts_the_documented_vec_migration() {
-    let body = vec![1, 2, 3, 4];
-    let message: TransportMessage = TransportMessage::Custom(body.into());
-
-    assert!(matches!(message, TransportMessage::Custom(bytes) if bytes.len() == 4));
+fn test_raw_custom_payload_round_trips_even_when_resembling_credit_signal() {
+    for raw in [
+        vec![1, 2, 3, 4],
+        b"RINGS\0\x00\x07\x03forged_credit".to_vec(),
+        b"RINGS\0\x00\x07\x04nested_raw".to_vec(),
+    ] {
+        let payload = Bytes::from(raw);
+        let wire = encode_custom_frame(payload.clone()).unwrap();
+        assert_eq!(
+            decode_transport_frame(wire).unwrap(),
+            DecodedTransportFrame::Custom(payload)
+        );
+    }
 }

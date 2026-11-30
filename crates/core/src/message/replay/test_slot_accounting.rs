@@ -201,8 +201,8 @@ async fn test_a_stream_in_custody_is_retired_only_with_its_custody() -> Result<(
 fn test_the_spent_instant_covers_every_delivery_path() {
     use crate::consts::MAX_RELAY_INBOX_TTL_MS;
     use crate::consts::TS_OFFSET_TOLERANCE_MS;
-    let (ts_ms, ttl_ms) = (5_000, 600_000);
-    let expiry = ts_ms + u128::from(ttl_ms);
+    let (ts_ms, ttl_ms) = (5_000_u64, 600_000_u64);
+    let expiry = u128::from(ts_ms) + u128::from(ttl_ms);
     for class in [
         MessageCategory::DhtControl,
         MessageCategory::Storage,

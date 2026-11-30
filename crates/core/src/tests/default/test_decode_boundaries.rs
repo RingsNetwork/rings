@@ -154,7 +154,7 @@ fn generated_link_frame(
             let payload = generated_payload(generator)?;
             LinkControl::Known {
                 digest: payload.delegations().origin.digest().ok()?,
-                remaining_ms: LEASE_MS,
+                remaining_ms: u64::try_from(LEASE_MS).unwrap_or(u64::MAX),
             }
             .to_wire()
         }
@@ -359,7 +359,7 @@ impl DecodeBoundaryGenerator {
             data: Bytes::from(self.bytes(256)),
             meta: ChunkMeta {
                 id: Uuid::from_bytes(self.array_16()),
-                ts_ms: self.timestamp(now),
+                ts_ms: u64::try_from(self.timestamp(now)).unwrap_or(u64::MAX),
                 ttl_ms: self.ttl_ms(),
             },
         }

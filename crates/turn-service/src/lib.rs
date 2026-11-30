@@ -294,7 +294,7 @@ pub struct TurnServiceDescriptorBody {
     /// Freshness window `T` in milliseconds.
     pub fresh_for_ms: u64,
     /// Signed lease expiration `ℓ` in Unix epoch milliseconds.
-    pub expires_at_ms: u128,
+    pub expires_at_ms: u64,
 }
 
 /// Signed DHT lease descriptor advertising a TURN relay service on [`TURN_SERVICES_TOPIC`].
@@ -364,7 +364,7 @@ impl SignedDescriptor for TurnServiceDescriptor {
         self.heartbeat_at_ms
     }
 
-    fn descriptor_expires_at_ms(&self) -> u128 {
+    fn descriptor_expires_at_ms(&self) -> u64 {
         self.body.expires_at_ms
     }
 
@@ -995,7 +995,7 @@ fn verify_and_build_acquired_ticket(
             let ice_url = creds.apply_to_ice_server_url(&canonical_turn_url);
             Ok(AcquiredTurnTicket {
                 ice_url,
-                expires_at_ms: ticket.ticket.expires_at_ms,
+                expires_at_ms: u128::from(ticket.ticket.expires_at_ms),
                 turn_did: turn_descriptor.body.did,
                 turn_process_epoch: turn_descriptor.body.process_epoch,
                 server_pubkey,
@@ -2358,7 +2358,7 @@ mod tests {
         let signed_ticket = rings_turn::SignedTurnSessionTicket::issue(
             [7u8; 16],
             eph_key.pubkey(),
-            now_ms + 30_000,
+            u64::try_from(now_ms + 30_000).unwrap(),
             handler.server_key(),
         )
         .unwrap();
@@ -2416,7 +2416,7 @@ mod tests {
                 turn_url: "turn://evil-old.rings.rs:3478".to_string(),
                 server_pubkey: SecretKey::random().pubkey(),
                 fresh_for_ms: 60_000,
-                expires_at_ms: t0 + 60_000,
+                expires_at_ms: u64::try_from(t0 + 60_000).unwrap(),
             },
             MessageSigner::new(evil_delegatee.clone(), 1),
         )
@@ -2434,7 +2434,7 @@ mod tests {
                 turn_url: "turn://127.0.0.1:3478".to_string(),
                 server_pubkey: SecretKey::random().pubkey(),
                 fresh_for_ms: 90_000,
-                expires_at_ms: t0 + 90_000,
+                expires_at_ms: u64::try_from(t0 + 90_000).unwrap(),
             },
             MessageSigner::new(evil_delegatee, 1),
         )
@@ -2508,7 +2508,7 @@ mod tests {
                 turn_url: "turn://turn-a.rings.rs:3478".to_string(),
                 server_pubkey: server1_pk,
                 fresh_for_ms: 90_000,
-                expires_at_ms: t0 + 90_000,
+                expires_at_ms: u64::try_from(t0 + 90_000).unwrap(),
             },
             MessageSigner::new(&proc1_key, 1),
         )
@@ -2528,7 +2528,7 @@ mod tests {
                 turn_url: "turn://turn-b.rings.rs:3478".to_string(),
                 server_pubkey: server2_pk,
                 fresh_for_ms: 90_000,
-                expires_at_ms: t0 + 90_050,
+                expires_at_ms: u64::try_from(t0 + 90_050).unwrap(),
             },
             MessageSigner::new(&proc2_key, 1),
         )
@@ -2582,8 +2582,13 @@ mod tests {
         )
         .unwrap();
         let eph_pk = pending2.ephemeral_client_key.pubkey();
-        let ticket =
-            SignedTurnSessionTicket::issue([0x55; 16], eph_pk, t0 + 30_000, &fake_server1).unwrap();
+        let ticket = SignedTurnSessionTicket::issue(
+            [0x55; 16],
+            eph_pk,
+            u64::try_from(t0 + 30_000).unwrap(),
+            &fake_server1,
+        )
+        .unwrap();
         let out_frame = encode_turn_ticket_outcome(&TurnTicketOutcome::Issued {
             ticket,
             server_pubkey: fake_server1.pubkey(),

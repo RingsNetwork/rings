@@ -4,8 +4,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use rings_runtime::MaybeSendSync;
-use serde::Deserialize;
-use serde::Serialize;
 
 use super::ConnectionStateSnapshot;
 use super::LaneCreditView;
@@ -13,45 +11,43 @@ use super::SendPermit;
 use super::TransportConnectionState;
 use crate::connection_ref::ConnectionRef;
 use crate::core::callback::BoxedTransportCallback;
-use crate::core::credit::LaneSignal;
+use crate::core::frame::encode_custom_frame;
 use crate::core::pool::ChannelLane;
 use crate::delivery::DeliveryFuture;
 use crate::delivery::SendCreditWait;
 use crate::error::Error;
 
-/// Wrapper for framed messages carried on a transport lane.
+/// Pre-encoded wire frame handed to a transport backend's [`FrameSink`](crate::callback::link_send::FrameSink).
 ///
-/// Variant order is wire format: `Custom` keeps index 0, so a custom frame encodes identically.
-///
-/// Law (only the pump signals). The enum is private to the crate and the public send API
-/// takes a custom payload, so a `Signal` frame leaves this end only from its own pump: every
-/// limit the peer holds was advertised by this end's receive window, and every shrink and
-/// return was made by its credit algebra.
-#[derive(Deserialize, Serialize, Debug, Clone)]
-pub(crate) enum TransportMessage {
-    /// A custom message sent by an external invoker and handled by the
-    /// `on_admitted_message` callback.
+/// Law (only the pump signals): [`Self::Signal`] is crate-private and constructed exclusively by
+/// the credit pump via [`crate::core::frame::encode_credit_frame`], while [`Self::Custom`] carries
+/// bytes produced by [`encode_custom_frame`] (`tag in 0..=2` or `4`), so no public send path can
+/// ever emit a `CreditSignal` (`tag = 3`) frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum OutboundWireFrame {
+    /// A custom or canonical protocol frame (`tag in 0..=2` or `4`).
     Custom(Bytes),
-    /// A credit signal of the lane the frame travels on: a credit, a shrink or a return (see
-    /// [`crate::core::credit`]). The transport applies it on arrival; it is never dispatched to
-    /// the callback, never charged against credit itself, and idempotent per generation, so it
-    /// may be duplicated or reordered.
-    Signal(LaneSignal),
+    /// A credit signal frame (`tag = 3`) emitted by this end's WebRTC credit pump.
+    Signal(Bytes),
 }
 
-/// [`TransportMessage`] decoded without copying a custom payload.
-#[derive(Deserialize)]
-pub(crate) enum BorrowedTransportMessage<'a> {
-    /// See [`TransportMessage::Custom`].
-    Custom(#[serde(borrow)] &'a [u8]),
-    /// See [`TransportMessage::Signal`].
-    Signal(LaneSignal),
+impl OutboundWireFrame {
+    /// Consume this frame and return its final wire bytes without copying.
+    #[allow(dead_code)]
+    pub(crate) fn into_wire_bytes(self) -> Bytes {
+        match self {
+            Self::Custom(wire) | Self::Signal(wire) => wire,
+        }
+    }
 }
 
 /// The wire frame a send of the custom `payload` puts on a transport lane, for callers that
-/// size or replay frames. Credit frames have no public encoder: only the transport sends them.
-pub fn custom_frame_wire(payload: Bytes) -> rings_codec::Result<Vec<u8>> {
-    rings_codec::serialize(&TransportMessage::Custom(payload))
+/// size or replay frames. Canonical protocol frames (`tag in 0..=2`) return `payload` verbatim
+/// with zero allocation; raw payloads gain the 9-byte `RawCustom` header. Credit frames have no
+/// public encoder: only the transport sends them.
+pub fn custom_frame_wire(payload: Bytes) -> crate::error::Result<Bytes> {
+    encode_custom_frame(payload).ok_or(Error::SendByteCountOverflow)
 }
 
 /// Interop ceiling for a single transport frame, in bytes (`65536`).
@@ -67,17 +63,17 @@ pub const DEFAULT_MAX_HANDSHAKE_STEP_BYTES: usize = 4096;
 /// Maximum number of signaling steps permitted in a multi-step transport handshake (`8`).
 pub const MAX_HANDSHAKE_STEPS: u8 = 8;
 
-/// Smallest `max_message_size` a transport connection may expose (`6145` bytes, #1130 / #1291 / #1315).
+/// Smallest `max_message_size` a transport connection may expose (`6105` bytes, #1130 / #1291 / #1367).
 ///
 /// Every connection must fit the widest unchunked DHT control frame (`ConnectNodeSend` or
 /// `ConnectNodeReport`) whole without chunk fragmentation:
 /// - Variant tag (`1`) + `step_index` (`1`) + `final_step` (`1`) + `session_id: Some([u8; 16])`
 ///   (`17`) + `handshake` length varint (`2`) + `DEFAULT_MAX_HANDSHAKE_STEP_BYTES` (`4096`) +
 ///   widest `DhtProtocolMode` (`11`) + `RelayCustody` (`1`) = `4130` message bytes;
-/// - Plus the widest `< 16 KiB` `MessagePayload` envelope (`2011` bytes) and outer custom frame
-///   header (`4` bytes): `4130 + 2011 + 4 = 6145`, witnessed with equality in `rings_core` by
+/// - Plus the widest `< 16 KiB` `MessagePayload` `LinkFrame` envelope (`1975` bytes, zero outer
+///   transport wrapper overhead): `4130 + 1975 = 6105`, witnessed with equality in `rings_core` by
 ///   `test_min_max_message_size_fits_widest_control_payloads_whole`.
-pub const MIN_MAX_MESSAGE_SIZE: usize = 6145;
+pub const MIN_MAX_MESSAGE_SIZE: usize = 6105;
 
 /// Decode the internal `0 = not negotiated` sentinel used by connection backends.
 #[cfg(any(

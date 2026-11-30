@@ -207,7 +207,7 @@ struct LookupDescriptorJson {
     /// Freshness window in milliseconds.
     fresh_for_ms: u64,
     /// Lease expiration timestamp in Unix milliseconds.
-    expires_at_ms: u128,
+    expires_at_ms: u64,
 }
 
 /// JSON projection of an [`AcquiredTurnTicket`] emitted by `ticket --json`.
@@ -648,7 +648,7 @@ mod tests {
             server_pubkey: server_key.pubkey(),
             turn_url: "turn://turn.rings.example:3478?transport=tcp".to_string(),
             fresh_for_ms: 90_000,
-            expires_at_ms: now_ms + 600_000,
+            expires_at_ms: u64::try_from(now_ms + 600_000).expect("expires_at_ms fits u64"),
         };
         let desc = TurnServiceDescriptor::new_signed(body, MessageSigner::new(&delegatee_key, 1))
             .expect("sign descriptor");

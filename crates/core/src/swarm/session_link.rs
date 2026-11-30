@@ -438,7 +438,7 @@ impl DelegationLessee {
         };
         entry.annotation = match *control {
             LinkControl::Known { remaining_ms, .. } => {
-                let received = Lease::received(remaining_ms, now_ms);
+                let received = Lease::received(u128::from(remaining_ms), now_ms);
                 Some(
                     entry
                         .annotation
@@ -455,8 +455,8 @@ impl DelegationLessee {
 pub(crate) struct Confirmation {
     /// The delegation leased.
     pub(crate) digest: DelegationDigest,
-    /// What is left of the lease when it was granted or renewed.
-    pub(crate) remaining_ms: u128,
+    /// What is left of the lease in milliseconds when it was granted or renewed.
+    pub(crate) remaining_ms: u64,
 }
 
 impl From<Confirmation> for LinkControl {
@@ -585,7 +585,7 @@ impl DelegationLessor {
             if let Some(lease) = lease {
                 confirm.push(Confirmation {
                     digest,
-                    remaining_ms: lease.remaining_at(now_ms),
+                    remaining_ms: u64::try_from(lease.remaining_at(now_ms)).unwrap_or(u64::MAX),
                 });
             }
         }

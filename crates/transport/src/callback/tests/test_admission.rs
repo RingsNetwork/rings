@@ -11,7 +11,6 @@ use super::*;
 #[cfg(all(not(target_family = "wasm"), feature = "tokio"))]
 use crate::core::credit::LANE_CREDIT_WINDOW;
 use crate::core::pool::ChannelLane;
-use crate::core::transport::TransportMessage;
 
 #[cfg(not(target_family = "wasm"))]
 #[tokio::test]
@@ -25,7 +24,7 @@ async fn test_admission_dispatches_decoded_payload_once() {
         Notifier::default(),
         NodeFramePool::new(),
     );
-    let data = wire(&TransportMessage::Custom(Bytes::from_static(b"data")));
+    let data = wire_custom(Bytes::from_static(b"data"));
 
     let frame = match callback.admit_inbound_frame(data, ChannelLane::default()) {
         InboundFrameAdmission::Admitted(frame) => frame,
@@ -63,7 +62,7 @@ async fn test_prepare_inbound_frame_reports_malformed_oversized_and_over_credit_
         Notifier::default(),
         NodeFramePool::new(),
     ));
-    let valid = wire(&TransportMessage::Custom(Bytes::from_static(b"data")));
+    let valid = wire_custom(Bytes::from_static(b"data"));
 
     let lane = ChannelLane::default();
     assert!(callback
@@ -115,7 +114,7 @@ async fn test_admitted_frame_cannot_cross_callback_instances() {
     for destination_id in ["source", "destination"] {
         let source = callback("source");
         let destination = callback(destination_id);
-        let raw = wire(&TransportMessage::Custom(Bytes::from_static(b"data")));
+        let raw = wire_custom(Bytes::from_static(b"data"));
         let frame = match source.admit_inbound_frame(raw, ChannelLane::default()) {
             InboundFrameAdmission::Admitted(frame) => frame,
             _ => panic!("source callback must admit the frame"),

@@ -19,17 +19,23 @@ registry descriptors, and storage payloads) encode with `rings-codec` (Postcard)
 Every frame transmitted over a Rings connection begins with an exact 9-byte header:
 
 ```text
-frame        = MAGIC ‖ wire_version ‖ kind ‖ body
+frame        = MAGIC ‖ wire_version ‖ tag ‖ body
 MAGIC        = "RINGS\0"          (6 bytes, fixed forever)
-wire_version = u16 big-endian     (WIRE_VERSION = 6 in Rings 1.0)
-kind         = u8                 (0 = Payload, 1 = LinkControl, 2 = CompressedPayload)
+wire_version = u16 big-endian     (WIRE_VERSION = 7 in Rings 1.0)
+tag          = u8                 (0 = Payload, 1 = LinkControl, 2 = CompressedPayload,
+                                   3 = CreditSignal, 4 = RawCustom)
 ```
 
-| `kind` byte | Variant | Meaning |
+| `tag` byte | Variant | Meaning |
 |---|---|---|
 | `0` | `FrameKind::Payload` | Uncompressed postcard-encoded `WirePayload` (or self-contained `MessagePayload`) |
 | `1` | `FrameKind::LinkControl` | Unsigned link-local delegation lease control (`Known`, `Unknown`) |
 | `2` | `FrameKind::CompressedPayload` | LZ4-compressed `WirePayload` (`DhtControl` / `Storage` only) |
+| `3` | `CreditSignal` | Transport-private per-lane credit/shrink/return signal |
+| `4` | `RawCustom` | Standalone custom transport payload without a protocol header |
+
+Canonical protocol frames (`tag` in `0..=2`) pass directly through `rings-transport` with zero
+extra wrapper bytes and zero buffer copies.
 
 ### Compact `WirePayload` encoding
 
@@ -37,12 +43,12 @@ kind         = u8                 (0 = Payload, 1 = LinkControl, 2 = CompressedP
 
 - **`WireHopVerification`**: elides the duplicate delegation slot and identical `(ttl_ms, ts_ms)` stamps whenever the hop proof shares the origin's `DelegationRef` (`SameDelegationAndStamps` on every locally originated initial-hop frame, `SameDelegation` when only stamps differ, or `Distinct` on multi-hop relays).
 - **`WireRelay`**: elides `destination` when it equals `transaction.destination` (`redirected_destination: None`, saving 20 bytes) and elides `next_hop` when it equals `relay.destination` (`intermediate_next_hop: None`, saving another 20 bytes on direct or final-hop frames).
-- **Reduced chunk framing reserve (`MAX_CHUNK_ENVELOPE_OVERHEAD = 480`)**: fixed 65-byte secp256k1/EIP-191/BIP-137 signatures together with diagonal `WireHopVerification` and `WireRelay` elision cut the worst-case per-chunk envelope reserve from `742` bytes down to `480` bytes (`-35.3%`, `#1315`), leaving more channel capacity for payload data in every chunk.
+- **Reduced chunk framing reserve (`MAX_CHUNK_ENVELOPE_OVERHEAD = 453`)**: unified 9-byte link framing, `u64` wire millisecond timestamps, fixed 65-byte secp256k1/EIP-191/BIP-137 signatures, and diagonal `WireHopVerification` / `WireRelay` elision bound the worst-case per-chunk envelope reserve to `453` bytes, leaving more channel capacity for payload data in every chunk.
 
 ### Version-cutover contract
 
 - **Zero multi-version negotiation**: a node admits a frame or out-of-band handshake payload **only**
-  when `wire_version == WIRE_VERSION` (`6`).
+  when `wire_version == WIRE_VERSION` (`7`).
 - **Pre-versioning rejection**: legacy pre-versioning frames opening with `RINGS-PAYLOAD` or
   `RINGS-LINK` (which differ at byte 6: `'-'` instead of `'\0'`) are explicitly rejected before
   deserialization as `IncompatibleWireVersion { theirs: BeforeVersioning }` (JSON-RPC error `210`).

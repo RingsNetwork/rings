@@ -220,7 +220,7 @@ impl ProvisionalServiceClaim {
         if !attestation.verify_at(
             SigningDomain::new(domain, self.network_id),
             &claim,
-            attestation.ts_ms,
+            u128::from(attestation.ts_ms),
         ) {
             return Err(invalid);
         }

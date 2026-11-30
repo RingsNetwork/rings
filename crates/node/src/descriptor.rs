@@ -107,7 +107,7 @@ pub trait SignedDescriptor: Sized {
     /// When a reader last heard this descriptor, `τ*`: unsigned (see the lease law).
     fn descriptor_heartbeat_at_ms(&self) -> u128;
     /// The signed lease end `ℓ`.
-    fn descriptor_expires_at_ms(&self) -> u128;
+    fn descriptor_expires_at_ms(&self) -> u64;
     /// The signed freshness window `T`.
     fn descriptor_fresh_for_ms(&self) -> u64;
     /// Canonical byte serialization covered by the descriptor signature.
@@ -155,7 +155,7 @@ pub trait SignedDescriptor: Sized {
             .descriptor_heartbeat_at_ms()
             .saturating_add(u128::from(self.descriptor_fresh_for_ms()))
             .saturating_add(TS_OFFSET_TOLERANCE_MS);
-        self.descriptor_expires_at_ms().min(heard_until)
+        u128::from(self.descriptor_expires_at_ms()).min(heard_until)
     }
 
     /// Whether this descriptor is no longer live at `now_ms`: its lease ended, or it was not
@@ -169,7 +169,7 @@ pub trait SignedDescriptor: Sized {
     /// window is the signer's choice, not a registry's, so it is never live.
     fn descriptor_terms_admissible_at(&self, now_ms: u128) -> bool {
         let lease_ms = registry_lease().as_millis();
-        self.descriptor_expires_at_ms()
+        u128::from(self.descriptor_expires_at_ms())
             <= now_ms
                 .saturating_add(lease_ms)
                 .saturating_add(TS_OFFSET_TOLERANCE_MS)

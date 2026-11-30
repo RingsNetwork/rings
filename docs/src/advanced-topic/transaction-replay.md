@@ -47,7 +47,7 @@ sending task.
 
 The per-class streams are stored one record per stream under `rings-core:transaction-replay` (see
 [Persistence and bounds](#persistence-and-bounds)). Nodes synchronize sequences strictly under
-the active `WIRE_VERSION` (`6`), so upgrades that introduce wire-format changes are coordinated
+the active `WIRE_VERSION` (`7`), so upgrades that introduce wire-format changes are coordinated
 across an overlay.
 
 Every transaction carries a mandatory `u64` sequence. The transaction signature transcript
@@ -375,7 +375,7 @@ This resets that stream's replay window alone, and no other stream's state chang
 Rings 1.0 uses explicit, domain-separated signing transcripts and versioned wire framing across all
 connections: the transaction signing domain is `rings-core:message-verification:transaction`,
 session delegations bind under canonical delegation signing domains (`rings-delegation-v1` /
-EIP-712 and account-specific verifiers), frames open with `"RINGS\0" ‖ u16_be(WIRE_VERSION = 6) ‖ FrameKind (0 | 1 | 2)`
+EIP-712 and account-specific verifiers), frames open with `"RINGS\0" ‖ u16_be(WIRE_VERSION = 7) ‖ FrameKind (0 | 1 | 2)`
 (rejecting unversioned legacy `RINGS-PAYLOAD` / `RINGS-LINK` headers before decoding; see
 [Wire Protocol & LZ4 Compression](wire-protocol.md) and
 [Delegation References](delegation-references.md)), and per-class replay streams persist under

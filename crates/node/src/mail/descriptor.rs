@@ -72,7 +72,7 @@ pub struct MailDescriptorBody {
     /// Freshness window `T` in milliseconds (see the lease law of `descriptor`).
     pub fresh_for_ms: u64,
     /// Lease end `ℓ` in milliseconds since Unix epoch.
-    pub expires_at_ms: u128,
+    pub expires_at_ms: u64,
 }
 
 impl MailDescriptorBody {
@@ -197,7 +197,7 @@ impl SignedDescriptor for MailDescriptor {
         self.heartbeat_at_ms
     }
 
-    fn descriptor_expires_at_ms(&self) -> u128 {
+    fn descriptor_expires_at_ms(&self) -> u64 {
         self.body.expires_at_ms
     }
 
