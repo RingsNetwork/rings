@@ -131,7 +131,6 @@ impl ApplicationData {
             | Message::SyncEntriesWithSuccessorReport(_)
             | Message::QueryForTopoInfoSend(_)
             | Message::QueryForTopoInfoReport(_)
-            | Message::Chunk(_)
             | Message::ProbeAcknowledgement(_)
             | Message::AnnounceRelayHolder(_)
             | Message::FetchRelayInbox(_)

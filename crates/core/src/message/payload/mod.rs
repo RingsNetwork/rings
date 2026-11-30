@@ -424,6 +424,7 @@ impl MessagePayload {
                 Ok((frame.into_self_contained()?, uncompressed_len))
             }
             (LinkFrame::Control(_), _) => Err(Error::LinkControlOutsideLink),
+            (LinkFrame::Fragment(_), _) => Err(Error::InvalidChunkMessage),
         }
     }
 

@@ -14,7 +14,6 @@ use tokio::time::timeout;
 use tokio::time::Duration;
 use tracing_test::traced_test;
 
-use crate::chunk::Chunk;
 use crate::consts::TRANSPORT_MAX_SIZE;
 use crate::dht::Did;
 use crate::ecc::SecretKey;
@@ -818,11 +817,7 @@ async fn test_submitted_control_preempts_a_ready_bulk_tail() -> Result<()> {
         dummy_controlled::delivery_future_waiting()
     })
     .await?;
-    let first = node2
-        .listen_once()
-        .await
-        .ok_or_else(|| invalid_test_state("expected the first bulk chunk"))?;
-    assert!(message_chunk(first.transaction.data::<Message>()?).is_some());
+    assert_eq!(dispatched.count(), 1);
 
     let _paused_storage_dispatch = PausedDispatchGuard::new();
     let storage_swarm = node1.swarm.clone();
@@ -877,7 +872,7 @@ async fn test_submitted_control_preempts_a_ready_bulk_tail() -> Result<()> {
                 .await
                 .ok_or_else(|| invalid_test_state("message stream closed before control frame"))?;
             match payload.transaction.data::<Message>()? {
-                Message::Chunk(_) => observed.push("bulk"),
+                Message::CustomMessage(_) => observed.push("bulk"),
                 Message::FoundEntry(_) => observed.push("storage"),
                 Message::ProbeRequest(_) => observed.push("control"),
                 _ => {}
@@ -890,14 +885,6 @@ async fn test_submitted_control_preempts_a_ready_bulk_tail() -> Result<()> {
     observed.sort_unstable();
     assert_eq!(observed, vec!["control", "storage"]);
     Ok(())
-}
-
-/// The chunk a message is, if it is one.
-fn message_chunk(message: Message) -> Option<Chunk> {
-    match message {
-        Message::Chunk(chunk) => Some(chunk),
-        _ => None,
-    }
 }
 
 mod test_boundaries;

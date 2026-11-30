@@ -438,7 +438,10 @@ fn test_total_over_slot_cap_is_rejected() {
     let limits = small_limits();
     let mut r = MessageReassembler::with_limits(limits);
     let out = r.handle(Chunk {
-        chunk: [0, limits.max_chunks_per_message + 1],
+        chunk: [
+            0,
+            u32::try_from(limits.max_chunks_per_message + 1).expect("chunk cap fits u32"),
+        ],
         data: Bytes::from_static(b"x"),
         meta: ChunkMeta::default(),
     });

@@ -17,6 +17,7 @@ use super::pre_admission::Arrival;
 use super::processor::prepare_resolved_frame;
 use super::BoundCallback;
 use super::FrameProvenance;
+use super::HeldInboundBody;
 use super::HeldInboundFrame;
 use super::InboundFrameLease;
 use super::InboundGate;
@@ -457,9 +458,62 @@ impl BoundCallback {
         };
         let frame = HeldInboundFrame {
             peer,
-            prepared,
+            body: HeldInboundBody::Prepared(Box::new(prepared)),
             lease,
         };
+        self.arrive_or_hold_frame(frame, admitted).await
+    }
+
+    /// Pass one sub-signature [`crate::chunk::Chunk`] fragment through the pending-connection gate
+    /// and pre-admission hold (#1368).
+    pub(super) async fn gate_fragment(
+        &self,
+        peer: Option<Did>,
+        chunk: crate::chunk::Chunk,
+        lease: InboundFrameLease,
+    ) -> Result<(), TransportCallbackError> {
+        let authentication = self.processor.authentication_of(peer);
+        let admitted = match self.processor.pending_connection_gate(peer).await? {
+            InboundGate::Admitted => true,
+            InboundGate::Unadmitted => false,
+            InboundGate::Superseded => {
+                tracing::debug!(
+                    peer = ?peer,
+                    "dropping fragment; its connection generation is no longer the peer's"
+                );
+                return Ok(());
+            }
+            InboundGate::Refused => return Ok(()),
+        };
+        let Some(peer) = peer else {
+            return self
+                .inbound
+                .submit_fragment(
+                    &self.processor,
+                    (None, authentication),
+                    chunk,
+                    lease,
+                    FrameProvenance::Arrived,
+                )
+                .await
+                .map_err(Into::into);
+        };
+        let frame = HeldInboundFrame {
+            peer,
+            body: HeldInboundBody::Fragment(chunk),
+            lease,
+        };
+        self.arrive_or_hold_frame(frame, admitted).await
+    }
+
+    /// Submit `frame` immediately when `admitted` and nothing is held ahead of it, or retain it in
+    /// the pre-admission hold.
+    async fn arrive_or_hold_frame(
+        &self,
+        frame: HeldInboundFrame,
+        admitted: bool,
+    ) -> Result<(), TransportCallbackError> {
+        let peer = frame.peer;
         let arrival = self.processor.pre_admission().arrive(frame, admitted);
         match arrival {
             Arrival::Pass(frame) => self
@@ -493,22 +547,34 @@ impl BoundCallback {
         frame: HeldInboundFrame,
         provenance: FrameProvenance,
     ) -> crate::error::Result<()> {
-        let HeldInboundFrame {
-            peer,
-            prepared,
-            lease,
-        } = frame;
+        let HeldInboundFrame { peer, body, lease } = frame;
         let authentication = self.processor.authentication_of(Some(peer));
-        let submission = InboundSubmission::new(Some(peer), authentication, lease, prepared);
-        match provenance {
-            FrameProvenance::Arrived => {
-                self.inbound
-                    .submit_prepared(&self.processor, submission)
-                    .await
+        match body {
+            HeldInboundBody::Prepared(prepared) => {
+                let submission =
+                    InboundSubmission::new(Some(peer), authentication, lease, *prepared);
+                match provenance {
+                    FrameProvenance::Arrived => {
+                        self.inbound
+                            .submit_prepared(&self.processor, submission)
+                            .await
+                    }
+                    FrameProvenance::Released => {
+                        self.inbound
+                            .submit_prepared_detached(&self.processor, peer, submission)
+                            .await
+                    }
+                }
             }
-            FrameProvenance::Released => {
+            HeldInboundBody::Fragment(chunk) => {
                 self.inbound
-                    .submit_prepared_detached(&self.processor, peer, submission)
+                    .submit_fragment(
+                        &self.processor,
+                        (Some(peer), authentication),
+                        chunk,
+                        lease,
+                        provenance,
+                    )
                     .await
             }
         }

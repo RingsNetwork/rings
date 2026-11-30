@@ -659,10 +659,6 @@ pub enum Error {
     #[error("Inbound frame arrived on a lane its content does not belong to")]
     InboundLaneMismatch,
 
-    /// A reassembled chunk payload attempted to contain another chunk envelope.
-    #[error("Nested chunk messages are not allowed")]
-    NestedChunkMessage,
-
     /// A chunk was rejected for an invalid remote wire shape or metadata.
     #[error("Invalid chunk message")]
     InvalidChunkMessage,

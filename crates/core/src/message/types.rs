@@ -8,7 +8,6 @@ use rings_transport::core::pool::ChannelLane;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::chunk::Chunk;
 use crate::consts::MAX_HANDSHAKE_BYTES;
 use crate::dht::entry::Entry;
 use crate::dht::entry::PlacedEntry;
@@ -500,36 +499,34 @@ macro_rules! with_message_variants {
             16 => QueryForTopoInfoSend(QueryForTopoInfoSend): DhtControl, NoStorageRoute,
             /// Response of QueryForTopoInfoSend.
             17 => QueryForTopoInfoReport(QueryForTopoInfoReport): DhtControl, NoStorageRoute,
-            /// A chunk that can be deserialized to a payload.
-            18 => Chunk(Chunk): Application, NoStorageRoute,
             /// Beneficiary acknowledgement completing the provisional receipt.
-            19 => ProbeAcknowledgement(Box<ProbeAcknowledgement>): DhtControl, NoStorageRoute,
+            18 => ProbeAcknowledgement(Box<ProbeAcknowledgement>): DhtControl, NoStorageRoute,
             /// A node passing the previous relay holder it knows to its successor head.
-            20 => AnnounceRelayHolder(AnnounceRelayHolder): Storage, NoStorageRoute,
+            19 => AnnounceRelayHolder(AnnounceRelayHolder): Storage, NoStorageRoute,
             /// A recipient fetching its relay inbox from its holder.
-            21 => FetchRelayInbox(FetchRelayInbox): Storage, NoStorageRoute,
+            20 => FetchRelayInbox(FetchRelayInbox): Storage, NoStorageRoute,
             /// The holder's answer to FetchRelayInbox.
-            22 => RelayInboxReport(RelayInboxReport): Storage, NoStorageRoute,
+            21 => RelayInboxReport(RelayInboxReport): Storage, NoStorageRoute,
             /// A relay hold refused by its target, reported to its writer.
-            23 => RelayCarrierRefused(RelayCarrierRefused): Storage, NoStorageRoute,
+            22 => RelayCarrierRefused(RelayCarrierRefused): Storage, NoStorageRoute,
             /// A relay hold taken by its holder, acknowledged to its writer.
-            24 => RelayCarrierHeld(RelayCarrierHeld): Storage, NoStorageRoute,
+            23 => RelayCarrierHeld(RelayCarrierHeld): Storage, NoStorageRoute,
             /// A keeper asking a relay key's owner for its holder.
-            25 => FindRelayHolder(FindRelayHolder): Storage, NoStorageRoute,
+            24 => FindRelayHolder(FindRelayHolder): Storage, NoStorageRoute,
             /// The owner's answer to FindRelayHolder.
-            26 => RelayHolderFound(RelayHolderFound): Storage, NoStorageRoute,
+            25 => RelayHolderFound(RelayHolderFound): Storage, NoStorageRoute,
             /// A holder forwarding a hold it took to another member of the hold's key.
-            27 => ReplicateRelayHold(ReplicateRelayHold): Storage, NoStorageRoute,
+            26 => ReplicateRelayHold(ReplicateRelayHold): Storage, NoStorageRoute,
             /// A node's declaration of relay custody once it changes after the handshake.
-            28 => DeclareRelayCustody(DeclareRelayCustody): Storage, NoStorageRoute,
+            27 => DeclareRelayCustody(DeclareRelayCustody): Storage, NoStorageRoute,
             /// A member's coalesced repair offer to one chain neighbour.
-            29 => RelayCarrierDigests(RelayCarrierDigests): Storage, NoStorageRoute,
+            28 => RelayCarrierDigests(RelayCarrierDigests): Storage, NoStorageRoute,
             /// A chain neighbour asking for the carriers it lacks.
-            30 => RelayCarriersWanted(RelayCarriersWanted): Storage, NoStorageRoute,
+            29 => RelayCarriersWanted(RelayCarriersWanted): Storage, NoStorageRoute,
             /// The owner's report of a reported entry operation, to its origin (#866).
-            31 => EntryStoreReport(EntryStoreReport): Storage, NoStorageRoute,
+            30 => EntryStoreReport(EntryStoreReport): Storage, NoStorageRoute,
             /// A leaving node's best-effort departure announcement to its predecessor and successor head (#1057).
-            32 => Leave(Leave): DhtControl, NoStorageRoute,
+            31 => Leave(Leave): DhtControl, NoStorageRoute,
         }
     };
 }
@@ -604,10 +601,6 @@ macro_rules! define_message_model {
                 match self {
                     $(Self::$variant => MessageCategory::$class),+
                 }
-            }
-
-            pub(crate) const fn is_chunk(self) -> bool {
-                matches!(self, Self::Chunk)
             }
 
             /// Whether this is connect signaling, the one family whose carrier records its

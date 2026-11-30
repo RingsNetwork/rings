@@ -99,9 +99,7 @@ impl InboundProcessor {
         lane: InboundLane,
         arrival: Arrival,
     ) -> crate::error::Result<bool> {
-        let class = lane
-            .class()
-            .ok_or(crate::error::Error::InboundActorInvariantViolation)?;
+        let class = lane.class();
         let edge = arrival.edge_relation(payload);
         match ReplayWindow::select(class, edge, || self.logical.delegates_replay(message)) {
             ReplayWindow::Durable => {
@@ -362,7 +360,6 @@ pub(super) fn prepare_resolved_frame(
     Ok(PreparedInboundFrame {
         payload,
         message,
-        kind,
         lane,
     })
 }

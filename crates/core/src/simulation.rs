@@ -36,7 +36,6 @@ pub(crate) use observations::observe_inbound_capacity;
 pub(crate) use observations::observe_outbound_global_capacity;
 pub(crate) use observations::observe_outbound_peer_capacity;
 pub(crate) use observations::observe_reassembly_pending;
-pub(crate) use observations::record_control_waited_for_reassembly;
 pub(crate) use observations::record_outbound_submission;
 pub(crate) use observations::record_protection_violation;
 pub(crate) use observations::record_reassembly_advance;
@@ -307,10 +306,6 @@ impl ProtectionObservations {
 
     fn record(&mut self, layer: ProtectionLayer) {
         self.violations.insert(layer);
-    }
-
-    fn record_control_waited_for_reassembly(&mut self) {
-        self.control_waited_for_reassembly = true;
     }
 
     fn record_storage_progress_between_entries(&mut self) {
@@ -783,19 +778,10 @@ mod tests {
                 ScheduledDeliveryClass::Storage,
             ),
             (
-                Message::Chunk(Chunk {
-                    chunk: [0, 1],
-                    data: Bytes::from_static(b"chunk"),
-                    meta: ChunkMeta::default(),
-                }),
-                ScheduledDeliveryClass::Reassembly,
-            ),
-            (
                 Message::custom(b"application").expect("custom message must encode"),
                 ScheduledDeliveryClass::Application,
             ),
         ];
-        let fixtures_len = fixtures.len() as u64;
         for (sequence, (message, expected)) in fixtures.into_iter().enumerate() {
             let wire = MessagePayload::new_send(
                 message,
@@ -812,6 +798,19 @@ mod tests {
                 expected
             );
         }
+        let fragment = Chunk {
+            chunk: [0, 1],
+            data: Bytes::from_static(b"chunk"),
+            meta: ChunkMeta::default(),
+        }
+        .to_wire()
+        .expect("fragment frame must encode");
+        assert_eq!(
+            inspect_message(99, &fragment)
+                .expect("fragment must classify")
+                .0,
+            ScheduledDeliveryClass::Reassembly
+        );
         // A link-control frame is the link's own: its class carries no deadline and it names no
         // transaction.
         let digest = session.delegation().digest().expect("session must digest");
@@ -819,7 +818,7 @@ mod tests {
             .to_wire()
             .expect("control frame must encode");
         assert_eq!(
-            inspect_message(fixtures_len, &control).expect("control frame must classify"),
+            inspect_message(100, &control).expect("control frame must classify"),
             (ScheduledDeliveryClass::LinkControl, None)
         );
         for strategy in [

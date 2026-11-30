@@ -20,7 +20,7 @@ const fn opening(bytes: usize, slot: u16) -> InboundCharge {
     }
 }
 
-/// Acquire `charge` for `peer` on the reassembly lane through the application carrier, at
+/// Acquire `charge` for `peer` on the application lane through the application carrier, at
 /// once, or `None` while it waits.
 fn try_now(
     capacity: &Arc<InboundCapacity>,
@@ -31,7 +31,7 @@ fn try_now(
         .acquire(
             (
                 Some(Did::from(peer)),
-                InboundLane::Reassembly,
+                InboundLane::Application,
                 Some(ChannelLane::new(3)),
             ),
             charge,
@@ -57,7 +57,7 @@ fn test_a_re_reservation_after_expiry_queues_behind_a_waiting_honest_claim() {
     let mut waiting = Box::pin(capacity.acquire(
         (
             Some(Did::from(honest.0)),
-            InboundLane::Reassembly,
+            InboundLane::Application,
             Some(ChannelLane::new(3)),
         ),
         opening(LARGEST, honest.1),
@@ -69,7 +69,7 @@ fn test_a_re_reservation_after_expiry_queues_behind_a_waiting_honest_claim() {
     let mut again = Box::pin(capacity.acquire(
         (
             Some(Did::from(attacker.0)),
-            InboundLane::Reassembly,
+            InboundLane::Storage,
             Some(ChannelLane::new(1)),
         ),
         opening(LARGEST, attacker.1),
@@ -146,7 +146,7 @@ fn test_completion_moves_the_charge_out_of_the_open_message_table() {
 }
 
 /// A first chunk is charged on its carrier's class lane, where its message is dispatched once
-/// complete; without a carrier, on the reassembly lane.
+/// complete; without a carrier, on the application lane.
 #[cfg_attr(
     all(feature = "wasm", target_family = "wasm"),
     wasm_bindgen_test::wasm_bindgen_test
@@ -154,10 +154,10 @@ fn test_completion_moves_the_charge_out_of_the_open_message_table() {
 #[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), test)]
 fn test_a_first_chunk_is_charged_on_its_carriers_class_lane() {
     for lane in InboundLane::ALL {
-        let Some(class) = lane.class() else {
-            continue;
-        };
-        assert_eq!(InboundLane::of_carrier(Some(class.channel_lane())), lane);
+        assert_eq!(
+            InboundLane::of_carrier(Some(lane.class().channel_lane())),
+            lane
+        );
     }
-    assert_eq!(InboundLane::of_carrier(None), InboundLane::Reassembly);
+    assert_eq!(InboundLane::of_carrier(None), InboundLane::Application);
 }

@@ -265,7 +265,7 @@ impl Error {
             | Self::BadArrayInCache(_) | Self::MessageEncryptionFailed(_)
             | Self::MessageDecryptionFailed(_) | Self::AeadWrappedKeyBlockCount { .. }
             | Self::InvalidMessage(_) | Self::NonDirectProbeTranscript
-            | Self::NestedChunkMessage | Self::InvalidChunkMessage
+            | Self::InvalidChunkMessage
             | Self::MessageTooLarge(_) | Self::MessageSizeOverflow
             | Self::PeerMaxMessageSizeTooSmall(_) | Self::HandshakeAboveMax(_)
             // connection lifecycle

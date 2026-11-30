@@ -43,27 +43,20 @@ pub const DEFAULT_DELEGATION_TTL_MS: u64 = 30 * 24 * 3600 * 1000;
 /// derived from it: the transport negotiates `max_message_size` per connection
 /// and the chunk layer sizes frames to that.
 pub const TRANSPORT_MAX_SIZE: usize = 60_000_000;
-/// Bytes reserved, per chunk, for the `MessagePayload` `LinkFrame` envelope a chunk is wrapped in
-/// before sending (zero outer transport wrapper overhead under unified `LinkFrame`, #1367).
+/// Bytes reserved, per chunk, for the [`rings_transport::core::frame::FrameKind::Fragment`] link
+/// frame header and Postcard `Chunk` metadata around each fragment's payload slice (#1368).
 /// The chunk *data* size is the connection's negotiated `max_message_size` minus this reserve,
 /// so the wrapped on-wire message stays within the channel limit.
 ///
-/// Derivation: the encoded size, less its chunk data, of the widest frame the chunk framer
-/// (`frame_chunk`) emits. The fields it fixes are as it fixes them: a diagonal locally originated
-/// frame (sharing the signer's delegation and `(ttl_ms, ts_ms)` stamps via
-/// `WireHopVerification::SameDelegationAndStamps`), no `reply_via`, `relay.destination ==
-/// transaction.destination` and `relay.next_hop == relay.destination` elided in `WireRelay`, the
-/// relay aim toward the receiver, an exhausted hop budget, no recorded signaling path. Every
-/// field it leaves free takes its widest encoding: the origin delegation slot inline with the
-/// widest delegation (a BLS12-381 account key, 48 bytes, and its 96-byte signature, the longest
-/// any verified delegation carries; `SignatureAlgorithm::signature_len`), every `u64` timestamp,
-/// lifetime and sequence at its type's maximum, the chunk header at the most chunks one message
-/// is cut into (`TRANSPORT_MAX_SIZE / MIN_CHUNK_DATA`), and the length prefixes of
-/// `MAX_CHANNEL_MESSAGE_SIZE` data bytes. The value is that supremum, witnessed with
-/// equality through `frame_chunk` itself by
-/// `test_chunk_envelope_reserves_are_the_widest_framed_chunk`: a larger reserve wastes the same
-/// bytes in every chunk frame (#925), a smaller one lets a frame overflow the channel.
-pub const MAX_CHUNK_ENVELOPE_OVERHEAD: usize = 453;
+/// Derivation: the encoded size, less its chunk data, of the widest [`crate::chunk::Chunk`] frame
+/// emitted by [`crate::chunk::Chunk::to_wire`]: the 9-byte `LinkFrame` header (`"RINGS\0"` +
+/// `WIRE_VERSION` + `FrameKind::Fragment`), the `[position, total]` `[u32; 2]` header at the most
+/// chunks one message is cut into (`TRANSPORT_MAX_SIZE.div_ceil(MIN_CHUNK_DATA) = 58_594`, 3-byte
+/// Postcard varint each = 6), the varint length prefix of `MAX_CHANNEL_MESSAGE_SIZE` data bytes
+/// (3), the length-prefixed 16-byte `uuid::Uuid` (`1 + 16 = 17`), and `ts_ms` + `ttl_ms` at
+/// `u64::MAX` (10 bytes each = 20): `9 + 6 + 3 + 17 + 20 = 55`, witnessed with equality by
+/// `test_chunk_envelope_reserves_are_the_widest_framed_chunk`.
+pub const MAX_CHUNK_ENVELOPE_OVERHEAD: usize = 55;
 /// Bytes a whole `MessagePayload` `LinkFrame` encodes beyond its message's own encoding, at most:
 /// the envelope reserve of a payload sent unchunked, such as a storage hand-off batch.
 ///

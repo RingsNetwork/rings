@@ -515,13 +515,14 @@ fn test_the_message_bound_is_judged_at_the_first_chunk() {
     // The largest honest message, `max_message_bytes`, needs `⌈max / d₀⌉` chunks.
     let honest = limits.max_message_bytes.div_ceil(d0);
     assert!((honest - 1) * d0 < limits.max_message_bytes);
+    let honest_u32 = u32::try_from(honest).expect("honest chunk count fits u32");
     let mut r = MessageReassembler::with_limits(limits);
     assert!(matches!(
-        r.handle_retained_outcome_at(first(honest), now),
+        r.handle_retained_outcome_at(first(honest_u32), now),
         ReassemblyOutcome::Incomplete
     ));
     assert!(matches!(
-        r.handle_retained_outcome_at(first(honest + 1), now),
+        r.handle_retained_outcome_at(first(honest_u32 + 1), now),
         ReassemblyOutcome::Rejected(ReassemblyRejection::Invalid)
     ));
     assert_eq!(r.pending_count(), 1);

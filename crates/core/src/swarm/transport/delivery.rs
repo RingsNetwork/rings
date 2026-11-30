@@ -1,4 +1,3 @@
-use std::borrow::Borrow;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,9 +23,8 @@ use super::AdmittedConnection;
 use super::PendingConnectionAttempt;
 use super::TransportReadiness;
 use super::TRANSPORT_TIMEOUT_PROFILE;
+#[cfg(test)]
 use crate::chunk::Chunk;
-use crate::delegation::DelegateeKey;
-use crate::dht::delivery::NextHop;
 use crate::dht::Did;
 use crate::dht::PeerRing;
 use crate::dht::StorageSyncDestination;
@@ -36,12 +34,7 @@ use crate::lifecycle::StopToken;
 use crate::measure::Authentication;
 use crate::measure::MeasureImpl;
 use crate::measure::MeasurementEvent;
-use crate::message::HopBudget;
 use crate::message::Message;
-use crate::message::MessagePayload;
-use crate::message::MessageRelay;
-use crate::message::MessageSigner;
-use crate::message::Transaction;
 use crate::utils::sleep;
 use crate::utils::Instant;
 
@@ -544,33 +537,6 @@ pub(super) async fn record_measurement(
     }
 }
 
-/// Frame one chunk into the payload a data-channel send carries: wrap it in a `MessagePayload`
-/// addressed to `did`. The outbound worker encodes it for the link. Pure (the only failure is
-/// signing).
-///
-/// A chunk crosses exactly the edge it is sent on and is reassembled by `did`, so its carrier
-/// holds no forwards.
-pub(super) fn frame_chunk(
-    signer: MessageSigner<impl Borrow<DelegateeKey>>,
-    did: Did,
-    chunk: Chunk,
-    sequence: u64,
-) -> Result<MessagePayload> {
-    let transaction = Transaction::new(
-        did,
-        crate::utils::new_uuid(),
-        sequence,
-        None,
-        Message::Chunk(chunk),
-        signer.by_ref(),
-    )?;
-    let relay = MessageRelay::new(NextHop::toward(did), did, HopBudget::EXHAUSTED);
-    let payload = MessagePayload::new(transaction, signer.by_ref(), relay)?;
-    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-    crate::simulation::record_outbound_submission(payload.transaction.tx_id);
-    Ok(payload)
-}
-
 /// Check stop token, admission liveness, transport readiness, and route permit for cancellation.
 fn chunk_send_cancel_reason(
     admitted: &AdmittedConnection,
@@ -791,17 +757,12 @@ mod tests {
         assert!(closed.load(std::sync::atomic::Ordering::Acquire));
     }
 
-    /// Witness of the chunk reserves of `consts`, with equality: the widest frame
-    /// [`frame_chunk`] can emit, with every field it leaves free at its widest (the signer's
-    /// delegation in both slots, [`Delegation::widest_for_test`]; the sequence, timestamps and
-    /// lifetimes at their types' maxima; the chunk header at the most chunks one message is cut
-    /// into; `MAX_CHANNEL_MESSAGE_SIZE` data bytes), encodes to exactly its chunk data plus
-    /// [`MAX_CHUNK_ENVELOPE_OVERHEAD`], and the transport wrapper adds exactly
-    /// [`TRANSPORT_CUSTOM_OVERHEAD`]. The fields `frame_chunk` fixes (no `reply_via`, the
-    /// relay aim toward the receiver, an exhausted hop budget) are taken as it fixes them.
+    /// Witness of the chunk reserves of `consts`, with equality: the widest [`Chunk`] fragment
+    /// frame [`Chunk::to_wire`] can emit (timestamps and lifetimes at `u64::MAX`, the chunk
+    /// header at the most chunks one message is cut into, `MAX_CHANNEL_MESSAGE_SIZE` data bytes)
+    /// encodes to exactly its chunk data plus [`MAX_CHUNK_ENVELOPE_OVERHEAD`], and passes through
+    /// `custom_frame_wire` with zero outer wrapper bytes.
     ///
-    /// [`Delegation::widest_for_test`]: crate::delegation::Delegation::widest_for_test
-    /// [`MAX_CHUNK_ENVELOPE_OVERHEAD`]: crate::consts::MAX_CHUNK_ENVELOPE_OVERHEAD
     /// [`MAX_CHUNK_ENVELOPE_OVERHEAD`]: crate::consts::MAX_CHUNK_ENVELOPE_OVERHEAD
     #[test]
     fn test_chunk_envelope_reserves_are_the_widest_framed_chunk() -> Result<()> {
@@ -812,10 +773,9 @@ mod tests {
         use crate::consts::MAX_CHUNK_ENVELOPE_OVERHEAD;
         use crate::consts::MIN_CHUNK_DATA;
         use crate::consts::TRANSPORT_MAX_SIZE;
-        use crate::delegation::Delegation;
 
-        let key = Delegation::widest_key_for_test();
-        let most_chunks = TRANSPORT_MAX_SIZE.div_ceil(MIN_CHUNK_DATA);
+        let most_chunks =
+            u32::try_from(TRANSPORT_MAX_SIZE.div_ceil(MIN_CHUNK_DATA)).unwrap_or(u32::MAX);
         let chunk = Chunk {
             chunk: [most_chunks, most_chunks],
             data: bytes::Bytes::from(vec![u8::MAX; MAX_CHANNEL_MESSAGE_SIZE]),
@@ -825,29 +785,7 @@ mod tests {
                 ttl_ms: u64::MAX,
             },
         };
-        let mut payload = frame_chunk(
-            MessageSigner::new(&key, u32::MAX),
-            Did::from(u32::MAX),
-            chunk,
-            u64::MAX,
-        )?;
-        assert_eq!(
-            payload.transaction.verification.ts_ms,
-            payload.verification.ts_ms
-        );
-        assert_eq!(
-            payload.transaction.verification.ttl_ms,
-            payload.verification.ttl_ms
-        );
-        for verification in [
-            &mut payload.transaction.verification,
-            &mut payload.verification,
-        ] {
-            verification.ttl_ms = u64::MAX;
-            verification.ts_ms = u64::MAX;
-        }
-
-        let frame = payload.to_wire()?;
+        let frame = chunk.to_wire()?;
         let wire = custom_frame_wire(frame.clone())
             .map_err(|err| Error::InvalidMessage(err.to_string()))?;
         assert_eq!(

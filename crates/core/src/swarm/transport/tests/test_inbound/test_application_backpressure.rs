@@ -150,7 +150,7 @@ async fn test_full_inbox_drops_a_reassembled_message_without_stalling_storage() 
 
     // The final chunk completes the message, whose hand-off to the Application lane is in
     // flight while the storage frame arrives behind it.
-    let (final_delivery, chunk_count) = deliver_chunked(
+    let (final_delivery, _chunk_count) = deliver_chunked(
         callback,
         (&cid, None),
         &peer.session,
@@ -166,20 +166,24 @@ async fn test_full_inbox_drops_a_reassembled_message_without_stalling_storage() 
     peer.receive(&storage).await?;
     await_deliveries(vec![final_delivery]).await?;
 
-    for _ in 0..chunk_count {
-        assert!(matches!(
-            application.next_tapped().await?,
-            Message::Chunk(_)
-        ));
+    let mut saw_custom = false;
+    let mut saw_storage = false;
+    for _ in 0..2 {
+        match application.next_tapped().await? {
+            Message::CustomMessage(custom) if custom.0 == b"reassembled-and-dropped" => {
+                saw_custom = true;
+            }
+            Message::SyncEntriesWithSuccessor(_) => {
+                saw_storage = true;
+            }
+            other => {
+                return Err(Error::InvalidMessage(format!(
+                    "unexpected tapped message: {other:?}"
+                )));
+            }
+        }
     }
-    assert_eq!(
-        application.next_tapped_custom().await?,
-        b"reassembled-and-dropped".to_vec()
-    );
-    assert!(matches!(
-        application.next_tapped().await?,
-        Message::SyncEntriesWithSuccessor(_)
-    ));
+    assert!(saw_custom && saw_storage);
     for position in STORED_POSITIONS {
         assert!(transport
             .dht

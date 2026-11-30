@@ -34,6 +34,9 @@ thread_local! {
     /// Every link-control frame this thread's nodes dispatched, with the peer it went to.
     static DISPATCHED_LINK_CONTROL: RefCell<Vec<(Did, LinkControl)>> =
         const { RefCell::new(Vec::new()) };
+    /// Every fragment frame emitted by an outbound worker on this thread: `(peer, id, [pos, total])`.
+    static EMITTED_FRAGMENTS: RefCell<Vec<(Did, uuid::Uuid, [u32; 2])>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
@@ -118,6 +121,34 @@ pub(super) fn record_encoded_frame(link: LinkDirection, sessions: &PerSlot<Deleg
 pub(crate) fn record_dispatched_link_control(peer: Did, control: &LinkControl) {
     DISPATCHED_LINK_CONTROL
         .with(|dispatched| dispatched.borrow_mut().push((peer, control.clone())));
+}
+
+/// Record `chunk` as emitted to `peer` by an outbound worker on this test thread.
+#[cfg(all(feature = "dummy", not(target_family = "wasm")))]
+pub(super) fn record_emitted_fragment(peer: Did, chunk: &crate::chunk::Chunk) {
+    EMITTED_FRAGMENTS.with(|emitted| {
+        emitted
+            .borrow_mut()
+            .push((peer, chunk.meta.id, chunk.chunk));
+    });
+}
+
+/// Return the number of fragments emitted on this test thread so far.
+#[cfg(all(feature = "dummy", not(target_family = "wasm")))]
+pub(crate) fn emitted_fragments_len_for_test() -> usize {
+    EMITTED_FRAGMENTS.with(|emitted| emitted.borrow().len())
+}
+
+/// Return every fragment emitted on this test thread since `before` in emission order.
+#[cfg(all(feature = "dummy", not(target_family = "wasm")))]
+pub(crate) fn emitted_fragments_since_for_test(before: usize) -> Vec<(Did, uuid::Uuid, [u32; 2])> {
+    EMITTED_FRAGMENTS.with(|emitted| {
+        emitted
+            .borrow()
+            .get(before..)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default()
+    })
 }
 
 type FrameAdmission = (TransferClass, u64, usize);

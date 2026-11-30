@@ -109,15 +109,6 @@ pub(crate) fn record_protection_violation(layer: ProtectionLayer) {
     });
 }
 
-/// Record that the production reassembly barrier held a control frame back.
-pub(crate) fn record_control_waited_for_reassembly() {
-    RUNTIME.with(|runtime| {
-        if let Some(runtime) = runtime.borrow_mut().as_mut() {
-            runtime.observations.record_control_waited_for_reassembly();
-        }
-    });
-}
-
 /// Record repair entries only after a production repair delivery is admitted.
 pub(crate) fn record_repair_entries(entries: usize) {
     RUNTIME.with(|runtime| {

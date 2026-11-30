@@ -614,6 +614,8 @@ pub(crate) enum LinkFrame {
     Payload(Box<WirePayload<'static>>),
     /// A link-control frame.
     Control(LinkControl),
+    /// A sub-signature fragment of a chunked payload frame.
+    Fragment(crate::chunk::Chunk),
 }
 
 impl LinkFrame {
@@ -689,6 +691,9 @@ impl LinkFrame {
             }
             FrameKind::LinkControl => rings_codec::deserialize(body)
                 .map(|control| (Self::Control(control), bytes.len()))
+                .map_err(Error::CodecDeserialize),
+            FrameKind::Fragment => rings_codec::deserialize(body)
+                .map(|chunk| (Self::Fragment(chunk), bytes.len()))
                 .map_err(Error::CodecDeserialize),
         }
     }

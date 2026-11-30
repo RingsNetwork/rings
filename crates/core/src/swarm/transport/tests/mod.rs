@@ -710,7 +710,7 @@ async fn test_nested_reassembled_chunk_is_rejected_without_recursive_callback_en
             data: current,
             meta: ChunkMeta::default(),
         };
-        current = local_wire(Message::Chunk(chunk), &pending.session, transport.dht.did)?;
+        current = chunk.to_wire()?;
     }
 
     reset_on_message_recursion_depth_for_test();
@@ -720,8 +720,11 @@ async fn test_nested_reassembled_chunk_is_rejected_without_recursive_callback_en
         .await
         .expect_err("nested chunks must be rejected");
 
-    assert!(error.to_string().contains("Nested chunk"));
-    assert_eq!(recorder.observed(), 1);
+    assert!(matches!(
+        error.downcast_ref::<Error>(),
+        Some(Error::InvalidChunkMessage)
+    ));
+    assert_eq!(recorder.observed(), 0);
     assert_eq!(recorder.inbounds(), 0);
     assert_eq!(max_on_message_recursion_depth_for_test(), 1);
     assert_eq!(failed_receive_count(&measure, peer)?, 1);

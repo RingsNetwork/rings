@@ -8,10 +8,10 @@ use bytes::Bytes;
 use rings_transport::core::frame::encode_frame_bytes;
 use rings_transport::core::frame::split_protocol_frame;
 use rings_transport::core::frame::FrameHeaderError;
-pub(super) use rings_transport::core::frame::FrameKind;
+pub(crate) use rings_transport::core::frame::FrameKind;
 pub use rings_transport::core::frame::PeerWireVersion;
 pub use rings_transport::core::frame::WireVersionMismatch;
-pub(super) use rings_transport::core::frame::FRAME_HEADER_LEN;
+pub(crate) use rings_transport::core::frame::FRAME_HEADER_LEN;
 use rings_transport::core::frame::FRAME_MAGIC;
 pub use rings_transport::core::frame::WIRE_VERSION;
 
@@ -41,13 +41,13 @@ impl From<FrameHeaderError> for Error {
 }
 
 /// Build the canonical frame `MAGIC ‖ WIRE_VERSION ‖ kind ‖ body`, checking length overflow.
-pub(super) fn frame_bytes(kind: FrameKind, body: &[u8]) -> Result<Bytes> {
+pub(crate) fn frame_bytes(kind: FrameKind, body: &[u8]) -> Result<Bytes> {
     encode_frame_bytes(kind, body).ok_or(Error::MessageSizeOverflow)
 }
 
 /// Read the header of `bytes` (the frame-header law): the kind and body of a protocol frame of
 /// this wire version, and otherwise the refusal.
-pub(super) fn split_frame(bytes: &[u8]) -> Result<(FrameKind, &[u8])> {
+pub(crate) fn split_frame(bytes: &[u8]) -> Result<(FrameKind, &[u8])> {
     split_protocol_frame(bytes).map_err(Error::from)
 }
 

@@ -9,27 +9,18 @@
 use futures::channel::mpsc;
 
 use super::InboundEvent;
+#[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 use super::InboundLane;
 use crate::error::Error;
 use crate::error::Result;
 
 /// Command sent to the inbound actor to reserve, deliver, or cancel a sequenced event.
 pub(super) enum InboundCommand {
-    /// The sequence of an event of `lane` ordered in `category` (`swarm::callback::inbound`'s
-    /// per-category barrier), reserved before the event is ready.
+    /// Sequence slot reserved on `lane` before its event is ready.
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-    Pending {
-        sequence: u64,
-        lane: InboundLane,
-        category: InboundLane,
-    },
-    /// A decoded event ready for ordered dispatch in `category`.
-    Ready {
-        /// Ordering category lane for the ready event.
-        category: InboundLane,
-        /// Ready inbound event payload.
-        event: Box<InboundEvent>,
-    },
+    Pending { sequence: u64, lane: InboundLane },
+    /// A decoded event ready for ordered dispatch on its lane.
+    Ready(Box<InboundEvent>),
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     Cancel { sequence: u64, lane: InboundLane },
 }
@@ -54,7 +45,6 @@ impl InboundSender {
     /// Assign the next sequence number and enqueue a ready event built by `build_event`.
     pub(super) fn submit_ready(
         &mut self,
-        category: InboundLane,
         build_event: impl FnOnce(u64) -> InboundEvent,
     ) -> Result<()> {
         let sequence = self.next_sequence;
@@ -63,31 +53,20 @@ impl InboundSender {
             .ok_or(Error::InboundActorInvariantViolation)?;
         let event = build_event(sequence);
         self.sender
-            .unbounded_send(InboundCommand::Ready {
-                category,
-                event: Box::new(event),
-            })
+            .unbounded_send(InboundCommand::Ready(Box::new(event)))
             .map_err(|_| Error::InboundMailboxClosed)?;
         self.next_sequence = next_sequence;
         Ok(())
     }
 
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-    pub(super) fn reserve(
-        &mut self,
-        lane: InboundLane,
-        category: InboundLane,
-    ) -> Result<InboundTicket> {
+    pub(super) fn reserve(&mut self, lane: InboundLane) -> Result<InboundTicket> {
         let sequence = self.next_sequence;
         let next_sequence = sequence
             .checked_add(1)
             .ok_or(Error::InboundActorInvariantViolation)?;
         self.sender
-            .unbounded_send(InboundCommand::Pending {
-                sequence,
-                lane,
-                category,
-            })
+            .unbounded_send(InboundCommand::Pending { sequence, lane })
             .map_err(|_| Error::InboundMailboxClosed)?;
 
         self.next_sequence = next_sequence;

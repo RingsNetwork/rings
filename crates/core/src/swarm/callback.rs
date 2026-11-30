@@ -9,12 +9,12 @@ use futures::lock::Mutex as FuturesMutex;
 use rings_transport::core::callback::InboundCreditLease;
 use rings_transport::core::pool::ChannelLane;
 
+use crate::chunk::Chunk;
 use crate::chunk::MessageReassembler;
 use crate::dht::Did;
 use crate::message::LinkWindows;
 use crate::message::Message;
 use crate::message::MessageHandler;
-use crate::message::MessageKind;
 use crate::message::MessagePayload;
 use crate::swarm::session_link::DelegationLessor;
 use crate::swarm::transport::PendingConnectionAttempt;
@@ -211,15 +211,23 @@ pub(super) struct InboundFrameLease {
     in_flight: crate::swarm::transport::FrameInFlight,
 }
 
-/// One verified frame waiting for admission, with everything its delivery needs.
+/// Payload body retained by [`HeldInboundFrame`] while awaiting connection admission.
+enum HeldInboundBody {
+    /// Whole verified protocol payload frame.
+    Prepared(Box<PreparedInboundFrame>),
+    /// Sub-signature fragment awaiting ordered reassembly upon admission.
+    Fragment(Chunk),
+}
+
+/// One frame waiting for admission, with everything its delivery needs.
 ///
 /// The peer's authentication is not kept: it is judged as of delivery, when the handshake it
 /// was waiting for has been admitted.
 struct HeldInboundFrame {
     /// Authenticated peer DID that sent the frame.
     peer: Did,
-    /// Pre-verified and decoded frame payload and classification.
-    prepared: PreparedInboundFrame,
+    /// Prepared whole frame or raw fragment awaiting admission.
+    body: HeldInboundBody,
     /// Raw frame bytes and transport credit lease kept while held.
     lease: InboundFrameLease,
 }
@@ -276,8 +284,6 @@ pub(super) struct PreparedInboundFrame {
     payload: MessagePayload,
     /// Decoded inner protocol message.
     message: Message,
-    /// Discriminant classifying `message`.
-    kind: MessageKind,
     /// Inbound scheduling lane assigned to this frame.
     lane: InboundLane,
 }

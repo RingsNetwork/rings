@@ -849,24 +849,27 @@ fn test_inbound_capacity_refines_the_model_ledger() {
     }
 
     // 2. End-to-end `Waitlist` lockstep replay on `Arc<InboundCapacity>`:
-    //    Hold `252 MiB` across two peers on `Storage` (`126 MiB + 126 MiB`), leaving only `1 MiB`
-    //    (`DhtControl`'s fixed reservation) out of the `253 MiB` available outside lanes 2..4, and
+    //    Hold `INBOUND_MODEL_MAILBOX_BYTES - other_reserved - 1 MiB` across two peers on `Storage`,
+    //    leaving only `1 MiB` (`DhtControl`'s fixed reservation) outside the non-tested lanes, and
     //    hold that `1 MiB` on `DhtControl` with `holder_ctrl`. Then queue request 3 (`1 MiB` on
     //    `DhtControl`), request 4 (`1 MiB` on `DhtControl`), and request 1 (`2 MiB` borrower on
     //    `Storage`), and verify step-by-step release ordering!
     let capacity = Arc::new(InboundCapacity::new());
+    let storage_fill = INBOUND_MODEL_MAILBOX_BYTES - other_reserved - MIB;
+    let bg_a_bytes = storage_fill / 2;
+    let bg_b_bytes = storage_fill - bg_a_bytes;
     let bg_a = capacity
         .try_admit(&InboundRequest::bytes_for_test(
             Some(Did::from(10_u32)),
             InboundLane::Storage,
-            126 * MIB,
+            bg_a_bytes,
         ))
         .expect("background storage borrower A");
     let bg_b = capacity
         .try_admit(&InboundRequest::bytes_for_test(
             Some(Did::from(11_u32)),
             InboundLane::Storage,
-            126 * MIB,
+            bg_b_bytes,
         ))
         .expect("background storage borrower B");
     let holder_ctrl = capacity

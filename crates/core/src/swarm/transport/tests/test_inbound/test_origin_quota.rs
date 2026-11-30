@@ -108,7 +108,7 @@ async fn normal_and_reassembled_messages_each_consume_one_logical_byte_cost() ->
     let relay = pending_peer(&transport).await?;
     relay.activate(&transport)?;
 
-    let (last, chunk_count) = deliver_leading_chunks(
+    let (last, _chunk_count) = deliver_leading_chunks(
         &relay.callback,
         (&relay.peer.to_string(), None),
         &relay.session,
@@ -130,7 +130,7 @@ async fn normal_and_reassembled_messages_each_consume_one_logical_byte_cost() ->
             OriginQuotaError::ByteRateExhausted { .. }
         ))
     ));
-    assert_eq!(application.observed(), chunk_count.saturating_add(2));
+    assert_eq!(application.observed(), 2);
     assert_eq!(application.inbounds(), 2);
     assert_eq!(
         swarm

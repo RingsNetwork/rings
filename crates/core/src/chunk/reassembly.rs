@@ -19,13 +19,13 @@ use crate::utils::get_epoch_ms;
 /// its first chunk took for the whole message.
 pub(super) struct Pending<C> {
     /// total number of chunks the message claims (from `chunk[1]`).
-    total: usize,
+    total: u32,
     /// `d₀`, the data length of the first chunk, which no later chunk may exceed, so the
     /// message's data never passes the `n·d₀` its first chunk was charged for.
     first_len: usize,
     /// received positions -> bytes. A `BTreeMap` dedups by position (first write wins) and keeps
     /// the data ordered, so assembly is a single in-order concat.
-    pub(super) slots: BTreeMap<usize, Bytes>,
+    pub(super) slots: BTreeMap<u32, Bytes>,
     /// creation time of the first chunk seen, used for TTL eviction.
     ts_ms: u64,
     /// Time-to-live in milliseconds of the first chunk seen, used for TTL eviction.
@@ -61,7 +61,7 @@ impl<C> Pending<C> {
     /// Complete iff every position has arrived. Each inserted position is unique (map key) and in
     /// `0..total`, so `slots.len() == total` iff the present set is exactly `{0..total-1}`.
     fn is_complete(&self) -> bool {
-        self.slots.len() == self.total
+        u32::try_from(self.slots.len()).ok() == Some(self.total)
     }
 
     /// Whether `chunk`, carried on `carrier`, joins this in-flight message: it agrees on the
@@ -494,12 +494,13 @@ impl<C> MessageReassembler<C> {
         }
 
         let [position, total] = chunk.chunk;
+        let total_usize = usize::try_from(total).unwrap_or(usize::MAX);
         // A real message has at least one chunk and every position in `0..total`.
         if total == 0 || position >= total {
             return Err(Rejected::Malformed);
         }
         // Cap the slot count: a forged `total` is refused before it can allocate a huge `BTreeMap`.
-        if total > self.limits.max_chunks_per_message {
+        if total_usize > self.limits.max_chunks_per_message {
             return Err(Rejected::TooManyChunks);
         }
         // One chunk cannot exceed one data-channel message.
@@ -521,7 +522,7 @@ impl<C> MessageReassembler<C> {
             }
             // `(n − 1)·d₀ < max`: an honest message of at most `max` bytes cut into chunks of
             // `d₀` has `n = ⌈len / d₀⌉`, so its first `n − 1` chunks hold fewer than `max` bytes.
-            None if (total - 1).saturating_mul(chunk.data.len())
+            None if (total_usize - 1).saturating_mul(chunk.data.len())
                 >= self.limits.max_message_bytes =>
             {
                 Err(Rejected::PerMessageBytes)

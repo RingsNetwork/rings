@@ -2,7 +2,6 @@
 use bytes::Bytes;
 
 use super::*;
-use crate::chunk::ChunkMeta;
 use crate::delegation::DelegateeKey;
 use crate::dht::entry::EntryKind;
 use crate::dht::entry::EntryOperation;
@@ -235,11 +234,6 @@ sample_message_body!(RelayHolderFound, |fixture| RelayHolderFound {
     request_id: uuid::Uuid::nil(),
     holder: Some(fixture.did),
     horizon: None,
-});
-sample_message_body!(Chunk, |fixture| Chunk {
-    chunk: [0, 1],
-    data: Bytes::from(fixture.did.to_string()),
-    meta: ChunkMeta::default(),
 });
 
 fn sample_probe_offer(fixture: &MessageFixture) -> Result<(ProbeOffer, ProvisionalServiceReceipt)> {

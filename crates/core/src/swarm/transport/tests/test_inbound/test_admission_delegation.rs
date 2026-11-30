@@ -14,7 +14,6 @@ use super::super::pending_peer_with_key;
 use super::super::relayed_payload;
 use super::super::unbound_peer;
 use super::super::PendingPeer;
-use super::local_wire;
 use crate::chunk::Chunk;
 use crate::delegation::DelegateeKey;
 use crate::dht::Did;
@@ -246,7 +245,6 @@ async fn test_reassembled_neighbour_traffic_skips_only_the_message_limit() -> Re
     let [local, neighbour] = fixed_secret_keys::<2>()?;
     let harness = Harness::with_defaults(&local)?;
     let neighbour = harness.peer(&neighbour, true).await?;
-    let local = harness.swarm.did();
     let original =
         neighbour.custom_payload(&harness.transport, &[DELEGATED_PREFIX, &[7; 512]].concat())?;
     let cost =
@@ -254,7 +252,7 @@ async fn test_reassembled_neighbour_traffic_skips_only_the_message_limit() -> Re
     let chunks: Vec<Chunk> = Chunk::stream(original.to_wire()?, 64).collect();
     assert!(chunks.len() > 1);
     for chunk in chunks {
-        let frame = local_wire(Message::Chunk(chunk), &neighbour.session, local)?;
+        let frame = chunk.to_wire()?;
         harness.deliver(&neighbour, &frame).await?;
     }
     assert_eq!(

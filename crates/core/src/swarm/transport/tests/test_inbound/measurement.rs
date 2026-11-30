@@ -74,15 +74,12 @@ impl BufferedPartial {
         let ts_ms = u128::from(meta.ts_ms);
         self.set_clock(ts_ms);
         let expiry = ts_ms.saturating_add(u128::from(meta.ttl_ms));
-        let frame = local_wire(
-            Message::Chunk(Chunk {
-                chunk: [0, 2],
-                data: Bytes::from_static(data),
-                meta,
-            }),
-            &self.pending.session,
-            self.transport.dht.did,
-        )?;
+        let frame = Chunk {
+            chunk: [0, 2],
+            data: Bytes::from_static(data),
+            meta,
+        }
+        .to_wire()?;
         self.pending.receive(&frame).await?;
         // The open message holds the charge its first chunk took on the mailbox ledger.
         assert!(self.transport.inbound_capacity().admitted_count_for_test() > 0);
@@ -127,15 +124,12 @@ async fn test_invalid_chunk_shape_records_peer_receive_failure() -> Result<()> {
     let transport = Arc::new(transport_with_measure(measure.clone())?);
     let pending = pending_peer(&transport).await?;
     pending.activate(&transport)?;
-    let frame = local_wire(
-        Message::Chunk(Chunk {
-            chunk: [0, 0],
-            data: Bytes::from_static(b"invalid"),
-            meta: ChunkMeta::default(),
-        }),
-        &pending.session,
-        transport.dht.did,
-    )?;
+    let frame = Chunk {
+        chunk: [0, 0],
+        data: Bytes::from_static(b"invalid"),
+        meta: ChunkMeta::default(),
+    }
+    .to_wire()?;
 
     let error = pending
         .callback
@@ -164,8 +158,7 @@ async fn test_reassembly_rejections_score_only_invalid_input_and_release_resourc
         data: Bytes::from_static(b"first"),
         meta: ChunkMeta::default(),
     };
-    let deliver =
-        |chunk: Chunk| local_wire(Message::Chunk(chunk), &pending.session, transport.dht.did);
+    let deliver = |chunk: Chunk| chunk.to_wire();
 
     pending.receive(&deliver(first.clone())?).await?;
     assert!(capacity.admitted_count_for_test() > 0);

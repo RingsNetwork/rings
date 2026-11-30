@@ -287,9 +287,4 @@ impl Delegation {
             ..Self::widest_for_test()
         }
     }
-
-    /// A delegatee key that signs under [`Self::widest_for_test`].
-    pub(crate) fn widest_key_for_test() -> super::DelegateeKey {
-        super::DelegateeKey::from_parts(Self::widest_for_test(), crate::ecc::SecretKey::random())
-    }
 }

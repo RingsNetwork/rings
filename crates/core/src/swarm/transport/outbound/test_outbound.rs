@@ -1,7 +1,6 @@
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use bytes::Bytes;
 use futures::channel::oneshot;
 
 use super::capacity::OUTBOUND_DATA_RESERVED_TRANSFERS;
@@ -656,11 +655,6 @@ fn test_message_classification_is_local_and_control_first() {
     let query = Message::QueryForTopoInfoSend(crate::message::QueryForTopoInfoSend::new_for_sync(
         Did::from(2_u32),
     ));
-    let chunk = Message::Chunk(crate::chunk::Chunk {
-        chunk: [0, 1],
-        data: Bytes::new(),
-        meta: crate::chunk::ChunkMeta::default(),
-    });
     let app = Message::custom(b"hello").expect("custom message must build");
 
     assert_wire_classification(&dht, "ProbeRequest", TransferClass::DhtControl);
@@ -668,7 +662,6 @@ fn test_message_classification_is_local_and_control_first() {
     assert_wire_classification(&app, "CustomMessage", TransferClass::Application);
     assert_wire_classification(&e2e, "E2eHandshakeRequest", TransferClass::E2e);
     assert_wire_classification(&query, "QueryForTopoInfoSend", TransferClass::DhtControl);
-    assert_wire_classification(&chunk, "Chunk", TransferClass::Application);
 }
 
 #[cfg(not(target_family = "wasm"))]
