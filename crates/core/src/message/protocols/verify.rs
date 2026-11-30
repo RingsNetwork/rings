@@ -518,7 +518,7 @@ mod tests {
         let mut expected = vec![tag.len() as u8];
         expected.extend_from_slice(tag);
         expected.extend_from_slice(&NETWORK_ID.to_be_bytes());
-        expected.extend_from_slice(&3u128.to_be_bytes());
+        expected.extend_from_slice(&3u64.to_be_bytes());
         expected.extend_from_slice(&5u64.to_be_bytes());
         expected.extend_from_slice(b"data");
         assert_eq!(transcript, expected);
