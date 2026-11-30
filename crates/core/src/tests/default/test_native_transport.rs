@@ -12,8 +12,9 @@ use crate::dht::StorageSyncPurpose;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::test_probe_request;
 use crate::message::CustomMessage;
+use crate::message::FindSuccessorReport;
+use crate::message::FindSuccessorReportHandler;
 use crate::message::Message;
 use crate::message::MessageCategory;
 use crate::message::MessageLimit;
@@ -82,7 +83,10 @@ async fn test_native_transport_control_interleaves_the_shared_multiframe_storage
         node1
             .swarm
             .send_direct_core_message_for_test(
-                Message::ProbeRequest(test_probe_request(round)),
+                Message::FindSuccessorReport(FindSuccessorReport {
+                    did: node2.did(),
+                    handler: FindSuccessorReportHandler::None,
+                }),
                 node2.did(),
             )
             .await?;
@@ -216,11 +220,14 @@ async fn test_a_stalled_class_channel_holds_only_its_class_and_keeps_its_order()
     }
 
     let probes: u8 = 4;
-    for nonce in 0..probes {
+    for _ in 0..probes {
         node1
             .swarm
             .send_direct_core_message_for_test(
-                Message::ProbeRequest(test_probe_request(nonce)),
+                Message::FindSuccessorReport(FindSuccessorReport {
+                    did: peer,
+                    handler: FindSuccessorReportHandler::None,
+                }),
                 peer,
             )
             .await?;
@@ -231,7 +238,7 @@ async fn test_a_stalled_class_channel_holds_only_its_class_and_keeps_its_order()
         entered += usize::from(backlog_index(&payload)?.is_some());
         controls += u8::from(matches!(
             payload.transaction.data::<Message>()?,
-            Message::ProbeRequest(_)
+            Message::FindSuccessorReport(_)
         ));
     }
     // Control crossed while the Application lane stayed held at its first frame.

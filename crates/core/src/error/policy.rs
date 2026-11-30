@@ -59,7 +59,6 @@ impl Error {
                     | Self::ConnectionAttemptCancelled { .. }
                     | Self::ConnectionAttemptSuperseded { .. }
                     | Self::OutboundTransferCancelled { .. }
-                    | Self::NonDirectProbeTranscript
             )
     }
 
@@ -129,7 +128,7 @@ impl Error {
             | Self::TransactionReplayStreamUnavailable { .. }
             | Self::TransactionReplayUnscheduled(_)
             // accounting and delegation
-            | Self::OriginQuota(_) | Self::ServiceReceipt(_) | Self::ProvisionalEvidence(_)
+            | Self::OriginQuota(_)
             | Self::UnmarkedFrame | Self::IncompatibleWireVersion(_)
             | Self::DelegationReferenceUnresolved(_)
             | Self::DelegationNotYetValid | Self::DelegationExpired
@@ -166,7 +165,7 @@ impl Error {
             | Self::CodecDeserialize(_) | Self::BadHexInCache(_) | Self::BadCHexInCache
             | Self::BadArrayInCache(_) | Self::MessageEncryptionFailed(_)
             | Self::MessageDecryptionFailed(_) | Self::AeadWrappedKeyBlockCount { .. }
-            | Self::InvalidMessage(_) | Self::NonDirectProbeTranscript
+            | Self::InvalidMessage(_)
             | Self::InvalidChunkMessage
             | Self::MessageTooLarge(_) | Self::MessageSizeOverflow
             // connection lifecycle
@@ -271,7 +270,6 @@ mod tests {
             Error::SwarmStopped,
             Error::SwarmClosed,
             Error::LockPoisoned,
-            Error::NonDirectProbeTranscript,
         ];
         for error in non_peer_faults {
             assert!(
@@ -279,7 +277,6 @@ mod tests {
                 "expected {error:?} not to record peer send failure"
             );
         }
-        assert!(Error::NonDirectProbeTranscript.is_transient_inbound_rejection());
         assert!(
             !Error::InvalidMessage("arbitrary invalid message".to_string())
                 .is_transient_inbound_rejection()

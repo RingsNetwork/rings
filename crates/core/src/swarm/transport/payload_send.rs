@@ -98,6 +98,8 @@ struct OutboundSendLog {
     category: MessageCategory,
     /// Whether this locally originated send begins a successor lookup round.
     starts_successor_lookup: bool,
+    /// Whether this transfer represents a logical protocol message observed by `SwarmObserver`.
+    observes_message: bool,
     /// Completion policy (detached or tracked) governing this send.
     completion: OutboundCompletion,
 }
@@ -139,6 +141,7 @@ impl OutboundPreparation {
                 self.message_kind,
                 OutboundMessageKind::FindSuccessorSend
             ) && self.origin == local,
+            observes_message: true,
             completion,
         }
     }
@@ -741,6 +744,127 @@ impl SwarmTransport {
                              its first frame was admitted"
                         );
                     }
+                }
+            }))
+            .await;
+        Ok(())
+    }
+
+    /// Answer an inbound `LinkControl::Ping(nonce)` on `attempt` with `LinkControl::Pong(nonce)`
+    /// under [`SenderBound::Answer`] (#1370).
+    pub(crate) async fn send_probe_pong(
+        &self,
+        attempt: super::PendingConnectionAttempt,
+        nonce: u64,
+    ) -> Result<()> {
+        self.send_liveness_control_enqueued(
+            attempt,
+            crate::message::LinkControl::Pong(nonce),
+            SenderBound::Answer,
+            None,
+        )
+        .await
+    }
+
+    /// Queue an unsigned liveness [`crate::message::LinkControl`] (`Ping` / `Pong`) on `attempt`'s
+    /// priority control lane under `bound` (`SenderBound::Probe` or `SenderBound::Answer`, #1370)
+    /// and watch its first-frame admission apart from the caller.
+    pub(crate) async fn send_liveness_control_enqueued(
+        &self,
+        attempt: super::PendingConnectionAttempt,
+        control: crate::message::LinkControl,
+        bound: SenderBound,
+        deadline: Option<Duration>,
+    ) -> Result<()> {
+        let did = attempt.peer();
+        let queue_admission = QueueAdmission::Bounded(bound);
+        let wire_bytes = control.to_wire()?.len();
+        let tx_id = control
+            .liveness_correlation_id()
+            .unwrap_or_else(uuid::Uuid::nil);
+        #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+        if control.liveness_correlation_id().is_some() {
+            crate::simulation::record_outbound_submission(tx_id);
+        }
+        let timeout_budget = deadline.unwrap_or_else(first_frame_deadline);
+        let mut deadline_fut = Box::pin(sleep(timeout_budget).fuse());
+        let admission = DetachedAdmission::new();
+        let capacity_permit = self
+            .reserve_outbound_capacity(
+                did,
+                TransferDemand::new(MessageCategory::DhtControl, wire_bytes),
+                queue_admission,
+            )
+            .await?;
+        let admitted = self
+            .connection_for_send(did, queue_admission, false)
+            .await?;
+        if admitted.attempt() != attempt {
+            return Err(Error::ConnectionAttemptSuperseded {
+                peer: did,
+                generation: attempt.generation(),
+            });
+        }
+        let Some(handle) =
+            admitted.with_current_connection(|_| self.outbound_schedulers.handle(did))?
+        else {
+            return Ok(());
+        };
+        let handle = handle?;
+        admitted.ensure_current()?;
+        let kind_label = match control {
+            crate::message::LinkControl::Ping(_) => "LinkControl::Ping",
+            crate::message::LinkControl::Pong(_) => "LinkControl::Pong",
+            crate::message::LinkControl::Known { .. } => "LinkControl::Known",
+            crate::message::LinkControl::Unknown(_) => "LinkControl::Unknown",
+        };
+        let (transfer, receiver) = OutboundTransfer::control(
+            OutboundTransferRoute::new(
+                MessageCategory::DhtControl,
+                did,
+                admitted.clone(),
+                ChunkSendPermit::Always,
+            ),
+            control,
+            OutboundCompletion::Detached,
+            admission.stop_token(),
+            Some(admission.clone()),
+        );
+        let prepared = PreparedOutboundTransfer {
+            admitted,
+            handle: handle.clone(),
+            transfer,
+            capacity_permit,
+            receiver,
+            log: OutboundSendLog {
+                origin: self.dht.did,
+                next_hop: did,
+                destination: did,
+                relay_destination: did,
+                tx_id,
+                message_kind: kind_label,
+                category: MessageCategory::DhtControl,
+                starts_successor_lookup: false,
+                observes_message: false,
+                completion: OutboundCompletion::Detached,
+            },
+        };
+        let enqueued = EnqueuedDetached {
+            peer: did,
+            timeout_budget,
+            submitted: self.submit_prepared(prepared),
+            cancel_on_drop: DetachedAdmissionOnDrop::new(admission, handle),
+        };
+        let local = self.dht.did;
+        self.admission_watcher
+            .watch(Box::pin(async move {
+                if let Err(error) = enqueued.await_admission(&mut deadline_fut).await {
+                    tracing::debug!(
+                        local = %local,
+                        peer = %did,
+                        error = ?error,
+                        "liveness control frame dropped before admission"
+                    );
                 }
             }))
             .await;

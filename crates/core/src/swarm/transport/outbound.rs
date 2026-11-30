@@ -877,6 +877,9 @@ impl OutboundWorker {
                 test_trace::record_emitted_fragment(self.peer, &chunk);
                 chunk.to_wire().map(|bytes| Some((bytes, context)))
             }
+            Some((OutboundFrame::Control(control), context)) => {
+                control.to_wire().map(|bytes| Some((bytes, context)))
+            }
             None => Ok(None),
         };
         Some(match encoded {
@@ -909,14 +912,18 @@ impl OutboundWorker {
             }
             ActiveFrameStep::Complete => {
                 if let Some(runnable) = self.active.take() {
-                    let useful_bytes = runnable.item().scheduled.transfer.useful_bytes();
+                    let transfer = &runnable.item().scheduled.transfer;
+                    let useful_bytes = transfer.useful_bytes();
+                    let records_sent = transfer.records_sent_measurement();
                     self.terminate_transfer(
                         runnable,
                         Ok(SendCompletionOutcome::Succeeded),
                         TerminationFairness::AlreadyAdvanced,
                     );
-                    self.measurements
-                        .record(OutboundMeasurement::Sent { useful_bytes });
+                    if records_sent {
+                        self.measurements
+                            .record(OutboundMeasurement::Sent { useful_bytes });
+                    }
                 }
             }
             ActiveFrameStep::Failed(error) => {

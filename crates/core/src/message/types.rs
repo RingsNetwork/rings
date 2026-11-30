@@ -25,9 +25,6 @@ use crate::error::Result;
 use crate::message::e2e::E2eHandshakeRequest;
 use crate::message::e2e::E2eHandshakeResponse;
 use crate::message::e2e::E2eStreamFrame;
-use crate::message::ProbeAcknowledgement;
-use crate::message::ProbeOffer;
-use crate::message::ProbeRequest;
 
 mod relay_holder;
 mod store_report;
@@ -473,60 +470,54 @@ macro_rules! with_message_variants {
             3 => FindSuccessorReport(FindSuccessorReport): DhtControl, NoStorageRoute,
             /// Remote message of notify a predecessor.
             4 => NotifyPredecessorSend(NotifyPredecessorSend): DhtControl, NoStorageRoute,
-            /// Beneficiary request initiating the provisional Probe transcript.
-            5 => ProbeRequest(ProbeRequest): DhtControl, NoStorageRoute,
-            /// Provider offer carrying the signed request, completion, and claim.
-            6 => ProbeOffer(Box<ProbeOffer>): DhtControl, NoStorageRoute,
             /// Remote message for searching an entry.
-            7 => SearchEntry(SearchEntry): Storage, NoStorageRoute,
+            5 => SearchEntry(SearchEntry): Storage, NoStorageRoute,
             /// Response when entries are found.
-            8 => FoundEntry(FoundEntry): Storage, NoStorageRoute,
+            6 => FoundEntry(FoundEntry): Storage, NoStorageRoute,
             /// Remote message for entry operations.
-            9 => OperateEntry(PlacedEntryOperation): Storage, NoStorageRoute,
+            7 => OperateEntry(PlacedEntryOperation): Storage, NoStorageRoute,
             /// Remote message for entry syncing.
-            10 => SyncEntriesWithSuccessor(SyncEntriesWithSuccessor): Storage, StorageRoute,
+            8 => SyncEntriesWithSuccessor(SyncEntriesWithSuccessor): Storage, StorageRoute,
             /// Response after synced entries are durably persisted.
-            11 => SyncEntriesWithSuccessorReport(SyncEntriesWithSuccessorReport): Storage, NoStorageRoute,
+            9 => SyncEntriesWithSuccessorReport(SyncEntriesWithSuccessorReport): Storage, NoStorageRoute,
             /// Custom messages.
-            12 => CustomMessage(CustomMessage): Application, NoStorageRoute,
+            10 => CustomMessage(CustomMessage): Application, NoStorageRoute,
             /// Request to negotiate E2E ElGamal encryption with a signed public key.
-            13 => E2eHandshakeRequest(E2eHandshakeRequest): E2e, NoStorageRoute,
+            11 => E2eHandshakeRequest(E2eHandshakeRequest): E2e, NoStorageRoute,
             /// Response accepting E2E ElGamal encryption with a signed public key.
-            14 => E2eHandshakeResponse(E2eHandshakeResponse): E2e, NoStorageRoute,
+            12 => E2eHandshakeResponse(E2eHandshakeResponse): E2e, NoStorageRoute,
             /// Direct ElGamal-encrypted E2E stream frame.
-            15 => E2eStreamFrame(E2eStreamFrame): E2e, NoStorageRoute,
+            13 => E2eStreamFrame(E2eStreamFrame): E2e, NoStorageRoute,
             /// Remote message of query topological info of a node.
-            16 => QueryForTopoInfoSend(QueryForTopoInfoSend): DhtControl, NoStorageRoute,
+            14 => QueryForTopoInfoSend(QueryForTopoInfoSend): DhtControl, NoStorageRoute,
             /// Response of QueryForTopoInfoSend.
-            17 => QueryForTopoInfoReport(QueryForTopoInfoReport): DhtControl, NoStorageRoute,
-            /// Beneficiary acknowledgement completing the provisional receipt.
-            18 => ProbeAcknowledgement(Box<ProbeAcknowledgement>): DhtControl, NoStorageRoute,
+            15 => QueryForTopoInfoReport(QueryForTopoInfoReport): DhtControl, NoStorageRoute,
             /// A node passing the previous relay holder it knows to its successor head.
-            19 => AnnounceRelayHolder(AnnounceRelayHolder): Storage, NoStorageRoute,
+            16 => AnnounceRelayHolder(AnnounceRelayHolder): Storage, NoStorageRoute,
             /// A recipient fetching its relay inbox from its holder.
-            20 => FetchRelayInbox(FetchRelayInbox): Storage, NoStorageRoute,
+            17 => FetchRelayInbox(FetchRelayInbox): Storage, NoStorageRoute,
             /// The holder's answer to FetchRelayInbox.
-            21 => RelayInboxReport(RelayInboxReport): Storage, NoStorageRoute,
+            18 => RelayInboxReport(RelayInboxReport): Storage, NoStorageRoute,
             /// A relay hold refused by its target, reported to its writer.
-            22 => RelayCarrierRefused(RelayCarrierRefused): Storage, NoStorageRoute,
+            19 => RelayCarrierRefused(RelayCarrierRefused): Storage, NoStorageRoute,
             /// A relay hold taken by its holder, acknowledged to its writer.
-            23 => RelayCarrierHeld(RelayCarrierHeld): Storage, NoStorageRoute,
+            20 => RelayCarrierHeld(RelayCarrierHeld): Storage, NoStorageRoute,
             /// A keeper asking a relay key's owner for its holder.
-            24 => FindRelayHolder(FindRelayHolder): Storage, NoStorageRoute,
+            21 => FindRelayHolder(FindRelayHolder): Storage, NoStorageRoute,
             /// The owner's answer to FindRelayHolder.
-            25 => RelayHolderFound(RelayHolderFound): Storage, NoStorageRoute,
+            22 => RelayHolderFound(RelayHolderFound): Storage, NoStorageRoute,
             /// A holder forwarding a hold it took to another member of the hold's key.
-            26 => ReplicateRelayHold(ReplicateRelayHold): Storage, NoStorageRoute,
+            23 => ReplicateRelayHold(ReplicateRelayHold): Storage, NoStorageRoute,
             /// A node's declaration of relay custody once it changes after the handshake.
-            27 => DeclareRelayCustody(DeclareRelayCustody): Storage, NoStorageRoute,
+            24 => DeclareRelayCustody(DeclareRelayCustody): Storage, NoStorageRoute,
             /// A member's coalesced repair offer to one chain neighbour.
-            28 => RelayCarrierDigests(RelayCarrierDigests): Storage, NoStorageRoute,
+            25 => RelayCarrierDigests(RelayCarrierDigests): Storage, NoStorageRoute,
             /// A chain neighbour asking for the carriers it lacks.
-            29 => RelayCarriersWanted(RelayCarriersWanted): Storage, NoStorageRoute,
+            26 => RelayCarriersWanted(RelayCarriersWanted): Storage, NoStorageRoute,
             /// The owner's report of a reported entry operation, to its origin (#866).
-            30 => EntryStoreReport(EntryStoreReport): Storage, NoStorageRoute,
+            27 => EntryStoreReport(EntryStoreReport): Storage, NoStorageRoute,
             /// A leaving node's best-effort departure announcement to its predecessor and successor head (#1057).
-            31 => Leave(Leave): DhtControl, NoStorageRoute,
+            28 => Leave(Leave): DhtControl, NoStorageRoute,
         }
     };
 }

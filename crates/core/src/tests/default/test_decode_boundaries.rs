@@ -130,9 +130,13 @@ fn test_generated_link_frame_decode_boundary_inputs_keep_the_receiver_bounded() 
                     }
                 }
             }
-            // The receiving end acts on no control frame: leases and disclaimers are the
-            // sending end's.
-            Ok(LinkFrame::Control(LinkControl::Known { .. } | LinkControl::Unknown(_)))
+            // The receiving end acts on no lease/ping control frame in the lessor table.
+            Ok(LinkFrame::Control(
+                LinkControl::Known { .. }
+                | LinkControl::Unknown(_)
+                | LinkControl::Ping(_)
+                | LinkControl::Pong(_),
+            ))
             | Ok(LinkFrame::Fragment(_))
             | Err(_) => {}
         }

@@ -26,7 +26,6 @@ use crate::dns_relay;
 use crate::dns_relay::ServiceOffer;
 use crate::dns_relay::ServicesConfig;
 use crate::extension::protocols::relay::RelayHandle;
-use crate::measure::EvidenceCollectorIdentity;
 use crate::measure::PeriodicMeasure;
 use crate::native::api_auth::load_or_create_api_token;
 use crate::native::api_auth::ApiSecurity;
@@ -366,15 +365,8 @@ async fn build_processor<H: NativeDaemonHooks>(
     hooks: &mut H,
 ) -> anyhow::Result<Arc<Processor>> {
     let stores = NodeStores::open(&data_storage, &measure_storage).await?;
-    let collector =
-        EvidenceCollectorIdentity::new(pc.network_id(), pc.delegatee_key().delegator_did());
-    let measure = PeriodicMeasure::new_with_evidence_storage_and_clock(
-        stores.measure,
-        stores.evidence,
-        collector,
-        pc.clock().clone(),
-    )
-    .await?;
+    let measure =
+        PeriodicMeasure::new_with_shared_clock(stores.measure, pc.clock().clone()).await?;
 
     let builder = ProcessorBuilder::from_config(pc)?
         .storage(stores.data)

@@ -16,7 +16,7 @@
 //! exhaustive by construction:
 //!
 //! - The formats are traced by serde reflection from the frames' roots (the payload frame, the
-//!   link-control frame, the message and the probe completion its transaction data carries):
+//!   link-control frame, the fragment frame, and the message):
 //!   every type they reach, every variant of every enum, every field, as `rings_codec` encodes
 //!   it, an enum by its variant's index. So inserting a variant, or changing a field of a
 //!   variant no sample takes, moves the `format/registry` golden.
@@ -73,7 +73,6 @@ use crate::message::HopBudget;
 use crate::message::Message;
 use crate::message::MessageRelay;
 use crate::message::MessageSigner;
-use crate::message::ProbeCompletion;
 use crate::message::SignalingPath;
 use crate::message::SigningDomain;
 use crate::simulation::ProtectionProfile;
@@ -86,7 +85,7 @@ use crate::simulation::SimulationRuntimeGuard;
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
     7,
-    "c65ca7a53552ce370f26d1ec2c705630b9744ef76eaf9f528b71a4bd900ecc8d",
+    "488870bf0bdd4626f807dbd503874523f7dda561624a82e8172273494b2871ad",
 );
 
 /// The overlay every golden is signed in.
@@ -211,6 +210,8 @@ fn link_control_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
             remaining_ms: GOLDEN_LEASE_MS,
         },
         LinkControl::Unknown(digest),
+        LinkControl::Ping(0x1370),
+        LinkControl::Pong(0x1370),
     ];
     let named = controls
         .iter()
@@ -347,7 +348,6 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
         LinkControl,
         crate::chunk::Chunk,
         Message,
-        ProbeCompletion,
         super::DelegationRef<'_>,
         super::PacketRoute<'_>,
         crate::dht::entry::EntryKind,
@@ -356,7 +356,6 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
         crate::message::FindSuccessorThen,
         crate::message::QueryFor,
         crate::dht::RelayCustody,
-        crate::message::ServiceKind,
         SignalingPath,
         crate::dht::StorageSyncDestination,
         crate::dht::StorageSyncPurpose,

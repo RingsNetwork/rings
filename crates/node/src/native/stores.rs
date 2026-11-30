@@ -8,7 +8,6 @@
 //! <data>/../transaction-replay replay windows       Authoritative   TRANSACTION_REPLAY_STORAGE_CAPACITY
 //! <data>/../onion-entry-guards entry guards         DurableCache    ONION_ENTRY_GUARD_STORAGE_CAPACITY
 //! <measure>               peer measurements         Disposable      configured budget
-//! <measure>/../provisional-evidence                 Disposable      the measure budget
 //! ```
 //!
 //! Every store beside the data or the measure store is a sibling directory of it
@@ -30,7 +29,6 @@ pub use crate::consts::RELAY_INBOX_STORAGE_CAPACITY;
 pub use crate::consts::TRANSACTION_REPLAY_STORAGE_CAPACITY;
 use crate::error::Error;
 use crate::error::Result;
-use crate::measure::EvidenceStorage;
 use crate::measure::MeasureStorage;
 use crate::native::config::StorageConfig;
 use crate::native::config::DEFAULT_STORAGE_CAPACITY;
@@ -44,8 +42,6 @@ pub const ONION_ENTRY_GUARD_STORAGE_DIR: &str = "onion-entry-guards";
 pub const TRANSACTION_REPLAY_STORAGE_DIR: &str = "transaction-replay";
 /// Directory of the relay-inbox store, beside the data store.
 pub const RELAY_INBOX_STORAGE_DIR: &str = "relay-inbox";
-/// Directory of the provisional-evidence store, beside the measure store.
-pub const PROVISIONAL_EVIDENCE_STORAGE_DIR: &str = "provisional-evidence";
 /// Directory of the DHT data store under a storage root ([`NodeStores::open_under`]).
 pub const DATA_STORAGE_DIR: &str = "data";
 /// Directory of the measure store under a storage root ([`NodeStores::open_under`]).
@@ -73,13 +69,11 @@ pub struct NodeStores {
     pub removals: RemovalStorage,
     /// The peer measurement store (disposable).
     pub measure: MeasureStorage,
-    /// The provisional-evidence store (disposable).
-    pub evidence: EvidenceStorage,
     /// The onion entry-guard store (durable cache).
     pub guards: OnionEntryGuardStorage,
     /// The transaction replay store (authoritative).
     pub replay: ReplayStorage,
-    /// The release witnesses of the seven stores above: a node built over them hands them to
+    /// The release witnesses of the six stores above: a node built over them hands them to
     /// its builder ([`ProcessorBuilder::stores_released`]), so its close awaits them (#1085).
     ///
     /// [`ProcessorBuilder::stores_released`]: crate::processor::ProcessorBuilder::stores_released
@@ -122,12 +116,6 @@ impl NodeStores {
             RecordAuthority::Disposable,
         )
         .await?;
-        let evidence = open_file(
-            sibling_storage_path(&measure.path, PROVISIONAL_EVIDENCE_STORAGE_DIR),
-            measure.capacity,
-            RecordAuthority::Disposable,
-        )
-        .await?;
         let guards = open_file(
             beside_data(ONION_ENTRY_GUARD_STORAGE_DIR),
             ONION_ENTRY_GUARD_STORAGE_CAPACITY,
@@ -147,7 +135,6 @@ impl NodeStores {
                 &relay,
                 &removals,
                 &measure_store,
-                &evidence,
                 &guards,
                 &replay,
             ]
@@ -158,7 +145,6 @@ impl NodeStores {
             relay: Box::new(relay),
             removals: Box::new(removals),
             measure: Box::new(measure_store),
-            evidence: Box::new(evidence),
             guards: Box::new(guards),
             replay: Box::new(replay),
             released,
@@ -191,7 +177,6 @@ mod tests {
             TRANSACTION_REPLAY_STORAGE_DIR,
             RELAY_INBOX_STORAGE_DIR,
             DHT_REMOVAL_STORAGE_DIR,
-            PROVISIONAL_EVIDENCE_STORAGE_DIR,
         ] {
             assert_eq!(
                 sibling_storage_path(".rings/data", dir),
@@ -236,7 +221,6 @@ mod tests {
             DHT_REMOVAL_STORAGE_DIR,
             MEASURE_STORAGE_DIR,
             ONION_ENTRY_GUARD_STORAGE_DIR,
-            PROVISIONAL_EVIDENCE_STORAGE_DIR,
             RELAY_INBOX_STORAGE_DIR,
             TRANSACTION_REPLAY_STORAGE_DIR,
         ]);

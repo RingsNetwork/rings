@@ -199,8 +199,7 @@ live under [`contrib/`](./contrib/README.md).
   stabilization, CRDT removal stability, durable local stores and chain-replicated relay custody,
   fair slot-isolated admission and load bounds, and Sphinx onion Kleisli pipelines.
 - [DRanking](https://rings.rs/papers/dranking/) ([PDF](https://rings.rs/papers/dranking.pdf), [LaTeX](./papers/dranking.tex)):
-  decentralized trust and ranking protocol for Rings 2.0, backed by signed
-  [service-receipt evidence](./docs/src/advanced-topic/dranking-service-receipts.md).
+  decentralized trust and ranking protocol for Rings 2.0.
 
 To cite Rings:
 

@@ -18,14 +18,12 @@ measurement RPCs remain available. Reliability classification requires an explic
 Authentication and logical completion remain the recording boundaries. A locally
 selected DID may only contribute a failed-send observation to an already retained
 peer; it cannot create credit or refresh authenticated last-seen time. Chunking
-must produce one terminal logical outcome with exact useful bytes. Provisional
-service receipts use their separate evidence store and do not alter credit or
-reliability.
+must produce one terminal logical outcome with exact useful bytes.
 
 ## IndexedDB access and eviction
 
 An IndexedDB row stores `key`, `data`, `access_stamp`, and `byte_len` (`Option<u32>`). Browser
-providers open all seven node stores under an origin-wide exclusive Web Lock (`navigator.locks`)
+providers open all six node stores under an origin-wide exclusive Web Lock (`navigator.locks`)
 via `LockedBrowserStorage::open_with_byte_cap`, enforcing both row-count capacities and canonical
 wire byte budgets alongside `RecordAuthority` transaction durability (`{ durability: "strict" }`
 for `Authoritative`, `Retained`, and `DurableCache` stores). Recency is a

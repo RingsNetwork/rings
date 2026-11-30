@@ -29,7 +29,8 @@ use crate::measure::MeasureImpl;
 use crate::measure::MeasurementBatch;
 use crate::measure::MeasurementEvent;
 use crate::measure::PeerQuality;
-use crate::message::test_probe_request;
+use crate::message::FindSuccessorReport;
+use crate::message::FindSuccessorReportHandler;
 use crate::message::Message;
 use crate::message::MessageCategory;
 use crate::message::SyncEntriesWithSuccessor;
@@ -721,7 +722,13 @@ async fn test_dht_control_frame_runs_while_storage_transfer_waits_for_delivery()
 
     node1
         .swarm
-        .send_core_message_for_test(Message::ProbeRequest(test_probe_request(7)), node2.did())
+        .send_core_message_for_test(
+            Message::FindSuccessorReport(FindSuccessorReport {
+                did: node2.did(),
+                handler: FindSuccessorReportHandler::None,
+            }),
+            node2.did(),
+        )
         .await?;
     assert_eq!(
         dispatched.count(),
@@ -734,7 +741,7 @@ async fn test_dht_control_frame_runs_while_storage_transfer_waits_for_delivery()
     assert!(
         matches!(
             second.transaction.data::<Message>()?,
-            Message::ProbeRequest(_)
+            Message::FindSuccessorReport(_)
         ),
         "new control work must be admitted before any new bulk frame"
     );

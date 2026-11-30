@@ -1,5 +1,4 @@
 pub mod test_browser;
-pub mod test_evidence;
 /// Browser mail descriptors, durable reception, notifications, and shared-tab records.
 pub mod test_mail;
 pub mod test_processor;

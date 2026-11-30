@@ -29,7 +29,7 @@ tag          = u8                 (0 = Payload, 1 = LinkControl, 2 = CompressedP
 | `tag` byte | Variant | Meaning |
 |---|---|---|
 | `0` | `FrameKind::Payload` | Uncompressed postcard-encoded `WirePayload` (or self-contained `MessagePayload`) |
-| `1` | `FrameKind::LinkControl` | Unsigned link-local delegation lease control (`Known`, `Unknown`) |
+| `1` | `FrameKind::LinkControl` | Unsigned link-local control (`Known`, `Unknown`, `Ping`, `Pong`) |
 | `2` | `FrameKind::CompressedPayload` | LZ4-compressed `WirePayload` (`DhtControl` / `Storage` only) |
 | `3` | `FrameKind::Fragment` | Sub-signature link fragment (`Chunk` with `[u32; 2]` indices) reassembled prior to verification |
 | `4` | `CreditSignal` | Transport-private per-lane credit/shrink/return signal |

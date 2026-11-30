@@ -194,12 +194,10 @@ fn test_payload_envelope_reserve_is_the_widest_envelope() -> Result<()> {
 /// and `ConnectNodeReport` messages (at [`MAX_HANDSHAKE_BYTES`]) encode to [`CONNECT_NODE_WIRE_MAX`]
 /// bytes, and when wrapped in the widest `MessagePayload` `LinkFrame` envelope reach
 /// [`MIN_MAX_MESSAGE_SIZE`] with equality, so `WireReserves::PRODUCTION.plan` keeps
-/// `ConnectNodeSend`, `ConnectNodeReport`, and `ProbeOffer` `Framing::Whole` at the floor and
+/// `ConnectNodeSend` and `ConnectNodeReport` `Framing::Whole` at the floor and
 /// switches the widest connect frame to `Framing::Chunked` one byte below it.
 #[test]
 fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> {
-    use std::num::NonZeroU64;
-
     use rings_transport::core::transport::custom_frame_wire;
 
     use crate::chunk::Framing;
@@ -215,12 +213,6 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
     use crate::message::ConnectNodeSend;
     use crate::message::DhtProtocolMode;
     use crate::message::HopBudget;
-    use crate::message::ProbeCompletion;
-    use crate::message::ProbeOffer;
-    use crate::message::ProbeRequest;
-    use crate::message::ProvisionalEpoch;
-    use crate::message::ProvisionalServiceClaim;
-    use crate::message::ServiceKind;
     use crate::message::SignalingPath;
 
     let peer: Did = SecretKey::random().address().into();
@@ -296,54 +288,6 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
             .map_err(|err| Error::InvalidMessage(err.to_string()))?;
         assert!(framed.len() <= MIN_MAX_MESSAGE_SIZE);
     }
-
-    // Widest ProbeOffer (three embedded MessageVerifications with widest BLS12-381 delegations)
-    // also fits comfortably inside MIN_MAX_MESSAGE_SIZE as Framing::Whole.
-    let probe_req = Message::ProbeRequest(ProbeRequest {
-        epoch: ProvisionalEpoch { slot: u64::MAX },
-        nonce: [u8::MAX; 32],
-    });
-    let mut request_tx = new_payload(probe_req, peer).transaction;
-    request_tx.sequence = u64::MAX;
-    request_tx.reply_via = Some(peer);
-    request_tx.verification.delegation = Delegation::widest_for_test();
-    request_tx.verification.ttl_ms = u64::MAX;
-    request_tx.verification.ts_ms = u64::MAX;
-
-    let mut completion_tx = request_tx.clone();
-    completion_tx.data = Bytes::from(
-        rings_codec::serialize(&ProbeCompletion {
-            request_digest: [u8::MAX; 32],
-            nonce: [u8::MAX; 32],
-        })
-        .map_err(Error::CodecSerialize)?,
-    );
-
-    let mut provider_attestation = request_tx.verification.clone();
-    provider_attestation.delegation = Delegation::widest_for_test();
-    let probe_offer = Message::ProbeOffer(Box::new(ProbeOffer {
-        request: request_tx,
-        completion: completion_tx,
-        claim: ProvisionalServiceClaim {
-            network_id: u32::MAX,
-            service: ServiceKind::Probe,
-            provider_account: peer,
-            beneficiary_account: peer,
-            epoch: ProvisionalEpoch { slot: u64::MAX },
-            nonce: [u8::MAX; 32],
-            units: NonZeroU64::MAX,
-            request_digest: [u8::MAX; 32],
-            completion_digest: [u8::MAX; 32],
-        },
-        provider_attestation,
-    }));
-    let probe_payload = widest_envelope(probe_offer)?;
-    let probe_wire_size = probe_payload.wire_size()?;
-    assert!(probe_wire_size < MIN_MAX_MESSAGE_SIZE);
-    assert_eq!(
-        WireReserves::PRODUCTION.plan(probe_wire_size, MIN_MAX_MESSAGE_SIZE),
-        Some(Framing::Whole)
-    );
 
     // ConnectNodeSend / ConnectNodeReport with a handshake exceeding MAX_HANDSHAKE_BYTES do not decode.
     for oversized in [

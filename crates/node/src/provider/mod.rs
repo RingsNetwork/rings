@@ -17,10 +17,6 @@ use rings_core::dht::EntryStorage;
 use rings_core::dht::RemovalStorage;
 use rings_core::ecc::PublicKey;
 use rings_core::lifecycle::StopToken;
-use rings_core::measure::EvidenceCounters;
-use rings_core::measure::EvidenceDigest;
-use rings_core::measure::EvidenceError;
-use rings_core::measure::EvidencePage;
 use rings_core::measure::PeerMeasurement;
 use rings_core::message::ReplayStorage;
 use rings_core::storage::MemStorage;
@@ -38,11 +34,8 @@ use crate::extension::BackendObserver;
 use crate::extension::DispatchDropCounters;
 use crate::extension::DispatchDrops;
 use crate::mail::registration::MailOffer;
-use crate::measure::EvidenceCollectorIdentity;
-use crate::measure::EvidenceStorage;
 use crate::measure::MeasureStorage;
 use crate::measure::PeriodicMeasure;
-use crate::measure::UnavailableEvidenceStorage;
 #[cfg(feature = "node")]
 use crate::onion::native::NativeOnionCircuitHandle;
 use crate::onion::runtime::OnionRuntime;
@@ -464,8 +457,6 @@ pub(crate) struct ProviderStores {
     pub(crate) removals: Option<RemovalStorage>,
     /// The peer measurement store.
     pub(crate) measure: Option<MeasureStorage>,
-    /// The provisional-evidence store.
-    pub(crate) evidence: Option<EvidenceStorage>,
     /// The onion entry-guard store.
     pub(crate) guards: Option<OnionEntryGuardStorage>,
     /// The transaction replay store.
@@ -783,20 +774,6 @@ impl Provider {
         self.processor.peer_measurements().await
     }
 
-    /// Return one bounded page of canonical provisional service-receipt evidence.
-    pub async fn provisional_evidence_page(
-        &self,
-        after: Option<EvidenceDigest>,
-        limit: std::num::NonZeroUsize,
-    ) -> std::result::Result<EvidencePage<Did>, EvidenceError> {
-        self.processor.provisional_evidence_page(after, limit).await
-    }
-
-    /// Return aggregate provisional-evidence counters without account labels.
-    pub async fn provisional_evidence_counters(&self) -> EvidenceCounters {
-        self.processor.provisional_evidence_counters().await
-    }
-
     /// Return aggregate final-destination origin-quota drops by lane and reason.
     pub fn origin_quota_counters(&self) -> rings_core::message::OriginQuotaCounters {
         self.processor.origin_quota_counters()
@@ -957,29 +934,17 @@ impl Provider {
             relay: relay_storage,
             removals: removal_storage,
             measure: measure_storage,
-            evidence: evidence_storage,
             guards: onion_entry_guard_storage,
             replay: replay_storage,
             released,
         } = stores;
         let entry_storage = entry_storage.unwrap_or_else(|| Box::new(MemStorage::new()));
         let measure_storage = measure_storage.unwrap_or_else(|| Box::new(MemStorage::new()));
-        let evidence_storage = evidence_storage
-            .unwrap_or_else(|| Box::new(UnavailableEvidenceStorage) as EvidenceStorage);
         let onion_entry_guard_storage =
             onion_entry_guard_storage.unwrap_or_else(|| Box::new(MemStorage::new()));
 
-        let collector = EvidenceCollectorIdentity::new(
-            config.network_id(),
-            config.delegatee_key().delegator_did(),
-        );
-        let measure = PeriodicMeasure::new_with_evidence_storage_and_clock(
-            measure_storage,
-            evidence_storage,
-            collector,
-            config.clock().clone(),
-        )
-        .await?;
+        let measure =
+            PeriodicMeasure::new_with_shared_clock(measure_storage, config.clock().clone()).await?;
 
         let processor_builder = ProcessorBuilder::from_config(&config)?
             .storage(entry_storage)

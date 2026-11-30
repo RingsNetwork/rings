@@ -227,7 +227,7 @@ impl Error {
             | Self::TransactionReplayStreamUnavailable { .. }
             | Self::TransactionReplayUnscheduled(_)
             // accounting and delegation
-            | Self::OriginQuota(_) | Self::ServiceReceipt(_) | Self::ProvisionalEvidence(_)
+            | Self::OriginQuota(_)
             | Self::UnmarkedFrame | Self::IncompatibleWireVersion(_)
             | Self::DelegationReferenceUnresolved(_)
             | Self::DelegationNotYetValid | Self::DelegationExpired
@@ -264,7 +264,7 @@ impl Error {
             | Self::CodecDeserialize(_) | Self::BadHexInCache(_) | Self::BadCHexInCache
             | Self::BadArrayInCache(_) | Self::MessageEncryptionFailed(_)
             | Self::MessageDecryptionFailed(_) | Self::AeadWrappedKeyBlockCount { .. }
-            | Self::InvalidMessage(_) | Self::NonDirectProbeTranscript
+            | Self::InvalidMessage(_)
             | Self::InvalidChunkMessage
             | Self::MessageTooLarge(_) | Self::MessageSizeOverflow
             | Self::PeerMaxMessageSizeTooSmall(_) | Self::HandshakeAboveMax(_)

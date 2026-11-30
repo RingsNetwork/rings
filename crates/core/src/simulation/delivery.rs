@@ -207,7 +207,12 @@ pub(super) fn inspect_message(
         }
     })?;
     let payload = match frame {
-        LinkFrame::Control(_) => return Ok((ScheduledDeliveryClass::LinkControl, None)),
+        LinkFrame::Control(control) => {
+            return Ok(match control.liveness_correlation_id() {
+                Some(tx_id) => (ScheduledDeliveryClass::Control, Some(tx_id)),
+                None => (ScheduledDeliveryClass::LinkControl, None),
+            });
+        }
         LinkFrame::Fragment(chunk) => {
             return Ok((ScheduledDeliveryClass::Reassembly, Some(chunk.meta.id)));
         }

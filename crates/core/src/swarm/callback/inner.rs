@@ -506,6 +506,50 @@ impl BoundCallback {
         self.arrive_or_hold_frame(frame, admitted).await
     }
 
+    /// Pass an unsigned `LinkControl::Ping` / `Pong` liveness frame through the pending-connection
+    /// gate and pre-admission hold onto [`super::InboundLane::DhtControl`] (#1370).
+    pub(super) async fn gate_liveness_control(
+        &self,
+        peer: Option<Did>,
+        control: super::LivenessControl,
+        lease: InboundFrameLease,
+    ) -> Result<(), TransportCallbackError> {
+        if !super::InboundLane::DhtControl.admits_carrier(lease.carrier) {
+            self.processor.record_receive_failure_now(peer).await;
+            return Err(Error::InboundLaneMismatch.into());
+        }
+        let Some(attempt) = peer.and_then(|did| {
+            self.pending_attempt()
+                .filter(|attempt| attempt.is_with(did))
+        }) else {
+            tracing::debug!(peer = ?peer, "ignoring liveness control outside a bound connection");
+            return Ok(());
+        };
+        let peer_did = attempt.peer();
+        let admitted = match self
+            .processor
+            .pending_connection_gate(Some(peer_did))
+            .await?
+        {
+            InboundGate::Admitted => true,
+            InboundGate::Unadmitted => false,
+            InboundGate::Superseded => {
+                tracing::debug!(
+                    peer = %peer_did,
+                    "dropping liveness control; its connection generation is no longer the peer's"
+                );
+                return Ok(());
+            }
+            InboundGate::Refused => return Ok(()),
+        };
+        let frame = HeldInboundFrame {
+            peer: peer_did,
+            body: HeldInboundBody::Liveness { attempt, control },
+            lease,
+        };
+        self.arrive_or_hold_frame(frame, admitted).await
+    }
+
     /// Submit `frame` immediately when `admitted` and nothing is held ahead of it, or retain it in
     /// the pre-admission hold.
     async fn arrive_or_hold_frame(
@@ -575,6 +619,11 @@ impl BoundCallback {
                         lease,
                         provenance,
                     )
+                    .await
+            }
+            HeldInboundBody::Liveness { attempt, control } => {
+                self.inbound
+                    .submit_liveness_control(&self.processor, attempt, control, lease, provenance)
                     .await
             }
         }

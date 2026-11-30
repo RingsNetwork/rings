@@ -19,11 +19,6 @@
 
 use super::Stabilizer;
 use crate::error::Result;
-use crate::message::Message;
-use crate::message::MessagePayload;
-use crate::message::PayloadSender;
-use crate::message::ProbeRequest;
-use crate::message::ProvisionalEpoch;
 use crate::swarm::transport::IssuedProbe;
 use crate::swarm::transport::PendingConnectionAttempt;
 use crate::swarm::transport::ProbePass;
@@ -72,9 +67,9 @@ impl Stabilizer {
         };
         for &work in pass.work() {
             let (attempt, prepared) = match work {
-                ProbeWork::Issue(attempt) => (attempt, self.issue_probe(&pass, attempt).await),
-                ProbeWork::Resend { attempt, request } => {
-                    (attempt, self.resend_probe(&pass, attempt, request).await)
+                ProbeWork::Issue(attempt) => (attempt, self.issue_probe(&pass, attempt)),
+                ProbeWork::Resend { attempt, nonce } => {
+                    (attempt, self.resend_probe(&pass, attempt, nonce))
                 }
             };
             match prepared {
@@ -92,62 +87,37 @@ impl Stabilizer {
         Ok(())
     }
 
-    /// Sign and issue one peer's probe, stamped when it is issued. `None` when the clock refuses
-    /// it (one is outstanding, or the generation was superseded).
-    async fn issue_probe(
+    /// Issue a fresh `LinkControl::Ping(nonce)` probe for `attempt` (#1370). `None` when the
+    /// clock refuses it (one is outstanding, or the generation was superseded).
+    fn issue_probe(
         &self,
         pass: &ProbePass<'_>,
         attempt: PendingConnectionAttempt,
     ) -> Result<Option<IssuedProbe>> {
         let now_ms = self.transport.now_ms_i64();
-        // Probe epochs use wall-clock seconds; topology deadlines use the monotonic ring clock.
-        let unix_seconds = u64::try_from(now_ms).unwrap_or(0) / 1_000;
-        let request = ProbeRequest::from_rng(
-            ProvisionalEpoch::from_unix_seconds(unix_seconds),
-            &mut self.transport.rng().lock_rng(),
-        );
-        let payload = self.sign_probe(attempt, request).await?;
+        let nonce = rand::RngCore::next_u64(&mut self.transport.rng().lock_rng());
         self.transport
-            .issue_liveness_probe(pass, attempt, payload, request, now_ms)
+            .issue_liveness_probe(pass, attempt, nonce, now_ms)
     }
 
-    /// Sign the outstanding probe of challenge `request` anew, under a fresh transaction and
-    /// sequence, to send it again. `None` when it was answered or reached the queue meanwhile.
-    async fn resend_probe(
+    /// Re-prepare the outstanding `LinkControl::Ping(nonce)` under the deadline of its first
+    /// issue. `None` when it was answered or reached the queue meanwhile.
+    fn resend_probe(
         &self,
         pass: &ProbePass<'_>,
         attempt: PendingConnectionAttempt,
-        request: ProbeRequest,
+        nonce: u64,
     ) -> Result<Option<IssuedProbe>> {
-        let payload = self.sign_probe(attempt, request).await?;
-        self.transport.resend_liveness_probe(
-            pass,
-            attempt,
-            payload,
-            request,
-            self.transport.now_ms_i64(),
-        )
-    }
-
-    /// The signed payload of the probe of challenge `request` to `attempt`'s peer.
-    async fn sign_probe(
-        &self,
-        attempt: PendingConnectionAttempt,
-        request: ProbeRequest,
-    ) -> Result<MessagePayload> {
-        let peer = attempt.peer();
         self.transport
-            .protocol_egress()
-            .originate(Message::ProbeRequest(request), peer, Some(peer))
-            .await
+            .resend_liveness_probe(pass, attempt, nonce, self.transport.now_ms_i64())
     }
 
     /// Queue an issued probe. A failure before the queue leaves it outstanding and unsent, to
     /// be sent again on the next pass; its deadline keeps running from its issue.
     async fn send_liveness_probe(&self, probe: IssuedProbe) -> Result<()> {
-        let (attempt, request) = (probe.attempt(), probe.request());
+        let (attempt, nonce) = (probe.attempt(), probe.nonce());
         match self.transport.protocol_egress().send_probe(probe).await {
-            Ok(()) => self.transport.liveness_probe_queued(attempt, request),
+            Ok(()) => self.transport.liveness_probe_queued(attempt, nonce),
             Err(error) => {
                 tracing::debug!(
                     target: "rings_core::dht::stabilization",

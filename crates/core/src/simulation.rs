@@ -744,10 +744,10 @@ mod tests {
     use crate::dht::StorageSyncDestination;
     use crate::dht::StorageSyncPurpose;
     use crate::ecc::SecretKey;
-    use crate::message::test_probe_request;
     use crate::message::Message;
     use crate::message::MessagePayload;
     use crate::message::MessageSigner;
+    use crate::message::NotifyPredecessorSend;
     use crate::message::SyncEntriesWithSuccessor;
 
     #[tokio::test(start_paused = true)]
@@ -766,7 +766,7 @@ mod tests {
         let did = session.delegator_did();
         let fixtures = [
             (
-                Message::ProbeRequest(test_probe_request(1)),
+                Message::NotifyPredecessorSend(NotifyPredecessorSend { did }),
                 ScheduledDeliveryClass::Control,
             ),
             (
