@@ -182,7 +182,7 @@ link, and is judged as self-contained.
 
 ## Canonical wire framing and signing domains
 
-Every wire frame opens with the 9-byte header `"RINGS\0" ‖ u16_be(WIRE_VERSION = 6) ‖ FrameKind`,
+Every wire frame opens with the 9-byte header `"RINGS\0" ‖ u16_be(WIRE_VERSION = 7) ‖ FrameKind`,
 where `FrameKind` is `0` (`Payload`), `1` (`LinkControl`), or `2` (`CompressedPayload`, for
 eligible DHT control/storage frames). Unversioned legacy `RINGS-PAYLOAD` and `RINGS-LINK` headers
 are rejected as `BeforeVersioning` before deserialization (see
@@ -193,5 +193,5 @@ accounting requires no wall-clock synchronization between peers.
 Every cryptographic proof uses an explicit, domain-separated signing transcript (`rings-delegation-v1`
 and EIP-712 / account verifiers for delegations, `rings-core:message-verification:transaction` for
 transactions, `rings-core:message-verification:payload` for hop carriers, and dedicated inbox,
-receipt, descriptor, and onion domains), paired with wire-versioned framing (`WIRE_VERSION = 6` in
+receipt, descriptor, and onion domains), paired with wire-versioned framing (`WIRE_VERSION = 7` in
 Rings 1.0).

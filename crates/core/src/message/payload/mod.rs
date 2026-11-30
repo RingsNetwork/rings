@@ -321,7 +321,7 @@ impl MessagePayload {
             signer.sign_at(
                 PAYLOAD_DOMAIN_TAG,
                 &signed_hash,
-                transaction.verification.ts_ms,
+                u128::from(transaction.verification.ts_ms),
             )?
         } else {
             signer.sign(PAYLOAD_DOMAIN_TAG, &signed_hash)?

@@ -9,16 +9,18 @@
 //! ```
 //!
 //! The public send API takes a custom payload, so a credit frame leaves this end only from its
-//! own pump (see [`TransportMessage`]).
+//! own pump (see [`OutboundWireFrame`]).
 
 use async_trait::async_trait;
 use bytes::Bytes;
 
 use super::InnerTransportCallback;
+use crate::core::frame::custom_frame_wire_len;
+use crate::core::frame::encode_custom_frame;
 use crate::core::pool::ChannelLane;
 use crate::core::transport::ConnectionInterface;
+use crate::core::transport::OutboundWireFrame;
 use crate::core::transport::SendPermit;
-use crate::core::transport::TransportMessage;
 use crate::delivery::DeliveryFuture;
 use crate::error::Error;
 use crate::error::Result;
@@ -31,28 +33,13 @@ use crate::error::Result;
 #[cfg_attr(target_family = "wasm", async_trait(?Send))]
 #[cfg_attr(not(target_family = "wasm"), async_trait)]
 pub(crate) trait FrameSink: ConnectionInterface<Error = Error> {
-    /// Encode `frame` and hand it to the data channel `lane` is pinned to, under `permit`.
+    /// Hand pre-encoded `frame` to the data channel `lane` is pinned to, under `permit`.
     async fn send_frame(
         &self,
-        frame: TransportMessage,
+        frame: OutboundWireFrame,
         lane: ChannelLane,
         permit: SendPermit,
     ) -> Result<DeliveryFuture>;
-}
-
-/// Return the exact `postcard` wire length of `TransportMessage::Custom(payload)` for a payload
-/// of `payload_len` bytes (`1` discriminant byte + LEB128 varint length + `payload_len`).
-const fn custom_frame_wire_len(payload_len: usize) -> Option<usize> {
-    let mut n = payload_len;
-    let mut varint_bytes = 1_usize;
-    while n >= 0x80 {
-        n >>= 7;
-        varint_bytes += 1;
-    }
-    let Some(header_bytes) = 1_usize.checked_add(varint_bytes) else {
-        return None;
-    };
-    header_bytes.checked_add(payload_len)
 }
 
 impl InnerTransportCallback {
@@ -60,7 +47,8 @@ impl InnerTransportCallback {
     /// verifying `wire.len() <= sink.max_message_size()` before reserving one credit of `lane`
     /// (the one `permit` carries, or else one reserved now).
     ///
-    /// The credit is held until the send is decided and then settled by its outcome (see
+    /// Canonical protocol frames (`tag in 0..=2`) pass through verbatim with zero allocation or
+    /// copy. The credit is held until the send is decided and then settled by its outcome (see
     /// [`CreditReservation`](super::link_credit::CreditReservation)).
     pub(crate) async fn send_custom<S>(
         &self,
@@ -74,12 +62,13 @@ impl InnerTransportCallback {
     {
         sink.wait_for_channel_open().await?;
         let max = sink.max_message_size();
-        let size = custom_frame_wire_len(payload.len()).ok_or(Error::SendByteCountOverflow)?;
+        let size = custom_frame_wire_len(&payload).ok_or(Error::SendByteCountOverflow)?;
         if size > max {
             return Err(Error::FrameTooLarge { size, max });
         }
+        let wire = encode_custom_frame(payload).ok_or(Error::SendByteCountOverflow)?;
         let _credit = self.credit_for_custom_send(lane, &mut permit).await?;
-        sink.send_frame(TransportMessage::Custom(payload), lane, permit)
+        sink.send_frame(OutboundWireFrame::Custom(wire), lane, permit)
             .await
     }
 }
@@ -88,19 +77,31 @@ impl InnerTransportCallback {
 mod tests {
     use bytes::Bytes;
 
-    use super::custom_frame_wire_len;
-    use crate::core::transport::TransportMessage;
+    use crate::core::frame::custom_frame_wire_len;
+    use crate::core::frame::encode_custom_frame;
+    use crate::core::frame::encode_frame_bytes;
+    use crate::core::frame::FrameKind;
 
     #[test]
-    fn test_custom_frame_wire_len_matches_postcard_encoding() {
+    fn test_custom_frame_wire_len_matches_encoded_wire_len() {
         for payload_len in [0_usize, 1, 127, 128, 255, 16_383, 16_384, 65_536] {
-            let payload = Bytes::from(vec![0xAB; payload_len]);
-            let encoded = rings_codec::serialize(&TransportMessage::Custom(payload)).unwrap();
+            let raw_payload = Bytes::from(vec![0xAB; payload_len]);
+            let encoded_raw = encode_custom_frame(raw_payload.clone()).unwrap();
             assert_eq!(
-                custom_frame_wire_len(payload_len),
-                Some(encoded.len()),
-                "mismatch at payload_len={payload_len}"
+                custom_frame_wire_len(&raw_payload),
+                Some(encoded_raw.len()),
+                "raw mismatch at payload_len={payload_len}"
             );
+
+            let canonical = encode_frame_bytes(FrameKind::Payload, &raw_payload).unwrap();
+            let ptr_before = canonical.as_ptr();
+            let encoded_canonical = encode_custom_frame(canonical.clone()).unwrap();
+            assert_eq!(
+                custom_frame_wire_len(&canonical),
+                Some(canonical.len()),
+                "canonical frame must add zero overhead at payload_len={payload_len}"
+            );
+            assert_eq!(encoded_canonical.as_ptr(), ptr_before);
         }
     }
 }

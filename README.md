@@ -44,8 +44,8 @@ communicate over direct WebRTC datachannels with no application server in the da
 ## Status
 
 Active public overlay at the seed `node.rings.rs`, with deterministic wire-versioned framing
-(`"RINGS\0" ‖ wire_version`, `WIRE_VERSION = 6`) across every frame and handshake. 1.0 stabilizes
-`WIRE_VERSION = 6` and the public runtime contracts across `1.0.x`, while 2.0 extends the overlay
+(`"RINGS\0" ‖ wire_version`, `WIRE_VERSION = 7`) across every frame and handshake. 1.0 stabilizes
+`WIRE_VERSION = 7` and the public runtime contracts across `1.0.x`, while 2.0 extends the overlay
 with epoch-randomized ring placement ([#780](https://github.com/RingsNetwork/rings/issues/780)) and
 decentralized trust ranking (DRanking). See [UPGRADING.md](./UPGRADING.md),
 [ROADMAP.md](./ROADMAP.md), and [SECURITY.md](./SECURITY.md).
@@ -100,7 +100,7 @@ metadata protection, separate from payload encryption.
 │  encryption)    E2E ElGamal streams, group-committed replay windows  │
 ├──────────────────────────────────────────────────────────────────────┤
 │  Transport      decoupled `TransportInterface`, 0–8 step handshakes, │  crates/transport
-│                 WebRTC (native/browser), UDP/TCP TURN, LZ4 wire v6   │  crates/codec
+│                 WebRTC (native/browser), UDP/TCP TURN, LZ4 wire v7   │  crates/codec
 ├──────────────────────────────────────────────────────────────────────┤
 │  Identity       DID + secp256k1 / EIP-191 / BIP-137 / secp256r1 /    │  crates/core::ecc
 │                 Ed25519 / BLS12-381, delegated sessions, TURN auth   │
@@ -113,7 +113,7 @@ encryption, while the privacy layer provides guard-closed Sphinx/AEZ v5 onion ci
 `tcp`, `https`, and `udp` exits as well as composable Kleisli `invoke` pipelines
 ([layer contracts](./SECURITY.md#layer-contracts)). Connections run over a decoupled
 `TransportInterface` (`crates/transport`, default WebRTC with 0–8 step binary handshakes and LZ4
-wire compression at `WIRE_VERSION = 6`) with signature-authenticated TURN traversal over both UDP
+wire compression at `WIRE_VERSION = 7`) with signature-authenticated TURN traversal over both UDP
 and TCP (`crates/turn` / `rings-turn`), plus DHT-discovered TURN service advertisements and
 multi-hop `onion::udp` TURN circuits (`crates/turn-service` / `rings-turn-service`). Supporting
 workspace crates: `tui` (interactive 6-tab terminal dashboard `rings-tui`), `rpc` (JSON-RPC 2.0),

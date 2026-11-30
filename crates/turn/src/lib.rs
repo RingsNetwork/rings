@@ -2241,7 +2241,7 @@ mod tests {
             .reserve_exit_session(key1.pubkey(), Duration::from_secs(3_600))
             .await?;
         assert_eq!(
-            res1.ticket.ticket.expires_at_ms,
+            u128::from(res1.ticket.ticket.expires_at_ms),
             t0 + DEFAULT_MAX_RESERVATION_TTL.as_millis(),
             "excessive reservation TTL must be clamped to max_reservation_ttl (60s)"
         );
@@ -2297,7 +2297,7 @@ mod tests {
         let res3 = server
             .reserve_exit_session(key3.pubkey(), Duration::from_secs(30))
             .await?;
-        assert_eq!(res3.ticket.ticket.expires_at_ms, t0 + 90_001);
+        assert_eq!(u128::from(res3.ticket.ticket.expires_at_ms), t0 + 90_001);
 
         alloc_conn.close().await?;
         client.close().await?;

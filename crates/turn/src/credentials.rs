@@ -281,7 +281,7 @@ pub struct TurnSessionTicket {
     /// signature verification.
     pub ephemeral_client_pubkey: PublicKey<33>,
     /// Absolute expiration timestamp in Unix epoch milliseconds.
-    pub expires_at_ms: u128,
+    pub expires_at_ms: u64,
 }
 
 impl TurnSessionTicket {
@@ -292,7 +292,7 @@ impl TurnSessionTicket {
 
     /// Return whether this ticket has expired at `now_ms`.
     pub const fn is_expired_at(&self, now_ms: u128) -> bool {
-        now_ms > self.expires_at_ms
+        now_ms > self.expires_at_ms as u128
     }
 
     /// Pack the domain-separated transcript signed by the TURN server's `server_key` when issuing
@@ -337,7 +337,7 @@ impl SignedTurnSessionTicket {
     pub fn issue(
         session_id: [u8; 16],
         ephemeral_client_pubkey: PublicKey<33>,
-        expires_at_ms: u128,
+        expires_at_ms: u64,
         server_key: &SecretKey,
     ) -> Result<Self> {
         let _ = NonIdentityPoint::<Secp256k1>::try_from(ephemeral_client_pubkey)?;
@@ -1064,13 +1064,13 @@ mod tests {
         let entity = base58_monero::encode_check(&bls_pk.0).unwrap();
         let builder = DelegationBuilder::new(entity, "bls12381".to_string())
             .set_ttl(u64::MAX)
-            .set_ts(u128::MAX);
+            .set_ts(u128::from(u64::MAX));
         let sig = bls_key
             .sign_raw(builder.unsigned_proof().as_bytes())
             .unwrap();
         let widest_key = builder
             .set_delegator_signature(sig)
-            .build_at(u128::MAX)
+            .build_at(u128::from(u64::MAX))
             .unwrap();
         let creds = TurnCredentials::from_delegatee_key(&widest_key, server_pubkey).unwrap();
         assert!(creds.username.len() <= MAX_STUN_USERNAME_BYTES);
@@ -1203,7 +1203,7 @@ mod tests {
         let client_long_term_key = SecretKey::random();
         let client_did_str = Did::from(client_long_term_key.address()).to_string();
         let ephemeral_key = SecretKey::random();
-        let now_ms = 1_800_000_000_000;
+        let now_ms: u64 = 1_800_000_000_000;
 
         let signed_ticket = SignedTurnSessionTicket::issue(
             [0x5a; 16],
@@ -1225,7 +1225,8 @@ mod tests {
             "Debug formatting of TurnCredentials must redact the password"
         );
 
-        let verified = TurnCredentials::verify_at(&creds.username, &server_key, now_ms).unwrap();
+        let verified =
+            TurnCredentials::verify_at(&creds.username, &server_key, u128::from(now_ms)).unwrap();
         assert_eq!(verified.credential, creds.credential);
         assert_eq!(verified.session_ticket(), Some(&signed_ticket));
         assert!(

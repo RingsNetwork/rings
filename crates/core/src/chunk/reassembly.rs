@@ -27,7 +27,7 @@ pub(super) struct Pending<C> {
     /// the data ordered, so assembly is a single in-order concat.
     pub(super) slots: BTreeMap<usize, Bytes>,
     /// creation time of the first chunk seen, used for TTL eviction.
-    ts_ms: u128,
+    ts_ms: u64,
     /// Time-to-live in milliseconds of the first chunk seen, used for TTL eviction.
     ttl_ms: u64,
     /// This logical transmission already produced its one peer-attributable failure.
@@ -55,7 +55,7 @@ impl<C> Pending<C> {
 
     /// Whether the message is past its own expiry at `now`.
     fn ttl_expired(&self, now: u128) -> bool {
-        self.ts_ms.saturating_add(u128::from(self.ttl_ms)) <= now
+        u128::from(self.ts_ms).saturating_add(u128::from(self.ttl_ms)) <= now
     }
 
     /// Complete iff every position has arrived. Each inserted position is unique (map key) and in
@@ -103,14 +103,14 @@ struct LogicalTransmission {
     /// Message identifier from chunk metadata.
     id: Uuid,
     /// Origin timestamp in milliseconds from chunk metadata.
-    ts_ms: u128,
+    ts_ms: u64,
     /// Message TTL in milliseconds from chunk metadata.
     ttl_ms: u64,
 }
 
 impl LogicalTransmission {
     /// Construct a logical transmission identity from chunk metadata fields.
-    const fn new(id: Uuid, ts_ms: u128, ttl_ms: u64) -> Self {
+    const fn new(id: Uuid, ts_ms: u64, ttl_ms: u64) -> Self {
         Self { id, ts_ms, ttl_ms }
     }
 }
@@ -485,11 +485,11 @@ impl<C> MessageReassembler<C> {
         }
         // `saturating_sub` avoids the `u128` underflow a forged `ts_ms < TS_OFFSET_TOLERANCE_MS`
         // would cause; `saturating_add` avoids overflow on a forged ttl.
-        if meta.ts_ms.saturating_sub(TS_OFFSET_TOLERANCE_MS) > now {
+        if u128::from(meta.ts_ms).saturating_sub(TS_OFFSET_TOLERANCE_MS) > now {
             return Err(Rejected::FutureTimestamp);
         }
         // Reject an already-expired chunk up front, so a stale `total == 1` is never delivered.
-        if meta.ts_ms.saturating_add(meta.ttl_ms as u128) <= now {
+        if u128::from(meta.ts_ms).saturating_add(u128::from(meta.ttl_ms)) <= now {
             return Err(Rejected::Expired);
         }
 
@@ -620,7 +620,7 @@ impl<C> MessageReassembler<C> {
             );
             return ReassemblyOutcome::Incomplete;
         }
-        let expiry = pending.ts_ms.saturating_add(pending.ttl_ms as u128);
+        let expiry = u128::from(pending.ts_ms).saturating_add(u128::from(pending.ttl_ms));
         // Tombstone the id until it would expire, so a later full retransmit is suppressed.
         self.mark_completed(id, expiry);
         ReassemblyOutcome::Complete(RetainedReassembly {

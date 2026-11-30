@@ -802,7 +802,7 @@ mod tests {
     ///
     /// [`Delegation::widest_for_test`]: crate::delegation::Delegation::widest_for_test
     /// [`MAX_CHUNK_ENVELOPE_OVERHEAD`]: crate::consts::MAX_CHUNK_ENVELOPE_OVERHEAD
-    /// [`TRANSPORT_CUSTOM_OVERHEAD`]: crate::consts::TRANSPORT_CUSTOM_OVERHEAD
+    /// [`MAX_CHUNK_ENVELOPE_OVERHEAD`]: crate::consts::MAX_CHUNK_ENVELOPE_OVERHEAD
     #[test]
     fn test_chunk_envelope_reserves_are_the_widest_framed_chunk() -> Result<()> {
         use rings_transport::core::transport::custom_frame_wire;
@@ -811,7 +811,6 @@ mod tests {
         use crate::chunk::ChunkMeta;
         use crate::consts::MAX_CHUNK_ENVELOPE_OVERHEAD;
         use crate::consts::MIN_CHUNK_DATA;
-        use crate::consts::TRANSPORT_CUSTOM_OVERHEAD;
         use crate::consts::TRANSPORT_MAX_SIZE;
         use crate::delegation::Delegation;
 
@@ -822,7 +821,7 @@ mod tests {
             data: bytes::Bytes::from(vec![u8::MAX; MAX_CHANNEL_MESSAGE_SIZE]),
             meta: ChunkMeta {
                 id: uuid::Uuid::from_u128(u128::MAX),
-                ts_ms: u128::MAX,
+                ts_ms: u64::MAX,
                 ttl_ms: u64::MAX,
             },
         };
@@ -845,16 +844,17 @@ mod tests {
             &mut payload.verification,
         ] {
             verification.ttl_ms = u64::MAX;
-            verification.ts_ms = u128::MAX;
+            verification.ts_ms = u64::MAX;
         }
 
         let frame = payload.to_wire()?;
-        let wire = custom_frame_wire(frame.clone()).map_err(Error::CodecSerialize)?;
+        let wire = custom_frame_wire(frame.clone())
+            .map_err(|err| Error::InvalidMessage(err.to_string()))?;
         assert_eq!(
             frame.len(),
             MAX_CHANNEL_MESSAGE_SIZE + MAX_CHUNK_ENVELOPE_OVERHEAD
         );
-        assert_eq!(wire.len(), frame.len() + TRANSPORT_CUSTOM_OVERHEAD);
+        assert_eq!(wire.len(), frame.len());
         Ok(())
     }
 

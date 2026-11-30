@@ -43,18 +43,9 @@ pub const DEFAULT_DELEGATION_TTL_MS: u64 = 30 * 24 * 3600 * 1000;
 /// derived from it: the transport negotiates `max_message_size` per connection
 /// and the chunk layer sizes frames to that.
 pub const TRANSPORT_MAX_SIZE: usize = 60_000_000;
-/// Bytes the transport adds when it serializes a payload channel frame: every send is wrapped in
-/// the custom frame (`rings_transport::core::transport::custom_frame_wire`) before leaving the
-/// transport, and the framing decision accounts for this outer wrapper so a payload sized at the
-/// limit still fits once wrapped.
-///
-/// Derivation: the enum tag (1 byte) and the varint length prefix of a frame of at most
-/// `MAX_CHANNEL_MESSAGE_SIZE` bytes (3 bytes), `1 + 3 = 4`; the supremum, witnessed with
-/// equality by `test_chunk_envelope_reserves_are_the_widest_framed_chunk`.
-pub const TRANSPORT_CUSTOM_OVERHEAD: usize = 4;
-/// Bytes reserved, per chunk, for the `MessagePayload` envelope a chunk is re-wrapped in before
-/// sending, *not* counting the outer [`TRANSPORT_CUSTOM_OVERHEAD`], which is added separately.
-/// The chunk *data* size is the connection's negotiated `max_message_size` minus both reserves,
+/// Bytes reserved, per chunk, for the `MessagePayload` `LinkFrame` envelope a chunk is wrapped in
+/// before sending (zero outer transport wrapper overhead under unified `LinkFrame`, #1367).
+/// The chunk *data* size is the connection's negotiated `max_message_size` minus this reserve,
 /// so the wrapped on-wire message stays within the channel limit.
 ///
 /// Derivation: the encoded size, less its chunk data, of the widest frame the chunk framer
@@ -65,17 +56,16 @@ pub const TRANSPORT_CUSTOM_OVERHEAD: usize = 4;
 /// relay aim toward the receiver, an exhausted hop budget, no recorded signaling path. Every
 /// field it leaves free takes its widest encoding: the origin delegation slot inline with the
 /// widest delegation (a BLS12-381 account key, 48 bytes, and its 96-byte signature, the longest
-/// any verified delegation carries; `SignatureAlgorithm::signature_len`), every timestamp,
+/// any verified delegation carries; `SignatureAlgorithm::signature_len`), every `u64` timestamp,
 /// lifetime and sequence at its type's maximum, the chunk header at the most chunks one message
 /// is cut into (`TRANSPORT_MAX_SIZE / MIN_CHUNK_DATA`), and the length prefixes of
 /// `MAX_CHANNEL_MESSAGE_SIZE` data bytes. The value is that supremum, witnessed with
 /// equality through `frame_chunk` itself by
 /// `test_chunk_envelope_reserves_are_the_widest_framed_chunk`: a larger reserve wastes the same
-/// bytes in every chunk frame (#925), a smaller one lets a frame overflow the channel. A field
-/// the framer sets differently changes the witness, which then re-derives this value.
-pub const MAX_CHUNK_ENVELOPE_OVERHEAD: usize = 480;
-/// Bytes a whole `MessagePayload` encodes beyond its message's own encoding, at most: the
-/// envelope reserve of a payload sent unchunked, such as a storage hand-off batch.
+/// bytes in every chunk frame (#925), a smaller one lets a frame overflow the channel.
+pub const MAX_CHUNK_ENVELOPE_OVERHEAD: usize = 453;
+/// Bytes a whole `MessagePayload` `LinkFrame` encodes beyond its message's own encoding, at most:
+/// the envelope reserve of a payload sent unchunked, such as a storage hand-off batch.
 ///
 /// Derivation: every envelope field at its widest, two distinct delegation slots (`origin != hop`)
 /// each with the widest delegation, `reply_via`, `relay.destination != transaction.destination`,
@@ -85,7 +75,7 @@ pub const MAX_CHUNK_ENVELOPE_OVERHEAD: usize = 480;
 /// its DID's 20 canonical bytes, #952), and the length prefix of a message of up to
 /// `MAX_CHANNEL_MESSAGE_SIZE` bytes; the supremum, witnessed with equality by
 /// `test_payload_envelope_reserve_is_the_widest_envelope`.
-pub const MAX_PAYLOAD_ENVELOPE_OVERHEAD: usize = 2012;
+pub const MAX_PAYLOAD_ENVELOPE_OVERHEAD: usize = 1976;
 /// Maximum bytes of one binary handshake step payload (`ConnectNodeSend.handshake` and
 /// `ConnectNodeReport.handshake`), enforced at creation, deserialization, and handshake admission
 /// (#1130, #1291).
@@ -101,14 +91,13 @@ pub const MAX_HANDSHAKE_BYTES: usize = 4096;
 /// `1 + 1 + 1 + 17 + 2 + 4096 + 5 + 3 + 3 + 1 = 4130`; witnessed with equality by
 /// `test_min_max_message_size_fits_widest_control_payloads_whole`.
 pub const CONNECT_NODE_WIRE_MAX: usize = MAX_HANDSHAKE_BYTES + 34;
-/// Control-frame law (#1130): the transport's [`MIN_MAX_MESSAGE_SIZE`] floor equals the widest
-/// `ConnectNodeSend` / `ConnectNodeReport` payload (`CONNECT_NODE_WIRE_MAX` plus the 2008-byte
-/// envelope around a `< 16 KiB` message, whose 2-byte `transaction.data` length prefix is one
-/// byte shorter than [`MAX_PAYLOAD_ENVELOPE_OVERHEAD`]) wrapped in [`TRANSPORT_CUSTOM_OVERHEAD`],
-/// so `WireReserves::PRODUCTION.plan` keeps every DHT control frame `Framing::Whole`.
+/// Control-frame law (#1130, #1367): the transport's [`MIN_MAX_MESSAGE_SIZE`] floor equals the
+/// widest `ConnectNodeSend` / `ConnectNodeReport` payload (`CONNECT_NODE_WIRE_MAX` plus the
+/// `1975`-byte `LinkFrame` envelope around a `< 16 KiB` message, whose 2-byte `transaction.data`
+/// length prefix is one byte shorter than [`MAX_PAYLOAD_ENVELOPE_OVERHEAD`]), so
+/// `WireReserves::PRODUCTION.plan` keeps every DHT control frame `Framing::Whole`.
 const _: () = assert!(
-    MIN_MAX_MESSAGE_SIZE
-        == CONNECT_NODE_WIRE_MAX + (MAX_PAYLOAD_ENVELOPE_OVERHEAD - 1) + TRANSPORT_CUSTOM_OVERHEAD,
+    MIN_MAX_MESSAGE_SIZE == CONNECT_NODE_WIRE_MAX + (MAX_PAYLOAD_ENVELOPE_OVERHEAD - 1),
     "MIN_MAX_MESSAGE_SIZE must match the widest ConnectNodeSend / ConnectNodeReport frame"
 );
 /// Smallest per-chunk *data* payload we are willing to produce. A peer that advertises a

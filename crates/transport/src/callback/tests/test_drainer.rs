@@ -8,7 +8,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
 
-use super::wire;
+use super::wire_custom;
 use super::InboundFrameAdmission;
 use super::InnerTransportCallback;
 use super::NodeFramePool;
@@ -16,7 +16,6 @@ use crate::core::callback::AdmittedInboundMessage;
 use crate::core::callback::TransportCallback;
 use crate::core::pool::ChannelLane;
 use crate::core::pool::CHANNEL_POOL_SIZE;
-use crate::core::transport::TransportMessage;
 use crate::notifier::Notifier;
 
 /// The payload whose handler panics.
@@ -49,7 +48,7 @@ impl TransportCallback for PanickingCallback {
 
 /// Admit the custom frame of `payload` on `lane` and queue it for dispatch.
 fn dispatch(callback: &Arc<InnerTransportCallback>, payload: &'static [u8], lane: ChannelLane) {
-    let raw = wire(&TransportMessage::Custom(Bytes::from_static(payload)));
+    let raw = wire_custom(Bytes::from_static(payload));
     let InboundFrameAdmission::Admitted(frame) = callback.admit_inbound_frame(raw, lane) else {
         panic!("a frame within the window must be admitted");
     };

@@ -5,7 +5,6 @@ use serde::Serialize;
 use crate::consts::DEFAULT_TTL_MS;
 use crate::consts::MAX_CHUNK_ENVELOPE_OVERHEAD;
 use crate::consts::MIN_CHUNK_DATA;
-use crate::consts::TRANSPORT_CUSTOM_OVERHEAD;
 use crate::error::Error;
 use crate::error::Result;
 use crate::utils::get_epoch_ms;
@@ -74,8 +73,8 @@ impl Chunk {
 pub struct ChunkMeta {
     /// uuid of msg
     pub id: uuid::Uuid,
-    /// Created time
-    pub ts_ms: u128,
+    /// Created time in Unix epoch milliseconds.
+    pub ts_ms: u64,
     /// Time to live
     pub ttl_ms: u64,
 }
@@ -85,7 +84,7 @@ impl ChunkMeta {
     pub fn new_at(ts_ms: u128) -> Self {
         Self {
             id: crate::utils::new_uuid(),
-            ts_ms,
+            ts_ms: u64::try_from(ts_ms).unwrap_or(u64::MAX),
             ttl_ms: DEFAULT_TTL_MS,
         }
     }
@@ -130,10 +129,11 @@ pub struct WireReserves {
 }
 
 impl WireReserves {
-    /// The reserves used in production, derived from the transport/message ceilings.
+    /// The reserves used in production, derived from the transport/message ceilings (`0` outer
+    /// transport overhead on canonical `LinkFrame` payloads).
     pub const PRODUCTION: Self = Self {
-        whole: TRANSPORT_CUSTOM_OVERHEAD,
-        chunk: MAX_CHUNK_ENVELOPE_OVERHEAD + TRANSPORT_CUSTOM_OVERHEAD,
+        whole: 0,
+        chunk: MAX_CHUNK_ENVELOPE_OVERHEAD,
         min_chunk_data: MIN_CHUNK_DATA,
     };
 

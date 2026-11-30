@@ -158,7 +158,7 @@ fn test_payload_envelope_reserve_is_the_widest_envelope() -> Result<()> {
     ] {
         verification.delegation = Delegation::widest_for_test();
         verification.ttl_ms = u64::MAX;
-        verification.ts_ms = u128::MAX;
+        verification.ts_ms = u64::MAX;
     }
     payload.verification.delegation = Delegation::widest_distinct_for_test();
 
@@ -169,10 +169,10 @@ fn test_payload_envelope_reserve_is_the_widest_envelope() -> Result<()> {
     Ok(())
 }
 
-/// The control-frame floor [`MIN_MAX_MESSAGE_SIZE`] (#1130): the widest `ConnectNodeSend` and
-/// `ConnectNodeReport` messages (at [`MAX_HANDSHAKE_BYTES`]) encode to [`CONNECT_NODE_WIRE_MAX`]
-/// bytes, and when wrapped in the widest `MessagePayload` envelope and [`TRANSPORT_CUSTOM_OVERHEAD`]
-/// reach [`MIN_MAX_MESSAGE_SIZE`] with equality, so `WireReserves::PRODUCTION.plan` keeps
+/// The control-frame floor [`MIN_MAX_MESSAGE_SIZE`] (#1130, #1367): the widest `ConnectNodeSend`
+/// and `ConnectNodeReport` messages (at [`MAX_HANDSHAKE_BYTES`]) encode to [`CONNECT_NODE_WIRE_MAX`]
+/// bytes, and when wrapped in the widest `MessagePayload` `LinkFrame` envelope reach
+/// [`MIN_MAX_MESSAGE_SIZE`] with equality, so `WireReserves::PRODUCTION.plan` keeps
 /// `ConnectNodeSend`, `ConnectNodeReport`, and `ProbeOffer` `Framing::Whole` at the floor and
 /// switches the widest connect frame to `Framing::Chunked` one byte below it.
 #[test]
@@ -187,7 +187,6 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
     use crate::consts::MAX_HANDSHAKE_BYTES;
     use crate::consts::MAX_RELAY_HOPS;
     use crate::consts::MIN_MAX_MESSAGE_SIZE;
-    use crate::consts::TRANSPORT_CUSTOM_OVERHEAD;
     use crate::delegation::Delegation;
     use crate::dht::delivery::RouteStage;
     use crate::dht::RelayCustody;
@@ -225,7 +224,7 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
         ] {
             verification.delegation = Delegation::widest_for_test();
             verification.ttl_ms = u64::MAX;
-            verification.ts_ms = u128::MAX;
+            verification.ts_ms = u64::MAX;
         }
         payload.verification.delegation = Delegation::widest_distinct_for_test();
         Ok(payload)
@@ -260,8 +259,7 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
         let payload = widest_envelope(connect_msg)?;
         let wire_size = payload.wire_size()?;
         assert_eq!(
-            wire_size + TRANSPORT_CUSTOM_OVERHEAD,
-            MIN_MAX_MESSAGE_SIZE,
+            wire_size, MIN_MAX_MESSAGE_SIZE,
             "MIN_MAX_MESSAGE_SIZE is the exact supremum of the widest connect control frame"
         );
         assert_eq!(
@@ -272,7 +270,8 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
             WireReserves::PRODUCTION.plan(wire_size, MIN_MAX_MESSAGE_SIZE - 1),
             Some(Framing::Chunked { .. })
         ));
-        let framed = custom_frame_wire(payload.to_wire()?).map_err(Error::CodecSerialize)?;
+        let framed = custom_frame_wire(payload.to_wire()?)
+            .map_err(|err| Error::InvalidMessage(err.to_string()))?;
         assert!(framed.len() <= MIN_MAX_MESSAGE_SIZE);
     }
 
@@ -287,7 +286,7 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
     request_tx.reply_via = Some(peer);
     request_tx.verification.delegation = Delegation::widest_for_test();
     request_tx.verification.ttl_ms = u64::MAX;
-    request_tx.verification.ts_ms = u128::MAX;
+    request_tx.verification.ts_ms = u64::MAX;
 
     let mut completion_tx = request_tx.clone();
     completion_tx.data = rings_codec::serialize(&ProbeCompletion {
@@ -316,7 +315,7 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
     }));
     let probe_payload = widest_envelope(probe_offer)?;
     let probe_wire_size = probe_payload.wire_size()?;
-    assert!(probe_wire_size + TRANSPORT_CUSTOM_OVERHEAD < MIN_MAX_MESSAGE_SIZE);
+    assert!(probe_wire_size < MIN_MAX_MESSAGE_SIZE);
     assert_eq!(
         WireReserves::PRODUCTION.plan(probe_wire_size, MIN_MAX_MESSAGE_SIZE),
         Some(Framing::Whole)
@@ -355,11 +354,14 @@ fn test_whole_message_boundary_fits_custom_wrapper() {
 
     let reserves = WireReserves::PRODUCTION;
     let limit = MAX_CHANNEL_MESSAGE_SIZE;
-    // Largest payload that should still be sent whole.
+    // Largest canonical LinkFrame payload that should still be sent whole.
     let payload_len = limit - reserves.whole;
     assert_eq!(reserves.plan(payload_len, limit), Some(Framing::Whole));
 
-    let wire = custom_frame_wire(Bytes::from(vec![0u8; payload_len])).unwrap();
+    let body = vec![0u8; payload_len - super::frame::FRAME_HEADER_LEN];
+    let canonical = super::frame::frame_bytes(super::frame::FrameKind::Payload, &body).unwrap();
+    assert_eq!(canonical.len(), payload_len);
+    let wire = custom_frame_wire(canonical).unwrap();
     assert!(
         wire.len() <= limit,
         "whole wire {} exceeds limit {}",
@@ -876,11 +878,10 @@ fn test_compressed_payload_rejects_bombs_corrupted_blocks_and_non_shrinking_fram
     payload.relay.destination = random_did(&mut rng);
     payload.relay.next_hop = random_did(&mut rng);
     payload.transaction.verification.ttl_ms = rng.next_u64();
-    payload.transaction.verification.ts_ms =
-        (u128::from(rng.next_u64()) << 64) | u128::from(rng.next_u64());
+    payload.transaction.verification.ts_ms = rng.next_u64();
     payload.transaction.verification.sig = random_sig(&mut rng);
     payload.verification.ttl_ms = rng.next_u64();
-    payload.verification.ts_ms = (u128::from(rng.next_u64()) << 64) | u128::from(rng.next_u64());
+    payload.verification.ts_ms = rng.next_u64();
     payload.verification.sig = random_sig(&mut rng);
     let origin_session =
         DelegateeKey::new_with_seckey(&SecretKey::from_bytes([0x33; 32]).unwrap())?;

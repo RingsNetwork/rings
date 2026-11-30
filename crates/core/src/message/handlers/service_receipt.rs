@@ -414,8 +414,11 @@ mod tests {
             shifted_now_ms,
         )?;
         let offer = plan.build(7, provider_signer.by_ref(), shifted_now_ms)?;
-        assert_eq!(offer.completion.verification.ts_ms, shifted_now_ms);
-        assert_eq!(offer.provider_attestation.ts_ms, shifted_now_ms);
+        assert_eq!(
+            u128::from(offer.completion.verification.ts_ms),
+            shifted_now_ms
+        );
+        assert_eq!(u128::from(offer.provider_attestation.ts_ms), shifted_now_ms);
 
         let offer_tx = Transaction::new_at(
             beneficiary_did,
@@ -444,7 +447,10 @@ mod tests {
         assert_eq!(verified_req, request);
 
         let ack = build_probe_acknowledgement(&offer, beneficiary_signer, shifted_now_ms)?;
-        assert_eq!(ack.receipt.beneficiary_attestation.ts_ms, shifted_now_ms);
+        assert_eq!(
+            u128::from(ack.receipt.beneficiary_attestation.ts_ms),
+            shifted_now_ms
+        );
         assert!(ack
             .receipt
             .verify_live_at(TEST_NETWORK_ID, shifted_now_ms)

@@ -8,7 +8,6 @@ use super::*;
 use crate::core::credit::LANE_CREDIT_WINDOW;
 use crate::core::pool::ChannelLane;
 use crate::core::pool::CHANNEL_POOL_SIZE;
-use crate::core::transport::TransportMessage;
 
 /// Law 3 (pool, rebalance) and Prop. 3(5): a data lane is lent within its edge's fair claim
 /// `⌈P_F / n⌉`, first come, first served; when an edge below its share `⌊P_F / n⌋` finds the
@@ -20,7 +19,7 @@ use crate::core::transport::TransportMessage;
 fn test_the_pool_lends_within_fair_claims_and_rebalances_to_the_shares() {
     use crate::core::credit::LaneSignal;
 
-    let custom = wire(&TransportMessage::Custom(Bytes::from_static(b"data")));
+    let custom = wire_custom(Bytes::from_static(b"data"));
     let lane = ChannelLane::new(1);
     let pool = NodeFramePool::with_capacity(40);
     let (first, second, third) = (
@@ -89,7 +88,7 @@ fn test_the_pool_lends_within_fair_claims_and_rebalances_to_the_shares() {
 #[cfg(any(feature = "dummy", feature = "native-webrtc"))]
 #[test]
 fn test_a_link_dropped_without_close_leaves_the_pool_unchanged() {
-    let custom = wire(&TransportMessage::Custom(Bytes::from_static(b"data")));
+    let custom = wire_custom(Bytes::from_static(b"data"));
     let lane = ChannelLane::new(1);
     let pool = NodeFramePool::with_capacity(20);
     let (lender, waiter) = (
@@ -121,7 +120,7 @@ fn test_a_link_dropped_without_close_leaves_the_pool_unchanged() {
 #[cfg(any(feature = "dummy", feature = "native-webrtc"))]
 #[test]
 fn test_the_priority_lane_never_waits_for_the_pool() {
-    let custom = wire(&TransportMessage::Custom(Bytes::from_static(b"data")));
+    let custom = wire_custom(Bytes::from_static(b"data"));
     let pool = NodeFramePool::with_capacity(0);
     let callback = pooled_callback("loaded", pool.clone());
     let mut control = admit_window(&callback, &custom, ChannelLane::PRIORITY);
@@ -153,7 +152,7 @@ fn test_the_priority_lane_never_waits_for_the_pool() {
 fn test_an_idle_lane_is_shrunk_and_returns_its_share() {
     use crate::core::credit::LaneSignal;
 
-    let custom = wire(&TransportMessage::Custom(Bytes::from_static(b"data")));
+    let custom = wire_custom(Bytes::from_static(b"data"));
     let lane = ChannelLane::new(2);
     let pool = NodeFramePool::with_capacity(64);
     let callback = pooled_callback("idle", pool.clone());
@@ -194,7 +193,7 @@ fn test_an_idle_lane_is_shrunk_and_returns_its_share() {
 #[test]
 fn test_each_lane_admits_exactly_its_own_credit_window() {
     let callback = callback("peer");
-    let custom = wire(&TransportMessage::Custom(Bytes::from_static(b"data")));
+    let custom = wire_custom(Bytes::from_static(b"data"));
     let held = (0..CHANNEL_POOL_SIZE)
         .flat_map(|index| {
             let lane = ChannelLane::new(index);
@@ -224,12 +223,10 @@ fn test_each_lane_admits_exactly_its_own_credit_window() {
 #[test]
 fn test_credit_frames_are_applied_and_never_admitted() {
     let callback = callback("peer");
-    let credit = wire(&TransportMessage::Signal(
-        crate::core::credit::LaneSignal::Credit {
-            limit: 40,
-            generation: 0,
-        },
-    ));
+    let credit = wire_signal(&crate::core::credit::LaneSignal::Credit {
+        limit: 40,
+        generation: 0,
+    });
     for _ in 0..LANE_CREDIT_WINDOW.saturating_mul(2) {
         assert!(matches!(
             callback.admit_inbound_frame(credit.clone(), ChannelLane::new(2)),
@@ -390,7 +387,7 @@ async fn test_a_lane_hands_its_frames_over_in_arrival_order() {
     let lane = ChannelLane::new(1);
     let count = u8::try_from(LANE_CREDIT_WINDOW).expect("the window fits a byte");
     for index in 0..count {
-        let raw = wire(&TransportMessage::Custom(Bytes::from(vec![index])));
+        let raw = wire_custom(Bytes::from(vec![index]));
         let InboundFrameAdmission::Admitted(frame) = callback.admit_inbound_frame(raw, lane) else {
             panic!("a frame within the window must be admitted");
         };
@@ -450,7 +447,7 @@ fn test_a_credit_whose_send_failed_is_queued_again() {
     let callback = callback("peer");
     let lane = ChannelLane::new(1);
     let index = CreditIndex::ALL[1];
-    let custom = wire(&TransportMessage::Custom(Bytes::from_static(b"data")));
+    let custom = wire_custom(Bytes::from_static(b"data"));
     drop(admit_window(&callback, &custom, lane));
     let link = callback.link_credit();
     let Some(crate::core::credit::LaneSignal::Credit { limit, .. }) =

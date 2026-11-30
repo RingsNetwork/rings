@@ -205,7 +205,9 @@ impl DelegationAuthHandler {
         let decoded = TurnCredentials::decode_username(username)?;
         let verification_ts_ms = match (&decoded.claim, established_allocation) {
             (DecodedTurnClaim::Delegation(delegation), true) => delegation.created_at_ms(),
-            (DecodedTurnClaim::SessionTicket(signed), true) => signed.ticket.expires_at_ms,
+            (DecodedTurnClaim::SessionTicket(signed), true) => {
+                u128::from(signed.ticket.expires_at_ms)
+            }
             _ => now_ms,
         };
         let cache_entry = match &decoded.claim {

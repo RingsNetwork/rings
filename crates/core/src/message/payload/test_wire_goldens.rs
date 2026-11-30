@@ -85,8 +85,8 @@ use crate::simulation::SimulationRuntimeGuard;
 /// the rule of `frame` (once per release, relative to the last released version), then set
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
-    6,
-    "ce45b0445bde2a09ade517c2e07026ccb6127be038a5662bea3eea3494f299a3",
+    7,
+    "b74cdb201d3e4a8ba1c92b57af52e480109df7d8fe25c392e3661e0b01fe69bc",
 );
 
 /// The overlay every golden is signed in.
@@ -100,7 +100,7 @@ const GOLDEN_SEQUENCE: u64 = 1;
 /// The data every transcript golden signs.
 const TRANSCRIPT_DATA: &[u8] = b"rings wire golden";
 /// The lease left in the `Known` link-control golden.
-const GOLDEN_LEASE_MS: u128 = 60_000;
+const GOLDEN_LEASE_MS: u64 = 60_000;
 /// The prefix of the labels only tests sign under, which no peer ever sees.
 const TEST_LABEL_PREFIX: &str = "rings-core:test:";
 
@@ -222,7 +222,7 @@ fn transcript_goldens() -> Result<Vec<Golden>> {
             let tag = DomainTag::new(Box::leak(label.into_boxed_str()));
             let transcript = SigningDomain::new(tag, NETWORK_ID).transcript(
                 TRANSCRIPT_DATA,
-                GOLDEN_EPOCH_MS,
+                u64::try_from(GOLDEN_EPOCH_MS).unwrap_or(u64::MAX),
                 86_400_000,
             );
             (name, transcript)

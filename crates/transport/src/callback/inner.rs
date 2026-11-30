@@ -50,11 +50,13 @@ use crate::core::credit::CreditIndex;
 use crate::core::credit::LaneSignal;
 #[cfg(rings_transport_runtime)]
 use crate::core::credit::PerLane;
+use crate::core::frame::decode_transport_frame;
+use crate::core::frame::encode_credit_frame;
+use crate::core::frame::encode_custom_frame;
+use crate::core::frame::DecodedTransportFrame;
 use crate::core::pool::ChannelLane;
-use crate::core::transport::BorrowedTransportMessage;
 use crate::core::transport::SendPermit;
 use crate::core::transport::TransportConnectionState;
-use crate::core::transport::TransportMessage;
 use crate::core::transport::MAX_CHANNEL_MESSAGE_SIZE;
 use crate::error::Error;
 use crate::error::Result;
@@ -74,7 +76,7 @@ pub const CREDIT_RESEND_PAUSE: Duration = Duration::from_secs(1);
 /// automatically requeued onto the lane's outbox so the peer's sender can never stall permanently.
 #[derive(Debug)]
 pub struct CreditFrame {
-    /// Wire-encoded `TransportMessage::Signal` payload.
+    /// Wire-encoded `CreditSignal` (`tag = 3`) frame bytes.
     wire: Bytes,
     /// Credit lane index this control frame belongs to.
     index: CreditIndex,
@@ -85,7 +87,7 @@ pub struct CreditFrame {
 }
 
 impl CreditFrame {
-    /// Borrow the wire-encoded `TransportMessage::Signal` bytes to transmit on [`Self::lane`].
+    /// Borrow the wire-encoded `CreditSignal` (`tag = 3`) bytes to transmit on [`Self::lane`].
     pub const fn wire(&self) -> &Bytes {
         &self.wire
     }
@@ -385,7 +387,7 @@ impl InnerTransportCallback {
         >,
     {
         let _credit = self.credit_for_custom_send(lane, &mut permit).await?;
-        let wire = rings_codec::serialize(&TransportMessage::Custom(payload)).map(Bytes::from)?;
+        let wire = encode_custom_frame(payload).ok_or(Error::SendByteCountOverflow)?;
         if wire.len() > max_message_size {
             return Err(Error::FrameTooLarge {
                 size: wire.len(),
@@ -428,9 +430,9 @@ impl InnerTransportCallback {
         let Some(signal) = self.link_credit.next_signal(index).await else {
             return Ok(None);
         };
-        match rings_codec::serialize(&TransportMessage::Signal(signal)) {
-            Ok(bytes) => Ok(Some(CreditFrame {
-                wire: Bytes::from(bytes),
+        match encode_credit_frame(&signal) {
+            Ok(wire) => Ok(Some(CreditFrame {
+                wire,
                 index,
                 signal: Some(signal),
                 link: Arc::downgrade(&self.link_credit),
@@ -476,8 +478,8 @@ impl InnerTransportCallback {
             let send = send_control.clone();
             rings_runtime::spawn_detached(async move {
                 while let Some(signal) = LinkCredit::next_signal_weak(&weak_link, index).await {
-                    let wire = match rings_codec::serialize(&TransportMessage::Signal(signal)) {
-                        Ok(bytes) => Bytes::from(bytes),
+                    let wire = match encode_credit_frame(&signal) {
+                        Ok(wire) => wire,
                         Err(error) => {
                             tracing::error!(peer = %peer, ?error, "failed to encode credit signal");
                             if let Some(link) = weak_link.upgrade() {
@@ -574,23 +576,13 @@ impl InnerTransportCallback {
                 max_bytes: MAX_CHANNEL_MESSAGE_SIZE,
             };
         }
-        let (borrowed, remaining) =
-            match rings_codec::deserialize_prefix::<BorrowedTransportMessage>(&raw) {
-                Ok(decoded) => decoded,
-                Err(error) => return InboundFrameAdmission::Malformed(error),
-            };
-        if !remaining.is_empty() {
-            return InboundFrameAdmission::Malformed(rings_codec::Error::TrailingBytes {
-                decoded: raw.len() - remaining.len(),
-                total: raw.len(),
-            });
-        }
-        let payload = match borrowed {
-            BorrowedTransportMessage::Signal(signal) => {
+        let payload = match decode_transport_frame(raw) {
+            Ok(DecodedTransportFrame::Credit(signal)) => {
                 self.link_credit.apply(lane, signal);
                 return InboundFrameAdmission::Credit;
             }
-            BorrowedTransportMessage::Custom(payload) => payload,
+            Ok(DecodedTransportFrame::Custom(payload)) => payload,
+            Err(error) => return InboundFrameAdmission::Malformed(error),
         };
         let permit = match self.link_credit.admit(lane) {
             Ok(permit) => permit,
@@ -601,7 +593,6 @@ impl InnerTransportCallback {
                 }
             }
         };
-        let payload = raw.slice_ref(payload);
         InboundFrameAdmission::Admitted(AdmittedInboundFrame { payload, permit })
     }
 

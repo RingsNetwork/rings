@@ -51,10 +51,10 @@ use crate::core::transport::ConnectionInterface;
 use crate::core::transport::ConnectionStateCell;
 use crate::core::transport::ConnectionStateSnapshot;
 use crate::core::transport::HandshakeStep;
+use crate::core::transport::OutboundWireFrame;
 use crate::core::transport::SendPermit;
 use crate::core::transport::TransportConnectionState;
 use crate::core::transport::TransportInterface;
-use crate::core::transport::TransportMessage;
 use crate::core::transport::CONNECTION_RETIRE_TIMEOUT as NATIVE_CONNECTION_RETIRE_TIMEOUT;
 use crate::core::transport::IRREVOCABLE_SEND_COMPLETION_TIMEOUT as NATIVE_SEND_COMPLETION_TIMEOUT;
 use crate::delivery::tracker::BufferedChannel;
@@ -195,7 +195,7 @@ impl ChannelPool<TrackedChannel> {
     /// Serialize one channel operation and hand its resource owner to the bounded executor.
     async fn send_with_retirement_fence(
         &self,
-        frame: TransportMessage,
+        frame: OutboundWireFrame,
         lane: ChannelLane,
         permit: SendPermit,
         retirement_fence: NativeRetirementFence,
@@ -206,7 +206,7 @@ impl ChannelPool<TrackedChannel> {
             delivery,
             send_lock,
         } = self.select(lane)?;
-        let data = rings_codec::serialize(&frame).map(Bytes::from)?;
+        let data = frame.into_wire_bytes();
         let runtime = native_send_runtime()?;
         // Hold the per-channel lock across send + counter advance so the bytes
         // are enqueued and accounted in the same (FIFO) order: concurrent senders
@@ -1075,7 +1075,7 @@ async fn create_peer_connection_with_config(
 impl FrameSink for WebrtcConnection {
     async fn send_frame(
         &self,
-        frame: TransportMessage,
+        frame: OutboundWireFrame,
         lane: ChannelLane,
         permit: SendPermit,
     ) -> Result<DeliveryFuture> {

@@ -8,7 +8,7 @@ WebAssembly), and custom transports participate as equal peers.
 For the built-in WebRTC backend, peers use Interactive Connectivity Establishment (ICE) and
 UDP/TCP TURN traversal to establish direct, DTLS-encrypted datachannels across a 2-step Session
 Description Protocol (SDP) offer/answer exchange. Every handshake payload is framed with the
-active wire header (`"RINGS\0" ‖ WIRE_VERSION (6)`) and mismatched versions fail fast with error
+active wire header (`"RINGS\0" ‖ WIRE_VERSION (7)`) and mismatched versions fail fast with error
 `210` before decoding.
 
 ## Three connection paths

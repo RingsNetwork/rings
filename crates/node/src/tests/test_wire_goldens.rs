@@ -129,8 +129,8 @@ use crate::online::ONLINE_NODES_TOPIC;
 ///
 /// Both parts are one literal so a diff shows the version and the hash moving together.
 const PINNED: (u16, &str) = (
-    6,
-    "e315b57fd8f8d9c72149d7a040a1864baa45c2cccb430ad5239a1f7da50028b3",
+    7,
+    "e5e68f0108354d1ccedcecf8ab29bf234208db87badda08b2b8a19f14de972f8",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -318,7 +318,8 @@ fn format_goldens() -> (String, Vec<u8>) {
     // Sample descriptors whose fields embed `VerificationPublicKey` (which includes a 48-byte
     // BLS12-381 variant alongside 33-byte keys) or validated string types (`OnionServiceName`,
     // `OnionExitTarget`).
-    let expires_at_ms = GOLDEN_EPOCH_MS + 180_000;
+    let started_at_ms = u64::try_from(GOLDEN_EPOCH_MS).unwrap();
+    let expires_at_ms = u64::try_from(GOLDEN_EPOCH_MS + 180_000).unwrap();
     let fresh_for_ms = 90_000;
     let online_body = OnlineNodeDescriptorBody {
         did,
@@ -330,7 +331,7 @@ fn format_goldens() -> (String, Vec<u8>) {
         dht_virtual_nodes: 3,
         capabilities: OnlineNodeCapabilities::onion_relay(OnionProcessEpoch::new([0x41; 16])),
         endpoint_hint: Some("https://node.example:8443".to_string()),
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),
@@ -356,7 +357,7 @@ fn format_goldens() -> (String, Vec<u8>) {
             max_sessions: 32,
             max_bytes_per_minute: 1_048_576,
         },
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),
@@ -383,7 +384,7 @@ fn format_goldens() -> (String, Vec<u8>) {
             max_concurrent: 16,
             max_invocations_per_minute: 600,
         },
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),
@@ -493,7 +494,8 @@ where
 /// Signed DHT descriptors, their signing transcripts, their domain tags, and their topic names.
 fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
     let alice = GoldenActor::new(ALICE_ACCOUNT_SEED, ALICE_DELEGATEE_SEED);
-    let expires_at_ms = GOLDEN_EPOCH_MS + 180_000;
+    let started_at_ms = u64::try_from(GOLDEN_EPOCH_MS).unwrap();
+    let expires_at_ms = u64::try_from(GOLDEN_EPOCH_MS + 180_000).unwrap();
     let fresh_for_ms = 90_000;
 
     let mut out = vec![
@@ -563,7 +565,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
         dht_virtual_nodes: 3,
         capabilities: OnlineNodeCapabilities::onion_relay(OnionProcessEpoch::new([0x41; 16])),
         endpoint_hint: Some("https://node.example:8443".to_string()),
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),
@@ -596,7 +598,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
             max_sessions: 32,
             max_bytes_per_minute: 1_048_576,
         },
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),
@@ -628,7 +630,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
             max_concurrent: 16,
             max_invocations_per_minute: 600,
         },
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),

@@ -10,8 +10,8 @@ use super::InnerTransportCallback;
 use super::NodeFramePool;
 use crate::core::callback::AdmittedInboundMessage;
 use crate::core::callback::TransportCallback;
+use crate::core::frame::encode_custom_frame;
 use crate::core::pool::ChannelLane;
-use crate::core::transport::TransportMessage;
 use crate::notifier::Notifier;
 
 struct PendingAfterCapacityHandoff;
@@ -57,8 +57,9 @@ async fn test_downstream_handoff_releases_the_credit_before_callback_completion(
     );
     let raw_dropped = Arc::new(AtomicBool::new(false));
     let raw = Bytes::from_owner(DropObservedBytes {
-        data: rings_codec::serialize(&TransportMessage::Custom(Bytes::from_static(b"data")))
-            .expect("data frame must serialize"),
+        data: encode_custom_frame(Bytes::from_static(b"data"))
+            .expect("data frame must serialize")
+            .to_vec(),
         dropped: raw_dropped.clone(),
     });
     let frame = match callback.admit_inbound_frame(raw, ChannelLane::default()) {

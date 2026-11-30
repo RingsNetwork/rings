@@ -87,7 +87,7 @@ and to the JSON-RPC [API](jsonrpc.md) every runtime shares.
 ## How it works
 
 - [Architecture](advanced-topic/architecture.md): the layers and all 18 workspace crates.
-- [Transport Abstraction](advanced-topic/transport.md) and [Wire Protocol & LZ4 Compression](advanced-topic/wire-protocol.md): decoupled transports, 0–8 step binary handshakes, and postcard + LZ4 framing (`WIRE_VERSION = 6`).
+- [Transport Abstraction](advanced-topic/transport.md) and [Wire Protocol & LZ4 Compression](advanced-topic/wire-protocol.md): decoupled transports, 0–8 step binary handshakes, and postcard + LZ4 framing (`WIRE_VERSION = 7`).
 - [How handshake works](advanced-topic/handshake.md) and [Exchange SDP](advanced-topic/exchange-sdp.md): how two peers open a datachannel.
 - [Onion Routing & Kleisli Pipelines](onion.md): Sphinx/AEZ circuits, `tcp`/`https`/`udp` exits, and composable `invoke` operations.
 - [DHT - Network Layer](advanced-topic/chord.md): routing, authenticated CRDT storage, non-transitive bridging, and voluntary `Leave`.

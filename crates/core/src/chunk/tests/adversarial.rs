@@ -1,5 +1,9 @@
 use super::*;
 
+fn ts(ms: u128) -> u64 {
+    u64::try_from(ms).unwrap()
+}
+
 #[test]
 fn test_expired_partial_messages_are_evicted() {
     let mut r = MessageReassembler::new();
@@ -12,7 +16,7 @@ fn test_expired_partial_messages_are_evicted() {
             data: Bytes::from_static(b"x"),
             meta: ChunkMeta {
                 id: Uuid::new_v4(),
-                ts_ms: now,
+                ts_ms: ts(now),
                 ttl_ms,
             },
         },
@@ -31,7 +35,7 @@ fn test_expired_partial_messages_are_evicted() {
             data: Bytes::from_static(b"y"),
             meta: ChunkMeta {
                 id: Uuid::new_v4(),
-                ts_ms: now.saturating_add(ttl_ms as u128),
+                ts_ms: ts(now.saturating_add(ttl_ms as u128)),
                 ttl_ms: DEFAULT_TTL_MS,
             },
         },
@@ -51,7 +55,7 @@ fn test_close_timer_failure_drops_every_open_message_with_its_charge() {
         data: Bytes::from_static(b"retained"),
         meta: ChunkMeta {
             id: Uuid::new_v4(),
-            ts_ms: now,
+            ts_ms: ts(now),
             ttl_ms: 100,
         },
     };
@@ -82,7 +86,7 @@ fn test_expired_partial_failure_is_deduplicated_by_logical_message_identity() {
         data: Bytes::from_static(b"partial"),
         meta: ChunkMeta {
             id,
-            ts_ms: now,
+            ts_ms: ts(now),
             ttl_ms,
         },
     };
@@ -104,7 +108,7 @@ fn test_expired_partial_failure_is_deduplicated_by_logical_message_identity() {
         data: Bytes::from_static(b"fresh"),
         meta: ChunkMeta {
             id,
-            ts_ms: now.saturating_add(1),
+            ts_ms: ts(now.saturating_add(1)),
             ttl_ms,
         },
     };
@@ -127,7 +131,7 @@ fn test_expired_partial_replay_is_independent_of_tombstone_capacity() {
         data: Bytes::from_static(b"partial"),
         meta: ChunkMeta {
             id,
-            ts_ms: now,
+            ts_ms: ts(now),
             ttl_ms,
         },
     };
@@ -159,7 +163,7 @@ fn test_pending_invalid_failure_is_charged_once_and_not_again_at_expiry() {
         data: Bytes::from_static(b"first"),
         meta: ChunkMeta {
             id: Uuid::new_v4(),
-            ts_ms: now,
+            ts_ms: ts(now),
             ttl_ms,
         },
     };
@@ -192,7 +196,7 @@ fn test_invalid_new_uuid_has_one_bounded_terminal_outcome() {
     let now = get_epoch_ms();
     let meta = ChunkMeta {
         id: Uuid::new_v4(),
-        ts_ms: now,
+        ts_ms: ts(now),
         ttl_ms: DEFAULT_TTL_MS,
     };
     let invalid = Chunk {
@@ -230,7 +234,7 @@ fn test_invalid_terminal_tracking_fails_open_at_its_memory_bound() {
         data: Bytes::from_static(b"invalid"),
         meta: ChunkMeta {
             id,
-            ts_ms: now,
+            ts_ms: ts(now),
             ttl_ms: DEFAULT_TTL_MS,
         },
     };
@@ -255,7 +259,7 @@ fn test_invalid_terminal_saturation_preserves_replay_after_older_witness_drains(
         data: Bytes::from_static(b"invalid"),
         meta: ChunkMeta {
             id: Uuid::new_v4(),
-            ts_ms: now,
+            ts_ms: ts(now),
             ttl_ms: DEFAULT_TTL_MS,
         },
     };
@@ -271,7 +275,7 @@ fn test_invalid_terminal_saturation_preserves_replay_after_older_witness_drains(
         data: Bytes::from_static(b"partial"),
         meta: ChunkMeta {
             id: Uuid::new_v4(),
-            ts_ms: pending_at,
+            ts_ms: ts(pending_at),
             ttl_ms,
         },
     };
@@ -301,7 +305,7 @@ fn test_invalid_terminal_saturation_preserves_replay_after_older_witness_drains(
         data: Bytes::from_static(b"second-partial"),
         meta: ChunkMeta {
             id: Uuid::new_v4(),
-            ts_ms: second_pending_at,
+            ts_ms: ts(second_pending_at),
             ttl_ms: 10,
         },
     };
@@ -329,7 +333,7 @@ fn test_invalid_oversize_ttl_cannot_immediately_expire_its_terminal_id() {
         data: Bytes::from_static(b"invalid"),
         meta: ChunkMeta {
             id: Uuid::new_v4(),
-            ts_ms: now.saturating_sub(MAX_TTL_MS as u128 + 10),
+            ts_ms: ts(now.saturating_sub(MAX_TTL_MS as u128 + 10)),
             ttl_ms: MAX_TTL_MS.saturating_add(1),
         },
     };
@@ -353,7 +357,7 @@ fn test_metadata_mismatch_terminates_one_in_flight_uuid_once() {
         data: Bytes::from_static(b"first"),
         meta: ChunkMeta {
             id: Uuid::new_v4(),
-            ts_ms: now,
+            ts_ms: ts(now),
             ttl_ms,
         },
     };
@@ -365,7 +369,7 @@ fn test_metadata_mismatch_terminates_one_in_flight_uuid_once() {
         chunk: [1, 2],
         data: Bytes::from_static(b"mismatch"),
         meta: ChunkMeta {
-            ts_ms: now.saturating_add(1),
+            ts_ms: ts(now.saturating_add(1)),
             ..first.meta
         },
     };
@@ -455,7 +459,7 @@ fn test_mismatched_ts_or_ttl_for_same_id_is_rejected() {
             data: Bytes::from_static(b"a"),
             meta: ChunkMeta {
                 id,
-                ts_ms: now,
+                ts_ms: ts(now),
                 ttl_ms: DEFAULT_TTL_MS
             },
         })
@@ -466,7 +470,7 @@ fn test_mismatched_ts_or_ttl_for_same_id_is_rejected() {
         data: Bytes::from_static(b"b"),
         meta: ChunkMeta {
             id,
-            ts_ms: now + 1,
+            ts_ms: ts(now + 1),
             ttl_ms: DEFAULT_TTL_MS,
         },
     });
@@ -488,7 +492,11 @@ fn test_tombstone_expires_then_id_is_reusable() {
     let one_chunk = |label: &'static [u8], ts_ms: u128, ttl_ms: u64| Chunk {
         chunk: [0, 1],
         data: Bytes::from_static(label),
-        meta: ChunkMeta { id, ts_ms, ttl_ms },
+        meta: ChunkMeta {
+            id,
+            ts_ms: ts(ts_ms),
+            ttl_ms,
+        },
     };
 
     // Complete a 1-chunk message at t = base; its tombstone expires at base + ttl.
