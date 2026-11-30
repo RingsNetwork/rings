@@ -21,7 +21,7 @@ use crate::message::LinkFrame;
 use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::message::MessageSigner;
-use crate::message::PerSlot;
+use crate::message::PacketSlots;
 use crate::message::SlotEncoding;
 use crate::message::WirePayload;
 use crate::swarm::session_link::DelegationLessor;
@@ -149,12 +149,12 @@ fn generated_link_frame(
     let wire = match generator.usize(4) {
         0 => {
             let payload = generated_payload(generator)?;
-            LinkControl::Unknown(payload.delegations().origin.digest().ok()?).to_wire()
+            LinkControl::Unknown(payload.delegations().origin().digest().ok()?).to_wire()
         }
         1 => {
             let payload = generated_payload(generator)?;
             LinkControl::Known {
-                digest: payload.delegations().origin.digest().ok()?,
+                digest: payload.delegations().origin().digest().ok()?,
                 remaining_ms: u64::try_from(LEASE_MS).unwrap_or(u64::MAX),
             }
             .to_wire()
@@ -173,7 +173,7 @@ fn generated_link_frame(
                 Some(payload) => payload.clone(),
                 None => generated_payload(generator)?,
             };
-            let encoding = PerSlot {
+            let encoding = PacketSlots::Forwarded {
                 origin: generator.slot_encoding(),
                 hop: generator.slot_encoding(),
             };

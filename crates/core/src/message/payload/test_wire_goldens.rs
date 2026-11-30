@@ -86,7 +86,7 @@ use crate::simulation::SimulationRuntimeGuard;
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
     7,
-    "b9842fff0221bc0289dcf367583c14d07052d9b6596e1fba0fe9026e0da0910a",
+    "c65ca7a53552ce370f26d1ec2c705630b9744ef76eaf9f528b71a4bd900ecc8d",
 );
 
 /// The overlay every golden is signed in.
@@ -162,13 +162,14 @@ fn connect_offer() -> Message {
     })
 }
 
-/// The signaling path, recorded outbound through two hops and retraced on the reply.
+/// The signaling path, recorded outbound through two hops and retraced on the reply, plus a
+/// multi-hop forwarded packet (`PacketRoute::Forwarded`) signed by a distinct relay session.
 fn signaling_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
     let crossed = SignalingPath::outbound()
         .forwarded(key(0x31)?.address().into())?
         .forwarded(key(0x32)?.address().into())?;
     let reply = SignalingPath::Return(crossed.reply());
-    [("signaling/outbound", crossed), ("signaling/return", reply)]
+    let mut vectors = [("signaling/outbound", crossed), ("signaling/return", reply)]
         .into_iter()
         .map(|(name, path)| {
             let framed = payload(session, connect_offer(), |relay| {
@@ -176,7 +177,29 @@ fn signaling_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
             })?;
             Ok((name.to_owned(), framed.to_wire()?.to_vec()))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+
+    let relay_session =
+        DelegateeKey::from_test_keys(&key(0x41)?, key(0x42)?, GOLDEN_EPOCH_MS, 86_400_000)?;
+    let relay_did = relay_session.delegator_did();
+    let destination: Did = key(0x21)?.address().into();
+    let initial = payload(session, Message::custom(b"forwarded golden")?, |carrier| {
+        Ok(MessageRelay::new(
+            NextHop::toward(relay_did),
+            destination,
+            carrier.hop_budget,
+        ))
+    })?;
+    let forwarded_carrier = initial
+        .relay
+        .forward(relay_did, NextHop::toward(destination))?;
+    let forwarded = MessagePayload::new(
+        initial.transaction,
+        MessageSigner::new(&relay_session, NETWORK_ID),
+        forwarded_carrier,
+    )?;
+    vectors.push(("route/forwarded".to_owned(), forwarded.to_wire()?.to_vec()));
+    Ok(vectors)
 }
 
 /// One frame per [`LinkControl`] variant, checked against the variants serde declares.
@@ -326,7 +349,7 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
         Message,
         ProbeCompletion,
         super::DelegationRef<'_>,
-        super::WireHopVerification<'_>,
+        super::PacketRoute<'_>,
         crate::dht::entry::EntryKind,
         crate::dht::entry::EntryOperation,
         crate::message::FindSuccessorReportHandler,

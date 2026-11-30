@@ -38,6 +38,26 @@ where T: Serialize + DeserializeOwned {
     .unwrap()
 }
 
+pub fn new_relayed_payload<T>(data: T, next_hop: Did) -> MessagePayload
+where T: Serialize + DeserializeOwned {
+    let origin_key = DelegateeKey::new_with_seckey(&SecretKey::random()).unwrap();
+    let hop_key = DelegateeKey::new_with_seckey(&SecretKey::random()).unwrap();
+    let destination: Did = SecretKey::random().address().into();
+    let originated = MessagePayload::new_send(
+        data,
+        MessageSigner::new(&origin_key, TEST_NETWORK_ID),
+        next_hop,
+        destination,
+    )
+    .unwrap();
+    MessagePayload::new(
+        originated.transaction,
+        MessageSigner::new(&hop_key, TEST_NETWORK_ID),
+        originated.relay,
+    )
+    .unwrap()
+}
+
 #[test]
 fn test_new_then_verify() {
     let key2 = SecretKey::random();
@@ -137,7 +157,7 @@ fn test_payload_envelope_reserve_is_the_widest_envelope() -> Result<()> {
     let message_bytes =
         usize::try_from(rings_codec::serialized_size(&message).map_err(Error::CodecSerialize)?)
             .map_err(|_| Error::MessageSizeOverflow)?;
-    let mut payload = new_payload(message, peer);
+    let mut payload = new_relayed_payload(message, peer);
     payload.transaction.sequence = u64::MAX;
     payload.transaction.reply_via = Some(peer);
     payload.relay.destination = other_peer;
@@ -152,15 +172,16 @@ fn test_payload_envelope_reserve_is_the_widest_envelope() -> Result<()> {
     payload.relay = payload
         .relay
         .with_signaling_path(SignalingPath::Return(recorded.reply()));
-    for verification in [
-        &mut payload.transaction.verification,
-        &mut payload.verification,
-    ] {
-        verification.delegation = Delegation::widest_for_test();
-        verification.ttl_ms = u64::MAX;
-        verification.ts_ms = u64::MAX;
-    }
-    payload.verification.delegation = Delegation::widest_distinct_for_test();
+    payload.transaction.verification.delegation = Delegation::widest_for_test();
+    payload.transaction.verification.ttl_ms = u64::MAX;
+    payload.transaction.verification.ts_ms = u64::MAX;
+    let forwarder = payload
+        .forwarder
+        .as_mut()
+        .expect("relayed payload has forwarder");
+    forwarder.delegation = Delegation::widest_distinct_for_test();
+    forwarder.ttl_ms = u64::MAX;
+    forwarder.ts_ms = u64::MAX;
 
     assert_eq!(
         payload.to_wire()?.len(),
@@ -205,7 +226,7 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
     let peer: Did = SecretKey::random().address().into();
     let other_peer: Did = SecretKey::random().address().into();
     let widest_envelope = |message: Message| -> Result<MessagePayload> {
-        let mut payload = new_payload(message, peer);
+        let mut payload = new_relayed_payload(message, peer);
         payload.transaction.sequence = u64::MAX;
         payload.transaction.reply_via = Some(peer);
         payload.relay.destination = other_peer;
@@ -218,15 +239,16 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
         payload.relay = payload
             .relay
             .with_signaling_path(SignalingPath::Return(recorded.reply()));
-        for verification in [
-            &mut payload.transaction.verification,
-            &mut payload.verification,
-        ] {
-            verification.delegation = Delegation::widest_for_test();
-            verification.ttl_ms = u64::MAX;
-            verification.ts_ms = u64::MAX;
-        }
-        payload.verification.delegation = Delegation::widest_distinct_for_test();
+        payload.transaction.verification.delegation = Delegation::widest_for_test();
+        payload.transaction.verification.ttl_ms = u64::MAX;
+        payload.transaction.verification.ts_ms = u64::MAX;
+        let forwarder = payload
+            .forwarder
+            .as_mut()
+            .expect("relayed payload has forwarder");
+        forwarder.delegation = Delegation::widest_distinct_for_test();
+        forwarder.ttl_ms = u64::MAX;
+        forwarder.ts_ms = u64::MAX;
         Ok(payload)
     };
 
@@ -289,11 +311,13 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
     request_tx.verification.ts_ms = u64::MAX;
 
     let mut completion_tx = request_tx.clone();
-    completion_tx.data = rings_codec::serialize(&ProbeCompletion {
-        request_digest: [u8::MAX; 32],
-        nonce: [u8::MAX; 32],
-    })
-    .map_err(Error::CodecSerialize)?;
+    completion_tx.data = Bytes::from(
+        rings_codec::serialize(&ProbeCompletion {
+            request_digest: [u8::MAX; 32],
+            nonce: [u8::MAX; 32],
+        })
+        .map_err(Error::CodecSerialize)?,
+    );
 
     let mut provider_attestation = request_tx.verification.clone();
     provider_attestation.delegation = Delegation::widest_for_test();
@@ -418,8 +442,12 @@ fn test_message_payload_encode_len() {
 #[test]
 fn test_wire_size_counts_large_verification_fields_without_allocating_wire() -> Result<()> {
     let next_hop = SecretKey::random().address().into();
-    let mut payload = new_payload(Message::custom(b"body")?, next_hop);
-    payload.verification.sig = vec![9; 64 * 1024];
+    let mut payload = new_relayed_payload(Message::custom(b"body")?, next_hop);
+    payload
+        .forwarder
+        .as_mut()
+        .expect("relayed payload has forwarder")
+        .sig = vec![9; 64 * 1024];
     payload.transaction.verification.sig = vec![7; 32 * 1024];
 
     assert_eq!(payload.wire_size()?, payload.to_wire()?.len());
@@ -435,8 +463,12 @@ fn test_wire_size_matches_every_message_discriminant_and_signature_width() -> Re
         for message in Message::test_variants()? {
             let kind = message.kind();
             let message_kind = kind.as_str();
-            let mut payload = new_payload(message, next_hop);
-            payload.verification.sig = vec![9; signature_len];
+            let mut payload = new_relayed_payload(message, next_hop);
+            payload
+                .forwarder
+                .as_mut()
+                .expect("relayed payload has forwarder")
+                .sig = vec![9; signature_len];
             payload.transaction.verification.sig = vec![7; signature_len / 2];
 
             let wire_size = payload.wire_size()?;
@@ -483,16 +515,34 @@ fn test_wire_size_matches_every_message_discriminant_and_signature_width() -> Re
     Ok(())
 }
 
-/// Domain separation: the transaction and payload signatures cover the same hash under distinct
-/// tags, so one can never stand in for the other.
+/// Domain separation: the transaction and forwarding-hop signatures cover the same hash under
+/// distinct tags, so one can never stand in for the other, and a self-relay `forwarder` repeating
+/// the origin delegation is rejected.
 #[test]
 fn test_transaction_and_payload_signatures_are_not_interchangeable() {
     let next_hop = SecretKey::random().address().into();
-    let mut payload = new_test_payload(next_hop);
+    let mut payload = new_relayed_payload(
+        TestData {
+            a: "hello".to_string(),
+            b: 111,
+            c: 2.33,
+            d: true,
+        },
+        next_hop,
+    );
     assert!(payload.verify_hop(TEST_NETWORK_ID));
     assert!(payload.transaction.verify(TEST_NETWORK_ID));
 
-    payload.verification = payload.transaction.verification.clone();
+    // Self-relay repeating the origin proof is rejected.
+    payload.forwarder = Some(payload.transaction.verification.clone());
+    assert!(!payload.verify_hop(TEST_NETWORK_ID));
+
+    // Distinct relay delegation carrying the origin's TRANSACTION_DOMAIN_TAG signature bytes is
+    // also rejected.
+    let hop_key = DelegateeKey::new_with_seckey(&SecretKey::random()).unwrap();
+    let mut forged = payload.transaction.verification.clone();
+    forged.delegation = hop_key.delegation();
+    payload.forwarder = Some(forged);
     assert!(!payload.verify_hop(TEST_NETWORK_ID));
 }
 
@@ -576,18 +626,18 @@ fn test_self_contained_decoding_refuses_link_only_frames() -> Result<()> {
     let next_hop = SecretKey::random().address().into();
     let payload = new_test_payload(next_hop);
     let sessions = payload.delegations();
-    let referenced = super::WirePayload::encoded(&payload, super::PerSlot {
-        origin: super::SlotEncoding::Referenced,
-        hop: super::SlotEncoding::Inline,
-    })?
+    let referenced = super::WirePayload::encoded(
+        &payload,
+        super::PacketSlots::OriginOnly(super::SlotEncoding::Referenced),
+    )?
     .to_wire()?;
     assert!(matches!(
         MessagePayload::from_wire(&referenced),
-        Err(Error::DelegationReferenceUnresolved(digest)) if digest == sessions.origin.digest()?
+        Err(Error::DelegationReferenceUnresolved(digest)) if digest == sessions.origin().digest()?
     ));
 
     let control = super::LinkControl::Known {
-        digest: sessions.hop.digest()?,
+        digest: sessions.hop().digest()?,
         remaining_ms: 0,
     }
     .to_wire()?;
@@ -809,9 +859,13 @@ fn test_compressed_payload_is_restricted_to_dht_control_and_storage() -> Result<
     let next_hop: Did = SecretKey::random().address().into();
     for message in Message::test_variants()? {
         let class = message.kind().class();
-        let mut payload = new_payload(message, next_hop);
+        let mut payload = new_relayed_payload(message, next_hop);
         // Ensure redundant bytes so LZ4 always shrinks the serialized WirePayload body.
-        payload.verification.sig = vec![0x42; 512];
+        payload
+            .forwarder
+            .as_mut()
+            .expect("relayed payload has forwarder")
+            .sig = vec![0x42; 512];
         let uncompressed_body = rings_codec::serialize(&WirePayload::inline(&payload))
             .map_err(Error::CodecSerialize)?;
         let compressed_body =
@@ -864,7 +918,7 @@ fn test_compressed_payload_rejects_bombs_corrupted_blocks_and_non_shrinking_fram
         bytes
     }
 
-    let mut payload = new_payload(
+    let mut payload = new_relayed_payload(
         Message::Leave(crate::message::Leave {
             successor_list: vec![random_did(&mut rng)],
         }),
@@ -880,13 +934,17 @@ fn test_compressed_payload_rejects_bombs_corrupted_blocks_and_non_shrinking_fram
     payload.transaction.verification.ttl_ms = rng.next_u64();
     payload.transaction.verification.ts_ms = rng.next_u64();
     payload.transaction.verification.sig = random_sig(&mut rng);
-    payload.verification.ttl_ms = rng.next_u64();
-    payload.verification.ts_ms = rng.next_u64();
-    payload.verification.sig = random_sig(&mut rng);
+    let forwarder = payload
+        .forwarder
+        .as_mut()
+        .expect("relayed payload has forwarder");
+    forwarder.ttl_ms = rng.next_u64();
+    forwarder.ts_ms = rng.next_u64();
+    forwarder.sig = random_sig(&mut rng);
     let origin_session =
         DelegateeKey::new_with_seckey(&SecretKey::from_bytes([0x33; 32]).unwrap())?;
     let hop_session = DelegateeKey::new_with_seckey(&SecretKey::from_bytes([0x77; 32]).unwrap())?;
-    let sessions = PerSlot {
+    let sessions = PacketSlots::Forwarded {
         origin: DelegationRef::Digest(origin_session.delegation().digest()?),
         hop: DelegationRef::Digest(hop_session.delegation().digest()?),
     };
@@ -986,7 +1044,7 @@ fn test_compressed_payload_preserves_canonical_signatures_across_slot_encodings(
 
     for origin_enc in [SlotEncoding::Inline, SlotEncoding::Referenced] {
         for hop_enc in [SlotEncoding::Inline, SlotEncoding::Referenced] {
-            let encoding = PerSlot {
+            let encoding = PacketSlots::Forwarded {
                 origin: origin_enc,
                 hop: hop_enc,
             };
@@ -1216,5 +1274,103 @@ async fn test_forward_payload_preserves_storage_route_next_hop_when_destination_
         "non-StorageRoute payload may still take the direct link shortcut to destination"
     );
     assert_eq!(sent[1].1.relay.next_hop, destination);
+    Ok(())
+}
+
+/// Witness for #1369 (`PacketRoute` canonical factoring and zero self-relay signatures):
+/// 1. 1-hop direct message (`next_hop == destination`, `forwarder == None`) encodes as
+///    `PacketRoute::Direct` (0 carrier fields, 0 hop signature) and round-trips identically.
+/// 2. Multi-hop Hop 0 message (`next_hop != destination`, `forwarder == None`) encodes as
+///    `PacketRoute::OriginRouted` (0 hop signature) and round-trips identically.
+/// 3. Non-canonical `OriginRouted` with `Direct`-default carrier and non-canonical `Forwarded`
+///    repeating the origin delegation (both inline and mixed digest/inline) are rejected.
+#[test]
+fn test_packet_route_direct_origin_routed_and_canonical_rejection() -> Result<()> {
+    let origin_key = DelegateeKey::new_with_seckey(&SecretKey::random())?;
+    let relay_key = DelegateeKey::new_with_seckey(&SecretKey::random())?;
+    let relay_did = relay_key.delegator_did();
+    let destination: Did = SecretKey::random().address().into();
+    let body = Message::custom(&[0xa5; 64])?;
+
+    let direct = MessagePayload::new_send_with_sequence(
+        body.clone(),
+        MessageSigner::new(&origin_key, TEST_NETWORK_ID),
+        NextHop::toward(destination),
+        destination,
+        1,
+        None,
+    )?;
+    assert!(direct.forwarder.is_none());
+    let direct_wire = direct.to_wire()?;
+    assert_eq!(MessagePayload::from_wire(&direct_wire)?, direct);
+    assert!(direct.verify_transaction_and_payload(TEST_NETWORK_ID));
+
+    let hop0 = MessagePayload::new_send_with_sequence(
+        body,
+        MessageSigner::new(&origin_key, TEST_NETWORK_ID),
+        NextHop::toward(relay_did),
+        destination,
+        2,
+        None,
+    )?;
+    assert!(hop0.forwarder.is_none());
+    let hop0_wire = hop0.to_wire()?;
+    assert_eq!(MessagePayload::from_wire(&hop0_wire)?, hop0);
+    assert!(
+        direct_wire.len() + 20 < hop0_wire.len(),
+        "Direct route must omit intermediate_next_hop + hop_budget + stage + path ({} vs {})",
+        direct_wire.len(),
+        hop0_wire.len()
+    );
+
+    let forwarded_carrier = hop0
+        .relay
+        .forward(relay_did, NextHop::toward(destination))?;
+    let forwarded = MessagePayload::new(
+        hop0.transaction.clone(),
+        MessageSigner::new(&relay_key, TEST_NETWORK_ID),
+        forwarded_carrier,
+    )?;
+    assert!(forwarded.forwarder.is_some());
+    let forwarded_wire = forwarded.to_wire()?;
+    assert!(
+        direct_wire.len() + 180 < forwarded_wire.len(),
+        "Direct inline frame must omit second delegation and hop signature ({} vs {})",
+        direct_wire.len(),
+        forwarded_wire.len()
+    );
+
+    // Non-canonical Forwarded repeating origin delegation inline is rejected at decode.
+    let mut self_relayed = forwarded.clone();
+    self_relayed.forwarder = Some(direct.transaction.verification.clone());
+    let forged_inline_self_relay = WirePayload::inline(&self_relayed).to_wire()?;
+    assert!(matches!(
+        MessagePayload::from_wire(&forged_inline_self_relay),
+        Err(Error::InvalidMessage(reason)) if reason.contains("non-canonical Forwarded")
+    ));
+
+    // Non-canonical OriginRouted carrying Direct-default carrier: flip `Direct` tag (0) -> `OriginRouted` (1)
+    // with `(None, None, HopBudget::MAX, RouteStage::TOWARD, None)` appended.
+    let mut direct_body =
+        rings_codec::serialize(&WirePayload::inline(&direct)).map_err(Error::CodecSerialize)?;
+    // Last byte of `WirePayload` for `PacketRoute::Direct` is variant index `0`.
+    assert_eq!(direct_body.pop(), Some(0));
+    direct_body.extend_from_slice(&[
+        1, // PacketRoute::OriginRouted
+        0, // redirected_destination: None
+        0, // intermediate_next_hop: None
+        crate::consts::MAX_RELAY_HOPS,
+    ]);
+    direct_body.extend_from_slice(
+        &rings_codec::serialize(&RouteStage::TOWARD).map_err(Error::CodecSerialize)?,
+    );
+    direct_body.push(0); // path: None
+    let forged_origin_routed =
+        super::frame::frame_bytes(super::frame::FrameKind::Payload, &direct_body)?;
+    assert!(matches!(
+        MessagePayload::from_wire(&forged_origin_routed),
+        Err(Error::InvalidMessage(reason)) if reason.contains("non-canonical OriginRouted")
+    ));
+
     Ok(())
 }

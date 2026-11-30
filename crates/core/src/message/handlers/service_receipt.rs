@@ -62,7 +62,7 @@ impl<'payload> ProbeEffect<'payload> {
     /// Require direct local delivery from the transaction origin, or return [`Self::RejectNonDirect`].
     fn direct_local_only(local: Did, ctx: &'payload MessagePayload, local_effect: Self) -> Self {
         if ctx.should_forward_from(local)
-            || ctx.delegations().hop.delegator_did() != ctx.transaction.origin()
+            || ctx.delegations().hop().delegator_did() != ctx.transaction.origin()
         {
             Self::RejectNonDirect
         } else {

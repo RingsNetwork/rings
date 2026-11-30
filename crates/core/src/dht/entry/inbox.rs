@@ -197,8 +197,9 @@ impl HeldMessage {
         if !self.verify_at(network_id, held_at_ms) {
             return Err(Error::RelayMessageUnverifiable);
         }
-        if !(self.payload.transaction.verify_at(network_id, held_at_ms)
-            && self.payload.verify_hop_at(network_id, held_at_ms))
+        if !self
+            .payload
+            .verify_transaction_and_payload_at(network_id, held_at_ms)
         {
             return Err(Error::RelayMessageHeldOutsideSenderProof);
         }

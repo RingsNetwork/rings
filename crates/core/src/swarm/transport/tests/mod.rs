@@ -792,7 +792,9 @@ async fn test_invalid_inbound_log_omits_transaction_data() -> Result<()> {
         transport.dht.did,
         transport.dht.did,
     )?;
-    payload.transaction.data.push(171);
+    let mut data = payload.transaction.data.to_vec();
+    data.push(171);
+    payload.transaction.data = bytes::Bytes::from(data);
     let expected_tx_id = payload.transaction.tx_id;
     let expected_destination = payload.transaction.destination;
     let expected_data_bytes = payload.transaction.data.len();

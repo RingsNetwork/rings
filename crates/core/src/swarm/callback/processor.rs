@@ -21,7 +21,7 @@ use crate::message::LinkWindows;
 use crate::message::Message;
 use crate::message::MessageKind;
 use crate::message::MessagePayload;
-use crate::message::PerSlot;
+use crate::message::PacketSlots;
 use crate::message::ReplayWindow;
 use crate::swarm::session_link::DelegationLessor;
 use crate::swarm::transport::PendingConnectionAttempt;
@@ -296,8 +296,11 @@ impl InboundProcessor {
         payload: &MessagePayload,
     ) -> crate::error::Result<()> {
         let now_ms = self.now_ms();
-        if !payload.verification.is_live_at(now_ms)
-            || !payload.transaction.verification.is_live_at(now_ms)
+        if !payload.transaction.verification.is_live_at(now_ms)
+            || payload
+                .forwarder
+                .as_ref()
+                .is_some_and(|forwarder| !forwarder.is_live_at(now_ms))
         {
             self.record_receive_failure(peer, authentication).await;
             return Err(crate::error::Error::InvalidMessage(
@@ -341,7 +344,7 @@ pub(super) fn prepare_resolved_frame(
     peer: Option<Did>,
     payload: MessagePayload,
     wire_bytes: usize,
-    authorization: PerSlot<DelegatorAuthorization>,
+    authorization: PacketSlots<DelegatorAuthorization>,
 ) -> crate::error::Result<PreparedInboundFrame> {
     if !payload.verify_transaction_and_payload_under_at(network_id, now_ms, authorization) {
         log_inbound_verification_failure(peer, &payload, wire_bytes);
@@ -370,13 +373,14 @@ pub(crate) fn prepare_transport_frame_lane_for_test(
     bytes: &[u8],
 ) -> crate::error::Result<InboundLane> {
     let (payload, uncompressed_bytes) = MessagePayload::from_wire_with_uncompressed_len(bytes)?;
+    let authorization = payload.full_verification_slots();
     prepare_resolved_frame(
         network_id,
         crate::utils::get_epoch_ms(),
         None,
         payload,
         uncompressed_bytes,
-        PerSlot::full_verification(),
+        authorization,
     )
     .map(|prepared| prepared.lane)
 }

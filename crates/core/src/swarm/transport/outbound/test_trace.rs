@@ -18,7 +18,17 @@ use crate::message::DelegationRef;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 use crate::message::LinkControl;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
-use crate::message::PerSlot;
+use crate::message::PacketSlots;
+
+/// Recorded per-role delegation digests observed on an outbound link in tests.
+#[cfg(all(feature = "dummy", not(target_family = "wasm")))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecordedSlotDigests {
+    /// Referenced digests carried in the origin slot (including `OriginOnly` frames).
+    pub(crate) origin: Vec<DelegationDigest>,
+    /// Referenced digests carried in the hop slot (including `OriginOnly` frames).
+    pub(crate) hop: Vec<DelegationDigest>,
+}
 
 /// One direction of one link, as the sending end names it: `(this node, next hop)`.
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
@@ -29,7 +39,7 @@ thread_local! {
     static OUTBOUND_SUBMIT_COUNT: Cell<usize> = const { Cell::new(0) };
     /// Per link direction, the digests this thread's nodes put in each slot of a payload frame,
     /// one entry per frame whose slot went by reference.
-    static REFERENCED_SLOTS: RefCell<BTreeMap<LinkDirection, PerSlot<Vec<DelegationDigest>>>> =
+    static REFERENCED_SLOTS: RefCell<BTreeMap<LinkDirection, RecordedSlotDigests>> =
         const { RefCell::new(BTreeMap::new()) };
     /// Every link-control frame this thread's nodes dispatched, with the peer it went to.
     static DISPATCHED_LINK_CONTROL: RefCell<Vec<(Did, LinkControl)>> =
@@ -60,8 +70,7 @@ pub(super) fn record_outbound_submit() {
 /// reads them before and after itself learns what happened during it, whatever earlier
 /// scenarios on the same thread, with the same deterministic node keys, did.
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
-pub(crate) fn referenced_slots_for_test() -> BTreeMap<LinkDirection, PerSlot<Vec<DelegationDigest>>>
-{
+pub(crate) fn referenced_slots_for_test() -> BTreeMap<LinkDirection, RecordedSlotDigests> {
     REFERENCED_SLOTS.with(|slots| slots.borrow().clone())
 }
 
@@ -97,22 +106,19 @@ fn referenced_digest(slot: &DelegationRef<'_>) -> Option<DelegationDigest> {
 
 /// Count the referenced slots of a frame encoded as `sessions` on `link`.
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
-pub(super) fn record_encoded_frame(link: LinkDirection, sessions: &PerSlot<DelegationRef<'_>>) {
-    let referenced = PerSlot {
-        origin: referenced_digest(&sessions.origin),
-        hop: referenced_digest(&sessions.hop),
-    };
-    if referenced.origin.is_none() && referenced.hop.is_none() {
+pub(super) fn record_encoded_frame(link: LinkDirection, sessions: &PacketSlots<DelegationRef<'_>>) {
+    let (origin, hop) = (
+        referenced_digest(sessions.origin()),
+        referenced_digest(sessions.hop()),
+    );
+    if origin.is_none() && hop.is_none() {
         return;
     }
     REFERENCED_SLOTS.with(|slots| {
         let mut slots = slots.borrow_mut();
-        let digests = slots.entry(link).or_insert(PerSlot {
-            origin: Vec::new(),
-            hop: Vec::new(),
-        });
-        digests.origin.extend(referenced.origin);
-        digests.hop.extend(referenced.hop);
+        let digests = slots.entry(link).or_default();
+        digests.origin.extend(origin);
+        digests.hop.extend(hop);
     });
 }
 
