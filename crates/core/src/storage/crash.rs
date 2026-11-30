@@ -1,0 +1,822 @@
+#![deny(missing_docs)]
+
+//! Seed-driven crash-consistent key-value storage modeling [`RecordAuthority`] (`Crash × Meaning`).
+//!
+//! # Model
+//!
+//! `SimCrashStorage<V>` separates a process's live page-cache view from stable storage so
+//! deterministic simulation tests (#1380) can inject sudden power-loss crashes and boot a fresh
+//! [`Swarm`](crate::swarm::Swarm) over an isolated surviving disk image:
+//!
+//! - **Durable authorities (`DurableCache`, `Retained`, `Authoritative`)**: every completed
+//!   `put`, `remove`, `put_batch`, and `remove_batch` flushes its target state to `durable` in
+//!   caller write order (and updates `witnessed` presence markers iff `authority.witnesses()`).
+//! - **Cached authority (`Disposable`)**: completed mutations update `live` while recording
+//!   write-ordered transitions in `dirty` without mutating `durable`. On power loss, reverted
+//!   transitions leave `durable` untouched (preserving original write-recency timestamps), while
+//!   surviving transitions apply in exact write order.
+//! - **Mid-syscall crash injection ([`SimCrashStorage::crash_mid_put`],
+//!   [`SimCrashStorage::crash_mid_remove`])**: settles all pending page-cache state alongside a
+//!   bounded prefix of one in-flight write/remove plan in a single power-loss event.
+
+use std::collections::BTreeSet;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::sync::RwLock;
+use std::sync::RwLockReadGuard;
+use std::sync::RwLockWriteGuard;
+
+use async_trait::async_trait;
+
+use super::write_ordered::WriteOrderedMap;
+use crate::error::Error;
+use crate::error::Result;
+use crate::storage::KvStorageInterface;
+use crate::storage::KvStorageScan;
+use crate::storage::RecordAuthority;
+use crate::storage::ScannedRecord;
+use crate::storage::UndecodableRecord;
+
+/// Deterministic SplitMix64 PRNG step for crash-bit sampling.
+const fn next_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Draw one deterministic coin flip from `state`.
+const fn next_bool(state: &mut u64) -> bool {
+    (next_splitmix64(state) & 1) == 1
+}
+
+/// Stored state of one record slot on disk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DiskCell<V> {
+    /// Complete decodable value.
+    Whole(V),
+    /// Torn record whose rename survived power loss without flushed data.
+    Torn,
+}
+
+/// Write-ordered unflushed page-cache operation. `durable` holds the untouched pre-flush state,
+/// so reverting an unflushed operation leaves `durable`'s value and write timestamp intact.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DirtyOp<V> {
+    /// Unflushed write placing a new value in page cache.
+    Put(V),
+    /// Unflushed deletion removing an existing durable key in page cache.
+    Remove,
+}
+
+/// Outcome summary of one simulated power-loss crash on [`SimCrashStorage`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CrashSummary {
+    /// Unflushed writes whose new value survived whole.
+    pub survived_new: usize,
+    /// Unflushed writes or removals that reverted to their pre-mutation durable value.
+    pub reverted_old: usize,
+    /// Unflushed writes whose rename survived without flushed data, leaving a torn record.
+    pub torn_records: usize,
+    /// Unflushed removals that survived on disk.
+    pub survived_removals: usize,
+}
+
+/// Internal synchronized state separating page-cache (`live` + `dirty`) from disk (`durable`).
+#[derive(Debug)]
+struct CrashTable<V> {
+    /// Authority governing durability, eviction, retirement, and presence markers.
+    authority: RecordAuthority,
+    /// Optional upper bound on stored key count.
+    capacity: Option<NonZeroU32>,
+    /// Live view served while the process is running.
+    live: WriteOrderedMap<DiskCell<V>>,
+    /// Stable disk image surviving power loss prior to settling `dirty`.
+    durable: WriteOrderedMap<DiskCell<V>>,
+    /// Write-ordered unflushed page-cache transitions.
+    dirty: WriteOrderedMap<DirtyOp<V>>,
+    /// Durable `<key>.p` presence markers maintained when `authority.witnesses()`.
+    witnessed: BTreeSet<String>,
+}
+
+impl<V: Clone> CrashTable<V> {
+    /// Construct an empty crash table for `authority` and `capacity`.
+    fn new(authority: RecordAuthority, capacity: Option<NonZeroU32>) -> Self {
+        Self {
+            authority,
+            capacity,
+            live: WriteOrderedMap::default(),
+            durable: WriteOrderedMap::default(),
+            dirty: WriteOrderedMap::default(),
+            witnessed: BTreeSet::new(),
+        }
+    }
+
+    /// Deep-clone the table preserving exact write order across `live`, `durable`, and `dirty`.
+    fn clone_snapshot(&self) -> Self {
+        let mut live = WriteOrderedMap::default();
+        for (k, v) in self.live.iter_in_write_order() {
+            live.insert(k.to_owned(), v.clone());
+        }
+        let mut durable = WriteOrderedMap::default();
+        for (k, v) in self.durable.iter_in_write_order() {
+            durable.insert(k.to_owned(), v.clone());
+        }
+        let mut dirty = WriteOrderedMap::default();
+        for (k, v) in self.dirty.iter_in_write_order() {
+            dirty.insert(k.to_owned(), v.clone());
+        }
+        Self {
+            authority: self.authority,
+            capacity: self.capacity,
+            live,
+            durable,
+            dirty,
+            witnessed: self.witnessed.clone(),
+        }
+    }
+
+    /// Validate capacity for `incoming` and return the count of old keys that must be evicted.
+    fn check_batch_budget(&self, incoming: &WriteOrderedMap<V>) -> Result<usize> {
+        let Some(cap) = self.capacity else {
+            return Ok(0);
+        };
+        let cap_usize = cap.get() as usize;
+        let cap_u64 = u64::from(cap.get());
+        let incoming_len =
+            u64::try_from(incoming.len()).map_err(|_| Error::StorageCountOverflow)?;
+        if self.authority.evicts() && incoming.len() > cap_usize {
+            return Err(Error::StorageValueExceedsCapacity {
+                required: incoming_len,
+                capacity: cap_u64,
+            });
+        }
+        let new_keys = incoming
+            .iter()
+            .filter(|(key, _)| !self.live.contains(key))
+            .count();
+        if new_keys == 0 || self.live.len().saturating_add(new_keys) <= cap_usize {
+            return Ok(0);
+        }
+        if !self.authority.evicts() {
+            let used_u64 =
+                u64::try_from(self.live.len()).map_err(|_| Error::StorageCountOverflow)?;
+            let req_u64 = u64::try_from(new_keys).map_err(|_| Error::StorageCountOverflow)?;
+            return Err(Error::StorageBudgetExhausted {
+                used: used_u64,
+                required: req_u64,
+                capacity: cap_u64,
+            });
+        }
+        Ok(self.live.len().saturating_add(new_keys) - cap_usize)
+    }
+
+    /// Ensure `incoming` fits `capacity`, evicting oldest keys when `authority.evicts()`.
+    fn ensure_room_for_batch(&mut self, incoming: &WriteOrderedMap<V>) -> Result<()> {
+        let excess = self.check_batch_budget(incoming)?;
+        if excess == 0 {
+            return Ok(());
+        }
+        let excluded: BTreeSet<&str> = incoming.iter().map(|(k, _)| k).collect();
+        for _ in 0..excess {
+            let Some(oldest) = self.live.oldest_excluding(&excluded).map(str::to_owned) else {
+                break;
+            };
+            self.apply_remove_internal(&oldest);
+        }
+        Ok(())
+    }
+
+    /// Apply a single write to `live` and either flush to `durable` or record in `dirty`.
+    fn apply_put_internal(&mut self, key: String, value: V) {
+        let cell = DiskCell::Whole(value.clone());
+        self.live.insert(key.clone(), cell.clone());
+        if self.authority.flushes() {
+            self.durable.insert(key.clone(), cell);
+            if self.authority.witnesses() {
+                self.witnessed.insert(key);
+            }
+        } else {
+            self.dirty.insert(key, DirtyOp::Put(value));
+        }
+    }
+
+    /// Apply a single removal to `live` and either flush to `durable` or record in `dirty`.
+    fn apply_remove_internal(&mut self, key: &str) {
+        self.live.remove(key);
+        if self.authority.flushes() {
+            if self.authority.witnesses() {
+                self.witnessed.remove(key);
+            }
+            self.durable.remove(key);
+        } else if self.durable.contains(key) {
+            self.dirty.insert(key.to_owned(), DirtyOp::Remove);
+        } else {
+            self.dirty.remove(key);
+        }
+    }
+
+    /// Flush all pending page-cache operations to `durable` in exact write order.
+    fn sync_all(&mut self) {
+        while let Some((key, op)) = self.dirty.pop_oldest() {
+            match op {
+                DirtyOp::Put(current) => {
+                    self.durable.insert(key.clone(), DiskCell::Whole(current));
+                    if self.authority.witnesses() {
+                        self.witnessed.insert(key);
+                    }
+                }
+                DirtyOp::Remove => {
+                    if self.authority.witnesses() {
+                        self.witnessed.remove(&key);
+                    }
+                    self.durable.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Rebuild `live` from `durable` in exact write order, marking every indexed durable record
+    /// (`Whole` or `Torn`) when `authority.witnesses()` (`FileStore::open` presence law) and
+    /// retiring oldest excess records when `authority.evicts()`.
+    fn reopen_from_durable(&mut self) {
+        if self.authority.evicts() {
+            if let Some(cap) = self.capacity {
+                let cap_usize = cap.get() as usize;
+                while self.durable.len() > cap_usize && self.durable.pop_oldest().is_some() {}
+            }
+        }
+        self.live = WriteOrderedMap::default();
+        let snapshot: Vec<(String, DiskCell<V>)> = self
+            .durable
+            .iter_in_write_order()
+            .map(|(k, v)| (k.to_owned(), v.clone()))
+            .collect();
+        for (key, cell) in snapshot {
+            if self.authority.witnesses() {
+                self.witnessed.insert(key.clone());
+            }
+            self.live.insert(key, cell);
+        }
+    }
+
+    /// Resolve all pending `dirty` transitions deterministically from `rng`.
+    fn settle_dirty_with_rng(&mut self, rng: &mut u64, summary: &mut CrashSummary) {
+        while let Some((key, op)) = self.dirty.pop_oldest() {
+            match op {
+                DirtyOp::Put(current) => {
+                    let rename_survives = next_bool(rng);
+                    let data_survives = next_bool(rng);
+                    match (rename_survives, data_survives) {
+                        (true, true) => {
+                            self.durable.insert(key, DiskCell::Whole(current));
+                            summary.survived_new = summary.survived_new.saturating_add(1);
+                        }
+                        (true, false) => {
+                            self.durable.insert(key, DiskCell::Torn);
+                            summary.torn_records = summary.torn_records.saturating_add(1);
+                        }
+                        (false, _) => {
+                            summary.reverted_old = summary.reverted_old.saturating_add(1);
+                        }
+                    }
+                }
+                DirtyOp::Remove => {
+                    if next_bool(rng) {
+                        if self.durable.remove(&key).is_some() {
+                            summary.survived_removals = summary.survived_removals.saturating_add(1);
+                        }
+                    } else if self.durable.contains(&key) {
+                        summary.reverted_old = summary.reverted_old.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Execute one power-loss crash and reopen `live` from `durable`.
+    fn crash_with_rng(&mut self, rng: &mut u64) -> CrashSummary {
+        let mut summary = CrashSummary::default();
+        self.settle_dirty_with_rng(rng, &mut summary);
+        self.reopen_from_durable();
+        summary
+    }
+
+    /// Read `key`, retiring undecodable records on evicting/retiring authorities or reporting errors.
+    fn read_key(&mut self, key: &str) -> Result<Option<V>> {
+        match self.live.get(key).cloned() {
+            Some(DiskCell::Whole(value)) => Ok(Some(value)),
+            Some(DiskCell::Torn) => {
+                if self.authority.retires_undecodable() {
+                    self.authority.report_retired(key);
+                    self.live.remove(key);
+                    self.durable.remove(key);
+                    self.dirty.remove(key);
+                    Ok(None)
+                } else {
+                    Err(Error::StorageRecordUndecodable(UndecodableRecord {
+                        name: key.to_owned(),
+                    }))
+                }
+            }
+            None => {
+                if self.authority.witnesses() && self.witnessed.contains(key) {
+                    Err(Error::StorageRecordMissing(UndecodableRecord {
+                        name: key.to_owned(),
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
+/// Shareable crash-injectable key-value store parameterized by [`RecordAuthority`].
+#[derive(Debug)]
+pub struct SimCrashStorage<V> {
+    /// Shared lock-protected crash table.
+    inner: Arc<RwLock<CrashTable<V>>>,
+}
+
+impl<V> Clone for SimCrashStorage<V> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<V: Clone> SimCrashStorage<V> {
+    /// Open an unbounded crash-consistent store with the laws of `authority`.
+    pub fn new(authority: RecordAuthority) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(CrashTable::new(authority, None))),
+        }
+    }
+
+    /// Open a bounded crash-consistent store holding at most `key_capacity` keys under `authority`.
+    pub fn bounded(authority: RecordAuthority, key_capacity: NonZeroU32) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(CrashTable::new(authority, Some(key_capacity)))),
+        }
+    }
+
+    /// Return the [`RecordAuthority`] governing this store.
+    pub fn authority(&self) -> Result<RecordAuthority> {
+        Ok(self.read()?.authority)
+    }
+
+    /// Explicitly flush any pending page-cache mutations to stable storage in exact write order.
+    pub fn sync(&self) -> Result<()> {
+        self.write()?.sync_all();
+        Ok(())
+    }
+
+    /// Simulate a sudden power-loss crash in-place driven deterministically by `seed`.
+    pub fn crash_from_seed(&self, mut seed: u64) -> Result<CrashSummary> {
+        Ok(self.write()?.crash_with_rng(&mut seed))
+    }
+
+    /// Fork an isolated post-crash disk image driven by `seed` before shutting down a running
+    /// process, ensuring subsequent async teardown on the old handle cannot leak post-crash writes.
+    pub fn fork_crashed(&self, mut seed: u64) -> Result<(Self, CrashSummary)> {
+        let mut forked = self.read()?.clone_snapshot();
+        let summary = forked.crash_with_rng(&mut seed);
+        Ok((
+            Self {
+                inner: Arc::new(RwLock::new(forked)),
+            },
+            summary,
+        ))
+    }
+
+    /// Simulate power loss after executing at most `completed_steps` of a single `put(key, value)`
+    /// plan on this store's authority in one unified crash event.
+    pub fn crash_mid_put(
+        &self,
+        key: &str,
+        value: &V,
+        completed_steps: usize,
+        mut seed: u64,
+    ) -> Result<CrashSummary> {
+        let mut table = self.write()?;
+        let mut incoming = WriteOrderedMap::default();
+        incoming.insert(key.to_owned(), value.clone());
+        let excess = table.check_batch_budget(&incoming)?;
+        let flushes = table.authority.flushes();
+        let witnesses = table.authority.witnesses();
+        let (wrote_temp, synced_temp, renamed, synced_dir, marked) = match (flushes, witnesses) {
+            (true, true) => (
+                completed_steps >= 1,
+                completed_steps >= 2,
+                completed_steps >= 3,
+                completed_steps >= 4,
+                completed_steps >= 5,
+            ),
+            (true, false) => (
+                completed_steps >= 1,
+                completed_steps >= 2,
+                completed_steps >= 3,
+                completed_steps >= 4,
+                false,
+            ),
+            (false, _) => (
+                completed_steps >= 1,
+                false,
+                completed_steps >= 2,
+                false,
+                false,
+            ),
+        };
+        let mut summary = CrashSummary::default();
+        if renamed && table.authority.evicts() && excess > 0 {
+            let excluded = BTreeSet::from([key]);
+            for _ in 0..excess {
+                let Some(oldest) = table.live.oldest_excluding(&excluded).map(str::to_owned) else {
+                    break;
+                };
+                table.live.remove(&oldest);
+                if synced_dir {
+                    if table.durable.remove(&oldest).is_some() {
+                        summary.survived_removals = summary.survived_removals.saturating_add(1);
+                    }
+                    table.dirty.remove(&oldest);
+                } else if table.durable.contains(&oldest) {
+                    table.dirty.insert(oldest, DirtyOp::Remove);
+                } else {
+                    table.dirty.remove(&oldest);
+                }
+            }
+        }
+        if renamed {
+            table.dirty.remove(key);
+        }
+        table.settle_dirty_with_rng(&mut seed, &mut summary);
+
+        let data_survives = synced_temp || (wrote_temp && next_bool(&mut seed));
+        let rename_survives = synced_dir || (renamed && next_bool(&mut seed));
+        if marked {
+            table.witnessed.insert(key.to_owned());
+        }
+        match (rename_survives, data_survives) {
+            (true, true) => {
+                table
+                    .durable
+                    .insert(key.to_owned(), DiskCell::Whole(value.clone()));
+                summary.survived_new = summary.survived_new.saturating_add(1);
+            }
+            (true, false) => {
+                table.durable.insert(key.to_owned(), DiskCell::Torn);
+                summary.torn_records = summary.torn_records.saturating_add(1);
+            }
+            (false, _) if wrote_temp || table.durable.contains(key) => {
+                summary.reverted_old = summary.reverted_old.saturating_add(1);
+            }
+            (false, _) => {}
+        }
+        table.reopen_from_durable();
+        Ok(summary)
+    }
+
+    /// Simulate power loss after executing at most `completed_steps` of `remove(key)` in one
+    /// unified crash event.
+    pub fn crash_mid_remove(
+        &self,
+        key: &str,
+        completed_steps: usize,
+        mut seed: u64,
+    ) -> Result<CrashSummary> {
+        let mut table = self.write()?;
+        let flushes = table.authority.flushes();
+        let witnesses = table.authority.witnesses();
+        let (unwitnessed, removed, synced_dir) = match (flushes, witnesses) {
+            (true, true) => (
+                completed_steps >= 1,
+                completed_steps >= 2,
+                completed_steps >= 3,
+            ),
+            (true, false) => (false, completed_steps >= 1, completed_steps >= 2),
+            (false, _) => (false, completed_steps >= 1, false),
+        };
+        if removed {
+            table.dirty.remove(key);
+        }
+        let mut summary = CrashSummary::default();
+        table.settle_dirty_with_rng(&mut seed, &mut summary);
+        if unwitnessed {
+            table.witnessed.remove(key);
+        }
+        let remove_survives = synced_dir || (removed && next_bool(&mut seed));
+        if remove_survives {
+            if table.durable.remove(key).is_some() {
+                summary.survived_removals = summary.survived_removals.saturating_add(1);
+            }
+        } else if table.durable.contains(key) {
+            summary.reverted_old = summary.reverted_old.saturating_add(1);
+        }
+        table.reopen_from_durable();
+        Ok(summary)
+    }
+
+    /// Inject an out-of-band external record loss (`delete_record = true`, testing
+    /// [`Error::StorageRecordMissing`] on witnessed authoritative stores) or in-place bit-rot
+    /// corruption (`delete_record = false`, preserving write recency and capacity bounds).
+    pub fn inject_external_fault(&self, key: &str, delete_record: bool) -> Result<()> {
+        let mut table = self.write()?;
+        table.dirty.remove(key);
+        if delete_record {
+            table.durable.remove(key);
+            table.live.remove(key);
+        } else {
+            let _ = table.durable.replace_existing(key, DiskCell::Torn);
+            let _ = table.live.replace_existing(key, DiskCell::Torn);
+        }
+        Ok(())
+    }
+
+    /// Acquire a shared read guard over the crash table.
+    fn read(&self) -> Result<RwLockReadGuard<'_, CrashTable<V>>> {
+        self.inner.read().map_err(|_| Error::LockPoisoned)
+    }
+
+    /// Acquire an exclusive write guard over the crash table.
+    fn write(&self) -> Result<RwLockWriteGuard<'_, CrashTable<V>>> {
+        self.inner.write().map_err(|_| Error::LockPoisoned)
+    }
+}
+
+#[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
+#[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
+impl<V> KvStorageInterface<V> for SimCrashStorage<V>
+where V: Clone + Send + Sync
+{
+    async fn get(&self, key: &str) -> Result<Option<V>> {
+        self.write()?.read_key(key)
+    }
+
+    async fn put(&self, key: &str, value: &V) -> Result<()> {
+        let mut incoming = WriteOrderedMap::default();
+        incoming.insert(key.to_owned(), value.clone());
+        let mut table = self.write()?;
+        table.ensure_room_for_batch(&incoming)?;
+        table.apply_put_internal(key.to_owned(), value.clone());
+        Ok(())
+    }
+
+    async fn get_all(&self) -> Result<Vec<(String, V)>> {
+        let mut table = self.write()?;
+        let mut names: BTreeSet<String> = table.live.iter().map(|(k, _)| k.to_owned()).collect();
+        if table.authority.witnesses() {
+            for witnessed in &table.witnessed {
+                names.insert(witnessed.clone());
+            }
+        }
+        let mut results = Vec::with_capacity(names.len());
+        for key in names {
+            if let Some(value) = table.read_key(&key)? {
+                results.push((key, value));
+            }
+        }
+        Ok(results)
+    }
+
+    async fn remove(&self, key: &str) -> Result<()> {
+        self.write()?.apply_remove_internal(key);
+        Ok(())
+    }
+
+    async fn clear(&self) -> Result<()> {
+        let mut table = self.write()?;
+        let keys: Vec<String> = table
+            .live
+            .iter_in_write_order()
+            .map(|(k, _)| k.to_owned())
+            .collect();
+        for key in keys {
+            table.apply_remove_internal(&key);
+        }
+        if table.authority.witnesses() {
+            table.witnessed.clear();
+        }
+        Ok(())
+    }
+
+    async fn count(&self) -> Result<u32> {
+        let len = self.read()?.live.len();
+        u32::try_from(len).map_err(|_| Error::StorageCountOverflow)
+    }
+}
+
+#[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
+#[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
+impl<V> KvStorageScan<V> for SimCrashStorage<V>
+where V: Clone + Send + Sync
+{
+    async fn scan(&self) -> Result<Vec<ScannedRecord<V>>> {
+        let table = self.read()?;
+        let mut records = Vec::with_capacity(table.live.len());
+        let mut seen = BTreeSet::new();
+        for (key, cell) in table.live.iter() {
+            seen.insert(key.to_owned());
+            match cell {
+                DiskCell::Whole(value) => records.push(ScannedRecord::Filed {
+                    key: key.to_owned(),
+                    value: value.clone(),
+                }),
+                DiskCell::Torn => records.push(ScannedRecord::Undecodable(UndecodableRecord {
+                    name: key.to_owned(),
+                })),
+            }
+        }
+        if table.authority.witnesses() {
+            for marker in &table.witnessed {
+                if !seen.contains(marker) {
+                    records.push(ScannedRecord::Missing(UndecodableRecord {
+                        name: marker.clone(),
+                    }));
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    fn record_name(&self, key: &str) -> String {
+        key.to_owned()
+    }
+
+    async fn put_batch(&self, records: &[(String, V)]) -> Result<()> {
+        let mut deduplicated = WriteOrderedMap::default();
+        for (key, value) in records {
+            deduplicated.insert(key.clone(), value.clone());
+        }
+        let mut table = self.write()?;
+        table.ensure_room_for_batch(&deduplicated)?;
+        while let Some((key, value)) = deduplicated.pop_oldest() {
+            table.apply_put_internal(key, value);
+        }
+        Ok(())
+    }
+
+    async fn remove_batch(&self, keys: &[String]) -> Result<()> {
+        let mut table = self.write()?;
+        for key in keys {
+            table.apply_remove_internal(key);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(all(feature = "wasm", target_family = "wasm")))]
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::SimCrashStorage;
+    use crate::error::Error;
+    use crate::error::Result;
+    use crate::storage::KvStorageInterface;
+    use crate::storage::KvStorageScan;
+    use crate::storage::RecordAuthority;
+    use crate::storage::ScannedRecord;
+    use crate::storage::UndecodableRecord;
+
+    fn cap(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).expect("non-zero capacity")
+    }
+
+    #[tokio::test]
+    async fn test_durable_mid_put_never_tears_or_orphans_marker() -> Result<()> {
+        for authority in [
+            RecordAuthority::Authoritative,
+            RecordAuthority::Retained,
+            RecordAuthority::DurableCache,
+        ] {
+            for step in 0..=5 {
+                for seed in 0..64_u64 {
+                    let store = SimCrashStorage::new(authority);
+                    store.put("k", &10_u32).await?;
+                    let summary = store.crash_mid_put("k", &20_u32, step, seed)?;
+                    assert_eq!(
+                        summary.torn_records, 0,
+                        "{authority:?} tore at step {step} seed {seed}"
+                    );
+                    let scanned = store.scan().await?;
+                    assert_eq!(scanned.len(), 1);
+                    match &scanned[0] {
+                        ScannedRecord::Filed { key, value } => {
+                            assert_eq!(key, "k");
+                            assert!(*value == 10 || *value == 20);
+                        }
+                        other => panic!("unexpected scan state {other:?} for {authority:?}"),
+                    }
+                    if step == 5 {
+                        assert_eq!(store.get("k").await?, Some(20));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_disposable_crash_can_tear_and_retires_on_read() -> Result<()> {
+        let mut observed_torn = false;
+        let mut observed_new = false;
+        let mut observed_old = false;
+        for seed in 0..128_u64 {
+            let store = SimCrashStorage::new(RecordAuthority::Disposable);
+            store.put("k", &1_u32).await?;
+            store.sync()?;
+            store.put("k", &2_u32).await?;
+            let summary = store.crash_from_seed(seed)?;
+            if summary.torn_records > 0 {
+                observed_torn = true;
+                let scanned = store.scan().await?;
+                assert_eq!(scanned, vec![ScannedRecord::Undecodable(
+                    UndecodableRecord {
+                        name: "k".to_owned()
+                    }
+                )]);
+                assert_eq!(store.get("k").await?, None);
+                assert_eq!(store.count().await?, 0);
+            } else if summary.survived_new > 0 {
+                observed_new = true;
+                assert_eq!(store.get("k").await?, Some(2));
+            } else {
+                observed_old = true;
+                assert_eq!(store.get("k").await?, Some(1));
+            }
+        }
+        assert!(observed_torn);
+        assert!(observed_new);
+        assert!(observed_old);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_authoritative_witness_covers_torn_and_detects_external_loss() -> Result<()> {
+        let store = SimCrashStorage::new(RecordAuthority::Authoritative);
+        store.put("stream-1", &42_u64).await?;
+        store.inject_external_fault("stream-1", false)?;
+        // Crash after `Unwitness` (step 1) before `Remove`: reopen must re-mark the torn file!
+        store.crash_mid_remove("stream-1", 1, 0x99)?;
+        store.inject_external_fault("stream-1", true)?;
+        assert!(matches!(
+            store.get("stream-1").await,
+            Err(Error::StorageRecordMissing(_))
+        ));
+
+        let clean = SimCrashStorage::new(RecordAuthority::Authoritative);
+        clean.put("stream-2", &99_u64).await?;
+        for step in 0..=3 {
+            for seed in 0..32_u64 {
+                let clone_store = SimCrashStorage::new(RecordAuthority::Authoritative);
+                clone_store.put("stream-2", &99_u64).await?;
+                clone_store.crash_mid_remove("stream-2", step, seed)?;
+                for rec in clone_store.scan().await? {
+                    assert!(!matches!(rec, ScannedRecord::Missing(_)));
+                }
+            }
+        }
+        clean.remove("stream-2").await?;
+        assert_eq!(clean.get("stream-2").await?, None);
+        assert!(clean.scan().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_recency_preserved_across_sync_and_reverted_crash() -> Result<()> {
+        // Reverse-lexicographic writes ("z" older than "a") must evict "z", never "a", after sync.
+        let store = SimCrashStorage::bounded(RecordAuthority::Disposable, cap(2));
+        store.put("z", &1_u8).await?;
+        store.put("a", &2_u8).await?;
+        store.sync()?;
+        store.crash_from_seed(0x42)?;
+        store.put("m", &3_u8).await?;
+        assert_eq!(store.get("z").await?, None);
+        assert_eq!(store.get("a").await?, Some(2));
+        assert_eq!(store.get("m").await?, Some(3));
+
+        for refusing in [RecordAuthority::Retained, RecordAuthority::Authoritative] {
+            let bstore = SimCrashStorage::bounded(refusing, cap(2));
+            bstore.put("a", &1_u8).await?;
+            bstore.put("b", &2_u8).await?;
+            assert!(matches!(
+                bstore.put("c", &3_u8).await,
+                Err(Error::StorageBudgetExhausted { .. })
+            ));
+        }
+        for evicting in [RecordAuthority::Disposable, RecordAuthority::DurableCache] {
+            let estore = SimCrashStorage::bounded(evicting, cap(2));
+            estore.put("a", &1_u8).await?;
+            estore.put("b", &2_u8).await?;
+            estore.sync()?;
+            estore.crash_mid_put("c", &3_u8, 1, 0x1234)?;
+            assert_eq!(estore.get("a").await?, Some(1));
+            assert_eq!(estore.get("b").await?, Some(2));
+        }
+        Ok(())
+    }
+}

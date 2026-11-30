@@ -82,14 +82,18 @@ impl<V> WriteOrderedMap<V> {
     }
 
     /// The least recently written key, without removing it: what a backend that must succeed
-    /// at an external effect before forgetting a key (the file store) retires next.
-    #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
+    /// at an external effect before forgetting a key retires next.
+    #[cfg_attr(all(feature = "wasm", target_family = "wasm"), allow(dead_code))]
     pub(crate) fn oldest(&self) -> Option<&str> {
         self.order.first_key_value().map(|(_, key)| key.as_str())
     }
 
     /// The least recently written key outside `excluded`, without removing it.
-    #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
+    #[cfg(any(
+        not(all(feature = "wasm", target_family = "wasm")),
+        test,
+        feature = "dummy"
+    ))]
     pub(crate) fn oldest_excluding(
         &self,
         excluded: &std::collections::BTreeSet<&str>,
@@ -112,6 +116,27 @@ impl<V> WriteOrderedMap<V> {
         self.slots
             .iter()
             .map(|(key, slot)| (key.as_str(), &slot.value))
+    }
+
+    /// Every key and value in ascending write order (oldest to newest).
+    #[cfg_attr(not(any(test, feature = "dummy")), allow(dead_code))]
+    pub(crate) fn iter_in_write_order(&self) -> impl Iterator<Item = (&str, &V)> {
+        self.order.values().filter_map(|key| {
+            self.slots
+                .get(key.as_str())
+                .map(|slot| (key.as_str(), &slot.value))
+        })
+    }
+
+    /// Replace an existing stored key's value in-place without advancing its write recency.
+    #[cfg_attr(not(any(test, feature = "dummy")), allow(dead_code))]
+    pub(crate) fn replace_existing(&mut self, key: &str, value: V) -> bool {
+        if let Some(slot) = self.slots.get_mut(key) {
+            slot.value = value;
+            true
+        } else {
+            false
+        }
     }
 
     /// Remove every key.

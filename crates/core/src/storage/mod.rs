@@ -7,6 +7,9 @@
 //! recency. Replacing one adapter with another can therefore change both budget units and
 //! retention order.
 
+/// Deterministic crash-consistent key-value storage modeling [`RecordAuthority`] fault laws.
+#[cfg(any(test, feature = "dummy"))]
+pub mod crash;
 #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 /// Persistent storage for native runtimes.
 pub mod file;
@@ -20,6 +23,10 @@ mod write_ordered;
 use async_trait::async_trait;
 
 use crate::error::Result;
+#[cfg(any(test, feature = "dummy"))]
+pub use crate::storage::crash::CrashSummary;
+#[cfg(any(test, feature = "dummy"))]
+pub use crate::storage::crash::SimCrashStorage;
 pub use crate::storage::memory::MemStorage;
 
 /// The authority of a store's records, fixed when the store is opened: a point of the
@@ -143,10 +150,12 @@ impl RecordAuthority {
 
     /// Whether the store keeps a witness of every record's presence (the presence law):
     /// `meaning = Authoritative`, the one meaning under which an absent record must be told
-    /// apart from one never written. Only the native file store keeps markers: IndexedDB loses
-    /// no proper subset of a database's rows and evicts no authoritative row, so it needs none
-    /// (durable-records, Prop. 3), and the predicate exists only where `FileStorage` does.
-    #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
+    /// apart from one never written.
+    #[cfg(any(
+        not(all(feature = "wasm", target_family = "wasm")),
+        test,
+        feature = "dummy"
+    ))]
     pub(crate) const fn witnesses(self) -> bool {
         matches!(self.meaning(), Meaning::Authoritative)
     }

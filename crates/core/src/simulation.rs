@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 use crate::swarm::transport::PEER_LIVENESS_PERIOD_MS;
 
 mod delivery;
+pub(crate) mod fault;
 pub(crate) mod model;
 mod observations;
 mod service;
@@ -32,6 +33,8 @@ use delivery::remove_cached_delivery;
 pub(crate) use delivery::DeliveryStrategy;
 pub(crate) use delivery::ScheduledDelivery;
 pub(crate) use delivery::ScheduledDeliveryClass;
+pub(crate) use fault::FaultVerdict;
+pub(crate) use fault::NetworkFaultPolicy;
 pub(crate) use observations::observe_inbound_capacity;
 pub(crate) use observations::observe_outbound_global_capacity;
 pub(crate) use observations::observe_outbound_peer_capacity;
