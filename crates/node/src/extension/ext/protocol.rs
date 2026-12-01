@@ -185,6 +185,15 @@ impl LinkFact {
         }
     }
 
+    /// Inverse injection into [`SwarmEvent`].
+    pub const fn into_swarm_event(self) -> SwarmEvent {
+        match self {
+            Self::Admitted(peer) => SwarmEvent::PeerAdmitted { peer },
+            Self::Retired(peer) => SwarmEvent::PeerRetired { peer },
+            Self::Dropped(peer) => SwarmEvent::MessageDropped { peer },
+        }
+    }
+
     /// The peer at the other end of the link this fact is about.
     pub const fn peer(self) -> Did {
         match self {

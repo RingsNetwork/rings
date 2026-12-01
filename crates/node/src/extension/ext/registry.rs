@@ -126,18 +126,17 @@ pub(crate) trait Handler {
 /// keep a copy and feed events back via [`inject`](Core::inject). Not handed to extension
 /// shells — they get a namespace-scoped [`Scope`] instead.
 ///
-/// Holds [`Processor`] weakly so background tasks spawned onto [`NodeTasks`] (such as
-/// [`Backend::serve`](crate::extension::Backend::serve)) never form an `Arc` cycle that keeps the
-/// swarm, its application inbox sender, or browser IndexedDB locks alive after the last
-/// [`Provider`](crate::provider::Provider) is dropped.
+/// Holds [`Processor`] weakly so background tasks spawned onto [`NodeTasks`] never form an `Arc`
+/// cycle that keeps the swarm, its application outlet, or browser IndexedDB locks alive after the
+/// last [`Provider`](crate::provider::Provider) is dropped.
 #[derive(Clone)]
 pub(crate) struct Core {
     /// Weak reference to the owning node [`Processor`] to avoid `Arc` cycles.
     processor: std::sync::Weak<Processor>,
     /// Retained only when constructed standalone via [`Extensions::new`] without an enclosing
     /// [`Provider`](crate::provider::Provider) owning the [`Processor`]. [`Provider`] builds its
-    /// registry via [`Extensions::new_weak`] so spawned [`Backend::serve`] / protocol tasks never
-    /// form a strong `Arc<Processor>` cycle.
+    /// registry via [`Extensions::new_weak`] so spawned protocol tasks never form a strong
+    /// `Arc<Processor>` cycle.
     _standalone_owner: Option<Arc<Processor>>,
     /// Local node DID.
     did: Did,
@@ -321,7 +320,7 @@ impl Core {
     /// The caller chooses `from` and `origin_delegatee`, so a protocol's `decode` attributes the
     /// resulting event to those DIDs. It is therefore crate-private: production reaches it only
     /// through [`inject`](Core::inject), with `from = self.did()`; inbound messages from peers take
-    /// a [`Route`] instead, resolved by the [`Backend`](crate::extension::Backend)'s router.
+    /// a [`Route`] instead, resolved by the node's namespace router.
     pub(crate) async fn dispatch(
         &self,
         from: Did,
@@ -385,7 +384,7 @@ impl Route {
     /// Run the resolved protocol on `payload` from `from` (signed by `origin_delegatee`): decode,
     /// step, then its effects and synchronous feedback. This is the **authenticated ingress**:
     /// `from` and `origin_delegatee` must be the message's verified origin and session signer,
-    /// which only the [`Backend`](crate::extension::Backend) has.
+    /// which only the inbound namespace router has.
     pub(crate) async fn dispatch(
         &self,
         from: Did,
@@ -758,8 +757,7 @@ where
 
 /// Registry of `(Protocol, Interpret)` pairs by namespace, plus the router-internal `Core`.
 /// Cheaply cloneable and shared (interior mutability) so the
-/// [`Provider`](crate::provider::Provider) and the [`Backend`](crate::extension::Backend)
-/// serving the core's `ApplicationInbox` see the same table.
+/// [`Provider`](crate::provider::Provider) and its inbound namespace router see the same table.
 #[derive(Clone)]
 pub struct Extensions {
     /// Shared router core holding the handler table and node capabilities.
@@ -774,8 +772,8 @@ impl Extensions {
     }
 
     /// Empty registry holding `processor` weakly so an enclosing [`Provider`](crate::provider::Provider)
-    /// remains the sole strong owner and background [`Backend::serve`](crate::extension::Backend::serve)
-    /// tasks never keep `Processor` or its stores alive after `Provider` drops.
+    /// remains the sole strong owner and background protocol tasks never keep `Processor` or its
+    /// stores alive after `Provider` drops.
     pub(crate) fn new_weak(processor: &Arc<Processor>) -> Self {
         Self::from_processor_parts(processor, None)
     }

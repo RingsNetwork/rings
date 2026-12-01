@@ -60,6 +60,8 @@ use crate::message::ReplayCounters;
 use crate::message::ReplayWindow;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::application::ApplicationInbox;
+use crate::swarm::application::ApplicationRouterGuard;
+use crate::swarm::application::DynApplicationRouter;
 use crate::swarm::application::SuccessorReport;
 use crate::swarm::edges::EdgesChanged;
 use crate::swarm::inbox::SwarmInboxDelivery;
@@ -244,6 +246,21 @@ impl Swarm {
     /// room on the application data lanes.
     pub fn application_inbox(&self) -> Result<ApplicationInbox> {
         self.transport.application().outlet.claim()
+    }
+
+    /// Attach a direct protocol-keyed [`ApplicationRouter`](crate::swarm::application::ApplicationRouter)
+    /// to core's application outlet without an intermediate [`ApplicationInbox`] staging queue or
+    /// reader pump task.
+    ///
+    /// Mutually exclusive with [`Self::application_inbox`]; a second claim fails with
+    /// `ApplicationInboxClaimed`. Pre-claim peer facts are replayed into `router` in order before
+    /// subsequent events or messages arrive; dropping the returned [`ApplicationRouterGuard`]
+    /// releases the outlet and underlying protocol queues.
+    pub fn attach_application_router(
+        &self,
+        router: Arc<DynApplicationRouter>,
+    ) -> Result<ApplicationRouterGuard> {
+        self.transport.application().outlet.attach_router(router)
     }
 
     /// Record the message limit of application payloads tagged with `proto`:
