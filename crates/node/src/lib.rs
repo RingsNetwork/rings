@@ -31,6 +31,7 @@ pub mod measure;
 #[cfg(all(feature = "node", not(target_family = "wasm")))]
 /// Native-node configuration, CLI, and runtime adapters.
 pub mod native;
+pub mod node;
 /// Bounded, privacy-safe operator observability models and exporters.
 pub mod observability;
 pub mod onion;
@@ -56,3 +57,8 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 pub mod util;
+
+pub use node::Node;
+pub use node::NodeBuilder;
+pub use node::NodeConfig;
+pub use node::NodeConfigSerialized;

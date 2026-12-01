@@ -995,11 +995,7 @@ mod tests {
         let provider = Arc::new(provider);
         let peer: Did = SecretKey::random().address().into();
         runtime
-            .block_on(
-                provider
-                    .processor
-                    .record_authenticated_measurement_for_test(peer),
-            )
+            .block_on(provider.record_authenticated_measurement_for_test(peer))
             .expect("test mutation must be applied");
         ProviderHandle::new(provider, runtime).shutdown();
 

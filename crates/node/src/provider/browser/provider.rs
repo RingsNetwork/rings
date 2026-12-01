@@ -394,7 +394,7 @@ impl Provider {
     /// get self web3 address
     #[wasm_bindgen(getter)]
     pub fn address(&self) -> String {
-        self.processor.did().to_string()
+        self.node.did().to_string()
     }
 
     ///  create new unsigned Provider
@@ -488,7 +488,7 @@ impl Provider {
         address: String,
         addr_type: Option<AddressType>,
     ) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(address.as_str(), addr_type.unwrap_or(AddressType::DEFAULT))?;
             p.connect_with_did(did).await.map_err(JsError::from)?;
@@ -498,7 +498,7 @@ impl Provider {
 
     /// get info for self, will return build version and inspection of swarm
     pub fn get_node_info(&self) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let info = p.get_node_info().await.map_err(JsError::from)?;
             let v = js_value::serialize(&info).map_err(JsError::from)?;
@@ -512,7 +512,7 @@ impl Provider {
         address: String,
         addr_type: Option<AddressType>,
     ) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(address.as_str(), addr_type.unwrap_or(AddressType::DEFAULT))?;
             let measurement = p.peer_measurement(did).await;
@@ -525,7 +525,7 @@ impl Provider {
 
     /// disconnect a peer with web3 address
     pub fn disconnect(&self, address: String, addr_type: Option<AddressType>) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(address.as_str(), addr_type.unwrap_or(AddressType::DEFAULT))?;
             p.disconnect(did).await.map_err(JsError::from)?;
@@ -537,9 +537,9 @@ impl Provider {
     /// Best-effort voluntary departure (#1057): hand off live relay carriers and send `Leave`
     /// to this node's predecessor and successor head.
     pub fn leave(&self) -> js_sys::Promise {
-        let provider = self.clone();
+        let node = self.node.clone();
         future_to_promise(async move {
-            provider.leave_internal().await.map_err(JsError::from)?;
+            node.leave().await.map_err(JsError::from)?;
             Ok(JsValue::null())
         })
     }
@@ -552,8 +552,8 @@ impl Provider {
 
     /// Replace this node's active session key in process before its signing horizon expires.
     pub fn renew_delegatee_key(&self, delegatee_key: DelegateeKey) -> Result<JsValue, JsError> {
-        self.processor
-            .renew_delegatee_key(delegatee_key, self.processor.clock().now_ms())
+        self.node
+            .renew_delegatee_key_now(delegatee_key)
             .map_err(JsError::from)?;
         js_value::serialize(&self.signing_horizon_snapshot()).map_err(JsError::from)
     }
@@ -600,14 +600,14 @@ impl Provider {
     ///
     /// The payload reaches the peer's protocol registered under `namespace` (see
     /// [`Provider::on`]). This is the uniform upper-layer send, identical to native
-    /// [`Provider::send`](crate::provider::Provider::send).
+    /// [`Node::send`](crate::node::Node::send).
     pub fn send_message(
         &self,
         destination: String,
         namespace: String,
         payload: js_sys::Uint8Array,
     ) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(destination.as_str(), AddressType::DEFAULT)?;
             let tx_id = p
@@ -625,7 +625,7 @@ impl Provider {
     pub fn onion_https_proxy(&self) -> Result<BrowserOnionProxy, JsError> {
         let runtime = self.onion_runtime().map_err(JsError::from)?;
         Ok(BrowserOnionProxy {
-            processor: self.processor.clone(),
+            processor: self.node.clone(),
             client: OnionHttpsClient::new(runtime),
             directory_endpoint: self.onion_directory_endpoint().map_err(JsError::from)?,
         })
@@ -665,7 +665,7 @@ impl Provider {
         address: String,
         addr_type: Option<AddressType>,
     ) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(address.as_str(), addr_type.unwrap_or(AddressType::DEFAULT))?;
             let v_node = p.storage_check_cache(did).await;
@@ -684,7 +684,7 @@ impl Provider {
         address: String,
         addr_type: Option<AddressType>,
     ) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(address.as_str(), addr_type.unwrap_or(AddressType::DEFAULT))?;
             p.storage_fetch(did).await.map_err(JsError::from)?;
@@ -699,7 +699,7 @@ impl Provider {
     /// The stored element expires by the element lifetime rule of the DHT storage
     /// chapter (`docs/src/advanced-topic/chord.md`) unless it is stored again.
     pub fn storage_store(&self, data: String) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             // Preserve the public API's topic-equals-value storage convention.
             let entry_info = entry::Entry::try_from((data.clone(), data)).map_err(JsError::from)?;
@@ -711,7 +711,7 @@ impl Provider {
     /// lookup service did on DHT by its name
     /// - name: The name of service
     pub fn lookup_service(&self, name: String) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
 
         future_to_promise(async move {
             let dids = p

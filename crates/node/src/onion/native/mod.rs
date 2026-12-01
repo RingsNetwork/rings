@@ -37,8 +37,8 @@ pub struct NativeOnionCircuitHandle {
 }
 
 impl NativeOnionCircuitHandle {
-    /// The native handle of `runtime`, which a provider installed once in its registry
-    /// ([`Provider::onion_circuit`](crate::provider::Provider::onion_circuit)).
+    /// The native handle of `runtime`, installed once in [`Node`](crate::node::Node)'s registry
+    /// ([`Node::onion_circuit`](crate::node::Node::onion_circuit)).
     pub(crate) const fn new(runtime: OnionRuntime) -> Self {
         Self { runtime }
     }

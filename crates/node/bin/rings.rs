@@ -517,7 +517,6 @@ mod tests {
         let gateway_task = start_gateway(None, stop.token()).await?;
         let processor_task = spawn_processor(Arc::clone(&processor), stop.token());
         let swarm = Arc::clone(&processor.swarm);
-        let provider = rings_node::provider::Provider::from_processor(processor);
 
         await_foreground_exit_with_signal(
             async { Ok(()) },
@@ -525,7 +524,7 @@ mod tests {
             tasks,
             gateway_task,
             processor_task,
-            provider,
+            processor,
             false,
             &mut (),
         )

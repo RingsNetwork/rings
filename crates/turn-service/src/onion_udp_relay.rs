@@ -13,11 +13,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rings_node::error::Error;
 use rings_node::error::Result;
+use rings_node::node::Node;
 use rings_node::onion::native::NativeOnionCircuitHandle;
 use rings_node::onion::NativeOnionUdpSession;
 use rings_node::onion::OnionLoopClass;
 use rings_node::onion::OnionUdpBindMode;
-use rings_node::processor::Processor;
 use rings_node::provider::Provider;
 use rings_turn::RelayPeerPolicy;
 use rings_turn::TurnDatagramRelay;
@@ -111,8 +111,8 @@ impl TurnDatagramRelay for OnionUdpRelayBackend {
 /// [`TurnDatagramRelayFactory`] opening a fresh multi-hop `onion::udp` session per TURN
 /// allocation.
 pub struct OnionUdpRelayFactory {
-    /// Late-bound weak processor reference and native onion circuit handle.
-    runtime: SyncMutex<Option<(Weak<Processor>, NativeOnionCircuitHandle)>>,
+    /// Late-bound weak node reference and native onion circuit handle.
+    runtime: SyncMutex<Option<(Weak<Node>, NativeOnionCircuitHandle)>>,
     /// Onion loop class used when opening new relay circuits.
     loop_class: OnionLoopClass,
     /// Policy applied to relayed peer addresses on created sessions.
@@ -120,22 +120,22 @@ pub struct OnionUdpRelayFactory {
 }
 
 impl OnionUdpRelayFactory {
-    /// Construct a ready factory bound weakly to `processor` and its `circuit` handle.
+    /// Construct a ready factory bound weakly to `node` and its `circuit` handle.
     pub fn new(
-        processor: &Arc<Processor>,
+        node: &Arc<Node>,
         circuit: NativeOnionCircuitHandle,
         loop_class: OnionLoopClass,
         peer_policy: RelayPeerPolicy,
     ) -> Self {
         Self {
-            runtime: SyncMutex::new(Some((Arc::downgrade(processor), circuit))),
+            runtime: SyncMutex::new(Some((Arc::downgrade(node), circuit))),
             loop_class,
             peer_policy,
         }
     }
 
-    /// Construct a deferred factory for daemon startup before [`Provider`] is initialized; call
-    /// [`Self::attach_provider`] once [`Provider`] is built.
+    /// Construct a deferred factory for daemon startup before [`Node`] is initialized; call
+    /// [`Self::attach_node`] once [`Node`] is built.
     pub fn deferred(loop_class: OnionLoopClass, peer_policy: RelayPeerPolicy) -> Arc<Self> {
         Arc::new(Self {
             runtime: SyncMutex::new(None),
@@ -144,17 +144,22 @@ impl OnionUdpRelayFactory {
         })
     }
 
-    /// Bind this factory to a live [`Provider`]'s processor and [`NativeOnionCircuitHandle`].
-    pub fn attach_provider(&self, provider: &Arc<Provider>) -> Result<()> {
-        let circuit = provider.onion_circuit()?;
-        let weak = Arc::downgrade(provider.processor());
+    /// Bind this factory to a live [`Node`] and its [`NativeOnionCircuitHandle`].
+    pub fn attach_node(&self, node: &Arc<Node>) -> Result<()> {
+        let circuit = node.onion_circuit()?;
+        let weak = Arc::downgrade(node);
         let mut guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = Some((weak, circuit));
         Ok(())
     }
 
-    /// Release the stored [`NativeOnionCircuitHandle`] so [`Provider::close`] can drain and release
-    /// its stores cleanly during daemon shutdown.
+    /// Compatibility helper binding this factory to a [`Provider`]'s [`Node`].
+    pub fn attach_provider(&self, provider: &Provider) -> Result<()> {
+        self.attach_node(provider.node())
+    }
+
+    /// Release the stored [`NativeOnionCircuitHandle`] so [`Node::close_owned`] can drain and
+    /// release its stores cleanly during daemon shutdown.
     pub fn detach_provider(&self) {
         let mut guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = None;
