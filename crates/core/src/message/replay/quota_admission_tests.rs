@@ -33,7 +33,7 @@ fn quota_config(message_burst: u64) -> OriginQuotaConfig {
 fn quota_config_with_capacity(message_burst: u64, max_records: usize) -> OriginQuotaConfig {
     let lane = OriginQuotaLaneConfig::new(1, message_burst, 1_000, 1_000, max_records)
         .expect("test quota configuration is valid");
-    OriginQuotaConfig::new(lane, lane, lane, lane)
+    OriginQuotaConfig::new(lane, lane, lane)
 }
 
 fn runtime(message_burst: u64) -> Arc<TransactionReplay> {

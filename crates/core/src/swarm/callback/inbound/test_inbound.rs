@@ -8,14 +8,13 @@ use crate::message::MessageCategory;
 
 const DHT_CONTROL_LANE: InboundLane = InboundLane::from_class(MessageCategory::DhtControl);
 const STORAGE_LANE: InboundLane = InboundLane::from_class(MessageCategory::Storage);
-const E2E_LANE: InboundLane = InboundLane::from_class(MessageCategory::E2e);
 const APPLICATION_LANE: InboundLane = InboundLane::from_class(MessageCategory::Application);
 
 #[test]
 fn test_inbound_lane_mapping_is_isomorphic_to_message_category() {
-    let lanes = [DHT_CONTROL_LANE, STORAGE_LANE, E2E_LANE, APPLICATION_LANE];
+    let lanes = [DHT_CONTROL_LANE, STORAGE_LANE, APPLICATION_LANE];
 
-    assert_eq!(lanes.map(InboundLane::index), [0, 1, 2, 3]);
+    assert_eq!(lanes.map(InboundLane::index), [0, 1, 2]);
     assert_eq!(INBOUND_LANE_COUNT, MessageCategory::COUNT);
 }
 
@@ -25,7 +24,7 @@ fn test_maximum_transport_frame_fits_every_lane_reservation() {
     assert!(reserved <= INBOUND_RESERVED_BYTES_PER_LANE);
 
     let capacity = Arc::new(InboundCapacity::new());
-    let permits = [DHT_CONTROL_LANE, STORAGE_LANE, E2E_LANE, APPLICATION_LANE]
+    let permits = [DHT_CONTROL_LANE, STORAGE_LANE, APPLICATION_LANE]
         .into_iter()
         .enumerate()
         .map(|(peer, lane)| {
@@ -74,10 +73,7 @@ fn test_inbound_capacity_reserves_count_for_every_lane() {
         capacity.try_acquire(Some(Did::from(u32::MAX)), APPLICATION_LANE, 1),
         Err(InboundRefusal::Mailbox)
     ));
-    for (peer_index, lane) in [DHT_CONTROL_LANE, STORAGE_LANE, E2E_LANE]
-        .into_iter()
-        .enumerate()
-    {
+    for (peer_index, lane) in [DHT_CONTROL_LANE, STORAGE_LANE].into_iter().enumerate() {
         for _ in 0..INBOUND_RESERVED_TRANSFERS_PER_LANE {
             permits.push(
                 capacity
@@ -180,7 +176,7 @@ fn test_a_covered_arrival_is_admitted_while_the_ledger_is_full() {
 fn test_a_later_chunk_never_waits_behind_another_carriers_first_chunk() {
     let capacity = Arc::new(InboundCapacity::new());
     let peer = Some(Did::from(1_u32));
-    let (storage, application) = (Some(ChannelLane::new(1)), Some(ChannelLane::new(3)));
+    let (storage, application) = (Some(ChannelLane::new(1)), Some(ChannelLane::new(2)));
     let first = capacity
         .acquire(
             (peer, STORAGE_LANE, storage),

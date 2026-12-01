@@ -4,11 +4,11 @@
 //! handed a namespace-scoped [`Scope`] (overlay `send` / `did` / self-`inject`, confined to its
 //! own namespace) — *not* the router-internal `Core`. Protocols that authenticate and select an
 //! exact physical next hop may additionally use crate-private `send_direct`; it preserves the
-//! namespace envelope while bypassing Chord route selection. `Core` is the crate-private capability
-//! that resolves a namespace's [`Route`], through which an inbound [`Envelope`] reaches its
-//! protocol, and drives the bounded re-injection fixpoint; the registry stays uniform (everything
-//! erased to the internal `Handler`) while each extension's shell is its own. Extension authors
-//! see only `Protocol` / `Interpret` / `Scope` / `Transition` / `Extensions`.
+//! namespace `ProtocolId` while bypassing Chord route selection. `Core` is the crate-private
+//! capability that resolves a namespace's [`Route`], through which an inbound [`AppMessage`]
+//! reaches its protocol, and drives the bounded re-injection fixpoint; the registry stays uniform
+//! (everything erased to the internal `Handler`) while each extension's shell is its own.
+//! Extension authors see only `Protocol` / `Interpret` / `Scope` / `Transition` / `Extensions`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -31,7 +31,6 @@ use rings_runtime::MaybeSendSync;
 use super::delegation;
 use super::delegation::Delegation;
 use super::Ctx;
-use super::Envelope;
 use super::Interpret;
 use super::LinkFact;
 use super::Protocol;
@@ -109,8 +108,14 @@ type HandlerMap = RwLock<HashMap<String, Arc<DynHandler>>>;
 #[cfg_attr(rings_native, async_trait::async_trait)]
 pub(crate) trait Handler {
     /// Decode → step (pure, committed) → run the protocol's effects and synchronous
-    /// feedback. `handle : (from, payload) → IO ()`.
-    async fn handle(&self, core: &Core, from: Did, payload: Bytes) -> Result<()>;
+    /// feedback. `handle : (from, origin_delegatee, payload) → IO ()`.
+    async fn handle(
+        &self,
+        core: &Core,
+        from: Did,
+        origin_delegatee: Did,
+        payload: Bytes,
+    ) -> Result<()>;
 
     /// Step the protocol's [`Protocol::link_fact`] event for `fact`, if it makes one, as a turn
     /// of its own. `observe_link : LinkFact → IO ()`.
@@ -269,19 +274,35 @@ impl Core {
         &self.rng
     }
 
+    /// This node's active session delegatee public key.
+    pub(crate) fn delegatee_public_key(&self) -> Result<rings_core::ecc::PublicKey<33>> {
+        Ok(self
+            .upgrade_processor()?
+            .delegatee_key()
+            .delegatee_public_key())
+    }
+
+    /// This node's active session delegatee DID, or `self.did()` if the processor is closed.
+    pub(crate) fn delegatee_did(&self) -> Did {
+        self.processor
+            .upgrade()
+            .map(|processor| processor.delegatee_key().delegation().delegatee_did())
+            .unwrap_or(self.did)
+    }
+
     /// Put a message on the overlay to `to` under `namespace`.
     pub async fn send(&self, to: Did, namespace: &str, payload: Bytes) -> Result<()> {
         let processor = self.upgrade_processor()?;
-        let envelope = Envelope::new(namespace, payload);
-        processor.send_envelope(to, &envelope).await?;
+        processor.send_app_namespace(to, namespace, payload).await?;
         Ok(())
     }
 
     /// Put a message on an already-connected transport edge without Chord route selection.
     async fn send_direct(&self, to: Did, namespace: &str, payload: Bytes) -> Result<()> {
         let processor = self.upgrade_processor()?;
-        let envelope = Envelope::new(namespace, payload);
-        processor.send_direct_envelope(to, &envelope).await?;
+        processor
+            .send_direct_app_namespace(to, namespace, payload)
+            .await?;
         Ok(())
     }
 
@@ -289,24 +310,29 @@ impl Core {
     /// injected command, or an engine task feeding a lifecycle event back to its protocol (the
     /// native relay engine, and the onion data plane's reconcile at install).
     pub async fn inject(&self, namespace: &str, payload: Bytes) -> Result<()> {
-        self.dispatch(self.did(), Envelope::new(namespace, payload))
+        self.dispatch(self.did(), self.delegatee_did(), namespace, payload)
             .await
     }
 
-    /// Route one [`Envelope`] to its protocol. An unknown namespace is logged and dropped
+    /// Route one namespaced payload to its protocol. An unknown namespace is logged and dropped
     /// (non-fatal). Same-turn feedback is reduced inside the selected handler; later lifecycle
     /// injection starts a new dispatch.
     ///
-    /// The caller chooses `from`, so a protocol's `decode` attributes the resulting event to that
-    /// DID (for the relay, a `from != me` envelope becomes a peer `Frame`). It is therefore
-    /// crate-private: production reaches it only through [`inject`](Core::inject), with
-    /// `from = self.did()`; inbound envelopes from peers take a [`Route`] instead, resolved by
-    /// the [`Backend`](crate::extension::Backend)'s router.
-    pub(crate) async fn dispatch(&self, from: Did, envelope: Envelope) -> Result<()> {
-        match self.route(envelope.namespace.as_str()) {
-            Some(route) => route.dispatch(from, envelope.payload).await,
+    /// The caller chooses `from` and `origin_delegatee`, so a protocol's `decode` attributes the
+    /// resulting event to those DIDs. It is therefore crate-private: production reaches it only
+    /// through [`inject`](Core::inject), with `from = self.did()`; inbound messages from peers take
+    /// a [`Route`] instead, resolved by the [`Backend`](crate::extension::Backend)'s router.
+    pub(crate) async fn dispatch(
+        &self,
+        from: Did,
+        origin_delegatee: Did,
+        namespace: &str,
+        payload: Bytes,
+    ) -> Result<()> {
+        match self.route(namespace) {
+            Some(route) => route.dispatch(from, origin_delegatee, payload).await,
             None => {
-                tracing::warn!(namespace = %envelope.namespace, "no protocol registered, dropping");
+                tracing::warn!(namespace = %namespace, "no protocol registered, dropping");
                 Ok(())
             }
         }
@@ -356,11 +382,19 @@ pub(crate) struct Route {
 }
 
 impl Route {
-    /// Run the resolved protocol on `payload` from `from`: decode, step, then its effects and
-    /// synchronous feedback. This is the **authenticated ingress**: `from` must be the
-    /// message's verified signer, which only the [`Backend`](crate::extension::Backend) has.
-    pub(crate) async fn dispatch(&self, from: Did, payload: Bytes) -> Result<()> {
-        self.handler.handle(&self.core, from, payload).await
+    /// Run the resolved protocol on `payload` from `from` (signed by `origin_delegatee`): decode,
+    /// step, then its effects and synchronous feedback. This is the **authenticated ingress**:
+    /// `from` and `origin_delegatee` must be the message's verified origin and session signer,
+    /// which only the [`Backend`](crate::extension::Backend) has.
+    pub(crate) async fn dispatch(
+        &self,
+        from: Did,
+        origin_delegatee: Did,
+        payload: Bytes,
+    ) -> Result<()> {
+        self.handler
+            .handle(&self.core, from, origin_delegatee, payload)
+            .await
     }
 
     /// Run the resolved protocol on `fact`, which only the router establishes: a retirement it
@@ -447,6 +481,11 @@ impl Scope {
         self.core.decryption_keys_at(now_ms)
     }
 
+    /// This node's active session delegatee public key.
+    pub(crate) fn delegatee_public_key(&self) -> Result<rings_core::ecc::PublicKey<33>> {
+        self.core.delegatee_public_key()
+    }
+
     /// Self-inject `payload` into this interpreter's **own** namespace (`from = this node`).
     ///
     /// `pub(crate)`: this is the **long-lived lifecycle sink** for an extension's own engine
@@ -492,6 +531,11 @@ impl EffectScope {
     /// Put a message on the overlay under this effect's namespace.
     pub async fn send(&self, to: Did, payload: Bytes) -> Result<()> {
         self.scope.send(to, payload).await
+    }
+
+    /// This node's active session delegatee public key.
+    pub(crate) fn delegatee_public_key(&self) -> Result<rings_core::ecc::PublicKey<33>> {
+        self.scope.delegatee_public_key()
     }
 
     /// Hand the lifecycle capability to an explicitly long-lived engine task.
@@ -559,12 +603,19 @@ where
     P::Effect: MaybeSendSync,
     I: Interpret<Effect = P::Effect> + MaybeSendSync + 'static,
 {
-    async fn handle(&self, core: &Core, from: Did, payload: Bytes) -> Result<()> {
+    async fn handle(
+        &self,
+        core: &Core,
+        from: Did,
+        origin_delegatee: Did,
+        payload: Bytes,
+    ) -> Result<()> {
         self.ensure_not_reentrant()?;
         // Boundary: decode raw bytes to a typed event. An undecodable/foreign message is an
         // explicit drop here, not a silent `Transition::pure` deep in `step`.
         let event = match self.protocol.decode(Wire {
             from,
+            origin_delegatee,
             me: core.did(),
             payload: payload.as_ref(),
         }) {
@@ -684,6 +735,7 @@ where
                     for payload in self.interpret.run(&scope, effect).await? {
                         match self.protocol.decode(Wire {
                             from: core.did(),
+                            origin_delegatee: core.delegatee_did(),
                             me: core.did(),
                             payload: payload.as_ref(),
                         }) {
@@ -901,24 +953,24 @@ impl Extensions {
             .unwrap_or(false)
     }
 
-    /// Whether an encoded envelope's namespace delegates its admission, as core reads it; see
-    /// [`Protocol::delegates_admission`].
+    /// Whether a [`ProtocolId`](rings_core::message::ProtocolId) delegates its admission, as core
+    /// reads it; see [`Protocol::delegates_admission`].
     #[cfg(all(test, rings_native))]
-    pub(crate) fn delegates_admission(&self, envelope: &[u8]) -> bool {
+    pub(crate) fn delegates_admission(&self, proto: &rings_core::message::ProtocolId) -> bool {
         self.core
             .processor
             .upgrade()
-            .is_some_and(|processor| processor.swarm.delegates_admission(envelope))
+            .is_some_and(|processor| processor.swarm.delegates_admission(proto))
     }
 
-    /// Whether an encoded envelope's namespace delegates its replay, as core reads it; see
-    /// [`Protocol::delegates_replay`].
+    /// Whether a [`ProtocolId`](rings_core::message::ProtocolId) delegates its replay, as core
+    /// reads it; see [`Protocol::delegates_replay`].
     #[cfg(all(test, rings_native))]
-    pub(crate) fn delegates_replay(&self, envelope: &[u8]) -> bool {
+    pub(crate) fn delegates_replay(&self, proto: &rings_core::message::ProtocolId) -> bool {
         self.core
             .processor
             .upgrade()
-            .is_some_and(|processor| processor.swarm.delegates_replay(envelope))
+            .is_some_and(|processor| processor.swarm.delegates_replay(proto))
     }
 }
 

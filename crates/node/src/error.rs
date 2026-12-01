@@ -358,6 +358,9 @@ pub enum Error {
         /// Resolves once every store of the node is released.
         released: crate::release::StoresReleased,
     } = 1506,
+    /// Session-keyed E2E protocol handshake, framing, or AEAD failure.
+    #[error("E2E error: {0}")]
+    E2e(#[from] crate::extension::protocols::e2e::E2eError) = 1507,
     /// Onion route construction or validation failed.
     #[error("Onion route error: {0}")]
     OnionRouteError(OnionRouteError) = 1601,

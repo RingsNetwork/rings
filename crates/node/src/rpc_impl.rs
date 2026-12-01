@@ -13,7 +13,6 @@ use jsonrpc_core::types::error::ErrorCode;
 use jsonrpc_core::Result;
 use rings_core::dht::Did;
 use rings_core::ecc::PublicKey;
-use rings_core::message::e2e;
 use rings_core::message::Encoded;
 use rings_core::message::Encoder;
 use rings_core::message::MessageVerificationExt;
@@ -22,6 +21,7 @@ use rings_rpc::protos::rings_node::*;
 use rings_rpc::protos::rings_node_handler::HandleRpc;
 
 use crate::error::Error as ServerError;
+use crate::extension::protocols::e2e;
 use crate::processor::handshake::decode_handshake_payload;
 use crate::processor::HandshakeFailure;
 use crate::processor::HandshakePeer;
@@ -210,9 +210,8 @@ impl HandleRpc<SendBackendMessageRequest, SendBackendMessageResponse> for Proces
         let destination = s2d(&req.destination_did)?;
         let payload = base64::decode(req.data.as_str())
             .map_err(|e| Error::invalid_params(format!("data is not valid base64: {e:?}")))?;
-        let envelope =
-            crate::extension::ext::Envelope::new(req.namespace, bytes::Bytes::from(payload));
-        self.send_envelope(destination, &envelope).await?;
+        self.send_app_namespace(destination, &req.namespace, bytes::Bytes::from(payload))
+            .await?;
         Ok(SendBackendMessageResponse {})
     }
 }

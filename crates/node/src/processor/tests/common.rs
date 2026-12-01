@@ -508,9 +508,15 @@ pub(super) fn received_e2e_stream_frames(
         .unwrap()
         .iter()
         .filter_map(|data| match data {
-            ApplicationData::E2eStreamFrame(frame) if frame.stream_id == stream_id => {
-                Some(frame.clone())
-            }
+            ApplicationData::App(AppMessage {
+                proto: ProtocolId::Builtin(rings_core::message::BuiltinProtocol::E2e),
+                payload,
+            }) => match e2e::E2ePacket::decode(payload) {
+                Ok(e2e::E2ePacket::StreamFrame(frame)) if frame.stream_id == stream_id => {
+                    Some(frame)
+                }
+                _ => None,
+            },
             _ => None,
         })
         .collect()

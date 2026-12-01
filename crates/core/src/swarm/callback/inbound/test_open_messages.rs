@@ -32,7 +32,7 @@ fn try_now(
             (
                 Some(Did::from(peer)),
                 InboundLane::Application,
-                Some(ChannelLane::new(3)),
+                Some(ChannelLane::new(2)),
             ),
             charge,
         )
@@ -58,7 +58,7 @@ fn test_a_re_reservation_after_expiry_queues_behind_a_waiting_honest_claim() {
         (
             Some(Did::from(honest.0)),
             InboundLane::Application,
-            Some(ChannelLane::new(3)),
+            Some(ChannelLane::new(2)),
         ),
         opening(LARGEST, honest.1),
     ));

@@ -56,7 +56,7 @@ struct RuntimeState {
     /// Monotonic sequence assigned to bounded recent message records.
     next_event_sequence: u64,
     /// Counters indexed by activity, traffic category, then outcome.
-    message_counts: [[[u64; 2]; 4]; 4],
+    message_counts: [[[u64; 2]; 3]; 4],
     /// Oldest-first bounded message record ring.
     recent_messages: VecDeque<RecentMessageEvent>,
     /// Correlated lookup starts, never exported with their keys.
@@ -252,7 +252,7 @@ impl Default for RuntimeState {
     fn default() -> Self {
         Self {
             next_event_sequence: 0,
-            message_counts: [[[0; 2]; 4]; 4],
+            message_counts: [[[0; 2]; 3]; 4],
             recent_messages: VecDeque::with_capacity(RECENT_MESSAGE_CAPACITY),
             lookups: BTreeMap::new(),
             lookup_totals: LookupTotals::default(),
@@ -413,8 +413,7 @@ const fn category_index(category: MessageCategory) -> usize {
     match category {
         MessageCategory::DhtControl => 0,
         MessageCategory::Storage => 1,
-        MessageCategory::E2e => 2,
-        MessageCategory::Application => 3,
+        MessageCategory::Application => 2,
     }
 }
 
@@ -441,7 +440,6 @@ const fn category_name(category: MessageCategory) -> &'static str {
     match category {
         MessageCategory::DhtControl => "dht_control",
         MessageCategory::Storage => "storage",
-        MessageCategory::E2e => "e2e",
         MessageCategory::Application => "application",
     }
 }
@@ -455,7 +453,7 @@ const fn outcome_name(outcome: ObservationOutcome) -> &'static str {
 }
 
 /// Collapse category-specific counters into the public message totals.
-fn message_totals(counts: &[[[u64; 2]; 4]; 4]) -> MessageTotals {
+fn message_totals(counts: &[[[u64; 2]; 3]; 4]) -> MessageTotals {
     let successful = |activity: MessageActivity| {
         counts
             .get(activity_index(activity))
@@ -550,7 +548,7 @@ mod tests {
         MessageObservation {
             activity,
             category: MessageCategory::Application,
-            message_class: "CustomMessage",
+            message_class: "App",
             outcome,
         }
     }

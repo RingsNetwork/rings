@@ -75,7 +75,10 @@ use crate::dns_relay::ServedPort;
 use crate::dns_relay::ServedTxt;
 use crate::dns_relay::ServiceDescriptor;
 use crate::dns_relay::ServiceDescriptorBody;
-use crate::extension::ext::Envelope;
+use crate::extension::protocols::e2e;
+use crate::extension::protocols::e2e::E2eHandshakeRequest;
+use crate::extension::protocols::e2e::E2eHandshakeResponse;
+use crate::extension::protocols::e2e::E2ePacket;
 use crate::extension::protocols::echo;
 use crate::extension::protocols::relay;
 use crate::extension::protocols::relay::RelayCommand;
@@ -130,7 +133,7 @@ use crate::online::ONLINE_NODES_TOPIC;
 /// Both parts are one literal so a diff shows the version and the hash moving together.
 const PINNED: (u16, &str) = (
     7,
-    "e5e68f0108354d1ccedcecf8ab29bf234208db87badda08b2b8a19f14de972f8",
+    "035d6473b5ba0d57af28c204d0c307dbab1fe86b8855d6bcb475af9ec809dc1e",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -443,7 +446,7 @@ fn format_goldens() -> (String, Vec<u8>) {
     tracer.trace_type::<MailElement>(&samples).unwrap();
     tracer.trace_type::<MailManifest>(&samples).unwrap();
     tracer.trace_type::<MailDigest>(&samples).unwrap();
-    tracer.trace_type::<Envelope>(&samples).unwrap();
+    tracer.trace_type::<E2ePacket>(&samples).unwrap();
     tracer.trace_type::<Frame>(&samples).unwrap();
     tracer
         .trace_type::<RelayCommand<SocketAddr>>(&samples)
@@ -743,10 +746,12 @@ fn mail_goldens() -> Vec<(String, Vec<u8>)> {
     ]
 }
 
-/// Extension envelope, transport frames, and relay protocol commands.
+/// Built-in extension namespaces, session-keyed E2E packets, transport frames, and relay commands.
 fn extension_goldens() -> Vec<(String, Vec<u8>)> {
+    let alice_secret = fixture_secret(ALICE_DELEGATEE_SEED);
+    let bob_secret = fixture_secret(BOB_ACCOUNT_SEED);
     let alice_did = Did::from(fixture_secret(ALICE_ACCOUNT_SEED).address());
-    let bob_did = Did::from(fixture_secret(BOB_ACCOUNT_SEED).address());
+    let bob_did = Did::from(bob_secret.address());
     let session_id = RelaySessionId(42);
     let v4_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 8080));
     let v6_addr = SocketAddr::V6(SocketAddrV6::new(
@@ -756,14 +761,40 @@ fn extension_goldens() -> Vec<(String, Vec<u8>)> {
         0,
     ));
 
-    let envelope = Envelope {
-        namespace: echo::NAMESPACE.to_string(),
-        payload: Bytes::from_static(b"hello-extension"),
-    };
-    let encoded_envelope = envelope.encode().unwrap();
-    let decoded_envelope = Envelope::decode(&encoded_envelope).unwrap();
-    assert_eq!(decoded_envelope.namespace, envelope.namespace);
-    assert_eq!(decoded_envelope.payload, envelope.payload);
+    let mut e2e_rng = ChaCha20Rng::from_seed([0x62; 32]);
+    let stream_id = uuid::Uuid::from_bytes([0x73; 16]);
+    let stream_frame = e2e::encrypt_stream_with_rng(
+        b"golden-e2e-payload",
+        stream_id,
+        alice_secret.pubkey(),
+        bob_secret.pubkey(),
+        32,
+        &mut e2e_rng,
+    )
+    .unwrap()
+    .into_iter()
+    .next()
+    .unwrap();
+    let e2e_packets = vec![
+        (
+            "HandshakeRequest",
+            E2ePacket::HandshakeRequest(E2eHandshakeRequest::new(alice_secret.pubkey())),
+        ),
+        (
+            "HandshakeResponse",
+            E2ePacket::HandshakeResponse(E2eHandshakeResponse::new(bob_secret.pubkey())),
+        ),
+        ("StreamFrame", E2ePacket::StreamFrame(stream_frame)),
+    ];
+    let declared_e2e = declared_variants::<E2ePacket>();
+    assert_eq!(
+        e2e_packets
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>(),
+        declared_e2e,
+        "E2ePacket goldens must cover every declared variant"
+    );
 
     let mut out = vec![
         (
@@ -779,6 +810,10 @@ fn extension_goldens() -> Vec<(String, Vec<u8>)> {
             relay::UDP.as_bytes().to_vec(),
         ),
         (
+            "extension/namespace/e2e".to_string(),
+            e2e::NAMESPACE.as_bytes().to_vec(),
+        ),
+        (
             "extension/namespace/echo".to_string(),
             echo::NAMESPACE.as_bytes().to_vec(),
         ),
@@ -786,8 +821,13 @@ fn extension_goldens() -> Vec<(String, Vec<u8>)> {
             "extension/service/dns_relay_443".to_string(),
             relay_service(443).into_bytes(),
         ),
-        ("extension/Envelope".to_string(), encoded_envelope.to_vec()),
     ];
+    for (name, packet) in e2e_packets {
+        let encoded = packet.encode().unwrap();
+        let decoded = E2ePacket::decode(&encoded).unwrap();
+        assert_eq!(decoded, packet);
+        out.push((format!("extension/E2ePacket/{name}"), encoded.to_vec()));
+    }
 
     let frames = vec![
         ("Open", Frame::Open {

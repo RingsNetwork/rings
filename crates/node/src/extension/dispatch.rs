@@ -66,11 +66,11 @@ use futures::future::poll_fn;
 use futures::FutureExt;
 use rings_core::dht::Did;
 use rings_core::lifecycle::StopToken;
+use rings_core::message::AppMessage;
 use rings_core::swarm::application::APPLICATION_INBOX_WEIGHT;
 use serde::Serialize;
 
 use crate::extension::ext::Core;
-use crate::extension::ext::Envelope;
 use crate::extension::ext::LinkFact;
 use crate::extension::ext::Route;
 use crate::tasks::NodeTasks;
@@ -92,12 +92,10 @@ const NAMESPACE_RUN_FACT_BOUND_PER_PEER: usize = 4;
 const NAMESPACE_PEER_FACT_BOUND: usize =
     3 * NAMESPACE_QUEUE_CAPACITY + NAMESPACE_RUN_FACT_BOUND_PER_PEER;
 
-/// Why the router dropped an envelope instead of dispatching it.
+/// Why the router dropped a namespaced [`AppMessage`] instead of dispatching it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DispatchDrop {
-    /// The custom message did not decode as an [`Envelope`].
-    Undecodable,
-    /// No protocol is registered under the envelope's namespace.
+    /// No protocol is registered under the message's namespace.
     Unregistered,
     /// The namespace's queue was full, by count or by bytes.
     QueueFull,
@@ -105,32 +103,28 @@ pub(crate) enum DispatchDrop {
     Unserved,
 }
 
-/// The envelopes the router dropped, by [`DispatchDrop`] reason. Shared by a
+/// The namespaced messages the router dropped, by [`DispatchDrop`] reason. Shared by a
 /// [`Provider`](crate::provider::Provider), which reads it, and the backends serving it.
 #[derive(Debug, Default)]
 pub(crate) struct DispatchDrops {
-    /// Number of custom messages that failed envelope decoding.
-    undecodable: AtomicU64,
-    /// Number of envelopes targeting an unregistered namespace.
+    /// Number of messages targeting an unregistered namespace.
     unregistered: AtomicU64,
-    /// Number of envelopes refused because the namespace queue was full.
+    /// Number of messages refused because the namespace queue was full.
     queue_full: AtomicU64,
-    /// Number of envelopes refused because no worker served the namespace queue.
+    /// Number of messages refused because no worker served the namespace queue.
     unserved: AtomicU64,
 }
 
-/// A reading of the envelopes the router dropped, by reason; each count is cumulative since the
-/// provider was created.
+/// A reading of the namespaced messages the router dropped, by reason; each count is cumulative
+/// since the provider was created.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchDropCounters {
-    /// Custom messages that did not decode as an envelope.
-    pub undecodable: u64,
-    /// Envelopes of a namespace no protocol is registered under.
+    /// Messages of a namespace no protocol is registered under.
     pub unregistered: u64,
-    /// Envelopes refused by their namespace's full queue.
+    /// Messages refused by their namespace's full queue.
     pub queue_full: u64,
-    /// Envelopes of a namespace no worker could be started for.
+    /// Messages of a namespace no worker could be started for.
     pub unserved: u64,
 }
 
@@ -138,21 +132,19 @@ impl DispatchDrops {
     /// The counter of `reason`.
     fn counter(&self, reason: DispatchDrop) -> &AtomicU64 {
         match reason {
-            DispatchDrop::Undecodable => &self.undecodable,
             DispatchDrop::Unregistered => &self.unregistered,
             DispatchDrop::QueueFull => &self.queue_full,
             DispatchDrop::Unserved => &self.unserved,
         }
     }
 
-    /// Count one envelope from `from` (in `namespace`, if decoded) dropped for `reason`,
-    /// rate-limiting WARN log lines to power-of-two milestones.
-    fn record(&self, reason: DispatchDrop, from: Did, namespace: Option<&str>) {
+    /// Count one message from `from` in `namespace` dropped for `reason`, rate-limiting WARN log
+    /// lines to power-of-two milestones.
+    fn record(&self, reason: DispatchDrop, from: Did, namespace: &str) {
         let dropped = self
             .counter(reason)
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        let namespace = namespace.unwrap_or("<undecodable>");
         if dropped.is_power_of_two() {
             tracing::warn!(
                 ?reason,
@@ -175,7 +167,6 @@ impl DispatchDrops {
     /// The counts so far.
     pub(crate) fn counters(&self) -> DispatchDropCounters {
         DispatchDropCounters {
-            undecodable: self.undecodable.load(Ordering::Relaxed),
             unregistered: self.unregistered.load(Ordering::Relaxed),
             queue_full: self.queue_full.load(Ordering::Relaxed),
             unserved: self.unserved.load(Ordering::Relaxed),
@@ -185,15 +176,17 @@ impl DispatchDrops {
 
 /// One item waiting for its namespace's worker.
 enum Queued {
-    /// An envelope from `from`, holding `weight` encoded bytes until its dispatch ends.
+    /// A namespaced message from `from`, holding `weight` bytes until its dispatch ends.
     Envelope {
-        /// Resolved protocol route for the envelope's namespace.
+        /// Resolved protocol route for the message's namespace.
         route: Route,
-        /// Verified sender DID of the envelope.
+        /// Verified sender account DID of the message.
         from: Did,
-        /// Decoded payload slice to dispatch.
+        /// Verified session-key DID delegated by `from`.
+        origin_delegatee: Did,
+        /// Payload slice to dispatch.
         payload: Bytes,
-        /// Encoded byte weight reserved in the queue until dispatch finishes.
+        /// Byte weight reserved in the queue until dispatch finishes.
         weight: usize,
     },
     /// A fact about the link to one peer.
@@ -298,6 +291,7 @@ impl Queue {
         &mut self,
         route: Route,
         from: Did,
+        origin_delegatee: Did,
         payload: Bytes,
         weight: usize,
     ) -> Result<Option<Waker>, DispatchDrop> {
@@ -312,6 +306,7 @@ impl Queue {
         let at = self.append(Queued::Envelope {
             route,
             from,
+            origin_delegatee,
             payload,
             weight,
         });
@@ -596,40 +591,31 @@ impl NamespaceQueues {
         }
     }
 
-    /// Queue the encoded envelope `bytes` from `from` for its namespace's worker, starting the
-    /// worker on first use; drop it, counted, when it is refused, telling the namespace of a drop
-    /// from an admitted peer ([`LinkFact::Dropped`]). Never waits.
-    ///
-    /// The envelope is read in place: its payload is a slice of `bytes`, and its namespace is
-    /// copied only when the namespace's queue is first made.
-    pub(super) fn submit(&mut self, from: Did, bytes: &Bytes) {
-        let Ok(envelope) = Envelope::view(bytes) else {
-            self.drops.record(DispatchDrop::Undecodable, from, None);
+    /// Queue a namespaced [`AppMessage`] from `from` (signed by `origin_delegatee`) for its
+    /// namespace's worker, starting the worker on first use; drop it, counted, when it is refused,
+    /// telling the namespace of a drop from an admitted peer ([`LinkFact::Dropped`]). Raw
+    /// (`ProtocolId::Raw`) application payloads name no extension protocol and are skipped. Never
+    /// waits.
+    pub(super) fn submit(&mut self, from: Did, origin_delegatee: Did, app: AppMessage) {
+        let Some(namespace) = app.proto.namespace() else {
             return;
         };
-        let Some(route) = self.core.route(envelope.namespace) else {
+        let Some(route) = self.core.route(namespace) else {
             self.drops
-                .record(DispatchDrop::Unregistered, from, Some(envelope.namespace));
+                .record(DispatchDrop::Unregistered, from, namespace);
             return;
         };
-        let queue = queue_of(
-            &mut self.queues,
-            self.core.tasks(),
-            &self.stop,
-            envelope.namespace,
-        );
-        let weight = bytes.len();
-        let payload = bytes.slice_ref(envelope.payload);
-        match queue.submit_envelope(route.clone(), from, payload, weight) {
+        let queue = queue_of(&mut self.queues, self.core.tasks(), &self.stop, namespace);
+        let weight = app.payload.len().saturating_add(namespace.len());
+        match queue.submit_envelope(route.clone(), from, origin_delegatee, app.payload, weight) {
             Ok(()) => {}
             Err(DispatchDrop::QueueFull) => {
-                self.drops
-                    .record(DispatchDrop::QueueFull, from, Some(envelope.namespace));
+                self.drops.record(DispatchDrop::QueueFull, from, namespace);
                 if self.core.peer_admitted(from) {
                     queue.tell(route, LinkFact::Dropped(from));
                 }
             }
-            Err(reason) => self.drops.record(reason, from, Some(envelope.namespace)),
+            Err(reason) => self.drops.record(reason, from, namespace),
         }
     }
 
@@ -650,13 +636,14 @@ impl NamespaceQueue {
         &self,
         route: Route,
         from: Did,
+        origin_delegatee: Did,
         payload: Bytes,
         weight: usize,
     ) -> Result<(), DispatchDrop> {
-        let waker = self
-            .shared
-            .lock()
-            .push_envelope(route, from, payload, weight)?;
+        let waker =
+            self.shared
+                .lock()
+                .push_envelope(route, from, origin_delegatee, payload, weight)?;
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -719,6 +706,7 @@ async fn drain(receiver: NamespaceReceiver) {
             Queued::Envelope {
                 route,
                 from,
+                origin_delegatee,
                 payload,
                 weight,
             } => {
@@ -726,7 +714,7 @@ async fn drain(receiver: NamespaceReceiver) {
                     shared: Arc::clone(&receiver.shared),
                     weight,
                 };
-                route.dispatch(from, payload).await
+                route.dispatch(from, origin_delegatee, payload).await
             }
             Queued::Fact { route, fact } => route.observe_link(fact).await,
         };
@@ -752,12 +740,11 @@ mod tests {
 
         let peer = Did::from(1_u32);
         let drops = DispatchDrops::default();
-        drops.record(DispatchDrop::Undecodable, peer, None);
-        drops.record(DispatchDrop::QueueFull, peer, Some("ns"));
-        drops.record(DispatchDrop::QueueFull, peer, Some("ns"));
+        drops.record(DispatchDrop::Unregistered, peer, "unknown");
+        drops.record(DispatchDrop::QueueFull, peer, "ns");
+        drops.record(DispatchDrop::QueueFull, peer, "ns");
         assert_eq!(drops.counters(), DispatchDropCounters {
-            undecodable: 1,
-            unregistered: 0,
+            unregistered: 1,
             queue_full: 2,
             unserved: 0,
         });
@@ -811,7 +798,6 @@ mod tests {
         use super::super::NAMESPACE_RUN_FACT_BOUND_PER_PEER;
         use crate::extension::ext::Ctx;
         use crate::extension::ext::EffectScope;
-        use crate::extension::ext::Envelope;
         use crate::extension::ext::Extensions;
         use crate::extension::ext::Interpret;
         use crate::extension::ext::LinkFact;
@@ -1035,7 +1021,7 @@ mod tests {
             // Generation 1 carries envelope `e1` and a drop, then retires.
             sender.tell(route.clone(), LinkFact::Admitted(peer));
             sender
-                .submit_envelope(route.clone(), peer, Bytes::from_static(b"e1"), 2)
+                .submit_envelope(route.clone(), peer, peer, Bytes::from_static(b"e1"), 2)
                 .expect("admit e1");
             sender.tell(route.clone(), LinkFact::Dropped(peer));
             sender.tell(route.clone(), LinkFact::Dropped(peer));
@@ -1059,7 +1045,7 @@ mod tests {
             // drop!).
             sender.tell(route.clone(), LinkFact::Admitted(peer));
             sender
-                .submit_envelope(route.clone(), peer, Bytes::from_static(b"e2"), 2)
+                .submit_envelope(route.clone(), peer, peer, Bytes::from_static(b"e2"), 2)
                 .expect("admit e2");
             assert_eq!(
                 sender.tell(route.clone(), LinkFact::Dropped(peer)),
@@ -1166,11 +1152,10 @@ mod tests {
                 NamespaceQueues::new(extensions.core(), Arc::clone(&drops), stop.token());
             let peer = Did::from(55_u32);
 
-            let encode_env = |ns: &str, body: &'static [u8]| -> Bytes {
-                Bytes::from(
-                    Envelope::new(ns, Bytes::from_static(body))
-                        .encode()
-                        .expect("encode envelope"),
+            let make_app = |ns: &str, body: &'static [u8]| -> rings_core::message::AppMessage {
+                rings_core::message::AppMessage::new(
+                    rings_core::message::ProtocolId::from_namespace(ns).expect("valid ns"),
+                    Bytes::from_static(body),
                 )
             };
 
@@ -1182,15 +1167,15 @@ mod tests {
 
             // Interleave an envelope on the open generation, retire it, then churn 2,000 times
             // while also submitting work to `fast`.
-            queues.submit(peer, &encode_env("stalled", b"gen1-msg"));
-            queues.submit(peer, &encode_env("fast", b"fast-1"));
+            queues.submit(peer, peer, make_app("stalled", b"gen1-msg"));
+            queues.submit(peer, peer, make_app("fast", b"fast-1"));
             queues.submit_link_fact(LinkFact::Retired(peer));
             for _ in 0..2_000 {
                 queues.submit_link_fact(LinkFact::Admitted(peer));
                 queues.submit_link_fact(LinkFact::Retired(peer));
             }
             queues.submit_link_fact(LinkFact::Admitted(peer));
-            queues.submit(peer, &encode_env("fast", b"fast-2"));
+            queues.submit(peer, peer, make_app("fast", b"fast-2"));
 
             // `fast` must progress to completion without waiting on `stalled`!
             tokio::time::timeout(Duration::from_secs(2), async {

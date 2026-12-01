@@ -32,41 +32,6 @@ pub enum Error {
     #[error("Failed to lift encoded plaintext into a secp256k1 point")]
     Secp256k1PointLiftFailed,
 
-    /// E2E stream id mismatch: expected {expected}, actual {actual}
-    #[error("E2E stream id mismatch: expected {expected}, actual {actual}")]
-    E2eStreamIdMismatch {
-        /// Stream ID expected by the decryptor.
-        expected: uuid::Uuid,
-        /// Stream ID carried by the frame.
-        actual: uuid::Uuid,
-    },
-
-    /// E2E frame sequence mismatch: expected {expected}, actual {actual}
-    #[error("E2E frame sequence mismatch: expected {expected}, actual {actual}")]
-    E2eFrameSequenceMismatch {
-        /// Sequence number expected by the decryptor.
-        expected: u64,
-        /// Sequence number carried by the frame.
-        actual: u64,
-    },
-
-    /// E2E frame sequence is outside the accepted reorder window.
-    #[error(
-        "E2E frame sequence {actual} exceeds reorder window {window} from next sequence {next_sequence}"
-    )]
-    E2eFrameReorderWindowExceeded {
-        /// Next contiguous sequence number expected by the decryptor.
-        next_sequence: u64,
-        /// Sequence number carried by the frame.
-        actual: u64,
-        /// Maximum accepted gap ahead of the next sequence.
-        window: u64,
-    },
-
-    /// E2E frame sequence counter overflowed
-    #[error("E2E frame sequence counter overflowed")]
-    E2eFrameSequenceOverflow,
-
     /// A sender exhausted the sequence space for one destination-scoped transaction stream.
     #[error("Transaction sequence exhausted for {key:?}")]
     TransactionSequenceExhausted {
@@ -175,37 +140,6 @@ pub enum Error {
     /// The peer already has the most link-control sends this end keeps in flight for it.
     #[error("Link-control sends in flight to {0} are at capacity")]
     LinkControlInFlightCapacity(crate::dht::Did),
-
-    /// E2E frame received after the authenticated final frame
-    #[error("E2E frame received after the authenticated final frame")]
-    E2eFrameAfterFinal,
-
-    /// E2E stream is missing the authenticated final frame
-    #[error("E2E stream is missing the authenticated final frame")]
-    E2eMissingFinalFrame,
-
-    /// E2E stream made no progress for its stall deadline: a frame was lost
-    #[error(
-        "E2E stream stalled at sequence {next_sequence} for {stalled_ms}ms with {buffered} later \
-         frames buffered: a frame was lost"
-    )]
-    E2eStreamStalled {
-        /// The sequence the stream still waits for.
-        next_sequence: u64,
-        /// Later frames buffered behind it.
-        buffered: usize,
-        /// How long the stream has gone without progress.
-        stalled_ms: u128,
-    },
-
-    /// E2E public key resolves to {actual}, expected {expected}
-    #[error("E2E public key resolves to {actual}, expected {expected}")]
-    E2ePublicKeyDidMismatch {
-        /// DID expected by the signed message context.
-        expected: crate::dht::Did,
-        /// DID derived from the supplied public key.
-        actual: crate::dht::Did,
-    },
 
     /// Secp256r1/ECDSA Error: {0}
     #[error("Secp256r1/ECDSA Error: {0}")]

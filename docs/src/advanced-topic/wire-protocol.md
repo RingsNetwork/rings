@@ -67,8 +67,8 @@ traffic to compression-oracle or length-leak risks:
 
 1. **Strict category boundary (`permits_wire_compression`)**: ONLY `MessageCategory::DhtControl`
    and `MessageCategory::Storage` frames may emit `FrameKind::CompressedPayload`.
-   `MessageCategory::E2e` and `MessageCategory::Application` (including fixed-width Sphinx/AEZ
-   onion cells) **never compress on the wire**.
+   `MessageCategory::Application` (including `AppMessage` session-keyed E2E streams and
+   fixed-width Sphinx/AEZ onion cells) **never compresses on the wire**.
 2. **Static protocol dictionary (`WIRE_COMPRESSION_DICT`)**: `lz4_flex::block::compress_with_dict`
    uses an in-crate compile-time dictionary (`<= 64 KiB`) seeded with WebRTC SDP/ICE attributes,
    delegation tags, and URI boilerplate. Compression is emitted **only** when the compressed body

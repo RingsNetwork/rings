@@ -85,11 +85,10 @@ use self::ticket::InboundTicket;
 /// Select the element of a per-lane array corresponding to `$lane`.
 macro_rules! inbound_lane_entry {
     ($lanes:expr, $lane:expr) => {{
-        let [control, storage, e2e, application] = $lanes;
+        let [control, storage, application] = $lanes;
         match $lane {
             InboundLane::DhtControl => control,
             InboundLane::Storage => storage,
-            InboundLane::E2e => e2e,
             InboundLane::Application => application,
         }
     }};

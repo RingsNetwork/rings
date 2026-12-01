@@ -337,8 +337,10 @@ fn webrtc_descriptor_from_config(config: &TransportNetworkConfig) -> NetworkConf
 }
 
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
+/// In-memory dummy transport parameters used in controlled processor tests.
 #[derive(Clone, Debug)]
 struct DummyNetworkParameters {
+    /// Underlying transport network configuration.
     config: TransportNetworkConfig,
 }
 

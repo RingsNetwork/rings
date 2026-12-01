@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use crate::consts::MAX_RELAY_INBOX_TTL_MS;
 use crate::delegation::DelegateeKey;
 use crate::dht::entry::Entry;
@@ -12,12 +14,12 @@ use crate::dht::entry::PlacedEntryOperation;
 use crate::dht::Chord;
 use crate::dht::PeerRing;
 use crate::dht::StorageKey;
+use crate::ecc::elgamal::impls::secp256k1;
 use crate::ecc::keys::Ed25519SecretKey;
 use crate::ecc::keys::SigningSecretKey;
 use crate::ecc::SecretKey;
 use crate::error::Result;
-use crate::message::e2e::encrypt_stream_frames_with_rng;
-use crate::message::types::CustomMessage;
+use crate::message::types::AppMessage;
 use crate::message::types::FetchRelayInbox;
 use crate::message::HandleMsg;
 use crate::message::HandlerCtx;
@@ -36,7 +38,7 @@ use crate::utils::SharedRng;
 const INITIAL_MS: u128 = 1_700_000_000_000;
 
 #[test]
-fn test_seeded_rng_and_clock_replay_identical_e2e_keys_and_dht_tokens() -> Result<()> {
+fn test_seeded_rng_and_clock_replay_identical_elgamal_keys_and_dht_tokens() -> Result<()> {
     let run_trace = |seed: u64| -> Result<_> {
         let clock = Arc::new(ManualClock::new(INITIAL_MS));
         let rng = SharedRng::seed_from_u64(seed);
@@ -49,15 +51,11 @@ fn test_seeded_rng_and_clock_replay_identical_e2e_keys_and_dht_tokens() -> Resul
             .did();
 
         let stream_id = rng.next_uuid();
-        let frames = encrypt_stream_frames_with_rng(
-            b"deterministic e2e payload across frames",
-            stream_id,
-            sender.pubkey(),
+        let ciphertext = secp256k1::encrypt_bytes_with_rng(
+            b"deterministic payload across blocks",
             recipient.pubkey(),
-            16,
-            rng.clone(),
-        )?
-        .collect::<Result<Vec<_>>>()?;
+            &mut rng.lock_rng(),
+        )?;
 
         let ring =
             PeerRing::new_with_storage(sender.address().into(), 3, Box::new(MemStorage::new()))
@@ -75,7 +73,7 @@ fn test_seeded_rng_and_clock_replay_identical_e2e_keys_and_dht_tokens() -> Resul
             ed_key,
             bls_pk,
             stream_id,
-            frames,
+            ciphertext,
             jitter,
             stab,
             fix,
@@ -123,9 +121,9 @@ async fn test_handler_ctx_clock_drives_storage_hold_expiry_without_sleeps() -> R
     // Offline relay inbox hold + storage expiry driven purely by ManualClock without sleeps.
     clock.set(base_ms);
     let offline_did = offline_sk.address().into();
-    let custom = CustomMessage(b"offline-held".to_vec());
+    let custom = AppMessage::raw(Bytes::from_static(b"offline-held"));
     let offline_payload = MessagePayload::new_send(
-        Message::CustomMessage(custom.clone()),
+        Message::App(custom.clone()),
         MessageSigner::new(&sender_del, TEST_NETWORK_ID),
         swarm.did(),
         offline_did,

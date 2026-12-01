@@ -24,8 +24,8 @@ use crate::fair_admission::ReservedCapacity;
 
 #[test]
 fn test_reserved_capacity_bound_holds_for_all_short_reserve_release_traces() {
-    const CAPACITY: usize = 5;
-    const RESERVATIONS: [usize; TransferClass::COUNT] = [2, 1, 1, 1];
+    const CAPACITY: usize = 4;
+    const RESERVATIONS: [usize; TransferClass::COUNT] = [2, 1, 1];
     const ACTIONS: usize = TransferClass::COUNT * 2;
     const TRACE_LENGTH: u32 = 6;
     let trace_count = ACTIONS.pow(TRACE_LENGTH);
@@ -148,8 +148,11 @@ async fn test_global_borrowers_are_fifo_while_reserved_control_bypasses() {
         .expect("second global blocker must fit");
     let mut front =
         Box::pin(waiting.acquire(Did::from(103_u32), TransferClass::Storage, 20 * 1024 * 1024));
-    let mut behind =
-        Box::pin(later.acquire(Did::from(104_u32), TransferClass::E2e, 8 * 1024 * 1024));
+    let mut behind = Box::pin(later.acquire(
+        Did::from(104_u32),
+        TransferClass::Application,
+        8 * 1024 * 1024,
+    ));
     let mut reserved = Box::pin(control.acquire(Did::from(105_u32), TransferClass::DhtControl, 1));
 
     assert!(matches!(futures::poll!(front.as_mut()), Poll::Pending));

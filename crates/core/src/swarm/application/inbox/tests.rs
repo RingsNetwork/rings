@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use futures::FutureExt;
 
 use super::ApplicationOutlet;
@@ -6,7 +7,7 @@ use super::APPLICATION_INBOX_WEIGHT;
 use crate::dht::Did;
 use crate::ecc::SecretKey;
 use crate::error::Error;
-use crate::message::CustomMessage;
+use crate::message::AppMessage;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::application::ApplicationDelivery;
 use crate::swarm::application::ApplicationMessage;
@@ -19,10 +20,12 @@ fn peer() -> Did {
 
 /// A custom message of `len` bytes.
 fn message(len: usize) -> ApplicationMessage {
+    let from = peer();
     ApplicationMessage {
         tx_id: uuid::Uuid::new_v4(),
-        from: peer(),
-        data: ApplicationData::Custom(CustomMessage(vec![0; len])),
+        from,
+        origin_delegatee: from,
+        data: ApplicationData::App(AppMessage::raw(Bytes::from(vec![0; len]))),
     }
 }
 
@@ -154,7 +157,7 @@ fn test_a_message_weighs_the_length_of_its_data_not_its_capacity() {
     let mut spare = Vec::with_capacity(APPLICATION_INBOX_WEIGHT);
     spare.push(0);
     let roomy = ApplicationMessage {
-        data: ApplicationData::Custom(CustomMessage(spare)),
+        data: ApplicationData::App(AppMessage::raw(Bytes::from(spare))),
         ..message(0)
     };
     assert_eq!(roomy.weight(), message(1).weight());

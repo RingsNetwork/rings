@@ -521,7 +521,7 @@ mod tests {
                         observed_at_ms: 1_700_000_059_500,
                         action: "sent".to_string(),
                         category: "application".to_string(),
-                        message_class: "CustomMessage".to_string(),
+                        message_class: "App".to_string(),
                         outcome: "succeeded".to_string(),
                     }],
                     session_key: SessionKeySnapshotDto {

@@ -246,8 +246,6 @@ pub struct OriginQuotaConfig {
     pub dht_control: OriginQuotaLaneConfig,
     /// Storage-lane limits.
     pub storage: OriginQuotaLaneConfig,
-    /// End-to-end protocol-lane limits.
-    pub e2e: OriginQuotaLaneConfig,
     /// Application-lane limits.
     pub application: OriginQuotaLaneConfig,
 }
@@ -257,13 +255,11 @@ impl OriginQuotaConfig {
     pub const fn new(
         dht_control: OriginQuotaLaneConfig,
         storage: OriginQuotaLaneConfig,
-        e2e: OriginQuotaLaneConfig,
         application: OriginQuotaLaneConfig,
     ) -> Self {
         Self {
             dht_control,
             storage,
-            e2e,
             application,
         }
     }
@@ -273,7 +269,6 @@ impl OriginQuotaConfig {
         match lane {
             MessageCategory::DhtControl => self.dht_control,
             MessageCategory::Storage => self.storage,
-            MessageCategory::E2e => self.e2e,
             MessageCategory::Application => self.application,
         }
     }
@@ -282,7 +277,7 @@ impl OriginQuotaConfig {
 impl Default for OriginQuotaConfig {
     fn default() -> Self {
         let lane = OriginQuotaLaneConfig::default();
-        Self::new(lane, lane, lane, lane)
+        Self::new(lane, lane, lane)
     }
 }
 
@@ -661,7 +656,6 @@ impl OriginQuotaTable {
         let accounting = [
             MessageCategory::DhtControl,
             MessageCategory::Storage,
-            MessageCategory::E2e,
             MessageCategory::Application,
         ]
         .map(|lane| SlotAccounting::new(shares_for_capacity(config.lane(lane).max_records)));
@@ -674,22 +668,20 @@ impl OriginQuotaTable {
 
     /// Borrow the fair-admission [`SlotAccounting`] for `lane`.
     fn lane_accounting(&self, lane: MessageCategory) -> &SlotAccounting {
-        let [dht_control, storage, e2e, application] = &self.accounting;
+        let [dht_control, storage, application] = &self.accounting;
         match lane {
             MessageCategory::DhtControl => dht_control,
             MessageCategory::Storage => storage,
-            MessageCategory::E2e => e2e,
             MessageCategory::Application => application,
         }
     }
 
     /// Mutably borrow the fair-admission [`SlotAccounting`] for `lane`.
     fn lane_accounting_mut(&mut self, lane: MessageCategory) -> &mut SlotAccounting {
-        let [dht_control, storage, e2e, application] = &mut self.accounting;
+        let [dht_control, storage, application] = &mut self.accounting;
         match lane {
             MessageCategory::DhtControl => dht_control,
             MessageCategory::Storage => storage,
-            MessageCategory::E2e => e2e,
             MessageCategory::Application => application,
         }
     }
@@ -933,17 +925,16 @@ pub struct OriginQuotaLaneCounters {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OriginQuotaCounters {
     /// Per-lane counter snapshots ordered by [`MessageCategory`].
-    lanes: [OriginQuotaLaneCounters; 4],
+    lanes: [OriginQuotaLaneCounters; MessageCategory::COUNT],
 }
 
 impl OriginQuotaCounters {
     /// Return aggregate drop counters for `lane`.
     pub const fn lane(self, lane: MessageCategory) -> OriginQuotaLaneCounters {
-        let [dht_control, storage, e2e, application] = self.lanes;
+        let [dht_control, storage, application] = self.lanes;
         match lane {
             MessageCategory::DhtControl => dht_control,
             MessageCategory::Storage => storage,
-            MessageCategory::E2e => e2e,
             MessageCategory::Application => application,
         }
     }
@@ -974,10 +965,10 @@ impl OriginQuotaLaneCounterState {
     }
 }
 
-/// Atomic drop-counter array backing [`OriginQuotaCounters`] across all four logical lanes.
+/// Atomic drop-counter array backing [`OriginQuotaCounters`] across all three logical lanes.
 pub(super) struct OriginQuotaCounterState {
     /// Per-lane atomic drop counters ordered by [`MessageCategory`].
-    lanes: [OriginQuotaLaneCounterState; 4],
+    lanes: [OriginQuotaLaneCounterState; MessageCategory::COUNT],
 }
 
 impl Default for OriginQuotaCounterState {
@@ -989,7 +980,7 @@ impl Default for OriginQuotaCounterState {
 }
 
 impl OriginQuotaCounterState {
-    /// Read a relaxed snapshot of quota drop counters for all four lanes.
+    /// Read a relaxed snapshot of quota drop counters for all three lanes.
     pub(super) fn snapshot(&self) -> OriginQuotaCounters {
         OriginQuotaCounters {
             lanes: self
@@ -1001,11 +992,10 @@ impl OriginQuotaCounterState {
 
     /// Increment the counter for `lane` corresponding to `error`.
     pub(super) fn record(&self, lane: MessageCategory, error: &OriginQuotaAdmissionError) {
-        let [dht_control, storage, e2e, application] = &self.lanes;
+        let [dht_control, storage, application] = &self.lanes;
         let counters = match lane {
             MessageCategory::DhtControl => dht_control,
             MessageCategory::Storage => storage,
-            MessageCategory::E2e => e2e,
             MessageCategory::Application => application,
         };
         match error {

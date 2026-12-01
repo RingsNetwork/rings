@@ -36,7 +36,6 @@ impl crate::swarm::transport::SwarmTransport {
         let mut held = Vec::new();
         for class in [
             TransferClass::Application,
-            TransferClass::E2e,
             TransferClass::Storage,
             TransferClass::DhtControl,
         ] {

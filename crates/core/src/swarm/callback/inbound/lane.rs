@@ -13,27 +13,20 @@ pub(crate) enum InboundLane {
     DhtControl,
     /// DHT entry and relay storage messages.
     Storage,
-    /// End-to-end encrypted or direct protocol messages.
-    E2e,
-    /// Application-layer custom payloads.
+    /// Application-layer payloads and extension protocols.
     Application,
 }
 
 impl InboundLane {
     /// All inbound lanes ordered by their dense array index.
-    pub(super) const ALL: [Self; INBOUND_LANE_COUNT] = [
-        Self::DhtControl,
-        Self::Storage,
-        Self::E2e,
-        Self::Application,
-    ];
+    pub(super) const ALL: [Self; INBOUND_LANE_COUNT] =
+        [Self::DhtControl, Self::Storage, Self::Application];
 
     /// Map a [`MessageCategory`] to its corresponding [`InboundLane`].
     pub(super) const fn from_class(class: MessageCategory) -> Self {
         match class {
             MessageCategory::DhtControl => Self::DhtControl,
             MessageCategory::Storage => Self::Storage,
-            MessageCategory::E2e => Self::E2e,
             MessageCategory::Application => Self::Application,
         }
     }
@@ -48,8 +41,7 @@ impl InboundLane {
         match self {
             Self::DhtControl => 0,
             Self::Storage => 1,
-            Self::E2e => 2,
-            Self::Application => 3,
+            Self::Application => 2,
         }
     }
 
@@ -58,7 +50,6 @@ impl InboundLane {
         match self {
             Self::DhtControl => MessageCategory::DhtControl,
             Self::Storage => MessageCategory::Storage,
-            Self::E2e => MessageCategory::E2e,
             Self::Application => MessageCategory::Application,
         }
     }
@@ -104,7 +95,7 @@ mod tests {
     /// Every lane admits only its own class's channel lane when a carrier is present.
     #[test]
     fn test_a_lane_admits_only_its_class_channel() {
-        let channels = [0, 1, 2, 3].map(ChannelLane::new);
+        let channels = [0, 1, 2].map(ChannelLane::new);
         for lane in InboundLane::ALL {
             for carrier in channels {
                 let expected = lane.class().channel_lane() == carrier;
@@ -112,7 +103,7 @@ mod tests {
             }
             assert!(lane.admits_carrier(None));
         }
-        assert!(!InboundLane::DhtControl.admits_carrier(Some(ChannelLane::new(3))));
+        assert!(!InboundLane::DhtControl.admits_carrier(Some(ChannelLane::new(2))));
         assert!(!InboundLane::Application.admits_carrier(Some(ChannelLane::PRIORITY)));
     }
 }

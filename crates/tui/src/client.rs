@@ -950,9 +950,9 @@ impl NodeClient for DemoNodeClient {
             .map(|idx| {
                 let seq = step.saturating_mul(2).saturating_add(idx);
                 let (action, category, class) = match seq % 4 {
-                    0 => ("sent", "application", "CustomBackendMessage"),
+                    0 => ("sent", "application", "App"),
                     1 => ("received", "dht_control", "FindSuccessorReport"),
-                    2 => ("forwarded", "e2e", "OnionCircuitFrame"),
+                    2 => ("forwarded", "application", "App"),
                     _ => ("stored", "storage", "VNodeStoreAppend"),
                 };
                 RecentMessageEventDto {

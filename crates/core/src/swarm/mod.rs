@@ -35,7 +35,6 @@ use crate::dht::Did;
 use crate::dht::PeerRing;
 use crate::dht::PeerRingAction;
 use crate::dht::Stabilizer;
-use crate::ecc::PublicKey;
 use crate::ecc::VerificationPublicKey;
 use crate::error::Error;
 use crate::error::Result;
@@ -56,6 +55,7 @@ use crate::message::MessageVerificationExt;
 use crate::message::OriginQuotaCounters;
 use crate::message::PayloadSender;
 use crate::message::Principal;
+use crate::message::ProtocolId;
 use crate::message::ReplayCounters;
 use crate::message::ReplayWindow;
 use crate::swarm::application::ApplicationData;
@@ -116,11 +116,6 @@ impl Swarm {
     /// Get did of self.
     pub fn did(&self) -> Did {
         self.dht.did
-    }
-
-    /// Get the local account public key used for E2E public-key negotiation.
-    pub fn delegator_pubkey(&self) -> Result<PublicKey<33>> {
-        self.transport.delegation().delegator_pubkey()
     }
 
     /// Get the typed account verification public key.
@@ -251,51 +246,47 @@ impl Swarm {
         self.transport.application().outlet.claim()
     }
 
-    /// Record the message limit of application payloads starting with `namespace_prefix`:
-    /// [`MessageLimit::Delegated`] to the namespace, or [`MessageLimit::Enforced`] by core.
+    /// Record the message limit of application payloads tagged with `proto`:
+    /// [`MessageLimit::Delegated`] to the protocol, or [`MessageLimit::Enforced`] by core.
     ///
-    /// The application registers its namespaces in advance and core matches the prefix on its
-    /// admission path, without calling the application. The match is exact when the
-    /// application's namespace encoding is prefix-free. Delegation is trusted local
-    /// configuration: a delegating namespace must enforce its own per-neighbour admission.
-    pub fn set_admission_delegation(&self, namespace_prefix: Vec<u8>, limit: MessageLimit) {
+    /// The application registers its protocols in advance and core matches `proto` on its
+    /// admission path, without calling the application. Delegation is trusted local
+    /// configuration: a delegating protocol must enforce its own per-neighbour admission.
+    pub fn set_admission_delegation(&self, proto: ProtocolId, limit: MessageLimit) {
         self.transport
             .application()
             .delegations
-            .set(namespace_prefix, limit == MessageLimit::Delegated);
+            .set(proto, limit == MessageLimit::Delegated);
     }
 
-    /// Record the replay window of application payloads starting with `namespace_prefix`, from
+    /// Record the replay window of application payloads tagged with `proto`, from
     /// the authenticated neighbour that originated them: [`ReplayWindow::Link`], a volatile
     /// window of the link they arrived on, or [`ReplayWindow::Durable`] (#1081).
     ///
     /// Registered in advance and matched by core on its admission path, as
     /// [`Self::set_admission_delegation`] is. Delegated replay is trusted local configuration: a
-    /// declaring namespace must act on each of its payloads at most once by its own replay key
+    /// declaring protocol must act on each of its payloads at most once by its own replay key
     /// (Obligation R of durable-records).
-    pub fn set_replay_delegation(&self, namespace_prefix: Vec<u8>, window: ReplayWindow) {
+    pub fn set_replay_delegation(&self, proto: ProtocolId, window: ReplayWindow) {
         self.transport
             .application()
             .replay_delegations
-            .set(namespace_prefix, window == ReplayWindow::Link);
+            .set(proto, window == ReplayWindow::Link);
     }
 
-    /// Whether an application payload belongs to a namespace registered as delegating through
+    /// Whether an application protocol is registered as delegating through
     /// [`Swarm::set_admission_delegation`].
-    pub fn delegates_admission(&self, application_payload: &[u8]) -> bool {
-        self.transport
-            .application()
-            .delegations
-            .delegates(application_payload)
+    pub fn delegates_admission(&self, proto: &ProtocolId) -> bool {
+        self.transport.application().delegations.delegates(proto)
     }
 
-    /// Whether an application payload belongs to a namespace registered as delegating its
-    /// replay through [`Swarm::set_replay_delegation`].
-    pub fn delegates_replay(&self, application_payload: &[u8]) -> bool {
+    /// Whether an application protocol is registered as delegating its replay through
+    /// [`Swarm::set_replay_delegation`].
+    pub fn delegates_replay(&self, proto: &ProtocolId) -> bool {
         self.transport
             .application()
             .replay_delegations
-            .delegates(application_payload)
+            .delegates(proto)
     }
 
     /// Create [Stabilizer] for swarm; its inbox-delivery intent is interpreted here, toward

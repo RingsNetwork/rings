@@ -68,11 +68,11 @@ async fn test_downstream_handoff_releases_the_credit_before_callback_completion(
     };
     let mut dispatch = Box::pin(callback.handle_admitted_frame(frame));
 
-    assert_eq!(callback.link_credit().occupancy(), [1, 0, 0, 0]);
+    assert_eq!(callback.link_credit().occupancy(), [1, 0, 0]);
     assert!(futures::poll!(&mut dispatch).is_pending());
     assert!(raw_dropped.load(Ordering::Acquire));
     // The callback took the frame over and released its place in the window, while the
     // callback itself is still pending: the peer's sender waits only as long as this end's
     // transport holds the frame.
-    assert_eq!(callback.link_credit().occupancy(), [0, 0, 0, 0]);
+    assert_eq!(callback.link_credit().occupancy(), [0, 0, 0]);
 }

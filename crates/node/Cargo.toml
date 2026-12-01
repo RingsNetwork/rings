@@ -84,6 +84,7 @@ base58 = "0.2"
 base64 = { version = "0.13.0" }
 bytes = { version = "1.2.1", features = ["serde"] }
 chacha20 = { version = "0.9.1", features = ["zeroize"] }
+chacha20poly1305 = "0.10.1"
 futures = { version = "0.3.21", features = ["alloc"] }
 # The Sphinx key schedule (#852): with `zeroize`, sha2's block cores wipe their state on drop, so
 # the HMAC states inside `Hkdf` and `Hmac` (the PRK's and the MAC key's ipad/opad chaining values)

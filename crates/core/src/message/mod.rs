@@ -5,8 +5,6 @@ pub use encoder::Decoder;
 pub use encoder::Encoded;
 pub use encoder::Encoder;
 
-pub mod e2e;
-
 mod effects;
 #[cfg(all(test, feature = "wasm", target_family = "wasm"))]
 pub(crate) use effects::browser_task_yield_guard_counts_for_test;

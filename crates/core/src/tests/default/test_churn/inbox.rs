@@ -29,7 +29,6 @@ use crate::dht::Did;
 use crate::dht::PeerRingAction;
 use crate::dht::PeerRingRemoteAction;
 use crate::dht::StorageKey;
-use crate::message::CustomMessage;
 use crate::simulation::model::SimNodeId;
 use crate::simulation::SimulationRuntimeGuard;
 use crate::swarm::application::ApplicationData;
@@ -442,7 +441,7 @@ pub(super) async fn deliver_rejoined_inbox_messages(
 /// Non-blockingly drain up to 16 ready deliveries from `inbox` and return `true` if one matches
 /// `expected_payload`.
 async fn poll_held_inbox_delivery(inbox: &ApplicationInbox, expected_payload: &[u8]) -> bool {
-    let expected = ApplicationData::Custom(CustomMessage(expected_payload.to_vec()));
+    let expected = ApplicationData::custom(expected_payload);
     std::iter::from_fn(|| inbox.next().now_or_never().flatten())
         .take(16)
         .any(|delivery| matches!(delivery, ApplicationDelivery::Message(msg) if msg.data == expected))

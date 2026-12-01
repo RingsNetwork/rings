@@ -37,8 +37,6 @@ pub(crate) enum SimTransferClass {
     Storage,
     /// Chunk frames waiting for reassembly.
     Reassembly,
-    /// End-to-end encrypted traffic.
-    E2e,
     /// Application traffic unrelated to this scenario.
     Application,
 }
@@ -49,8 +47,7 @@ impl SimTransferClass {
             Self::Control => 0,
             Self::Storage => 1,
             Self::Reassembly => 2,
-            Self::E2e => 3,
-            Self::Application => 4,
+            Self::Application => 3,
         }
     }
 }

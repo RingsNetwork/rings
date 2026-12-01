@@ -313,7 +313,6 @@ fn model_class(class: ScheduledDeliveryClass) -> Option<SimTransferClass> {
         ScheduledDeliveryClass::Control => Some(SimTransferClass::Control),
         ScheduledDeliveryClass::Storage => Some(SimTransferClass::Storage),
         ScheduledDeliveryClass::Reassembly => Some(SimTransferClass::Reassembly),
-        ScheduledDeliveryClass::E2e => Some(SimTransferClass::E2e),
         ScheduledDeliveryClass::Application => Some(SimTransferClass::Application),
     }
 }

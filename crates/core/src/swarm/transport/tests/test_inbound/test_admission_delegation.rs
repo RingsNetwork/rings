@@ -26,6 +26,7 @@ use crate::message::MessageLimit;
 use crate::message::OriginQuotaConfig;
 use crate::message::OriginQuotaError;
 use crate::message::OriginQuotaLaneConfig;
+use crate::message::ProtocolId;
 use crate::message::DEFAULT_ORIGIN_QUOTA_BYTE_BURST;
 use crate::message::DEFAULT_ORIGIN_QUOTA_MESSAGE_BURST;
 use crate::message::DELEGATED_MIN_CHARGE;
@@ -36,8 +37,10 @@ use crate::swarm::SwarmBuilder;
 use crate::tests::fixed_secret_keys;
 use crate::tests::TEST_NETWORK_ID;
 
-/// Payload prefix of the namespace the test application declares delegated admission for.
-const DELEGATED_PREFIX: &[u8] = b"delegated/";
+/// Protocol the test application declares delegated admission for.
+const DELEGATED_NAMESPACE: &str = "delegated";
+/// Protocol the test application leaves enforced by core.
+const OTHER_NAMESPACE: &str = "other";
 
 /// The message bucket of a record whose message limit was skipped: untouched.
 fn messages_skipped() -> u128 {
@@ -49,8 +52,8 @@ fn messages_charged() -> u128 {
     messages_skipped() - 1
 }
 
-/// A local swarm whose application delegated the admission of [`DELEGATED_PREFIX`]: payloads
-/// under it belong to a delegating namespace, every other payload to one that does not.
+/// A local swarm whose application delegated the admission of [`DELEGATED_NAMESPACE`]: payloads
+/// under it belong to a delegating protocol, every other payload to one that does not.
 struct Harness {
     /// The local swarm.
     swarm: Swarm,
@@ -71,7 +74,10 @@ impl Harness {
         .replay_storage(crate::tests::volatile_replay_storage())
         .origin_quota(quota)
         .build();
-        swarm.set_admission_delegation(DELEGATED_PREFIX.to_vec(), MessageLimit::Delegated);
+        swarm.set_admission_delegation(
+            ProtocolId::from_namespace(DELEGATED_NAMESPACE)?,
+            MessageLimit::Delegated,
+        );
         let transport = Arc::clone(&swarm.transport);
         Ok(Self { swarm, transport })
     }
@@ -115,13 +121,18 @@ impl Harness {
 /// A frame whose transaction `origin` signed and whose hop `carrier` signed, for `local`,
 /// with its byte cost (the transaction's `data` length).
 fn wire(
+    namespace: &str,
     payload: &[u8],
     origin: &DelegateeKey,
     carrier: &DelegateeKey,
     local: Did,
     sequence: u64,
 ) -> Result<(bytes::Bytes, u128)> {
-    let frame = relayed_payload(Message::custom(payload)?, origin, carrier, local, sequence)?;
+    let message = Message::app(
+        ProtocolId::from_namespace(namespace)?,
+        bytes::Bytes::copy_from_slice(payload),
+    );
+    let frame = relayed_payload(message, origin, carrier, local, sequence)?;
     let cost =
         u128::try_from(frame.transaction.data.len()).map_err(|_| Error::MessageSizeOverflow)?;
     Ok((frame.to_wire()?, cost))
@@ -144,7 +155,8 @@ async fn test_neighbours_own_delegated_traffic_skips_only_the_message_limit() ->
     let harness = Harness::with_defaults(&local)?;
     let neighbour = harness.peer(&neighbour, true).await?;
     let (frame, cost) = wire(
-        b"delegated/cell",
+        DELEGATED_NAMESPACE,
+        b"cell",
         &neighbour.session,
         &neighbour.session,
         harness.swarm.did(),
@@ -164,7 +176,8 @@ async fn test_neighbours_other_namespace_keeps_the_message_limit() -> Result<()>
     let harness = Harness::with_defaults(&local)?;
     let neighbour = harness.peer(&neighbour, true).await?;
     let (frame, cost) = wire(
-        b"other/message",
+        OTHER_NAMESPACE,
+        b"message",
         &neighbour.session,
         &neighbour.session,
         harness.swarm.did(),
@@ -185,7 +198,8 @@ async fn test_relayed_origin_keeps_the_message_limit() -> Result<()> {
     let neighbour = harness.peer(&neighbour, true).await?;
     let relayed = DelegateeKey::new_with_seckey(&relayed)?;
     let (frame, cost) = wire(
-        b"delegated/cell",
+        DELEGATED_NAMESPACE,
+        b"cell",
         &relayed,
         &neighbour.session,
         harness.swarm.did(),
@@ -206,7 +220,8 @@ async fn test_neighbours_origin_over_another_neighbour_keeps_the_message_limit()
     let origin = harness.peer(&origin, true).await?;
     let carrier = harness.peer(&carrier, true).await?;
     let (frame, cost) = wire(
-        b"delegated/cell",
+        DELEGATED_NAMESPACE,
+        b"cell",
         &origin.session,
         &carrier.session,
         harness.swarm.did(),
@@ -226,7 +241,8 @@ async fn test_unauthenticated_peer_claiming_its_origin_keeps_the_message_limit()
     let harness = Harness::with_defaults(&local)?;
     let stranger = harness.peer(&stranger, false).await?;
     let (frame, cost) = wire(
-        b"delegated/cell",
+        DELEGATED_NAMESPACE,
+        b"cell",
         &stranger.session,
         &stranger.session,
         harness.swarm.did(),
@@ -245,8 +261,11 @@ async fn test_reassembled_neighbour_traffic_skips_only_the_message_limit() -> Re
     let [local, neighbour] = fixed_secret_keys::<2>()?;
     let harness = Harness::with_defaults(&local)?;
     let neighbour = harness.peer(&neighbour, true).await?;
-    let original =
-        neighbour.custom_payload(&harness.transport, &[DELEGATED_PREFIX, &[7; 512]].concat())?;
+    let original = neighbour.app_payload(
+        &harness.transport,
+        ProtocolId::from_namespace(DELEGATED_NAMESPACE)?,
+        &[7; 512],
+    )?;
     let cost =
         u128::try_from(original.transaction.data.len()).map_err(|_| Error::MessageSizeOverflow)?;
     let chunks: Vec<Chunk> = Chunk::stream(original.to_wire()?, 64).collect();
@@ -269,16 +288,17 @@ async fn test_reassembled_neighbour_traffic_skips_only_the_message_limit() -> Re
 #[tokio::test]
 async fn test_small_delegated_messages_are_charged_the_floor() -> Result<()> {
     let [local, neighbour] = fixed_secret_keys::<2>()?;
-    let payload = [DELEGATED_PREFIX, &[0xff; 64]].concat();
+    let payload = [0xff; 64];
     let byte_burst =
         u64::try_from(DELEGATED_MIN_CHARGE + 1_024).map_err(|_| Error::MessageSizeOverflow)?;
     let lane = OriginQuotaLaneConfig::new(1, 1, 1, byte_burst, 8)
         .map_err(|error| Error::InvalidMessage(error.to_string()))?;
-    let harness = Harness::new(&local, OriginQuotaConfig::new(lane, lane, lane, lane))?;
+    let harness = Harness::new(&local, OriginQuotaConfig::new(lane, lane, lane))?;
     let neighbour = harness.peer(&neighbour, true).await?;
     let mut refusals = Vec::new();
     for sequence in 0..2 {
         let (frame, _cost) = wire(
+            DELEGATED_NAMESPACE,
             &payload,
             &neighbour.session,
             &neighbour.session,

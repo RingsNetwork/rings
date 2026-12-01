@@ -645,6 +645,20 @@ impl PendingPeer {
         local_payload(Message::custom(data)?, &self.session, transport.dht.did)
     }
 
+    /// An app message of `(proto, data)` from this peer to `transport`'s node.
+    fn app_payload(
+        &self,
+        transport: &SwarmTransport,
+        proto: crate::message::ProtocolId,
+        data: &[u8],
+    ) -> Result<MessagePayload> {
+        local_payload(
+            Message::app(proto, bytes::Bytes::copy_from_slice(data)),
+            &self.session,
+            transport.dht.did,
+        )
+    }
+
     /// The wire bytes of [`Self::custom_payload`].
     fn custom_message_wire(&self, transport: &SwarmTransport, data: &[u8]) -> Result<Bytes> {
         self.custom_payload(transport, data)?.to_wire()
@@ -809,7 +823,7 @@ async fn test_invalid_inbound_log_omits_transaction_data() -> Result<()> {
     let expected_fields = [
         ("peer", format!("Some({peer:?})")),
         ("destination", expected_destination.to_string()),
-        ("message_kind", "\"CustomMessage\"".to_owned()),
+        ("message_kind", "\"App\"".to_owned()),
         ("data_bytes", expected_data_bytes.to_string()),
         ("wire_bytes", expected_wire_bytes.to_string()),
     ];

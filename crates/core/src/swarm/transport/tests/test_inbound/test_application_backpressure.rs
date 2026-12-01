@@ -24,7 +24,7 @@ use crate::dht::Did;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::CustomMessage;
+use crate::message::AppMessage;
 use crate::message::Message;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::application::ApplicationDelivery;
@@ -52,7 +52,11 @@ fn fill_inbox(transport: &SwarmTransport) {
     transport.application().outlet.deliver(ApplicationMessage {
         tx_id: FILLER_TX,
         from: transport.dht.did,
-        data: ApplicationData::Custom(CustomMessage(vec![0; APPLICATION_INBOX_WEIGHT])),
+        origin_delegatee: transport.dht.did,
+        data: ApplicationData::App(AppMessage::raw(bytes::Bytes::from(vec![
+            0;
+            APPLICATION_INBOX_WEIGHT
+        ]))),
     });
 }
 
@@ -63,9 +67,9 @@ async fn next_custom_data(inbox: &ApplicationInbox) -> Result<Vec<u8>> {
         match inbox.next().await {
             Some(ApplicationDelivery::Event(_)) => continue,
             Some(ApplicationDelivery::Message(ApplicationMessage {
-                data: ApplicationData::Custom(CustomMessage(body)),
+                data: ApplicationData::App(app),
                 ..
-            })) => return Ok(body),
+            })) => return Ok(app.payload.to_vec()),
             other => {
                 return Err(Error::InvalidMessage(format!(
                     "expected a custom message, found {other:?}"
@@ -125,7 +129,7 @@ async fn test_full_inbox_drops_application_frames_beyond_the_peer_budget() -> Re
     assert_eq!(
         tapped
             .iter()
-            .filter(|message| matches!(message, Message::CustomMessage(_)))
+            .filter(|message| matches!(message, Message::App(_)))
             .count(),
         sent - 1
     );
@@ -170,7 +174,7 @@ async fn test_full_inbox_drops_a_reassembled_message_without_stalling_storage() 
     let mut saw_storage = false;
     for _ in 0..2 {
         match application.next_tapped().await? {
-            Message::CustomMessage(custom) if custom.0 == b"reassembled-and-dropped" => {
+            Message::App(custom) if custom.payload.as_ref() == b"reassembled-and-dropped" => {
                 saw_custom = true;
             }
             Message::SyncEntriesWithSuccessor(_) => {

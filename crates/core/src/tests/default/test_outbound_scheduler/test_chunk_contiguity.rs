@@ -69,8 +69,8 @@ async fn test_same_class_chunked_transfers_are_contiguous_on_the_wire() -> Resul
                 .listen_once()
                 .await
                 .ok_or_else(|| invalid_test_state("message stream closed while receiving"))?;
-            if let Message::CustomMessage(custom) = payload.transaction.data::<Message>()? {
-                bodies.push(custom.0);
+            if let Message::App(custom) = payload.transaction.data::<Message>()? {
+                bodies.push(custom.payload.to_vec());
             }
         }
         Ok::<_, crate::error::Error>(())

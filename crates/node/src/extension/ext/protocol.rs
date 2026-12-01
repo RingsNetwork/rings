@@ -20,8 +20,10 @@ use rings_runtime::MaybeSendSync;
 /// fed back into the router); any other `from` is a network message from an authenticated
 /// peer (a peer cannot forge `from`).
 pub struct Wire<'a> {
-    /// Authenticated sender of the message.
+    /// Authenticated sender account DID of the message (`MessagePayload::origin()`).
     pub from: Did,
+    /// Authenticated session-key DID delegated by `from` (`Transaction::signer_did()`).
+    pub origin_delegatee: Did,
     /// This node's own did (so `decode` can tell self-injection from a peer).
     pub me: Did,
     /// Opaque payload bytes; the protocol's own codec decides how to read them.

@@ -7,7 +7,6 @@ use crate::dht::Did;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::CustomMessage;
 use crate::message::LinkControl;
 use crate::message::Message;
 use crate::message::MessagePayload;
@@ -78,7 +77,7 @@ async fn scan_custom_from(
         let accepted = payload.transaction.signer() == origin
             && matches!(
                 payload.transaction.data::<Message>(),
-                Ok(Message::CustomMessage(CustomMessage(custom))) if wanted(&custom)
+                Ok(Message::App(custom)) if wanted(custom.payload.as_ref())
             );
         if accepted {
             found.push(payload);
@@ -92,7 +91,7 @@ async fn scan_custom_from(
 /// The data of `payload`'s custom message; empty for any other message.
 fn custom_data(payload: &MessagePayload) -> Vec<u8> {
     match payload.transaction.data::<Message>() {
-        Ok(Message::CustomMessage(CustomMessage(custom))) => custom,
+        Ok(Message::App(custom)) => custom.payload.to_vec(),
         _ => Vec::new(),
     }
 }

@@ -610,9 +610,8 @@ impl Provider {
         let p = self.processor.clone();
         future_to_promise(async move {
             let did = get_did(destination.as_str(), AddressType::DEFAULT)?;
-            let envelope = crate::extension::ext::Envelope::new(namespace, payload.to_vec().into());
             let tx_id = p
-                .send_envelope(did, &envelope)
+                .send_app_namespace(did, &namespace, payload.to_vec().into())
                 .await
                 .map_err(JsError::from)?;
             Ok(JsValue::from_str(tx_id.to_string().as_str()))

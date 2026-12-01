@@ -11,7 +11,6 @@ use crate::dht::Did;
 use crate::fair_admission::SlotRoster;
 use crate::measure::Authentication;
 use crate::message::with_message_variants;
-use crate::message::CustomMessage;
 use crate::message::EdgeRelation;
 use crate::message::HandleMsg;
 use crate::message::HandlerContext;
@@ -224,21 +223,9 @@ impl LogicalInbound {
             self.transport.clock().as_ref(),
         );
         let (kind, result) = match data {
-            ApplicationData::Custom(message) => (
-                MessageKind::CustomMessage,
+            ApplicationData::App(message) => (
+                MessageKind::App,
                 self.message_handler.handle(&context, message).await,
-            ),
-            ApplicationData::E2eHandshakeRequest(request) => (
-                MessageKind::E2eHandshakeRequest,
-                self.message_handler.handle(&context, request).await,
-            ),
-            ApplicationData::E2eHandshakeResponse(response) => (
-                MessageKind::E2eHandshakeResponse,
-                self.message_handler.handle(&context, response).await,
-            ),
-            ApplicationData::E2eStreamFrame(frame) => (
-                MessageKind::E2eStreamFrame,
-                self.message_handler.handle(&context, frame).await,
             ),
         };
         self.record_handling(payload, kind, None, result)
@@ -335,7 +322,7 @@ impl LogicalInbound {
                     .dht
                     .next_hop_for_storage_sync(msg.destination)?
                     .is_none()),
-            Message::CustomMessage(_) => Ok(payload.is_relay_destination_for(local)
+            Message::App(_) => Ok(payload.is_relay_destination_for(local)
                 || matches!(
                     self.message_handler
                         .destination_reachability(payload.transaction.destination)?,
@@ -420,28 +407,28 @@ impl LogicalInbound {
         Ok(false)
     }
 
-    /// Whether the namespace of an application message delegated its admission, as the
+    /// Whether the protocol of an application message delegated its admission, as the
     /// application registered it in advance; no application code runs here.
     fn delegates_admission(&self, message: &Message) -> bool {
         match message {
-            Message::CustomMessage(CustomMessage(application_payload)) => self
+            Message::App(app) => self
                 .transport
                 .application()
                 .delegations
-                .delegates(application_payload.as_slice()),
+                .delegates(&app.proto),
             _ => false,
         }
     }
 
-    /// Whether the namespace of an application message delegated its replay (#1081), as the
+    /// Whether the protocol of an application message delegated its replay (#1081), as the
     /// application registered it in advance; no application code runs here.
     pub(super) fn delegates_replay(&self, message: &Message) -> bool {
         match message {
-            Message::CustomMessage(CustomMessage(application_payload)) => self
+            Message::App(app) => self
                 .transport
                 .application()
                 .replay_delegations
-                .delegates(application_payload.as_slice()),
+                .delegates(&app.proto),
             _ => false,
         }
     }
@@ -675,15 +662,15 @@ mod tests {
         let sender = DelegateeKey::new_with_seckey(&SecretKey::random()).expect("sender session");
         let lane =
             OriginQuotaLaneConfig::new(1, 1, 1024, 1024, 8).expect("test quota configuration");
-        let (swarm, inbox) = claimed_swarm(Some(OriginQuotaConfig::new(lane, lane, lane, lane)));
+        let (swarm, inbox) = claimed_swarm(Some(OriginQuotaConfig::new(lane, lane, lane)));
         let delivery = LocalDelivery::new(swarm.transport.clone());
         let filler = payload(swarm.did(), 0).expect("filler payload");
         let fill = crate::swarm::application::ApplicationMessage::project(
             &filler,
-            Message::CustomMessage(crate::message::CustomMessage(vec![
+            Message::App(crate::message::AppMessage::raw(bytes::Bytes::from(vec![
                 0;
                 crate::swarm::application::APPLICATION_INBOX_WEIGHT
-            ])),
+            ]))),
         )
         .expect("application data");
         swarm.transport.application().outlet.deliver(fill);

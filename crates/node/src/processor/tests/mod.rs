@@ -8,9 +8,6 @@ use rings_core::dht::Chord;
 use rings_core::dht::PeerRingAction;
 #[cfg(feature = "dummy")]
 use rings_core::dht::PeerRingRemoteAction;
-#[cfg(feature = "dummy")]
-use rings_core::message::e2e;
-use rings_core::message::e2e::E2eStreamFrame;
 use rings_core::storage::MemStorage;
 use rings_core::swarm::application::ApplicationData;
 use rings_core::swarm::application::ApplicationDelivery;
@@ -18,6 +15,9 @@ use rings_core::swarm::application::ApplicationDelivery;
 use rings_rpc::method::Method;
 
 use super::*;
+#[cfg(feature = "dummy")]
+use crate::extension::protocols::e2e;
+use crate::extension::protocols::e2e::E2eStreamFrame;
 use crate::onion::OnionRouteError;
 use crate::online::OnlineNodeDescriptorBody;
 use crate::prelude::*;

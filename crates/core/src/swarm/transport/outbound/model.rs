@@ -25,7 +25,6 @@ impl<T> PerClass<T> {
         Self([
             value(TransferClass::DhtControl),
             value(TransferClass::Storage),
-            value(TransferClass::E2e),
             value(TransferClass::Application),
         ])
     }
@@ -42,11 +41,10 @@ pub(in crate::swarm::transport) const fn of_class<T>(
     values: &[T; TransferClass::COUNT],
     class: TransferClass,
 ) -> &T {
-    let [control, storage, e2e, application] = values;
+    let [control, storage, application] = values;
     match class {
         TransferClass::DhtControl => control,
         TransferClass::Storage => storage,
-        TransferClass::E2e => e2e,
         TransferClass::Application => application,
     }
 }
@@ -61,11 +59,10 @@ impl<T> Index<TransferClass> for PerClass<T> {
 
 impl<T> IndexMut<TransferClass> for PerClass<T> {
     fn index_mut(&mut self, class: TransferClass) -> &mut T {
-        let [control, storage, e2e, application] = &mut self.0;
+        let [control, storage, application] = &mut self.0;
         match class {
             TransferClass::DhtControl => control,
             TransferClass::Storage => storage,
-            TransferClass::E2e => e2e,
             TransferClass::Application => application,
         }
     }
