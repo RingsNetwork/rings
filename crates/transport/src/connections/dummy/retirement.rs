@@ -137,6 +137,13 @@ impl DummyRetirementFence {
         let notify = self.mark_closed();
         self.finish_retirement(notify);
     }
+
+    /// Abruptly kill this dummy connection (`kill -9` / power cut): deregisters from `CONNS` and
+    /// aborts its background listener while emitting **zero** local or remote close callbacks.
+    pub(super) fn kill_silently(&self) {
+        let _ = self.mark_closed();
+        self.finish_retirement(false);
+    }
 }
 
 impl DummyRetirementGuard {

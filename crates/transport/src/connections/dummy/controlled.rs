@@ -7,6 +7,7 @@ use tokio::sync::watch;
 
 pub use super::delay::mix_seed;
 use super::set_parked;
+use super::state::SILENTLY_KILLED_CONNS;
 use super::ACTIVE_DELIVERY_GATE;
 use super::CLOSE_PENDING;
 use super::CONNS;
@@ -140,6 +141,7 @@ pub enum QueuedDeliveryKind {
 pub fn enable(on: bool) {
     CONTROLLED.with(|c| c.set(on));
     CONTROLLED_LINKS.with(|links| links.borrow_mut().clear());
+    SILENTLY_KILLED_CONNS.with(|killed| killed.borrow_mut().clear());
     if on {
         DELIVERY.with(|state| state.borrow_mut().reset());
     } else {
@@ -205,6 +207,20 @@ pub fn is_seeded() -> bool {
 /// Whether the process-wide registry retains this connection generation.
 pub fn is_connection_registered(id: &str) -> bool {
     CONNS.contains_key(id)
+}
+
+/// Test hook: abruptly terminate `generation_id` (`kill -9` / sudden power loss), deregistering
+/// it from `CONNS` and aborting its background listener **without** emitting local or remote
+/// `Disconnected` / `Closed` callbacks, while blackholing subsequent remote sends aimed at it.
+pub fn kill_connection_silently(generation_id: &str) -> bool {
+    SILENTLY_KILLED_CONNS.with(|killed| {
+        killed.borrow_mut().insert(generation_id.to_string());
+    });
+    let Some(conn) = CONNS.get(generation_id).map(|entry| Arc::clone(&*entry)) else {
+        return false;
+    };
+    super::DummyRetirementFence::new(&conn).kill_silently();
+    true
 }
 
 /// Test hook: override the `max_message_size` the dummy backend reports on this thread (`0`

@@ -733,7 +733,9 @@ impl FrameSink for DummyConnection {
         if !permit.allows() {
             return Err(Error::SendPermitRevoked);
         }
-        let target = if DROP_MESSAGES.with(|drop| drop.get()) {
+        let target = if DROP_MESSAGES.with(std::cell::Cell::get)
+            || self::state::is_silently_killed_remote(&self.remote_rand_id)
+        {
             DummySendTarget::Drop
         } else {
             DummySendTarget::Deliver(

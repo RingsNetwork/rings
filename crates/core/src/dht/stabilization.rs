@@ -729,6 +729,14 @@ impl Stabilizer {
         self.advance_finger_convergence().await
     }
 
+    /// Run one full scheduled finger revalidation + convergence step (`fix_fingers`) from a
+    /// dummy-network simulation, matching the periodic `begin_finger_revalidation` +
+    /// `advance_finger_convergence` cadence of production topology maintenance.
+    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+    pub(crate) async fn fix_fingers_for_simulation(&self) -> Result<()> {
+        self.fix_fingers().await
+    }
+
     /// Interpret the closed set of peer-ring actions emitted by finger convergence.
     ///
     /// `None` completes locally. `FindSuccessorForFix` is signed and sent to the

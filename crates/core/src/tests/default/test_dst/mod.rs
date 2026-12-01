@@ -30,9 +30,11 @@ use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::message::PayloadSender;
 use crate::simulation::model::SimNodeId;
+use crate::simulation::DropRatePpm;
 use crate::simulation::NetworkFaultPolicy;
 use crate::simulation::ProtectionProfile;
 use crate::simulation::SimulationRuntimeGuard;
+use crate::simulation::TimeWindow;
 use crate::storage::KvStorageInterface;
 use crate::storage::KvStorageScan;
 use crate::storage::ScannedRecord;
@@ -312,7 +314,10 @@ async fn execute_fault_schedule_steps(
     let mut crashes_injected = 0_u64;
     let mut torn_disposable_records = 0_usize;
 
-    for step_idx in 1..=18_u64 {
+    // Faults end at 105s; run through 28 * 15s = 420s (> 105s + CANDIDATE_DIAL_BACKOFF_MAX_MS
+    // = 405s) so bounded exponential dial backoff after silent `kill -9` + packet loss expires
+    // naturally without any test-only backoff reset.
+    for step_idx in 1..=28_u64 {
         let target_tick_ms = step_idx * DST_STABILIZE_INTERVAL_MS;
         let current_ms = virtual_ms_of(runtime);
         if target_tick_ms > current_ms {
@@ -322,8 +327,22 @@ async fn execute_fault_schedule_steps(
                 .expect("clock advance must succeed");
         }
         if step_idx == 3 {
+            let crashed_did = slots[target_idx].disk.did;
             let summary =
-                crash_node_with_power_loss(runtime, slots, target_idx, seed ^ 0x4500).await;
+                crash_node_with_power_loss(runtime, slots, ctx, target_idx, seed ^ 0x4500).await;
+            // Law (`kill -9` Silent Death): surviving neighbor `sorted[0]` receives ZERO instant
+            // `Closed` callbacks and still views its socket to `crashed_did` as `Connected` until
+            // unanswered liveness probes time out.
+            if let Some((survivor, _)) = &slots[sorted[0]].running {
+                assert!(
+                    survivor
+                        .swarm
+                        .transport
+                        .get_connection(crashed_did)
+                        .is_some(),
+                    "abrupt power loss must not notify remote peers of socket closure at 0ms"
+                );
+            }
             crashes_injected += 1;
             torn_disposable_records += summary.torn_records;
         }
@@ -344,7 +363,8 @@ async fn execute_fault_schedule_steps(
         }
         if step_idx == 6 {
             let victim = sorted[4];
-            let summary = crash_node_with_power_loss(runtime, slots, victim, seed ^ 0x9000).await;
+            let summary =
+                crash_node_with_power_loss(runtime, slots, ctx, victim, seed ^ 0x9000).await;
             crashes_injected += 1;
             torn_disposable_records += summary.torn_records;
             slots[victim].running = Some(slots[victim].disk.boot(redundancy));
@@ -365,16 +385,17 @@ async fn run_combined_dst_scenario(seed: u64) -> DstRunSummary {
         .with_symmetric_partition(
             [SimNodeId(0), SimNodeId(1), SimNodeId(2)],
             [SimNodeId(3), SimNodeId(4), SimNodeId(5)],
-            15_000,
-            75_000,
+            TimeWindow::new(15_000, 75_000).expect("valid partition window"),
         )
         .with_directed_cut(
             SimNodeId(sorted[1] as u16),
             SimNodeId(sorted[2] as u16),
-            75_000,
-            105_000,
+            TimeWindow::new(75_000, 105_000).expect("valid directed-cut window"),
         )
-        .with_loss_window(150_000, 75_000, 105_000);
+        .with_loss_window(
+            DropRatePpm::new(150_000).expect("valid loss rate"),
+            TimeWindow::new(75_000, 105_000).expect("valid loss window"),
+        );
 
     let mut ctx = DstExecutionContext::new(seed);
     run_dst_stabilize_tick(&runtime, &mut slots, &policy, &mut ctx).await;
@@ -558,8 +579,14 @@ async fn run_relay_blackout_scenario(seed: u64) {
 
     // Total blackout: crash ALL 3 online holders simultaneously so 0 copies remain in RAM!
     for (pos, &idx) in sorted.iter().enumerate().take(3) {
-        let summary =
-            crash_node_with_power_loss(&runtime, &mut slots, idx, seed ^ (pos as u64 + 1)).await;
+        let summary = crash_node_with_power_loss(
+            &runtime,
+            &mut slots,
+            &mut ctx,
+            idx,
+            seed ^ (pos as u64 + 1),
+        )
+        .await;
         assert_eq!(summary.torn_records, 0);
     }
     for &idx in &sorted {

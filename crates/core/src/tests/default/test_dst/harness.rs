@@ -22,8 +22,11 @@ use crate::ecc::SecretKey;
 use crate::message::ReplayRecord;
 use crate::simulation::model::SimNodeId;
 use crate::simulation::DeliveryStrategy;
+use crate::simulation::FaultRng;
 use crate::simulation::FaultVerdict;
 use crate::simulation::NetworkFaultPolicy;
+use crate::simulation::ScheduledDelivery;
+use crate::simulation::ScheduledDeliveryClass;
 use crate::simulation::SimulationRuntimeGuard;
 use crate::storage::CrashSummary;
 use crate::storage::RecordAuthority;
@@ -92,8 +95,7 @@ impl PersistentNodeDisk {
         (node, inbox)
     }
 
-    /// Fork an isolated post-power-loss disk bundle *before* closing the doomed `Swarm`, so async
-    /// teardown on the old process handle cannot leak writes into the surviving disk image.
+    /// Fork an isolated post-power-loss disk bundle before killing the doomed process.
     pub(super) fn fork_power_loss(&self, seed: u64) -> (Self, CrashSummary) {
         let (data_store, s0) = self
             .data_store
@@ -145,10 +147,13 @@ pub(super) struct DstNodeSlot {
     pub(super) all_generations: BTreeSet<String>,
 }
 
-/// Mutable fault-PRNG and trace-digest accumulator for one DST run (clock read directly from
-/// [`SimulationRuntimeGuard::elapsed_ms`]).
+/// Run-wide fault PRNG, persistent generation ownership map, and trace-digest accumulator.
 pub(super) struct DstExecutionContext {
-    pub(super) fault_rng: u64,
+    pub(super) fault_rng: FaultRng,
+    /// Monotone registry of every dummy connection generation ever created, retained across
+    /// liveness evictions and crashes so lingering frames of closed generations never bypass
+    /// [`NetworkFaultPolicy`].
+    pub(super) gen_map: BTreeMap<String, (SimNodeId, SimNodeId)>,
     pub(super) hasher: Sha256,
     pub(super) delivered_frames: u64,
     pub(super) dropped_partition_frames: u64,
@@ -158,7 +163,8 @@ pub(super) struct DstExecutionContext {
 impl DstExecutionContext {
     pub(super) fn new(seed: u64) -> Self {
         Self {
-            fault_rng: dummy_controlled::mix_seed(seed ^ 0x1380_d570),
+            fault_rng: FaultRng::from_seed(seed ^ 0x1380_d570),
+            gen_map: BTreeMap::new(),
             hasher: Sha256::new(),
             delivered_frames: 0,
             dropped_partition_frames: 0,
@@ -182,8 +188,7 @@ pub(super) async fn settle_polls() {
     }
 }
 
-/// Map every raw connection generation (including `Pending` / `Admitting` / `Disconnected`) to
-/// `(sender_id, receiver_id)` and record seen generations for leak verification on teardown.
+/// Record every raw connection generation on `slots` into `gen_map` and `all_generations`.
 fn refresh_generation_map(
     slots: &mut [DstNodeSlot],
     map: &mut BTreeMap<String, (SimNodeId, SimNodeId)>,
@@ -217,6 +222,80 @@ fn refresh_generation_map(
     }
 }
 
+/// Evaluate, trace-hash, and execute one scheduled `delivery` against `policy` and `ctx`.
+async fn step_one_dst_delivery(
+    runtime: &SimulationRuntimeGuard,
+    slots: &mut [DstNodeSlot],
+    policy: &NetworkFaultPolicy,
+    ctx: &mut DstExecutionContext,
+    delivery: &ScheduledDelivery,
+) {
+    if !ctx.gen_map.contains_key(&delivery.connection_generation) {
+        refresh_generation_map(slots, &mut ctx.gen_map);
+    }
+    let now_ms = virtual_ms_of(runtime);
+    let verdict = match ctx.gen_map.get(&delivery.connection_generation).copied() {
+        Some((sender, receiver)) => {
+            let endpoints_alive = slots
+                .get(usize::from(sender.0))
+                .is_some_and(|s| s.running.is_some())
+                && slots
+                    .get(usize::from(receiver.0))
+                    .is_some_and(|s| s.running.is_some());
+            if !endpoints_alive {
+                FaultVerdict::DropPartition
+            } else {
+                let (v, next_rng) =
+                    policy.evaluate(sender, receiver, delivery.class, now_ms, ctx.fault_rng);
+                ctx.fault_rng = next_rng;
+                v
+            }
+        }
+        // Fail-closed for wire frames whose generation was never registered to a live pair;
+        // only local self-emitted `Lifecycle` callbacks may proceed before peer registration.
+        None if matches!(delivery.class, ScheduledDeliveryClass::Lifecycle) => {
+            FaultVerdict::Deliver
+        }
+        None => FaultVerdict::DropPartition,
+    };
+
+    ctx.hasher.update(delivery.sequence.to_le_bytes());
+    ctx.hasher.update([match verdict {
+        FaultVerdict::Deliver => 1_u8,
+        FaultVerdict::DropPartition => 2_u8,
+        FaultVerdict::DropLoss => 3_u8,
+    }]);
+
+    match verdict {
+        FaultVerdict::Deliver => {
+            let applied = runtime
+                .deliver(delivery)
+                .await
+                .expect("controlled delivery must succeed");
+            if applied {
+                ctx.delivered_frames = ctx.delivered_frames.saturating_add(1);
+                runtime
+                    .advance(Duration::from_millis(1))
+                    .await
+                    .expect("virtual clock step must succeed");
+                refresh_generation_map(slots, &mut ctx.gen_map);
+            }
+        }
+        FaultVerdict::DropPartition => {
+            let _ = runtime
+                .discard(delivery)
+                .expect("partition discard must succeed");
+            ctx.dropped_partition_frames = ctx.dropped_partition_frames.saturating_add(1);
+        }
+        FaultVerdict::DropLoss => {
+            let _ = runtime
+                .discard(delivery)
+                .expect("loss discard must succeed");
+            ctx.dropped_loss_frames = ctx.dropped_loss_frames.saturating_add(1);
+        }
+    }
+}
+
 pub(super) async fn drain_dst_network(
     runtime: &SimulationRuntimeGuard,
     slots: &mut [DstNodeSlot],
@@ -225,8 +304,7 @@ pub(super) async fn drain_dst_network(
 ) {
     let mut quiet = 0_usize;
     let mut in_flight_polls = 0_usize;
-    let mut gen_map = BTreeMap::new();
-    refresh_generation_map(slots, &mut gen_map);
+    refresh_generation_map(slots, &mut ctx.gen_map);
 
     for _ in 0..DST_MAX_DRAIN_STEPS {
         let _ = runtime
@@ -236,67 +314,7 @@ pub(super) async fn drain_dst_network(
             .select_delivery(DeliveryStrategy::Seeded)
             .expect("seeded delivery selection must succeed")
         {
-            if !gen_map.contains_key(&delivery.connection_generation) {
-                refresh_generation_map(slots, &mut gen_map);
-            }
-            let now_ms = virtual_ms_of(runtime);
-            let verdict = match gen_map.get(&delivery.connection_generation).copied() {
-                Some((sender, receiver)) => {
-                    let endpoints_alive = slots
-                        .get(usize::from(sender.0))
-                        .is_some_and(|s| s.running.is_some())
-                        && slots
-                            .get(usize::from(receiver.0))
-                            .is_some_and(|s| s.running.is_some());
-                    if !endpoints_alive {
-                        FaultVerdict::DropPartition
-                    } else {
-                        policy.evaluate(
-                            sender,
-                            receiver,
-                            delivery.class,
-                            now_ms,
-                            &mut ctx.fault_rng,
-                        )
-                    }
-                }
-                None => FaultVerdict::Deliver,
-            };
-            ctx.hasher.update(delivery.sequence.to_le_bytes());
-            ctx.hasher.update([match verdict {
-                FaultVerdict::Deliver => 1_u8,
-                FaultVerdict::DropPartition => 2_u8,
-                FaultVerdict::DropLoss => 3_u8,
-            }]);
-
-            match verdict {
-                FaultVerdict::Deliver => {
-                    let applied = runtime
-                        .deliver(&delivery)
-                        .await
-                        .expect("controlled delivery must succeed");
-                    if applied {
-                        ctx.delivered_frames = ctx.delivered_frames.saturating_add(1);
-                        runtime
-                            .advance(Duration::from_millis(1))
-                            .await
-                            .expect("virtual clock step must succeed");
-                        refresh_generation_map(slots, &mut gen_map);
-                    }
-                }
-                FaultVerdict::DropPartition => {
-                    let _ = runtime
-                        .discard(&delivery)
-                        .expect("partition discard must succeed");
-                    ctx.dropped_partition_frames = ctx.dropped_partition_frames.saturating_add(1);
-                }
-                FaultVerdict::DropLoss => {
-                    let _ = runtime
-                        .discard(&delivery)
-                        .expect("loss discard must succeed");
-                    ctx.dropped_loss_frames = ctx.dropped_loss_frames.saturating_add(1);
-                }
-            }
+            step_one_dst_delivery(runtime, slots, policy, ctx, &delivery).await;
             quiet = 0;
             in_flight_polls = 0;
         } else if slots
@@ -322,8 +340,8 @@ pub(super) async fn drain_bootstrap_lifecycle(
     runtime: &SimulationRuntimeGuard,
     slots: &mut [DstNodeSlot],
 ) {
-    let mut gen_map = BTreeMap::new();
-    refresh_generation_map(slots, &mut gen_map);
+    let mut scratch_map = BTreeMap::new();
+    refresh_generation_map(slots, &mut scratch_map);
     let mut quiet = 0_usize;
     let mut in_flight_polls = 0_usize;
     for _ in 0..DST_MAX_DRAIN_STEPS {
@@ -332,7 +350,7 @@ pub(super) async fn drain_bootstrap_lifecycle(
             .expect("bootstrap deliveries must classify");
         if let Some(first) = pending.first() {
             let _ = runtime.deliver(first).await;
-            refresh_generation_map(slots, &mut gen_map);
+            refresh_generation_map(slots, &mut scratch_map);
             quiet = 0;
             in_flight_polls = 0;
         } else if slots
@@ -354,11 +372,9 @@ pub(super) async fn drain_bootstrap_lifecycle(
     panic!("DST bootstrap failed to quiesce within {DST_MAX_DRAIN_STEPS} steps");
 }
 
-/// Non-oracle seed reconnect: if live nodes split into multiple disconnected transport components
-/// (e.g. a freshly rebooted node or two cliques after a 60s partition evicted all cross-links),
+/// Non-oracle seed reconnect: if live nodes split into multiple disconnected transport components,
 /// dial **at most one** unpartitioned seed link per isolated component—without sorting by `Did`
-/// or touching `PeerRing` directly—so real Chord stabilization and finger convergence must
-/// discover all ring neighbors over protocol messages.
+/// or touching `PeerRing` directly—so real Chord stabilization discovers all ring neighbors.
 async fn bridge_disconnected_components_via_seed(
     runtime: &SimulationRuntimeGuard,
     slots: &mut [DstNodeSlot],
@@ -473,9 +489,7 @@ async fn reconnect_seed_pair(
     drain_dst_network(runtime, slots, policy, ctx).await;
 }
 
-/// Drive an async protocol step (such as `Tracked` storage maintenance) concurrently with the
-/// controlled dummy-network drainer so `send_storage_sync_tracked` frames are delivered rather
-/// than cancelled by step timeout.
+/// Drive an async protocol step concurrently with [`step_one_dst_delivery`].
 async fn drive_with_dst_network<F: std::future::Future>(
     runtime: &SimulationRuntimeGuard,
     slots: &mut [DstNodeSlot],
@@ -484,8 +498,7 @@ async fn drive_with_dst_network<F: std::future::Future>(
     fut: F,
 ) -> F::Output {
     let mut pinned = std::pin::pin!(fut);
-    let mut gen_map = BTreeMap::new();
-    refresh_generation_map(slots, &mut gen_map);
+    refresh_generation_map(slots, &mut ctx.gen_map);
     for _ in 0..DST_MAX_DRAIN_STEPS {
         if let std::task::Poll::Ready(out) = futures::poll!(pinned.as_mut()) {
             drain_dst_network(runtime, slots, policy, ctx).await;
@@ -498,62 +511,7 @@ async fn drive_with_dst_network<F: std::future::Future>(
             .select_delivery(DeliveryStrategy::Seeded)
             .expect("seeded delivery selection must succeed")
         {
-            if !gen_map.contains_key(&delivery.connection_generation) {
-                refresh_generation_map(slots, &mut gen_map);
-            }
-            let now_ms = virtual_ms_of(runtime);
-            let verdict = match gen_map.get(&delivery.connection_generation).copied() {
-                Some((sender, receiver)) => {
-                    let alive = slots
-                        .get(usize::from(sender.0))
-                        .is_some_and(|s| s.running.is_some())
-                        && slots
-                            .get(usize::from(receiver.0))
-                            .is_some_and(|s| s.running.is_some());
-                    if !alive {
-                        FaultVerdict::DropPartition
-                    } else {
-                        policy.evaluate(
-                            sender,
-                            receiver,
-                            delivery.class,
-                            now_ms,
-                            &mut ctx.fault_rng,
-                        )
-                    }
-                }
-                None => FaultVerdict::Deliver,
-            };
-            ctx.hasher.update(delivery.sequence.to_le_bytes());
-            ctx.hasher.update([match verdict {
-                FaultVerdict::Deliver => 1_u8,
-                FaultVerdict::DropPartition => 2_u8,
-                FaultVerdict::DropLoss => 3_u8,
-            }]);
-            match verdict {
-                FaultVerdict::Deliver => {
-                    if runtime
-                        .deliver(&delivery)
-                        .await
-                        .expect("controlled delivery must succeed")
-                    {
-                        ctx.delivered_frames = ctx.delivered_frames.saturating_add(1);
-                        runtime
-                            .advance(Duration::from_millis(1))
-                            .await
-                            .expect("virtual clock step must succeed");
-                        refresh_generation_map(slots, &mut gen_map);
-                    }
-                }
-                FaultVerdict::DropPartition => {
-                    let _ = runtime.discard(&delivery);
-                    ctx.dropped_partition_frames = ctx.dropped_partition_frames.saturating_add(1);
-                }
-                FaultVerdict::DropLoss => {
-                    let _ = runtime.discard(&delivery);
-                    ctx.dropped_loss_frames = ctx.dropped_loss_frames.saturating_add(1);
-                }
-            }
+            step_one_dst_delivery(runtime, slots, policy, ctx, &delivery).await;
         } else {
             runtime
                 .advance(Duration::from_millis(50))
@@ -603,11 +561,7 @@ pub(super) async fn run_dst_stabilize_tick(
 
     for &idx in &live_indices {
         if let Some((node, _)) = &slots[idx].running {
-            let _ = node
-                .swarm
-                .stabilizer()
-                .converge_fingers_for_simulation()
-                .await;
+            let _ = node.swarm.stabilizer().fix_fingers_for_simulation().await;
         }
     }
     drain_dst_network(runtime, slots, policy, ctx).await;
@@ -629,26 +583,41 @@ pub(super) async fn run_dst_stabilize_tick(
     }
 }
 
-/// Simulate an abrupt power-loss crash:
-/// 1. Fork the surviving disk image (`fork_power_loss`) *before* stopping the doomed `Swarm`,
-///    so async shutdown tasks cannot flush to surviving storage;
-/// 2. Do **not** notify remote peers (`Closed` is not forced), requiring peers to detect silent
-///    node death via liveness probes (`PEER_LIVENESS_TIMEOUT_MS`), while discarding in-flight
-///    frames addressed to/from the dead generations.
+/// Simulate an abrupt `kill -9` / power-cord cut:
+/// 1. Fork the surviving disk image (`fork_power_loss`) immediately;
+/// 2. Kill every dummy connection generation owned by `crash_idx` via
+///    [`dummy_controlled::kill_connection_silently`]—**never** calling `crashed_node.swarm.close()`—
+///    so zero graceful shutdown tasks run and remote peers receive **zero** `Disconnected`/`Closed`
+///    notifications (`Connected` black hole until liveness timeout or crossing-offer replacement).
 pub(super) async fn crash_node_with_power_loss(
     runtime: &SimulationRuntimeGuard,
     slots: &mut [DstNodeSlot],
+    ctx: &mut DstExecutionContext,
     crash_idx: usize,
     crash_seed: u64,
 ) -> CrashSummary {
-    let mut gen_map = BTreeMap::new();
-    refresh_generation_map(slots, &mut gen_map);
+    refresh_generation_map(slots, &mut ctx.gen_map);
 
     let (surviving_disk, summary) = slots[crash_idx].disk.fork_power_loss(crash_seed);
     slots[crash_idx].disk = surviving_disk;
 
     if let Some((crashed_node, inbox)) = slots[crash_idx].running.take() {
-        let _ = crashed_node.swarm.close().await;
+        let extra_gens: Vec<String> = slots
+            .iter()
+            .enumerate()
+            .filter(|&(other_idx, _)| other_idx != crash_idx)
+            .filter_map(|(_, other_slot)| {
+                crashed_node
+                    .swarm
+                    .transport
+                    .get_raw_connection(other_slot.disk.did)
+                    .and_then(|conn| conn.dummy_generation_id().ok())
+            })
+            .collect();
+        slots[crash_idx].all_generations.extend(extra_gens);
+        for gen_id in &slots[crash_idx].all_generations {
+            let _ = dummy_controlled::kill_connection_silently(gen_id);
+        }
         drop(inbox);
         drop(crashed_node);
     }
@@ -658,7 +627,8 @@ pub(super) async fn crash_node_with_power_loss(
         .pending_deliveries()
         .expect("pending deliveries must classify")
     {
-        let involves_crashed = gen_map
+        let involves_crashed = ctx
+            .gen_map
             .get(&pending.connection_generation)
             .is_some_and(|&(s, r)| s == crash_id || r == crash_id)
             || slots[crash_idx]
@@ -675,8 +645,8 @@ pub(super) async fn teardown_dst_slots(
     runtime: &SimulationRuntimeGuard,
     slots: &mut [DstNodeSlot],
 ) {
-    let mut gen_map = BTreeMap::new();
-    refresh_generation_map(slots, &mut gen_map);
+    let mut scratch_map = BTreeMap::new();
+    refresh_generation_map(slots, &mut scratch_map);
     for left in 0..slots.len() {
         for right in (left + 1)..slots.len() {
             let right_did = slots[right].disk.did;
