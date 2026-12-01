@@ -55,8 +55,8 @@ mod tests {
     #[test]
     fn test_a_payload_delegates_exactly_while_its_protocol_is_registered() {
         let namespaces = DelegatedNamespaces::default();
-        let proto = ProtocolId::from_namespace("abc").unwrap();
-        let other = ProtocolId::from_namespace("abd").unwrap();
+        let proto = ProtocolId::from_namespace("alpha").unwrap();
+        let other = ProtocolId::from_namespace("beta").unwrap();
         assert!(!namespaces.delegates(&proto));
         namespaces.set(proto.clone(), true);
         assert!(namespaces.delegates(&proto));
