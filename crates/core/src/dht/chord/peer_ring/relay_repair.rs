@@ -351,7 +351,7 @@ impl PeerRing {
                 .reconcile_sessions
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?;
-            reconcile_model::precheck_sketch(&sessions, &session_key, sketch)?
+            reconcile_model::precheck_sketch(&sessions, &session_key, sketch, now_ms)?
         };
 
         // 2. Read storage (only when `NeedsLocalItems`) and evaluate pure round transition.
@@ -370,6 +370,7 @@ impl PeerRing {
                         start_index,
                         symbols,
                         sketch.fingerprint,
+                        now_ms,
                     )
                 }
                 ReconcilePayload::Fallback(_) => return Ok(None),
@@ -404,6 +405,7 @@ impl PeerRing {
                             *start_index,
                             symbols,
                             sketch.fingerprint,
+                            now_ms,
                         )
                     }
                 }

@@ -670,18 +670,32 @@ async fn test_repeated_initial_sketch_preserves_frontier_and_clock_rollback_is_f
         .answer_reconcile_request(node_b.did(), &req_2, redundancy, now_ms)
         .await?;
 
-    // Inject duplicate `sketch_0` (`start_index = 0`) BEFORE `sketch_20` arrives!
+    // Inject duplicate `sketch_0` (`start_index = 0`) BEFORE `sketch_20` arrives (OR when
+    // `sketch_20` was lost in transit): preserves frontier `20` AND re-emits `MoreSymbols(20, ..)`
+    // so neither in-flight `sketch_20` nor periodic retry after packet loss can stall!
     let dup_reply = node_b
         .dht()
         .ingest_reconcile_sketch(node_a.did(), &sketch_0, redundancy, now_ms)
-        .await?;
+        .await?
+        .expect("duplicate round-0 sketch must re-emit pending continuation request");
     assert!(
-        dup_reply.is_none(),
-        "duplicate round-0 sketch for active snapshot must be ignored without resetting frontier"
+        matches!(dup_reply.continuation, ReconcileContinuation::MoreSymbols {
+            next_index: 20,
+            ..
+        }),
+        "duplicate round-0 sketch must keep frontier at 20, got {:?}",
+        dup_reply.continuation
     );
 
+    // Simulate `sketch_20_opt` being dropped on the wire: `dup_reply` recovers the stream!
+    let _dropped = sketch_20_opt;
+    let (_, recovered_20_opt) = node_a
+        .dht()
+        .answer_reconcile_request(node_b.did(), &dup_reply, redundancy, now_ms)
+        .await?;
+
     let mut total_wanted = std::collections::BTreeSet::new();
-    let mut cur = sketch_20_opt;
+    let mut cur = recovered_20_opt;
     let mut extra_rounds = 0_usize;
     while let Some(sketch_next) = cur.take() {
         extra_rounds += 1;

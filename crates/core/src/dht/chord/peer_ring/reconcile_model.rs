@@ -43,6 +43,10 @@ use crate::message::MAX_RECONCILE_WINDOW_SYMBOLS;
 /// Maximum concurrent multi-round reconciliation decoder sessions retained per [`super::PeerRing`].
 const MAX_RECONCILE_SESSIONS: usize = 64;
 
+/// Idle time-to-live (milliseconds) after which a stalled cached decoder refreshes from live
+/// local storage on the next round-0 offer.
+const RECONCILE_SESSION_IDLE_TTL_MS: u128 = 60_000;
+
 /// Active multi-round rateless decoder pinned to a specific remote [`SetFingerprint`].
 #[derive(Clone, Debug)]
 struct ActiveDecoder {
@@ -50,6 +54,8 @@ struct ActiveDecoder {
     remote_fingerprint: SetFingerprint,
     /// Heap-boxed stateful peeling decoder accumulating contiguous symbol windows.
     decoder: Box<RibltDecoder>,
+    /// Monotonic read-epoch timestamp (milliseconds) when this decoder frontier was last stored.
+    updated_at_ms: u128,
 }
 
 /// Bounded FIFO cache of multi-round RIBLT decoder states keyed by `(peer, scope)`.
@@ -84,7 +90,8 @@ impl ReconcileSessions {
             SessionEffect::Store {
                 remote_fingerprint,
                 decoder,
-            } => self.put(key, remote_fingerprint, decoder),
+                updated_at_ms,
+            } => self.put(key, remote_fingerprint, decoder, updated_at_ms),
         }
     }
 
@@ -100,6 +107,7 @@ impl ReconcileSessions {
         key: (Did, ReconcileScope),
         remote_fingerprint: SetFingerprint,
         decoder: Box<RibltDecoder>,
+        updated_at_ms: u128,
     ) {
         self.remove(&key);
         while self.entries.len() >= MAX_RECONCILE_SESSIONS {
@@ -112,6 +120,7 @@ impl ReconcileSessions {
         self.entries.insert(key, ActiveDecoder {
             remote_fingerprint,
             decoder,
+            updated_at_ms,
         });
     }
 }
@@ -128,6 +137,8 @@ pub(super) enum SessionEffect {
         remote_fingerprint: SetFingerprint,
         /// Updated peeling decoder awaiting the next window.
         decoder: Box<RibltDecoder>,
+        /// Monotonic timestamp (milliseconds) of this frontier advance.
+        updated_at_ms: u128,
     },
 }
 
@@ -293,12 +304,16 @@ fn next_continuation(symbols_ingested: u32) -> ReconcileContinuation {
 
 /// Purely classify an inbound sketch against `sessions` before performing any storage reads.
 ///
-/// Non-emptiness, length caps, `u8` index range, and strict ascending fallback key order are
-/// already guaranteed by [`EntryReconcileSketch`]'s wire types (`|Rep| == |Spec|`).
+/// Law (No Non-Terminal Absorbing Stutter): when `start_index == 0` repeats for an unexpired
+/// active session (`now_ms - updated_at_ms < RECONCILE_SESSION_IDLE_TTL_MS`), `precheck_sketch`
+/// preserves the cached frontier (`SessionEffect::Unchanged`) **and** re-emits the pending
+/// continuation request (`reply: Some(MoreSymbols { next_index: frontier, .. })`), ensuring both
+/// in-flight continuation safety (`0, 4, 0, 20`) and single-loss recovery under periodic offers.
 pub(super) fn precheck_sketch(
     sessions: &ReconcileSessions,
     session_key: &(Did, ReconcileScope),
     sketch: &EntryReconcileSketch,
+    now_ms: u128,
 ) -> Result<SketchPrecheck> {
     if sketch.fingerprint.is_empty_set() {
         return Ok(SketchPrecheck::Settled {
@@ -311,15 +326,21 @@ pub(super) fn precheck_sketch(
         ReconcilePayload::Symbols { start_index, .. } => {
             if *start_index == 0 {
                 if let Some(active) = sessions.get_active(session_key) {
-                    if active.remote_fingerprint == sketch.fingerprint
+                    let is_fresh =
+                        now_ms.saturating_sub(active.updated_at_ms) < RECONCILE_SESSION_IDLE_TTL_MS;
+                    if is_fresh
+                        && active.remote_fingerprint == sketch.fingerprint
                         && active.decoder.symbols_ingested() > 0
                     {
-                        // Duplicate round-0 offer for the same active snapshot while multi-round
-                        // peeling is already in flight: ignore without resetting the decoder so
-                        // in-flight continuations (`4, 20, ...`) are not rejected.
+                        let reply = build_request_if_needed(
+                            sketch.scope,
+                            sketch.fingerprint,
+                            WantedKeys::try_from_vec(Vec::new())?,
+                            next_continuation(active.decoder.symbols_ingested()),
+                        );
                         return Ok(SketchPrecheck::Settled {
                             session: SessionEffect::Unchanged,
-                            reply: None,
+                            reply,
                         });
                     }
                 }
@@ -376,6 +397,7 @@ pub(super) fn evaluate_symbol_round(
     start_index: u8,
     symbols: &[CodedSymbol],
     remote_fingerprint: SetFingerprint,
+    now_ms: u128,
 ) -> ReconcileRoundPlan {
     match decoder.ingest_window(u32::from(start_index), symbols, remote_fingerprint) {
         Ok(DecodeOutcome::Converged) => ReconcileRoundPlan {
@@ -389,6 +411,7 @@ pub(super) fn evaluate_symbol_round(
                 SessionEffect::Store {
                     remote_fingerprint,
                     decoder,
+                    updated_at_ms: now_ms,
                 }
             } else {
                 SessionEffect::Remove
@@ -660,5 +683,287 @@ pub(super) fn build_continuation_sketch(
                 },
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_item(idx: u32) -> ReconcileItem {
+        let mut h = [0_u8; 20];
+        h[16..20].copy_from_slice(&idx.to_be_bytes());
+        let did = Did::from(ethereum_types::H160::from(h));
+        let mut digest = [0_u8; 32];
+        digest[0..4].copy_from_slice(&idx.to_le_bytes());
+        digest[31] = 0xa5;
+        ReconcileItem::new(did, did, digest)
+    }
+
+    fn pure_receiver_step(
+        sessions: &mut ReconcileSessions,
+        peer: Did,
+        local_items: &[ReconcileItem],
+        sketch: &EntryReconcileSketch,
+        now_ms: u128,
+    ) -> Result<Option<EntryReconcileRequest>> {
+        let key = (peer, sketch.scope);
+        let plan = match precheck_sketch(sessions, &key, sketch, now_ms)? {
+            SketchPrecheck::Settled { session, reply } => {
+                sessions.apply(key, session);
+                return Ok(reply);
+            }
+            SketchPrecheck::ResumeCachedSymbols {
+                decoder,
+                start_index,
+            } => {
+                let ReconcilePayload::Symbols { symbols, .. } = &sketch.payload else {
+                    return Ok(None);
+                };
+                evaluate_symbol_round(decoder, start_index, symbols, sketch.fingerprint, now_ms)
+            }
+            SketchPrecheck::NeedsLocalItems => match &sketch.payload {
+                ReconcilePayload::Fallback(page) => {
+                    let Some(plan) =
+                        evaluate_fallback_page(local_items.to_vec(), sketch.fingerprint, page)
+                    else {
+                        sessions.apply(key, SessionEffect::Remove);
+                        return Ok(None);
+                    };
+                    plan
+                }
+                ReconcilePayload::Symbols {
+                    start_index,
+                    symbols,
+                } => {
+                    let decoder = Box::new(RibltDecoder::from_local_items(local_items.to_vec()));
+                    if decoder.local_fingerprint() == sketch.fingerprint {
+                        sessions.apply(key, SessionEffect::Remove);
+                        return Ok(None);
+                    }
+                    evaluate_symbol_round(
+                        decoder,
+                        *start_index,
+                        symbols,
+                        sketch.fingerprint,
+                        now_ms,
+                    )
+                }
+            },
+        };
+        sessions.apply(key, plan.session);
+        let local_keys: BTreeSet<Did> = local_items.iter().map(|it| it.key).collect();
+        let wanted: Vec<Did> = plan
+            .candidates
+            .iter()
+            .filter(|it| !local_keys.contains(&it.key))
+            .take(crate::message::MAX_RECONCILE_WANTED_KEYS)
+            .map(|it| it.key)
+            .collect();
+        Ok(build_request_if_needed(
+            sketch.scope,
+            sketch.fingerprint,
+            WantedKeys::try_from_vec(wanted)?,
+            plan.continuation,
+        ))
+    }
+
+    /// Law (No Non-Terminal Absorbing Stutter & Bounded Idle Expiration):
+    /// Across every reachable non-terminal frontier (`4, 20, 80, 208`) and timestamp offset,
+    /// `precheck_sketch` on `start_index == 0` **never** returns `(SessionEffect::Unchanged, None)`:
+    /// - For `dt < RECONCILE_SESSION_IDLE_TTL_MS`, it preserves the frontier (`Unchanged`) and
+    ///   re-emits `Some(MoreSymbols { next_index: frontier, .. })`.
+    /// - For `dt >= RECONCILE_SESSION_IDLE_TTL_MS`, it expires the cached decoder (`NeedsLocalItems`).
+    #[test]
+    fn law_active_session_never_stutters_silently_on_round_zero_offer() -> Result<()> {
+        let sender_items: Vec<ReconcileItem> = (1..=220).map(synthetic_item).collect();
+        let local_items: Vec<ReconcileItem> = (1..=10).map(synthetic_item).collect();
+        let peer = synthetic_item(999).key;
+        let scope = ReconcileScope::AffineStorage;
+        let key = (peer, scope);
+        let t0 = 1_700_000_000_000_u128;
+        let sketch_0 = build_initial_reconcile_sketch(scope, sender_items.clone())
+            .expect("non-empty round-0 sketch");
+
+        let mut sessions = ReconcileSessions::default();
+        let mut cur_sketch = sketch_0.clone();
+        let mut visited_frontiers = Vec::new();
+        while let Some(req) =
+            pure_receiver_step(&mut sessions, peer, &local_items, &cur_sketch, t0)?
+        {
+            let ReconcileContinuation::MoreSymbols { next_index, .. } = req.continuation else {
+                break;
+            };
+            visited_frontiers.push(next_index);
+            for dt in [0_u128, 1_000, 30_000, RECONCILE_SESSION_IDLE_TTL_MS - 1] {
+                match precheck_sketch(&sessions, &key, &sketch_0, t0 + dt)? {
+                    SketchPrecheck::Settled {
+                        session: SessionEffect::Unchanged,
+                        reply: Some(retry_req),
+                    } => {
+                        assert!(
+                            matches!(
+                                retry_req.continuation,
+                                ReconcileContinuation::MoreSymbols { next_index: idx, .. }
+                                    if idx == next_index
+                            ),
+                            "frontier {next_index} regressed on retry: {:?}",
+                            retry_req.continuation
+                        );
+                    }
+                    _ => panic!(
+                        "active frontier {next_index} at dt={dt} produced illegal transition"
+                    ),
+                }
+            }
+            for dt in [
+                RECONCILE_SESSION_IDLE_TTL_MS,
+                RECONCILE_SESSION_IDLE_TTL_MS + 5_000,
+            ] {
+                assert!(matches!(
+                    precheck_sketch(&sessions, &key, &sketch_0, t0 + dt)?,
+                    SketchPrecheck::NeedsLocalItems
+                ));
+            }
+            cur_sketch = build_continuation_sketch(
+                scope,
+                req.target_fingerprint,
+                req.continuation,
+                sender_items.clone(),
+            )
+            .expect("continuation sketch");
+        }
+        assert_eq!(visited_frontiers, vec![4, 20, 80, 208]);
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum FaultSchedule {
+        DropRequest(usize),
+        DropContinuation(usize),
+        DuplicateOfferBefore(usize),
+    }
+
+    fn verify_fault_schedule_converges(
+        peer: Did,
+        local_base: &[ReconcileItem],
+        sender_items: &[ReconcileItem],
+        expected_missing: &BTreeSet<Did>,
+        sketch_0: &EntryReconcileSketch,
+        fault: FaultSchedule,
+    ) -> Result<()> {
+        let scope = ReconcileScope::AffineStorage;
+        let mut sessions = ReconcileSessions::default();
+        let mut local_now = local_base.to_vec();
+        let mut collected = BTreeSet::new();
+        let mut now_ms = 1_700_000_000_000_u128;
+        let mut inbound_queue = VecDeque::from([sketch_0.clone()]);
+        let mut round_idx = 0_usize;
+        let mut periodic_ticks = 0_usize;
+
+        while &collected != expected_missing {
+            if inbound_queue.is_empty() {
+                periodic_ticks += 1;
+                assert!(periodic_ticks <= 8, "liveness violation: schedule stalled!");
+                now_ms += 15_000;
+                inbound_queue.push_back(sketch_0.clone());
+            }
+            let inbound = inbound_queue.pop_front().expect("non-empty queue");
+            if matches!(fault, FaultSchedule::DuplicateOfferBefore(r) if r == round_idx) {
+                if let Some(dup_req) =
+                    pure_receiver_step(&mut sessions, peer, &local_now, sketch_0, now_ms)?
+                {
+                    if let Some(dup_cont) = build_continuation_sketch(
+                        scope,
+                        dup_req.target_fingerprint,
+                        dup_req.continuation,
+                        sender_items.to_vec(),
+                    ) {
+                        inbound_queue.push_back(dup_cont);
+                    }
+                }
+            }
+            let req_opt = pure_receiver_step(&mut sessions, peer, &local_now, &inbound, now_ms)?;
+            let current_round = round_idx;
+            round_idx += 1;
+            let Some(req) = req_opt else {
+                continue;
+            };
+            if matches!(fault, FaultSchedule::DropRequest(r) if r == current_round) {
+                continue;
+            }
+            for &wanted_key in &req.wanted_keys {
+                if let Some(found) = sender_items.iter().find(|it| it.key == wanted_key) {
+                    collected.insert(wanted_key);
+                    local_now.push(*found);
+                }
+            }
+            local_now = unique_items_by_key(local_now);
+            if let Some(cont_sketch) = build_continuation_sketch(
+                scope,
+                req.target_fingerprint,
+                req.continuation,
+                sender_items.to_vec(),
+            ) {
+                if !matches!(fault, FaultSchedule::DropContinuation(r) if r == round_idx) {
+                    inbound_queue.push_back(cont_sketch);
+                }
+            }
+        }
+        assert!(
+            sessions.entries.is_empty(),
+            "converged schedule must leave zero cached sessions"
+        );
+        Ok(())
+    }
+
+    /// Law (Bounded-Step Liveness under Arbitrary Single-Packet Loss & Duplicate Round-0 Races):
+    /// Exhaustively injects request drops, continuation drops, and concurrent duplicate round-0
+    /// offers across every round `r in 0..=5` for both multi-round RIBLT (`|Δ| = 48`) and
+    /// RIBLT-to-Fallback crossover (`|Δ| = 280`), proving every schedule converges to exact `A \ B`
+    /// in bounded steps with zero leaked sessions.
+    #[test]
+    fn law_lossy_and_reordered_schedules_converge_in_bounded_steps() -> Result<()> {
+        let peer = synthetic_item(999).key;
+        let scope = ReconcileScope::AffineStorage;
+        for delta_len in [48_u32, 280_u32] {
+            let local_base: Vec<ReconcileItem> = (1..=8).map(synthetic_item).collect();
+            let sender_items: Vec<ReconcileItem> =
+                (1..=(8 + delta_len)).map(synthetic_item).collect();
+            let expected_missing: BTreeSet<Did> = (9..=(8 + delta_len))
+                .map(|i| synthetic_item(i).key)
+                .collect();
+            let sketch_0 = build_initial_reconcile_sketch(scope, sender_items.clone())
+                .expect("round-0 sketch");
+            for r in 0..=5 {
+                verify_fault_schedule_converges(
+                    peer,
+                    &local_base,
+                    &sender_items,
+                    &expected_missing,
+                    &sketch_0,
+                    FaultSchedule::DropRequest(r),
+                )?;
+                if r >= 1 {
+                    verify_fault_schedule_converges(
+                        peer,
+                        &local_base,
+                        &sender_items,
+                        &expected_missing,
+                        &sketch_0,
+                        FaultSchedule::DropContinuation(r),
+                    )?;
+                    verify_fault_schedule_converges(
+                        peer,
+                        &local_base,
+                        &sender_items,
+                        &expected_missing,
+                        &sketch_0,
+                        FaultSchedule::DuplicateOfferBefore(r),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 }
