@@ -159,6 +159,20 @@ pub trait ConnectionInterface: 'static {
         permit: SendPermit,
     ) -> Result<DeliveryFuture, Self::Error>;
 
+    /// Try to reserve one credit to send a custom frame on `lane` synchronously without boxing a
+    /// wait future.
+    ///
+    /// Returns `Ok(Some(credit))` when a credit is immediately available, `Ok(None)` when the
+    /// caller should fall back to [`Self::reserve_send_credit`], or `Err(..)` if the connection
+    /// generation is closed.
+    fn try_reserve_send_credit(
+        &self,
+        lane: ChannelLane,
+    ) -> Result<Option<super::LaneCreditReservation>, Self::Error> {
+        let _ = lane;
+        Ok(None)
+    }
+
     /// Wait for one credit to send a custom frame on `lane` (see [`crate::core::credit`]).
     ///
     /// The wait owns only the lane's credit state, never the connection, so a sender held back

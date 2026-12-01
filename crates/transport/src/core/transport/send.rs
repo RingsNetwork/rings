@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::callback::link_credit::LaneCreditReservation;
@@ -20,10 +19,10 @@ type SendPermitPredicate = dyn Fn() -> bool + Send + Sync;
 
 /// Guard callback invoked to linearize an irrevocable send claim.
 #[cfg(target_family = "wasm")]
-type SendPermitIrrevocableGuard = dyn for<'a> Fn(SendPermitClaim<'a>);
+type SendPermitIrrevocableGuard = dyn for<'a> FnOnce(SendPermitClaim<'a>);
 /// Thread-safe guard callback invoked to linearize an irrevocable send claim.
 #[cfg(not(target_family = "wasm"))]
-type SendPermitIrrevocableGuard = dyn for<'a> Fn(SendPermitClaim<'a>) + Send + Sync;
+type SendPermitIrrevocableGuard = dyn for<'a> FnOnce(SendPermitClaim<'a>) + Send + Sync;
 
 /// A one-send predicate checked at the backend's final cancellable send-admission boundary.
 ///
@@ -33,10 +32,12 @@ type SendPermitIrrevocableGuard = dyn for<'a> Fn(SendPermitClaim<'a>) + Send + S
 /// holds, so the backend must not start its send primitive. The backend marks
 /// acceptance only after its send primitive confirms queue admission.
 pub struct SendPermit {
-    /// Higher-level authorization predicate checked before crossing the irrevocable boundary.
-    predicate: Arc<SendPermitPredicate>,
-    /// Linearization hook executed around marking the send irrevocable.
-    irrevocable_guard: Arc<SendPermitIrrevocableGuard>,
+    /// Higher-level authorization predicate checked before crossing the irrevocable boundary,
+    /// or `None` for an unconditional permit.
+    predicate: Option<Box<SendPermitPredicate>>,
+    /// Linearization hook executed around marking the send irrevocable, or `None` for a direct
+    /// atomic claim.
+    irrevocable_guard: Option<Box<SendPermitIrrevocableGuard>>,
     /// Shared atomic admission state machine for this send.
     state: AtomicAdmission,
     /// The lane credit the send is made under, when the caller reserved it ahead of the send.
@@ -125,10 +126,8 @@ impl SendPermit {
     #[cfg(target_family = "wasm")]
     pub fn new(predicate: impl Fn() -> bool + 'static) -> Self {
         Self {
-            predicate: Arc::new(predicate),
-            irrevocable_guard: Arc::new(|claim| {
-                let _claimed = claim.try_claim();
-            }),
+            predicate: Some(Box::new(predicate)),
+            irrevocable_guard: None,
             state: AtomicAdmission::new(),
             credit: None,
         }
@@ -138,18 +137,22 @@ impl SendPermit {
     #[cfg(not(target_family = "wasm"))]
     pub fn new(predicate: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
-            predicate: Arc::new(predicate),
-            irrevocable_guard: Arc::new(|claim| {
-                let _claimed = claim.try_claim();
-            }),
+            predicate: Some(Box::new(predicate)),
+            irrevocable_guard: None,
             state: AtomicAdmission::new(),
             credit: None,
         }
     }
 
-    /// Construct an unconditional permit for direct low-level transport users.
+    /// Construct an unconditional permit for direct low-level transport users without heap-boxing
+    /// closures.
     pub fn always() -> Self {
-        Self::new(|| true)
+        Self {
+            predicate: None,
+            irrevocable_guard: None,
+            state: AtomicAdmission::new(),
+            credit: None,
+        }
     }
 
     /// Carry `credit`, reserved ahead of the send, into it: a custom frame is then sent under this
@@ -166,7 +169,7 @@ impl SendPermit {
 
     /// Evaluate this permit where a backend is about to start its send.
     pub fn allows(&self) -> bool {
-        (self.predicate)()
+        self.predicate.as_ref().is_none_or(|predicate| predicate())
     }
 
     /// Add a final-boundary guard that calls `claim.try_claim()` only while its
@@ -175,9 +178,9 @@ impl SendPermit {
     #[cfg(target_family = "wasm")]
     pub fn with_irrevocable_guard(
         mut self,
-        guard: impl for<'a> Fn(SendPermitClaim<'a>) + 'static,
+        guard: impl for<'a> FnOnce(SendPermitClaim<'a>) + 'static,
     ) -> Self {
-        self.irrevocable_guard = Arc::new(guard);
+        self.irrevocable_guard = Some(Box::new(guard));
         self
     }
 
@@ -187,9 +190,9 @@ impl SendPermit {
     #[cfg(not(target_family = "wasm"))]
     pub fn with_irrevocable_guard(
         mut self,
-        guard: impl for<'a> Fn(SendPermitClaim<'a>) + Send + Sync + 'static,
+        guard: impl for<'a> FnOnce(SendPermitClaim<'a>) + Send + Sync + 'static,
     ) -> Self {
-        self.irrevocable_guard = Arc::new(guard);
+        self.irrevocable_guard = Some(Box::new(guard));
         self
     }
 
@@ -204,7 +207,12 @@ impl SendPermit {
         if !self.allows() {
             return None;
         }
-        (self.irrevocable_guard)(SendPermitClaim { state: &self.state });
+        match self.irrevocable_guard {
+            Some(guard) => guard(SendPermitClaim { state: &self.state }),
+            None => {
+                let _claimed = (SendPermitClaim { state: &self.state }).try_claim();
+            }
+        }
         if self.state.phase() != AdmissionPhase::Irrevocable {
             return None;
         }

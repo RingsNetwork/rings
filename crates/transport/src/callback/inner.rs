@@ -34,7 +34,6 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::inbound_frame_exceeds_protocol_ceiling;
-use super::link_credit::CreditReservation;
 use super::link_credit::LaneCreditReservation;
 use super::link_credit::LaneCreditView;
 use super::link_credit::LinkCredit;
@@ -324,6 +323,11 @@ impl InnerTransportCallback {
         &self.link_credit
     }
 
+    /// Try to reserve one credit to send a custom frame on `lane` without waiting.
+    pub fn try_reserve_credit(&self, lane: ChannelLane) -> Result<Option<LaneCreditReservation>> {
+        self.link_credit.try_reserve(lane)
+    }
+
     /// Wait for one credit to send a custom frame on `lane`; see `LinkCredit::reserve`. The
     /// wait owns the link's credit state and nothing else of the connection: boxed, it is a
     /// backend's [`ConnectionInterface::reserve_send_credit`](crate::core::transport::ConnectionInterface::reserve_send_credit).
@@ -332,7 +336,7 @@ impl InnerTransportCallback {
         lane: ChannelLane,
     ) -> impl Future<Output = Result<LaneCreditReservation>> + 'static {
         let link = Arc::clone(&self.link_credit);
-        async move { link.reserve(lane).await.map(LaneCreditReservation) }
+        async move { link.reserve(lane).await }
     }
 
     /// A read-only view of `lane`'s send credit; see
@@ -347,15 +351,15 @@ impl InnerTransportCallback {
         &self,
         lane: ChannelLane,
         permit: &mut SendPermit,
-    ) -> Result<CreditReservation> {
+    ) -> Result<LaneCreditReservation> {
         let credit = match permit.take_credit() {
-            Some(credit) if !credit.0.is_of(&self.link_credit) => {
+            Some(credit) if !credit.is_of(&self.link_credit) => {
                 return Err(Error::ForeignCredit(self.cid.to_string()));
             }
             Some(credit) => credit,
             None => self.reserve_credit(lane).await?,
         };
-        Ok(credit.0.bind(permit.acceptance()))
+        Ok(credit.bind(permit.acceptance()))
     }
 
     /// Run `send_raw` under one credit of `lane` (taken from `permit` or reserved now), encoding
@@ -398,25 +402,10 @@ impl InnerTransportCallback {
         let Some(irrevocable) = permit.try_mark_irrevocable() else {
             return Err(Error::SendPermitRevoked);
         };
-        struct RetireOnIncomplete<R: FnOnce()> {
-            acceptance: crate::core::transport::SendAcceptance,
-            retire: Option<R>,
-        }
-        impl<R: FnOnce()> Drop for RetireOnIncomplete<R> {
-            fn drop(&mut self) {
-                if self.acceptance.failed_after_irrevocable() {
-                    if let Some(retire) = self.retire.take() {
-                        retire();
-                    }
-                }
-            }
-        }
-        let mut guard = RetireOnIncomplete {
-            acceptance,
-            retire: Some(retire_generation),
-        };
+        let guard =
+            crate::core::transport::IrrevocableSendGuard::new(acceptance, retire_generation);
         let (_accepted, delivery) = send_raw(wire, lane, irrevocable).await?;
-        guard.retire = None;
+        guard.mark_accepted();
         Ok(delivery)
     }
 

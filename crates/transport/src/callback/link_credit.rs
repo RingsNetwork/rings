@@ -4,7 +4,7 @@
 //! one lock and interprets the algebra's outputs as effects:
 //!
 //! ```text
-//!   send side    reserve(lane) ─▶ CreditReservation ─bind(send)─▶ settled on drop:
+//!   send side    reserve(lane) ─▶ LaneCreditReservation ─bind(send)─▶ settled on drop:
 //!                committed iff the send crossed its irrevocable boundary, else returned
 //!                apply(Credit) ─▶ wake the senders waiting on that lane
 //!                apply(Shrink) ─▶ outbox[lane] ← Returned(B, g)
@@ -231,6 +231,29 @@ impl LinkCredit {
         lock_recover(&self.state)
     }
 
+    /// Try to reserve one credit on `lane` synchronously without registering a waiter.
+    ///
+    /// Returns `Ok(Some(credit))` if the window has room now, `Ok(None)` when the window is full
+    /// (backpressure), or `Err` once the connection generation is closed.
+    pub(crate) fn try_reserve(
+        self: &Arc<Self>,
+        lane: ChannelLane,
+    ) -> Result<Option<LaneCreditReservation>> {
+        let index = credit_index(lane);
+        let mut state = self.lock();
+        if state.closed {
+            return Err(Error::LinkCreditClosed(self.peer.to_string()));
+        }
+        if state.send[index].try_reserve() {
+            return Ok(Some(LaneCreditReservation {
+                link: Arc::clone(self),
+                index,
+                send: None,
+            }));
+        }
+        Ok(None)
+    }
+
     /// Wait for one credit on `lane`.
     ///
     /// Law (backpressure, not a verdict). The wait ends only when the peer raises the lane's
@@ -239,9 +262,12 @@ impl LinkCredit {
     /// bounds that wait itself, by what the budget is for.
     ///
     /// Post: `Ok` holds a reservation the caller binds to its send (see
-    /// [`CreditReservation::bind`]); `Err` once the connection is gone. Dropping the future
+    /// [`LaneCreditReservation::bind`]); `Err` once the connection is gone. Dropping the future
     /// before it completes reserves nothing. A wait is logged at `debug` once, when it starts.
-    pub(crate) async fn reserve(self: &Arc<Self>, lane: ChannelLane) -> Result<CreditReservation> {
+    pub(crate) async fn reserve(
+        self: &Arc<Self>,
+        lane: ChannelLane,
+    ) -> Result<LaneCreditReservation> {
         let mut wait = CreditWait::new(Arc::downgrade(self), credit_index(lane));
         poll_fn(|context| self.poll_reserve(wait.index, &mut wait.id, context)).await
     }
@@ -253,14 +279,14 @@ impl LinkCredit {
         index: CreditIndex,
         id: &mut Option<u64>,
         context: &mut Context<'_>,
-    ) -> Poll<Result<CreditReservation>> {
+    ) -> Poll<Result<LaneCreditReservation>> {
         let mut state = self.lock();
         if state.closed {
             return Poll::Ready(Err(Error::LinkCreditClosed(self.peer.to_string())));
         }
         let credit = &mut state.send[index];
         if credit.try_reserve() {
-            return Poll::Ready(Ok(CreditReservation {
+            return Poll::Ready(Ok(LaneCreditReservation {
                 link: Arc::clone(self),
                 index,
                 send: None,
@@ -666,17 +692,12 @@ impl Drop for CreditWait {
     }
 }
 
-/// One lane credit reserved ahead of a send, for a caller that bounds the send itself in time.
+/// One lane credit reserved for a send, settled when the reservation is dropped.
 ///
 /// Waiting for credit is backpressure, which may last as long as the receiver holds its window
 /// full; accepting a frame into the channel is not. A caller that times the latter reserves the
 /// credit first, untimed, and hands it to the send through [`SendPermit::with_credit`], so only
-/// the send is timed. Dropping the reservation unused returns the credit.
-///
-/// [`SendPermit::with_credit`]: crate::core::transport::SendPermit::with_credit
-pub struct LaneCreditReservation(pub(crate) CreditReservation);
-
-/// One credit held for a send, settled when the reservation is dropped.
+/// the send is timed.
 ///
 /// Law (exact accounting). The credit is spent iff the bound send crossed its irrevocable
 /// boundary, the one point after which its frame reaches the wire or its connection
@@ -684,7 +705,9 @@ pub struct LaneCreditReservation(pub(crate) CreditReservation);
 /// that has not crossed that boundary, so no detached part of the send can cross it after the
 /// credit was returned. Every frame on the wire is thus counted once, and no credit is spent
 /// on a frame that never left, which would shrink the lane's window for good.
-pub(crate) struct CreditReservation {
+///
+/// [`SendPermit::with_credit`]: crate::core::transport::SendPermit::with_credit
+pub struct LaneCreditReservation {
     /// The connection the credit belongs to.
     link: Arc<LinkCredit>,
     /// The credit index of the lane.
@@ -693,7 +716,7 @@ pub(crate) struct CreditReservation {
     send: Option<SendAcceptance>,
 }
 
-impl CreditReservation {
+impl LaneCreditReservation {
     /// Whether the credit is of `link`'s connection: a credit settles only its own window.
     pub(crate) fn is_of(&self, link: &Arc<LinkCredit>) -> bool {
         Arc::ptr_eq(&self.link, link)
@@ -707,7 +730,7 @@ impl CreditReservation {
     }
 }
 
-impl Drop for CreditReservation {
+impl Drop for LaneCreditReservation {
     fn drop(&mut self) {
         let irrevocable = self
             .send

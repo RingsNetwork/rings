@@ -39,6 +39,13 @@ macro_rules! delegate_to_callback {
             Box::pin(self.callback.send_custom(self, payload, lane, permit))
         }
 
+        fn try_reserve_send_credit(
+            &self,
+            lane: $crate::core::pool::ChannelLane,
+        ) -> $crate::error::Result<Option<$crate::core::transport::LaneCreditReservation>> {
+            self.callback.try_reserve_credit(lane)
+        }
+
         fn reserve_send_credit(
             &self,
             lane: $crate::core::pool::ChannelLane,

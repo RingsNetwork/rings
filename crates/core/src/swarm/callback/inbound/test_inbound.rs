@@ -239,16 +239,15 @@ fn test_taking_a_charge_moves_it_without_releasing_it() {
 )]
 #[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), test)]
 fn test_pending_ingress_ticket_blocks_later_same_lane_sequence() {
-    let mut queues = InboundQueues::new();
-    queues.push_pending(4, APPLICATION_LANE);
-    queues.push_pending(5, APPLICATION_LANE);
+    let gate = Arc::new(LaneTurnGate::new());
+    let first = gate.reserve().expect("first turn fits u64");
+    let second = gate.reserve().expect("second turn fits u64");
 
-    assert_eq!(queues.front_sequence(APPLICATION_LANE), Some(4));
-    assert!(queues.pop(APPLICATION_LANE).is_none());
+    assert!(first.wait().now_or_never().is_some());
+    assert!(second.wait().now_or_never().is_none());
 
-    queues.cancel(4, APPLICATION_LANE);
-    assert_eq!(queues.front_sequence(APPLICATION_LANE), Some(5));
-    assert!(queues.pop(APPLICATION_LANE).is_none());
+    drop(first);
+    assert!(second.wait().now_or_never().is_some());
 }
 
 #[cfg_attr(
