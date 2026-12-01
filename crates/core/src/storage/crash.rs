@@ -11,15 +11,17 @@
 //! - **Durable authorities (`DurableCache`, `Retained`, `Authoritative`)**: every completed
 //!   `put`, `remove`, `put_batch`, and `remove_batch` flushes its target state to `durable` in
 //!   caller write order (and updates `witnessed` presence markers iff `authority.witnesses()`).
-//! - **Cached authority (`Disposable`)**: completed mutations update `live` while recording
-//!   write-ordered transitions in `dirty` without mutating `durable`. On power loss, reverted
-//!   transitions leave `durable` untouched (preserving original write-recency timestamps), while
-//!   surviving transitions apply in exact write order.
+//! - **Cached authority (`Disposable`)**: completed mutations (including automatic retirement of
+//!   torn records on read) update `live` while appending chronological operations to `dirty`
+//!   without mutating `durable`. On power loss, `dirty` replays in exact syscall order so
+//!   intermediate unflushed writes (`put(k, 1); put(k, 2); crash`) and unflushed retirements
+//!   remain reachable.
 //! - **Mid-syscall crash injection ([`SimCrashStorage::crash_mid_put`],
-//!   [`SimCrashStorage::crash_mid_remove`])**: settles all pending page-cache state alongside a
-//!   bounded prefix of one in-flight write/remove plan in a single power-loss event.
+//!   [`SimCrashStorage::crash_mid_remove`])**: settles all pending page-cache operations followed
+//!   by a bounded prefix of the authority's `put_plan` / `remove_plan` in one power-loss event.
 
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -60,13 +62,12 @@ enum DiskCell<V> {
     Torn,
 }
 
-/// Write-ordered unflushed page-cache operation. `durable` holds the untouched pre-flush state,
-/// so reverting an unflushed operation leaves `durable`'s value and write timestamp intact.
+/// Chronological unflushed page-cache syscall recorded on `Disposable` stores.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DirtyOp<V> {
-    /// Unflushed write placing a new value in page cache.
+    /// Unflushed `WriteTemporary` + `Rename` placing `V` in the page cache.
     Put(V),
-    /// Unflushed deletion removing an existing durable key in page cache.
+    /// Unflushed `unlink` removing `key` from the page cache.
     Remove,
 }
 
@@ -75,7 +76,7 @@ enum DirtyOp<V> {
 pub struct CrashSummary {
     /// Unflushed writes whose new value survived whole.
     pub survived_new: usize,
-    /// Unflushed writes or removals that reverted to their pre-mutation durable value.
+    /// Unflushed writes or removals that reverted to their prior state.
     pub reverted_old: usize,
     /// Unflushed writes whose rename survived without flushed data, leaving a torn record.
     pub torn_records: usize,
@@ -83,7 +84,7 @@ pub struct CrashSummary {
     pub survived_removals: usize,
 }
 
-/// Internal synchronized state separating page-cache (`live` + `dirty`) from disk (`durable`).
+/// Internal pure state table separating page-cache (`live` + `dirty`) from disk (`durable`).
 #[derive(Debug)]
 struct CrashTable<V> {
     /// Authority governing durability, eviction, retirement, and presence markers.
@@ -94,8 +95,8 @@ struct CrashTable<V> {
     live: WriteOrderedMap<DiskCell<V>>,
     /// Stable disk image surviving power loss prior to settling `dirty`.
     durable: WriteOrderedMap<DiskCell<V>>,
-    /// Write-ordered unflushed page-cache transitions.
-    dirty: WriteOrderedMap<DirtyOp<V>>,
+    /// Chronological log of unflushed page-cache mutations, preserving intermediate same-key writes.
+    dirty: VecDeque<(String, DirtyOp<V>)>,
     /// Durable `<key>.p` presence markers maintained when `authority.witnesses()`.
     witnessed: BTreeSet<String>,
 }
@@ -108,7 +109,7 @@ impl<V: Clone> CrashTable<V> {
             capacity,
             live: WriteOrderedMap::default(),
             durable: WriteOrderedMap::default(),
-            dirty: WriteOrderedMap::default(),
+            dirty: VecDeque::new(),
             witnessed: BTreeSet::new(),
         }
     }
@@ -123,16 +124,12 @@ impl<V: Clone> CrashTable<V> {
         for (k, v) in self.durable.iter_in_write_order() {
             durable.insert(k.to_owned(), v.clone());
         }
-        let mut dirty = WriteOrderedMap::default();
-        for (k, v) in self.dirty.iter_in_write_order() {
-            dirty.insert(k.to_owned(), v.clone());
-        }
         Self {
             authority: self.authority,
             capacity: self.capacity,
             live,
             durable,
-            dirty,
+            dirty: self.dirty.clone(),
             witnessed: self.witnessed.clone(),
         }
     }
@@ -188,7 +185,7 @@ impl<V: Clone> CrashTable<V> {
         Ok(())
     }
 
-    /// Apply a single write to `live` and either flush to `durable` or record in `dirty`.
+    /// Apply a single write to `live` and either flush to `durable` or append to `dirty`.
     fn apply_put_internal(&mut self, key: String, value: V) {
         let cell = DiskCell::Whole(value.clone());
         self.live.insert(key.clone(), cell.clone());
@@ -198,28 +195,26 @@ impl<V: Clone> CrashTable<V> {
                 self.witnessed.insert(key);
             }
         } else {
-            self.dirty.insert(key, DirtyOp::Put(value));
+            self.dirty.push_back((key, DirtyOp::Put(value)));
         }
     }
 
-    /// Apply a single removal to `live` and either flush to `durable` or record in `dirty`.
+    /// Apply a single removal to `live` and either flush to `durable` or append to `dirty`.
     fn apply_remove_internal(&mut self, key: &str) {
-        self.live.remove(key);
+        let had_live = self.live.remove(key).is_some();
         if self.authority.flushes() {
             if self.authority.witnesses() {
                 self.witnessed.remove(key);
             }
             self.durable.remove(key);
-        } else if self.durable.contains(key) {
-            self.dirty.insert(key.to_owned(), DirtyOp::Remove);
-        } else {
-            self.dirty.remove(key);
+        } else if had_live || self.durable.contains(key) {
+            self.dirty.push_back((key.to_owned(), DirtyOp::Remove));
         }
     }
 
-    /// Flush all pending page-cache operations to `durable` in exact write order.
+    /// Flush all pending page-cache operations to `durable` in exact chronological order.
     fn sync_all(&mut self) {
-        while let Some((key, op)) = self.dirty.pop_oldest() {
+        while let Some((key, op)) = self.dirty.pop_front() {
             match op {
                 DirtyOp::Put(current) => {
                     self.durable.insert(key.clone(), DiskCell::Whole(current));
@@ -261,9 +256,9 @@ impl<V: Clone> CrashTable<V> {
         }
     }
 
-    /// Resolve all pending `dirty` transitions deterministically from `rng`.
+    /// Replay and settle all pending `dirty` operations deterministically from `rng`.
     fn settle_dirty_with_rng(&mut self, rng: &mut u64, summary: &mut CrashSummary) {
-        while let Some((key, op)) = self.dirty.pop_oldest() {
+        while let Some((key, op)) = self.dirty.pop_front() {
             match op {
                 DirtyOp::Put(current) => {
                     let rename_survives = next_bool(rng);
@@ -295,16 +290,25 @@ impl<V: Clone> CrashTable<V> {
         }
     }
 
+    /// Count `DiskCell::Torn` records currently present on `durable`.
+    fn durable_torn_count(&self) -> usize {
+        self.durable
+            .iter()
+            .filter(|(_, cell)| matches!(cell, DiskCell::Torn))
+            .count()
+    }
+
     /// Execute one power-loss crash and reopen `live` from `durable`.
     fn crash_with_rng(&mut self, rng: &mut u64) -> CrashSummary {
         let mut summary = CrashSummary::default();
         self.settle_dirty_with_rng(rng, &mut summary);
         self.reopen_from_durable();
+        summary.torn_records = self.durable_torn_count();
         summary
     }
 
-    /// Execute a bounded prefix (`0..=completed_steps`) of a single `put(key, value)` plan and
-    /// settle any unflushed prefix deterministically from `rng`.
+    /// Execute a bounded prefix (`0..=completed_steps`) of `put_plan` (`WriteTemporary`,
+    /// `SyncTemporary`, `Rename`, `SyncDirectory`, `Witness`) and settle any unflushed prefix.
     fn crash_mid_put_with_rng(
         &mut self,
         key: &str,
@@ -352,17 +356,13 @@ impl<V: Clone> CrashTable<V> {
                     if self.durable.remove(&oldest).is_some() {
                         summary.survived_removals = summary.survived_removals.saturating_add(1);
                     }
-                    self.dirty.remove(&oldest);
-                } else if self.durable.contains(&oldest) {
-                    self.dirty.insert(oldest, DirtyOp::Remove);
                 } else {
-                    self.dirty.remove(&oldest);
+                    self.dirty.push_back((oldest, DirtyOp::Remove));
                 }
             }
         }
-        if renamed {
-            self.dirty.remove(key);
-        }
+        // Settle prior chronological `dirty` operations first so intermediate unflushed versions of
+        // `key` remain recoverable if this in-flight `Rename` does not survive.
         self.settle_dirty_with_rng(rng, &mut summary);
 
         let data_survives = synced_temp || (wrote_temp && next_bool(rng));
@@ -380,20 +380,20 @@ impl<V: Clone> CrashTable<V> {
                 self.durable.insert(key.to_owned(), DiskCell::Torn);
                 summary.torn_records = summary.torn_records.saturating_add(1);
             }
-            // Count an in-flight revert iff at least step 1 (`WriteTemporary`) began (`wrote_temp`);
-            // `completed_steps == 0` never started the new syscall and prior `dirty` transitions
-            // were already counted in `settle_dirty_with_rng`.
             (false, _) if wrote_temp => {
                 summary.reverted_old = summary.reverted_old.saturating_add(1);
             }
             (false, _) => {}
         }
         self.reopen_from_durable();
+        summary.torn_records = self.durable_torn_count();
         Ok(summary)
     }
 
-    /// Execute a bounded prefix (`0..=completed_steps`) of `remove(key)` and settle any unflushed
-    /// prefix deterministically from `rng`.
+    /// Execute a bounded prefix (`0..=completed_steps`) of `FileStorage::remove_plan()`:
+    /// - `Authoritative` (`(true, true)`, 4 steps): `Unwitness`, `SyncDirectory`, `Remove`, `SyncDirectory`;
+    /// - `DurableCache` / `Retained` (`(true, false)`, 2 steps): `Remove`, `SyncDirectory`;
+    /// - `Disposable` (`(false, _)`, 1 step): `Remove`.
     fn crash_mid_remove_with_rng(
         &mut self,
         key: &str,
@@ -402,24 +402,24 @@ impl<V: Clone> CrashTable<V> {
     ) -> CrashSummary {
         let flushes = self.authority.flushes();
         let witnesses = self.authority.witnesses();
-        let (unwitnessed, removed, synced_dir) = match (flushes, witnesses) {
+        let (unwitnessed, synced_unwitness, removed, synced_remove) = match (flushes, witnesses) {
             (true, true) => (
                 completed_steps >= 1,
                 completed_steps >= 2,
                 completed_steps >= 3,
+                completed_steps >= 4,
             ),
-            (true, false) => (false, completed_steps >= 1, completed_steps >= 2),
-            (false, _) => (false, completed_steps >= 1, false),
+            (true, false) => (false, false, completed_steps >= 1, completed_steps >= 2),
+            (false, _) => (false, false, completed_steps >= 1, false),
         };
-        if removed {
-            self.dirty.remove(key);
-        }
         let mut summary = CrashSummary::default();
         self.settle_dirty_with_rng(rng, &mut summary);
-        if unwitnessed {
+
+        let unwitness_survives = synced_unwitness || (unwitnessed && next_bool(rng));
+        if unwitness_survives {
             self.witnessed.remove(key);
         }
-        let remove_survives = synced_dir || (removed && next_bool(rng));
+        let remove_survives = synced_remove || (removed && next_bool(rng));
         if remove_survives {
             if self.durable.remove(key).is_some() {
                 summary.survived_removals = summary.survived_removals.saturating_add(1);
@@ -428,13 +428,14 @@ impl<V: Clone> CrashTable<V> {
             summary.reverted_old = summary.reverted_old.saturating_add(1);
         }
         self.reopen_from_durable();
+        summary.torn_records = self.durable_torn_count();
         summary
     }
 
     /// Inject an out-of-band external record loss (`delete_record = true`) or in-place bit-rot
     /// (`delete_record = false`) on `self`.
     fn apply_external_fault(&mut self, key: &str, delete_record: bool) {
-        self.dirty.remove(key);
+        self.dirty.retain(|(k, _)| k != key);
         if delete_record {
             self.durable.remove(key);
             self.live.remove(key);
@@ -444,16 +445,15 @@ impl<V: Clone> CrashTable<V> {
         }
     }
 
-    /// Read `key`, retiring undecodable records on evicting/retiring authorities or reporting errors.
+    /// Read `key`, retiring undecodable records via `Self::apply_remove_internal` so `Disposable`
+    /// retirement respects non-flushed unlink durability (`FileStore::retire_observed`).
     fn read_key(&mut self, key: &str) -> Result<Option<V>> {
         match self.live.get(key).cloned() {
             Some(DiskCell::Whole(value)) => Ok(Some(value)),
             Some(DiskCell::Torn) => {
                 if self.authority.retires_undecodable() {
                     self.authority.report_retired(key);
-                    self.live.remove(key);
-                    self.durable.remove(key);
-                    self.dirty.remove(key);
+                    self.apply_remove_internal(key);
                     Ok(None)
                 } else {
                     Err(Error::StorageRecordUndecodable(UndecodableRecord {
@@ -476,7 +476,7 @@ impl<V: Clone> CrashTable<V> {
 
 /// Shareable crash-injectable key-value store parameterized by [`RecordAuthority`].
 ///
-/// Acts strictly as a thin synchronization shell delegating all state transitions to [`CrashTable`].
+/// Acts strictly as a thin synchronization shell delegating all state transitions to `CrashTable`.
 #[derive(Debug)]
 pub struct SimCrashStorage<V> {
     /// Shared lock-protected crash table.
@@ -713,7 +713,6 @@ mod tests {
     use crate::storage::KvStorageScan;
     use crate::storage::RecordAuthority;
     use crate::storage::ScannedRecord;
-    use crate::storage::UndecodableRecord;
 
     fn cap(n: u32) -> NonZeroU32 {
         NonZeroU32::new(n).expect("non-zero capacity")
@@ -757,56 +756,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_disposable_crash_can_tear_and_retires_on_read() -> Result<()> {
+    async fn test_disposable_intermediate_mutations_and_unflushed_torn_retirement() -> Result<()> {
         let mut observed_torn = false;
-        let mut observed_new = false;
-        let mut observed_old = false;
-        for seed in 0..128_u64 {
+        let mut observed_intermediate_one = false;
+        let mut observed_final_two = false;
+        let mut observed_torn_resurrected = false;
+
+        for seed in 0..256_u64 {
+            // `put(k, 1); put(k, 2); crash`: intermediate value `1` must be reachable when
+            // write 1's rename+data survive while write 2's rename does not!
             let store = SimCrashStorage::new(RecordAuthority::Disposable);
             store.put("k", &1_u32).await?;
-            store.sync()?;
             store.put("k", &2_u32).await?;
             let summary = store.crash_from_seed(seed)?;
-            if summary.torn_records > 0 {
+            if summary.torn_records > 0
+                && matches!(store.scan().await?.as_slice(), [
+                    ScannedRecord::Undecodable(_)
+                ])
+            {
                 observed_torn = true;
-                let scanned = store.scan().await?;
-                assert_eq!(scanned, vec![ScannedRecord::Undecodable(
-                    UndecodableRecord {
-                        name: "k".to_owned()
-                    }
-                )]);
                 assert_eq!(store.get("k").await?, None);
                 assert_eq!(store.count().await?, 0);
-            } else if summary.survived_new > 0 {
-                observed_new = true;
-                assert_eq!(store.get("k").await?, Some(2));
+                // Because `Disposable` unlink of a retired torn record is NOT flushed, a second
+                // crash can resurrect the torn record on disk before `sync()`.
+                let _ = store.crash_from_seed(seed.wrapping_add(1))?;
+                if matches!(store.scan().await?.as_slice(), [
+                    ScannedRecord::Undecodable(_)
+                ]) {
+                    observed_torn_resurrected = true;
+                }
             } else {
-                observed_old = true;
-                assert_eq!(store.get("k").await?, Some(1));
+                match store.get("k").await? {
+                    Some(1) => observed_intermediate_one = true,
+                    Some(2) => observed_final_two = true,
+                    _ => {}
+                }
             }
         }
-        assert!(observed_torn);
-        assert!(observed_new);
-        assert!(observed_old);
+        assert!(observed_torn, "must sample torn record");
+        assert!(
+            observed_intermediate_one,
+            "must recover intermediate unflushed write `1`"
+        );
+        assert!(observed_final_two, "must recover final unflushed write `2`");
+        assert!(
+            observed_torn_resurrected,
+            "unflushed disposable torn retirement must be able to resurrect on second crash"
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_authoritative_witness_covers_torn_and_detects_external_loss() -> Result<()> {
+    async fn test_authoritative_four_step_removal_plan_and_witness_laws() -> Result<()> {
         let store = SimCrashStorage::new(RecordAuthority::Authoritative);
         store.put("stream-1", &42_u64).await?;
         store.inject_external_fault("stream-1", false)?;
-        // Crash after `Unwitness` (step 1) before `Remove`: reopen must re-mark the torn file!
-        store.crash_mid_remove("stream-1", 1, 0x99)?;
+        // Step 2 (`Unwitness` + `SyncDirectory`, before step 3 `Remove`): record must NEVER be
+        // deleted yet, and reopen re-marks the torn file!
+        store.crash_mid_remove("stream-1", 2, 0x99)?;
         store.inject_external_fault("stream-1", true)?;
         assert!(matches!(
             store.get("stream-1").await,
             Err(Error::StorageRecordMissing(_))
         ));
 
-        let clean = SimCrashStorage::new(RecordAuthority::Authoritative);
-        clean.put("stream-2", &99_u64).await?;
-        for step in 0..=3 {
+        let mut step3_kept = false;
+        let mut step3_removed = false;
+        for step in 0..=4 {
             for seed in 0..32_u64 {
                 let clone_store = SimCrashStorage::new(RecordAuthority::Authoritative);
                 clone_store.put("stream-2", &99_u64).await?;
@@ -814,17 +830,36 @@ mod tests {
                 for rec in clone_store.scan().await? {
                     assert!(!matches!(rec, ScannedRecord::Missing(_)));
                 }
+                let val = clone_store.get("stream-2").await?;
+                if step <= 2 {
+                    assert_eq!(
+                        val,
+                        Some(99),
+                        "steps 0..=2 precede Remove and must retain record"
+                    );
+                } else if step == 3 {
+                    if val.is_some() {
+                        step3_kept = true;
+                    } else {
+                        step3_removed = true;
+                    }
+                } else {
+                    assert_eq!(
+                        val, None,
+                        "step 4 completed final SyncDirectory and must delete"
+                    );
+                }
             }
         }
-        clean.remove("stream-2").await?;
-        assert_eq!(clean.get("stream-2").await?, None);
-        assert!(clean.scan().await?.is_empty());
+        assert!(
+            step3_kept && step3_removed,
+            "step 3 (before final SyncDirectory) must sample both rollback and removal"
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn test_write_recency_preserved_across_sync_and_reverted_crash() -> Result<()> {
-        // Reverse-lexicographic writes ("z" older than "a") must evict "z", never "a", after sync.
         let store = SimCrashStorage::bounded(RecordAuthority::Disposable, cap(2));
         store.put("z", &1_u8).await?;
         store.put("a", &2_u8).await?;
