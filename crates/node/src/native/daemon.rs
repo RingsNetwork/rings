@@ -243,7 +243,7 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
     // with the other run-owned tasks below and its evidence is the backend's observer.
     let renewal = DelegationRenewalPaths::from_config(&c)?;
     let bootstrap_targets = BootstrapTargets::from_config(c.bootstrap, node.did())?;
-    let bootstrap = BootstrapSupervisor::over_processor(bootstrap_targets, node.clone());
+    let bootstrap = BootstrapSupervisor::over_node(bootstrap_targets, node.clone());
     let stop = StopSource::new();
     // Claim the application router onto `Swarm` before the listener starts, so no inbound
     // application data is discarded unclaimed.

@@ -2,7 +2,7 @@
 //! stands on, and a mailbox that receives through gateways.
 //!
 //! ```text
-//!   config.yaml ─▶ processor over the node's stores ─▶ application inbox, bootstrap, listener
+//!   config.yaml ─▶ Node over the node's stores ─▶ application router, bootstrap, listener
 //!                  (+ the mail descriptor's heartbeat, for a mailbox that receives mail)
 //! ```
 //!
@@ -19,22 +19,21 @@ use rings_node::native::bootstrap::BootstrapSupervisor;
 use rings_node::native::bootstrap::BootstrapTargets;
 use rings_node::native::config::Config;
 use rings_node::native::stores::NodeStores;
+use rings_node::node::Node;
+use rings_node::node::NodeBuilder;
+use rings_node::node::NodeConfig;
 use rings_node::prelude::rings_core::lifecycle::StopSource;
 use rings_node::prelude::rings_core::lifecycle::StopToken;
-use rings_node::processor::Processor;
-use rings_node::processor::ProcessorBuilder;
-use rings_node::processor::ProcessorConfig;
-use rings_node::provider::Provider;
 use thiserror::Error;
 use tokio::task::JoinSet;
 
-/// Maximum duration waited for embedded node tasks and processor shutdown to complete.
+/// Maximum duration waited for embedded node tasks and shutdown to complete.
 const NODE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why the node could not start or close cleanly.
 #[derive(Debug, Error)]
 pub enum NodeError {
-    /// The configuration, a store, or the processor failed.
+    /// The configuration, a store, or the node failed.
     #[error("rings node failed: {0}")]
     Node(#[from] rings_node::error::Error),
     /// Closing the node timed out.
@@ -42,13 +41,13 @@ pub enum NodeError {
     CloseTimeout,
 }
 
-/// A started node: its processor, and the tasks serving it until it is closed or dropped.
+/// A started embedded Rings node and the cooperative tasks serving it until closed or dropped.
 pub struct EmbeddedNode {
-    /// The processor.
-    pub processor: Arc<Processor>,
+    /// Canonical Rings [`Node`] kernel.
+    pub node: Arc<Node>,
     /// Cooperative cancellation source used to signal shutdown to node tasks.
     stop: StopSource,
-    /// The application inbox, the bootstrap supervisor and the listener.
+    /// The application router, bootstrap supervisor, and listener tasks.
     pub tasks: JoinSet<()>,
 }
 
@@ -58,7 +57,7 @@ impl EmbeddedNode {
         self.stop.token()
     }
 
-    /// Cooperatively stop the node's tasks and invoke [`Processor::close`] (`leave`,
+    /// Cooperatively stop the node's tasks and invoke [`Node::close`] (`leave`,
     /// relay-carrier handoff, `swarm.close`, and measurement flush).
     pub async fn close(mut self) -> Result<(), NodeError> {
         self.stop.request_stop();
@@ -71,7 +70,7 @@ impl EmbeddedNode {
             self.tasks.abort_all();
             while self.tasks.join_next().await.is_some() {}
         }
-        tokio::time::timeout(NODE_CLEANUP_TIMEOUT, self.processor.close())
+        tokio::time::timeout(NODE_CLEANUP_TIMEOUT, self.node.close())
             .await
             .map_err(|_| NodeError::CloseTimeout)??;
         Ok(())
@@ -108,9 +107,9 @@ pub async fn start(
     receive_mail: Option<MailOffer>,
 ) -> Result<EmbeddedNode, NodeError> {
     let config = Config::read_fs(config)?;
-    let processor_config = ProcessorConfig::try_from(config.clone())?;
+    let node_config = NodeConfig::try_from(config.clone())?;
     let stores = NodeStores::open(&config.data_storage, &config.measure_storage).await?;
-    let builder = ProcessorBuilder::from_config(&processor_config)?
+    let builder = NodeBuilder::from_config(&node_config)?
         .storage(stores.data)
         .relay_storage(stores.relay)
         .removal_storage(stores.removals)
@@ -121,12 +120,12 @@ pub async fn start(
         Some(offer) => builder.receive_mail(offer),
         None => builder,
     };
-    let processor = Arc::new(builder.build()?);
-    let provider = Provider::from_processor(Arc::clone(&processor));
-    let targets = BootstrapTargets::from_config(config.bootstrap, processor.did())?;
-    let bootstrap = BootstrapSupervisor::over_processor(targets, Arc::clone(&processor));
+    let node = Arc::new(builder.build()?);
+    node.install_relay_onion_runtime()?;
+    let targets = BootstrapTargets::from_config(config.bootstrap, node.did())?;
+    let bootstrap = BootstrapSupervisor::over_node(targets, Arc::clone(&node));
     let stop = StopSource::new();
-    let application = provider.application_service(
+    let application = node.application_service(
         bootstrap.as_ref().map(BootstrapSupervisor::observer),
         stop.token(),
     )?;
@@ -135,17 +134,12 @@ pub async fn start(
     if let Some(supervisor) = bootstrap {
         tasks.spawn(supervisor.run(stop.token()));
     }
+    let listener_node = Arc::clone(&node);
     let listener_stop = stop.token();
     tasks.spawn(async move {
-        if let Err(error) = provider.listen_with(listener_stop).await {
-            tracing::error!("rings node stopped: {error}");
-        }
+        listener_node.listen_with(listener_stop).await;
     });
-    Ok(EmbeddedNode {
-        processor,
-        stop,
-        tasks,
-    })
+    Ok(EmbeddedNode { node, stop, tasks })
 }
 
 #[cfg(test)]
@@ -156,7 +150,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn embedded_node_close_shuts_down_processor_network() {
+    async fn embedded_node_close_shuts_down_node_network() {
         let dir = tempfile::tempdir().expect("tempdir");
         let delegatee_key =
             DelegateeKey::new_with_seckey(&SecretKey::random()).expect("delegatee key");
@@ -170,13 +164,13 @@ mod tests {
         cfg.write_fs(cfg_path.to_str().expect("utf8 path"))
             .expect("write config");
 
-        let node = start(&cfg_path, None).await.expect("start embedded node");
-        let processor = Arc::clone(&node.processor);
-        node.close().await.expect("close embedded node");
+        let embedded = start(&cfg_path, None).await.expect("start embedded node");
+        let node = Arc::clone(&embedded.node);
+        embedded.close().await.expect("close embedded node");
 
         let peer = SecretKey::random().address().into();
         assert!(matches!(
-            processor.swarm.create_offer(peer).await,
+            node.swarm.create_offer(peer).await,
             Err(rings_node::prelude::rings_core::error::Error::SwarmClosed)
         ));
     }

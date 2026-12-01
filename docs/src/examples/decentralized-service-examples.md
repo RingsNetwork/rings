@@ -6,7 +6,7 @@ bindings:
 
 ## 1. Minimal native node & extension protocol (`examples/native`)
 
-Registers the `example` namespace (`Example` / `ExampleShell`) on a `Provider`, joins a running
+Registers the `example` namespace (`Example` / `ExampleShell`) on a `Node`, joins a running
 seed daemon via HTTP (`connectPeerViaHttp`), and exchanges namespaced messages and E2E streams:
 
 ```sh

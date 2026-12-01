@@ -186,8 +186,9 @@ link, and is judged as self-contained.
 ## Canonical wire framing and signing domains
 
 Every wire frame opens with the 9-byte header `"RINGS\0" ‖ u16_be(WIRE_VERSION = 7) ‖ FrameKind`,
-where `FrameKind` is `0` (`Payload`), `1` (`LinkControl`), or `2` (`CompressedPayload`, for
-eligible DHT control/storage frames). Unversioned legacy `RINGS-PAYLOAD` and `RINGS-LINK` headers
+where `FrameKind` is `0` (`Payload`), `1` (`LinkControl`), `2` (`CompressedPayload`, for eligible
+DHT control/storage frames), or `3` (`Fragment`, sub-signature link fragments). Unversioned legacy
+`RINGS-PAYLOAD` and `RINGS-LINK` headers
 are rejected as `BeforeVersioning` before deserialization (see
 [Wire Protocol & LZ4 Compression](wire-protocol.md)). `Known` link-control frames carry the
 remaining duration of a lease (`remaining_ms`) relative to the receiver's clock so lease

@@ -78,14 +78,14 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mail = MailGateway::new(Arc::clone(&node.processor));
+    let mail = MailGateway::new(Arc::clone(&node.node));
     let gateway = Arc::new(Gateway::new(Arc::new(mail)));
     let starttls = if tls.is_some() {
         "with STARTTLS"
     } else {
         "without TLS"
     };
-    println!("node:     {}", node.processor.did());
+    println!("node:     {}", node.node.did());
     println!("gateway:  {} as {}, {starttls}", args.smtp, args.host);
     let exit = {
         let service = gateway.smtp_service(args.host, tls).serve(listener);

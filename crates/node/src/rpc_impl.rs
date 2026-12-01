@@ -1,7 +1,4 @@
-//! RPC handler for both feature=browser and feature=node.
-//! We support handling the RPC request in either native or browser environment by `InternalRpcHandler` and `ExternalRpcHandler` from rings_rpc crate.
-//! For the native environment, we use jsonrpc_core to handle requests.
-//! For the browser environment, we use `InternalRpcHandler` to process the requests.
+//! Canonical [`HandleRpc`] projection over [`Node`] for native JSON-RPC and browser WASM.
 
 use std::num::NonZeroUsize;
 use std::str::FromStr;
@@ -22,10 +19,10 @@ use rings_rpc::protos::rings_node_handler::HandleRpc;
 
 use crate::error::Error as ServerError;
 use crate::extension::protocols::e2e;
+use crate::node::HandshakeFailure;
+use crate::node::HandshakePeer;
+use crate::node::Node;
 use crate::processor::handshake::decode_handshake_payload;
-use crate::processor::HandshakeFailure;
-use crate::processor::HandshakePeer;
-use crate::processor::Processor;
 use crate::remote_endpoint::RemoteRpcEndpoint;
 use crate::seed::validate_seed_peers;
 use crate::seed::Seed;
@@ -35,13 +32,21 @@ const DEFAULT_PEER_MEASUREMENT_PAGE_SIZE: u32 = 100;
 /// Maximum page size accepted by `listPeerMeasurements`.
 const MAX_PEER_MEASUREMENT_PAGE_SIZE: u32 = 1_000;
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<ConnectPeerViaHttpRequest, ConnectPeerViaHttpResponse> for Processor {
-    async fn handle_rpc(
-        &self,
-        req: ConnectPeerViaHttpRequest,
-    ) -> Result<ConnectPeerViaHttpResponse> {
+/// Implements [`HandleRpc`] on [`Node`] with target-appropriate `Send` bounds.
+macro_rules! impl_node_rpc {
+    ($(($req:ty => $resp:ty) ($self:ident, $arg:pat_param) $body:block)+) => {
+        $(
+            #[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
+            #[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
+            impl HandleRpc<$req, $resp> for Node {
+                async fn handle_rpc(&$self, $arg: $req) -> Result<$resp> $body
+            }
+        )+
+    };
+}
+
+impl_node_rpc! {
+    (ConnectPeerViaHttpRequest => ConnectPeerViaHttpResponse) (self, req) {
         let ConnectPeerViaHttpRequest { url, api_token } = req;
         let endpoint = RemoteRpcEndpoint::parse(url.as_str())?;
         let attempt = self
@@ -52,22 +57,14 @@ impl HandleRpc<ConnectPeerViaHttpRequest, ConnectPeerViaHttpResponse> for Proces
             did: attempt.peer().to_string(),
         })
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<ConnectWithDidRequest, ConnectWithDidResponse> for Processor {
-    async fn handle_rpc(&self, req: ConnectWithDidRequest) -> Result<ConnectWithDidResponse> {
+    (ConnectWithDidRequest => ConnectWithDidResponse) (self, req) {
         let did = s2d(&req.did)?;
-        self.connect_with_did(did).await.map_err(Error::from)?;
+        self.connect_with_did(did).await?;
         Ok(ConnectWithDidResponse {})
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<ConnectWithSeedRequest, ConnectWithSeedResponse> for Processor {
-    async fn handle_rpc(&self, req: ConnectWithSeedRequest) -> Result<ConnectWithSeedResponse> {
+    (ConnectWithSeedRequest => ConnectWithSeedResponse) (self, req) {
         let seed = Seed::from(req);
 
         // The document is validated as a set before any entry is dialed: an invalid or
@@ -98,53 +95,32 @@ impl HandleRpc<ConnectWithSeedRequest, ConnectWithSeedResponse> for Processor {
         join_all(tasks).await.into_iter().collect::<Result<()>>()?;
         Ok(ConnectWithSeedResponse {})
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<ListPeersRequest, ListPeersResponse> for Processor {
-    async fn handle_rpc(&self, _req: ListPeersRequest) -> Result<ListPeersResponse> {
-        let peers = self
-            .swarm
-            .peers()
-            .into_iter()
-            .map(|peer| peer.into())
-            .collect();
+    (ListPeersRequest => ListPeersResponse) (self, _req) {
+        let peers = self.swarm.peers().into_iter().map(Into::into).collect();
         Ok(ListPeersResponse { peers })
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<CreateOfferRequest, CreateOfferResponse> for Processor {
-    async fn handle_rpc(&self, req: CreateOfferRequest) -> Result<CreateOfferResponse> {
+    (CreateOfferRequest => CreateOfferResponse) (self, req) {
         let did = s2d(&req.did)?;
         let offer_payload = self
             .swarm
             .create_offer(did)
             .await
-            .map_err(ServerError::CreateOffer)
-            .map_err(Error::from)?;
-
+            .map_err(ServerError::CreateOffer)?;
         let encoded = offer_payload
             .encode()
             .map_err(|_| ServerError::EncodeError)?;
-
         Ok(CreateOfferResponse {
             offer: encoded.to_string(),
         })
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<AnswerOfferRequest, AnswerOfferResponse> for Processor {
-    async fn handle_rpc(&self, req: AnswerOfferRequest) -> Result<AnswerOfferResponse> {
+    (AnswerOfferRequest => AnswerOfferResponse) (self, req) {
         if req.offer.is_empty() {
             return Err(Error::invalid_params("Offer is empty"));
         }
-        let encoded: Encoded = <Encoded as From<String>>::from(req.offer);
-
+        let encoded = Encoded::from(req.offer);
         let offer_payload = decode_handshake_payload(&encoded)?;
 
         // The reply is the answer: the caller's offer, carried out of band, prevails over this
@@ -154,30 +130,23 @@ impl HandleRpc<AnswerOfferRequest, AnswerOfferResponse> for Processor {
             .swarm
             .answer_offer(offer_payload)
             .await
-            .map_err(ServerError::AnswerOffer)
-            .map_err(Error::from)?
+            .map_err(ServerError::AnswerOffer)?
             .into_inner();
 
         tracing::debug!("connect_peer_via_ice response: {:?}", answer_payload);
         let encoded = answer_payload
             .encode()
             .map_err(|_| ServerError::EncodeError)?;
-
         Ok(AnswerOfferResponse {
             answer: encoded.to_string(),
         })
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<AcceptAnswerRequest, AcceptAnswerResponse> for Processor {
-    async fn handle_rpc(&self, req: AcceptAnswerRequest) -> Result<AcceptAnswerResponse> {
+    (AcceptAnswerRequest => AcceptAnswerResponse) (self, req) {
         if req.answer.is_empty() {
             return Err(Error::invalid_params("Answer is empty"));
         }
         let encoded = Encoded::from(req.answer);
-
         let answer_payload = decode_handshake_payload(&encoded)?;
         answer_payload.transaction.signer();
 
@@ -185,28 +154,16 @@ impl HandleRpc<AcceptAnswerRequest, AcceptAnswerResponse> for Processor {
             .accept_answer(answer_payload)
             .await
             .map_err(ServerError::AcceptAnswer)?;
-
         Ok(AcceptAnswerResponse {})
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<DisconnectRequest, DisconnectResponse> for Processor {
-    async fn handle_rpc(&self, req: DisconnectRequest) -> Result<DisconnectResponse> {
+    (DisconnectRequest => DisconnectResponse) (self, req) {
         let did = s2d(&req.did)?;
         self.disconnect(did).await?;
         Ok(DisconnectResponse {})
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<SendBackendMessageRequest, SendBackendMessageResponse> for Processor {
-    async fn handle_rpc(
-        &self,
-        req: SendBackendMessageRequest,
-    ) -> Result<SendBackendMessageResponse> {
+    (SendBackendMessageRequest => SendBackendMessageResponse) (self, req) {
         let destination = s2d(&req.destination_did)?;
         let payload = base64::decode(req.data.as_str())
             .map_err(|e| Error::invalid_params(format!("data is not valid base64: {e:?}")))?;
@@ -214,24 +171,16 @@ impl HandleRpc<SendBackendMessageRequest, SendBackendMessageResponse> for Proces
             .await?;
         Ok(SendBackendMessageResponse {})
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<SendE2eHandshakeRequest, SendE2eHandshakeResponse> for Processor {
-    async fn handle_rpc(&self, req: SendE2eHandshakeRequest) -> Result<SendE2eHandshakeResponse> {
+    (SendE2eHandshakeRequest => SendE2eHandshakeResponse) (self, req) {
         let destination = s2d(&req.destination_did)?;
         let tx_id = self.send_e2e_handshake(destination).await?;
         Ok(SendE2eHandshakeResponse {
             tx_id: tx_id.to_string(),
         })
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<SendE2eMessageRequest, SendE2eMessageResponse> for Processor {
-    async fn handle_rpc(&self, req: SendE2eMessageRequest) -> Result<SendE2eMessageResponse> {
+    (SendE2eMessageRequest => SendE2eMessageResponse) (self, req) {
         let destination = s2d(&req.destination_did)?;
         let recipient_public_key = s2pk(&req.recipient_public_key)?;
         let payload = base64::decode(req.data.as_str())
@@ -249,116 +198,74 @@ impl HandleRpc<SendE2eMessageRequest, SendE2eMessageResponse> for Processor {
             stream_id: stream_id.to_string(),
         })
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<PublishMessageToTopicRequest, PublishMessageToTopicResponse> for Processor {
-    async fn handle_rpc(
-        &self,
-        req: PublishMessageToTopicRequest,
-    ) -> Result<PublishMessageToTopicResponse> {
+    (PublishMessageToTopicRequest => PublishMessageToTopicResponse) (self, req) {
         self.append_text_element(&req.topic, req.data).await?;
         Ok(PublishMessageToTopicResponse {})
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<FetchTopicMessagesRequest, FetchTopicMessagesResponse> for Processor {
-    async fn handle_rpc(
-        &self,
-        req: FetchTopicMessagesRequest,
-    ) -> Result<FetchTopicMessagesResponse> {
+    (FetchTopicMessagesRequest => FetchTopicMessagesResponse) (self, req) {
         let skip = usize::try_from(req.skip).map_err(|_| {
             Error::invalid_params("skip must be a non-negative integer within platform bounds")
         })?;
         let data = self.fetch_text_elements(&req.topic, skip).await?;
         Ok(FetchTopicMessagesResponse { data })
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<RegisterServiceRequest, RegisterServiceResponse> for Processor {
-    async fn handle_rpc(&self, req: RegisterServiceRequest) -> Result<RegisterServiceResponse> {
+    (RegisterServiceRequest => RegisterServiceResponse) (self, req) {
         self.register_service(&req.name).await?;
         Ok(RegisterServiceResponse {})
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<LookupServiceRequest, LookupServiceResponse> for Processor {
-    async fn handle_rpc(&self, req: LookupServiceRequest) -> Result<LookupServiceResponse> {
+    (LookupServiceRequest => LookupServiceResponse) (self, req) {
         let dids = self.fetch_text_elements(&req.name, 0).await?;
         Ok(LookupServiceResponse { dids })
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<LookupOnlineNodesRequest, LookupOnlineNodesResponse> for Processor {
-    async fn handle_rpc(&self, req: LookupOnlineNodesRequest) -> Result<LookupOnlineNodesResponse> {
-        let nodes = self
-            .lookup_online_nodes(req.include_expired)
-            .await
-            .map_err(Error::from)?;
+    (LookupOnlineNodesRequest => LookupOnlineNodesResponse) (self, req) {
+        let nodes = self.lookup_online_nodes(req.include_expired).await?;
         Ok(LookupOnlineNodesResponse {
             nodes: crate::rpc_dto::online_node_descriptor_infos(nodes)?,
         })
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<LookupOnionExitsRequest, LookupOnionExitsResponse> for Processor {
-    async fn handle_rpc(&self, req: LookupOnionExitsRequest) -> Result<LookupOnionExitsResponse> {
+    (LookupOnionExitsRequest => LookupOnionExitsResponse) (self, req) {
         let exits = self
             .lookup_onion_exits(&req.service, req.include_expired)
-            .await
-            .map_err(Error::from)?;
+            .await?;
         Ok(LookupOnionExitsResponse {
             exits: crate::rpc_dto::onion_exit_descriptor_infos(exits)?,
         })
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<NodeInfoRequest, NodeInfoResponse> for Processor {
-    async fn handle_rpc(&self, _req: NodeInfoRequest) -> Result<NodeInfoResponse> {
+    (NodeInfoRequest => NodeInfoResponse) (self, _req) {
         self.get_node_info()
             .await
             .map_err(|_| Error::new(ErrorCode::InternalError))
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<PeerMeasurementRequest, PeerMeasurementResponse> for Processor {
-    async fn handle_rpc(&self, req: PeerMeasurementRequest) -> Result<PeerMeasurementResponse> {
+    (PeerMeasurementRequest => PeerMeasurementResponse) (self, req) {
         let did = s2d(&req.did)?;
         Ok(PeerMeasurementResponse {
             measurement: crate::rpc_dto::optional_peer_measurement_info(
                 self.peer_measurement(did).await,
-            )?,
+            ),
         })
     }
-}
 
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<ListPeerMeasurementsRequest, ListPeerMeasurementsResponse> for Processor {
-    async fn handle_rpc(
-        &self,
-        req: ListPeerMeasurementsRequest,
-    ) -> Result<ListPeerMeasurementsResponse> {
+    (ListPeerMeasurementsRequest => ListPeerMeasurementsResponse) (self, req) {
         let (after, limit) = peer_measurement_page_request(&req)?;
         let page = self.peer_measurements_page(after, limit).await;
         Ok(ListPeerMeasurementsResponse {
-            measurements: crate::rpc_dto::peer_measurement_infos(page.measurements)?,
+            measurements: crate::rpc_dto::peer_measurement_infos(page.measurements),
             next_cursor: page.next_cursor.map(|did| did.to_string()),
+        })
+    }
+
+    (NodeDidRequest => NodeDidResponse) (self, _req) {
+        Ok(NodeDidResponse {
+            did: self.did().to_string(),
+            wire_version: Some(WIRE_VERSION),
         })
     }
 }
@@ -379,18 +286,6 @@ fn peer_measurement_page_request(
         })?;
     let after = request.cursor.as_deref().map(s2d).transpose()?;
     Ok((after, limit))
-}
-
-#[cfg_attr(all(feature = "browser", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "browser", target_family = "wasm")), async_trait)]
-impl HandleRpc<NodeDidRequest, NodeDidResponse> for Processor {
-    async fn handle_rpc(&self, _req: NodeDidRequest) -> Result<NodeDidResponse> {
-        let did = self.did();
-        Ok(NodeDidResponse {
-            did: did.to_string(),
-            wire_version: Some(WIRE_VERSION),
-        })
-    }
 }
 
 /// Get did from string or return InvalidParam Error

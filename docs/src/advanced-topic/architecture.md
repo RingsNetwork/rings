@@ -18,9 +18,9 @@ Peer connectivity is decoupled from `rings-core` behind `TransportInterface`,
 `network: { kind, params }` in `config.yaml`). The default backend uses WebRTC (`webrtc = 0.17.3`
 on native, `RTCPeerConnection` in browsers) with STUN, UDP/TCP TURN (the built-in `turn_tcp` TURN-over-TCP/TLS bridge over TCP/TLS
 for UDP-blocked networks), and a generalized `0`–`8` step binary `HandshakeStep` exchange. Every
-link multiplexes four ordered, credit-flow-controlled channels, and wire frames use Postcard
+link multiplexes three ordered, credit-flow-controlled lanes (`DhtControl`, `Storage`, `Application`), and wire frames use Postcard
 (`rings-codec`, `WIRE_VERSION = 7`) with bounded static-dictionary LZ4 compression for DHT control
-and storage payloads. See [Transport Abstraction](transport.md) and
+and storage payloads plus sub-signature link fragmentation. See [Transport Abstraction](transport.md) and
 [Wire Protocol & LZ4 Compression](wire-protocol.md).
 
 #### Network Layer
@@ -33,9 +33,9 @@ chain-replicated relay inboxes, and destination-scoped transaction replay protec
 #### Privacy Layer
 
 The network layer serves as the authenticated communication layer: it routes by DID using signed
-envelopes verified hop-by-hop and end-to-end, and once two peers exchange account public keys
-through the E2E handshake, it encrypts application payloads end-to-end (ECC ElGamal) to the
-destination DID.
+envelopes verified hop-by-hop and end-to-end, and the built-in `"e2e"` extension encrypts
+application streams end-to-end with session-keyed ECIES (secp256k1 ECDH + HKDF-SHA256 +
+ChaCha20-Poly1305) to the recipient's delegatee session public key.
 
 Circuit-level metadata privacy is provided by the dedicated privacy layer (`crates/node/src/onion`
 and `crates/aez`)—guard-closed Sphinx/AEZ v5 loops over direct edges, dormant-by-default outbound
@@ -58,11 +58,12 @@ the node.
 
 #### Application Extension Layer
 
-Upper-layer protocols are registered on a `Provider` as pure state machines (`Protocol::step`)
-paired with namespace-isolated effect interpreters (`Interpret`). Inbound custom envelopes are
-authenticated and replay-checked by `rings-core`, dispatched to their registered namespace, stepped
-synchronously to produce `Effect` values, and interpreted over a namespace-scoped `Scope` capability
-(overlay `send` and bounded self-feedback) with no cross-namespace state access.
+Upper-layer protocols are registered on `Node` (projected to Browser WASM and C FFI via `Provider`)
+as pure state machines (`Protocol::step`) paired with namespace-isolated effect interpreters
+(`Interpret`). Inbound `AppMessage` frames are authenticated and replay-checked by `rings-core`,
+routed directly to their registered namespace queue, stepped synchronously to produce `Effect`
+values, and interpreted over a namespace-scoped `Scope` capability (overlay `send` and bounded
+self-feedback) with no cross-namespace state access.
 
 ## Workspace Crate Map
 
@@ -72,14 +73,14 @@ The repository workspace contains 18 crates (16 published to crates.io plus 2 in
 |---|---|---|
 | `crates/aez` | `rings-aez` | AEZ v5 wide-block cipher for fixed-width onion cell layers |
 | `crates/codec` | `rings-codec` | Canonical Postcard wire codec with trailing-byte rejection |
-| `crates/core` | `rings-core` | Chord DHT, CRDT storage, delegation, replay/quotas, E2E, swarm |
+| `crates/core` | `rings-core` | Chord DHT, CRDT storage, delegation, replay/quotas, swarm |
 | `crates/derive` | `rings-derive` | Procedural macros (`#[wasm_export]`, `wasm` feature) |
 | `crates/dns-relay` | `rings-dns-relay` | Authoritative `<did>.<zone>` DNS server + IPv6 TCP ingress relay |
 | `crates/gateway` | `rings-gateway` | Selective IPv4/TCP TUN gateway (`smoltcp`) + `gateway-config-unix` helper |
 | `crates/logo` | `rings-logo` | Internal SVG/PNG branding asset generator (`publish = false`) |
 | `crates/measure` | `rings-measure` | Pure local aMule credit, reliability windows, provisional evidence store |
 | `crates/network-policy` | `rings-network-policy` | Shared public-IP / public-host egress predicates (SSRF defense) |
-| `crates/node` | `rings-node` | Full node daemon, `rings` CLI, onion stack, mail, C FFI, Browser WASM `Provider` |
+| `crates/node` | `rings-node` | Canonical `Node` kernel, `rings` CLI, onion stack, mail, C FFI, Browser WASM `Provider` |
 | `crates/rpc` | `rings-rpc` | JSON-RPC 2.0 `Method` catalog, authorization classes, DTOs, HTTP client |
 | `crates/runtime` | `rings-runtime` | Native (`tokio`) and browser WASM async executor & timer contracts |
 | `crates/test-support` | `rings-test-support` | Internal deterministic test utilities (`publish = false`) |

@@ -297,7 +297,7 @@ fn peer_measurement_counters_info(evidence: PeerQualityEvidence) -> PeerMeasurem
 }
 
 /// Converts a [`PeerMeasurement`] into its RPC DTO [`PeerMeasurementInfo`].
-pub(crate) fn peer_measurement_info(measurement: PeerMeasurement) -> Result<PeerMeasurementInfo> {
+pub(crate) fn peer_measurement_info(measurement: PeerMeasurement) -> PeerMeasurementInfo {
     // RPC message fields retain protobuf presence; each retained peer has credit.
     let credit = measurement.credit;
     let credit = Some(PeerCreditInfo {
@@ -311,25 +311,25 @@ pub(crate) fn peer_measurement_info(measurement: PeerMeasurement) -> Result<Peer
         rings_core::measure::PeerQuality::Unknown => PeerReliabilityInfo::Unknown,
         rings_core::measure::PeerQuality::Degraded => PeerReliabilityInfo::Degraded,
     };
-    Ok(PeerMeasurementInfo {
+    PeerMeasurementInfo {
         did: measurement.did.to_string(),
         counters: peer_measurement_counters_info(measurement.evidence),
         credit,
         reliability,
-    })
+    }
 }
 
 /// Converts an optional [`PeerMeasurement`] into an optional RPC DTO.
 pub(crate) fn optional_peer_measurement_info(
     measurement: Option<PeerMeasurement>,
-) -> Result<Option<PeerMeasurementInfo>> {
-    measurement.map(peer_measurement_info).transpose()
+) -> Option<PeerMeasurementInfo> {
+    measurement.map(peer_measurement_info)
 }
 
 /// Converts a sequence of [`PeerMeasurement`] values into RPC DTOs.
 pub(crate) fn peer_measurement_infos(
     measurements: impl IntoIterator<Item = PeerMeasurement>,
-) -> Result<Vec<PeerMeasurementInfo>> {
+) -> Vec<PeerMeasurementInfo> {
     measurements
         .into_iter()
         .map(peer_measurement_info)

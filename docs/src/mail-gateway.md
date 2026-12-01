@@ -42,8 +42,9 @@ In Rust, a node opts in through its builder:
 
 ```rust
 use rings_node::mail::registration::MailOffer;
+use rings_node::node::NodeBuilder;
 
-let processor = ProcessorBuilder::from_config(&config)?
+let node = NodeBuilder::from_config(&config)?
     // ... stores ...
     .receive_mail(MailOffer::default()) // a heartbeat every 30 s, live for 90 s
     .build()?;
@@ -180,7 +181,7 @@ for (const { id, message, filed_at_ms } of messages) {
 }
 ```
 
-`config` is the existing `ProcessorConfig`; neither its shape nor the existing constructors
+`config` is the existing `NodeConfig` (`ProcessorConfig` in JS); neither its shape nor the existing constructors
 changes. `new BrowserMailOptions()` uses a 30-second heartbeat and a 90-second descriptor TTL.
 For another schedule, pass heartbeat and TTL in milliseconds, for example
 `new BrowserMailOptions(15000, 60000)`. Each supplied schedule is checked by `MailOffer::new`.

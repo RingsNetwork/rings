@@ -174,7 +174,7 @@ rings service lookup <name>
 `register` performs a low-level 10-minute topic write advertising this node as a provider of
 `name` in the DHT (`lookup` returns the listed DIDs); production daemons automate continuous,
 zero-tombstone lease renewal via the declarative `services:` section in `config.yaml` or
-`ProcessorBuilder::register_task`. [Decentralized services](features/decentralized-services.md)
+`NodeBuilder::register_task`. [Decentralized services](features/decentralized-services.md)
 describes the model.
 
 ## Registries and onion circuits

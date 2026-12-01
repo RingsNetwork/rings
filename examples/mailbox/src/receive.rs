@@ -18,9 +18,9 @@ use rings_node::mail::recipient::MailInbox;
 use rings_node::mail::recipient::Recipient;
 use rings_node::mail::recipient::RecipientError;
 use rings_node::mail::recipient::DEFAULT_MAIL_POLL_INTERVAL;
+use rings_node::node::Node;
 use rings_node::prelude::rings_core::storage::file::FileStorage;
 use rings_node::prelude::rings_core::storage::RecordAuthority;
-use rings_node::processor::Processor;
 
 use crate::store::Store;
 use crate::store::StoreError;
@@ -45,10 +45,10 @@ impl MailInbox for StoreInbox {
     }
 }
 
-/// The recipient filing `processor`'s mail in `store`, its records under `records`: kept
-/// across restarts and never evicted, so a restart neither opens nor files a mail twice.
+/// The recipient filing `node`'s mail in `store`, its records under `records`: kept across
+/// restarts and never evicted, so a restart neither opens nor files a mail twice.
 pub async fn recipient(
-    processor: Arc<Processor>,
+    node: Arc<Node>,
     store: Arc<Store>,
     records: &Path,
 ) -> Result<Recipient<StoreInbox, FileStorage>, RecipientError<StoreError>> {
@@ -59,10 +59,5 @@ pub async fn recipient(
     )
     .await
     .map_err(RecipientError::Records)?;
-    Recipient::start(
-        processor,
-        StoreInbox(store),
-        records,
-        DEFAULT_MAIL_POLL_INTERVAL,
-    )
+    Recipient::start(node, StoreInbox(store), records, DEFAULT_MAIL_POLL_INTERVAL)
 }

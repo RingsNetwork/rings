@@ -208,16 +208,16 @@ waiting) at its own pace, and no inbound lane ever waits for it to read:
   released only after the application takes the message (leaving at most a single-record-write
   duplicate window deduplicated by `tx_id`, with zero silent mail loss).
 
-In `rings-node`, `Provider::set_backend` attaches a direct `ApplicationRouter` onto core's
+In `rings-node`, `Node::set_backend` attaches a direct `ApplicationRouter` onto core's
 `ApplicationOutlet`, routing each registered namespace (`AppMessage`) directly into its own
 `SharedPeerFactQueue` (bounded by 256 messages and 16 MiB of payload bytes; an empty queue admits
 any one message) without an intermediate 64 MiB staging queue or pump task, so one slow protocol
 holds back neither another namespace nor peer facts. A namespaced message that names no registered namespace, finds its queue full or its
 namespace unserved is dropped, counted by reason
-(`Provider::dispatch_drop_counters`, [local RPC `dispatchDropCounters`](../jsonrpc.md#provider-local-rpc-methods)), and rate-limited at `warn` to power-of-two milestones (`debug` between milestones, `#1314`) so chatty peers never flood operator logs. Protocols are registered
+(`Node::dispatch_drop_counters`, [local RPC `dispatchDropCounters`](../jsonrpc.md#provider-local-rpc-methods)), and rate-limited at `warn` to power-of-two milestones (`debug` between milestones, `#1314`) so chatty peers never flood operator logs. Protocols are registered
 before the inbox is claimed: from the claim on, a message of a namespace not yet registered
 is dropped. Built-in session-keyed E2E (`"e2e"`) runs on its own registered namespace queue and
-buffers up to 4096 events for host draining (`Provider::take_e2e_events`, [local RPC `takeE2eEvents`](../jsonrpc.md#provider-local-rpc-methods) reports `dropped`).
+buffers up to 4096 events for host draining (`Node::take_e2e_events`, [local RPC `takeE2eEvents`](../jsonrpc.md#provider-local-rpc-methods) reports `dropped`).
 
 Outbound senders waiting for lane credit park quietly on the lane's credit waker, while inbound
 arrivals that saturate the mailbox budget log `inbound backpressure` at `warn` with the peer and lane.

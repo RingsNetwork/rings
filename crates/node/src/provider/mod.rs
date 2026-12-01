@@ -180,13 +180,13 @@ impl Provider {
         Self::new_provider_with_storage_and_mail_internal(config, stores, None).await
     }
 
-    /// Build a [`Node`] over `stores` (with optional `mail_offer`) and wrap it in a [`Provider`].
+    /// Build a [`Node`] over `stores` (with optional `mail_offer`).
     #[allow(dead_code)]
-    async fn new_provider_with_storage_and_mail_internal(
+    pub(crate) async fn build_node_with_stores(
         config: NodeConfig,
         stores: ProviderStores,
         mail_offer: Option<MailOffer>,
-    ) -> Result<Provider> {
+    ) -> Result<Arc<Node>> {
         let ProviderStores {
             entry: entry_storage,
             relay: relay_storage,
@@ -226,7 +226,19 @@ impl Provider {
             None => builder,
         };
 
-        Ok(Self::from_node(Arc::new(builder.build()?)))
+        Ok(Arc::new(builder.build()?))
+    }
+
+    /// Build a [`Node`] over `stores` (with optional `mail_offer`) and wrap it in a [`Provider`].
+    #[allow(dead_code)]
+    async fn new_provider_with_storage_and_mail_internal(
+        config: NodeConfig,
+        stores: ProviderStores,
+        mail_offer: Option<MailOffer>,
+    ) -> Result<Provider> {
+        Ok(Self::from_node(
+            Self::build_node_with_stores(config, stores, mail_offer).await?,
+        ))
     }
 
     /// Create a [`Provider`] by minting a session key via `signer` over `stores`.
