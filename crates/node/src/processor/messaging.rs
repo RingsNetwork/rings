@@ -96,6 +96,53 @@ impl Processor {
         self.send_direct_app(destination, proto, payload).await
     }
 
+    /// Synchronously admit a typed [`ProtocolId`] application payload send to `destination` over
+    /// the P2P overlay without `.await`ing network I/O (`#1231`, `#1375`).
+    pub fn try_send_app(&self, destination: Did, proto: ProtocolId, payload: Bytes) -> Result<()> {
+        self.swarm
+            .try_send_app(AppMessage::new(proto, payload), destination)
+            .map_err(Error::SendMessage)
+    }
+
+    /// Synchronously admit a typed [`ProtocolId`] application payload send directly to an already
+    /// connected peer `destination`.
+    pub fn try_send_direct_app(
+        &self,
+        destination: Did,
+        proto: ProtocolId,
+        payload: Bytes,
+    ) -> Result<()> {
+        self.swarm
+            .try_send_direct_app(AppMessage::new(proto, payload), destination)
+            .map_err(Error::SendMessage)
+    }
+
+    /// Synchronously admit a namespaced application payload send to `destination` over the P2P
+    /// overlay.
+    pub fn try_send_app_namespace(
+        &self,
+        destination: Did,
+        namespace: &str,
+        payload: Bytes,
+    ) -> Result<()> {
+        let proto = ProtocolId::from_namespace(namespace)
+            .map_err(|err| Error::ExtensionError(err.to_string()))?;
+        self.try_send_app(destination, proto, payload)
+    }
+
+    /// Synchronously admit a namespaced application payload send directly to an already connected
+    /// peer `destination`.
+    pub fn try_send_direct_app_namespace(
+        &self,
+        destination: Did,
+        namespace: &str,
+        payload: Bytes,
+    ) -> Result<()> {
+        let proto = ProtocolId::from_namespace(namespace)
+            .map_err(|err| Error::ExtensionError(err.to_string()))?;
+        self.try_send_direct_app(destination, proto, payload)
+    }
+
     /// Send an E2E handshake request advertising this node's active session public key to
     /// `destination`.
     pub async fn send_e2e_handshake(&self, destination: Did) -> Result<uuid::Uuid> {

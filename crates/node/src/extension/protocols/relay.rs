@@ -62,11 +62,6 @@ use crate::extension::transport::SessionKey;
 use crate::extension::transport::TransportKind;
 use crate::peer_quota::PeerQuota;
 
-mod control_outbox;
-use self::control_outbox::ControlOutbox;
-#[cfg(test)]
-pub(crate) use self::control_outbox::ControlSendTestHook;
-
 /// Namespace for the TCP relay.
 pub const TCP: &str = "tcp";
 /// Namespace for the UDP relay.
@@ -575,28 +570,12 @@ pub(crate) fn close_frame(
 pub(crate) struct NativeRelay {
     /// Shared OS-socket relay session engine.
     engine: Arc<crate::extension::transport::engine::TransportSessions>,
-    /// Bounded off-gate outbox for terminal control frames.
-    control_outbox: ControlOutbox,
 }
 
 impl NativeRelay {
     /// Build over a shared engine.
     pub(crate) fn new(engine: Arc<crate::extension::transport::engine::TransportSessions>) -> Self {
-        Self {
-            engine,
-            control_outbox: ControlOutbox::default(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_with_control_send_test_hook(
-        engine: Arc<crate::extension::transport::engine::TransportSessions>,
-        hook: Arc<ControlSendTestHook>,
-    ) -> Self {
-        Self {
-            engine,
-            control_outbox: ControlOutbox::with_test_hook(hook),
-        }
+        Self { engine }
     }
 }
 
@@ -642,11 +621,7 @@ impl Interpret for NativeRelay {
                 session,
                 from_opener,
             } => {
-                self.control_outbox.enqueue(
-                    scope.lifecycle(),
-                    to,
-                    close_frame(session, from_opener)?,
-                )?;
+                scope.try_send_best_effort(to, close_frame(session, from_opener)?)?;
             }
             RelayEffect::OpenAccepted {
                 token,

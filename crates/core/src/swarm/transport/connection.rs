@@ -596,6 +596,7 @@ impl SwarmTransport {
     /// Every peer is disconnected even if another's disconnect fails; the first failure is
     /// returned.
     pub(crate) async fn close(&self) -> Result<()> {
+        self.app_originator.clear();
         let mut peers = self.with_connection_lifecycle(|| Ok(self.peer_lifecycles()?.close()))?;
         peers.extend(
             self.transport

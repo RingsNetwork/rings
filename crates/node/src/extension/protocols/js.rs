@@ -54,7 +54,6 @@ use crate::extension::ext::Protocol;
 use crate::extension::ext::Reject;
 use crate::extension::ext::Transition;
 use crate::extension::ext::Wire;
-use crate::extension::protocols::outbox::OverlayOutbox;
 
 /// A JS handler effect: send `payload` to `to` over the overlay, under the protocol's own
 /// namespace (the scope decides the namespace — a handler cannot choose another).
@@ -126,18 +125,16 @@ impl Protocol for JsProtocol {
     }
 }
 
-/// JS protocol interpreter: each parsed handler effect is enqueued onto a bounded per-peer
-/// asynchronous outbox so outbound network I/O never blocks `Runner::transition_gate`.
+/// JS protocol interpreter: each parsed handler effect is admitted synchronously via
+/// [`EffectScope::try_send`] onto core's bounded per-peer outbound scheduler so outbound network
+/// I/O never blocks `Runner::transition_gate` (`#1231`, `#1375`).
 #[derive(Default)]
-pub struct JsShell {
-    /// Bounded asynchronous per-peer outbox for outbound JS effects.
-    outbox: OverlayOutbox,
-}
+pub struct JsShell;
 
 impl JsShell {
-    /// Construct a new JS protocol shell with an isolated per-peer send outbox.
+    /// Construct a new JS protocol shell.
     pub fn new() -> Self {
-        Self::default()
+        Self
     }
 }
 
@@ -146,8 +143,7 @@ impl Interpret for JsShell {
     type Effect = JsSend;
 
     async fn run(&self, scope: &EffectScope, effect: JsSend) -> crate::error::Result<Vec<Bytes>> {
-        self.outbox
-            .enqueue(scope.lifecycle(), effect.to, effect.payload)?;
+        scope.try_send_best_effort(effect.to, effect.payload)?;
         Ok(Vec::new())
     }
 }

@@ -305,6 +305,12 @@ impl Core {
         Ok(())
     }
 
+    /// Synchronously admit an overlay send to `to` under `namespace` without `.await`ing I/O.
+    pub(crate) fn try_send(&self, to: Did, namespace: &str, payload: Bytes) -> Result<()> {
+        let processor = self.upgrade_processor()?;
+        processor.try_send_app_namespace(to, namespace, payload)
+    }
+
     /// Re-enter the router with a *self*-addressed message (`from = this node`): a locally
     /// injected command, or an engine task feeding a lifecycle event back to its protocol (the
     /// native relay engine, and the onion data plane's reconcile at install).
@@ -454,6 +460,12 @@ impl Scope {
             .await
     }
 
+    /// Synchronously admit an overlay message to `to` under this scope's namespace without
+    /// `.await`ing network I/O (`#1231`, `#1375`).
+    pub fn try_send(&self, to: Did, payload: Bytes) -> Result<()> {
+        self.core.try_send(to, self.namespace.as_str(), payload)
+    }
+
     /// Whether `peer`'s link generation is admitted now.
     pub(crate) fn peer_admitted(&self, peer: Did) -> bool {
         self.core.peer_admitted(peer)
@@ -530,6 +542,37 @@ impl EffectScope {
     /// Put a message on the overlay under this effect's namespace.
     pub async fn send(&self, to: Did, payload: Bytes) -> Result<()> {
         self.scope.send(to, payload).await
+    }
+
+    /// Synchronously admit an overlay message under this effect's namespace without `.await`ing
+    /// network I/O (`#1231`, `#1375`).
+    pub fn try_send(&self, to: Did, payload: Bytes) -> Result<()> {
+        self.scope.try_send(to, payload)
+    }
+
+    /// Best-effort synchronous overlay send for off-gate protocol effects (`JsShell`, terminal
+    /// relay `Close` frames): skips unreachable/disconnected peers at `debug` while propagating
+    /// local outbound backpressure, missing runtime, and protocol errors.
+    pub(crate) fn try_send_best_effort(&self, to: Did, payload: Bytes) -> Result<()> {
+        match self.scope.try_send(to, payload) {
+            Ok(()) => Ok(()),
+            Err(Error::SendMessage(
+                rings_core::error::Error::RelayDestinationUnreachable { .. }
+                | rings_core::error::Error::SwarmMissDidInTable(_)
+                | rings_core::error::Error::SwarmMissTransport(_)
+                | rings_core::error::Error::TransportNotReady { .. }
+                | rings_core::error::Error::ConnectionAttemptSuperseded { .. }
+                | rings_core::error::Error::Transport(_),
+            )) => {
+                tracing::debug!(
+                    namespace = %self.scope.namespace(),
+                    peer = %to,
+                    "best-effort effect send skipped: peer unreachable or connection not ready"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// This node's active session delegatee public key.
