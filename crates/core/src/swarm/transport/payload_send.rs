@@ -45,10 +45,12 @@ use crate::swarm::observer::LookupCorrelation;
 use crate::swarm::observer::LookupKind;
 use crate::utils::sleep;
 
+mod app_originate;
 mod first_frame;
 mod submission;
 mod watcher;
 
+pub(crate) use app_originate::AppOriginator;
 use first_frame::first_frame_deadline;
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 pub(crate) use first_frame::hold_first_frame_deadlines_for_test;

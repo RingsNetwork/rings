@@ -7,11 +7,9 @@ use crate::onion::OnionProxyTargetError;
 use crate::onion::OnionRouteError;
 use crate::prelude::rings_core;
 
-/// Bounded onion/relay queue whose admission failed.
+/// Bounded onion queue whose admission failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OnionQueueKind {
-    /// Terminal relay-control sends.
-    RelayControl,
     /// Onion data-plane sends.
     CircuitData,
 }

@@ -43,6 +43,7 @@ use crate::inspect::MailboxStorageInspect;
 use crate::inspect::SwarmInspect;
 use crate::measure::PeerMeasurement;
 use crate::measure::PeerMeasurementPage;
+use crate::message::AppMessage;
 use crate::message::ConnectStep;
 use crate::message::DhtProtocolMode;
 use crate::message::FindSuccessorReportHandler;
@@ -385,6 +386,33 @@ impl Swarm {
             .application_egress()
             .send_direct_message(Message::from(data), destination)
             .await
+    }
+
+    /// Synchronously admit an application `data` send toward `destination` (routed by Chord)
+    /// without `.await`ing network I/O (`#1231`, `#1375`).
+    ///
+    /// Reserves capacity directly in the resolved next hop's outbound scheduler (`reserve_now`)
+    /// and schedules FIFO durable sequence assignment off-gate. Fails immediately on missing
+    /// route, unready connection, missing runtime, or per-peer/global outbound backpressure.
+    pub fn try_send_message(&self, data: ApplicationData, destination: Did) -> Result<()> {
+        self.transport.try_send_application(data, destination, None)
+    }
+
+    /// Synchronously admit an application `data` send directly to an already-connected peer
+    /// `destination` without a Chord lookup (`#1231`, `#1375`).
+    pub fn try_send_direct_message(&self, data: ApplicationData, destination: Did) -> Result<()> {
+        self.transport
+            .try_send_application(data, destination, Some(destination))
+    }
+
+    /// Synchronously admit an [`AppMessage`] send toward `destination` (routed by Chord).
+    pub fn try_send_app(&self, app: AppMessage, destination: Did) -> Result<()> {
+        self.try_send_message(ApplicationData::App(app), destination)
+    }
+
+    /// Synchronously admit an [`AppMessage`] send directly to `destination` without Chord routing.
+    pub fn try_send_direct_app(&self, app: AppMessage, destination: Did) -> Result<()> {
+        self.try_send_direct_message(ApplicationData::App(app), destination)
     }
 
     /// Test builds: send core's own `message` under the application discipline, routed by

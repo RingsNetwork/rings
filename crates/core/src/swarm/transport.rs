@@ -255,6 +255,8 @@ pub struct SwarmTransport {
     outbound_schedulers: OutboundSchedulers,
     /// The node's watcher of every detached send's first-frame admission.
     admission_watcher: payload_send::AdmissionWatcher,
+    /// Per-destination FIFO originator for synchronous `try_send_*` application sends.
+    app_originator: payload_send::AppOriginator,
     /// Per-peer recorded disconnect timestamps for measurement and eviction.
     measured_disconnects: Mutex<MeasuredDisconnectMap>,
     /// Exponential dial backoff state for failed candidate peers.
@@ -414,6 +416,7 @@ impl SwarmTransport {
             storage_repair_cooldowns: Mutex::new(StorageRepairCooldowns::default()),
             outbound_schedulers: OutboundSchedulers::new_with_clock(measure.clone(), clock.clone()),
             admission_watcher: payload_send::AdmissionWatcher::default(),
+            app_originator: payload_send::AppOriginator::default(),
             measured_disconnects: Mutex::new(BTreeMap::new()),
             candidate_dial_backoff: Mutex::new(BTreeMap::new()),
             measure,
