@@ -34,7 +34,7 @@ use crate::utils::get_epoch_ms_i64;
 /// The control lane, which every probe rides.
 const CONTROL_LANE: ChannelLane = ChannelLane::new(0);
 /// The application data lane.
-const APPLICATION_LANE: ChannelLane = ChannelLane::new(3);
+const APPLICATION_LANE: ChannelLane = ChannelLane::new(2);
 
 /// A peer that stopped granting credit and starved its application lane is still probed on
 /// its period, answers on its control lane's window, and is kept: a data-lane stall is
@@ -103,7 +103,7 @@ async fn test_a_withholding_peers_own_traffic_leaves_its_probe_outstanding() -> 
         .await?;
     timeout(TEST_HANG_GUARD, async {
         while let Some(payload) = node1.listen_once().await {
-            if matches!(payload.transaction.data(), Ok(Message::CustomMessage(_))) {
+            if matches!(payload.transaction.data(), Ok(Message::App(_))) {
                 return;
             }
         }

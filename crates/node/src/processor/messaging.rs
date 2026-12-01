@@ -1,22 +1,25 @@
-//! Messages a processor sends: plain and direct custom messages, extension envelopes, and the
-//! end-to-end encrypted handshake and stream.
+//! Messages a processor sends: raw application payloads, namespaced [`AppMessage`] frames, and
+//! session-keyed end-to-end encrypted handshakes and streams.
 
+use bytes::Bytes;
 use rings_core::dht::Did;
 use rings_core::ecc::PublicKey;
-use rings_core::ecc::SecretKey;
-use rings_core::message::e2e;
-use rings_core::message::e2e::E2eHandshakeRequest;
-use rings_core::message::e2e::E2eHandshakeResponse;
-use rings_core::message::e2e::E2eStreamDecryptor;
-use rings_core::message::e2e::E2eStreamFrame;
+use rings_core::message::AppMessage;
+use rings_core::message::ProtocolId;
 use rings_core::swarm::application::ApplicationData;
 
 use super::Processor;
 use crate::error::Error;
 use crate::error::Result;
+use crate::extension::protocols::e2e;
+use crate::extension::protocols::e2e::E2eHandshakeRequest;
+use crate::extension::protocols::e2e::E2eHandshakeResponse;
+use crate::extension::protocols::e2e::E2ePacket;
+use crate::extension::protocols::e2e::E2eStreamDecryptor;
+use crate::extension::protocols::e2e::E2eStreamFrame;
 
 impl Processor {
-    /// Send custom message to a did.
+    /// Send a raw (`ProtocolId::Raw`) application payload to `destination`.
     pub async fn send_message(&self, destination: Did, msg: &[u8]) -> Result<uuid::Uuid> {
         tracing::trace!(size = msg.len(), %destination, "send_message");
 
@@ -26,10 +29,8 @@ impl Processor {
             .map_err(Error::SendMessage)
     }
 
-    /// Send a custom message to an already connected peer without Chord routing.
-    ///
-    /// Protocols with their own authenticated hop selection, such as onion circuits, use this
-    /// to keep the core transport from replacing their selected next hop.
+    /// Send a raw (`ProtocolId::Raw`) application payload to an already connected peer without
+    /// Chord routing.
     pub async fn send_direct_message(&self, destination: Did, msg: &[u8]) -> Result<uuid::Uuid> {
         tracing::trace!(size = msg.len(), %destination, "send_direct_message");
 
@@ -39,22 +40,72 @@ impl Processor {
             .map_err(Error::SendMessage)
     }
 
-    /// Send an E2E handshake request to a DID.
-    ///
-    /// The negotiated key is the peer's account/identity secp256k1 key, not
-    /// the ephemeral delegatee key.
-    pub async fn send_e2e_handshake(&self, destination: Did) -> Result<uuid::Uuid> {
-        let public_key = self.swarm.delegator_pubkey().map_err(Error::SendMessage)?;
+    /// Send a typed [`ProtocolId`] application payload to `destination` over the P2P overlay.
+    pub async fn send_app(
+        &self,
+        destination: Did,
+        proto: ProtocolId,
+        payload: Bytes,
+    ) -> Result<uuid::Uuid> {
         self.swarm
             .send_message(
-                ApplicationData::E2eHandshakeRequest(E2eHandshakeRequest::new(public_key)),
+                ApplicationData::App(AppMessage::new(proto, payload)),
                 destination,
             )
             .await
             .map_err(Error::SendMessage)
     }
 
-    /// Send an ElGamal-encrypted E2E message to a DID with a verified recipient key.
+    /// Send a typed [`ProtocolId`] application payload directly to an already connected peer.
+    pub async fn send_direct_app(
+        &self,
+        destination: Did,
+        proto: ProtocolId,
+        payload: Bytes,
+    ) -> Result<uuid::Uuid> {
+        self.swarm
+            .send_direct_message(
+                ApplicationData::App(AppMessage::new(proto, payload)),
+                destination,
+            )
+            .await
+            .map_err(Error::SendMessage)
+    }
+
+    /// Send a namespaced application payload to `destination` over the P2P overlay.
+    pub async fn send_app_namespace(
+        &self,
+        destination: Did,
+        namespace: &str,
+        payload: Bytes,
+    ) -> Result<uuid::Uuid> {
+        let proto = ProtocolId::from_namespace(namespace)
+            .map_err(|err| Error::ExtensionError(err.to_string()))?;
+        self.send_app(destination, proto, payload).await
+    }
+
+    /// Send a namespaced application payload directly to an already connected peer.
+    pub async fn send_direct_app_namespace(
+        &self,
+        destination: Did,
+        namespace: &str,
+        payload: Bytes,
+    ) -> Result<uuid::Uuid> {
+        let proto = ProtocolId::from_namespace(namespace)
+            .map_err(|err| Error::ExtensionError(err.to_string()))?;
+        self.send_direct_app(destination, proto, payload).await
+    }
+
+    /// Send an E2E handshake request advertising this node's active session public key to
+    /// `destination`.
+    pub async fn send_e2e_handshake(&self, destination: Did) -> Result<uuid::Uuid> {
+        let public_key = self.delegatee_key().delegatee_public_key();
+        let payload = E2ePacket::HandshakeRequest(E2eHandshakeRequest::new(public_key)).encode()?;
+        self.send_app(destination, ProtocolId::E2E, payload).await
+    }
+
+    /// Send an ECIES-encrypted E2E message to `destination` under `recipient_public_key` (the
+    /// peer's negotiated session public key).
     ///
     /// Returns the stream id shared by all emitted E2E stream frames.
     pub async fn send_e2e_message(
@@ -72,7 +123,7 @@ impl Processor {
         .await
     }
 
-    /// Send an ElGamal-encrypted E2E stream with an explicit plaintext frame size.
+    /// Send an ECIES-encrypted E2E stream with an explicit plaintext frame size.
     ///
     /// Returns the stream id shared by all emitted E2E stream frames.
     pub async fn send_e2e_message_with_frame_len(
@@ -82,9 +133,8 @@ impl Processor {
         msg: &[u8],
         max_plaintext_frame_len: usize,
     ) -> Result<uuid::Uuid> {
-        e2e::ensure_public_key_matches_did(recipient_public_key, destination)
-            .map_err(Error::SendMessage)?;
-        let sender_public_key = self.swarm.delegator_pubkey().map_err(Error::SendMessage)?;
+        e2e::ensure_valid_public_key(recipient_public_key)?;
+        let sender_public_key = self.delegatee_key().delegatee_public_key();
         let stream_id = self.rng().next_uuid();
         let frames = e2e::encrypt_stream_frames_with_rng(
             msg,
@@ -93,110 +143,70 @@ impl Processor {
             recipient_public_key,
             max_plaintext_frame_len,
             self.rng().clone(),
-        )
-        .map_err(Error::SendMessage)?
-        .collect::<rings_core::error::Result<Vec<_>>>()
-        .map_err(Error::SendMessage)?;
+        )?
+        .collect::<e2e::Result<Vec<_>>>()?;
 
         for frame in frames {
-            self.swarm
-                .send_message(ApplicationData::E2eStreamFrame(frame), destination)
-                .await
-                .map_err(Error::SendMessage)?;
+            let payload = E2ePacket::StreamFrame(frame).encode()?;
+            self.send_app(destination, ProtocolId::E2E, payload).await?;
         }
 
         Ok(stream_id)
     }
 
-    /// Verify an E2E handshake request and return the requester's identity public key.
+    /// Verify an E2E handshake request against the sender's verified `origin_delegatee` DID and
+    /// return the requester's session public key.
     pub fn verify_e2e_handshake_request(
         &self,
-        requester: Did,
+        requester_delegatee: Did,
         request: &E2eHandshakeRequest,
     ) -> Result<PublicKey<33>> {
-        request
-            .verify_requester(requester)
-            .map_err(Error::CoreError)?;
+        request.verify_requester(requester_delegatee)?;
         Ok(request.requester_public_key)
     }
 
-    /// Verify an E2E handshake response and return the responder's identity public key.
+    /// Verify an E2E handshake response against the responder's verified `origin_delegatee` DID
+    /// and return the responder's session public key.
     pub fn verify_e2e_handshake_response(
         &self,
-        responder: Did,
+        responder_delegatee: Did,
         response: &E2eHandshakeResponse,
     ) -> Result<PublicKey<33>> {
-        response
-            .verify_responder(responder)
-            .map_err(Error::CoreError)?;
+        response.verify_responder(responder_delegatee)?;
         Ok(response.responder_public_key)
     }
 
-    /// Create an E2E stream decryptor with this node's identity/signing secret key; its stall
-    /// deadline runs from now.
-    ///
-    /// The ciphertext is encrypted to the DID/account key negotiated by the
-    /// handshake. A session private key cannot decrypt it unless the delegatee key
-    /// is also the account key, so callers must supply the local identity key
-    /// explicitly.
+    /// Create an E2E stream decryptor backed by this node's active and retained unexpired session
+    /// [`DelegateeKey`](rings_core::delegation::DelegateeKey) ring (`#1153`); its stall deadline
+    /// runs from now.
     pub fn e2e_stream_decryptor(
         &self,
-        expected_sender: Did,
+        expected_sender_delegatee: Did,
         stream_id: e2e::E2eStreamId,
-        recipient_identity_key: SecretKey,
-    ) -> Result<E2eStreamDecryptor> {
-        e2e::ensure_public_key_matches_did(recipient_identity_key.pubkey(), self.did())
-            .map_err(Error::CoreError)?;
-        Ok(E2eStreamDecryptor::new(
+    ) -> E2eStreamDecryptor {
+        let now_ms = self.clock().now_ms();
+        E2eStreamDecryptor::with_delegatee_keys(
             stream_id,
-            expected_sender,
-            recipient_identity_key,
-            self.clock().now_ms(),
-        ))
+            expected_sender_delegatee,
+            self.decryption_keys_at(now_ms),
+            now_ms,
+        )
     }
 
     /// Decrypt one E2E stream frame arriving now with an already-created stream decryptor.
-    /// Fails with `E2eStreamStalled` once the stream has made no progress for its stall
-    /// deadline: a frame of it was lost.
+    /// Fails with [`e2e::E2eError::StreamStalled`] once the stream has made no progress for its
+    /// stall deadline.
     pub fn decrypt_e2e_stream_frame(
         &self,
         decryptor: &mut E2eStreamDecryptor,
         frame: &E2eStreamFrame,
     ) -> Result<Vec<u8>> {
-        decryptor
-            .decrypt_next(frame, self.clock().now_ms())
-            .map_err(Error::CoreError)
+        Ok(decryptor.decrypt_next(frame, self.clock().now_ms())?)
     }
 
     /// Whether an E2E stream is still live now; poll it while no frame of the stream arrives,
     /// so a lost frame (the final one included) is reported rather than waited for.
     pub fn check_e2e_stream(&self, decryptor: &E2eStreamDecryptor) -> Result<()> {
-        decryptor
-            .check(self.clock().now_ms())
-            .map_err(Error::CoreError)
-    }
-
-    /// Send a namespaced [`Envelope`](crate::extension::ext::Envelope) to a did over the
-    /// P2P transport (the wire codec
-    /// of the extension layer). `send_envelope : (Did, Envelope) → IO TxId`.
-    pub async fn send_envelope(
-        &self,
-        destination: Did,
-        envelope: &crate::extension::ext::Envelope,
-    ) -> Result<uuid::Uuid> {
-        let msg_bytes = envelope.encode()?;
-        self.send_message(destination, &msg_bytes).await
-    }
-
-    /// Send a namespaced envelope directly to an already connected peer.
-    ///
-    /// This bypasses Chord routing while retaining the normal custom-message envelope codec.
-    pub async fn send_direct_envelope(
-        &self,
-        destination: Did,
-        envelope: &crate::extension::ext::Envelope,
-    ) -> Result<uuid::Uuid> {
-        let msg_bytes = envelope.encode()?;
-        self.send_direct_message(destination, &msg_bytes).await
+        Ok(decryptor.check(self.clock().now_ms())?)
     }
 }

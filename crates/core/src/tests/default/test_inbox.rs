@@ -19,7 +19,6 @@ use crate::dht::StorageKey;
 use crate::ecc::tests::gen_ordered_keys;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::CustomMessage;
 use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::swarm::application::ApplicationData;
@@ -43,7 +42,7 @@ const HELD_MESSAGE: &[u8] = b"held while offline";
 fn is_held_message(payload: &MessagePayload) -> bool {
     matches!(
         payload.transaction.data::<Message>(),
-        Ok(Message::CustomMessage(message)) if message.0 == HELD_MESSAGE
+        Ok(Message::App(message)) if message.payload.as_ref() == HELD_MESSAGE
     )
 }
 
@@ -55,8 +54,7 @@ async fn next_held_message(inbox: &ApplicationInbox) -> Result<ApplicationMessag
         let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, inbox.next()).await {
             Ok(Some(ApplicationDelivery::Message(message)))
-                if message.data
-                    == ApplicationData::Custom(CustomMessage(HELD_MESSAGE.to_vec())) =>
+                if message.data == ApplicationData::custom(HELD_MESSAGE) =>
             {
                 return Ok(message);
             }
@@ -250,7 +248,7 @@ async fn test_inbox_drain_tracks_consumption_by_full_transaction_identity_across
         shared_tx_id,
         0,
         None,
-        Message::CustomMessage(CustomMessage(body_a.clone())),
+        Message::custom(&body_a)?,
         signer_a.by_ref(),
     )?;
     let payload_a = MessagePayload::new(
@@ -268,7 +266,7 @@ async fn test_inbox_drain_tracks_consumption_by_full_transaction_identity_across
         shared_tx_id,
         0,
         None,
-        Message::CustomMessage(CustomMessage(body_b.clone())),
+        Message::custom(&body_b)?,
         signer_b.by_ref(),
     )?;
     let payload_b = MessagePayload::new(
@@ -327,10 +325,7 @@ async fn test_inbox_drain_tracks_consumption_by_full_transaction_identity_across
         }
     };
     assert_eq!(delivered_a.from, sender_a.delegator_did());
-    assert_eq!(
-        delivered_a.data,
-        ApplicationData::Custom(CustomMessage(body_a))
-    );
+    assert_eq!(delivered_a.data, ApplicationData::custom(&body_a));
     // Allow the detached custody-release task triggered by taking `delivered_a` to complete so
     // `payload_a` transitions to `Consumed` in `RelayInFlight`.
     for _ in 0..16 {
@@ -370,10 +365,7 @@ async fn test_inbox_drain_tracks_consumption_by_full_transaction_identity_across
         }
     };
     assert_eq!(delivered_b.from, sender_b.delegator_did());
-    assert_eq!(
-        delivered_b.data,
-        ApplicationData::Custom(CustomMessage(body_b))
-    );
+    assert_eq!(delivered_b.data, ApplicationData::custom(&body_b));
 
     // Drain pass 3: once the detached custody-release task for `delivered_b` completes, `payload_b`'s
     // dot is retired too and the inbox carrier becomes empty.

@@ -714,7 +714,7 @@ mod tests {
         );
         // The figures the replay documentation states.
         assert_eq!(TRANSACTION_REPLAY_RECORD_MAX_BYTES, 5_089);
-        assert_eq!(TRANSACTION_REPLAY_STORE_MAX_BYTES, 28_692_288);
+        assert_eq!(TRANSACTION_REPLAY_STORE_MAX_BYTES, 21_520_192);
         Ok(())
     }
 

@@ -214,11 +214,6 @@ impl Error {
             | Self::InvalidRecoverId(_) | Self::NonCanonicalSignature | Self::VerifySignatureFailed
             | Self::UnknownAccount | Self::InvalidAffineScalar | Self::IdentityElement
             | Self::ZeroScalar | Self::InvalidSignatureLength { .. }
-            // end-to-end frames
-            | Self::E2eStreamIdMismatch { .. } | Self::E2eFrameSequenceMismatch { .. }
-            | Self::E2eFrameReorderWindowExceeded { .. } | Self::E2eFrameSequenceOverflow
-            | Self::E2eFrameAfterFinal | Self::E2eMissingFinalFrame
-            | Self::E2ePublicKeyDidMismatch { .. } | Self::E2eStreamStalled { .. }
             // transaction streams
             | Self::TransactionSequenceExhausted { .. } | Self::TransactionReplay { .. }
             | Self::TransactionSequenceFork { .. } | Self::TransactionSequenceStale { .. }

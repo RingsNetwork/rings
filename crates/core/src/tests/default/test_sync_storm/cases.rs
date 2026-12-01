@@ -415,7 +415,7 @@ async fn test_saturated_lane_holds_one_window_and_conserves_every_frame() {
     while let Some(payload) = nodes[1].try_listen_once().await {
         received += usize::from(matches!(
             payload.transaction.data::<Message>(),
-            Ok(Message::CustomMessage(_))
+            Ok(Message::App(_))
         ));
     }
     assert_eq!(received, messages, "every message must be delivered");

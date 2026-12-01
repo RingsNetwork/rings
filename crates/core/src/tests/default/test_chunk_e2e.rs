@@ -226,8 +226,8 @@ async fn wait_for_test_condition(description: &'static str, predicate: impl Fn()
 async fn recv_custom(node: &crate::tests::default::Node) -> Option<Vec<u8>> {
     for _ in 0..64 {
         let payload = node.listen_once().await?;
-        if let Ok(Message::CustomMessage(cm)) = payload.transaction.data() {
-            return Some(cm.0);
+        if let Ok(Message::App(cm)) = payload.transaction.data() {
+            return Some(cm.payload.to_vec());
         }
     }
     None

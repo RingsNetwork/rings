@@ -4,7 +4,7 @@ use crate::dht::Did;
 use crate::error::Result;
 use crate::message::effects::CoreEffect;
 use crate::message::handlers::HandlerContext;
-use crate::message::types::CustomMessage;
+use crate::message::types::AppMessage;
 use crate::message::HandleMsg;
 use crate::message::MessageHandler;
 use crate::message::MessagePayload;
@@ -41,8 +41,8 @@ pub(crate) fn custom_message_effects<'payload>(
 
 #[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
 #[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
-impl HandleMsg<CustomMessage> for MessageHandler {
-    async fn handle(&self, context: &HandlerContext<'_>, _: &CustomMessage) -> Result<()> {
+impl HandleMsg<AppMessage> for MessageHandler {
+    async fn handle(&self, context: &HandlerContext<'_>, _: &AppMessage) -> Result<()> {
         let ctx = context.payload();
         let destination = self.destination_reachability(ctx.transaction.destination)?;
         self.run_effects(custom_message_effects(
@@ -58,6 +58,8 @@ impl HandleMsg<CustomMessage> for MessageHandler {
 #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::*;
     use crate::delegation::DelegateeKey;
     use crate::ecc::SecretKey;
@@ -78,11 +80,11 @@ mod tests {
         relay: &Node,
         destination: &Node,
         hop_budget: HopBudget,
-    ) -> Result<(MessagePayload, CustomMessage)> {
+    ) -> Result<(MessagePayload, AppMessage)> {
         let origin = DelegateeKey::new_with_seckey(&SecretKey::random())?;
-        let message = CustomMessage(b"through".to_vec());
+        let message = AppMessage::raw(Bytes::from_static(b"through"));
         let mut payload = MessagePayload::new_send(
-            Message::CustomMessage(message.clone()),
+            Message::App(message.clone()),
             MessageSigner::new(&origin, TEST_NETWORK_ID),
             relay.did(),
             destination.did(),

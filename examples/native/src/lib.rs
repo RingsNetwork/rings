@@ -9,7 +9,6 @@ use rings_core::delegation::DelegateeKey;
 use rings_core::delegation::DelegationBuilder;
 use rings_core::dht::Did;
 use rings_core::ecc::SecretKey;
-use rings_core::message::e2e;
 use rings_node::extension::ext::Ctx;
 use rings_node::extension::ext::EffectScope;
 use rings_node::extension::ext::Interpret;
@@ -17,6 +16,7 @@ use rings_node::extension::ext::Protocol;
 use rings_node::extension::ext::Reject;
 use rings_node::extension::ext::Transition;
 use rings_node::extension::ext::Wire;
+use rings_node::extension::protocols::e2e;
 use rings_rpc::protos::rings_node::PeerInfo;
 use rings_rpc::protos::rings_node::SendBackendMessageRequest;
 
@@ -166,17 +166,17 @@ pub fn example_message_request(destination_did: String) -> SendBackendMessageReq
     }
 }
 
-/// Exercise the example's E2E encryption model with real identity keys.
+/// Exercise the example's E2E encryption model with session keys.
 ///
-/// This is the same direct-ElGamal stream model used by [`rings_node::processor::Processor`]:
-/// the sender encrypts to the recipient identity public key, and the recipient decrypts
-/// with its identity secret key.
+/// This is the same ECIES stream model used by [`rings_node::processor::Processor`]:
+/// the sender encrypts with its session public key to the recipient session public key, and the
+/// recipient decrypts with its session secret key.
 pub fn e2e_example_round_trip(
     sender: &SecretKey,
     recipient: SecretKey,
     plaintext: &[u8],
     max_plaintext_frame_len: usize,
-) -> rings_core::error::Result<Vec<u8>> {
+) -> e2e::Result<Vec<u8>> {
     let stream_id = uuid::Uuid::new_v4();
     let frames = e2e::encrypt_stream_frames(
         plaintext,
@@ -185,7 +185,7 @@ pub fn e2e_example_round_trip(
         recipient.pubkey(),
         max_plaintext_frame_len,
     )?
-    .collect::<rings_core::error::Result<Vec<_>>>()?;
+    .collect::<e2e::Result<Vec<_>>>()?;
     e2e::decrypt_stream(&frames, stream_id, Did::from(sender.address()), recipient)
 }
 
@@ -263,6 +263,7 @@ mod tests {
         let event = protocol
             .decode(Wire {
                 from: did,
+                origin_delegatee: did,
                 me: did,
                 payload: b"hello",
             })

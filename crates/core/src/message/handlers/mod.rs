@@ -26,10 +26,8 @@ use crate::utils::SYSTEM_CLOCK;
 
 /// Operator and Handler for Connection
 pub mod connection;
-/// Operator and Handler for CustomMessage
+/// Operator and Handler for AppMessage
 pub mod custom;
-/// Operator and Handler for E2E encrypted messages
-pub mod e2e;
 /// Relay inbox: holding messages for offline peers and draining one's own inbox.
 pub(crate) mod inbox;
 /// Handlers of relay custody: holder announcements and inbox fetches.

@@ -80,7 +80,7 @@ async fn test_oversized_payload_log_omits_the_custom_message_body() -> Result<()
     let destination: Did = SecretKey::random().address().into();
     let relay_destination: Did = SecretKey::random().address().into();
     let mut payload = MessagePayload::new_send(
-        Message::CustomMessage(CustomMessage(body)),
+        Message::App(crate::message::AppMessage::raw(bytes::Bytes::from(body))),
         node1.swarm.transport.message_signer(),
         next_hop,
         destination,
@@ -102,7 +102,7 @@ async fn test_oversized_payload_log_omits_the_custom_message_body() -> Result<()
         ("next_hop", next_hop.to_string()),
         ("destination", destination.to_string()),
         ("relay_destination", relay_destination.to_string()),
-        ("message_kind", "\"CustomMessage\"".to_owned()),
+        ("message_kind", "\"App\"".to_owned()),
         ("bytes", expected_wire_bytes.to_string()),
         ("max_bytes", TRANSPORT_MAX_SIZE.to_string()),
     ];

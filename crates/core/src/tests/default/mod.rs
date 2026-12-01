@@ -258,7 +258,7 @@ fn fixture_origin_quota() -> Result<OriginQuotaConfig> {
     .map_err(|error| {
         crate::error::Error::InvalidMessage(format!("fixture origin quota: {error}"))
     })?;
-    Ok(OriginQuotaConfig::new(lane, lane, lane, lane))
+    Ok(OriginQuotaConfig::new(lane, lane, lane))
 }
 
 /// The builder of a fixture node with explicit ICE servers and no relay store.

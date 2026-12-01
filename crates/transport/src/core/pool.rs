@@ -27,7 +27,7 @@ pub struct ChannelLane(u8);
 
 /// The ordered channels every connection opens, one per lane residue: `|pool|` in
 /// `channel(lane) ≜ pool[lane mod |pool|]`.
-pub const CHANNEL_POOL_SIZE: u8 = 4;
+pub const CHANNEL_POOL_SIZE: u8 = 3;
 
 impl ChannelLane {
     /// The priority lane, whose floor is its whole window: it never borrows from the
@@ -137,12 +137,12 @@ pub mod tests {
     /// Each lane always selects the same resource, `lane mod |pool|`.
     #[test]
     fn test_a_lane_is_pinned_to_one_resource() -> crate::error::Result<()> {
-        let pool = ChannelPool::<usize>::from_vec(vec![10, 11, 12, 13]);
+        let pool = ChannelPool::<usize>::from_vec(vec![10, 11, 12]);
         for _ in 0..3 {
-            for lane in 0..8_u8 {
+            for lane in 0..9_u8 {
                 assert_eq!(
                     pool.select(ChannelLane::new(lane))?,
-                    10 + usize::from(lane % 4)
+                    10 + usize::from(lane % 3)
                 );
             }
         }

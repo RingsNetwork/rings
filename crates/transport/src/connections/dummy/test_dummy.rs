@@ -280,10 +280,10 @@ async fn test_queued_dummy_message_holds_its_place_in_the_receiver_window() {
     )
     .expect("first dummy frame must enter the controlled queue");
     assert_eq!(controlled::pending(), 1);
-    assert_eq!(remote.callback.link_credit().occupancy(), [1, 0, 0, 0]);
+    assert_eq!(remote.callback.link_credit().occupancy(), [1, 0, 0]);
 
     controlled::enable(false);
-    assert_eq!(remote.callback.link_credit().occupancy(), [0, 0, 0, 0]);
+    assert_eq!(remote.callback.link_credit().occupancy(), [0, 0, 0]);
 }
 
 /// A frame beyond the receiver's credit is refused by the receiver, and the refusal does not

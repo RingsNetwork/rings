@@ -9,7 +9,6 @@ use crate::ecc::SecretKey;
 
 pub(super) struct MessageFixture {
     did: Did,
-    public_key: crate::ecc::PublicKey<33>,
     entry: Entry,
 }
 
@@ -41,7 +40,6 @@ impl MessageFixture {
         let did = provider.delegator_did();
         Ok(Self {
             did,
-            public_key: provider.delegatee_public_key(),
             entry: Entry::new(did, Vec::new(), EntryKind::Data),
         })
     }
@@ -131,23 +129,10 @@ sample_message_body!(SyncEntriesWithSuccessorReport, |fixture| {
         vec![SyncedEntryAck::new(fixture.did, fixture.entry.clone())],
     )
 });
-sample_message_body!(CustomMessage, |fixture| CustomMessage(
-    fixture.did.to_string().into_bytes()
+sample_message_body!(AppMessage, |fixture| AppMessage::new(
+    ProtocolId::ECHO,
+    Bytes::from(fixture.did.to_string().into_bytes()),
 ));
-sample_message_body!(E2eHandshakeRequest, |fixture| E2eHandshakeRequest {
-    requester_public_key: fixture.public_key,
-});
-sample_message_body!(E2eHandshakeResponse, |fixture| E2eHandshakeResponse {
-    responder_public_key: fixture.public_key,
-});
-sample_message_body!(E2eStreamFrame, |fixture| E2eStreamFrame {
-    stream_id: uuid::Uuid::nil(),
-    sender_public_key: fixture.public_key,
-    ephemeral_public_key: fixture.public_key,
-    sequence: 0,
-    is_final: true,
-    ciphertext: vec![0u8; 16],
-});
 sample_message_body!(QueryForTopoInfoSend, |fixture| QueryForTopoInfoSend {
     did: fixture.did,
     then: QueryFor::Stabilization,
@@ -392,5 +377,61 @@ fn test_connect_node_advertisement_encodes_as_its_flattened_fields() -> Result<(
         rings_codec::serialize(&answer).map_err(Error::CodecSerialize)?,
         expected
     );
+    Ok(())
+}
+
+/// Canonical bijection law for [`ProtocolId`]:
+/// 1. Builtin names map to `ProtocolId::Builtin`, custom names `1..=128` bytes map to
+///    `ProtocolId::Named`, and empty or `> 128` byte names are rejected.
+/// 2. Forged wire bytes encoding `Named("e2e")`, `Named("")`, or `Named("x" * 129)` are rejected
+///    by `Deserialize` so every valid protocol has a unique wire representation (`|Rep| == |Spec|`).
+#[test]
+fn test_protocol_id_canonical_bijection_and_decode_tightness() -> Result<()> {
+    for (name, expected) in [
+        ("onion-circuit", ProtocolId::ONION_CIRCUIT),
+        ("tcp", ProtocolId::TCP),
+        ("udp", ProtocolId::UDP),
+        ("e2e", ProtocolId::E2E),
+        ("echo", ProtocolId::ECHO),
+        ("custom-js", ProtocolId::Named("custom-js".to_owned())),
+    ] {
+        let parsed = ProtocolId::from_namespace(name)?;
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.namespace(), Some(name));
+        let wire = rings_codec::serialize(&parsed).map_err(Error::CodecSerialize)?;
+        let decoded: ProtocolId =
+            rings_codec::deserialize(&wire).map_err(Error::CodecDeserialize)?;
+        assert_eq!(decoded, parsed);
+    }
+    assert_eq!(ProtocolId::Raw.namespace(), None);
+    assert!(ProtocolId::from_namespace("").is_err());
+    assert!(ProtocolId::from_namespace(&"a".repeat(MAX_PROTOCOL_NAMESPACE_LEN + 1)).is_err());
+
+    #[derive(Serialize)]
+    enum ForgedProtocolId<'a> {
+        Raw,
+        Builtin(BuiltinProtocol),
+        Named(&'a str),
+    }
+    let _ = (
+        ForgedProtocolId::Raw,
+        ForgedProtocolId::Builtin(BuiltinProtocol::Echo),
+    );
+    for invalid in [
+        "",
+        "onion-circuit",
+        "tcp",
+        "udp",
+        "e2e",
+        "echo",
+        &"z".repeat(MAX_PROTOCOL_NAMESPACE_LEN + 1),
+    ] {
+        let forged = rings_codec::serialize(&ForgedProtocolId::Named(invalid))
+            .map_err(Error::CodecSerialize)?;
+        assert!(
+            rings_codec::deserialize::<ProtocolId>(&forged).is_err(),
+            "forged Named({invalid:?}) must be rejected"
+        );
+    }
     Ok(())
 }

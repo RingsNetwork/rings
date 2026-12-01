@@ -23,7 +23,6 @@
 //!
 //! ## Module layout
 //!
-//! - `envelope` — the wire [`Envelope`].
 //! - `protocol` — the pure core: [`Wire`]/[`Reject`] (decode boundary), [`Ctx`],
 //!   [`Transition`], and the [`Protocol`] trait.
 //! - `interpret` — the per-extension imperative shell ([`Interpret`]).
@@ -33,12 +32,10 @@
 //!   `Core` / `Handler` and the namespace registry ([`Extensions`]).
 
 mod delegation;
-mod envelope;
 mod interpret;
 mod protocol;
 mod registry;
 
-pub use envelope::Envelope;
 pub use interpret::Interpret;
 pub use protocol::Ctx;
 pub use protocol::LinkFact;

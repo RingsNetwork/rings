@@ -8,7 +8,7 @@ use crate::message::OriginQuotaLaneConfig;
 async fn quota_is_shared_across_relays_but_isolated_between_origins() -> Result<()> {
     let lane = OriginQuotaLaneConfig::new(1, 1, 1024, 1024, 8)
         .map_err(|error| Error::InvalidMessage(error.to_string()))?;
-    let quota = OriginQuotaConfig::new(lane, lane, lane, lane);
+    let quota = OriginQuotaConfig::new(lane, lane, lane);
     let local = DelegateeKey::new_with_seckey(&SecretKey::random())?;
     let swarm = SwarmBuilder::new(
         TEST_NETWORK_ID,
@@ -93,7 +93,7 @@ async fn normal_and_reassembled_messages_each_consume_one_logical_byte_cost() ->
         .ok_or(Error::MessageSizeOverflow)?;
     let lane = OriginQuotaLaneConfig::new(10, 10, 1, byte_burst, 8)
         .map_err(|error| Error::InvalidMessage(error.to_string()))?;
-    let quota = OriginQuotaConfig::new(lane, lane, lane, lane);
+    let quota = OriginQuotaConfig::new(lane, lane, lane);
     let swarm = SwarmBuilder::new(
         TEST_NETWORK_ID,
         crate::tests::test_transport(""),
@@ -228,7 +228,7 @@ async fn redirected_frames_enforce_replay_and_origin_quota_at_terminating_node()
 
     let lane = OriginQuotaLaneConfig::new(1, 2, 64 * 1024, 64 * 1024, 8)
         .map_err(|error| Error::InvalidMessage(error.to_string()))?;
-    let quota = OriginQuotaConfig::new(lane, lane, lane, lane);
+    let quota = OriginQuotaConfig::new(lane, lane, lane);
     let local = DelegateeKey::new_with_seckey(&SecretKey::random())?;
     let local_did = local.delegator_did();
     let swarm = SwarmBuilder::new(
@@ -387,7 +387,7 @@ async fn redirected_frames_enforce_replay_and_origin_quota_at_terminating_node()
 async fn offline_inbox_hold_enforces_final_admission_at_intercepting_holder() -> Result<()> {
     let lane = OriginQuotaLaneConfig::new(1, 1, 64 * 1024, 64 * 1024, 8)
         .map_err(|error| Error::InvalidMessage(error.to_string()))?;
-    let quota = OriginQuotaConfig::new(lane, lane, lane, lane);
+    let quota = OriginQuotaConfig::new(lane, lane, lane);
     let local = DelegateeKey::new_with_seckey(&SecretKey::random())?;
     let local_did = local.delegator_did();
     let swarm = SwarmBuilder::new(
@@ -488,7 +488,7 @@ async fn offline_inbox_hold_enforces_final_admission_at_intercepting_holder() ->
 async fn test_queued_forward_becomes_offline_hold_enforces_final_admission() -> Result<()> {
     let lane = OriginQuotaLaneConfig::new(1, 1, 64 * 1024, 64 * 1024, 8)
         .map_err(|error| Error::InvalidMessage(error.to_string()))?;
-    let quota = OriginQuotaConfig::new(lane, lane, lane, lane);
+    let quota = OriginQuotaConfig::new(lane, lane, lane);
     let local = DelegateeKey::new_with_seckey(&SecretKey::random())?;
     let local_did = local.delegator_did();
     let swarm = SwarmBuilder::new(
@@ -597,7 +597,7 @@ async fn intermediate_redirecting_hop_does_not_charge_local_admission() -> Resul
 
     let lane = OriginQuotaLaneConfig::new(1, 1, 64 * 1024, 64 * 1024, 8)
         .map_err(|error| Error::InvalidMessage(error.to_string()))?;
-    let quota = OriginQuotaConfig::new(lane, lane, lane, lane);
+    let quota = OriginQuotaConfig::new(lane, lane, lane);
     let local = DelegateeKey::new_with_seckey(&SecretKey::random())?;
     let local_did = local.delegator_did();
     let swarm = SwarmBuilder::new(
@@ -757,7 +757,7 @@ async fn compressed_storage_frames_charge_decompressed_bytes_and_reject_invalid_
     let byte_burst = decompressed_cost + decompressed_cost / 2;
     let lane = OriginQuotaLaneConfig::new(10, 10, 1, byte_burst, 8)
         .map_err(|error| Error::InvalidMessage(error.to_string()))?;
-    let quota = OriginQuotaConfig::new(lane, lane, lane, lane);
+    let quota = OriginQuotaConfig::new(lane, lane, lane);
     let swarm = SwarmBuilder::new(
         TEST_NETWORK_ID,
         crate::tests::test_transport(""),

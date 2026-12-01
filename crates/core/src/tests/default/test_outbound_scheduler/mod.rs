@@ -24,7 +24,6 @@ use crate::measure::Measure;
 use crate::measure::MeasureImpl;
 use crate::measure::MeasurementEvent;
 use crate::measure::PeerQuality;
-use crate::message::CustomMessage;
 use crate::message::FindSuccessorReport;
 use crate::message::FindSuccessorReportHandler;
 use crate::message::FoundEntry;
@@ -788,7 +787,7 @@ async fn test_control_overtaking_an_application_backlog_never_makes_it_stale() -
             .ok_or_else(|| invalid_test_state("node2 stopped listening"))?;
         received += usize::from(matches!(
             payload.transaction.data::<Message>()?,
-            Message::CustomMessage(_)
+            Message::App(_)
         ));
     }
     for send in sends {
@@ -884,7 +883,7 @@ async fn test_submitted_control_preempts_a_ready_bulk_tail() -> Result<()> {
                 .await
                 .ok_or_else(|| invalid_test_state("message stream closed before control frame"))?;
             match payload.transaction.data::<Message>()? {
-                Message::CustomMessage(_) => observed.push("bulk"),
+                Message::App(_) => observed.push("bulk"),
                 Message::FoundEntry(_) => observed.push("storage"),
                 Message::FindSuccessorReport(_) => observed.push("control"),
                 _ => {}

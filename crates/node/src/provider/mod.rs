@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -20,8 +18,6 @@ use rings_core::lifecycle::StopToken;
 use rings_core::measure::PeerMeasurement;
 use rings_core::message::ReplayStorage;
 use rings_core::storage::MemStorage;
-use rings_core::swarm::application::ApplicationData;
-use rings_core::swarm::application::ApplicationMessage;
 use rings_rpc::protos::rings_node_handler::InternalRpcHandler;
 use rings_runtime::MaybeSendSync;
 use serde::Deserialize;
@@ -29,6 +25,11 @@ use serde::Serialize;
 
 use crate::error::Error;
 use crate::error::Result;
+pub use crate::extension::protocols::e2e::E2eEvent;
+use crate::extension::protocols::e2e::E2eInbox;
+use crate::extension::protocols::e2e::E2eInterpret;
+use crate::extension::protocols::e2e::E2eProtocol;
+pub use crate::extension::protocols::e2e::TakeE2eEventsResponse;
 use crate::extension::Backend;
 use crate::extension::BackendObserver;
 use crate::extension::DispatchDropCounters;
@@ -87,41 +88,6 @@ where
 #[cfg(feature = "ffi")]
 pub mod ffi;
 
-/// Maximum E2E events retained in a provider's bounded [`E2eInbox`] before further events drop.
-const E2E_EVENT_CAPACITY: usize = 4096;
-
-/// One inbound E2E handshake or stream-frame event retained by [`Provider`].
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct E2eEvent {
-    /// Event kind (`"handshakeRequest"`, `"handshakeResponse"`, or `"streamFrame"`).
-    pub kind: String,
-    /// Verified sender DID.
-    pub from: String,
-    /// Sender / responder compressed secp256k1 public key when present.
-    pub public_key: Option<String>,
-    /// Per-frame ECIES ephemeral secp256k1 public key for `"streamFrame"` events.
-    pub ephemeral_public_key: Option<String>,
-    /// Stream UUID for `"streamFrame"` events.
-    pub stream_id: Option<String>,
-    /// Stream sequence number for `"streamFrame"` events.
-    pub sequence: Option<u64>,
-    /// Whether this frame terminates the stream.
-    pub is_final: Option<bool>,
-    /// Legacy block count reported for `"streamFrame"` events.
-    pub ciphertext_blocks: Option<usize>,
-    /// Base64-encoded ciphertext payload for `"streamFrame"` events.
-    pub ciphertext: Option<String>,
-}
-
-/// Snapshot returned when draining retained E2E events from [`Provider`].
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct TakeE2eEventsResponse {
-    /// Events retained since the previous drain.
-    pub events: Vec<E2eEvent>,
-    /// Cumulative events dropped since provider creation because the bounded inbox was full.
-    pub dropped: u64,
-}
-
 /// JSON/JS-safe snapshot of this node's active delegation signing horizon.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SigningHorizonSnapshot {
@@ -133,128 +99,6 @@ pub struct SigningHorizonSnapshot {
     pub remaining_ms: String,
     /// Whether this node can sign outbound frames at snapshot time.
     pub signs_now: bool,
-}
-
-/// Bounded in-memory buffer retaining inbound E2E events until drained by the host.
-#[derive(Default)]
-pub(crate) struct E2eInbox {
-    /// Queued inbound E2E events awaiting drain.
-    events: Mutex<Vec<E2eEvent>>,
-    /// Cumulative count of events dropped because `events` reached [`E2E_EVENT_CAPACITY`].
-    dropped: AtomicU64,
-}
-
-impl E2eInbox {
-    /// Drains all retained E2E events and returns them alongside the cumulative drop counter.
-    pub(crate) fn take(&self) -> Result<TakeE2eEventsResponse> {
-        let mut events = self.events.lock().map_err(|_| Error::Lock)?;
-        Ok(TakeE2eEventsResponse {
-            events: std::mem::take(&mut *events),
-            dropped: self.dropped.load(Ordering::Relaxed),
-        })
-    }
-
-    /// Appends an E2E event to the bounded inbox, incrementing `dropped` if at capacity.
-    fn push(&self, event: E2eEvent) -> Result<()> {
-        let mut events = self.events.lock().map_err(|_| Error::Lock)?;
-        if events.len() < E2E_EVENT_CAPACITY {
-            events.push(event);
-        } else {
-            let dropped = self
-                .dropped
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1);
-            tracing::debug!(dropped, "provider E2E event inbox full; event dropped");
-        }
-        Ok(())
-    }
-}
-
-impl BackendObserver for E2eInbox {
-    fn e2e_message(&self, message: &ApplicationMessage) {
-        match e2e_event_from_message(message)
-            .and_then(|event| event.map_or(Ok(()), |e| self.push(e)))
-        {
-            Ok(()) => {}
-            Err(error) => tracing::warn!(error = ?error, "provider E2E event not retained"),
-        }
-    }
-}
-
-/// Backend observer that always records E2E events in `e2e_inbox` and optionally forwards to `extra`.
-struct CompositeBackendObserver {
-    /// Built-in bounded inbox retaining inbound E2E messages.
-    e2e_inbox: Arc<E2eInbox>,
-    /// Optional caller-supplied observer receiving link facts, E2E messages, and custom envelopes.
-    extra: Option<Arc<dyn BackendObserver>>,
-}
-
-impl BackendObserver for CompositeBackendObserver {
-    fn link_fact(&self, fact: crate::extension::ext::LinkFact) {
-        if let Some(extra) = self.extra.as_deref() {
-            extra.link_fact(fact);
-        }
-    }
-
-    fn e2e_message(&self, message: &ApplicationMessage) {
-        self.e2e_inbox.e2e_message(message);
-        if let Some(extra) = self.extra.as_deref() {
-            extra.e2e_message(message);
-        }
-    }
-
-    fn custom_envelope(&self, from: Did, bytes: &[u8]) {
-        if let Some(extra) = self.extra.as_deref() {
-            extra.custom_envelope(from, bytes);
-        }
-    }
-}
-
-/// Converts an inbound E2E [`ApplicationMessage`] into a serializable [`E2eEvent`], or `None` for non-E2E messages.
-fn e2e_event_from_message(message: &ApplicationMessage) -> Result<Option<E2eEvent>> {
-    let from = message.from.to_string();
-    Ok(Some(match &message.data {
-        ApplicationData::E2eHandshakeRequest(request) => E2eEvent {
-            kind: "handshakeRequest".to_owned(),
-            from,
-            public_key: Some(public_key_json_string(request.requester_public_key)?),
-            ephemeral_public_key: None,
-            stream_id: None,
-            sequence: None,
-            is_final: None,
-            ciphertext_blocks: None,
-            ciphertext: None,
-        },
-        ApplicationData::E2eHandshakeResponse(response) => E2eEvent {
-            kind: "handshakeResponse".to_owned(),
-            from,
-            public_key: Some(public_key_json_string(response.responder_public_key)?),
-            ephemeral_public_key: None,
-            stream_id: None,
-            sequence: None,
-            is_final: None,
-            ciphertext_blocks: None,
-            ciphertext: None,
-        },
-        ApplicationData::E2eStreamFrame(frame) => E2eEvent {
-            kind: "streamFrame".to_owned(),
-            from,
-            public_key: Some(public_key_json_string(frame.sender_public_key)?),
-            ephemeral_public_key: Some(public_key_json_string(frame.ephemeral_public_key)?),
-            stream_id: Some(frame.stream_id.to_string()),
-            sequence: Some(frame.sequence),
-            is_final: Some(frame.is_final),
-            ciphertext_blocks: Some(frame.ciphertext_blocks()),
-            ciphertext: Some(base64::encode(&frame.ciphertext)),
-        },
-        _ => return Ok(None),
-    }))
-}
-
-/// Encodes a 33-byte compressed public key as its canonical JSON string representation.
-fn public_key_json_string(public_key: PublicKey<33>) -> Result<String> {
-    let value = serde_json::to_value(public_key)?;
-    value.as_str().map(str::to_owned).ok_or(Error::InvalidData)
 }
 
 /// Serde helper serializing `u128` timestamps as decimal strings while accepting strings or `u64` numbers.
@@ -470,6 +314,12 @@ impl Provider {
     /// Create provider from processor directly
     pub fn from_processor(processor: Arc<Processor>) -> Self {
         let extensions = crate::extension::ext::Extensions::new_weak(&processor);
+        let e2e_inbox: Arc<E2eInbox> = Arc::default();
+        if let Err(error) =
+            extensions.register(E2eProtocol, E2eInterpret::new(Arc::clone(&e2e_inbox)))
+        {
+            tracing::error!(?error, "failed to register built-in e2e protocol");
+        }
         #[cfg(all(feature = "browser", target_family = "wasm"))]
         let pagehide = browser::provider::listener::PagehideListener::register(&processor)
             .map(std::rc::Rc::new);
@@ -478,7 +328,7 @@ impl Provider {
             handler: InternalRpcHandler,
             extensions,
             dispatch_drops: Arc::default(),
-            e2e_inbox: Arc::default(),
+            e2e_inbox,
             custom_rpc: Arc::new(Mutex::new(BTreeMap::new())),
             onion_runtime: Arc::new(Mutex::new(None)),
             #[cfg(all(feature = "browser", target_family = "wasm"))]
@@ -1041,10 +891,10 @@ impl Provider {
     }
 
     /// Serve the swarm's application inbox with the extension [`Backend`] on a detached task,
-    /// so inbound custom messages are decoded as
-    /// [`Envelope`](crate::extension::ext::Envelope)s and routed to their namespace's protocol.
+    /// so inbound [`AppMessage`](rings_core::message::AppMessage)s are routed to their
+    /// namespace's protocol.
     /// Call once, after registering every protocol whose messages may already be on their way
-    /// (relay mail included): from the claim on, an envelope of a namespace not yet registered
+    /// (relay mail included): from the claim on, a message of a namespace not yet registered
     /// is dropped, counted. The inbox is claimed once, so a second call fails with
     /// `ApplicationInboxClaimed`. Serving lasts until the node is closed ([`Provider::close`]):
     /// the service is a node task (#1085). Use
@@ -1060,7 +910,7 @@ impl Provider {
         self.serve_application(Some(observer))
     }
 
-    /// [`Self::set_backend`] with `observer` handed the peer facts and unrouted E2E messages.
+    /// [`Self::set_backend`] with `observer` handed the peer facts and inbound application frames.
     pub(crate) fn serve_application(
         &self,
         observer: Option<Arc<dyn BackendObserver>>,
@@ -1077,7 +927,7 @@ impl Provider {
 
     /// Claim the swarm's application inbox now and return the future that serves it with the
     /// extension [`Backend`] over this provider's protocol registry, handing peer facts and
-    /// unrouted E2E messages to `observer`, until the swarm is gone or `stop` is requested.
+    /// inbound application messages to `observer`, until the swarm is gone or `stop` is requested.
     ///
     /// ```text
     ///   application_service(o, s) = claim inbox  ;  pure (serve_o(inbox, s))
@@ -1087,7 +937,7 @@ impl Provider {
     /// The claim is eager, so data that arrives before the caller spawns the future waits in
     /// the inbox instead of being discarded unclaimed; the caller owns only the spawner and the
     /// stop token. As with [`set_backend`](Provider::set_backend), register protocols first:
-    /// an envelope of a namespace not yet registered when it is read is dropped, counted. The
+    /// a message of a namespace not yet registered when it is read is dropped, counted. The
     /// inbox is claimed once (see
     /// [`Swarm::application_inbox`](rings_core::swarm::Swarm::application_inbox)), so a second
     /// call fails.
@@ -1101,11 +951,10 @@ impl Provider {
             .swarm
             .application_inbox()
             .map_err(Error::InternalError)?;
-        let composite_observer: Arc<dyn BackendObserver> = Arc::new(CompositeBackendObserver {
-            e2e_inbox: Arc::clone(&self.e2e_inbox),
-            extra: observer,
-        });
-        let backend = Backend::new(Arc::new(self.clone())).observed_by(composite_observer);
+        let mut backend = Backend::new(Arc::new(self.clone()));
+        if let Some(observer) = observer {
+            backend = backend.observed_by(observer);
+        }
         Ok(backend.serve(inbox, stop))
     }
 

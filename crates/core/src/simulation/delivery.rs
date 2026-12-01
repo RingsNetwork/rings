@@ -29,8 +29,6 @@ pub(crate) enum ScheduledDeliveryClass {
     Storage,
     /// One chunk frame requiring reassembly.
     Reassembly,
-    /// End-to-end encrypted payload.
-    E2e,
     /// Application payload.
     Application,
 }
@@ -228,7 +226,6 @@ pub(super) fn inspect_message(
     let class = match kind.class() {
         MessageCategory::DhtControl => ScheduledDeliveryClass::Control,
         MessageCategory::Storage => ScheduledDeliveryClass::Storage,
-        MessageCategory::E2e => ScheduledDeliveryClass::E2e,
         MessageCategory::Application => ScheduledDeliveryClass::Application,
     };
     Ok((class, transaction_id))

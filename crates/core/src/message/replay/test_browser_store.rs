@@ -30,8 +30,18 @@ async fn test_browser_store_fails_closed_only_on_the_stream_of_an_undecodable_ro
     <IdbStorage as KvStorageInterface<ReplayRecord>>::clear(&storage)
         .await
         .expect("IndexedDB clears");
-    let corrupt = StreamKey::new(7, Did::from(1_u32), Did::from(99_u32), MessageCategory::E2e);
-    let intact = StreamKey::new(7, Did::from(2_u32), Did::from(99_u32), MessageCategory::E2e);
+    let corrupt = StreamKey::new(
+        7,
+        Did::from(1_u32),
+        Did::from(99_u32),
+        MessageCategory::Application,
+    );
+    let intact = StreamKey::new(
+        7,
+        Did::from(2_u32),
+        Did::from(99_u32),
+        MessageCategory::Application,
+    );
     let corrupt_key = super::store::record_key(super::store::ReplayTable::Receiver, &corrupt)
         .expect("record key encodes");
     storage
@@ -91,7 +101,7 @@ async fn test_concurrent_browser_admissions_share_batches_and_survive_a_reopen()
             7,
             Did::from(origin),
             Did::from(99_u32),
-            MessageCategory::E2e,
+            MessageCategory::Application,
         )
     };
     let replay = TransactionReplay::new_shared(Box::new(storage));

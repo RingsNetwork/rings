@@ -6,7 +6,7 @@ use super::*;
 const MODEL_CAPACITY: usize = 8;
 /// A window small enough for short traces to reach the in-flight bound.
 const MODEL_WINDOW: usize = 2;
-const ACTION_CARDINALITY: usize = 13;
+const ACTION_CARDINALITY: usize = 12;
 const TRACE_LENGTH: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -47,18 +47,18 @@ impl SchedulerHarness {
             return;
         }
         match action {
-            0..=3 => self.submit(CLASSES[action]),
-            4 => {
+            0..=2 => self.submit(CLASSES[action]),
+            3 => {
                 let _ = self.admit_one_frame();
             }
-            5 => self.complete_delivery(false),
-            6 => self.complete_delivery(true),
-            7 => self.cancel_ready(|id| id.is_multiple_of(2)),
-            8 => self.cancel_ready(|id| !id.is_multiple_of(2)),
-            9 => self.fail_admission(),
-            10 => self.terminate_delivery(false),
-            11 => self.terminate_delivery(true),
-            12 => self.shutdown(),
+            4 => self.complete_delivery(false),
+            5 => self.complete_delivery(true),
+            6 => self.cancel_ready(|id| id.is_multiple_of(2)),
+            7 => self.cancel_ready(|id| !id.is_multiple_of(2)),
+            8 => self.fail_admission(),
+            9 => self.terminate_delivery(false),
+            10 => self.terminate_delivery(true),
+            11 => self.shutdown(),
             _ => {}
         }
         assert!(self.live.len() <= MODEL_CAPACITY);

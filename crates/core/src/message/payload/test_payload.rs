@@ -795,7 +795,7 @@ fn test_transaction_verify_rejects_origin_swap_with_shared_delegatee_session() -
     Ok(())
 }
 
-/// Law (category boundary, #1280): `MessageCategory::E2e` and `MessageCategory::Application`
+/// Law (category boundary, #1280): `MessageCategory::Application`
 /// frames never emit `FrameKind::CompressedPayload` on the wire and are rejected if forged as
 /// `FrameKind::CompressedPayload`.
 #[test]
@@ -825,7 +825,7 @@ fn test_compressed_payload_is_restricted_to_dht_control_and_storage() -> Result<
                 assert_eq!(payload.to_wire()?.as_ref(), forged.as_ref());
                 assert_eq!(MessagePayload::from_wire(&forged)?, payload);
             }
-            MessageCategory::E2e | MessageCategory::Application => {
+            MessageCategory::Application => {
                 let emitted = payload.to_wire()?;
                 assert_eq!(emitted[8], 0);
                 assert!(matches!(

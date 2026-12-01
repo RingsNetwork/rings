@@ -118,7 +118,7 @@ impl CreditWindow {
     pub const fn of(index: CreditIndex) -> Self {
         match index {
             CreditIndex::C0 => Self::PRODUCTION,
-            CreditIndex::C1 | CreditIndex::C2 | CreditIndex::C3 => Self::POOLED,
+            CreditIndex::C1 | CreditIndex::C2 => Self::POOLED,
         }
     }
 
@@ -201,24 +201,22 @@ pub(crate) enum LaneSignal {
 /// exactly as they share its ordering (`channel(lane) ≜ pool[lane mod |pool|]`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CreditIndex {
-    /// Channel 0.
+    /// Channel 0 (`DhtControl`).
     C0,
-    /// Channel 1.
+    /// Channel 1 (`Storage`).
     C1,
-    /// Channel 2.
+    /// Channel 2 (`Application`).
     C2,
-    /// Channel 3.
-    C3,
 }
 
 const _: () = assert!(
-    CHANNEL_POOL_SIZE == 4,
+    CHANNEL_POOL_SIZE == 3,
     "CreditIndex and PerLane name one variant and one value per data channel"
 );
 
 impl CreditIndex {
     /// Every index, in channel order.
-    pub const ALL: [Self; 4] = [Self::C0, Self::C1, Self::C2, Self::C3];
+    pub const ALL: [Self; 3] = [Self::C0, Self::C1, Self::C2];
 
     /// The least lane of the channel, which credit frames are sent on, logs name, and an
     /// admitted frame reports as the lane it arrived on.
@@ -232,14 +230,13 @@ pub const fn credit_index(lane: ChannelLane) -> CreditIndex {
     match lane.index() % CHANNEL_POOL_SIZE {
         0 => CreditIndex::C0,
         1 => CreditIndex::C1,
-        2 => CreditIndex::C2,
-        _ => CreditIndex::C3,
+        _ => CreditIndex::C2,
     }
 }
 
 /// One value per credit index; selecting by a [`CreditIndex`] is total.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct PerLane<T>([T; 4]);
+pub struct PerLane<T>([T; 3]);
 
 impl<T> PerLane<T> {
     /// The values `value(index)` of every index.
@@ -257,24 +254,22 @@ impl<T> Index<CreditIndex> for PerLane<T> {
     type Output = T;
 
     fn index(&self, index: CreditIndex) -> &T {
-        let [c0, c1, c2, c3] = &self.0;
+        let [c0, c1, c2] = &self.0;
         match index {
             CreditIndex::C0 => c0,
             CreditIndex::C1 => c1,
             CreditIndex::C2 => c2,
-            CreditIndex::C3 => c3,
         }
     }
 }
 
 impl<T> IndexMut<CreditIndex> for PerLane<T> {
     fn index_mut(&mut self, index: CreditIndex) -> &mut T {
-        let [c0, c1, c2, c3] = &mut self.0;
+        let [c0, c1, c2] = &mut self.0;
         match index {
             CreditIndex::C0 => c0,
             CreditIndex::C1 => c1,
             CreditIndex::C2 => c2,
-            CreditIndex::C3 => c3,
         }
     }
 }

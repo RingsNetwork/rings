@@ -12,13 +12,13 @@ use crate::dht::StorageSyncPurpose;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::CustomMessage;
 use crate::message::FindSuccessorReport;
 use crate::message::FindSuccessorReportHandler;
 use crate::message::Message;
 use crate::message::MessageCategory;
 use crate::message::MessageLimit;
 use crate::message::MessagePayload;
+use crate::message::ProtocolId;
 use crate::message::SyncEntriesWithSuccessor;
 use crate::message::TRANSACTION_REPLAY_WINDOW;
 use crate::swarm::application::ApplicationData;
@@ -142,19 +142,19 @@ fn backlog_index_of(bytes: &[u8]) -> Option<usize> {
 
 /// The index an Application message of this test carries, if `payload` is one.
 fn backlog_index(payload: &MessagePayload) -> Result<Option<usize>> {
-    let Message::CustomMessage(message) = payload.transaction.data::<Message>()? else {
+    let Message::App(message) = payload.transaction.data::<Message>()? else {
         return Ok(None);
     };
-    Ok(backlog_index_of(message.0.as_slice()))
+    Ok(backlog_index_of(message.payload.as_ref()))
 }
 
 /// The index a delivery read from the application inbox carries, if it is a backlog message.
 fn delivered_backlog_index(delivery: &ApplicationDelivery) -> Option<usize> {
     match delivery {
         ApplicationDelivery::Message(ApplicationMessage {
-            data: ApplicationData::Custom(CustomMessage(bytes)),
+            data: ApplicationData::App(app),
             ..
-        }) => backlog_index_of(bytes),
+        }) => backlog_index_of(app.payload.as_ref()),
         _ => None,
     }
 }
@@ -194,7 +194,7 @@ async fn test_a_stalled_class_channel_holds_only_its_class_and_keeps_its_order()
     let inbox = node2.swarm.application_inbox()?;
     node2
         .swarm
-        .set_admission_delegation(BACKLOG_PREFIX.as_bytes().to_vec(), MessageLimit::Delegated);
+        .set_admission_delegation(ProtocolId::Raw, MessageLimit::Delegated);
     let lane_hold = node2
         .swarm
         .transport

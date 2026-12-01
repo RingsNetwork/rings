@@ -215,7 +215,10 @@ fn test_each_lane_admits_exactly_its_own_credit_window() {
         [LANE_CREDIT_WINDOW; CHANNEL_POOL_SIZE as usize]
     );
     drop(held);
-    assert_eq!(callback.link_credit().occupancy(), [0, 0, 0, 0]);
+    assert_eq!(
+        callback.link_credit().occupancy(),
+        [0; CHANNEL_POOL_SIZE as usize]
+    );
 }
 
 /// A credit frame is applied, not admitted: it takes no place in any window and is never
@@ -233,7 +236,10 @@ fn test_credit_frames_are_applied_and_never_admitted() {
             InboundFrameAdmission::Credit
         ));
     }
-    assert_eq!(callback.link_credit().occupancy(), [0, 0, 0, 0]);
+    assert_eq!(
+        callback.link_credit().occupancy(),
+        [0; CHANNEL_POOL_SIZE as usize]
+    );
 }
 
 /// A remote-created data channel is admitted by the lane its label names, once per lane; a
@@ -265,7 +271,7 @@ fn test_a_terminal_state_fails_a_sender_waiting_for_credit() {
     use futures::FutureExt;
 
     let callback = callback("peer");
-    let lane = ChannelLane::new(3);
+    let lane = ChannelLane::new(2);
     let held = reserve_window(&callback, lane);
     let mut waiting = Box::pin(callback.link_credit().reserve(lane));
     assert!(waiting.as_mut().now_or_never().is_none());

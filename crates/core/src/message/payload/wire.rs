@@ -573,9 +573,9 @@ impl<'a> WirePayload<'a> {
     /// eligible for outer wire-frame compression (`MessageCategory::DhtControl` or
     /// `MessageCategory::Storage`).
     ///
-    /// Law (compression boundary, #1280): `MessageCategory::E2e` and
-    /// `MessageCategory::Application` (including fixed-width Onion frames) never compress on the
-    /// wire and are rejected if received as [`FrameKind::CompressedPayload`].
+    /// Law (compression boundary, #1280): `MessageCategory::Application` (including E2E and
+    /// fixed-width Onion frames) never compresses on the wire and is rejected if received as
+    /// [`FrameKind::CompressedPayload`].
     pub(crate) fn permits_wire_compression(&self) -> bool {
         MessageKind::from_wire(self.transaction.data.as_ref()).is_ok_and(|kind| {
             matches!(

@@ -552,7 +552,7 @@ fn test_a_chunk_that_changes_lanes_is_refused_and_the_message_keeps_its_carrier(
 
     let mut reassembler = MessageReassembler::new();
     let now = get_epoch_ms();
-    let (data, other) = (ChannelLane::new(3), ChannelLane::PRIORITY);
+    let (data, other) = (ChannelLane::new(2), ChannelLane::PRIORITY);
     let meta = ChunkMeta::default();
     let chunk = |position, bytes: &'static [u8]| Chunk {
         chunk: [position, 2],

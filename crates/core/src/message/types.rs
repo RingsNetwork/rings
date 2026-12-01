@@ -22,9 +22,6 @@ use crate::dht::StorageSyncPurpose;
 use crate::dht::TopoInfo;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::e2e::E2eHandshakeRequest;
-use crate::message::e2e::E2eHandshakeResponse;
-use crate::message::e2e::E2eStreamFrame;
 
 mod relay_holder;
 mod store_report;
@@ -419,12 +416,174 @@ impl SyncEntriesWithSuccessorReport {
     }
 }
 
-/// An opaque application message. Core routes it like any payload and, at its destination,
-/// hands it to the application as
-/// [`ApplicationData::Custom`](crate::swarm::application::ApplicationData::Custom) through the
-/// [`ApplicationInbox`](crate::swarm::application::ApplicationInbox).
-#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
-pub struct CustomMessage(pub Vec<u8>);
+/// Maximum UTF-8 byte length of a custom named extension protocol identifier.
+pub const MAX_PROTOCOL_NAMESPACE_LEN: usize = 128;
+
+/// Builtin extension protocol identifiers with compact single-varint wire tags.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum BuiltinProtocol {
+    /// Onion circuit cell transport (`"onion-circuit"`).
+    OnionCircuit,
+    /// TCP stream relay (`"tcp"`).
+    Tcp,
+    /// UDP datagram relay (`"udp"`).
+    Udp,
+    /// Session-keyed ECIES end-to-end encrypted stream (`"e2e"`).
+    E2e,
+    /// Echo diagnostic protocol (`"echo"`).
+    Echo,
+}
+
+impl BuiltinProtocol {
+    /// Canonical namespace string of this builtin protocol.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnionCircuit => "onion-circuit",
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::E2e => "e2e",
+            Self::Echo => "echo",
+        }
+    }
+
+    /// Resolve `namespace` to its builtin protocol identifier, if `namespace` names a builtin.
+    pub fn from_namespace(namespace: &str) -> Option<Self> {
+        match namespace {
+            "onion-circuit" => Some(Self::OnionCircuit),
+            "tcp" => Some(Self::Tcp),
+            "udp" => Some(Self::Udp),
+            "e2e" => Some(Self::E2e),
+            "echo" => Some(Self::Echo),
+            _ => None,
+        }
+    }
+}
+
+/// Protocol discriminator of an application-plane message ([`AppMessage`]).
+///
+/// Canonical wire law (`|Rep| == |Spec|`):
+/// - un-namespaced raw bytes travel as [`Self::Raw`],
+/// - builtin namespaces (`"onion-circuit"`, `"tcp"`, `"udp"`, `"e2e"`, `"echo"`) travel as
+///   [`Self::Builtin`], and
+/// - custom extension namespaces (`1..=128` UTF-8 bytes disjoint from every builtin name) travel
+///   as [`Self::Named`].
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum ProtocolId {
+    /// Raw caller payload bytes without an extension namespace.
+    Raw,
+    /// Builtin extension protocol identifier.
+    Builtin(BuiltinProtocol),
+    /// Custom named extension protocol (`1..=128` UTF-8 bytes, never shadowing a builtin name).
+    Named(String),
+}
+
+/// Serde wire mirror of [`ProtocolId`] validated on deserialization.
+#[derive(Deserialize)]
+#[serde(rename = "ProtocolId")]
+enum ProtocolIdWire {
+    /// Raw caller payload bytes without an extension namespace.
+    Raw,
+    /// Builtin extension protocol identifier.
+    Builtin(BuiltinProtocol),
+    /// Custom named extension protocol.
+    Named(String),
+}
+
+impl<'de> Deserialize<'de> for ProtocolId {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        match ProtocolIdWire::deserialize(deserializer)? {
+            ProtocolIdWire::Raw => Ok(Self::Raw),
+            ProtocolIdWire::Builtin(builtin) => Ok(Self::Builtin(builtin)),
+            ProtocolIdWire::Named(name) => {
+                if name.is_empty() || name.len() > MAX_PROTOCOL_NAMESPACE_LEN {
+                    return Err(serde::de::Error::custom("invalid ProtocolId::Named length"));
+                }
+                if BuiltinProtocol::from_namespace(name.as_str()).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "non-canonical ProtocolId::Named shadows builtin protocol",
+                    ));
+                }
+                Ok(Self::Named(name))
+            }
+        }
+    }
+}
+
+impl ProtocolId {
+    /// Onion circuit cell transport (`"onion-circuit"`).
+    pub const ONION_CIRCUIT: Self = Self::Builtin(BuiltinProtocol::OnionCircuit);
+    /// TCP stream relay (`"tcp"`).
+    pub const TCP: Self = Self::Builtin(BuiltinProtocol::Tcp);
+    /// UDP datagram relay (`"udp"`).
+    pub const UDP: Self = Self::Builtin(BuiltinProtocol::Udp);
+    /// Session-keyed ECIES end-to-end encrypted stream (`"e2e"`).
+    pub const E2E: Self = Self::Builtin(BuiltinProtocol::E2e);
+    /// Echo diagnostic protocol (`"echo"`).
+    pub const ECHO: Self = Self::Builtin(BuiltinProtocol::Echo);
+
+    /// Map a non-empty extension `namespace` (`<= 128` bytes) to its canonical [`ProtocolId`].
+    pub fn from_namespace(namespace: &str) -> Result<Self> {
+        if namespace.is_empty() || namespace.len() > MAX_PROTOCOL_NAMESPACE_LEN {
+            return Err(Error::InvalidMessage(format!(
+                "invalid protocol namespace length {}",
+                namespace.len()
+            )));
+        }
+        if let Some(builtin) = BuiltinProtocol::from_namespace(namespace) {
+            return Ok(Self::Builtin(builtin));
+        }
+        Ok(Self::Named(namespace.to_owned()))
+    }
+
+    /// Return the extension namespace string of this protocol, or `None` for [`Self::Raw`].
+    pub fn namespace(&self) -> Option<&str> {
+        match self {
+            Self::Raw => None,
+            Self::Builtin(builtin) => Some(builtin.as_str()),
+            Self::Named(name) => Some(name.as_str()),
+        }
+    }
+
+    /// Retained heap bytes beyond `size_of::<Self>()`.
+    pub(crate) fn extra_weight(&self) -> usize {
+        match self {
+            Self::Raw | Self::Builtin(_) => 0,
+            Self::Named(name) => name.len(),
+        }
+    }
+}
+
+/// An application-plane message routed by Chord and handed to the destination's application inbox
+/// as [`ApplicationData::App`](crate::swarm::application::ApplicationData::App).
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AppMessage {
+    /// Protocol discriminator selecting raw delivery or a named extension protocol.
+    pub proto: ProtocolId,
+    /// Protocol-owned payload bytes.
+    pub payload: Bytes,
+}
+
+impl AppMessage {
+    /// Construct an [`AppMessage`] for `proto` and `payload`.
+    pub fn new(proto: ProtocolId, payload: impl Into<Bytes>) -> Self {
+        Self {
+            proto,
+            payload: payload.into(),
+        }
+    }
+
+    /// Construct an un-namespaced raw [`AppMessage`].
+    pub fn raw(payload: impl Into<Bytes>) -> Self {
+        Self::new(ProtocolId::Raw, payload)
+    }
+
+    /// Construct a namespaced [`AppMessage`] using the canonical [`ProtocolId`] of `namespace`.
+    pub fn for_namespace(namespace: &str, payload: impl Into<Bytes>) -> Result<Self> {
+        Ok(Self::new(ProtocolId::from_namespace(namespace)?, payload))
+    }
+}
 
 /// MessageType enum Report contain FindSuccessorSend.
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -480,44 +639,38 @@ macro_rules! with_message_variants {
             8 => SyncEntriesWithSuccessor(SyncEntriesWithSuccessor): Storage, StorageRoute,
             /// Response after synced entries are durably persisted.
             9 => SyncEntriesWithSuccessorReport(SyncEntriesWithSuccessorReport): Storage, NoStorageRoute,
-            /// Custom messages.
-            10 => CustomMessage(CustomMessage): Application, NoStorageRoute,
-            /// Request to negotiate E2E ElGamal encryption with a signed public key.
-            11 => E2eHandshakeRequest(E2eHandshakeRequest): E2e, NoStorageRoute,
-            /// Response accepting E2E ElGamal encryption with a signed public key.
-            12 => E2eHandshakeResponse(E2eHandshakeResponse): E2e, NoStorageRoute,
-            /// Direct ElGamal-encrypted E2E stream frame.
-            13 => E2eStreamFrame(E2eStreamFrame): E2e, NoStorageRoute,
+            /// Application-plane message tagged by protocol discriminator.
+            10 => App(AppMessage): Application, NoStorageRoute,
             /// Remote message of query topological info of a node.
-            14 => QueryForTopoInfoSend(QueryForTopoInfoSend): DhtControl, NoStorageRoute,
+            11 => QueryForTopoInfoSend(QueryForTopoInfoSend): DhtControl, NoStorageRoute,
             /// Response of QueryForTopoInfoSend.
-            15 => QueryForTopoInfoReport(QueryForTopoInfoReport): DhtControl, NoStorageRoute,
+            12 => QueryForTopoInfoReport(QueryForTopoInfoReport): DhtControl, NoStorageRoute,
             /// A node passing the previous relay holder it knows to its successor head.
-            16 => AnnounceRelayHolder(AnnounceRelayHolder): Storage, NoStorageRoute,
+            13 => AnnounceRelayHolder(AnnounceRelayHolder): Storage, NoStorageRoute,
             /// A recipient fetching its relay inbox from its holder.
-            17 => FetchRelayInbox(FetchRelayInbox): Storage, NoStorageRoute,
+            14 => FetchRelayInbox(FetchRelayInbox): Storage, NoStorageRoute,
             /// The holder's answer to FetchRelayInbox.
-            18 => RelayInboxReport(RelayInboxReport): Storage, NoStorageRoute,
+            15 => RelayInboxReport(RelayInboxReport): Storage, NoStorageRoute,
             /// A relay hold refused by its target, reported to its writer.
-            19 => RelayCarrierRefused(RelayCarrierRefused): Storage, NoStorageRoute,
+            16 => RelayCarrierRefused(RelayCarrierRefused): Storage, NoStorageRoute,
             /// A relay hold taken by its holder, acknowledged to its writer.
-            20 => RelayCarrierHeld(RelayCarrierHeld): Storage, NoStorageRoute,
+            17 => RelayCarrierHeld(RelayCarrierHeld): Storage, NoStorageRoute,
             /// A keeper asking a relay key's owner for its holder.
-            21 => FindRelayHolder(FindRelayHolder): Storage, NoStorageRoute,
+            18 => FindRelayHolder(FindRelayHolder): Storage, NoStorageRoute,
             /// The owner's answer to FindRelayHolder.
-            22 => RelayHolderFound(RelayHolderFound): Storage, NoStorageRoute,
+            19 => RelayHolderFound(RelayHolderFound): Storage, NoStorageRoute,
             /// A holder forwarding a hold it took to another member of the hold's key.
-            23 => ReplicateRelayHold(ReplicateRelayHold): Storage, NoStorageRoute,
+            20 => ReplicateRelayHold(ReplicateRelayHold): Storage, NoStorageRoute,
             /// A node's declaration of relay custody once it changes after the handshake.
-            24 => DeclareRelayCustody(DeclareRelayCustody): Storage, NoStorageRoute,
+            21 => DeclareRelayCustody(DeclareRelayCustody): Storage, NoStorageRoute,
             /// A member's coalesced repair offer to one chain neighbour.
-            25 => RelayCarrierDigests(RelayCarrierDigests): Storage, NoStorageRoute,
+            22 => RelayCarrierDigests(RelayCarrierDigests): Storage, NoStorageRoute,
             /// A chain neighbour asking for the carriers it lacks.
-            26 => RelayCarriersWanted(RelayCarriersWanted): Storage, NoStorageRoute,
+            23 => RelayCarriersWanted(RelayCarriersWanted): Storage, NoStorageRoute,
             /// The owner's report of a reported entry operation, to its origin (#866).
-            27 => EntryStoreReport(EntryStoreReport): Storage, NoStorageRoute,
+            24 => EntryStoreReport(EntryStoreReport): Storage, NoStorageRoute,
             /// A leaving node's best-effort departure announcement to its predecessor and successor head (#1057).
-            28 => Leave(Leave): DhtControl, NoStorageRoute,
+            25 => Leave(Leave): DhtControl, NoStorageRoute,
         }
     };
 }
@@ -663,9 +816,7 @@ pub enum MessageCategory {
     DhtControl,
     /// DHT entry lookup, mutation, and synchronization.
     Storage,
-    /// End-to-end handshake and encrypted stream messages.
-    E2e,
-    /// Application-owned custom messages.
+    /// Application-owned messages and extension protocols.
     Application,
 }
 
@@ -674,7 +825,7 @@ const _: () =
 
 impl MessageCategory {
     /// Number of disjoint traffic categories used to size lane tables.
-    pub(crate) const COUNT: usize = 4;
+    pub(crate) const COUNT: usize = 3;
 
     /// The connection lane a category travels on: one lane per category (#906), chosen by the
     /// sender and enforced by the receiver, so the priority lane carries DHT
@@ -695,8 +846,7 @@ impl MessageCategory {
         match self {
             Self::DhtControl => 0,
             Self::Storage => 1,
-            Self::E2e => 2,
-            Self::Application => 3,
+            Self::Application => 2,
         }
     }
 }
@@ -708,9 +858,14 @@ impl std::fmt::Display for Message {
 }
 
 impl Message {
-    /// Wrap a data of message into CustomMessage.
+    /// Wrap raw un-namespaced bytes into [`Message::App`] with [`ProtocolId::Raw`].
     pub fn custom(msg: &[u8]) -> Result<Message> {
-        Ok(Message::CustomMessage(CustomMessage(msg.to_vec())))
+        Ok(Message::App(AppMessage::raw(Bytes::copy_from_slice(msg))))
+    }
+
+    /// Construct a [`Message::App`] for `proto` and `payload`.
+    pub fn app(proto: ProtocolId, payload: impl Into<Bytes>) -> Message {
+        Message::App(AppMessage::new(proto, payload))
     }
 
     /// Whether this report honours its request's signed `reply_via`: exactly the report a node
@@ -740,10 +895,11 @@ impl Message {
     }
 }
 
-impl std::fmt::Debug for CustomMessage {
+impl std::fmt::Debug for AppMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CustomMessage")
-            .field("size", &self.0.len())
+        f.debug_struct("AppMessage")
+            .field("proto", &self.proto)
+            .field("size", &self.payload.len())
             .finish()
     }
 }
