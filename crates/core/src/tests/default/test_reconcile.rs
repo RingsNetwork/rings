@@ -4,7 +4,6 @@
 use bytes::Bytes;
 use serde::Serialize;
 
-use crate::algebra::riblt::MAX_RIBLT_TOTAL_SYMBOLS;
 use crate::algebra::CodedSymbol;
 use crate::algebra::ReconcileItem;
 use crate::algebra::SetFingerprint;
@@ -26,7 +25,11 @@ use crate::message::Message;
 use crate::message::ReconcileContinuation;
 use crate::message::ReconcilePayload;
 use crate::message::ReconcileScope;
+use crate::message::WantedKeys;
+use crate::message::WindowCount;
 use crate::message::MAX_RECONCILE_FALLBACK_ITEMS;
+use crate::message::MAX_RECONCILE_WANTED_KEYS;
+use crate::message::MAX_RECONCILE_WINDOW_SYMBOLS;
 use crate::storage::MemStorage;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::SwarmBuilder;
@@ -317,10 +320,8 @@ async fn test_fallback_items_cursor_pagination_recovers_beyond_single_page() -> 
         .plan_storage_republish(redundancy, &connected, now_ms)
         .await?;
     let a_items = offers.remove(&node_b.did()).unwrap_or_default();
-    let mut current_sketch = Some(crate::dht::build_initial_reconcile_sketch(
-        ReconcileScope::AffineStorage,
-        a_items,
-    ));
+    let mut current_sketch =
+        crate::dht::build_initial_reconcile_sketch(ReconcileScope::AffineStorage, a_items);
 
     let mut total_wanted = std::collections::BTreeSet::new();
     let mut rounds = 0_usize;
@@ -350,14 +351,15 @@ async fn test_fallback_items_cursor_pagination_recovers_beyond_single_page() -> 
     Ok(())
 }
 
-/// Wire DoS defense: out-of-range `start_index` / `next_index` (`>= MAX_RIBLT_TOTAL_SYMBOLS`) and
-/// non-ascending `FallbackItems` pages are rejected during deserialization.
+/// Wire refinement-type defense: invalid `WindowCount` (`0`, `>128`), empty `SymbolWindow`,
+/// empty / duplicate / unsorted / oversized `FallbackPage`, and oversized `WantedKeys` are
+/// rejected streamingly during deserialization (`|Rep| == |Spec|`).
 #[test]
 fn test_reconcile_wire_bounds_reject_adversarial_indices_and_unsorted_fallback() -> Result<()> {
     #[derive(Serialize)]
     enum RawContinuation {
         Complete,
-        MoreSymbols { next_index: u32, count: u16 },
+        MoreSymbols { next_index: u8, count: u8 },
     }
     #[derive(Serialize)]
     struct RawRequest {
@@ -366,36 +368,46 @@ fn test_reconcile_wire_bounds_reject_adversarial_indices_and_unsorted_fallback()
         wanted_keys: Vec<Did>,
         continuation: RawContinuation,
     }
+    let _ = RawContinuation::Complete;
 
-    for bad_next in [MAX_RIBLT_TOTAL_SYMBOLS as u32, u32::MAX] {
+    for bad_count in [0_u8, (MAX_RECONCILE_WINDOW_SYMBOLS as u8) + 1, u8::MAX] {
         let raw = rings_codec::serialize(&RawRequest {
             scope: ReconcileScope::RelayChain,
             target_fingerprint: SetFingerprint::default(),
             wanted_keys: Vec::new(),
             continuation: RawContinuation::MoreSymbols {
-                next_index: bad_next,
-                count: 1,
+                next_index: 4,
+                count: bad_count,
             },
         })
         .map_err(crate::error::Error::CodecSerialize)?;
-        let decoded: std::result::Result<EntryReconcileRequest, _> = rings_codec::deserialize(&raw);
         assert!(
-            decoded.is_err(),
-            "expected rejection for next_index={bad_next}"
+            rings_codec::deserialize::<EntryReconcileRequest>(&raw).is_err(),
+            "expected rejection for count={bad_count}"
         );
     }
-    let _ = RawContinuation::Complete;
 
+    let oversized_wanted = rings_codec::serialize(&RawRequest {
+        scope: ReconcileScope::RelayChain,
+        target_fingerprint: SetFingerprint::default(),
+        wanted_keys: vec![Did::from(1_u32); MAX_RECONCILE_WANTED_KEYS + 1],
+        continuation: RawContinuation::Complete,
+    })
+    .map_err(crate::error::Error::CodecSerialize)?;
+    assert!(rings_codec::deserialize::<EntryReconcileRequest>(&oversized_wanted).is_err());
+
+    #[derive(Serialize)]
+    enum RawFallbackPage {
+        Last(Vec<ReconcileItem>),
+        More(Vec<ReconcileItem>),
+    }
     #[derive(Serialize)]
     enum RawPayload {
         Symbols {
-            start_index: u32,
+            start_index: u8,
             symbols: Vec<CodedSymbol>,
         },
-        FallbackItems {
-            items: Vec<ReconcileItem>,
-            has_more: bool,
-        },
+        Fallback(RawFallbackPage),
     }
     #[derive(Serialize)]
     struct RawSketch {
@@ -404,43 +416,47 @@ fn test_reconcile_wire_bounds_reject_adversarial_indices_and_unsorted_fallback()
         payload: RawPayload,
     }
 
-    let raw_bad_start = rings_codec::serialize(&RawSketch {
-        scope: ReconcileScope::AffineStorage,
-        fingerprint: SetFingerprint::default(),
-        payload: RawPayload::Symbols {
-            start_index: MAX_RIBLT_TOTAL_SYMBOLS as u32,
-            symbols: Vec::new(),
-        },
-    })
-    .map_err(crate::error::Error::CodecSerialize)?;
-    assert!(rings_codec::deserialize::<EntryReconcileSketch>(&raw_bad_start).is_err());
+    for bad_sym_len in [0_usize, MAX_RECONCILE_WINDOW_SYMBOLS + 1] {
+        let raw = rings_codec::serialize(&RawSketch {
+            scope: ReconcileScope::AffineStorage,
+            fingerprint: SetFingerprint::default(),
+            payload: RawPayload::Symbols {
+                start_index: 0,
+                symbols: vec![CodedSymbol::default(); bad_sym_len],
+            },
+        })
+        .map_err(crate::error::Error::CodecSerialize)?;
+        assert!(rings_codec::deserialize::<EntryReconcileSketch>(&raw).is_err());
+    }
 
-    let item_low = ReconcileItem::new(Did::from(1_u32), [1_u8; 32]);
-    let item_high = ReconcileItem::new(Did::from(2_u32), [2_u8; 32]);
-    let raw_unsorted = rings_codec::serialize(&RawSketch {
-        scope: ReconcileScope::AffineStorage,
-        fingerprint: SetFingerprint::default(),
-        payload: RawPayload::FallbackItems {
-            items: vec![item_high, item_low],
-            has_more: false,
-        },
-    })
-    .map_err(crate::error::Error::CodecSerialize)?;
-    assert!(rings_codec::deserialize::<EntryReconcileSketch>(&raw_unsorted).is_err());
+    let item_low = ReconcileItem::new(Did::from(1_u32), Did::from(1_u32), [1_u8; 32]);
+    let item_high = ReconcileItem::new(Did::from(2_u32), Did::from(2_u32), [2_u8; 32]);
+    for bad_fallback in [
+        RawFallbackPage::Last(Vec::new()),
+        RawFallbackPage::More(Vec::new()),
+        RawFallbackPage::Last(vec![item_low, item_low]),
+        RawFallbackPage::More(vec![item_high, item_low]),
+    ] {
+        let raw = rings_codec::serialize(&RawSketch {
+            scope: ReconcileScope::AffineStorage,
+            fingerprint: SetFingerprint::default(),
+            payload: RawPayload::Fallback(bad_fallback),
+        })
+        .map_err(crate::error::Error::CodecSerialize)?;
+        assert!(rings_codec::deserialize::<EntryReconcileSketch>(&raw).is_err());
+    }
     let _ = ReconcileContinuation::Complete;
-    let _ = ReconcilePayload::FallbackItems {
-        items: Vec::new(),
-        has_more: false,
-    };
     Ok(())
 }
 
-/// Law (Coset Uniqueness, Sybil Gate & Monotonic Mutation Fallback):
-/// 1. Two distinct `Data` entries sharing the same `rotate_affine(4)` placement coset do not
-///    abort `plan_storage_republish` and emit strictly ascending unique keys in `FallbackItems`.
+/// Law (Coset Non-Starvation, Sybil Gate & Monotonic Mutation Fallback):
+/// 1. When two distinct `Data` entries share the same `rotate_affine(4)` placement coset and node B's
+///    slot `b_owns[0]` is already occupied by one carrier while node A offers the other alongside
+///    normal entries, B neither requests `b_owns[0]` in a pull loop nor aborts innocent entries in
+///    live `repair_storage()` / `EntrySync::Push` batches (`EntryDidNotEqual` skips only that slot).
 /// 2. Unreferenced Sybil origins are rejected in `O(1)` without allocating decoder sessions.
 /// 3. Concurrent set mutations between `Symbols` and `MoreSymbols` switch directly to
-///    `FallbackItems` instead of restarting `(0, 4)` in a ping-pong loop.
+///    `Fallback` instead of restarting `(0, 4)` in a ping-pong loop.
 #[tokio::test]
 async fn test_coset_uniqueness_sybil_gate_and_mutation_fallback_termination() -> Result<()> {
     let k1 =
@@ -450,8 +466,12 @@ async fn test_coset_uniqueness_sybil_gate_and_mutation_fallback_termination() ->
     let redundancy = 4_u16;
     let node_a = build_vnode_node(&k1, redundancy, 16)?;
     let node_b = build_vnode_node(&k2, redundancy, 16)?;
+    manually_establish_connection(&node_a.swarm, &node_b.swarm).await;
+    wait_for_msgs([&node_a, &node_b]).await;
     node_a.dht().admit_connected(node_b.did(), None)?;
     node_b.dht().admit_connected(node_a.did(), None)?;
+    node_a.dht().notify(node_b.did())?;
+    node_b.dht().notify(node_a.did())?;
 
     let now_ms = 1_700_000_000_000_u128;
     let base_did = (0..512_u32)
@@ -462,11 +482,24 @@ async fn test_coset_uniqueness_sybil_gate_and_mutation_fallback_termination() ->
         })
         .expect("must find coset with >=2 A placements and >=1 B placement");
     let coset = base_did.rotate_affine(redundancy)?;
-    let (a_owns, _b_owns) = shared_affine_placements(&node_a, &node_b, base_did, redundancy)?;
-    let coset_sibling_did = coset[1];
-    let entry_1 = live_entry(base_did, vec![Bytes::from_static(b"e1")], EntryKind::Data);
-    let entry_2 = live_entry(
-        coset_sibling_did,
+    let (a_owns, b_owns) = shared_affine_placements(&node_a, &node_b, base_did, redundancy)?;
+    let contested_slot = b_owns[0];
+    let coset_sibling_did = coset
+        .iter()
+        .copied()
+        .find(|&d| d != base_did)
+        .expect("distinct coset sibling");
+    // Determine which carrier wins `contested_slot` on A so we occupy B's `contested_slot` with
+    // the OTHER carrier, exercising the exact adversarial coset conflict.
+    let (winner_did, occupant_did) =
+        if (contested_slot - base_did) < (contested_slot - coset_sibling_did) {
+            (base_did, coset_sibling_did)
+        } else {
+            (coset_sibling_did, base_did)
+        };
+    let entry_winner = live_entry(winner_did, vec![Bytes::from_static(b"e1")], EntryKind::Data);
+    let entry_occupant = live_entry(
+        occupant_did,
         vec![Bytes::from_static(b"e2")],
         EntryKind::Data,
     );
@@ -475,7 +508,7 @@ async fn test_coset_uniqueness_sybil_gate_and_mutation_fallback_termination() ->
         .storage
         .put(
             &StorageKey::new(EntryKind::Data, a_owns[0]).to_string(),
-            &entry_1,
+            &entry_winner,
         )
         .await?;
     node_a
@@ -483,7 +516,15 @@ async fn test_coset_uniqueness_sybil_gate_and_mutation_fallback_termination() ->
         .storage
         .put(
             &StorageKey::new(EntryKind::Data, a_owns[1]).to_string(),
-            &entry_2,
+            &entry_occupant,
+        )
+        .await?;
+    node_b
+        .dht()
+        .storage
+        .put(
+            &StorageKey::new(EntryKind::Data, contested_slot).to_string(),
+            &entry_occupant,
         )
         .await?;
 
@@ -494,7 +535,8 @@ async fn test_coset_uniqueness_sybil_gate_and_mutation_fallback_termination() ->
         .await?;
     let a_items = offers.remove(&node_b.did()).unwrap_or_default();
     let initial_sketch =
-        crate::dht::build_initial_reconcile_sketch(ReconcileScope::AffineStorage, a_items);
+        crate::dht::build_initial_reconcile_sketch(ReconcileScope::AffineStorage, a_items)
+            .expect("non-empty coset items");
 
     // 2. Unreferenced Sybil origin must be ignored in O(1).
     let sybil_did = SecretKey::random().address().into();
@@ -504,16 +546,30 @@ async fn test_coset_uniqueness_sybil_gate_and_mutation_fallback_termination() ->
         .await?
         .is_none());
 
-    // 3. Mutate A's set before answering `MoreSymbols`: A must transition directly to
-    // `FallbackItems` (strictly ascending unique keys on wire), never restarting `Symbols(0)`.
-    let _ = seed_shared_entries(&node_a, &node_b, redundancy, "mutated", 0, 6, false).await?;
+    // Occupied `contested_slot` on B holds `occupant_did != winner_did`: B must NOT ask to pull
+    // `contested_slot` when ingesting A's sketch!
+    if let Some(req) = node_b
+        .dht()
+        .ingest_reconcile_sketch(node_a.did(), &initial_sketch, redundancy, now_ms)
+        .await?
+    {
+        assert!(
+            !req.wanted_keys.contains(&contested_slot),
+            "occupied coset slot must never trigger a doomed pull request"
+        );
+    }
+
+    // 3. Mutate A's set with 6 innocent entries: live `repair_storage()` AND `Fallback` mutation
+    // transition must deliver every innocent entry to B without starving behind `contested_slot`.
+    let innocent_on_b =
+        seed_shared_entries(&node_a, &node_b, redundancy, "mutated", 0, 6, false).await?;
     let req_more = EntryReconcileRequest {
         scope: ReconcileScope::AffineStorage,
         target_fingerprint: initial_sketch.fingerprint,
-        wanted_keys: Vec::new(),
+        wanted_keys: WantedKeys::try_from_vec(Vec::new())?,
         continuation: ReconcileContinuation::MoreSymbols {
             next_index: 4,
-            count: 16,
+            count: WindowCount::new(16).expect("valid count"),
         },
     };
     let (_copies, next_sketch_opt) = node_a
@@ -521,14 +577,39 @@ async fn test_coset_uniqueness_sybil_gate_and_mutation_fallback_termination() ->
         .answer_reconcile_request(node_b.did(), &req_more, redundancy, now_ms)
         .await?;
     let next_sketch = next_sketch_opt.expect("must emit fallback continuation");
-    assert!(matches!(
-        next_sketch.payload,
-        ReconcilePayload::FallbackItems { .. }
-    ));
+    assert!(matches!(next_sketch.payload, ReconcilePayload::Fallback(_)));
     let wire = rings_codec::serialize(&next_sketch).map_err(crate::error::Error::CodecSerialize)?;
     let decoded: EntryReconcileSketch =
         rings_codec::deserialize(&wire).map_err(crate::error::Error::CodecDeserialize)?;
     assert_eq!(decoded, next_sketch);
+
+    while node_a.try_listen_once().await.is_some() {}
+    while node_b.try_listen_once().await.is_some() {}
+    node_a.swarm.stabilizer().repair_storage().await?;
+    wait_until_result("coset + innocent repair quiescent", || {
+        Ok(swarms_quiescent([
+            node_a.swarm.as_ref(),
+            node_b.swarm.as_ref(),
+        ]))
+    })
+    .await?;
+    for &p in &innocent_on_b {
+        if p == contested_slot {
+            continue;
+        }
+        let key_str = StorageKey::new(EntryKind::Data, p).to_string();
+        assert!(
+            node_b.dht().storage.get(&key_str).await?.is_some(),
+            "innocent placement {p} starved behind coset-occupied slot"
+        );
+    }
+    let kept_occupant: Entry = node_b
+        .dht()
+        .storage
+        .get(&StorageKey::new(EntryKind::Data, contested_slot).to_string())
+        .await?
+        .expect("contested slot remains populated");
+    assert_eq!(kept_occupant.did, occupant_did);
 
     node_a.swarm.close().await?;
     node_b.swarm.close().await?;

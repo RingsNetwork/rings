@@ -80,9 +80,11 @@ use crate::utils::SystemClock;
 mod relay_custody;
 use relay_custody::KeptRelayHold;
 use relay_custody::RelayHolderHints;
-/// Rateless IBLT anti-entropy reconciliation state and session cache (#1381).
+/// Pure state transitions and planners for Rateless IBLT reconciliation (#1381).
+mod reconcile_model;
+pub(crate) use reconcile_model::build_initial_reconcile_sketch;
+/// Thin effect shell binding [`reconcile_model`] to [`PeerRing`] storage and locks (#1381).
 mod relay_repair;
-pub(crate) use relay_repair::build_initial_reconcile_sketch;
 mod relay_replicas;
 use relay_replicas::NextHolder;
 use relay_replicas::PendingReplication;
@@ -197,7 +199,7 @@ pub struct PeerRing {
     /// Count of chain-neighbour losses, which wakes the chain repair task (`Law (Wake)`).
     relay_chain_losses: Epoch,
     /// Bounded FIFO cache of active multi-round RIBLT reconciliation decoders (#1381).
-    reconcile_sessions: Mutex<relay_repair::ReconcileSessions>,
+    reconcile_sessions: Mutex<reconcile_model::ReconcileSessions>,
 }
 
 /// Construction.
@@ -281,7 +283,7 @@ impl PeerRing {
             relay_next_holder: Mutex::new(NextHolder::default()),
             relay_chain_repair_due: AtomicBool::new(false),
             relay_chain_losses: Epoch::default(),
-            reconcile_sessions: Mutex::new(relay_repair::ReconcileSessions::default()),
+            reconcile_sessions: Mutex::new(reconcile_model::ReconcileSessions::default()),
         }
     }
 

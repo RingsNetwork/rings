@@ -524,7 +524,7 @@ fn test_unified_storage_and_relay_subvariants_preserve_routing_laws() -> Result<
         fingerprint: crate::algebra::SetFingerprint::default(),
         payload: ReconcilePayload::Symbols {
             start_index: 0,
-            symbols: Vec::new(),
+            symbols: SymbolWindow::try_from_vec(vec![crate::algebra::CodedSymbol::default()])?,
         },
     }));
     assert!(push.kind().requires_storage_route());

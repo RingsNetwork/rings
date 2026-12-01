@@ -37,10 +37,9 @@ pub(crate) async fn send_reconcile_sketches(
 ) -> Result<StorageRepairOutcome> {
     let mut outcome = StorageRepairOutcome::Complete;
     for (peer, items) in offers {
-        if items.is_empty() {
+        let Some(sketch) = build_initial_reconcile_sketch(scope, items) else {
             continue;
-        }
-        let sketch = build_initial_reconcile_sketch(scope, items);
+        };
         let msg = Message::EntrySync(EntrySync::ReconcileSketch(sketch));
         if let Err(error) = transport.protocol_egress().send_message(msg, peer).await {
             outcome = StorageRepairOutcome::Deferred;

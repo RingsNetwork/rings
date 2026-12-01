@@ -1,36 +1,50 @@
 //! Unified Rateless IBLT (`RIBLT`) anti-entropy wire messages (#1381).
 //!
-//! Replaces `O(|S|)` full carrier digest lists and blind full-entry republication across
-//! [`ReconcileScope::RelayChain`] and [`ReconcileScope::AffineStorage`] with bounded rateless
-//! coded-symbol windows (`O(|A Δ B|)`).
+//! Enforces wire invariants by type construction (`|Rep| == |Spec|`, "parse, don't validate"):
+//! - Rateless symbol indices use `u8` (`0..=255`), isomorphic to `0..MAX_RIBLT_TOTAL_SYMBOLS` (`256`).
+//! - [`WindowCount`] refines `NonZeroU8` to `1..=MAX_RECONCILE_WINDOW_SYMBOLS` (`128`).
+//! - [`SymbolWindow`] (`1..=128`), [`WantedKeys`] (`0..=512`), and [`FallbackPage`] (`1..=512`
+//!   strictly key-ascending [`ReconcileItem`]s) validate bounds and key order streamingly inside
+//!   `Visitor::visit_seq` before allocating beyond their caps, making empty symbol windows,
+//!   empty `has_more` pages, duplicate/unsorted fallback keys, and oversized vectors unrepresentable.
 
+use std::fmt;
+use std::marker::PhantomData;
+use std::num::NonZeroU8;
+use std::ops::Deref;
+
+use serde::de::SeqAccess;
+use serde::de::Visitor;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
+use serde::Serializer;
 
 use crate::algebra::riblt::MAX_RIBLT_TOTAL_SYMBOLS;
 use crate::algebra::CodedSymbol;
 use crate::algebra::ReconcileItem;
 use crate::algebra::SetFingerprint;
 use crate::dht::Did;
+use crate::error::Error;
+use crate::error::Result;
 
-/// Initial coded symbols sent in round 0 when a peer's scoped set is non-empty (`4 × 54..=72 B`),
+/// Compile-time witness that `u8` (`0..=255`) is bijective with `0..MAX_RIBLT_TOTAL_SYMBOLS` (`256`).
+const _: () = assert!(MAX_RIBLT_TOTAL_SYMBOLS == (u8::MAX as usize) + 1);
+
+/// Initial coded symbols sent in round 0 when a peer's scoped set is non-empty (`4 × 74..=92 B`),
 /// resolving `|Δ| = 0` with zero reply frames and `|Δ| ∈ {1, 2}` in one RTT.
 pub const INITIAL_RECONCILE_SYMBOLS: usize = 4;
 
 /// Maximum coded symbols permitted inside a single [`EntryReconcileSketch`] frame.
 pub const MAX_RECONCILE_WINDOW_SYMBOLS: usize = 128;
 
-/// Maximum fallback [`ReconcileItem`]s permitted inside a single [`ReconcilePayload::FallbackItems`] page.
+/// Maximum fallback [`ReconcileItem`]s permitted inside a single [`FallbackPage`].
 pub const MAX_RECONCILE_FALLBACK_ITEMS: usize = 512;
 
 /// Maximum missing/divergent [`Did`] keys requested inside one [`EntryReconcileRequest`].
 pub const MAX_RECONCILE_WANTED_KEYS: usize = 512;
 
 /// Domain over which two peers reconcile `(key, state_digest)` sets.
-///
-/// Storage redundancy is already fixed by the overlay's handshake `DhtProtocolMode`, so
-/// [`Self::AffineStorage`] carries zero redundant parameters on the wire.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum ReconcileScope {
     /// Affine-replicated `EntryKind::Data` placements shared between sender and receiver under
@@ -41,81 +55,288 @@ pub enum ReconcileScope {
     RelayChain,
 }
 
-/// Deserialize a rateless symbol index strictly below [`MAX_RIBLT_TOTAL_SYMBOLS`].
-fn deserialize_bounded_symbol_index<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
-where D: Deserializer<'de> {
-    let idx = u32::deserialize(deserializer)?;
-    if usize::try_from(idx).unwrap_or(usize::MAX) >= MAX_RIBLT_TOTAL_SYMBOLS {
-        return Err(serde::de::Error::custom(format!(
-            "reconcile symbol index {idx} must be < {MAX_RIBLT_TOTAL_SYMBOLS}"
-        )));
+/// Refinement type for requested rateless symbol counts in `1..=MAX_RECONCILE_WINDOW_SYMBOLS` (`1..=128`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowCount(NonZeroU8);
+
+impl WindowCount {
+    /// Construct a [`WindowCount`] iff `1 <= count <= MAX_RECONCILE_WINDOW_SYMBOLS`.
+    pub const fn new(count: u8) -> Option<Self> {
+        if count == 0 || (count as usize) > MAX_RECONCILE_WINDOW_SYMBOLS {
+            return None;
+        }
+        match NonZeroU8::new(count) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
     }
-    Ok(idx)
+
+    /// Return the validated count in `1..=MAX_RECONCILE_WINDOW_SYMBOLS`.
+    pub const fn get(self) -> usize {
+        self.0.get() as usize
+    }
 }
 
-/// Deserialize a [`CodedSymbol`] window bounded to [`MAX_RECONCILE_WINDOW_SYMBOLS`].
-fn deserialize_bounded_symbols<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<CodedSymbol>, D::Error>
-where D: Deserializer<'de> {
-    let symbols = Vec::<CodedSymbol>::deserialize(deserializer)?;
-    if symbols.len() > MAX_RECONCILE_WINDOW_SYMBOLS {
-        return Err(serde::de::Error::custom(format!(
-            "reconcile symbol window length {} exceeds max {MAX_RECONCILE_WINDOW_SYMBOLS}",
-            symbols.len()
-        )));
+impl Serialize for WindowCount {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.get().serialize(serializer)
     }
-    Ok(symbols)
 }
 
-/// Deserialize a strictly key-ascending fallback item page bounded to [`MAX_RECONCILE_FALLBACK_ITEMS`].
-fn deserialize_bounded_fallback_items<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<ReconcileItem>, D::Error>
-where D: Deserializer<'de> {
-    let items = Vec::<ReconcileItem>::deserialize(deserializer)?;
-    if items.len() > MAX_RECONCILE_FALLBACK_ITEMS {
-        return Err(serde::de::Error::custom(format!(
-            "reconcile fallback item count {} exceeds max {MAX_RECONCILE_FALLBACK_ITEMS}",
-            items.len()
-        )));
+impl<'de> Deserialize<'de> for WindowCount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = u8::deserialize(deserializer)?;
+        Self::new(raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "reconcile window count {raw} outside 1..={MAX_RECONCILE_WINDOW_SYMBOLS}"
+            ))
+        })
     }
-    if items
-        .windows(2)
-        .any(|pair| matches!(pair, [left, right] if left.key >= right.key))
-    {
-        return Err(serde::de::Error::custom(
-            "reconcile fallback items must be strictly ascending by key",
-        ));
-    }
-    Ok(items)
 }
 
-/// Deserialize a wanted-key vector bounded to [`MAX_RECONCILE_WANTED_KEYS`].
-fn deserialize_bounded_wanted_keys<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<Did>, D::Error>
-where D: Deserializer<'de> {
-    let keys = Vec::<Did>::deserialize(deserializer)?;
-    if keys.len() > MAX_RECONCILE_WANTED_KEYS {
-        return Err(serde::de::Error::custom(format!(
-            "reconcile wanted key count {} exceeds max {MAX_RECONCILE_WANTED_KEYS}",
-            keys.len()
-        )));
+/// Streaming sequence visitor enforcing `MIN <= len <= MAX` before allocating beyond `MAX`.
+struct BoundedSeqVisitor<T, const MIN: usize, const MAX: usize>(PhantomData<fn() -> T>);
+
+impl<'de, T, const MIN: usize, const MAX: usize> Visitor<'de> for BoundedSeqVisitor<T, MIN, MAX>
+where T: Deserialize<'de>
+{
+    type Value = Vec<T>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "a sequence of {MIN}..={MAX} elements")
     }
-    Ok(keys)
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        if let Some(hint) = seq.size_hint() {
+            if hint > MAX {
+                return Err(serde::de::Error::custom(format!(
+                    "sequence length hint {hint} exceeds max {MAX}"
+                )));
+            }
+        }
+        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX));
+        while let Some(elem) = seq.next_element()? {
+            if out.len() >= MAX {
+                return Err(serde::de::Error::custom(format!(
+                    "sequence length exceeds max {MAX}"
+                )));
+            }
+            out.push(elem);
+        }
+        if out.len() < MIN {
+            return Err(serde::de::Error::custom(format!(
+                "sequence length {} below min {MIN}",
+                out.len()
+            )));
+        }
+        Ok(out)
+    }
 }
 
-/// Deserialize a requested symbol window count in `1..=MAX_RECONCILE_WINDOW_SYMBOLS`.
-fn deserialize_window_count<'de, D>(deserializer: D) -> std::result::Result<u16, D::Error>
-where D: Deserializer<'de> {
-    let count = u16::deserialize(deserializer)?;
-    if count == 0 || usize::from(count) > MAX_RECONCILE_WINDOW_SYMBOLS {
-        return Err(serde::de::Error::custom(format!(
-            "reconcile requested symbol count {count} outside 1..={MAX_RECONCILE_WINDOW_SYMBOLS}"
-        )));
+/// Length-refined vector guaranteeing `MIN <= self.len() <= MAX` by construction and streaming decode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundedVec<T, const MIN: usize, const MAX: usize>(Vec<T>);
+
+impl<T, const MIN: usize, const MAX: usize> BoundedVec<T, MIN, MAX> {
+    /// Construct a [`BoundedVec`] iff `MIN <= items.len() <= MAX`.
+    pub fn try_from_vec(items: Vec<T>) -> Result<Self> {
+        if items.len() < MIN || items.len() > MAX {
+            return Err(Error::InvalidMessage(format!(
+                "bounded vector length {} outside {MIN}..={MAX}",
+                items.len()
+            )));
+        }
+        Ok(Self(items))
     }
-    Ok(count)
+
+    /// Borrow the underlying validated slice.
+    pub fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+
+    /// Unwrap the validated inner `Vec<T>`.
+    pub fn into_vec(self) -> Vec<T> {
+        self.0
+    }
+}
+
+impl<T, const MIN: usize, const MAX: usize> Deref for BoundedVec<T, MIN, MAX> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a, T, const MIN: usize, const MAX: usize> IntoIterator for &'a BoundedVec<T, MIN, MAX> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<T: Serialize, const MIN: usize, const MAX: usize> Serialize for BoundedVec<T, MIN, MAX> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const MIN: usize, const MAX: usize> Deserialize<'de>
+    for BoundedVec<T, MIN, MAX>
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer
+            .deserialize_seq(BoundedSeqVisitor::<T, MIN, MAX>(PhantomData))
+            .map(Self)
+    }
+}
+
+/// Non-empty window of `1..=128` [`CodedSymbol`]s carried by [`ReconcilePayload::Symbols`].
+pub type SymbolWindow = BoundedVec<CodedSymbol, 1, MAX_RECONCILE_WINDOW_SYMBOLS>;
+
+/// Bounded list of `0..=512` wanted [`Did`] keys carried by [`EntryReconcileRequest`].
+pub type WantedKeys = BoundedVec<Did, 0, MAX_RECONCILE_WANTED_KEYS>;
+
+/// Non-empty (`1..=512`), strictly key-ascending (`k_0 < k_1 < ... < k_{n-1}`) fallback item slice.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NonEmptyAscItems(Vec<ReconcileItem>);
+
+impl NonEmptyAscItems {
+    /// Construct a [`NonEmptyAscItems`] iff `items` has `1..=512` elements in strictly ascending
+    /// `key` order.
+    pub fn try_from_vec(items: Vec<ReconcileItem>) -> Option<Self> {
+        if items.is_empty() || items.len() > MAX_RECONCILE_FALLBACK_ITEMS {
+            return None;
+        }
+        if items
+            .windows(2)
+            .any(|pair| matches!(pair, [left, right] if left.key >= right.key))
+        {
+            return None;
+        }
+        Some(Self(items))
+    }
+
+    /// Borrow the underlying non-empty, strictly key-ascending slice.
+    pub fn as_slice(&self) -> &[ReconcileItem] {
+        &self.0
+    }
+
+    /// Return the greatest [`Did`] key in this page (total, infallible because `len >= 1`).
+    pub fn last_key(&self) -> Did {
+        self.0.last().map(|item| item.key).unwrap_or_default()
+    }
+}
+
+impl Deref for NonEmptyAscItems {
+    type Target = [ReconcileItem];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for NonEmptyAscItems {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+/// Streaming visitor enforcing `1..=512` elements AND strict `prev.key < item.key` order on the fly.
+struct NonEmptyAscVisitor;
+
+impl<'de> Visitor<'de> for NonEmptyAscVisitor {
+    type Value = NonEmptyAscItems;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "1..={MAX_RECONCILE_FALLBACK_ITEMS} strictly key-ascending ReconcileItems"
+        )
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        if let Some(hint) = seq.size_hint() {
+            if hint > MAX_RECONCILE_FALLBACK_ITEMS {
+                return Err(serde::de::Error::custom(format!(
+                    "reconcile fallback item count {hint} exceeds max {MAX_RECONCILE_FALLBACK_ITEMS}"
+                )));
+            }
+        }
+        let mut out = Vec::with_capacity(
+            seq.size_hint()
+                .unwrap_or(0)
+                .min(MAX_RECONCILE_FALLBACK_ITEMS),
+        );
+        let mut prev_key: Option<Did> = None;
+        while let Some(item) = seq.next_element::<ReconcileItem>()? {
+            if out.len() >= MAX_RECONCILE_FALLBACK_ITEMS {
+                return Err(serde::de::Error::custom(format!(
+                    "reconcile fallback item count exceeds max {MAX_RECONCILE_FALLBACK_ITEMS}"
+                )));
+            }
+            if prev_key.is_some_and(|prev| prev >= item.key) {
+                return Err(serde::de::Error::custom(
+                    "reconcile fallback items must be strictly ascending by key",
+                ));
+            }
+            prev_key = Some(item.key);
+            out.push(item);
+        }
+        if out.is_empty() {
+            return Err(serde::de::Error::custom(
+                "reconcile fallback page must contain at least one item",
+            ));
+        }
+        Ok(NonEmptyAscItems(out))
+    }
+}
+
+impl<'de> Deserialize<'de> for NonEmptyAscItems {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_seq(NonEmptyAscVisitor)
+    }
+}
+
+/// Sum type representing one cursor-paged fallback slice (`|Rep| == |Spec|`).
+///
+/// Eliminates the illegal `(items = [], has_more = true)` Cartesian-product state by construction:
+/// every page carries `1..=512` strictly ascending items, and [`Self::More`] guarantees a valid
+/// advancing cursor via [`NonEmptyAscItems::last_key`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum FallbackPage {
+    /// Final page of the remote set; pagination terminates with [`ReconcileContinuation::Complete`].
+    Last(NonEmptyAscItems),
+    /// Non-final page; more items exist strictly after `items.last_key()`.
+    More(NonEmptyAscItems),
+}
+
+impl FallbackPage {
+    /// Borrow the strictly key-ascending items carried by this page.
+    pub fn items(&self) -> &[ReconcileItem] {
+        match self {
+            Self::Last(items) | Self::More(items) => items.as_slice(),
+        }
+    }
+
+    /// Total continuation step implied by this page (`Complete` for [`Self::Last`], `after: Some(last)`
+    /// for [`Self::More`]).
+    pub fn next_continuation(&self) -> ReconcileContinuation {
+        match self {
+            Self::Last(_) => ReconcileContinuation::Complete,
+            Self::More(items) => ReconcileContinuation::FallbackItems {
+                after: Some(items.last_key()),
+            },
+        }
+    }
 }
 
 /// Sum-type payload of an [`EntryReconcileSketch`]: either a contiguous rateless symbol window or
@@ -124,21 +345,13 @@ where D: Deserializer<'de> {
 pub enum ReconcilePayload {
     /// Contiguous rateless coded symbols `[start_index .. start_index + symbols.len())`.
     Symbols {
-        /// Index of the first coded symbol in `symbols` (`< MAX_RIBLT_TOTAL_SYMBOLS`).
-        #[serde(deserialize_with = "deserialize_bounded_symbol_index")]
-        start_index: u32,
-        /// Bounded slice of coded symbols.
-        #[serde(deserialize_with = "deserialize_bounded_symbols")]
-        symbols: Vec<CodedSymbol>,
+        /// Index of the first coded symbol in `symbols` (`u8`: `0..=255`).
+        start_index: u8,
+        /// Non-empty bounded slice of `1..=128` coded symbols.
+        symbols: SymbolWindow,
     },
     /// Strictly ascending `(key, digest)` page used as a terminal fallback for large differences.
-    FallbackItems {
-        /// Bounded strictly ascending items after the requester's cursor.
-        #[serde(deserialize_with = "deserialize_bounded_fallback_items")]
-        items: Vec<ReconcileItem>,
-        /// Whether additional scoped items exist strictly after the last key in `items`.
-        has_more: bool,
-    },
+    Fallback(FallbackPage),
 }
 
 /// Sender's anti-entropy sketch offer for `scope` (#1381).
@@ -159,12 +372,10 @@ pub enum ReconcileContinuation {
     Complete,
     /// Peeling stalled at `next_index`; send `count` additional rateless symbols.
     MoreSymbols {
-        /// Next contiguous symbol index expected by the decoder (`< MAX_RIBLT_TOTAL_SYMBOLS`).
-        #[serde(deserialize_with = "deserialize_bounded_symbol_index")]
-        next_index: u32,
-        /// Number of coded symbols requested (`1..=MAX_RECONCILE_WINDOW_SYMBOLS`).
-        #[serde(deserialize_with = "deserialize_window_count")]
-        count: u16,
+        /// Next contiguous symbol index expected by the decoder (`u8`: `0..=255`).
+        next_index: u8,
+        /// Validated symbol window count (`1..=128`).
+        count: WindowCount,
     },
     /// Symmetric difference exceeded the rateless symbol cap; send the next fallback page strictly
     /// after `after` (`None` starts at the first key).
@@ -183,9 +394,8 @@ pub struct EntryReconcileRequest {
     /// Remote [`SetFingerprint`] echoed so the sender continues the matching snapshot or switches
     /// monotonically to cursor-paged fallback if its local set changed.
     pub target_fingerprint: SetFingerprint,
-    /// Placement or carrier keys confirmed missing or divergent that the sender should copy.
-    #[serde(deserialize_with = "deserialize_bounded_wanted_keys")]
-    pub wanted_keys: Vec<Did>,
+    /// Placement or carrier keys (`0..=512`) confirmed missing or divergent that the sender should copy.
+    pub wanted_keys: WantedKeys,
     /// Next step of the rateless sketch or fallback stream.
     pub continuation: ReconcileContinuation,
 }

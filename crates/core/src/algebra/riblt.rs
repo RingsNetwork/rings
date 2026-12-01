@@ -20,7 +20,7 @@
 //!    $\Pr[k \in M(x)] \approx (1 + k / 1.5)^{-1}$ with **zero floating-point operations** and
 //!    $2^{128}$ birthday collision resistance against stopping-set poisoning.
 //!    At index $k$, the coded symbol is the exact group sum
-//!    $$c_k(S) = \sum_{x \in S,\, k \in M(x)} \iota(x) \in (\mathbb{Z}/2^{64}\mathbb{Z}) \times (\mathbb{F}_2)^{160} \times (\mathbb{F}_2)^{256} \times (\mathbb{F}_2)^{64}.$$
+//!    $$c_k(S) = \sum_{x \in S,\, k \in M(x)} \iota(x) \in (\mathbb{Z}/2^{64}\mathbb{Z}) \times (\mathbb{F}_2)^{160} \times (\mathbb{F}_2)^{160} \times (\mathbb{F}_2)^{256} \times (\mathbb{F}_2)^{64}.$$
 //!    By group linearity, $c_k(A) - c_k(B)$ cancels every shared element $x \in A \cap B$, leaving
 //!    only $A \setminus B$ (`+1`) and $B \setminus A$ (`-1`) in communication $O(|A \triangle B|)$.
 
@@ -82,21 +82,38 @@ fn xor_bytes<const N: usize>(left: &[u8; N], right: &[u8; N]) -> [u8; N] {
     })
 }
 
-/// Canonical `(key, digest)` element reconciled across DHT storage and relay custody.
+/// Extract the big-endian 20-byte representation of a [`Did`].
+fn did_bytes(did: Did) -> [u8; 20] {
+    let h160: ethereum_types::H160 = did.into();
+    h160.to_fixed_bytes()
+}
+
+/// Canonical `(key, entry_did, digest)` element reconciled across DHT storage and relay custody.
+///
+/// Carries both the storage slot `key` and the stored carrier's `entry_did` so an affine
+/// placement receiver can distinguish a same-carrier CRDT update (`local.did == incoming.entry_did`)
+/// from an un-mergeable affine-coset collision (`local.did != incoming.entry_did`) without
+/// pulling the payload.
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
 )]
 pub struct ReconcileItem {
     /// Placement or carrier [`Did`] key.
     pub key: Did,
+    /// Carrier [`Entry::did`] stored at `key` (`== key` for `RelayMessage` and primary `Data` home).
+    pub entry_did: Did,
     /// Keccak-256 digest of the canonical serialized [`Entry`] state at `key`.
     pub digest: [u8; 32],
 }
 
 impl ReconcileItem {
-    /// Construct a reconciliation item from an explicit `(key, digest)` pair.
-    pub const fn new(key: Did, digest: [u8; 32]) -> Self {
-        Self { key, digest }
+    /// Construct a reconciliation item from an explicit `(key, entry_did, digest)` triple.
+    pub const fn new(key: Did, entry_did: Did, digest: [u8; 32]) -> Self {
+        Self {
+            key,
+            entry_did,
+            digest,
+        }
     }
 
     /// Construct the canonical reconciliation item of `entry` stored at `key`.
@@ -104,21 +121,17 @@ impl ReconcileItem {
         let wire = rings_codec::serialize(entry).map_err(Error::CodecSerialize)?;
         Ok(Self {
             key,
+            entry_did: entry.did,
             digest: keccak256(&wire),
         })
     }
 
-    /// Extract the big-endian 20-byte representation of [`Self::key`].
-    fn key_bytes(&self) -> [u8; 20] {
-        let h160: ethereum_types::H160 = self.key.into();
-        h160.to_fixed_bytes()
-    }
-
-    /// Compute `keccak256(prefix || key_bytes || digest)`.
+    /// Compute `keccak256(prefix || key_bytes || entry_did_bytes || digest)`.
     fn domain_hash(&self, prefix: &[u8]) -> [u8; 32] {
-        let mut preimage = Vec::with_capacity(prefix.len() + 52);
+        let mut preimage = Vec::with_capacity(prefix.len() + 72);
         preimage.extend_from_slice(prefix);
-        preimage.extend_from_slice(&self.key_bytes());
+        preimage.extend_from_slice(&did_bytes(self.key));
+        preimage.extend_from_slice(&did_bytes(self.entry_did));
         preimage.extend_from_slice(&self.digest);
         keccak256(&preimage)
     }
@@ -155,7 +168,8 @@ impl ReconcileItem {
     pub fn to_symbol(&self) -> CodedSymbol {
         CodedSymbol {
             count: 1,
-            key_xor: self.key_bytes(),
+            key_xor: did_bytes(self.key),
+            entry_did_xor: did_bytes(self.entry_did),
             digest_xor: self.digest,
             checksum: self.checksum(),
         }
@@ -252,14 +266,31 @@ impl RibltMapping {
     /// Return the current symbol index and advance to the next strictly larger mapped index.
     pub fn next_symbol_index(&mut self) -> u64 {
         let current = self.next_index;
+        // Sample `r ∈ [1, 2^32]` and `s = floor(sqrt(r * 2^32)) ∈ [2^16, 2^32]` using pure
+        // integer arithmetic so `x86_64`, `aarch64`, and `wasm32` emit bit-identical streams.
         let r = (u128::from(next_xoshiro256pp(&mut self.prng_state) >> 32)).saturating_add(1);
         let s = (r << 32).isqrt().max(1);
         let two_i_plus_3 = u128::from(current).saturating_mul(2).saturating_add(3);
-        let numer = two_i_plus_3.saturating_mul((1_u128 << 32).saturating_sub(s));
-        let denom = s.saturating_mul(2);
-        let jump = u64::try_from(numer.div_ceil(denom).max(1)).unwrap_or(u64::MAX);
+        let numerator = two_i_plus_3.saturating_mul((1_u128 << 32).saturating_sub(s));
+        let denominator = s.saturating_mul(2);
+        let jump = u64::try_from(numerator.div_ceil(denominator).max(1)).unwrap_or(u64::MAX);
         self.next_index = current.saturating_add(jump);
         current
+    }
+
+    /// Purely collect all mapped cell indices in `[from_idx .. end_idx)` and return the advanced
+    /// mapping cursor positioned at the first index `>= end_idx`.
+    fn collect_indices_in(mut self, from_idx: usize, end_idx: usize) -> (Vec<usize>, Self) {
+        let end_u64 = u64::try_from(end_idx).unwrap_or(u64::MAX);
+        let mut indices = Vec::new();
+        while self.peek_index() < end_u64 {
+            if let Ok(cell_idx) = usize::try_from(self.next_symbol_index()) {
+                if cell_idx >= from_idx {
+                    indices.push(cell_idx);
+                }
+            }
+        }
+        (indices, self)
     }
 }
 
@@ -270,6 +301,19 @@ pub enum PeelDirection {
     RemoteOnly,
     /// `count == -1`: item belongs to `local \ remote`.
     LocalOnly,
+}
+
+impl PeelDirection {
+    /// Additive inverse delta added to every mapped difference cell `remote[k] - local[k]` to
+    /// cancel a peeled item:
+    /// - [`Self::RemoteOnly`] contributed `+item_symbol`, so cancellation adds `-item_symbol`.
+    /// - [`Self::LocalOnly`] contributed `-item_symbol`, so cancellation adds `+item_symbol`.
+    fn cancellation_delta(self, item_symbol: CodedSymbol) -> CodedSymbol {
+        match self {
+            Self::RemoteOnly => -item_symbol,
+            Self::LocalOnly => item_symbol,
+        }
+    }
 }
 
 /// Deserialize a [`CodedSymbol::count`] bounded within `[-MAX_RIBLT_SYMBOL_COUNT, MAX_RIBLT_SYMBOL_COUNT]`.
@@ -284,7 +328,7 @@ where D: Deserializer<'de> {
     Ok(count)
 }
 
-/// One coded symbol in the rateless RIBLT stream (`54..=72 B` varint-encoded on the wire).
+/// One coded symbol in the rateless RIBLT stream (`74..=92 B` varint-encoded on the wire).
 ///
 /// Group addition uses modular `wrapping_add` / `wrapping_neg` over $\mathbb{Z}/2^{64}\mathbb{Z}$
 /// so [`AbelianGroup`] associativity and invertibility hold unconditionally across all `i64`
@@ -294,8 +338,10 @@ pub struct CodedSymbol {
     /// Signed multiplicity of mapped items in $\mathbb{Z}/2^{64}\mathbb{Z}$.
     #[serde(deserialize_with = "deserialize_bounded_count")]
     count: i64,
-    /// XOR sum of 20-byte item keys.
+    /// XOR sum of 20-byte placement or carrier keys.
     key_xor: [u8; 20],
+    /// XOR sum of 20-byte carrier `Entry::did`s.
+    entry_did_xor: [u8; 20],
     /// XOR sum of 32-byte item state digests.
     digest_xor: [u8; 32],
     /// XOR sum of 64-bit domain-separated item purity checksums.
@@ -317,7 +363,8 @@ impl CodedSymbol {
             _ => return None,
         };
         let key: Did = ethereum_types::H160::from(self.key_xor).into();
-        let candidate = ReconcileItem::new(key, self.digest_xor);
+        let entry_did: Did = ethereum_types::H160::from(self.entry_did_xor).into();
+        let candidate = ReconcileItem::new(key, entry_did, self.digest_xor);
         (candidate.checksum() == self.checksum).then_some((candidate, direction))
     }
 }
@@ -330,6 +377,7 @@ impl Zero for CodedSymbol {
     fn is_zero(&self) -> bool {
         self.count == 0
             && self.key_xor == [0_u8; 20]
+            && self.entry_did_xor == [0_u8; 20]
             && self.digest_xor == [0_u8; 32]
             && self.checksum == 0
     }
@@ -343,6 +391,7 @@ impl Add for CodedSymbol {
         Self {
             count: self.count.wrapping_add(rhs.count),
             key_xor: xor_bytes(&self.key_xor, &rhs.key_xor),
+            entry_did_xor: xor_bytes(&self.entry_did_xor, &rhs.entry_did_xor),
             digest_xor: xor_bytes(&self.digest_xor, &rhs.digest_xor),
             checksum: u64::from_le_bytes(checksum_bytes),
         }
@@ -356,6 +405,7 @@ impl Neg for CodedSymbol {
         Self {
             count: self.count.wrapping_neg(),
             key_xor: self.key_xor,
+            entry_did_xor: self.entry_did_xor,
             digest_xor: self.digest_xor,
             checksum: self.checksum,
         }
@@ -508,24 +558,32 @@ impl DecodeOutcome {
 /// Saved index cursor of an already-peeled item so future symbol windows cancel it in $O(1)$ per hit.
 #[derive(Clone, Copy, Debug)]
 struct PeeledCursor {
-    /// Positive (`+1`) generator symbol of the peeled item.
-    symbol: CodedSymbol,
-    /// Sign direction under which the item was peeled.
-    direction: PeelDirection,
+    /// Additive inverse delta (`-sym` for `RemoteOnly`, `+sym` for `LocalOnly`) added to mapped cells.
+    cancel_delta: CodedSymbol,
     /// Rateless index cursor positioned at the first index `>= cells.len()`.
     mapping: RibltMapping,
 }
 
-/// Incremental rateless peeling decoder recovering `remote \ local` and `local \ remote`.
-///
-/// Precomputes the bounded `MAX_RIBLT_TOTAL_SYMBOLS` (`256`) local coded symbols on construction
-/// (`~17.4 KB` flat buffer) instead of retaining an $O(|S_{\text{local}}|)$ heap across rounds.
+/// Pure witness produced by [`PeelState::verify_peel`] before any decoder state is mutated.
 #[derive(Clone, Debug)]
-pub struct RibltDecoder {
-    /// Precomputed local coded symbols `[0 .. MAX_RIBLT_TOTAL_SYMBOLS)` (empty when local set is empty).
-    local_symbols: Vec<CodedSymbol>,
-    /// Homomorphic 256-bit fingerprint of the local set.
-    local_fingerprint: SetFingerprint,
+struct VerifiedPeel {
+    /// Recovered item.
+    item: ReconcileItem,
+    /// Side of the symmetric difference (`RemoteOnly` vs `LocalOnly`).
+    direction: PeelDirection,
+    /// Additive inverse delta added to every mapped cell in `mapped_indices`.
+    cancel_delta: CodedSymbol,
+    /// All buffered cell indices in `[0 .. cells.len())` mapped by `item` (guaranteed to contain `idx`).
+    mapped_indices: Vec<usize>,
+    /// Advanced cursor positioned at the first index `>= cells.len()`.
+    next_mapping: RibltMapping,
+}
+
+/// Evolving peel state separated from [`RibltDecoder`]'s immutable local symbol basis so window
+/// transitions are pure (`&PeelState -> Result<(PeelState, DecodeOutcome)>`) with zero partial
+/// mutation on error.
+#[derive(Clone, Debug, Default)]
+struct PeelState {
     /// Residual difference cells `remote_sym[k] - local_sym[k]` after peeling so far.
     cells: Vec<CodedSymbol>,
     /// Queue of cell indices that currently appear pure and await peeling.
@@ -538,6 +596,163 @@ pub struct RibltDecoder {
     local_only: BTreeSet<ReconcileItem>,
     /// Running XOR sum of fingerprints of all peeled items (`remote_only ∪ local_only`).
     peeled_fingerprint: SetFingerprint,
+}
+
+impl PeelState {
+    /// Purely validate whether `cells[idx]` holds a genuine, unpeeled singleton mapped to `idx`,
+    /// without mutating `self`.
+    fn verify_peel(
+        &self,
+        idx: usize,
+    ) -> std::result::Result<Option<VerifiedPeel>, RibltDecodeError> {
+        // An earlier cascade in the same batch may have already cancelled `cells[idx]` to zero;
+        // skip non-pure cells cleanly.
+        let Some((item, direction)) = self.cells.get(idx).and_then(CodedSymbol::pure_item) else {
+            return Ok(None);
+        };
+        // Law (Disjoint symmetric-difference bipartition): every element of `A Δ B` appears at
+        // multiplicity 1 on at most one side. Seeing an already-peeled item again witnesses a
+        // corrupted or forged symbol stream.
+        if self.remote_only.contains(&item) || self.local_only.contains(&item) {
+            return Err(RibltDecodeError::InconsistentSymbolStream);
+        }
+        // Law (Source-cell membership): a genuine singleton peeled from `cells[idx]` must map to
+        // `idx` (`idx ∈ M(item)`). Rejects forged pure symbols placed at unmapped indices.
+        let (mapped_indices, next_mapping) =
+            RibltMapping::new(&item).collect_indices_in(0, self.cells.len());
+        if !mapped_indices.contains(&idx) {
+            return Err(RibltDecodeError::InconsistentSymbolStream);
+        }
+        Ok(Some(VerifiedPeel {
+            item,
+            direction,
+            cancel_delta: direction.cancellation_delta(item.to_symbol()),
+            mapped_indices,
+            next_mapping,
+        }))
+    }
+
+    /// Infallibly commit a [`VerifiedPeel`] produced by [`Self::verify_peel`].
+    fn apply_verified_peel(&mut self, peel: VerifiedPeel) {
+        match peel.direction {
+            PeelDirection::RemoteOnly => {
+                self.remote_only.insert(peel.item);
+            }
+            PeelDirection::LocalOnly => {
+                self.local_only.insert(peel.item);
+            }
+        }
+        self.peeled_fingerprint = self.peeled_fingerprint + peel.item.fingerprint();
+        for cell_idx in peel.mapped_indices {
+            if let Some(cell) = self.cells.get_mut(cell_idx) {
+                *cell = *cell + peel.cancel_delta;
+                if cell.pure_item().is_some() {
+                    self.pure_queue.push_back(cell_idx);
+                }
+            }
+        }
+        self.peeled_cursors.push(PeeledCursor {
+            cancel_delta: peel.cancel_delta,
+            mapping: peel.next_mapping,
+        });
+    }
+
+    /// Purely verify whether all residual cells are zero and the 256-bit fingerprint witness
+    /// (`peeled_fingerprint == local_fp - remote_fp`) holds.
+    fn check_completion(
+        &self,
+        local_fingerprint: SetFingerprint,
+        remote_fingerprint: SetFingerprint,
+    ) -> DecodeOutcome {
+        let expected_diff_fp = local_fingerprint - remote_fingerprint;
+        if self.peeled_fingerprint == expected_diff_fp && self.cells.iter().all(Zero::is_zero) {
+            DecodeOutcome::Converged
+        } else {
+            DecodeOutcome::Incomplete {
+                symbols_ingested: u32::try_from(self.cells.len()).unwrap_or(u32::MAX),
+            }
+        }
+    }
+
+    /// Pure window transition `(&PeelState, window) -> Result<(PeelState, DecodeOutcome)>`.
+    ///
+    /// Never mutates `self`; if peeling detects an inconsistent stream mid-batch, the caller's
+    /// prior state remains completely untouched.
+    fn step(
+        &self,
+        local_symbols: &[CodedSymbol],
+        local_fingerprint: SetFingerprint,
+        start_index: u32,
+        remote_symbols: &[CodedSymbol],
+        remote_fingerprint: SetFingerprint,
+    ) -> std::result::Result<(Self, DecodeOutcome), RibltDecodeError> {
+        if self.cells.is_empty() && start_index == 0 && local_fingerprint == remote_fingerprint {
+            return Ok((self.clone(), DecodeOutcome::Converged));
+        }
+        let expected = u32::try_from(self.cells.len()).unwrap_or(u32::MAX);
+        if start_index != expected {
+            return Err(RibltDecodeError::NonContiguousWindow {
+                expected,
+                got: start_index,
+            });
+        }
+        let new_total = self.cells.len().saturating_add(remote_symbols.len());
+        if new_total > MAX_RIBLT_TOTAL_SYMBOLS {
+            return Err(RibltDecodeError::SymbolBudgetExceeded {
+                requested: new_total,
+            });
+        }
+
+        let mut next = self.clone();
+        let old_len = next.cells.len();
+        for (offset, &remote_sym) in remote_symbols.iter().enumerate() {
+            let local_sym = local_symbols
+                .get(old_len + offset)
+                .copied()
+                .unwrap_or_else(CodedSymbol::zero);
+            next.cells.push(remote_sym - local_sym);
+        }
+        for cursor in &mut next.peeled_cursors {
+            let (indices, advanced) = cursor.mapping.collect_indices_in(old_len, new_total);
+            cursor.mapping = advanced;
+            for cell_idx in indices {
+                if let Some(cell) = next.cells.get_mut(cell_idx) {
+                    *cell = *cell + cursor.cancel_delta;
+                }
+            }
+        }
+        for idx in old_len..new_total {
+            if next
+                .cells
+                .get(idx)
+                .is_some_and(|cell| cell.pure_item().is_some())
+            {
+                next.pure_queue.push_back(idx);
+            }
+        }
+        while let Some(idx) = next.pure_queue.pop_front() {
+            if let Some(verified) = next.verify_peel(idx)? {
+                next.apply_verified_peel(verified);
+            }
+        }
+        let outcome = next.check_completion(local_fingerprint, remote_fingerprint);
+        Ok((next, outcome))
+    }
+}
+
+/// Incremental rateless peeling decoder recovering `remote \ local` and `local \ remote`.
+///
+/// Precomputes the bounded `MAX_RIBLT_TOTAL_SYMBOLS` (`256`) local coded symbols on construction
+/// (`~17.4 KB` immutable basis) and delegates window ingestion to pure `PeelState::step`
+/// transitions so failed windows never leave partial state behind.
+#[derive(Clone, Debug)]
+pub struct RibltDecoder {
+    /// Immutable precomputed local coded symbols `[0 .. MAX_RIBLT_TOTAL_SYMBOLS)`.
+    local_symbols: Vec<CodedSymbol>,
+    /// Immutable homomorphic 256-bit fingerprint of the local set.
+    local_fingerprint: SetFingerprint,
+    /// Transactional peel state committed only after a window step succeeds.
+    state: PeelState,
 }
 
 impl RibltDecoder {
@@ -553,12 +768,7 @@ impl RibltDecoder {
         Self {
             local_symbols,
             local_fingerprint,
-            cells: Vec::new(),
-            pure_queue: VecDeque::new(),
-            peeled_cursors: Vec::new(),
-            remote_only: BTreeSet::new(),
-            local_only: BTreeSet::new(),
-            peeled_fingerprint: SetFingerprint::zero(),
+            state: PeelState::default(),
         }
     }
 
@@ -569,347 +779,38 @@ impl RibltDecoder {
 
     /// Number of coded symbols ingested into this decoder so far.
     pub fn symbols_ingested(&self) -> u32 {
-        u32::try_from(self.cells.len()).unwrap_or(u32::MAX)
+        u32::try_from(self.state.cells.len()).unwrap_or(u32::MAX)
     }
 
     /// Items already peeled that belong to `remote \ local`.
     pub const fn remote_only(&self) -> &BTreeSet<ReconcileItem> {
-        &self.remote_only
+        &self.state.remote_only
     }
 
     /// Items already peeled that belong to `local \ remote`.
     pub const fn local_only(&self) -> &BTreeSet<ReconcileItem> {
-        &self.local_only
+        &self.state.local_only
     }
 
     /// Ingest the contiguous remote symbol window `[start_index .. start_index + remote_symbols.len())`
-    /// and peel all cascading pure singletons.
+    /// atomically: on `Err`, `self` remains unchanged.
     pub fn ingest_window(
         &mut self,
         start_index: u32,
         remote_symbols: &[CodedSymbol],
         remote_fingerprint: SetFingerprint,
     ) -> std::result::Result<DecodeOutcome, RibltDecodeError> {
-        if self.cells.is_empty() && start_index == 0 && self.local_fingerprint == remote_fingerprint
-        {
-            return Ok(DecodeOutcome::Converged);
-        }
-        let expected = self.symbols_ingested();
-        if start_index != expected {
-            return Err(RibltDecodeError::NonContiguousWindow {
-                expected,
-                got: start_index,
-            });
-        }
-        let new_total = self.cells.len().saturating_add(remote_symbols.len());
-        if new_total > MAX_RIBLT_TOTAL_SYMBOLS {
-            return Err(RibltDecodeError::SymbolBudgetExceeded {
-                requested: new_total,
-            });
-        }
-
-        let old_len = self.cells.len();
-        for (offset, &remote_sym) in remote_symbols.iter().enumerate() {
-            let local_sym = self
-                .local_symbols
-                .get(old_len + offset)
-                .copied()
-                .unwrap_or_else(CodedSymbol::zero);
-            self.cells.push(remote_sym - local_sym);
-        }
-        let limit_u64 = u64::try_from(new_total).unwrap_or(u64::MAX);
-        for peeled in &mut self.peeled_cursors {
-            Self::cancel_peeled_across_range(
-                &mut self.cells,
-                peeled,
-                u64::try_from(old_len).unwrap_or(0),
-                limit_u64,
-            );
-        }
-        for idx in old_len..new_total {
-            if self
-                .cells
-                .get(idx)
-                .is_some_and(|cell| cell.pure_item().is_some())
-            {
-                self.pure_queue.push_back(idx);
-            }
-        }
-        self.peel_to_fixpoint()?;
-        Ok(self.check_completion(remote_fingerprint))
-    }
-
-    /// Subtract an already-peeled item from newly appended cells in `[from_idx .. end_idx)`.
-    fn cancel_peeled_across_range(
-        cells: &mut [CodedSymbol],
-        peeled: &mut PeeledCursor,
-        from_idx: u64,
-        end_idx: u64,
-    ) {
-        while peeled.mapping.peek_index() < end_idx {
-            let mapped = peeled.mapping.next_symbol_index();
-            if mapped < from_idx {
-                continue;
-            }
-            if let Ok(cell_idx) = usize::try_from(mapped) {
-                if let Some(cell) = cells.get_mut(cell_idx) {
-                    *cell = match peeled.direction {
-                        PeelDirection::RemoteOnly => *cell - peeled.symbol,
-                        PeelDirection::LocalOnly => *cell + peeled.symbol,
-                    };
-                }
-            }
-        }
-    }
-
-    /// Drain `pure_queue`, verifying that every peeled item actually maps to its source cell `idx`.
-    fn peel_to_fixpoint(&mut self) -> std::result::Result<(), RibltDecodeError> {
-        let end_u64 = u64::try_from(self.cells.len()).unwrap_or(u64::MAX);
-        while let Some(idx) = self.pure_queue.pop_front() {
-            let Some((item, direction)) = self.cells.get(idx).and_then(CodedSymbol::pure_item)
-            else {
-                continue;
-            };
-            let inserted = match direction {
-                PeelDirection::RemoteOnly => {
-                    !self.local_only.contains(&item) && self.remote_only.insert(item)
-                }
-                PeelDirection::LocalOnly => {
-                    !self.remote_only.contains(&item) && self.local_only.insert(item)
-                }
-            };
-            if !inserted {
-                return Err(RibltDecodeError::InconsistentSymbolStream);
-            }
-            self.peeled_fingerprint = self.peeled_fingerprint + item.fingerprint();
-            let symbol = item.to_symbol();
-            let mut mapping = RibltMapping::new(&item);
-            let mut hit_source = false;
-            while mapping.peek_index() < end_u64 {
-                let mapped = mapping.next_symbol_index();
-                if let Ok(cell_idx) = usize::try_from(mapped) {
-                    if cell_idx == idx {
-                        hit_source = true;
-                    }
-                    if let Some(cell) = self.cells.get_mut(cell_idx) {
-                        *cell = match direction {
-                            PeelDirection::RemoteOnly => *cell - symbol,
-                            PeelDirection::LocalOnly => *cell + symbol,
-                        };
-                        if cell.pure_item().is_some() {
-                            self.pure_queue.push_back(cell_idx);
-                        }
-                    }
-                }
-            }
-            if !hit_source {
-                return Err(RibltDecodeError::InconsistentSymbolStream);
-            }
-            self.peeled_cursors.push(PeeledCursor {
-                symbol,
-                direction,
-                mapping,
-            });
-        }
-        Ok(())
-    }
-
-    /// Check whether all residual cells are zero and `peeled_fingerprint == local_fp - remote_fp`.
-    fn check_completion(&self, remote_fingerprint: SetFingerprint) -> DecodeOutcome {
-        let expected_diff_fp = self.local_fingerprint - remote_fingerprint;
-        if self.peeled_fingerprint == expected_diff_fp && self.cells.iter().all(Zero::is_zero) {
-            DecodeOutcome::Converged
-        } else {
-            DecodeOutcome::Incomplete {
-                symbols_ingested: self.symbols_ingested(),
-            }
-        }
+        let (next_state, outcome) = self.state.step(
+            &self.local_symbols,
+            self.local_fingerprint,
+            start_index,
+            remote_symbols,
+            remote_fingerprint,
+        )?;
+        self.state = next_state;
+        Ok(outcome)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use serde::Serialize;
-
-    use super::next_xoshiro256pp;
-    use super::CodedSymbol;
-    use super::DecodeOutcome;
-    use super::ReconcileItem;
-    use super::RibltDecodeError;
-    use super::RibltDecoder;
-    use super::RibltEncoder;
-    use super::SetFingerprint;
-    use super::MAX_RIBLT_SYMBOL_COUNT;
-    use super::MAX_RIBLT_TOTAL_SYMBOLS;
-    use crate::algebra::assert_abelian_group_laws;
-    use crate::algebra::Zero;
-    use crate::dht::Did;
-    use crate::ecc::keccak256;
-
-    fn make_item(seed: u64) -> ReconcileItem {
-        let mut s = [seed | 1, seed.wrapping_add(1), 0x9e37_79b9, 0x7f4a_7c15];
-        let h1 = next_xoshiro256pp(&mut s);
-        let h2 = next_xoshiro256pp(&mut s);
-        let mut did_bytes = [0_u8; 20];
-        did_bytes[..8].copy_from_slice(&h1.to_le_bytes());
-        did_bytes[8..16].copy_from_slice(&h2.to_le_bytes());
-        let did: Did = ethereum_types::H160::from(did_bytes).into();
-        let digest = keccak256(&seed.to_le_bytes());
-        ReconcileItem::new(did, digest)
-    }
-
-    #[test]
-    fn test_fingerprint_and_coded_symbol_satisfy_abelian_group_laws_including_extremes() {
-        let items: Vec<ReconcileItem> = (1..=6).map(make_item).collect();
-        let fps: Vec<SetFingerprint> = std::iter::once(SetFingerprint::zero())
-            .chain(items.iter().map(ReconcileItem::fingerprint))
-            .collect();
-        assert_abelian_group_laws(&fps);
-
-        let extreme = CodedSymbol {
-            count: i64::MAX,
-            key_xor: [0xff; 20],
-            digest_xor: [0xaa; 32],
-            checksum: u64::MAX,
-        };
-        let min_extreme = CodedSymbol {
-            count: i64::MIN,
-            key_xor: [0x55; 20],
-            digest_xor: [0x33; 32],
-            checksum: 1,
-        };
-        let syms: Vec<CodedSymbol> = std::iter::once(CodedSymbol::zero())
-            .chain(items.iter().map(ReconcileItem::to_symbol))
-            .chain([extreme, min_extreme])
-            .collect();
-        assert_abelian_group_laws(&syms);
-    }
-
-    #[test]
-    fn test_peel_rejects_pure_symbol_placed_at_unmapped_index() {
-        let item = make_item(77);
-        let mut dec = RibltDecoder::from_local_items([]);
-        let mut candidate_item = item;
-        for s in 1..1000_u64 {
-            let probe = make_item(s);
-            let mut m = super::RibltMapping::new(&probe);
-            let _ = m.next_symbol_index();
-            if m.next_symbol_index() > 1 {
-                candidate_item = probe;
-                break;
-            }
-        }
-        let forged_window = [CodedSymbol::zero(), candidate_item.to_symbol()];
-        let res = dec.ingest_window(0, &forged_window, candidate_item.fingerprint());
-        assert_eq!(res, Err(RibltDecodeError::InconsistentSymbolStream));
-    }
-
-    #[test]
-    fn test_identical_large_sets_converge_with_zero_symbols() {
-        let shared: Vec<ReconcileItem> = (0..5_000).map(make_item).collect();
-        let enc = RibltEncoder::from_items(shared.iter().copied());
-        let mut dec = RibltDecoder::from_local_items(shared);
-        let outcome = dec
-            .ingest_window(0, &[], enc.fingerprint())
-            .expect("empty window valid when fingerprints match");
-        assert_eq!(outcome, DecodeOutcome::Converged);
-        assert!(dec.remote_only().is_empty());
-        assert!(dec.local_only().is_empty());
-    }
-
-    #[test]
-    fn test_single_difference_peels_in_one_symbol() {
-        let shared: Vec<ReconcileItem> = (0..2_000).map(make_item).collect();
-        let extra = make_item(999_999);
-        let mut remote = shared.clone();
-        remote.push(extra);
-
-        let mut enc = RibltEncoder::from_items(remote);
-        let first_sym = enc.produce_window(0, 1);
-        let mut dec = RibltDecoder::from_local_items(shared);
-        let outcome = dec
-            .ingest_window(0, &first_sym, enc.fingerprint())
-            .expect("1-symbol peel must succeed");
-        assert_eq!(outcome, DecodeOutcome::Converged);
-        assert_eq!(dec.remote_only().len(), 1);
-        assert!(dec.remote_only().contains(&extra));
-        assert!(dec.local_only().is_empty());
-    }
-
-    #[test]
-    fn test_rateless_streaming_scales_with_difference_independent_of_base_size() {
-        for base_size in [0_u64, 500, 3_000] {
-            let shared: Vec<ReconcileItem> = (0..base_size).map(make_item).collect();
-            for diff_half in [1_u64, 4, 16, 48] {
-                let mut set_a = shared.clone();
-                let mut set_b = shared.clone();
-                let expected_a_only: BTreeSet<ReconcileItem> = (0..diff_half)
-                    .map(|k| make_item(100_000 + base_size * 100 + k))
-                    .collect();
-                let expected_b_only: BTreeSet<ReconcileItem> = (0..diff_half)
-                    .map(|k| make_item(500_000 + base_size * 100 + k))
-                    .collect();
-                set_a.extend(expected_a_only.iter().copied());
-                set_b.extend(expected_b_only.iter().copied());
-
-                let mut enc_a = RibltEncoder::from_items(set_a);
-                let mut dec_b = RibltDecoder::from_local_items(set_b);
-
-                let mut cursor = 0_u32;
-                let mut batch = 4_usize;
-                let mut converged = false;
-                while usize::try_from(cursor).unwrap_or(usize::MAX) < MAX_RIBLT_TOTAL_SYMBOLS {
-                    let count =
-                        batch.min(MAX_RIBLT_TOTAL_SYMBOLS - usize::try_from(cursor).unwrap_or(0));
-                    let syms = enc_a.produce_window(cursor, count);
-                    let outcome = dec_b
-                        .ingest_window(cursor, &syms, enc_a.fingerprint())
-                        .expect("rateless window ingest must succeed");
-                    cursor = cursor.saturating_add(u32::try_from(count).unwrap_or(0));
-                    if outcome.is_converged() {
-                        converged = true;
-                        break;
-                    }
-                    batch = (batch * 2).min(64);
-                }
-
-                let total_diff = (diff_half * 2) as u32;
-                assert!(
-                    converged,
-                    "failed to converge for base={base_size}, |Δ|={total_diff}"
-                );
-                assert_eq!(dec_b.remote_only(), &expected_a_only);
-                assert_eq!(dec_b.local_only(), &expected_b_only);
-                assert!(
-                    cursor <= total_diff * 3 + 8,
-                    "excessive symbols {cursor} for |Δ|={total_diff} (base={base_size})"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_wire_deserialization_rejects_out_of_bounds_symbol_count() {
-        #[derive(Serialize)]
-        struct RawCodedSymbol {
-            count: i64,
-            key_xor: [u8; 20],
-            digest_xor: [u8; 32],
-            checksum: u64,
-        }
-
-        for bad_count in [i64::MIN, i64::MAX, (MAX_RIBLT_SYMBOL_COUNT as i64) + 1] {
-            let raw = rings_codec::serialize(&RawCodedSymbol {
-                count: bad_count,
-                key_xor: [0; 20],
-                digest_xor: [0; 32],
-                checksum: 0,
-            })
-            .expect("raw serialize ok");
-            let decoded: std::result::Result<CodedSymbol, _> = rings_codec::deserialize(&raw);
-            assert!(decoded.is_err(), "expected rejection for count={bad_count}");
-        }
-    }
-}
+mod tests;
