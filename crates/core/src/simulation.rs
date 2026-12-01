@@ -30,6 +30,7 @@ mod spawn;
 use delivery::inspect_message;
 use delivery::refresh_delivery_cache;
 use delivery::remove_cached_delivery;
+pub(crate) use delivery::DeliveryOrigin;
 pub(crate) use delivery::DeliveryStrategy;
 pub(crate) use delivery::ScheduledDelivery;
 pub(crate) use delivery::ScheduledDeliveryClass;
@@ -878,10 +879,12 @@ mod tests {
             connection_generation: "retired-generation".to_owned(),
             transaction_id: None,
             class: ScheduledDeliveryClass::Lifecycle,
+            origin: super::DeliveryOrigin::Local,
             bytes: 0,
             enqueued_virtual_ms: 0,
             deadline_virtual_ms: None,
             lane: None,
+            content_digest: [0_u8; 32],
         };
 
         assert!(matches!(

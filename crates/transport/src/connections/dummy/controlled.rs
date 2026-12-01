@@ -130,6 +130,8 @@ pub enum QueuedDeliveryKind {
     ChannelOpen,
     /// The data channel closed.
     ChannelClose,
+    /// Remotely induced connection teardown emitted when the paired endpoint calls `close()`.
+    RemotePeerClose,
     /// One exact callback payload, before core decoding and dispatch, and the lane it travels
     /// on: a schedule that keeps the transport's lane law delivers one lane's messages in
     /// their enqueue order.

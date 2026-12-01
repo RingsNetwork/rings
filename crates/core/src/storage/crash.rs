@@ -35,7 +35,9 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::storage::KvStorageInterface;
 use crate::storage::KvStorageScan;
+use crate::storage::PutStep;
 use crate::storage::RecordAuthority;
+use crate::storage::RemoveStep;
 use crate::storage::ScannedRecord;
 use crate::storage::UndecodableRecord;
 
@@ -307,8 +309,8 @@ impl<V: Clone> CrashTable<V> {
         summary
     }
 
-    /// Execute a bounded prefix (`0..=completed_steps`) of `put_plan` (`WriteTemporary`,
-    /// `SyncTemporary`, `Rename`, `SyncDirectory`, `Witness`) and settle any unflushed prefix.
+    /// Execute `self.authority.put_plan()[..completed_steps]` from the shared [`RecordAuthority`]
+    /// single source of truth (`PutStep`), settling any prior unflushed `dirty` prefix first.
     fn crash_mid_put_with_rng(
         &mut self,
         key: &str,
@@ -319,31 +321,17 @@ impl<V: Clone> CrashTable<V> {
         let mut incoming = WriteOrderedMap::default();
         incoming.insert(key.to_owned(), value.clone());
         let excess = self.check_batch_budget(&incoming)?;
-        let flushes = self.authority.flushes();
-        let witnesses = self.authority.witnesses();
-        let (wrote_temp, synced_temp, renamed, synced_dir, marked) = match (flushes, witnesses) {
-            (true, true) => (
-                completed_steps >= 1,
-                completed_steps >= 2,
-                completed_steps >= 3,
-                completed_steps >= 4,
-                completed_steps >= 5,
-            ),
-            (true, false) => (
-                completed_steps >= 1,
-                completed_steps >= 2,
-                completed_steps >= 3,
-                completed_steps >= 4,
-                false,
-            ),
-            (false, _) => (
-                completed_steps >= 1,
-                false,
-                completed_steps >= 2,
-                false,
-                false,
-            ),
-        };
+        let (mut wrote_temp, mut synced_temp, mut renamed, mut synced_dir, mut marked) =
+            (false, false, false, false, false);
+        for &step in self.authority.put_plan().iter().take(completed_steps) {
+            match step {
+                PutStep::WriteTemporary => wrote_temp = true,
+                PutStep::SyncTemporary => synced_temp = true,
+                PutStep::Rename => renamed = true,
+                PutStep::SyncDirectory => synced_dir = true,
+                PutStep::Witness => marked = true,
+            }
+        }
         let mut summary = CrashSummary::default();
         if renamed && self.authority.evicts() && excess > 0 {
             let excluded = BTreeSet::from([key]);
@@ -390,28 +378,29 @@ impl<V: Clone> CrashTable<V> {
         Ok(summary)
     }
 
-    /// Execute a bounded prefix (`0..=completed_steps`) of `FileStorage::remove_plan()`:
-    /// - `Authoritative` (`(true, true)`, 4 steps): `Unwitness`, `SyncDirectory`, `Remove`, `SyncDirectory`;
-    /// - `DurableCache` / `Retained` (`(true, false)`, 2 steps): `Remove`, `SyncDirectory`;
-    /// - `Disposable` (`(false, _)`, 1 step): `Remove`.
+    /// Execute `self.authority.remove_plan()[..completed_steps]` from the shared
+    /// [`RecordAuthority`] single source of truth (`RemoveStep`).
     fn crash_mid_remove_with_rng(
         &mut self,
         key: &str,
         completed_steps: usize,
         rng: &mut u64,
     ) -> CrashSummary {
-        let flushes = self.authority.flushes();
-        let witnesses = self.authority.witnesses();
-        let (unwitnessed, synced_unwitness, removed, synced_remove) = match (flushes, witnesses) {
-            (true, true) => (
-                completed_steps >= 1,
-                completed_steps >= 2,
-                completed_steps >= 3,
-                completed_steps >= 4,
-            ),
-            (true, false) => (false, false, completed_steps >= 1, completed_steps >= 2),
-            (false, _) => (false, false, completed_steps >= 1, false),
-        };
+        let (mut unwitnessed, mut synced_unwitness, mut removed, mut synced_remove) =
+            (false, false, false, false);
+        for &step in self.authority.remove_plan().iter().take(completed_steps) {
+            match step {
+                RemoveStep::Unwitness => unwitnessed = true,
+                RemoveStep::Remove => removed = true,
+                RemoveStep::SyncDirectory => {
+                    if removed {
+                        synced_remove = true;
+                    } else {
+                        synced_unwitness = true;
+                    }
+                }
+            }
+        }
         let mut summary = CrashSummary::default();
         self.settle_dirty_with_rng(rng, &mut summary);
 

@@ -217,11 +217,33 @@ async fn verify_replay_blocked_and_fresh_accepted(
     slots: &mut [DstNodeSlot],
     sender_idx: usize,
     target_idx: usize,
-    captured_payload: MessagePayload,
+    mut captured_payload: MessagePayload,
     policy: &NetworkFaultPolicy,
     ctx: &mut DstExecutionContext,
 ) {
     let target_did = slots[target_idx].disk.did;
+    captured_payload.relay.next_hop = target_did;
+    let needs_direct_link = match (&slots[sender_idx].running, &slots[target_idx].running) {
+        (Some((s_node, _)), Some(_)) => s_node.swarm.transport.get_connection(target_did).is_none(),
+        _ => false,
+    };
+    if needs_direct_link {
+        if let (Some((s_node, _)), Some((t_node, _))) =
+            (&slots[sender_idx].running, &slots[target_idx].running)
+        {
+            manually_establish_connection(&s_node.swarm, &t_node.swarm).await;
+        }
+        drain_dst_network(runtime, slots, policy, ctx).await;
+    }
+
+    let replay_before = slots[target_idx]
+        .running
+        .as_ref()
+        .expect("target node must be running")
+        .0
+        .swarm
+        .transaction_replay_counters()
+        .replay;
     if let Some((_, target_inbox)) = &mut slots[target_idx].running {
         while futures::FutureExt::now_or_never(target_inbox.next())
             .flatten()
@@ -229,14 +251,29 @@ async fn verify_replay_blocked_and_fresh_accepted(
         {}
     }
     if let Some((sender_node, _)) = &slots[sender_idx].running {
-        let _ = sender_node
+        sender_node
             .swarm
             .transport
             .protocol_egress()
             .send_payload(captured_payload)
-            .await;
+            .await
+            .expect("replayed payload submission over live link must succeed");
     }
     drain_dst_network(runtime, slots, policy, ctx).await;
+
+    let replay_after = slots[target_idx]
+        .running
+        .as_ref()
+        .expect("target node must be running")
+        .0
+        .swarm
+        .transaction_replay_counters()
+        .replay;
+    assert_eq!(
+        replay_after,
+        replay_before + 1,
+        "Authoritative ReplayStorage on restarted target must observe and reject the replayed tx"
+    );
     if let Some((_, target_inbox)) = &mut slots[target_idx].running {
         while let Some(Some(delivery)) = futures::FutureExt::now_or_never(target_inbox.next()) {
             assert!(
@@ -622,6 +659,115 @@ async fn run_relay_blackout_scenario(seed: u64) {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn test_dst_retained_relay_inbox_survives_total_holder_power_loss() {
     run_relay_blackout_scenario(0x1380_7777_0000_0001_u64).await;
+}
+
+async fn run_two_node_digest_probe(seed: u64, body: &'static [u8]) -> [u8; 32] {
+    let runtime =
+        SimulationRuntimeGuard::enter(seed, DST_INITIAL_EPOCH_MS, ProtectionProfile::ALL_ENABLED)
+            .expect("simulation runtime must install");
+    let (mut slots, sorted) = bootstrap_dst_ring(&runtime, 2, 2).await;
+    let policy = NetworkFaultPolicy::new();
+    let mut ctx = DstExecutionContext::new(seed);
+    let target_did = slots[sorted[1]].disk.did;
+    if let Some((sender_node, _)) = &slots[sorted[0]].running {
+        sender_node
+            .swarm
+            .send_message(ApplicationData::custom(body), target_did)
+            .await
+            .expect("probe message send must succeed");
+    }
+    drain_dst_network(&runtime, &mut slots, &policy, &mut ctx).await;
+    let digest: [u8; 32] = ctx.hasher.clone().finalize().into();
+    teardown_dst_slots(&runtime, &mut slots).await;
+    drop(slots);
+    drop(runtime);
+    digest
+}
+
+/// Law (Partition Remote-Close Isolation & Transcript Content Commitment):
+/// 1. When `Node A` closes its connection during an active symmetric partition `[A] | [B]`, its
+///    local side closes while `RemotePeerClose` is intercepted and discarded by the partition,
+///    leaving `Node B`'s raw link genuinely `Connected` (`channel_open() == true`) with outbound
+///    sends vanishing cleanly into the partition instead of failing synchronously.
+/// 2. Distinct payload contents under identical scheduler sequences produce distinct
+///    `execution_digest` commitments (`ker(digest) == {0}`).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn test_dst_partition_isolates_remote_close_and_trace_digest_commits_content() {
+    let seed = 0x1380_face_0000_0002_u64;
+    let runtime =
+        SimulationRuntimeGuard::enter(seed, DST_INITIAL_EPOCH_MS, ProtectionProfile::ALL_ENABLED)
+            .expect("simulation runtime must install");
+    let (mut slots, sorted) = bootstrap_dst_ring(&runtime, 2, 2).await;
+    let (idx_a, idx_b) = (sorted[0], sorted[1]);
+    let (did_a, did_b) = (slots[idx_a].disk.did, slots[idx_b].disk.did);
+
+    let policy = NetworkFaultPolicy::new().with_symmetric_partition(
+        [SimNodeId(idx_a as u16)],
+        [SimNodeId(idx_b as u16)],
+        TimeWindow::new(5_000, 60_000).expect("valid partition window"),
+    );
+    let mut ctx = DstExecutionContext::new(seed);
+    drain_dst_network(&runtime, &mut slots, &policy, &mut ctx).await;
+
+    runtime
+        .advance(Duration::from_millis(10_000))
+        .await
+        .expect("advance into partition window");
+    assert_eq!(virtual_ms_of(&runtime), 10_000);
+
+    // Node A closes its link to Node B inside the active partition `[5_000, 60_000)`.
+    if let Some((node_a, _)) = &slots[idx_a].running {
+        node_a
+            .swarm
+            .disconnect(did_b)
+            .await
+            .expect("local disconnect on Node A must succeed");
+    }
+    drain_dst_network(&runtime, &mut slots, &policy, &mut ctx).await;
+
+    assert!(
+        ctx.dropped_partition_frames >= 1,
+        "RemotePeerClose across active partition must be intercepted and dropped"
+    );
+    let conn_b_to_a = slots[idx_b]
+        .running
+        .as_ref()
+        .and_then(|(node_b, _)| node_b.swarm.transport.get_raw_connection(did_a))
+        .expect("Node B must still hold its connection to Node A across partition");
+    assert_eq!(
+        conn_b_to_a.connection_state(),
+        rings_transport::core::transport::TransportConnectionState::Connected,
+        "Node B must NOT observe remote close across an active partition before its own timeout!"
+    );
+    assert!(
+        slots[idx_b]
+            .running
+            .as_ref()
+            .is_some_and(|(node_b, _)| node_b.swarm.transport.get_connection(did_a).is_some()),
+        "Node B's logical link to Node A must remain open across the partition!"
+    );
+
+    // Outbound send from Node B toward already-closed Node A inside the partition must succeed at
+    // local admission and vanish on the partitioned link without leaking remote retirement state.
+    if let Some((node_b, _)) = &slots[idx_b].running {
+        node_b
+            .swarm
+            .send_message(ApplicationData::custom(b"into-the-partition"), did_a)
+            .await
+            .expect("partitioned peer send must vanish into partition rather than fail locally");
+    }
+    drain_dst_network(&runtime, &mut slots, &policy, &mut ctx).await;
+
+    teardown_dst_slots(&runtime, &mut slots).await;
+    drop(slots);
+    drop(runtime);
+
+    let digest_alpha = run_two_node_digest_probe(seed, b"payload-alpha-1111").await;
+    let digest_bravo = run_two_node_digest_probe(seed, b"payload-bravo-2222").await;
+    assert_ne!(
+        digest_alpha, digest_bravo,
+        "execution_digest must commit to wire payload contents, not only (sequence, verdict)"
+    );
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

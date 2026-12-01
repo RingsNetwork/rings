@@ -21,6 +21,7 @@ use crate::ecc::tests::deterministic_key;
 use crate::ecc::SecretKey;
 use crate::message::ReplayRecord;
 use crate::simulation::model::SimNodeId;
+use crate::simulation::DeliveryOrigin;
 use crate::simulation::DeliveryStrategy;
 use crate::simulation::FaultRng;
 use crate::simulation::FaultVerdict;
@@ -222,6 +223,48 @@ fn refresh_generation_map(
     }
 }
 
+fn record_trace_commitment(
+    hasher: &mut Sha256,
+    now_ms: u64,
+    endpoints: Option<(SimNodeId, SimNodeId)>,
+    delivery: &ScheduledDelivery,
+    verdict: FaultVerdict,
+) {
+    let (sender_id, receiver_id) = endpoints.map_or((u16::MAX, u16::MAX), |(s, r)| (s.0, r.0));
+    let origin_tag = match delivery.origin {
+        DeliveryOrigin::Local => 1_u8,
+        DeliveryOrigin::RemoteWire => 2_u8,
+    };
+    let class_tag = match delivery.class {
+        ScheduledDeliveryClass::Lifecycle => 1_u8,
+        ScheduledDeliveryClass::Control => 2_u8,
+        ScheduledDeliveryClass::LinkControl => 3_u8,
+        ScheduledDeliveryClass::Storage => 4_u8,
+        ScheduledDeliveryClass::Reassembly => 5_u8,
+        ScheduledDeliveryClass::Application => 6_u8,
+    };
+    let verdict_tag = match verdict {
+        FaultVerdict::Deliver => 1_u8,
+        FaultVerdict::DropPartition => 2_u8,
+        FaultVerdict::DropLoss => 3_u8,
+    };
+    hasher.update(now_ms.to_le_bytes());
+    hasher.update(delivery.enqueued_virtual_ms.to_le_bytes());
+    hasher.update(delivery.sequence.to_le_bytes());
+    hasher.update((delivery.connection_generation.len() as u64).to_le_bytes());
+    hasher.update(delivery.connection_generation.as_bytes());
+    hasher.update(sender_id.to_le_bytes());
+    hasher.update(receiver_id.to_le_bytes());
+    hasher.update([origin_tag, class_tag, verdict_tag]);
+    hasher.update((delivery.bytes as u64).to_le_bytes());
+    hasher.update(
+        delivery
+            .transaction_id
+            .map_or([0_u8; 16], |tx_id| *tx_id.as_bytes()),
+    );
+    hasher.update(delivery.content_digest);
+}
+
 /// Evaluate, trace-hash, and execute one scheduled `delivery` against `policy` and `ctx`.
 async fn step_one_dst_delivery(
     runtime: &SimulationRuntimeGuard,
@@ -234,37 +277,35 @@ async fn step_one_dst_delivery(
         refresh_generation_map(slots, &mut ctx.gen_map);
     }
     let now_ms = virtual_ms_of(runtime);
-    let verdict = match ctx.gen_map.get(&delivery.connection_generation).copied() {
+    let endpoints = ctx.gen_map.get(&delivery.connection_generation).copied();
+    let verdict = match endpoints {
         Some((sender, receiver)) => {
-            let endpoints_alive = slots
-                .get(usize::from(sender.0))
-                .is_some_and(|s| s.running.is_some())
-                && slots
-                    .get(usize::from(receiver.0))
-                    .is_some_and(|s| s.running.is_some());
-            if !endpoints_alive {
-                FaultVerdict::DropPartition
+            if matches!(delivery.origin, DeliveryOrigin::Local) {
+                FaultVerdict::Deliver
             } else {
-                let (v, next_rng) =
-                    policy.evaluate(sender, receiver, delivery.class, now_ms, ctx.fault_rng);
-                ctx.fault_rng = next_rng;
-                v
+                let endpoints_alive = slots
+                    .get(usize::from(sender.0))
+                    .is_some_and(|s| s.running.is_some())
+                    && slots
+                        .get(usize::from(receiver.0))
+                        .is_some_and(|s| s.running.is_some());
+                if !endpoints_alive {
+                    FaultVerdict::DropPartition
+                } else {
+                    let (v, next_rng) =
+                        policy.evaluate(sender, receiver, delivery.origin, now_ms, ctx.fault_rng);
+                    ctx.fault_rng = next_rng;
+                    v
+                }
             }
         }
-        // Fail-closed for wire frames whose generation was never registered to a live pair;
-        // only local self-emitted `Lifecycle` callbacks may proceed before peer registration.
-        None if matches!(delivery.class, ScheduledDeliveryClass::Lifecycle) => {
-            FaultVerdict::Deliver
-        }
+        // Fail-closed for wire events (`Message` and `RemotePeerClose`) whose generation was
+        // never registered to a live pair; only genuinely `Local` adapter callbacks may proceed.
+        None if matches!(delivery.origin, DeliveryOrigin::Local) => FaultVerdict::Deliver,
         None => FaultVerdict::DropPartition,
     };
 
-    ctx.hasher.update(delivery.sequence.to_le_bytes());
-    ctx.hasher.update([match verdict {
-        FaultVerdict::Deliver => 1_u8,
-        FaultVerdict::DropPartition => 2_u8,
-        FaultVerdict::DropLoss => 3_u8,
-    }]);
+    record_trace_commitment(&mut ctx.hasher, now_ms, endpoints, delivery, verdict);
 
     match verdict {
         FaultVerdict::Deliver => {

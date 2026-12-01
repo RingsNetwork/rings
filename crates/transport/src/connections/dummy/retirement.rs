@@ -122,12 +122,7 @@ impl DummyRetirementFence {
                 .await;
             callback.on_channel_close().await;
             if let Some(remote) = remote {
-                remote
-                    .set_connection_state(TransportConnectionState::Disconnected)
-                    .await;
-                remote
-                    .set_connection_state(TransportConnectionState::Closed)
-                    .await;
+                remote.notify_remote_peer_closed().await;
             }
         });
     }

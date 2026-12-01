@@ -171,6 +171,88 @@ impl RecordAuthority {
             );
         }
     }
+
+    /// Canonical persistence plan of a single-key `put` (pure; shared single source of truth
+    /// between native `FileStorage` and deterministic `SimCrashStorage`).
+    #[cfg(any(
+        not(all(feature = "wasm", target_family = "wasm")),
+        test,
+        feature = "dummy"
+    ))]
+    pub(crate) const fn put_plan(self) -> &'static [PutStep] {
+        match (self.flushes(), self.witnesses()) {
+            (true, true) => &[
+                PutStep::WriteTemporary,
+                PutStep::SyncTemporary,
+                PutStep::Rename,
+                PutStep::SyncDirectory,
+                PutStep::Witness,
+            ],
+            (true, false) => &[
+                PutStep::WriteTemporary,
+                PutStep::SyncTemporary,
+                PutStep::Rename,
+                PutStep::SyncDirectory,
+            ],
+            (false, _) => &[PutStep::WriteTemporary, PutStep::Rename],
+        }
+    }
+
+    /// Canonical persistence plan of a removal (pure; shared single source of truth between
+    /// native `FileStorage` and deterministic `SimCrashStorage`).
+    #[cfg(any(
+        not(all(feature = "wasm", target_family = "wasm")),
+        test,
+        feature = "dummy"
+    ))]
+    pub(crate) const fn remove_plan(self) -> &'static [RemoveStep] {
+        match (self.flushes(), self.witnesses()) {
+            (true, true) => &[
+                RemoveStep::Unwitness,
+                RemoveStep::SyncDirectory,
+                RemoveStep::Remove,
+                RemoveStep::SyncDirectory,
+            ],
+            (true, false) => &[RemoveStep::Remove, RemoveStep::SyncDirectory],
+            (false, _) => &[RemoveStep::Remove],
+        }
+    }
+}
+
+/// One persistence step of a `put`, interpreted identically by `FileStorage` and `SimCrashStorage`.
+#[cfg(any(
+    not(all(feature = "wasm", target_family = "wasm")),
+    test,
+    feature = "dummy"
+))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PutStep {
+    /// Write the record to its temporary file.
+    WriteTemporary,
+    /// Flush the temporary file's contents to stable storage.
+    SyncTemporary,
+    /// Rename the temporary file over the record, making room first (the budget law).
+    Rename,
+    /// Flush the directory's entries (the rename, and any eviction) to stable storage.
+    SyncDirectory,
+    /// Mark the record present, unless it is, and flush the directory (the presence law).
+    Witness,
+}
+
+/// One persistence step of a removal, interpreted identically by `FileStorage` and `SimCrashStorage`.
+#[cfg(any(
+    not(all(feature = "wasm", target_family = "wasm")),
+    test,
+    feature = "dummy"
+))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RemoveStep {
+    /// Remove the records' presence markers before directory sync and record unlink.
+    Unwitness,
+    /// Remove the records and forget them.
+    Remove,
+    /// Flush the directory's entries (the unwitness or removals) to stable storage.
+    SyncDirectory,
 }
 
 /// A record a storage cannot serve, named so that its owner can fail closed on it instead of

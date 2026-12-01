@@ -13,6 +13,10 @@ pub(super) enum Event {
     ChannelOpen(Option<String>),
     /// Data-channel-close notification with an optional overridden callback connection ID.
     ChannelClose(Option<String>),
+    /// Remotely induced peer teardown (`Disconnected` -> `Closed` -> `ChannelClose`) sent across
+    /// the simulated link when the paired endpoint calls `close()`. Defers mutating local
+    /// `connection_state` until delivered so network partitions can drop it cleanly.
+    RemotePeerClose,
     /// A frame admitted against the receiver's credit at send, and the lane it travels on.
     Message(AdmittedInboundFrame, ChannelLane),
 }
@@ -26,6 +30,7 @@ impl Event {
             }
             Self::ChannelOpen(_) => controlled::QueuedDeliveryKind::ChannelOpen,
             Self::ChannelClose(_) => controlled::QueuedDeliveryKind::ChannelClose,
+            Self::RemotePeerClose => controlled::QueuedDeliveryKind::RemotePeerClose,
             Self::Message(frame, lane) => {
                 controlled::QueuedDeliveryKind::Message(frame.payload().clone(), *lane)
             }
@@ -45,7 +50,7 @@ impl Event {
             | Self::ChannelClose(callback_cid) => {
                 *callback_cid = Some(cid);
             }
-            Self::Message(..) => {}
+            Self::RemotePeerClose | Self::Message(..) => {}
         }
     }
 }

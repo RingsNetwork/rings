@@ -11,7 +11,7 @@ use std::num::NonZeroU32;
 use rings_transport::connections::dummy_controlled;
 
 use super::model::SimNodeId;
-use super::ScheduledDeliveryClass;
+use super::DeliveryOrigin;
 
 /// Parts-per-million denominator (`1_000_000 == 100%` drop probability).
 pub(crate) const PPM_DENOMINATOR: u32 = 1_000_000;
@@ -245,21 +245,21 @@ impl NetworkFaultPolicy {
             .max()
     }
 
-    /// Purely evaluate `(policy, frame_meta, rng) -> (FaultVerdict, FaultRng)`.
+    /// Purely evaluate `(policy, origin, endpoints, virtual_ms, rng) -> (FaultVerdict, FaultRng)`.
     ///
-    /// Law (Lifecycle Preservation): only local adapter `Lifecycle` callbacks (`ConnectionStateChange`,
-    /// `ChannelOpen`, `ChannelClose`) bypass network faults; all wire frames—including `LinkControl`
-    /// (`Ping` / `Pong` / `Known` / `Unknown`), `Control`, `Storage`, `Reassembly`, `E2e`, and
-    /// `Application`—are subject to partitions, cuts, and packet loss.
+    /// Law (Causal Origin Orthogonality): only [`DeliveryOrigin::Local`] adapter callbacks bypass
+    /// network faults; **every** [`DeliveryOrigin::RemoteWire`] event—both wire messages and
+    /// remotely induced `RemotePeerClose` teardown notifications—is governed by partitions,
+    /// asymmetric cuts, and probabilistic packet loss.
     pub(crate) fn evaluate(
         &self,
         sender: SimNodeId,
         receiver: SimNodeId,
-        class: ScheduledDeliveryClass,
+        origin: DeliveryOrigin,
         virtual_ms: u64,
         rng: FaultRng,
     ) -> (FaultVerdict, FaultRng) {
-        if matches!(class, ScheduledDeliveryClass::Lifecycle) {
+        if matches!(origin, DeliveryOrigin::Local) {
             return (FaultVerdict::Deliver, rng);
         }
         if self.is_partitioned(sender, receiver, virtual_ms) {
@@ -280,11 +280,11 @@ impl NetworkFaultPolicy {
 
 #[cfg(test)]
 mod tests {
+    use super::DeliveryOrigin;
     use super::DropRatePpm;
     use super::FaultRng;
     use super::FaultVerdict;
     use super::NetworkFaultPolicy;
-    use super::ScheduledDeliveryClass;
     use super::SimNodeId;
     use super::TimeWindow;
     use super::PPM_DENOMINATOR;
@@ -307,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn test_symmetric_partition_blocks_wire_and_link_control_frames_and_heals() {
+    fn test_symmetric_partition_blocks_wire_and_remote_close_while_preserving_local() {
         let n0 = SimNodeId(0);
         let n1 = SimNodeId(1);
         let n2 = SimNodeId(2);
@@ -317,37 +317,37 @@ mod tests {
 
         assert_eq!(
             policy
-                .evaluate(n0, n2, ScheduledDeliveryClass::Control, 9_999, rng)
+                .evaluate(n0, n2, DeliveryOrigin::RemoteWire, 9_999, rng)
                 .0,
             FaultVerdict::Deliver
         );
         assert_eq!(
             policy
-                .evaluate(n0, n2, ScheduledDeliveryClass::Control, 10_000, rng)
+                .evaluate(n0, n2, DeliveryOrigin::RemoteWire, 10_000, rng)
                 .0,
             FaultVerdict::DropPartition
         );
         assert_eq!(
             policy
-                .evaluate(n0, n2, ScheduledDeliveryClass::LinkControl, 12_000, rng)
+                .evaluate(n2, n1, DeliveryOrigin::RemoteWire, 24_999, rng)
                 .0,
             FaultVerdict::DropPartition
         );
         assert_eq!(
             policy
-                .evaluate(n2, n1, ScheduledDeliveryClass::Storage, 24_999, rng)
-                .0,
-            FaultVerdict::DropPartition
-        );
-        assert_eq!(
-            policy
-                .evaluate(n0, n1, ScheduledDeliveryClass::Control, 15_000, rng)
+                .evaluate(n0, n2, DeliveryOrigin::Local, 15_000, rng)
                 .0,
             FaultVerdict::Deliver
         );
         assert_eq!(
             policy
-                .evaluate(n0, n2, ScheduledDeliveryClass::Control, 25_000, rng)
+                .evaluate(n0, n1, DeliveryOrigin::RemoteWire, 15_000, rng)
+                .0,
+            FaultVerdict::Deliver
+        );
+        assert_eq!(
+            policy
+                .evaluate(n0, n2, DeliveryOrigin::RemoteWire, 25_000, rng)
                 .0,
             FaultVerdict::Deliver
         );
@@ -362,13 +362,13 @@ mod tests {
 
         assert_eq!(
             policy
-                .evaluate(n0, n1, ScheduledDeliveryClass::LinkControl, 2_000, rng)
+                .evaluate(n0, n1, DeliveryOrigin::RemoteWire, 2_000, rng)
                 .0,
             FaultVerdict::DropPartition
         );
         assert_eq!(
             policy
-                .evaluate(n1, n0, ScheduledDeliveryClass::LinkControl, 2_000, rng)
+                .evaluate(n1, n0, DeliveryOrigin::RemoteWire, 2_000, rng)
                 .0,
             FaultVerdict::Deliver
         );
@@ -384,19 +384,16 @@ mod tests {
         let mut rng_b = FaultRng::from_seed(0x1380_cafe);
         let mut dropped = 0_usize;
         for step in 0..200_u64 {
-            let (v_a, next_a) =
-                policy.evaluate(n0, n1, ScheduledDeliveryClass::Control, step, rng_a);
-            let (v_b, next_b) =
-                policy.evaluate(n0, n1, ScheduledDeliveryClass::Control, step, rng_b);
+            let (v_a, next_a) = policy.evaluate(n0, n1, DeliveryOrigin::RemoteWire, step, rng_a);
+            let (v_b, next_b) = policy.evaluate(n0, n1, DeliveryOrigin::RemoteWire, step, rng_b);
             rng_a = next_a;
             rng_b = next_b;
             assert_eq!(v_a, v_b);
             if v_a.is_drop() {
                 dropped += 1;
             }
-            let (v_life, unchanged) =
-                policy.evaluate(n0, n1, ScheduledDeliveryClass::Lifecycle, step, rng_a);
-            assert_eq!(v_life, FaultVerdict::Deliver);
+            let (v_local, unchanged) = policy.evaluate(n0, n1, DeliveryOrigin::Local, step, rng_a);
+            assert_eq!(v_local, FaultVerdict::Deliver);
             assert_eq!(unchanged, rng_a);
         }
         assert!(
@@ -405,7 +402,7 @@ mod tests {
         );
         assert_eq!(
             policy
-                .evaluate(n0, n1, ScheduledDeliveryClass::Control, 10_000, rng_a)
+                .evaluate(n0, n1, DeliveryOrigin::RemoteWire, 10_000, rng_a)
                 .0,
             FaultVerdict::Deliver
         );
@@ -415,19 +412,19 @@ mod tests {
             .with_loss_window(ppm(PPM_DENOMINATOR), win(5_000, 6_000));
         assert_eq!(
             composed
-                .evaluate(n0, n1, ScheduledDeliveryClass::LinkControl, 1_500, rng_a)
+                .evaluate(n0, n1, DeliveryOrigin::RemoteWire, 1_500, rng_a)
                 .0,
             FaultVerdict::DropLoss
         );
         assert_eq!(
             composed
-                .evaluate(n0, n1, ScheduledDeliveryClass::Control, 3_000, rng_a)
+                .evaluate(n0, n1, DeliveryOrigin::RemoteWire, 3_000, rng_a)
                 .0,
             FaultVerdict::Deliver
         );
         assert_eq!(
             composed
-                .evaluate(n0, n1, ScheduledDeliveryClass::Control, 5_500, rng_a)
+                .evaluate(n0, n1, DeliveryOrigin::RemoteWire, 5_500, rng_a)
                 .0,
             FaultVerdict::DropLoss
         );
