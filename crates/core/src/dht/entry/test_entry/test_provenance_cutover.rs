@@ -436,13 +436,29 @@ fn test_upgrade_cutover_fails_closed_until_legacy_removal_stabilizes() -> Result
 
         let legacy_record = RemovalRecord::for_test(&legacy_carrier, Principal::Local)
             .ok_or_else(|| Error::InvalidMessage("legacy record present".to_string()))?;
+        let uncovered_live = sign_data_operation(
+            EntryOperation::Extend(with_retention(
+                Entry::new(
+                    cutover_topic,
+                    vec![Bytes::from("concurrent_live_payload")],
+                    EntryKind::Data,
+                ),
+                cutover_now + u128::from(MAX_TTL_MS),
+            ))
+            .stamped(cutover_now + 5, local_did)?,
+            &local_key,
+            cutover_now + 5,
+        )?
+        .entry()
+        .clone();
+        let stored_element_side = stale_add_5.join(uncovered_live)?;
         upgrade_ring
             .removal_storage
             .put(&cutover_topic.to_string(), &legacy_record)
             .await?;
         upgrade_ring
             .storage
-            .put(&cutover_topic.to_string(), &stale_add_5)
+            .put(&cutover_topic.to_string(), &stored_element_side)
             .await?;
 
         let held_before_horizon = upgrade_ring
@@ -452,7 +468,9 @@ fn test_upgrade_cutover_fails_closed_until_legacy_removal_stabilizes() -> Result
             )
             .await?
             .ok_or_else(|| Error::InvalidMessage("legacy removal still unstable".to_string()))?;
-        assert!(held_before_horizon.data.is_empty());
+        assert_eq!(held_before_horizon.data, vec![Bytes::from(
+            "concurrent_live_payload"
+        )]);
 
         assert!(matches!(
             upgrade_ring
@@ -472,7 +490,9 @@ fn test_upgrade_cutover_fails_closed_until_legacy_removal_stabilizes() -> Result
             )
             .await?
             .ok_or_else(|| Error::InvalidMessage("legacy removal still held".to_string()))?;
-        assert!(still_suppressed.data.is_empty());
+        assert_eq!(still_suppressed.data, vec![Bytes::from(
+            "concurrent_live_payload"
+        )]);
 
         let stable_ms = cutover_now + u128::from(MAX_TTL_MS) + TS_OFFSET_TOLERANCE_MS + 1;
         let fresh_after_horizon = sign_data_operation(
@@ -776,6 +796,139 @@ fn test_retained_retraction_claim_recovers_hlc_floor_after_restart() -> Result<(
             replay_carrier.validate_admissible_at(restart_ms, TEST_NETWORK_ID),
             Err(Error::DataEntryWriteUnauthorized)
         ));
+        Ok::<(), Error>(())
+    })
+}
+
+/// Regression test: when an already-stable pre-cutover `RemovalRecord` coexists on disk with newer
+/// live elements (because retirement is lazy), upgrading and recovering `CarrierStore` suppresses
+/// only covered stale adds, retires the expired legacy removal on read projection, and preserves
+/// the newer live elements intact.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn test_upgrade_recovery_retires_expired_legacy_removal_preserving_live_elements() -> Result<()> {
+    use crate::consts::MAX_TTL_MS;
+    use crate::dht::entry::EntryTombstone;
+    use crate::dht::PeerRing;
+    use crate::dht::RemovalRecord;
+    use crate::dht::StorageKey;
+    use crate::message::Principal;
+    use crate::storage::MemStorage;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Error::InvalidMessage(e.to_string()))?;
+    rt.block_on(async {
+        let legacy_ms: u128 = 10_000;
+        let upgrade_now_ms = legacy_ms + u128::from(MAX_TTL_MS) + TS_OFFSET_TOLERANCE_MS + 5_000;
+        let recent_add_ms = upgrade_now_ms - 1_000;
+
+        let topic_did = Entry::gen_did("lazy-expired-legacy-removal-preserves-live")?;
+        let key_a = test_data_key(44);
+        let actor_a = key_a.delegator_did();
+        let key_b = test_data_key(45);
+        let actor_b = key_b.delegator_did();
+
+        let upgrade_ring = PeerRing::new_with_storage(actor_b, 3, Box::new(MemStorage::new()))
+            .with_removal_storage(Box::new(MemStorage::new()));
+
+        // Persisted unretired pre-cutover `RemovalRecord` at `legacy_ms` (`claim.counter == 0`
+        // covering `dot_5.counter == 5`), whose stability horizon has already elapsed by
+        // `upgrade_now_ms`.
+        let mut legacy_dot_5 =
+            EntryDot::for_index(EntryVersion::new(legacy_ms, actor_a, Did::from(501u32)), 0)?;
+        legacy_dot_5.version.counter = 5;
+        let legacy_tomb_op = EntryOperation::Tombstone(with_retention(
+            Entry::new(topic_did, vec![Bytes::from("old_deleted")], EntryKind::Data),
+            legacy_ms + 60_000,
+        ))
+        .stamped(legacy_ms, actor_a)?
+        .with_author_proofs(
+            actor_a,
+            MessageSigner::new(&key_a, TEST_NETWORK_ID),
+            legacy_ms,
+        )?;
+        let mut legacy_remove_carrier = Entry::new(topic_did, Vec::new(), EntryKind::Data);
+        legacy_remove_carrier.expires_at_ms = Some(0);
+        legacy_remove_carrier.crdt.tombstones = vec![EntryTombstone::of(
+            &Bytes::from("old_deleted"),
+            legacy_dot_5,
+        )];
+        legacy_remove_carrier.crdt.proofs = legacy_tomb_op.entry().crdt.proofs.clone();
+        assert!(legacy_remove_carrier.has_unproven_data_removals());
+        let legacy_record = RemovalRecord::for_test(&legacy_remove_carrier, Principal::Local)
+            .ok_or_else(|| Error::InvalidMessage("legacy record present".to_string()))?;
+
+        // Newer live element side persisted before upgrade alongside the unretired legacy removal.
+        let newer_live_entry = sign_data_operation(
+            EntryOperation::Extend(with_retention(
+                Entry::new(
+                    topic_did,
+                    vec![Bytes::from("newer_live_payload")],
+                    EntryKind::Data,
+                ),
+                recent_add_ms + 60_000,
+            ))
+            .stamped(recent_add_ms, actor_b)?,
+            &key_b,
+            recent_add_ms,
+        )?
+        .entry()
+        .clone();
+
+        let slot = StorageKey::new(EntryKind::Data, topic_did);
+        upgrade_ring
+            .removal_storage
+            .put(&slot.to_string(), &legacy_record)
+            .await?;
+        upgrade_ring
+            .storage
+            .put(&slot.to_string(), &newer_live_entry)
+            .await?;
+
+        // Recovery + read at `upgrade_now_ms` retires the expired legacy removal and preserves
+        // `newer_live_payload` along with its valid cryptographic proof.
+        let recovered = upgrade_ring
+            .live_storage_entry(slot, upgrade_now_ms)
+            .await?
+            .ok_or_else(|| Error::InvalidMessage("newer live payload preserved".to_string()))?;
+        assert_eq!(recovered.data, vec![Bytes::from("newer_live_payload")]);
+        assert!(recovered.crdt.tombstones.is_empty());
+        assert!(!recovered.has_unproven_data_removals());
+        recovered.validate_admissible_at(upgrade_now_ms, TEST_NETWORK_ID)?;
+
+        // Subsequent writes at `upgrade_now_ms` succeed cleanly and retain `newer_live_payload`.
+        let append_after = sign_data_operation(
+            EntryOperation::Extend(with_retention(
+                Entry::new(
+                    topic_did,
+                    vec![Bytes::from("post_upgrade_append")],
+                    EntryKind::Data,
+                ),
+                upgrade_now_ms + 60_000,
+            ))
+            .stamped(upgrade_now_ms, actor_a)?,
+            &key_a,
+            upgrade_now_ms,
+        )?;
+        upgrade_ring
+            .stamp_and_operate_storage_entry(
+                upgrade_now_ms,
+                topic_did,
+                append_after,
+                actor_a,
+                Principal::Slot(0),
+            )
+            .await?;
+        let final_held = upgrade_ring
+            .live_storage_entry(slot, upgrade_now_ms)
+            .await?
+            .ok_or_else(|| Error::InvalidMessage("both live payloads held".to_string()))?;
+        assert_eq!(final_held.data, vec![
+            Bytes::from("newer_live_payload"),
+            Bytes::from("post_upgrade_append"),
+        ]);
         Ok::<(), Error>(())
     })
 }

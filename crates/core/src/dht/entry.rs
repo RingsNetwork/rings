@@ -691,6 +691,22 @@ impl Entry {
             .materialize_topic_buffer(self.raw_buffer()?.join(other.raw_buffer()?), expires_at_ms))
     }
 
+    /// Merge this local element carrier with `remove_side` loaded from durable `RemovalStorage`:
+    /// uses normal [`Self::join`] when `remove_side` carries full post-cutover proofs, and
+    /// otherwise suppresses covered adds while preserving both uncovered live elements and
+    /// pre-cutover durable removals until lazy retirement projects expired removals away.
+    pub(crate) fn join_trusted_local_removals(&self, remove_side: Self) -> Result<Self> {
+        if !remove_side.has_unproven_data_removals() {
+            return self.join(remove_side);
+        }
+        self.validate_same_carrier(&remove_side)?;
+        let expires_at_ms = self.joined_lifetime(&remove_side);
+        let merged = self
+            .topic_buffer()?
+            .apply_trusted_local_removals(&remove_side);
+        Ok(self.materialize_topic_buffer(merged, expires_at_ms))
+    }
+
     /// Return whether this entry holds data-topic payloads rather than a relay inbox.
     fn is_data_entry(&self) -> bool {
         !self.kind.is_relay_inbox()

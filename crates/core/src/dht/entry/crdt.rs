@@ -663,6 +663,88 @@ impl DataTopicBuffer {
         }
     }
 
+    /// Apply durable local floors and tombstones from `remove_side` onto an already-normalized
+    /// element buffer without stripping unproven pre-cutover durable removals, suppressing only
+    /// covered adds while preserving uncovered live elements and their proofs.
+    pub(super) fn apply_trusted_local_removals(mut self, remove_side: &super::Entry) -> Self {
+        let elem_had_proofs = !self.proofs.is_empty();
+        let mut unattributed_floor = self.register.filter(|floor| floor.actor.is_default());
+        for floor in remove_side.register_floors() {
+            if floor.actor.is_default() {
+                unattributed_floor = unattributed_floor.max(Some(floor));
+            } else {
+                insert_max(&mut self.co_registers, floor.actor, floor);
+            }
+        }
+        if let Some(u_floor) = unattributed_floor {
+            self.co_registers.retain(|_, floor| *floor >= u_floor);
+        }
+        for tombstone in &remove_side.crdt.tombstones {
+            Self::insert_remove(
+                &mut self.removes,
+                &mut self.co_removes,
+                tombstone.element,
+                tombstone.dot,
+            );
+        }
+        for proof in &remove_side.crdt.proofs {
+            insert_max(&mut self.proofs, proof.key, proof.clone());
+        }
+        let max_floor = unattributed_floor
+            .into_iter()
+            .chain(self.co_registers.values().copied())
+            .max();
+        let co_registers_ref = &self.co_registers;
+        let kept_by_floors = |version: EntryVersion| -> bool {
+            unattributed_floor.is_none_or(|floor| version >= floor)
+                && if version.actor.is_default() {
+                    max_floor.is_none_or(|floor| version >= floor)
+                } else {
+                    co_registers_ref
+                        .get(&version.actor)
+                        .is_none_or(|floor| version >= *floor)
+                }
+        };
+        if max_floor.is_some() {
+            self.co_values
+                .values_mut()
+                .for_each(|actors| actors.retain(|_, dot| kept_by_floors(dot.version)));
+            self.co_removes
+                .values_mut()
+                .for_each(|actors| actors.retain(|_, dot| kept_by_floors(dot.version)));
+        }
+        self.co_removes.retain(|_, actors| !actors.is_empty());
+        self.removes = self
+            .co_removes
+            .iter()
+            .filter_map(|(&el, actors)| actors.values().copied().max().map(|d| (el, d)))
+            .collect();
+        Self::retain_uncovered_values(
+            &mut self.values,
+            &mut self.co_values,
+            &self.co_removes,
+            elem_had_proofs,
+            kept_by_floors,
+        );
+        if !self.proofs.is_empty() {
+            let value_digests = self
+                .values
+                .keys()
+                .chain(self.co_values.keys())
+                .map(|v| (v.clone(), ElementDigest(keccak256(v.as_ref()))))
+                .collect::<BTreeMap<_, _>>();
+            Self::prune_buffer_proofs(
+                &self.co_registers,
+                &self.co_values,
+                &self.co_removes,
+                &value_digests,
+                &mut self.proofs,
+            );
+        }
+        self.register = max_floor;
+        self
+    }
+
     /// Iterate over all surviving add dots held for `value` (`values` and `co_values`).
     #[allow(dead_code)]
     pub(super) fn dots_for<'a>(&'a self, value: &'a Bytes) -> impl Iterator<Item = EntryDot> + 'a {
