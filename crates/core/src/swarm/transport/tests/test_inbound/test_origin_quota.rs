@@ -272,15 +272,26 @@ async fn redirected_frames_enforce_replay_and_origin_quota_at_terminating_node()
 
     // 1. Redirected OperateEntry from `origin` via `first_hop_b` with `relay.destination != local_did`
     // (terminated locally by DHT key ownership since `find_storage_owner(local_did)` is `Some(_)`).
-    let entry = crate::tests::live_entry(
-        local_did,
-        vec![Bytes::from_static(b"redirected-write")],
-        EntryKind::Data,
+    let now_ms = crate::utils::get_epoch_ms();
+    let entry = crate::tests::with_retention(
+        crate::dht::entry::Entry::new(
+            local_did,
+            vec![Bytes::from_static(b"redirected-write")],
+            EntryKind::Data,
+        ),
+        now_ms + 60_000,
     );
+    let op = EntryOperation::Overwrite(entry)
+        .stamped(now_ms, origin.delegator_did())?
+        .with_author_proofs(
+            origin.delegator_did(),
+            MessageSigner::new(&origin, TEST_NETWORK_ID),
+            now_ms,
+        )?;
     let operate_b = redirected_wire(
         Message::EntryMutate(EntryMutate::Placed(PlacedEntryOperation {
             placement: local_did,
-            op: EntryOperation::Overwrite(entry.clone()),
+            op,
             report: false,
         })),
         first_hop_b,
@@ -723,15 +734,29 @@ async fn compressed_storage_frames_charge_decompressed_bytes_and_reject_invalid_
 
     let local = DelegateeKey::new_with_seckey(&SecretKey::random())?;
     let local_did = local.delegator_did();
-    let sample_entry = crate::tests::live_entry(
-        local_did,
-        vec![Bytes::from(vec![b'A'; 8192])],
-        EntryKind::Data,
-    );
+    let now_ms = crate::utils::get_epoch_ms();
+    let build_extend_op = |signer_key: &DelegateeKey| -> Result<EntryOperation> {
+        let actor = signer_key.delegator_did();
+        let entry = crate::tests::with_retention(
+            crate::dht::entry::Entry::new(
+                local_did,
+                vec![Bytes::from(vec![b'A'; 8192])],
+                EntryKind::Data,
+            ),
+            now_ms + 60_000,
+        );
+        EntryOperation::Extend(entry)
+            .stamped(now_ms, actor)?
+            .with_author_proofs(
+                actor,
+                MessageSigner::new(signer_key, TEST_NETWORK_ID),
+                now_ms,
+            )
+    };
     let sample_msg =
         Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
             placement: local_did,
-            op: EntryOperation::Extend(sample_entry),
+            op: build_extend_op(&local)?,
             report: false,
         }));
     let sample_tx = Transaction::new(
@@ -764,14 +789,9 @@ async fn compressed_storage_frames_charge_decompressed_bytes_and_reject_invalid_
     relay.activate(&transport)?;
 
     let make_storage_wire = |sequence: u64| -> Result<Bytes> {
-        let entry = crate::tests::live_entry(
-            local_did,
-            vec![Bytes::from(vec![b'A'; 8192])],
-            EntryKind::Data,
-        );
         let msg = Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
             placement: local_did,
-            op: EntryOperation::Extend(entry),
+            op: build_extend_op(&relay.session)?,
             report: false,
         }));
         MessagePayload::new_send_with_sequence(
