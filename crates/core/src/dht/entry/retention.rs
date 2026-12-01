@@ -534,7 +534,7 @@ impl Entry {
             return Err(Error::EntryLifetimeExceedsMax);
         }
         let clock_bound = now_ms.saturating_add(TS_OFFSET_TOLERANCE_MS);
-        if self.versions().any(|version| {
+        if self.hlc_versions().any(|version| {
             version.logical_time_ms > clock_bound || version.counter > MAX_ADMITTED_HLC_COUNTER
         }) {
             return Err(Error::EntryVersionAheadOfClock);

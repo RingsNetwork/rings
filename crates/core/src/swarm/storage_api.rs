@@ -153,9 +153,16 @@ impl ScopedStorage<'_> {
     /// nothing.
     async fn operate_observed(&self, operation: EntryOperation, now_ms: u128) -> Result<()> {
         let dht = &self.transport.dht;
-        let operation = dht.stamp_operation(operation, now_ms, None).await?;
+        let placements = operation.did()?.rotate_affine(
+            operation
+                .kind()
+                .replication(self.transport.storage_redundancy()),
+        )?;
+        let operation = dht
+            .stamp_operation_across_placements(operation, now_ms, dht.did, &placements)
+            .await?;
         let retract_version = dht
-            .issue_retract_version(&operation, now_ms, dht.did)
+            .issue_retract_version_across_placements(&operation, now_ms, dht.did, &placements)
             .await?;
         let operation = operation.with_author_proofs_versioned(
             dht.did,
@@ -177,9 +184,16 @@ impl ScopedStorage<'_> {
         quorum: StoreQuorum,
     ) -> Result<StoreReceipt> {
         let dht = &self.transport.dht;
-        let operation = dht.stamp_operation(operation, now_ms, None).await?;
+        let placements = operation.did()?.rotate_affine(
+            operation
+                .kind()
+                .replication(self.transport.storage_redundancy()),
+        )?;
+        let operation = dht
+            .stamp_operation_across_placements(operation, now_ms, dht.did, &placements)
+            .await?;
         let retract_version = dht
-            .issue_retract_version(&operation, now_ms, dht.did)
+            .issue_retract_version_across_placements(&operation, now_ms, dht.did, &placements)
             .await?;
         let operation = operation.with_author_proofs_versioned(
             dht.did,

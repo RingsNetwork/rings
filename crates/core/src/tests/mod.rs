@@ -186,7 +186,7 @@ pub(crate) fn signed_tombstone_on(
         .unwrap_or_else(|| test_data_key(fallback_seed));
     let actor = key.delegator_did();
     let raw = data_carrier(live.did, values, now_ms);
-    let retract_version = raw.issue_version_after(now_ms, actor, live.max_observed_version())?;
+    let retract_version = raw.issue_version_after(now_ms, actor, live.hlc_versions().max())?;
     let tomb = EntryOperation::Tombstone(raw)
         .stamped(now_ms, actor)?
         .with_author_proofs_versioned(

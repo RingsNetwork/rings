@@ -504,3 +504,278 @@ fn test_upgrade_cutover_fails_closed_until_legacy_removal_stabilizes() -> Result
         Ok::<(), Error>(())
     })
 }
+
+/// Regression test: signed `Overwrite`, `Extend`, and dot-`Tombstone` operations carrying
+/// `(counter == 0, operation == Did::default())` (`!has_write_witness()`) are rejected before
+/// stamping can replace their versions or persist a proofless reset that blocks the topic.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn test_unstamped_witness_shape_rejected_without_persisting_proofless_reset() -> Result<()> {
+    use crate::dht::PeerRing;
+    use crate::dht::StorageKey;
+    use crate::message::Principal;
+    use crate::storage::MemStorage;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Error::InvalidMessage(e.to_string()))?;
+    rt.block_on(async {
+        let now_ms = crate::utils::get_epoch_ms();
+        let topic_did = Entry::gen_did("zero-witness-overwrite-regression")?;
+        let attacker_key = test_data_key(41);
+        let attacker = attacker_key.delegator_did();
+        let honest_key = test_data_key(42);
+        let honest = honest_key.delegator_did();
+        let ring = PeerRing::new_with_storage(honest, 3, Box::new(MemStorage::new()));
+
+        let zero_witness_version = EntryVersion {
+            logical_time_ms: now_ms,
+            counter: 0,
+            actor: attacker,
+            operation: Did::default(),
+        };
+
+        let mut raw_overwrite = with_retention(
+            Entry::new(topic_did, vec![Bytes::from("poison")], EntryKind::Data),
+            now_ms + 60_000,
+        );
+        raw_overwrite.crdt.register = Some(zero_witness_version);
+        raw_overwrite.crdt.dots = vec![EntryDot::for_index(zero_witness_version, 0)?];
+        assert!(!raw_overwrite.crdt.has_write_witness());
+        let signed_zero_overwrite = sign_data_operation(
+            EntryOperation::Overwrite(raw_overwrite),
+            &attacker_key,
+            now_ms,
+        )?;
+
+        assert!(matches!(
+            ring.stamp_and_operate_storage_entry(
+                now_ms,
+                topic_did,
+                signed_zero_overwrite.clone(),
+                attacker,
+                Principal::Slot(0),
+            )
+            .await,
+            Err(Error::DataEntryWriteUnauthorized)
+        ));
+        assert!(matches!(
+            ring.operate_storage_entry(
+                now_ms,
+                topic_did,
+                signed_zero_overwrite,
+                attacker,
+                Principal::Slot(0),
+            )
+            .await,
+            Err(Error::DataEntryWriteUnauthorized)
+        ));
+
+        let mut raw_extend = with_retention(
+            Entry::new(topic_did, vec![Bytes::from("poison-ext")], EntryKind::Data),
+            now_ms + 60_000,
+        );
+        raw_extend.crdt.dots = vec![EntryDot::for_index(zero_witness_version, 0)?];
+        let signed_zero_extend =
+            sign_data_operation(EntryOperation::Extend(raw_extend), &attacker_key, now_ms)?;
+        assert!(matches!(
+            ring.stamp_and_operate_storage_entry(
+                now_ms,
+                topic_did,
+                signed_zero_extend,
+                attacker,
+                Principal::Slot(0),
+            )
+            .await,
+            Err(Error::DataEntryWriteUnauthorized)
+        ));
+
+        let mut raw_dot_tomb = with_retention(
+            Entry::new(topic_did, vec![Bytes::from("poison-ext")], EntryKind::Data),
+            now_ms + 60_000,
+        );
+        raw_dot_tomb.crdt.dots = vec![EntryDot::for_index(zero_witness_version, 0)?];
+        let signed_zero_tomb = sign_data_operation(
+            EntryOperation::Tombstone(raw_dot_tomb),
+            &attacker_key,
+            now_ms,
+        )?;
+        assert!(matches!(
+            ring.stamp_and_operate_storage_entry(
+                now_ms,
+                topic_did,
+                signed_zero_tomb,
+                attacker,
+                Principal::Slot(0),
+            )
+            .await,
+            Err(Error::DataEntryWriteUnauthorized)
+        ));
+
+        // Slot remains completely clear and subsequent honest writes succeed immediately.
+        assert!(ring
+            .live_storage_entry(StorageKey::new(EntryKind::Data, topic_did), now_ms)
+            .await?
+            .is_none());
+        let honest_op = sign_data_operation(
+            ring.stamp_operation_by(
+                EntryOperation::Extend(with_retention(
+                    Entry::new(topic_did, vec![Bytes::from("honest-live")], EntryKind::Data),
+                    now_ms + 60_000,
+                )),
+                now_ms,
+                honest,
+                Some(topic_did),
+            )
+            .await?,
+            &honest_key,
+            now_ms,
+        )?;
+        ring.stamp_and_operate_storage_entry(
+            now_ms,
+            topic_did,
+            honest_op,
+            honest,
+            Principal::Local,
+        )
+        .await?;
+        let stored = ring
+            .live_storage_entry(StorageKey::new(EntryKind::Data, topic_did), now_ms)
+            .await?
+            .ok_or_else(|| Error::InvalidMessage("honest write stored".to_string()))?;
+        assert_eq!(stored.data, vec![Bytes::from("honest-live")]);
+        Ok::<(), Error>(())
+    })
+}
+
+/// Regression test: when an ahead-of-wall value retraction (`t + 1_000`) removes an older add (`t`),
+/// restarting at `t + 100` recovers `t + 1_000` from the retained retraction proof claim (both via
+/// lookup cache reload and via durable replica placements), preventing old retraction proof replay
+/// against a subsequent re-add.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn test_retained_retraction_claim_recovers_hlc_floor_after_restart() -> Result<()> {
+    use crate::dht::entry::EntryTombstone;
+    use crate::dht::PeerRing;
+    use crate::message::Principal;
+    use crate::storage::MemStorage;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Error::InvalidMessage(e.to_string()))?;
+    rt.block_on(async {
+        let now_ms = crate::utils::get_epoch_ms();
+        let topic_did = Entry::gen_did("retained-retract-claim-hlc-floor")?;
+        let writer_key = test_data_key(43);
+        let writer = writer_key.delegator_did();
+
+        let add_op = sign_data_operation(
+            EntryOperation::Extend(with_retention(
+                Entry::new(topic_did, vec![Bytes::from("secret")], EntryKind::Data),
+                now_ms + 60_000,
+            ))
+            .stamped(now_ms, writer)?,
+            &writer_key,
+            now_ms,
+        )?;
+        let initial_carrier = add_op.entry().clone().try_into_storage_entry()?;
+
+        // Value retraction issued with an ahead-of-wall HLC ceiling `now_ms + 1_000` while removing
+        // the add dot at `now_ms`.
+        let raw_tomb = with_retention(
+            Entry::new(topic_did, vec![Bytes::from("secret")], EntryKind::Data),
+            now_ms + 60_000,
+        );
+        let ahead_retract_version = EntryVersion::new(now_ms + 1_000, writer, Did::from(99u32));
+        let tomb_op = EntryOperation::Tombstone(raw_tomb).with_author_proofs_versioned(
+            writer,
+            MessageSigner::new(&writer_key, TEST_NETWORK_ID),
+            now_ms,
+            Some(ahead_retract_version),
+        )?;
+        let old_retract_proof = tomb_op.entry().crdt.proofs[0].clone();
+        let removal_carrier = initial_carrier.operate(now_ms, tomb_op, writer)?;
+        assert_eq!(
+            removal_carrier.crdt.tombstones[0]
+                .dot
+                .version
+                .logical_time_ms,
+            now_ms
+        );
+        assert_eq!(
+            removal_carrier.crdt.proofs[0].claim.version,
+            ahead_retract_version
+        );
+
+        let restart_ms = now_ms + 100;
+
+        // Path A: restarted node reloads `removal_carrier` into `local_cache`, then stamps a re-add.
+        let restarted_cached = PeerRing::new_with_storage(writer, 3, Box::new(MemStorage::new()));
+        restarted_cached
+            .local_cache_put_at(removal_carrier.clone(), restart_ms)
+            .await?;
+        let readd_cached = sign_data_operation(
+            restarted_cached
+                .stamp_operation(
+                    EntryOperation::Extend(with_retention(
+                        Entry::new(topic_did, vec![Bytes::from("secret")], EntryKind::Data),
+                        restart_ms + 60_000,
+                    )),
+                    restart_ms,
+                    None,
+                )
+                .await?,
+            &writer_key,
+            restart_ms,
+        )?;
+        let new_dot_cached = readd_cached.entry().crdt.dots[0];
+        assert!(new_dot_cached.version > ahead_retract_version);
+
+        // Path B: restarted node holds `removal_carrier` in durable replica storage without a warm
+        // fetch cache, then stamps a re-add across affine placements.
+        let placements = topic_did.rotate_affine(3)?;
+        let restarted_replica = PeerRing::new_with_storage(writer, 3, Box::new(MemStorage::new()));
+        restarted_replica
+            .join_storage_entry(
+                restart_ms,
+                placements[1],
+                removal_carrier.clone(),
+                Principal::Local,
+            )
+            .await?;
+        let readd_replica = sign_data_operation(
+            restarted_replica
+                .stamp_operation_across_placements(
+                    EntryOperation::Extend(with_retention(
+                        Entry::new(topic_did, vec![Bytes::from("secret")], EntryKind::Data),
+                        restart_ms + 60_000,
+                    )),
+                    restart_ms,
+                    writer,
+                    &placements,
+                )
+                .await?,
+            &writer_key,
+            restart_ms,
+        )?;
+        let new_dot_replica = readd_replica.entry().crdt.dots[0];
+        assert!(new_dot_replica.version > ahead_retract_version);
+
+        // Replaying the old value-retraction proof (`ahead_retract_version`) forged onto the new add
+        // dot is rejected by sync admission and cannot erase the re-added payload.
+        let mut replay_carrier = with_retention(
+            Entry::new(topic_did, Vec::new(), EntryKind::Data),
+            restart_ms + 60_000,
+        );
+        replay_carrier.crdt.tombstones =
+            vec![EntryTombstone::of(&Bytes::from("secret"), new_dot_cached)];
+        replay_carrier.crdt.proofs = vec![old_retract_proof];
+        assert!(matches!(
+            replay_carrier.validate_admissible_at(restart_ms, TEST_NETWORK_ID),
+            Err(Error::DataEntryWriteUnauthorized)
+        ));
+        Ok::<(), Error>(())
+    })
+}

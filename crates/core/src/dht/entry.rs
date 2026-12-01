@@ -471,7 +471,15 @@ impl Entry {
             .chain(self.crdt.co_registers.iter().copied())
     }
 
+    /// Every HLC version carried on this entry's CRDT state or retained cryptographic proofs,
+    /// including value-retraction claim ceilings whose tombstones retain the older removed add dot.
+    pub(crate) fn hlc_versions(&self) -> impl Iterator<Item = EntryVersion> + '_ {
+        self.versions()
+            .chain(self.crdt.proofs.iter().map(|proof| proof.claim.version))
+    }
+
     /// The greatest version this carrier holds: of a dot, a remove, or a register floor.
+    #[cfg(test)]
     pub(crate) fn max_observed_version(&self) -> Option<EntryVersion> {
         self.versions().max()
     }
@@ -726,7 +734,7 @@ impl Entry {
         self.join(other.ensure_stamp_after(
             now_ms,
             actor,
-            self.max_observed_version(),
+            self.hlc_versions().max(),
             EntryStampKind::Overwrite,
         )?)
     }
@@ -736,7 +744,7 @@ impl Entry {
         self.join(other.ensure_stamp_after(
             now_ms,
             actor,
-            self.max_observed_version(),
+            self.hlc_versions().max(),
             EntryStampKind::Delta,
         )?)
     }

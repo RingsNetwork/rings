@@ -515,19 +515,23 @@ impl<'a> DataProvenance<'a> {
         .then_some(())
         .ok_or(Error::DataEntryWriteUnauthorized)
         .and_then(|()| match op {
-            EntryOperation::Overwrite(entry) => (entry.crdt.register.is_some()
+            EntryOperation::Overwrite(entry) => (entry.crdt.has_write_witness()
+                && entry.crdt.register.is_some()
                 && entry.crdt.dots.len() == entry.data.len()
                 && entry.permits_reset_envelope_from(introducer))
             .then_some(Self::Reset { entry, writer })
             .ok_or(Error::DataEntryWriteUnauthorized),
-            EntryOperation::Extend(entry) => (!entry.data.is_empty()
+            EntryOperation::Extend(entry) => (entry.crdt.has_write_witness()
+                && !entry.data.is_empty()
                 && entry.crdt.dots.len() == entry.data.len()
                 && entry.has_delta_envelope())
             .then_some(Self::Append { entry, writer })
             .ok_or(Error::DataEntryWriteUnauthorized),
             EntryOperation::Tombstone(entry) => (entry.has_delta_envelope()
                 && !entry.data.is_empty()
-                && (entry.crdt.dots.is_empty() || entry.crdt.dots.len() == entry.data.len()))
+                && (entry.crdt.dots.is_empty()
+                    || (entry.crdt.has_write_witness()
+                        && entry.crdt.dots.len() == entry.data.len())))
             .then(|| Self::Retract {
                 witness: RetractionWitness::of(entry),
                 writer,
