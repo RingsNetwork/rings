@@ -884,6 +884,36 @@ impl PeerRing {
         Ok(stamped)
     }
 
+    /// Issue a strictly ascending HLC [`EntryVersion`] for a value-witness data `Tombstone` at
+    /// `now_ms`, advancing `last_stamped` so same-millisecond retractions and subsequent re-adds
+    /// are strictly ordered without counter slack.
+    pub(crate) async fn issue_retract_version(
+        &self,
+        op: &EntryOperation,
+        now_ms: u128,
+        actor: Did,
+    ) -> Result<Option<EntryVersion>> {
+        let EntryOperation::Tombstone(entry) = op else {
+            return Ok(None);
+        };
+        if entry.kind != EntryKind::Data || !entry.crdt.dots.is_empty() {
+            return Ok(None);
+        }
+        let observed = self.observed_version(op, now_ms, None).await?;
+        let ceiling = now_ms
+            .saturating_add(TS_OFFSET_TOLERANCE_MS)
+            .saturating_sub(1);
+        let cap = |version: EntryVersion| EntryVersion {
+            logical_time_ms: version.logical_time_ms.min(ceiling),
+            ..version
+        };
+        let mut last = self.last_stamped.lock().map_err(|_| Error::LockPoisoned)?;
+        let floor = (*last).max(observed).map(cap);
+        let issued = entry.issue_version_after(now_ms, actor, floor)?;
+        *last = floor.max(Some(cap(issued)));
+        Ok(Some(issued))
+    }
+
     /// The greatest version this node has read at `op`'s key: of the cached carrier of a data
     /// key, and of the replica it stores at `placement`, if it is given one.
     async fn observed_version(

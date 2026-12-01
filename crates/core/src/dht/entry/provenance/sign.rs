@@ -7,8 +7,8 @@ use bytes::Bytes;
 
 use super::bundle::canonical_proof_slot;
 use super::bundle::compute_merkle_tree;
-use super::bundle::merkle_leaf_dot;
 use super::bundle::merkle_leaf_element;
+use super::bundle::merkle_leaf_element_dot;
 use super::DataMutationClaim;
 use super::DataMutationOpKind;
 use super::DataProofKey;
@@ -160,24 +160,32 @@ fn sign_extend_proofs(
     Ok(entry)
 }
 
-/// Sign a dot-witness `Tombstone` batch (`Retract` claim over `entry.crdt.dots`).
+/// Sign a dot-targeted `Tombstone` batch (`Retract` claim over `(entry.data, entry.crdt.dots)`).
 fn sign_dot_tombstone_proofs(
     mut entry: Entry,
     actor: Did,
     signer: MessageSigner<impl Borrow<DelegateeKey>>,
     now_ms: u128,
 ) -> Result<Entry> {
-    let dots = entry.crdt.dots.clone();
-    let leaves = dots
+    if entry.data.len() != entry.crdt.dots.len() {
+        return Err(Error::DataEntryWriteUnauthorized);
+    }
+    let pairs = entry
+        .data
         .iter()
-        .map(|&dot| merkle_leaf_dot(dot))
+        .zip(entry.crdt.dots.iter().copied())
+        .map(|(value, dot)| (keccak256(value.as_ref()), dot))
+        .collect::<Vec<_>>();
+    let leaves = pairs
+        .iter()
+        .map(|&(elem, dot)| merkle_leaf_element_dot(elem, dot))
         .collect::<Vec<_>>();
     let (merkle_root, branches) = compute_merkle_tree(&leaves);
-    let leaf_count = u32::try_from(dots.len())
-        .map_err(|_| Error::EntryDotIndexOutOfBounds { index: dots.len() })?;
-    let version = dots
+    let leaf_count = u32::try_from(pairs.len())
+        .map_err(|_| Error::EntryDotIndexOutOfBounds { index: pairs.len() })?;
+    let version = pairs
         .iter()
-        .map(|dot| dot.version)
+        .map(|(_, dot)| dot.version)
         .max()
         .unwrap_or_else(|| EntryVersion::new(now_ms, actor, Did::default()));
     let claim = DataMutationClaim {
@@ -189,12 +197,12 @@ fn sign_dot_tombstone_proofs(
     };
     let bytes = rings_codec::serialize(&claim).map_err(Error::CodecSerialize)?;
     let sig = signer.sign_at(DATA_MUTATION_DOMAIN_TAG, &bytes, now_ms)?;
-    let proofs = dots
+    let proofs = pairs
         .into_iter()
         .zip(branches)
         .enumerate()
-        .map(|(idx, (dot, merkle_siblings))| SignedDataMutation {
-            key: DataProofKey::Remove(ElementDigest([0u8; 32]), actor),
+        .map(|(idx, ((elem, dot), merkle_siblings))| SignedDataMutation {
+            key: DataProofKey::Remove(ElementDigest(elem), actor),
             claim,
             leaf_index: u32::try_from(idx).unwrap_or(u32::MAX),
             witness_dot: Some(dot),
@@ -212,6 +220,7 @@ fn sign_value_tombstone_proofs(
     actor: Did,
     signer: MessageSigner<impl Borrow<DelegateeKey>>,
     now_ms: u128,
+    retract_version: Option<EntryVersion>,
 ) -> Result<Entry> {
     let ElementMerkleBatch {
         elements,
@@ -219,8 +228,14 @@ fn sign_value_tombstone_proofs(
         branches,
         leaf_count,
     } = build_element_merkle_batch(&entry.data)?;
-    let op_digest = entry.operation_digest_for(actor, &entry.data)?;
-    let version = EntryVersion::new(now_ms, actor, op_digest);
+    let version = match retract_version {
+        Some(version) => version,
+        None => EntryVersion::new(
+            now_ms,
+            actor,
+            entry.operation_digest_for(actor, &entry.data)?,
+        ),
+    };
     let claim = DataMutationClaim {
         did: entry.did,
         kind: DataMutationOpKind::Retract,
@@ -249,12 +264,25 @@ fn sign_value_tombstone_proofs(
 
 impl EntryOperation {
     /// Attach cryptographic author proofs signed by `signer` (`actor`) to a stamped `Data`
-    /// operation before it is sent or applied by `Swarm` (#1220).
+    /// operation in tests where no external HLC retract version is required.
+    #[cfg(test)]
     pub(crate) fn with_author_proofs(
         self,
         actor: Did,
         signer: MessageSigner<impl Borrow<DelegateeKey>>,
         now_ms: u128,
+    ) -> Result<Self> {
+        self.with_author_proofs_versioned(actor, signer, now_ms, None)
+    }
+
+    /// [`Self::with_author_proofs`] supplying an HLC-issued `retract_version` for value-witness
+    /// `Tombstone` operations so same-millisecond retractions advance cleanly without counter slack.
+    pub(crate) fn with_author_proofs_versioned(
+        self,
+        actor: Did,
+        signer: MessageSigner<impl Borrow<DelegateeKey>>,
+        now_ms: u128,
+        retract_version: Option<EntryVersion>,
     ) -> Result<Self> {
         if self.kind() != EntryKind::Data || actor.is_default() {
             return Ok(self);
@@ -266,11 +294,11 @@ impl EntryOperation {
             EntryOperation::Extend(entry) => Ok(EntryOperation::Extend(sign_extend_proofs(
                 entry, actor, signer, now_ms,
             )?)),
-            EntryOperation::Tombstone(entry) if entry.data.is_empty() => Ok(
+            EntryOperation::Tombstone(entry) if !entry.crdt.dots.is_empty() => Ok(
                 EntryOperation::Tombstone(sign_dot_tombstone_proofs(entry, actor, signer, now_ms)?),
             ),
             EntryOperation::Tombstone(entry) => Ok(EntryOperation::Tombstone(
-                sign_value_tombstone_proofs(entry, actor, signer, now_ms)?,
+                sign_value_tombstone_proofs(entry, actor, signer, now_ms, retract_version)?,
             )),
         }
     }

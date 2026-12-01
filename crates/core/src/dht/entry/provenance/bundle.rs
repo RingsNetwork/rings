@@ -36,15 +36,18 @@ pub(super) fn merkle_leaf_element(digest: [u8; 32]) -> [u8; 32] {
     keccak256(&buf)
 }
 
-/// Domain-separated Merkle leaf hash for a retracted [`EntryDot`] (`0x02 || dot`).
-pub(super) fn merkle_leaf_dot(dot: EntryDot) -> [u8; 32] {
-    let mut buf = [0u8; 65];
+/// Domain-separated Merkle leaf hash for a retracted `(ElementDigest, EntryDot)` pair
+/// (`0x02 || digest || dot`), cryptographically binding both the element content digest and the
+/// retracted dot inside the batch Merkle root.
+pub(super) fn merkle_leaf_element_dot(digest: [u8; 32], dot: EntryDot) -> [u8; 32] {
+    let mut buf = [0u8; 97];
     buf[0] = 0x02;
-    buf[1..17].copy_from_slice(&dot.version.logical_time_ms.to_be_bytes());
-    buf[17..21].copy_from_slice(&dot.version.counter.to_be_bytes());
-    buf[21..41].copy_from_slice(dot.version.actor.as_bytes());
-    buf[41..61].copy_from_slice(dot.version.operation.as_bytes());
-    buf[61..65].copy_from_slice(&dot.index.to_be_bytes());
+    buf[1..33].copy_from_slice(&digest);
+    buf[33..49].copy_from_slice(&dot.version.logical_time_ms.to_be_bytes());
+    buf[49..53].copy_from_slice(&dot.version.counter.to_be_bytes());
+    buf[53..73].copy_from_slice(dot.version.actor.as_bytes());
+    buf[73..93].copy_from_slice(dot.version.operation.as_bytes());
+    buf[93..97].copy_from_slice(&dot.index.to_be_bytes());
     keccak256(&buf)
 }
 
@@ -137,13 +140,13 @@ pub(super) fn verify_merkle_inclusion(
 
 /// Canonical deduplication identity of a proof item inside a bundle or operation.
 ///
-/// Register, element-add, and concrete element-remove keys are strictly unique by [`DataProofKey`]
-/// (`Register` and `Add` additionally forbid `witness_dot`); only raw dot-retraction operation
-/// items (`Remove([0u8; 32], actor)`) carry a distinct `Some(dot)` per retracted dot.
+/// Every slot in a carrier or operation is uniquely keyed by [`DataProofKey`] with a non-default
+/// actor and non-zero element digest on removals; `Register` and `Add` additionally forbid
+/// `witness_dot`.
 pub(super) fn canonical_proof_slot(
     key: DataProofKey,
     witness_dot: Option<EntryDot>,
-) -> Result<(DataProofKey, Option<EntryDot>)> {
+) -> Result<DataProofKey> {
     if key.actor().is_default() {
         return Err(Error::DataEntryWriteUnauthorized);
     }
@@ -152,13 +155,12 @@ pub(super) fn canonical_proof_slot(
             if witness_dot.is_some() {
                 return Err(Error::DataEntryWriteUnauthorized);
             }
-            Ok((key, None))
+            Ok(key)
         }
         DataProofKey::Remove(digest, _) if digest == ElementDigest([0u8; 32]) => {
-            let dot = witness_dot.ok_or(Error::DataEntryWriteUnauthorized)?;
-            Ok((key, Some(dot)))
+            Err(Error::DataEntryWriteUnauthorized)
         }
-        DataProofKey::Remove(_, _) => Ok((key, None)),
+        DataProofKey::Remove(_, _) => Ok(key),
     }
 }
 

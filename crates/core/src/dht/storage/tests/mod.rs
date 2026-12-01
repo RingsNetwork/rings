@@ -1136,7 +1136,7 @@ async fn test_operate_storage_entry_rejects_cross_origin_data_tombstone() -> Res
     ));
 
     // 2. Cross-origin Tombstone by dot witness is rejected.
-    let mut dot_removal = Entry::new(topic, vec![], EntryKind::Data);
+    let mut dot_removal = Entry::new(topic, vec![Bytes::from("honest-item")], EntryKind::Data);
     dot_removal.crdt.dots = vec![honest_dot];
     dot_removal.expires_at_ms = stored.expires_at_ms;
     let dot_tombstone = crate::tests::sign_data_operation(
@@ -1622,9 +1622,9 @@ async fn test_issue_1220_signed_data_mutation_authenticates_swarm_sync_and_local
     ));
 
     // 2. Cross-element dot-retraction replay: victim legitimately retracts `other_dot` ("v-other")
-    //    by dot witness on `replica`, and attacker transplants that signature onto `keep_dot`
-    //    ("v-keep"). Must be rejected!
-    let mut dot_removal = Entry::new(topic, vec![], EntryKind::Data);
+    //    by dot witness on `replica`, and attacker transplants that signature onto "v-keep" (both
+    //    with `keep_dot` and with `other_dot` itself). Both must be rejected!
+    let mut dot_removal = Entry::new(topic, vec![Bytes::from("v-other")], EntryKind::Data);
     dot_removal.crdt.dots = vec![other_dot];
     let legit_other_tomb = EntryOperation::Tombstone(dot_removal)
         .stamped(now_ms + 6, victim)?
@@ -1643,25 +1643,27 @@ async fn test_issue_1220_signed_data_mutation_authenticates_swarm_sync_and_local
         .await?
         .ok_or_else(|| Error::InvalidMessage("replica missing".to_string()))?;
 
-    let mut replayed_proof_attack = replica_after_other_tomb.clone();
-    replayed_proof_attack.data.clear();
-    replayed_proof_attack.crdt.dots.clear();
-    replayed_proof_attack.crdt.tombstones = vec![crate::dht::entry::EntryTombstone::of(
-        &Bytes::from("v-keep"),
-        keep_dot,
-    )];
-    if let Some(proof) = replayed_proof_attack.crdt.proofs.first_mut() {
-        proof.key = crate::dht::entry::DataProofKey::Remove(
-            crate::dht::entry::ElementDigest::of(&Bytes::from("v-keep")),
-            victim,
-        );
+    for candidate_dot in [keep_dot, other_dot] {
+        let mut replayed_proof_attack = replica_after_other_tomb.clone();
+        replayed_proof_attack.data.clear();
+        replayed_proof_attack.crdt.dots.clear();
+        replayed_proof_attack.crdt.tombstones = vec![crate::dht::entry::EntryTombstone::of(
+            &Bytes::from("v-keep"),
+            candidate_dot,
+        )];
+        if let Some(proof) = replayed_proof_attack.crdt.proofs.first_mut() {
+            proof.key = crate::dht::entry::DataProofKey::Remove(
+                crate::dht::entry::ElementDigest::of(&Bytes::from("v-keep")),
+                victim,
+            );
+        }
+        assert!(matches!(
+            owner
+                .join_storage_entry(now_ms + 7, topic, replayed_proof_attack, Principal::Unbound)
+                .await,
+            Err(Error::DataEntryWriteUnauthorized)
+        ));
     }
-    assert!(matches!(
-        owner
-            .join_storage_entry(now_ms + 7, topic, replayed_proof_attack, Principal::Unbound)
-            .await,
-        Err(Error::DataEntryWriteUnauthorized)
-    ));
 
     // 3. Legitimate sync of `replica_after_other_tomb` succeeds on both `owner` and `reader` cache!
     owner

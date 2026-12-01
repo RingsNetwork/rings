@@ -185,11 +185,16 @@ pub(crate) fn signed_tombstone_on(
         .and_then(|d| resolve_test_data_key(d.version.actor))
         .unwrap_or_else(|| test_data_key(fallback_seed));
     let actor = key.delegator_did();
-    let tomb = sign_data_operation(
-        EntryOperation::Tombstone(data_carrier(live.did, values, now_ms)).stamped(now_ms, actor)?,
-        &key,
-        now_ms,
-    )?;
+    let raw = data_carrier(live.did, values, now_ms);
+    let retract_version = raw.issue_version_after(now_ms, actor, live.max_observed_version())?;
+    let tomb = EntryOperation::Tombstone(raw)
+        .stamped(now_ms, actor)?
+        .with_author_proofs_versioned(
+            actor,
+            MessageSigner::new(&key, TEST_NETWORK_ID),
+            now_ms,
+            Some(retract_version),
+        )?;
     live.operate(now_ms, tomb, actor)
 }
 
@@ -303,6 +308,7 @@ pub(crate) fn removes_only_carrier(
     let key = test_data_key(1);
     let actor = key.delegator_did();
     let version = EntryVersion::new(issued_at_ms, actor, Did::from(2u32));
+    let mut values = Vec::with_capacity(count);
     let mut dots = Vec::with_capacity(count);
     let mut tombstones = Vec::with_capacity(count);
     for index in 0..count {
@@ -312,17 +318,15 @@ pub(crate) fn removes_only_carrier(
             version,
             index: idx_u32,
         };
-        dots.push(dot);
         tombstones.push(crate::dht::entry::EntryTombstone::of(&value, dot));
+        values.push(value);
+        dots.push(dot);
     }
-    let mut raw_retract = Entry::new(did, Vec::new(), EntryKind::Data);
+    let mut raw_retract = Entry::new(did, values, EntryKind::Data);
     raw_retract.crdt.dots = dots;
     let signed_retract =
         sign_data_operation(EntryOperation::Tombstone(raw_retract), &key, issued_at_ms)?;
-    let mut proofs = signed_retract.entry().crdt.proofs.clone();
-    for (proof, tombstone) in proofs.iter_mut().zip(&tombstones) {
-        proof.key = crate::dht::entry::DataProofKey::Remove(tombstone.element, actor);
-    }
+    let proofs = signed_retract.entry().crdt.proofs.clone();
     let mut entry = with_retention(
         Entry::new(did, Vec::new(), EntryKind::Data),
         get_epoch_ms() + FIXTURE_RETENTION_MS,

@@ -388,7 +388,7 @@ impl Entry {
     }
 
     /// Issue a fresh [`EntryVersion`] for `actor` strictly after `floor` at `now_ms`.
-    fn issue_version_after(
+    pub(crate) fn issue_version_after(
         &self,
         now_ms: u128,
         actor: Did,
@@ -764,33 +764,19 @@ impl Entry {
                     .get(&actor)
                     .copied()
                     .filter(|actor_dot| witness.matches(value, actor_dot))
-                    .map(|dot| (value.clone(), Some(dot))),
+                    .map(|_| value.clone()),
                 None => (primary_dot.version.actor.is_default()
                     && witness.matches(value, primary_dot))
-                .then(|| (value.clone(), None)),
+                .then(|| value.clone()),
             })
             .collect::<Vec<_>>();
-        for (value, removed_dot) in removed {
+        for value in removed {
             buffer.remove_by(&value, actor);
             if !other.crdt.proofs.is_empty() {
                 let digest = ElementDigest(crate::ecc::keccak256(value.as_ref()));
                 let key = DataProofKey::Remove(digest, actor);
                 if let Some(exact) = other.crdt.proofs.iter().find(|p| p.key == key) {
                     insert_max(&mut buffer.proofs, key, exact.clone());
-                } else if let Some(dot) = removed_dot {
-                    if let Some(mut dot_proof) = other
-                        .crdt
-                        .proofs
-                        .iter()
-                        .find(|p| {
-                            p.key == DataProofKey::Remove(ElementDigest([0u8; 32]), actor)
-                                && p.witness_dot == Some(dot)
-                        })
-                        .cloned()
-                    {
-                        dot_proof.key = key;
-                        insert_max(&mut buffer.proofs, key, dot_proof);
-                    }
                 }
             }
         }

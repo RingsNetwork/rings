@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 use bundle::canonical_proof_slot;
 pub(in crate::dht::entry) use bundle::decode_proof_bundle;
 pub(in crate::dht::entry) use bundle::encode_proof_bundle_bounded;
-use bundle::merkle_leaf_dot;
 use bundle::merkle_leaf_element;
+use bundle::merkle_leaf_element_dot;
 use bundle::verify_merkle_inclusion;
 use bundle::MAX_MERKLE_LEAVES;
 use bytes::Bytes;
@@ -213,6 +213,7 @@ impl SignedDataMutation {
     pub(crate) fn matches_remove(&self, digest: ElementDigest, remove_dot: EntryDot) -> bool {
         let actor = remove_dot.version.actor;
         if actor.is_default()
+            || digest == ElementDigest([0u8; 32])
             || self.key != DataProofKey::Remove(digest, actor)
             || self.claim.kind != DataMutationOpKind::Retract
         {
@@ -222,7 +223,7 @@ impl SignedDataMutation {
             Some(dot) => {
                 dot == remove_dot
                     && verify_merkle_inclusion(
-                        merkle_leaf_dot(dot),
+                        merkle_leaf_element_dot(digest.0, dot),
                         self.leaf_index,
                         self.claim.leaf_count,
                         &self.merkle_siblings,
@@ -232,11 +233,7 @@ impl SignedDataMutation {
             None => {
                 !self.claim.version.actor.is_default()
                     && remove_dot.version.actor == self.claim.version.actor
-                    && (remove_dot.version.logical_time_ms < self.claim.version.logical_time_ms
-                        || (remove_dot.version.logical_time_ms
-                            == self.claim.version.logical_time_ms
-                            && remove_dot.version.counter
-                                <= self.claim.version.counter.saturating_add(64)))
+                    && remove_dot.version <= self.claim.version
                     && verify_merkle_inclusion(
                         merkle_leaf_element(digest.0),
                         self.leaf_index,
@@ -249,13 +246,17 @@ impl SignedDataMutation {
     }
 }
 
-/// Check proof timestamps against `now_ms + TS_OFFSET_TOLERANCE_MS` before hashing or ECDSA.
+/// Check proof timestamps against `now_ms + TS_OFFSET_TOLERANCE_MS` and bind `claim.version` to
+/// `proof.ts_ms + TS_OFFSET_TOLERANCE_MS` before hashing or ECDSA.
 fn verify_proof_timestamps(proofs: &[SignedDataMutation], now_ms: u128) -> Result<()> {
     let max_ts = now_ms.saturating_add(TS_OFFSET_TOLERANCE_MS);
     for item in proofs {
         let proof_ts = u128::from(item.proof.ts_ms);
         if proof_ts > max_ts || item.claim.version.logical_time_ms > max_ts {
             return Err(Error::EntryVersionAheadOfClock);
+        }
+        if item.claim.version.logical_time_ms > proof_ts.saturating_add(TS_OFFSET_TOLERANCE_MS) {
+            return Err(Error::DataEntryWriteUnauthorized);
         }
     }
     Ok(())
@@ -398,10 +399,12 @@ impl RequiredCarrierProofs {
 }
 
 /// The selector by which a [`EntryOperation::Tombstone`] names the elements to retract from a
-/// carrier: either explicit CRDT add dots (`Dots`) when a write witness is present, or raw payload
-/// values (`Values`) otherwise.
+/// carrier: bound `(value, dot)` pairs for dot-targeted data retractions, bare `Dots` for relay
+/// inbox removals, or raw payload `Values` for value-targeted retractions.
 pub(super) enum RetractionWitness<'a> {
-    /// Retract only elements held at one of the specified add dots.
+    /// Retract only elements matching both the specified payload bytes and add dot.
+    ElementDots(BTreeSet<(&'a Bytes, EntryDot)>),
+    /// Retract only elements held at one of the specified add dots (relay inbox removals).
     Dots(BTreeSet<EntryDot>),
     /// Retract elements whose payload bytes match one of the specified values.
     Values(BTreeSet<&'a Bytes>),
@@ -410,20 +413,27 @@ pub(super) enum RetractionWitness<'a> {
 impl<'a> RetractionWitness<'a> {
     /// Construct the retraction witness carried by `entry`.
     pub(super) fn of(entry: &'a Entry) -> Self {
-        entry
-            .crdt
-            .has_write_witness()
-            .then(|| {
-                (!entry.crdt.dots.is_empty())
-                    .then(|| Self::Dots(entry.crdt.dots.iter().copied().collect()))
-            })
-            .flatten()
-            .unwrap_or_else(|| Self::Values(entry.data.iter().collect()))
+        if entry.crdt.has_write_witness() && !entry.crdt.dots.is_empty() {
+            if !entry.data.is_empty() && entry.data.len() == entry.crdt.dots.len() {
+                return Self::ElementDots(
+                    entry
+                        .data
+                        .iter()
+                        .zip(entry.crdt.dots.iter().copied())
+                        .collect(),
+                );
+            }
+            if entry.data.is_empty() {
+                return Self::Dots(entry.crdt.dots.iter().copied().collect());
+            }
+        }
+        Self::Values(entry.data.iter().collect())
     }
 
     /// Whether the held element `(value, dot)` is selected by this witness.
     pub(super) fn matches(&self, value: &Bytes, dot: &EntryDot) -> bool {
         match self {
+            Self::ElementDots(pairs) => pairs.contains(&(value, *dot)),
             Self::Dots(dots) => dots.contains(dot),
             Self::Values(values) => values.contains(value),
         }
@@ -477,7 +487,8 @@ impl<'a> DataProvenance<'a> {
             .then_some(Self::Append { entry, writer })
             .ok_or(Error::DataEntryWriteUnauthorized),
             EntryOperation::Tombstone(entry) => (entry.has_delta_envelope()
-                && (entry.data.is_empty() != entry.crdt.dots.is_empty()))
+                && !entry.data.is_empty()
+                && (entry.crdt.dots.is_empty() || entry.crdt.dots.len() == entry.data.len()))
             .then(|| Self::Retract {
                 witness: RetractionWitness::of(entry),
                 writer,
@@ -527,6 +538,79 @@ impl EntryDot {
     }
 }
 
+/// Verify per-element `(ElementDigest, EntryDot)` Merkle inclusion proofs on a dot-targeted
+/// `Tombstone` operation authored by `writer`.
+fn verify_dot_tombstone_proofs(entry: &Entry, writer: Did) -> Result<()> {
+    if entry.data.len() != entry.crdt.dots.len() {
+        return Err(Error::DataEntryWriteUnauthorized);
+    }
+    let mut required_by_digest: BTreeMap<ElementDigest, EntryDot> = BTreeMap::new();
+    for (value, &dot) in entry.data.iter().zip(&entry.crdt.dots) {
+        let digest = hash_payload_for_provenance(value);
+        insert_max(&mut required_by_digest, digest, dot);
+    }
+    if required_by_digest.is_empty() || entry.crdt.proofs.len() != required_by_digest.len() {
+        return Err(Error::DataEntryWriteUnauthorized);
+    }
+    let mut seen_digests = BTreeSet::new();
+    for item in &entry.crdt.proofs {
+        let (DataProofKey::Remove(digest, key_actor), Some(dot)) = (item.key, item.witness_dot)
+        else {
+            return Err(Error::DataEntryWriteUnauthorized);
+        };
+        if key_actor != writer
+            || digest == ElementDigest([0u8; 32])
+            || item.claim.kind != DataMutationOpKind::Retract
+            || required_by_digest.get(&digest).copied() != Some(dot)
+            || !seen_digests.insert(digest)
+            || !verify_merkle_inclusion(
+                merkle_leaf_element_dot(digest.0, dot),
+                item.leaf_index,
+                item.claim.leaf_count,
+                &item.merkle_siblings,
+                item.claim.merkle_root,
+            )
+        {
+            return Err(Error::DataEntryWriteUnauthorized);
+        }
+    }
+    Ok(())
+}
+
+/// Verify per-element `ElementDigest` Merkle inclusion proofs on a value-targeted `Tombstone`
+/// operation authored by `writer`.
+fn verify_value_tombstone_proofs(entry: &Entry, writer: Did) -> Result<()> {
+    let unique_digests: BTreeSet<ElementDigest> =
+        entry.data.iter().map(hash_payload_for_provenance).collect();
+    if unique_digests.is_empty() || entry.crdt.proofs.len() != unique_digests.len() {
+        return Err(Error::DataEntryWriteUnauthorized);
+    }
+    let mut seen_digests = BTreeSet::new();
+    for item in &entry.crdt.proofs {
+        let DataProofKey::Remove(digest, key_actor) = item.key else {
+            return Err(Error::DataEntryWriteUnauthorized);
+        };
+        if key_actor != writer
+            || digest == ElementDigest([0u8; 32])
+            || item.witness_dot.is_some()
+            || item.claim.kind != DataMutationOpKind::Retract
+            || !item.claim.version.is_authored_by(writer)
+            || !unique_digests.contains(&digest)
+            || !seen_digests.insert(digest)
+            || !verify_merkle_inclusion(
+                merkle_leaf_element(digest.0),
+                item.leaf_index,
+                item.claim.leaf_count,
+                &item.merkle_siblings,
+                item.claim.merkle_root,
+            )
+        {
+            return Err(Error::DataEntryWriteUnauthorized);
+        }
+    }
+    Ok(())
+}
+
 impl EntryOperation {
     /// Infer the sole author DID carried on a data operation for standalone admission checks.
     pub(super) fn inferred_data_writer(&self) -> Result<Did> {
@@ -558,59 +642,9 @@ impl EntryOperation {
             EntryOperation::Tombstone(entry) => {
                 verify_proof_timestamps(&entry.crdt.proofs, now_ms)?;
                 if !entry.crdt.dots.is_empty() {
-                    let unique_dots: BTreeSet<EntryDot> = entry.crdt.dots.iter().copied().collect();
-                    if entry.crdt.proofs.len() != unique_dots.len() {
-                        return Err(Error::DataEntryWriteUnauthorized);
-                    }
-                    let mut seen_dots = BTreeSet::new();
-                    for item in &entry.crdt.proofs {
-                        let Some(dot) = item.witness_dot else {
-                            return Err(Error::DataEntryWriteUnauthorized);
-                        };
-                        if item.key != DataProofKey::Remove(ElementDigest([0u8; 32]), writer)
-                            || item.claim.kind != DataMutationOpKind::Retract
-                            || !unique_dots.contains(&dot)
-                            || !seen_dots.insert(dot)
-                            || !verify_merkle_inclusion(
-                                merkle_leaf_dot(dot),
-                                item.leaf_index,
-                                item.claim.leaf_count,
-                                &item.merkle_siblings,
-                                item.claim.merkle_root,
-                            )
-                        {
-                            return Err(Error::DataEntryWriteUnauthorized);
-                        }
-                    }
+                    verify_dot_tombstone_proofs(entry, writer)?;
                 } else {
-                    let unique_digests: BTreeSet<ElementDigest> =
-                        entry.data.iter().map(hash_payload_for_provenance).collect();
-                    if unique_digests.is_empty() || entry.crdt.proofs.len() != unique_digests.len()
-                    {
-                        return Err(Error::DataEntryWriteUnauthorized);
-                    }
-                    let mut seen_digests = BTreeSet::new();
-                    for item in &entry.crdt.proofs {
-                        let DataProofKey::Remove(digest, key_actor) = item.key else {
-                            return Err(Error::DataEntryWriteUnauthorized);
-                        };
-                        if key_actor != writer
-                            || item.witness_dot.is_some()
-                            || item.claim.kind != DataMutationOpKind::Retract
-                            || !item.claim.version.is_authored_by(writer)
-                            || !unique_digests.contains(&digest)
-                            || !seen_digests.insert(digest)
-                            || !verify_merkle_inclusion(
-                                merkle_leaf_element(digest.0),
-                                item.leaf_index,
-                                item.claim.leaf_count,
-                                &item.merkle_siblings,
-                                item.claim.merkle_root,
-                            )
-                        {
-                            return Err(Error::DataEntryWriteUnauthorized);
-                        }
-                    }
+                    verify_value_tombstone_proofs(entry, writer)?;
                 }
                 verify_proof_batch_signatures(entry.did, &entry.crdt.proofs, network_id)
             }
@@ -750,6 +784,15 @@ impl Entry {
                             .get(*value)
                             .and_then(|actors| actors.get(&writer))
                             .is_some_and(|held_dot| held_dot.version.is_authored_by(writer))
+                }),
+                RetractionWitness::ElementDots(pairs) => pairs.iter().all(|(value, dot)| {
+                    dot.version.is_authored_by(writer)
+                        && (!buffer.values.contains_key(*value)
+                            || buffer
+                                .co_values
+                                .get(*value)
+                                .and_then(|actors| actors.get(&writer))
+                                .is_some_and(|held_dot| held_dot.version.is_authored_by(writer)))
                 }),
                 RetractionWitness::Dots(dots) => {
                     dots.iter().all(|dot| dot.version.is_authored_by(writer))

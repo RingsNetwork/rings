@@ -355,3 +355,166 @@ fn test_structural_bounds_proof_dedup_and_single_pass_payload_hashing() -> Resul
     ));
     Ok(())
 }
+
+/// Regression (second-pass review):
+/// 1. Dot-targeted `Tombstone` binds `(ElementDigest, EntryDot)` inside the Merkle root so an
+///    attacker cannot swap the outer `DataProofKey::Remove` digest onto an earlier live element
+///    while keeping `temp_dot > keep_dot`.
+/// 2. `verify_proof_timestamps` binds `claim.version.logical_time_ms <= proof.ts_ms + σ` so a
+///    compromised expired `DelegateeKey` cannot sign current-epoch claims using a historical
+///    `proof.ts_ms`.
+/// 3. Value-targeted `Tombstone` uses exact HLC order (`remove_dot.version <= claim.version`),
+///    supporting `> 64` same-millisecond writes while forbidding same-millisecond replay against
+///    subsequent re-adds (`c + 1`).
+#[test]
+fn test_dot_retract_digest_binding_expired_delegatee_and_same_ms_hlc_retract() -> Result<()> {
+    let topic = Entry::gen_did("topic:second-pass-review")?;
+    let key = test_data_key(501);
+    let actor = key.delegator_did();
+    let signer = MessageSigner::new(&key, TEST_NETWORK_ID);
+
+    // 1. Cross-element `(digest_keep, temp_dot)` swap attack is rejected.
+    let keep_entry = sign_data_operation(
+        EntryOperation::Extend(with_retention(
+            Entry::new(topic, vec![Bytes::from("keep-me")], EntryKind::Data),
+            NOW_MS + 60_000,
+        ))
+        .stamped(NOW_MS, actor)?,
+        &key,
+        NOW_MS,
+    )?
+    .entry()
+    .clone()
+    .try_into_storage_entry()?;
+
+    let temp_op = sign_data_operation(
+        EntryOperation::Extend(with_retention(
+            Entry::new(topic, vec![Bytes::from("temp")], EntryKind::Data),
+            NOW_MS + 60_000,
+        ))
+        .stamped(NOW_MS + 10, actor)?,
+        &key,
+        NOW_MS + 10,
+    )?;
+    let temp_dot = temp_op.entry().crdt.dots[0];
+    let both = keep_entry.join(temp_op.entry().clone())?;
+
+    let mut dot_retract = Entry::new(topic, vec![Bytes::from("temp")], EntryKind::Data);
+    dot_retract.crdt.dots = vec![temp_dot];
+    let signed_retract = EntryOperation::Tombstone(dot_retract)
+        .stamped(NOW_MS + 11, actor)?
+        .with_author_proofs(actor, signer, NOW_MS + 11)?;
+    let after_retract = both.operate(NOW_MS + 11, signed_retract, actor)?;
+    after_retract
+        .clone()
+        .validate_admissible_at(NOW_MS + 11, TEST_NETWORK_ID)?;
+    assert_eq!(after_retract.data, vec![Bytes::from("keep-me")]);
+
+    let keep_digest = ElementDigest::of(&Bytes::from("keep-me"));
+    let mut swapped = after_retract;
+    swapped.data.clear();
+    swapped.crdt.dots.clear();
+    swapped.crdt.tombstones = vec![EntryTombstone {
+        element: keep_digest,
+        dot: temp_dot,
+    }];
+    swapped.crdt.proofs.retain(|p| !p.key.is_element_add());
+    if let Some(rem_proof) = swapped.crdt.proofs.first_mut() {
+        rem_proof.key = DataProofKey::Remove(keep_digest, actor);
+    }
+    assert!(matches!(
+        swapped.validate_admissible_at(NOW_MS + 12, TEST_NETWORK_ID),
+        Err(Error::DataEntryWriteUnauthorized)
+    ));
+
+    // 2. Compromised long-expired `DelegateeKey` with historical `proof.ts_ms` and current
+    //    `claim.version.logical_time_ms` is rejected.
+    let expired_sk = crate::ecc::SecretKey::from_bytes(crate::ecc::keccak256(b"expired-session"))?;
+    let expired_del =
+        crate::delegation::DelegateeKey::new_with_seckey_at(&expired_sk, 5_000, 1_000)?;
+    let expired_actor = expired_del.delegator_did();
+    let far_now_ms: u128 = 10_000_000_000;
+    let forged_modern = EntryOperation::Extend(with_retention(
+        Entry::new(topic, vec![Bytes::from("forged-now")], EntryKind::Data),
+        far_now_ms + 60_000,
+    ))
+    .stamped(far_now_ms, expired_actor)?
+    .with_author_proofs(
+        expired_actor,
+        MessageSigner::new(&expired_del, TEST_NETWORK_ID),
+        2_000,
+    )?
+    .entry()
+    .clone();
+    assert!(matches!(
+        forged_modern.validate_admissible_at(far_now_ms, TEST_NETWORK_ID),
+        Err(Error::DataEntryWriteUnauthorized)
+    ));
+
+    // 3. Same-millisecond HLC counter = 100 (> 64) value retraction succeeds, while replaying that
+    //    retraction proof onto a subsequent `counter = 102` re-add in the same millisecond fails.
+    let mut high_counter_floor = Some(EntryVersion {
+        logical_time_ms: NOW_MS,
+        counter: 99,
+        actor,
+        operation: actor,
+    });
+    let add_100 = sign_data_operation(
+        EntryOperation::Extend(with_retention(
+            Entry::new(topic, vec![Bytes::from("burst")], EntryKind::Data),
+            NOW_MS + 60_000,
+        ))
+        .stamped_after(NOW_MS, actor, high_counter_floor)?,
+        &key,
+        NOW_MS,
+    )?
+    .entry()
+    .clone()
+    .try_into_storage_entry()?;
+    assert_eq!(add_100.crdt.dots[0].version.counter, 100);
+    high_counter_floor = add_100.max_observed_version();
+
+    let raw_tomb = with_retention(
+        Entry::new(topic, vec![Bytes::from("burst")], EntryKind::Data),
+        NOW_MS + 60_000,
+    );
+    let retract_v101 = raw_tomb.issue_version_after(NOW_MS, actor, high_counter_floor)?;
+    assert_eq!(retract_v101.counter, 101);
+    let tomb_101 = EntryOperation::Tombstone(raw_tomb)
+        .stamped(NOW_MS, actor)?
+        .with_author_proofs_versioned(actor, signer, NOW_MS, Some(retract_v101))?;
+    let retracted_101 = add_100.operate(NOW_MS, tomb_101, actor)?;
+    retracted_101
+        .clone()
+        .validate_admissible_at(NOW_MS, TEST_NETWORK_ID)?;
+    assert!(retracted_101.data.is_empty());
+    assert_eq!(retracted_101.crdt.proofs.len(), 1);
+
+    let readd_102 = sign_data_operation(
+        EntryOperation::Extend(with_retention(
+            Entry::new(topic, vec![Bytes::from("burst")], EntryKind::Data),
+            NOW_MS + 60_000,
+        ))
+        .stamped_after(NOW_MS, actor, Some(retract_v101))?,
+        &key,
+        NOW_MS,
+    )?
+    .entry()
+    .clone()
+    .try_into_storage_entry()?;
+    let dot_102 = readd_102.crdt.dots[0];
+    assert_eq!(dot_102.version.counter, 102);
+
+    // Legitimate join keeps `readd_102` visible (`102 > 100`).
+    let joined_legit = retracted_101.join(readd_102)?;
+    assert_eq!(joined_legit.data, vec![Bytes::from("burst")]);
+
+    // Forged carrier bumping `tombstone.dot` to `dot_102` under `retract_v101`'s proof is rejected!
+    let mut forged_replay_102 = retracted_101;
+    forged_replay_102.crdt.tombstones[0].dot = dot_102;
+    assert!(matches!(
+        forged_replay_102.validate_admissible_at(NOW_MS, TEST_NETWORK_ID),
+        Err(Error::DataEntryWriteUnauthorized)
+    ));
+    Ok(())
+}

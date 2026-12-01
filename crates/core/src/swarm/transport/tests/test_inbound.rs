@@ -354,7 +354,11 @@ fn storage_message(local: Did, positions: [u32; 2]) -> Message {
     let entries = positions
         .into_iter()
         .map(|position| {
-            let entry = live_entry(Did::from(position), Vec::new(), EntryKind::Data);
+            let entry = live_entry(
+                Did::from(position),
+                vec![bytes::Bytes::from_static(b"v")],
+                EntryKind::Data,
+            );
             PlacedEntry::new(entry.did, entry)
         })
         .collect();
