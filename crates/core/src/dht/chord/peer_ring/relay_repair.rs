@@ -165,6 +165,7 @@ impl PeerRing {
         &self,
         now_ms: u128,
     ) -> Result<BTreeMap<Did, Vec<ReconcileItem>>> {
+        let now_ms = self.read_epoch_ms_for(now_ms);
         let mut offers: BTreeMap<Did, Vec<ReconcileItem>> = BTreeMap::new();
         for (key, carrier) in self.live_relay_carriers(now_ms).await? {
             let Some(position) = self.relay_chain_position(key)? else {
@@ -189,6 +190,7 @@ impl PeerRing {
         if redundancy <= 1 {
             return Ok((PeerRingAction::None, BTreeMap::new()));
         }
+        let now_ms = self.read_epoch_ms_for(now_ms);
         // 1. Read immutable topology + storage snapshots.
         let snapshot = self.storage_target_snapshot()?;
         let (by_placement, coalesced) = self.live_data_by_placement_and_coalesced(now_ms).await?;
@@ -328,6 +330,7 @@ impl PeerRing {
         redundancy: u16,
         now_ms: u128,
     ) -> Result<Option<EntryReconcileRequest>> {
+        let now_ms = self.read_epoch_ms_for(now_ms);
         let snapshot = matches!(sketch.scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
             .transpose()?;
@@ -419,6 +422,7 @@ impl PeerRing {
         redundancy: u16,
         now_ms: u128,
     ) -> Result<(Vec<PlacedEntry>, Option<EntryReconcileSketch>)> {
+        let now_ms = self.read_epoch_ms_for(now_ms);
         let snapshot = matches!(request.scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
             .transpose()?;

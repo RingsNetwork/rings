@@ -2,24 +2,25 @@
 
 //! Rateless Invertible Bloom Lookup Tables (`RIBLT`, Yang et al., *ACM SIGCOMM 2024*).
 //!
-//! # Algebraic Model
+//! # Algebraic & Cryptographic Model
 //!
-//! Set reconciliation between two finite sets $A, B \subseteq \mathcal{U}$ is lifted into homomorphic
-//! projections from the boolean symmetric-difference group $(2^{\mathcal{U}}, \triangle, \varnothing)$
-//! into two target [`AbelianGroup`]s:
+//! Set reconciliation between two finite sets $A, B \subseteq \mathcal{U}$ combines a
+//! collision-resistant whole-set commitment with a homomorphic rateless symbol stream:
 //!
-//! 1. **Whole-Set Homomorphism ([`SetFingerprint`])**:
-//!    $$\operatorname{fp}(S) = \bigoplus_{x \in S} H_{\mathrm{fp}}(x) \in (\mathbb{F}_2)^{256}$$
-//!    Satisfies $\operatorname{fp}(A \triangle B) = \operatorname{fp}(A) - \operatorname{fp}(B)$,
-//!    providing a `32 B` $O(1)$ zero-difference check when $A = B$ and a $2^{-256}$ completion
-//!    witness at the end of peeling.
+//! 1. **Collision-Resistant Whole-Set Commitment ([`SetFingerprint`])**:
+//!    $$\operatorname{fp}(S) = \operatorname{Keccak256}\!\left(\text{prefix} \;\|\; |S| \;\|\; x_{(1)} \;\|\; \dots \;\|\; x_{(|S|)}\right)$$
+//!    over the strictly sorted canonical elements of $S$ (with `[0; 32]` bijectively reserved for
+//!    $S = \varnothing$). Provides full $2^{128}$ collision resistance and $2^{256}$ second-preimage
+//!    resistance against adversarial $\mathbb{F}_2$ Gaussian-elimination or generalized-birthday
+//!    subsets, settling $A = B$ in `32 B` and verifying `(B \ local_only) ∪ remote_only == A` upon
+//!    peel completion.
 //! 2. **Rateless Coded Symbol Stream ([`CodedSymbol`])**:
 //!    Each item $x \in \mathcal{U}$ deterministically generates a strictly increasing index stream
 //!    $0 = i_0(x) < i_1(x) < i_2(x) < \dots$ via 256-bit `xoshiro256++` integer inverse-square-root
 //!    sampling ([`RibltMapping`]), achieving asymptotic mapping density
 //!    $\Pr[k \in M(x)] \approx (1 + k / 1.5)^{-1}$ with **zero floating-point operations** and
 //!    $2^{128}$ birthday collision resistance against stopping-set poisoning.
-//!    At index $k$, the coded symbol is the exact group sum
+//!    At index $k$, the coded symbol is the exact [`AbelianGroup`] sum
 //!    $$c_k(S) = \sum_{x \in S,\, k \in M(x)} \iota(x) \in (\mathbb{Z}/2^{64}\mathbb{Z}) \times (\mathbb{F}_2)^{160} \times (\mathbb{F}_2)^{160} \times (\mathbb{F}_2)^{256} \times (\mathbb{F}_2)^{64}.$$
 //!    By group linearity, $c_k(A) - c_k(B)$ cancels every shared element $x \in A \cap B$, leaving
 //!    only $A \setminus B$ (`+1`) and $B \setminus A$ (`-1`) in communication $O(|A \triangle B|)$.
@@ -35,6 +36,8 @@ use std::ops::Sub;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
+use tiny_keccak::Hasher;
+use tiny_keccak::Keccak;
 
 use crate::algebra::AbelianGroup;
 use crate::algebra::Zero;
@@ -52,8 +55,8 @@ pub const MAX_RIBLT_SYMBOL_COUNT: u64 = 1 << 30;
 /// to bounded cursor-paged items.
 pub const MAX_RIBLT_TOTAL_SYMBOLS: usize = 256;
 
-/// Domain-separation prefix for 256-bit [`SetFingerprint`] item hashes.
-const FP_DOMAIN_PREFIX: &[u8] = b"rings-riblt-fp-v1\0";
+/// Domain-separation prefix for 256-bit collision-resistant [`SetFingerprint`] whole-set commitments.
+const SET_DOMAIN_PREFIX: &[u8] = b"rings-riblt-set-v1\0";
 /// Domain-separation prefix for 64-bit [`CodedSymbol`] singleton purity checksums.
 const CHK_DOMAIN_PREFIX: &[u8] = b"rings-riblt-chk-v1\0";
 /// Domain-separation prefix for 256-bit `xoshiro256++` [`RibltMapping`] seeds.
@@ -126,14 +129,21 @@ impl ReconcileItem {
         })
     }
 
-    /// Compute `keccak256(prefix || key_bytes || entry_did_bytes || digest)`.
+    /// Feed `(key_bytes || entry_did_bytes || digest)` into `hasher` without heap allocation.
+    fn update_hasher(&self, hasher: &mut Keccak) {
+        hasher.update(&did_bytes(self.key));
+        hasher.update(&did_bytes(self.entry_did));
+        hasher.update(&self.digest);
+    }
+
+    /// Compute `keccak256(prefix || key_bytes || entry_did_bytes || digest)` on the stack.
     fn domain_hash(&self, prefix: &[u8]) -> [u8; 32] {
-        let mut preimage = Vec::with_capacity(prefix.len() + 72);
-        preimage.extend_from_slice(prefix);
-        preimage.extend_from_slice(&did_bytes(self.key));
-        preimage.extend_from_slice(&did_bytes(self.entry_did));
-        preimage.extend_from_slice(&self.digest);
-        keccak256(&preimage)
+        let mut hasher = Keccak::v256();
+        hasher.update(prefix);
+        self.update_hasher(&mut hasher);
+        let mut out = [0_u8; 32];
+        hasher.finalize(&mut out);
+        out
     }
 
     /// Domain-separated 64-bit purity checksum for [`CodedSymbol`] singleton verification.
@@ -141,11 +151,6 @@ impl ReconcileItem {
         let hash = self.domain_hash(CHK_DOMAIN_PREFIX);
         let prefix: [u8; 8] = std::array::from_fn(|idx| hash.get(idx).copied().unwrap_or(0));
         u64::from_le_bytes(prefix)
-    }
-
-    /// Domain-separated 256-bit contribution to a [`SetFingerprint`].
-    pub fn fingerprint(&self) -> SetFingerprint {
-        SetFingerprint(self.domain_hash(FP_DOMAIN_PREFIX))
     }
 
     /// Derive the non-zero 256-bit `xoshiro256++` initial state for [`RibltMapping`].
@@ -176,65 +181,106 @@ impl ReconcileItem {
     }
 }
 
-/// Homomorphic 256-bit XOR set fingerprint over $(\mathbb{F}_2)^{256}$.
+/// Collision-resistant 256-bit Keccak commitment over a canonical sorted set of [`ReconcileItem`]s.
 ///
-/// Law (Homomorphism): `fp(A Δ B) == fp(A) - fp(B)` for all finite sets $A, B$.
+/// Law (Collision-Resistant Set Commitment):
+/// - `SetFingerprint::EMPTY` (`[0; 32]`) represents the empty set $\varnothing$ exclusively; non-empty
+///   sets never emit `[0; 32]`.
+/// - Unlike a linear $(\mathbb{F}_2)^{256}$ XOR sum (which succumbs to 257-item Gaussian elimination),
+///   forging two distinct finite sets with equal [`SetFingerprint`] reduces directly to finding a
+///   Keccak-256 collision ($2^{128}$ work).
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
 )]
 pub struct SetFingerprint(pub [u8; 32]);
 
 impl SetFingerprint {
-    /// Compute the canonical set fingerprint of an arbitrary iterator of items (deduplicated first
-    /// so duplicate yields do not self-cancel under XOR).
+    /// Canonical commitment of the empty set (`[0_u8; 32]`).
+    pub const EMPTY: Self = Self([0_u8; 32]);
+
+    /// Whether this commitment denotes the empty set (`self == Self::EMPTY`).
+    pub fn is_empty_set(&self) -> bool {
+        self.0 == [0_u8; 32]
+    }
+
+    /// Finalize a non-empty [`Keccak`] sponge, reserving `[0_u8; 32]` strictly for [`Self::EMPTY`].
+    fn finalize_non_empty(hasher: Keccak) -> Self {
+        let mut out = [0_u8; 32];
+        hasher.finalize(&mut out);
+        if out == [0_u8; 32] {
+            out[0] = 1;
+        }
+        Self(out)
+    }
+
+    /// Compute the canonical commitment of an arbitrary iterator of items (deduplicated and sorted).
     pub fn of_items(items: impl IntoIterator<Item = ReconcileItem>) -> Self {
         let distinct: BTreeSet<ReconcileItem> = items.into_iter().collect();
         Self::of_distinct(&distinct)
     }
 
-    /// Compute the fingerprint of an already-deduplicated set of items.
-    pub fn of_distinct<'a>(items: impl IntoIterator<Item = &'a ReconcileItem>) -> Self {
-        items
-            .into_iter()
-            .fold(Self::zero(), |acc, item| acc + item.fingerprint())
+    /// Compute the canonical commitment of an already-sorted, deduplicated [`BTreeSet`].
+    pub fn of_distinct(distinct: &BTreeSet<ReconcileItem>) -> Self {
+        if distinct.is_empty() {
+            return Self::EMPTY;
+        }
+        let mut hasher = Keccak::v256();
+        hasher.update(SET_DOMAIN_PREFIX);
+        hasher.update(&(distinct.len() as u64).to_le_bytes());
+        for item in distinct {
+            item.update_hasher(&mut hasher);
+        }
+        Self::finalize_non_empty(hasher)
+    }
+
+    /// Streamingly compute the commitment of `(local_items \ local_only) ∪ remote_only` in $O(|S|)$
+    /// time and $O(1)$ heap space, given `local_only ⊆ local_items` and `remote_only ∩ local_items = ∅`.
+    fn of_reconstructed_remote(
+        local_items: &BTreeSet<ReconcileItem>,
+        local_only: &BTreeSet<ReconcileItem>,
+        remote_only: &BTreeSet<ReconcileItem>,
+    ) -> Self {
+        let total_len = local_items
+            .len()
+            .saturating_sub(local_only.len())
+            .saturating_add(remote_only.len());
+        if total_len == 0 {
+            return Self::EMPTY;
+        }
+        let mut hasher = Keccak::v256();
+        hasher.update(SET_DOMAIN_PREFIX);
+        hasher.update(&(total_len as u64).to_le_bytes());
+        let mut left = local_items
+            .iter()
+            .filter(|item| !local_only.contains(item))
+            .peekable();
+        let mut right = remote_only.iter().peekable();
+        loop {
+            let next_item = match (left.peek().copied(), right.peek().copied()) {
+                (Some(l), Some(r)) => {
+                    if l <= r {
+                        let _ = left.next();
+                        l
+                    } else {
+                        let _ = right.next();
+                        r
+                    }
+                }
+                (Some(l), None) => {
+                    let _ = left.next();
+                    l
+                }
+                (None, Some(r)) => {
+                    let _ = right.next();
+                    r
+                }
+                (None, None) => break,
+            };
+            next_item.update_hasher(&mut hasher);
+        }
+        Self::finalize_non_empty(hasher)
     }
 }
-
-impl Zero for SetFingerprint {
-    fn zero() -> Self {
-        Self([0_u8; 32])
-    }
-
-    fn is_zero(&self) -> bool {
-        self.0 == [0_u8; 32]
-    }
-}
-
-impl Add for SetFingerprint {
-    type Output = Self;
-
-    fn add(self, rhs: Self) -> Self::Output {
-        Self(xor_bytes(&self.0, &rhs.0))
-    }
-}
-
-impl Neg for SetFingerprint {
-    type Output = Self;
-
-    fn neg(self) -> Self::Output {
-        self
-    }
-}
-
-impl Sub for SetFingerprint {
-    type Output = Self;
-
-    fn sub(self, rhs: Self) -> Self::Output {
-        self + (-rhs)
-    }
-}
-
-impl AbelianGroup for SetFingerprint {}
 
 /// Deterministic, float-free rateless index generator for one [`ReconcileItem`].
 ///
@@ -438,20 +484,24 @@ pub struct RibltEncoder {
     slots: Vec<EncoderSlot>,
     /// Min-heap ordering `(next_mapped_symbol_index, slot_index)` across `slots`.
     heap: BinaryHeap<Reverse<(u64, usize)>>,
-    /// Homomorphic 256-bit fingerprint of the encoded set.
+    /// Collision-resistant 256-bit Keccak commitment of the encoded set.
     fingerprint: SetFingerprint,
     /// Sequential symbol index to emit on the next [`Self::next_symbol`] call.
     next_emit_index: u64,
 }
 
 impl RibltEncoder {
-    /// Construct a canonical rateless encoder over `items` (deduplicated into a set).
+    /// Construct a canonical rateless encoder over `items` (deduplicated into a sorted set).
     pub fn from_items(items: impl IntoIterator<Item = ReconcileItem>) -> Self {
-        let distinct: BTreeSet<ReconcileItem> = items.into_iter().collect();
-        let fingerprint = SetFingerprint::of_distinct(&distinct);
+        Self::from_distinct(&items.into_iter().collect())
+    }
+
+    /// Construct a canonical rateless encoder from an already-deduplicated [`BTreeSet`].
+    fn from_distinct(distinct: &BTreeSet<ReconcileItem>) -> Self {
+        let fingerprint = SetFingerprint::of_distinct(distinct);
         let mut slots = Vec::with_capacity(distinct.len());
         let mut heap = BinaryHeap::with_capacity(distinct.len());
-        for (idx, item) in distinct.into_iter().enumerate() {
+        for (idx, &item) in distinct.iter().enumerate() {
             let mut mapping = RibltMapping::new(&item);
             let first = mapping.next_symbol_index();
             slots.push(EncoderSlot {
@@ -468,7 +518,7 @@ impl RibltEncoder {
         }
     }
 
-    /// Return the 256-bit [`SetFingerprint`] of the encoded set.
+    /// Return the 256-bit [`SetFingerprint`] commitment of the encoded set.
     pub const fn fingerprint(&self) -> SetFingerprint {
         self.fingerprint
     }
@@ -531,7 +581,7 @@ pub enum RibltDecodeError {
         /// Total symbols requested.
         requested: usize,
     },
-    /// Peeling encountered a contradictory duplicate or unmapped item from corrupted symbols.
+    /// Peeling encountered a contradictory duplicate, local-set mismatch, or unmapped item.
     #[error("RIBLT symbol stream produced inconsistent peel state")]
     InconsistentSymbolStream,
 }
@@ -539,7 +589,8 @@ pub enum RibltDecodeError {
 /// Result of ingesting a rateless symbol window into [`RibltDecoder`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeOutcome {
-    /// All cells peeled to zero and the 256-bit [`SetFingerprint`] witness matched `local Δ remote`.
+    /// All cells peeled to zero and the collision-resistant [`SetFingerprint`] of
+    /// `(local \ local_only) ∪ remote_only` matched `remote_fingerprint`.
     Converged,
     /// Peeling stalled cleanly before recovering the full symmetric difference; request more symbols.
     Incomplete {
@@ -564,7 +615,7 @@ struct PeeledCursor {
     mapping: RibltMapping,
 }
 
-/// Pure witness produced by [`PeelState::verify_peel`] before any decoder state is mutated.
+/// Pure witness produced by `PeelState::verify_peel` before any decoder state is mutated.
 #[derive(Clone, Debug)]
 struct VerifiedPeel {
     /// Recovered item.
@@ -579,7 +630,7 @@ struct VerifiedPeel {
     next_mapping: RibltMapping,
 }
 
-/// Evolving peel state separated from [`RibltDecoder`]'s immutable local symbol basis so window
+/// Evolving peel state separated from [`RibltDecoder`]'s immutable local basis so window
 /// transitions are pure (`&PeelState -> Result<(PeelState, DecodeOutcome)>`) with zero partial
 /// mutation on error.
 #[derive(Clone, Debug, Default)]
@@ -594,30 +645,34 @@ struct PeelState {
     remote_only: BTreeSet<ReconcileItem>,
     /// Recovered items belonging to `local \ remote`.
     local_only: BTreeSet<ReconcileItem>,
-    /// Running XOR sum of fingerprints of all peeled items (`remote_only ∪ local_only`).
-    peeled_fingerprint: SetFingerprint,
 }
 
 impl PeelState {
-    /// Purely validate whether `cells[idx]` holds a genuine, unpeeled singleton mapped to `idx`,
-    /// without mutating `self`.
+    /// Purely validate whether `cells[idx]` holds a genuine, unpeeled singleton mapped to `idx`
+    /// and consistent with `local_items`, without mutating `self`.
     fn verify_peel(
         &self,
+        local_items: &BTreeSet<ReconcileItem>,
         idx: usize,
     ) -> std::result::Result<Option<VerifiedPeel>, RibltDecodeError> {
-        // An earlier cascade in the same batch may have already cancelled `cells[idx]` to zero;
-        // skip non-pure cells cleanly.
         let Some((item, direction)) = self.cells.get(idx).and_then(CodedSymbol::pure_item) else {
             return Ok(None);
         };
-        // Law (Disjoint symmetric-difference bipartition): every element of `A Δ B` appears at
-        // multiplicity 1 on at most one side. Seeing an already-peeled item again witnesses a
-        // corrupted or forged symbol stream.
-        if self.remote_only.contains(&item) || self.local_only.contains(&item) {
+        // Law (Disjoint symmetric-difference bipartition & local-set consistency):
+        // - `RemoteOnly` (`+1`) must NOT exist in `local_items`;
+        // - `LocalOnly` (`-1`) MUST exist in `local_items`;
+        // - No item may peel more than once.
+        let consistent_with_local = match direction {
+            PeelDirection::RemoteOnly => !local_items.contains(&item),
+            PeelDirection::LocalOnly => local_items.contains(&item),
+        };
+        if !consistent_with_local
+            || self.remote_only.contains(&item)
+            || self.local_only.contains(&item)
+        {
             return Err(RibltDecodeError::InconsistentSymbolStream);
         }
-        // Law (Source-cell membership): a genuine singleton peeled from `cells[idx]` must map to
-        // `idx` (`idx ∈ M(item)`). Rejects forged pure symbols placed at unmapped indices.
+        // Law (Source-cell membership): `idx ∈ M(item)` must hold.
         let (mapped_indices, next_mapping) =
             RibltMapping::new(&item).collect_indices_in(0, self.cells.len());
         if !mapped_indices.contains(&idx) {
@@ -632,7 +687,7 @@ impl PeelState {
         }))
     }
 
-    /// Infallibly commit a [`VerifiedPeel`] produced by [`Self::verify_peel`].
+    /// Infallibly commit a `VerifiedPeel` produced by `Self::verify_peel`.
     fn apply_verified_peel(&mut self, peel: VerifiedPeel) {
         match peel.direction {
             PeelDirection::RemoteOnly => {
@@ -642,7 +697,6 @@ impl PeelState {
                 self.local_only.insert(peel.item);
             }
         }
-        self.peeled_fingerprint = self.peeled_fingerprint + peel.item.fingerprint();
         for cell_idx in peel.mapped_indices {
             if let Some(cell) = self.cells.get_mut(cell_idx) {
                 *cell = *cell + peel.cancel_delta;
@@ -657,15 +711,20 @@ impl PeelState {
         });
     }
 
-    /// Purely verify whether all residual cells are zero and the 256-bit fingerprint witness
-    /// (`peeled_fingerprint == local_fp - remote_fp`) holds.
+    /// Purely verify whether all residual cells are zero and the Keccak-256 [`SetFingerprint`] of
+    /// `(local_items \ local_only) ∪ remote_only` matches `remote_fingerprint`.
     fn check_completion(
         &self,
-        local_fingerprint: SetFingerprint,
+        local_items: &BTreeSet<ReconcileItem>,
         remote_fingerprint: SetFingerprint,
     ) -> DecodeOutcome {
-        let expected_diff_fp = local_fingerprint - remote_fingerprint;
-        if self.peeled_fingerprint == expected_diff_fp && self.cells.iter().all(Zero::is_zero) {
+        if self.cells.iter().all(Zero::is_zero)
+            && SetFingerprint::of_reconstructed_remote(
+                local_items,
+                &self.local_only,
+                &self.remote_only,
+            ) == remote_fingerprint
+        {
             DecodeOutcome::Converged
         } else {
             DecodeOutcome::Incomplete {
@@ -675,11 +734,9 @@ impl PeelState {
     }
 
     /// Pure window transition `(&PeelState, window) -> Result<(PeelState, DecodeOutcome)>`.
-    ///
-    /// Never mutates `self`; if peeling detects an inconsistent stream mid-batch, the caller's
-    /// prior state remains completely untouched.
     fn step(
         &self,
+        local_items: &BTreeSet<ReconcileItem>,
         local_symbols: &[CodedSymbol],
         local_fingerprint: SetFingerprint,
         start_index: u32,
@@ -731,11 +788,11 @@ impl PeelState {
             }
         }
         while let Some(idx) = next.pure_queue.pop_front() {
-            if let Some(verified) = next.verify_peel(idx)? {
+            if let Some(verified) = next.verify_peel(local_items, idx)? {
                 next.apply_verified_peel(verified);
             }
         }
-        let outcome = next.check_completion(local_fingerprint, remote_fingerprint);
+        let outcome = next.check_completion(local_items, remote_fingerprint);
         Ok((next, outcome))
     }
 }
@@ -743,22 +800,25 @@ impl PeelState {
 /// Incremental rateless peeling decoder recovering `remote \ local` and `local \ remote`.
 ///
 /// Precomputes the bounded `MAX_RIBLT_TOTAL_SYMBOLS` (`256`) local coded symbols on construction
-/// (`~17.4 KB` immutable basis) and delegates window ingestion to pure `PeelState::step`
-/// transitions so failed windows never leave partial state behind.
+/// and verifies completion against the collision-resistant Keccak-256 [`SetFingerprint`] of the
+/// reconstructed remote set.
 #[derive(Clone, Debug)]
 pub struct RibltDecoder {
+    /// Immutable canonical local item set used to validate peels and reconstruct remote commitments.
+    local_items: BTreeSet<ReconcileItem>,
     /// Immutable precomputed local coded symbols `[0 .. MAX_RIBLT_TOTAL_SYMBOLS)`.
     local_symbols: Vec<CodedSymbol>,
-    /// Immutable homomorphic 256-bit fingerprint of the local set.
+    /// Immutable collision-resistant 256-bit commitment of `local_items`.
     local_fingerprint: SetFingerprint,
     /// Transactional peel state committed only after a window step succeeds.
     state: PeelState,
 }
 
 impl RibltDecoder {
-    /// Initialize a compact bounded decoder over `local_items`.
+    /// Initialize a bounded decoder over `local_items`.
     pub fn from_local_items(local_items: impl IntoIterator<Item = ReconcileItem>) -> Self {
-        let mut local_encoder = RibltEncoder::from_items(local_items);
+        let distinct: BTreeSet<ReconcileItem> = local_items.into_iter().collect();
+        let mut local_encoder = RibltEncoder::from_distinct(&distinct);
         let local_fingerprint = local_encoder.fingerprint();
         let local_symbols = if local_encoder.is_empty() {
             Vec::new()
@@ -766,13 +826,14 @@ impl RibltDecoder {
             local_encoder.produce_window(0, MAX_RIBLT_TOTAL_SYMBOLS)
         };
         Self {
+            local_items: distinct,
             local_symbols,
             local_fingerprint,
             state: PeelState::default(),
         }
     }
 
-    /// Return the 256-bit [`SetFingerprint`] of the local set.
+    /// Return the 256-bit [`SetFingerprint`] commitment of the local set.
     pub const fn local_fingerprint(&self) -> SetFingerprint {
         self.local_fingerprint
     }
@@ -801,6 +862,7 @@ impl RibltDecoder {
         remote_fingerprint: SetFingerprint,
     ) -> std::result::Result<DecodeOutcome, RibltDecodeError> {
         let (next_state, outcome) = self.state.step(
+            &self.local_items,
             &self.local_symbols,
             self.local_fingerprint,
             start_index,

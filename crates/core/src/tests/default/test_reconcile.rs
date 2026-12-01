@@ -615,3 +615,135 @@ async fn test_coset_uniqueness_sybil_gate_and_mutation_fallback_termination() ->
     node_b.swarm.close().await?;
     Ok(())
 }
+
+/// Regression witness for Codex review findings on #1381:
+/// 1. Repeated round-0 `Sketch(start_index = 0)` for the same active `fingerprint` (`0, 4, 0, 20`)
+///    preserves active multi-round progress instead of resetting the frontier to `4`.
+/// 2. `read_epoch_ms_for(now_ms)` fences affine snapshot reads against wall-clock rollback so
+///    entries expired past the node's HLC floor are never resurrected into outgoing offers.
+#[tokio::test]
+async fn test_repeated_initial_sketch_preserves_frontier_and_clock_rollback_is_fenced() -> Result<()>
+{
+    let k1 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000011")?;
+    let k2 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000022")?;
+    let redundancy = 4_u16;
+    let node_a = build_vnode_node(&k1, redundancy, 8)?;
+    let node_b = build_vnode_node(&k2, redundancy, 8)?;
+    node_a.dht().admit_connected(node_b.did(), None)?;
+    node_b.dht().admit_connected(node_a.did(), None)?;
+
+    let expected_on_b =
+        seed_shared_entries(&node_a, &node_b, redundancy, "repeat-r0", 0, 20, false).await?;
+    let now_ms = 1_700_000_000_000_u128;
+    let connected = std::collections::BTreeSet::from([node_b.did()]);
+    let (_, mut offers) = node_a
+        .dht()
+        .plan_storage_republish(redundancy, &connected, now_ms)
+        .await?;
+    let a_items = offers.remove(&node_b.did()).unwrap_or_default();
+    let sketch_0 =
+        crate::dht::build_initial_reconcile_sketch(ReconcileScope::AffineStorage, a_items)
+            .expect("round-0 sketch");
+
+    // Round 0 (`start_index = 0`) -> requests `next_index = 4`.
+    let req_1 = node_b
+        .dht()
+        .ingest_reconcile_sketch(node_a.did(), &sketch_0, redundancy, now_ms)
+        .await?
+        .expect("must request more symbols after round 0");
+    let (_, sketch_4_opt) = node_a
+        .dht()
+        .answer_reconcile_request(node_b.did(), &req_1, redundancy, now_ms)
+        .await?;
+    let sketch_4 = sketch_4_opt.expect("window at 4");
+
+    // Round 1 (`start_index = 4`) -> advances frontier to `20`, requests `next_index = 20`.
+    let req_2 = node_b
+        .dht()
+        .ingest_reconcile_sketch(node_a.did(), &sketch_4, redundancy, now_ms)
+        .await?
+        .expect("must request window at 20");
+    let (_, sketch_20_opt) = node_a
+        .dht()
+        .answer_reconcile_request(node_b.did(), &req_2, redundancy, now_ms)
+        .await?;
+
+    // Inject duplicate `sketch_0` (`start_index = 0`) BEFORE `sketch_20` arrives!
+    let dup_reply = node_b
+        .dht()
+        .ingest_reconcile_sketch(node_a.did(), &sketch_0, redundancy, now_ms)
+        .await?;
+    assert!(
+        dup_reply.is_none(),
+        "duplicate round-0 sketch for active snapshot must be ignored without resetting frontier"
+    );
+
+    let mut total_wanted = std::collections::BTreeSet::new();
+    let mut cur = sketch_20_opt;
+    let mut extra_rounds = 0_usize;
+    while let Some(sketch_next) = cur.take() {
+        extra_rounds += 1;
+        assert!(extra_rounds <= 4);
+        let Some(req_next) = node_b
+            .dht()
+            .ingest_reconcile_sketch(node_a.did(), &sketch_next, redundancy, now_ms)
+            .await?
+        else {
+            break;
+        };
+        total_wanted.extend(req_next.wanted_keys.iter().copied());
+        let (_, follow) = node_a
+            .dht()
+            .answer_reconcile_request(node_b.did(), &req_next, redundancy, now_ms)
+            .await?;
+        cur = follow;
+    }
+    assert_eq!(
+        total_wanted,
+        expected_on_b
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+
+    // Clock rollback fence: `node_a` already observed `now_ms`, pinning its monotonic floor `>= now_ms`.
+    // Put an entry expiring at `now_ms - 10_000`, then pass a rolled-back timestamp `now_ms - 60_000`
+    // (< `expires_at_ms`): `read_epoch_ms_for` fences the read at `>= now_ms` and strips the expired entry.
+    let expired_did = (0..256_u32)
+        .filter_map(|i| Entry::gen_did(&format!("rollback-exp-{i}")).ok())
+        .find(|&d| {
+            shared_affine_placements(&node_a, &node_b, d, redundancy)
+                .is_ok_and(|(a, b)| !a.is_empty() && !b.is_empty())
+        })
+        .expect("shared placement for expired entry");
+    let mut expired_entry = live_entry(
+        expired_did,
+        vec![Bytes::from_static(b"expired")],
+        EntryKind::Data,
+    );
+    expired_entry.expires_at_ms = Some(now_ms - 10_000);
+    let (a_exp_owns, b_exp_owns) =
+        shared_affine_placements(&node_a, &node_b, expired_did, redundancy)?;
+    node_a
+        .dht()
+        .storage
+        .put(
+            &StorageKey::new(EntryKind::Data, a_exp_owns[0]).to_string(),
+            &expired_entry,
+        )
+        .await?;
+    let (_, mut rolled_back_offers) = node_a
+        .dht()
+        .plan_storage_republish(redundancy, &connected, now_ms - 60_000)
+        .await?;
+    let offered_items = rolled_back_offers.remove(&node_b.did()).unwrap_or_default();
+    assert!(
+        offered_items.iter().all(|it| !b_exp_owns.contains(&it.key)),
+        "clock rollback must not resurrect expired entries past the node's HLC read floor"
+    );
+
+    node_a.swarm.close().await?;
+    node_b.swarm.close().await?;
+    Ok(())
+}

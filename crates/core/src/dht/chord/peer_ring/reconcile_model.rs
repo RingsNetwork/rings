@@ -17,7 +17,6 @@ use crate::algebra::ReconcileItem;
 use crate::algebra::RibltDecoder;
 use crate::algebra::RibltEncoder;
 use crate::algebra::SetFingerprint;
-use crate::algebra::Zero;
 use crate::dht::entry::Entry;
 use crate::dht::entry::PlacedEntry;
 use crate::dht::storage::StorageSyncTarget;
@@ -301,7 +300,7 @@ pub(super) fn precheck_sketch(
     session_key: &(Did, ReconcileScope),
     sketch: &EntryReconcileSketch,
 ) -> Result<SketchPrecheck> {
-    if sketch.fingerprint.is_zero() {
+    if sketch.fingerprint.is_empty_set() {
         return Ok(SketchPrecheck::Settled {
             session: SessionEffect::Remove,
             reply: None,
@@ -311,6 +310,19 @@ pub(super) fn precheck_sketch(
         ReconcilePayload::Fallback(_) => Ok(SketchPrecheck::NeedsLocalItems),
         ReconcilePayload::Symbols { start_index, .. } => {
             if *start_index == 0 {
+                if let Some(active) = sessions.get_active(session_key) {
+                    if active.remote_fingerprint == sketch.fingerprint
+                        && active.decoder.symbols_ingested() > 0
+                    {
+                        // Duplicate round-0 offer for the same active snapshot while multi-round
+                        // peeling is already in flight: ignore without resetting the decoder so
+                        // in-flight continuations (`4, 20, ...`) are not rejected.
+                        return Ok(SketchPrecheck::Settled {
+                            session: SessionEffect::Unchanged,
+                            reply: None,
+                        });
+                    }
+                }
                 return Ok(SketchPrecheck::NeedsLocalItems);
             }
             let Some(active) = sessions.get_active(session_key) else {

@@ -37,12 +37,8 @@ fn make_item(seed: u64) -> ReconcileItem {
 }
 
 #[test]
-fn test_fingerprint_and_coded_symbol_satisfy_abelian_group_laws_including_extremes() {
+fn test_coded_symbol_satisfies_abelian_group_laws_and_set_fingerprint_resists_f2_elimination() {
     let items: Vec<ReconcileItem> = (1..=6).map(make_item).collect();
-    let fps: Vec<SetFingerprint> = std::iter::once(SetFingerprint::zero())
-        .chain(items.iter().map(ReconcileItem::fingerprint))
-        .collect();
-    assert_abelian_group_laws(&fps);
 
     let extreme = CodedSymbol {
         count: i64::MAX,
@@ -63,6 +59,66 @@ fn test_fingerprint_and_coded_symbol_satisfy_abelian_group_laws_including_extrem
         .chain([extreme, min_extreme])
         .collect();
     assert_abelian_group_laws(&syms);
+
+    // Witness against Codex P1 (F_2 Gaussian elimination): solve a non-empty subset among 260
+    // items whose individual 256-bit hashes XOR to 0, and verify `SetFingerprint::of_items`
+    // is neither `EMPTY` nor equal to any strict subset.
+    let pool: Vec<ReconcileItem> = (1..=260).map(make_item).collect();
+    let item_hashes: Vec<[u128; 2]> = pool
+        .iter()
+        .map(|it| {
+            let h = keccak256(&it.digest);
+            let lo = u128::from_le_bytes(h[..16].try_into().expect("16B"));
+            let hi = u128::from_le_bytes(h[16..].try_into().expect("16B"));
+            [lo, hi]
+        })
+        .collect();
+    // Gaussian basis over GF(2)^256 tracking combination bitmasks (5 x u64 = 320 bits).
+    let mut basis: Vec<Option<([u128; 2], [u64; 5])>> = vec![None; 256];
+    let mut zero_xor_mask = None;
+    for (idx, &vec256) in item_hashes.iter().enumerate() {
+        let mut cur = vec256;
+        let mut mask = [0_u64; 5];
+        mask[idx / 64] |= 1_u64 << (idx % 64);
+        for (bit, slot) in basis.iter_mut().enumerate() {
+            let set = if bit < 128 {
+                (cur[0] >> bit) & 1 == 1
+            } else {
+                (cur[1] >> (bit - 128)) & 1 == 1
+            };
+            if !set {
+                continue;
+            }
+            if let Some((b_vec, b_mask)) = *slot {
+                cur[0] ^= b_vec[0];
+                cur[1] ^= b_vec[1];
+                for (m, &bm) in mask.iter_mut().zip(b_mask.iter()) {
+                    *m ^= bm;
+                }
+            } else {
+                *slot = Some((cur, mask));
+                cur = [0, 0];
+                break;
+            }
+        }
+        if cur == [0, 0] && basis.iter().flatten().all(|(_, bm)| *bm != mask) {
+            zero_xor_mask = Some(mask);
+            break;
+        }
+    }
+    let mask = zero_xor_mask.expect("260 vectors in GF(2)^256 must have a linear dependency");
+    let subset: Vec<ReconcileItem> = pool
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(i, _)| (mask[i / 64] >> (i % 64)) & 1 == 1)
+        .map(|(_, it)| it)
+        .collect();
+    assert!(!subset.is_empty());
+    let fp = SetFingerprint::of_items(subset.iter().copied());
+    assert!(!fp.is_empty_set());
+    assert_ne!(fp, SetFingerprint::EMPTY);
+    assert_ne!(fp, SetFingerprint::of_items(subset[1..].iter().copied()));
 }
 
 #[test]
@@ -80,7 +136,11 @@ fn test_peel_rejects_pure_symbol_placed_at_unmapped_index() {
         }
     }
     let forged_window = [CodedSymbol::zero(), candidate_item.to_symbol()];
-    let res = dec.ingest_window(0, &forged_window, candidate_item.fingerprint());
+    let res = dec.ingest_window(
+        0,
+        &forged_window,
+        SetFingerprint::of_items([candidate_item]),
+    );
     assert_eq!(res, Err(RibltDecodeError::InconsistentSymbolStream));
 }
 
@@ -205,7 +265,7 @@ fn test_failed_ingest_window_leaves_decoder_state_untouched() {
     let mut dec = RibltDecoder::from_local_items([]);
     // Index 0 peels `valid_first`, then index 1 rejects `forged_second` (`1 ∉ M`) -> atomic rollback!
     let bad = [valid_first.to_symbol(), forged_second.to_symbol()];
-    let res = dec.ingest_window(0, &bad, valid_first.fingerprint());
+    let res = dec.ingest_window(0, &bad, SetFingerprint::of_items([valid_first]));
     assert_eq!(res, Err(RibltDecodeError::InconsistentSymbolStream));
     assert_eq!(dec.symbols_ingested(), 0);
     assert!(dec.remote_only().is_empty());
