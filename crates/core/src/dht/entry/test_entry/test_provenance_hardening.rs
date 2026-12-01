@@ -565,3 +565,176 @@ fn test_dot_retract_digest_binding_expired_delegatee_and_same_ms_hlc_retract() -
     ));
     Ok(())
 }
+
+/// Regression test: dot-targeted `Retract` claims forging `claim.version.actor` to another node's
+/// DID (`MAX_ADMITTED_HLC_COUNTER`) are rejected on both write and sync admission without touching
+/// local HLC state, and `local_cache_observe_write` propagates capacity errors instead of breaking
+/// read-your-writes.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn test_retract_claim_actor_binding_and_cache_capacity_error_propagation() -> Result<()> {
+    use crate::consts::DATA_TOMBSTONE_MAX_LEN;
+    use crate::consts::MAX_ADMITTED_HLC_COUNTER;
+    use crate::consts::TS_OFFSET_TOLERANCE_MS;
+    use crate::dht::entry::provenance::DataMutationClaim;
+    use crate::dht::entry::provenance::DataMutationOpKind;
+    use crate::dht::entry::provenance::SignedDataMutation;
+    use crate::dht::entry::provenance::DATA_MUTATION_DOMAIN_TAG;
+    use crate::dht::entry::EntryTombstone;
+    use crate::dht::ChordStorageCache;
+    use crate::dht::PeerRing;
+    use crate::ecc::keccak256;
+    use crate::message::Principal;
+    use crate::storage::MemStorage;
+    use crate::tests::removes_only_carrier;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Error::InvalidMessage(e.to_string()))?;
+    rt.block_on(async {
+        let now_ms = crate::utils::get_epoch_ms();
+        let topic = Entry::gen_did("retract-claim-actor-and-ryw-capacity")?;
+        let victim_key = test_data_key(51);
+        let victim_did = victim_key.delegator_did();
+        let attacker_key = test_data_key(52);
+        let attacker_did = attacker_key.delegator_did();
+        let ring = PeerRing::new_with_storage(victim_did, 3, Box::new(MemStorage::new()));
+
+        // 1. Attacker signs a dot-targeted `Retract` for its own dot, forging `claim.version.actor`
+        //    to `victim_did` with `counter = MAX_ADMITTED_HLC_COUNTER` near the future ceiling.
+        let payload = Bytes::from("attacker-owned");
+        let attacker_dot =
+            EntryDot::for_index(EntryVersion::new(now_ms, attacker_did, Did::from(77u32)), 0)?;
+        let digest = keccak256(payload.as_ref());
+        let mut template_tomb = with_retention(
+            Entry::new(topic, vec![payload.clone()], EntryKind::Data),
+            now_ms + 60_000,
+        );
+        template_tomb.crdt.dots = vec![attacker_dot];
+        let merkle_root = sign_data_operation(
+            EntryOperation::Tombstone(template_tomb),
+            &attacker_key,
+            now_ms,
+        )?
+        .entry()
+        .crdt
+        .proofs[0]
+            .claim
+            .merkle_root;
+        let forged_claim = DataMutationClaim {
+            did: topic,
+            kind: DataMutationOpKind::Retract,
+            version: EntryVersion {
+                logical_time_ms: now_ms + TS_OFFSET_TOLERANCE_MS - 1,
+                counter: MAX_ADMITTED_HLC_COUNTER,
+                actor: victim_did,
+                operation: victim_did,
+            },
+            leaf_count: 1,
+            merkle_root,
+        };
+        let claim_bytes = rings_codec::serialize(&forged_claim).map_err(Error::CodecSerialize)?;
+        let sig = MessageSigner::new(&attacker_key, TEST_NETWORK_ID).sign_at(
+            DATA_MUTATION_DOMAIN_TAG,
+            &claim_bytes,
+            now_ms,
+        )?;
+        let forged_proof = SignedDataMutation {
+            key: DataProofKey::Remove(ElementDigest(digest), attacker_did),
+            claim: forged_claim,
+            leaf_index: 0,
+            witness_dot: Some(attacker_dot),
+            merkle_siblings: Vec::new(),
+            proof: sig,
+        };
+
+        let mut forged_tomb_entry = with_retention(
+            Entry::new(topic, vec![payload.clone()], EntryKind::Data),
+            now_ms + 60_000,
+        );
+        forged_tomb_entry.crdt.dots = vec![attacker_dot];
+        forged_tomb_entry.crdt.proofs = vec![forged_proof.clone()];
+        assert!(matches!(
+            ring.stamp_and_operate_storage_entry(
+                now_ms,
+                topic,
+                EntryOperation::Tombstone(forged_tomb_entry),
+                attacker_did,
+                Principal::Slot(0),
+            )
+            .await,
+            Err(Error::DataEntryWriteUnauthorized)
+        ));
+
+        let mut forged_sync_carrier = with_retention(
+            Entry::new(topic, Vec::new(), EntryKind::Data),
+            now_ms + 60_000,
+        );
+        forged_sync_carrier.crdt.tombstones = vec![EntryTombstone::of(&payload, attacker_dot)];
+        forged_sync_carrier.crdt.proofs = vec![forged_proof];
+        assert!(matches!(
+            forged_sync_carrier.validate_admissible_at(now_ms, TEST_NETWORK_ID),
+            Err(Error::DataEntryWriteUnauthorized)
+        ));
+
+        // Victim's local HLC remains completely unpoisoned at `now_ms`.
+        let local_op = ring
+            .stamp_operation(
+                EntryOperation::Extend(with_retention(
+                    Entry::new(topic, vec![Bytes::from("victim-live")], EntryKind::Data),
+                    now_ms + 60_000,
+                )),
+                now_ms,
+                None,
+            )
+            .await?;
+        assert_eq!(local_op.entry().crdt.dots[0].version.counter, 0);
+
+        // 2. When the local cache holds 1,024 unstable tombstones plus a live element, observing a
+        //    local tombstone of that live element propagates `Error::EntryTombstonesExceedMax`
+        //    rather than silently returning `Ok(())` and violating read-your-writes.
+        let cache_topic = Entry::gen_did("ryw-tombstone-cap-propagation")?;
+        let full_removes = removes_only_carrier(cache_topic, DATA_TOMBSTONE_MAX_LEN, now_ms, "rm")?;
+        let live_item = sign_data_operation(
+            EntryOperation::Extend(with_retention(
+                Entry::new(
+                    cache_topic,
+                    vec![Bytes::from("still-live")],
+                    EntryKind::Data,
+                ),
+                now_ms + 60_000,
+            ))
+            .stamped(now_ms, victim_did)?,
+            &victim_key,
+            now_ms,
+        )?
+        .entry()
+        .clone();
+        ring.local_cache_put_at(full_removes, now_ms).await?;
+        ring.local_cache_put_at(live_item, now_ms).await?;
+
+        let retract_live = EntryOperation::Tombstone(with_retention(
+            Entry::new(
+                cache_topic,
+                vec![Bytes::from("still-live")],
+                EntryKind::Data,
+            ),
+            now_ms + 60_000,
+        ))
+        .with_author_proofs_versioned(
+            victim_did,
+            MessageSigner::new(&victim_key, TEST_NETWORK_ID),
+            now_ms,
+            Some(EntryVersion {
+                counter: 1,
+                ..EntryVersion::new(now_ms, victim_did, Did::from(1u32))
+            }),
+        )?;
+        assert!(matches!(
+            ring.local_cache_observe_write(retract_live).await,
+            Err(Error::EntryTombstonesExceedMax { .. })
+        ));
+        Ok::<(), Error>(())
+    })
+}

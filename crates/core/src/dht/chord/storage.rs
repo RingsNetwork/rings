@@ -1274,12 +1274,7 @@ impl ChordStorageCache<PeerRingAction> for PeerRing {
                 self.observe_admitted_entry_hlc(&stored);
                 Ok(())
             }
-            Ok(None)
-            | Err(
-                Error::DataEntryWriteUnauthorized
-                | Error::EntryElementsExceedMax { .. }
-                | Error::EntryTombstonesExceedMax { .. },
-            ) => Ok(()),
+            Ok(None) | Err(Error::DataEntryWriteUnauthorized) => Ok(()),
             Err(err) => Err(err),
         }
     }

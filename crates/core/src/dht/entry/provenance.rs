@@ -219,6 +219,7 @@ impl SignedDataMutation {
             || digest == ElementDigest([0u8; 32])
             || self.key != DataProofKey::Remove(digest, actor)
             || self.claim.kind != DataMutationOpKind::Retract
+            || !self.claim.version.is_authored_by(actor)
         {
             return false;
         }
@@ -234,9 +235,7 @@ impl SignedDataMutation {
                     )
             }
             None => {
-                !self.claim.version.actor.is_default()
-                    && remove_dot.version.actor == self.claim.version.actor
-                    && remove_dot.version <= self.claim.version
+                remove_dot.version <= self.claim.version
                     && verify_merkle_inclusion(
                         merkle_leaf_element(digest.0),
                         self.leaf_index,
@@ -284,6 +283,10 @@ fn verify_proof_batch_signatures(
     for item in proofs {
         let actor = item.key.actor();
         if actor.is_default()
+            || !item.claim.version.is_authored_by(actor)
+            || item
+                .witness_dot
+                .is_some_and(|dot| !dot.version.is_authored_by(actor))
             || item.claim.did != carrier_did
             || item.claim.leaf_count > MAX_MERKLE_LEAVES
             || item.merkle_siblings.len() > MAX_MERKLE_PROOF_DEPTH
@@ -610,6 +613,7 @@ fn verify_dot_tombstone_proofs(entry: &Entry, writer: Did) -> Result<()> {
         if key_actor != writer
             || digest == ElementDigest([0u8; 32])
             || item.claim.kind != DataMutationOpKind::Retract
+            || !item.claim.version.is_authored_by(writer)
             || required_by_digest.get(&digest).copied() != Some(dot)
             || !seen_digests.insert(digest)
             || !verify_merkle_inclusion(
@@ -772,7 +776,7 @@ impl Entry {
     pub(super) fn is_exclusively_authored_by(&self, writer: Did) -> bool {
         !writer.is_default()
             && self
-                .versions()
+                .hlc_versions()
                 .all(|version| version.is_authored_by(writer))
             && self
                 .crdt
