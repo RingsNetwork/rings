@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn test_e2e_example_round_trip_decrypts_direct_elgamal_stream() {
+    fn test_e2e_example_round_trip_decrypts_session_ecies_stream() {
         let sender = SecretKey::random();
         let recipient = SecretKey::random();
         let plaintext = b"native example encrypted e2e body";

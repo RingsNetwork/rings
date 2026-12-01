@@ -128,10 +128,11 @@ impl ProviderHandle {
         }
     }
 
-    /// Attach the direct extension namespace router onto the swarm's application outlet on the
-    /// handle runtime until the node is closed.
+    /// Installs any configured relay onion runtime and attaches the direct extension namespace
+    /// router onto the swarm's application outlet before any stored relay mail can drain.
     fn spawn_application(&self) -> Result<()> {
         let _entered = self.runtime.enter();
+        self.node.install_relay_onion_runtime()?;
         self.node.set_backend()
     }
 

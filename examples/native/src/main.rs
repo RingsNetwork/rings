@@ -56,12 +56,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build()?,
     );
 
-    // Install the direct namespace router so inbound namespaced messages are dispatched to
-    // registered protocols, then register this example's protocol so a peer running the
-    // same binary has a handler for the `example` namespace.
-    node.set_backend()?;
+    // Register this example's protocol and any configured relay onion runtime before claiming
+    // the direct namespace router onto `Swarm`, so stored relay mail is never dropped as
+    // unregistered during startup.
     node.register_protocol(Example, ExampleShell)?;
     node.install_relay_onion_runtime()?;
+    node.set_backend()?;
 
     // Listen for messages from peers.
     let listening_node = Arc::clone(&node);

@@ -403,6 +403,40 @@ fn test_ffi_new_provider_with_serialized_config_supports_tagged_network_descript
         !handle.is_null(),
         "rings_node_new_provider_with_serialized_config must accept tagged network config"
     );
+    assert!(
+        unsafe {
+            !(*handle)
+                .node
+                .extensions()
+                .contains(crate::onion::circuit::ONION_CIRCUIT_NAMESPACE)
+        },
+        "client-only FFI node must not install the onion relay namespace"
+    );
     unsafe { rings_node_provider_destroy(handle) };
     let _ = std::fs::remove_dir_all(root);
+
+    let relay_yaml = format!("{serialized_yaml}advertise_onion_relay: true\n");
+    let relay_cfg_cstr = c_string(&relay_yaml);
+    let (relay_root, relay_storage_path) = storage_root();
+    let relay_handle = unsafe {
+        rings_node_new_provider_with_serialized_config(
+            relay_cfg_cstr.as_ptr(),
+            relay_storage_path.as_ptr(),
+        )
+    };
+    assert!(
+        !relay_handle.is_null(),
+        "relay serialized config must initialize"
+    );
+    assert!(
+        unsafe {
+            (*relay_handle)
+                .node
+                .extensions()
+                .contains(crate::onion::circuit::ONION_CIRCUIT_NAMESPACE)
+        },
+        "relay FFI node must register ONION_CIRCUIT_NAMESPACE before claiming the app inbox"
+    );
+    unsafe { rings_node_provider_destroy(relay_handle) };
+    let _ = std::fs::remove_dir_all(relay_root);
 }

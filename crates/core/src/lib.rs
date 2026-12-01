@@ -1,9 +1,9 @@
-//! Rings: Chord based P2P implementation over WebRTC and ElGamal.
+//! Rings: Chord-based P2P overlay over WebRTC (`WIRE_VERSION = 7`).
 //! --------------
-//! - [Chord](crate::dht::PeerRing) is a structured p2p network based on Chord protocol and expanded with secp256k1 based Did support.
-//! - [ElGamal](crate::ecc::elgamal) provides End2End encryption based on Chord Did.
-//! - [Swarm](crate::swarm) is a module for managing all transports.
-//! - [Connection](rings_transport::core::transport::ConnectionInterface) is used for connection handshaking, which supports all platforms, including browser (wasm) and native runtime.
+//! - [Chord](crate::dht::PeerRing) is a structured p2p network based on the Chord protocol and 160-bit DIDs.
+//! - [ElGamal](crate::ecc::elgamal) provides public-key group & AEAD encryption primitives over prime-order curves.
+//! - [Swarm](crate::swarm) manages peer connections, routing, storage replication, and application message delivery.
+//! - [Connection](rings_transport::core::transport::ConnectionInterface) provides multi-step connection handshaking across browser (WASM) and native runtimes.
 
 //! # Connection
 //!
@@ -21,8 +21,8 @@
 //! - After the connection creation, node A will ask node B for a successor.
 //!   (A successor is the closest node on the Ring for node A.)
 //!   If node B know another node X could be the successor of node A, it will respond with the `Did` of node X.
-//! 3. E2e encrypt
-//! - After joining Ring, should encrypt all direct messages with the ElGamal algorithm.
+//! 3. Application messaging
+//! - Once connected to the ring, nodes route signed `Message::App` payloads by DID across the overlay (including session-keyed E2E streams and Sphinx onion circuits in `rings-node`).
 //!
 //! # MessagePayload
 //!

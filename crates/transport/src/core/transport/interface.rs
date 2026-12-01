@@ -21,14 +21,14 @@ use crate::error::Error;
 ///
 /// Law (only the pump signals): [`Self::Signal`] is crate-private and constructed exclusively by
 /// the credit pump via [`crate::core::frame::encode_credit_frame`], while [`Self::Custom`] carries
-/// bytes produced by [`encode_custom_frame`] (`tag in 0..=2` or `4`), so no public send path can
-/// ever emit a `CreditSignal` (`tag = 3`) frame.
+/// bytes produced by [`encode_custom_frame`] (`tag in 0..=3` or `5`), so no public send path can
+/// ever emit a `CreditSignal` (`tag = 4`) frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum OutboundWireFrame {
-    /// A custom or canonical protocol frame (`tag in 0..=2` or `4`).
+    /// A custom or canonical protocol frame (`tag in 0..=3` or `5`).
     Custom(Bytes),
-    /// A credit signal frame (`tag = 3`) emitted by this end's WebRTC credit pump.
+    /// A credit signal frame (`tag = 4`) emitted by this end's WebRTC credit pump.
     Signal(Bytes),
 }
 
@@ -43,7 +43,7 @@ impl OutboundWireFrame {
 }
 
 /// The wire frame a send of the custom `payload` puts on a transport lane, for callers that
-/// size or replay frames. Canonical protocol frames (`tag in 0..=2`) return `payload` verbatim
+/// size or replay frames. Canonical protocol frames (`tag in 0..=3`) return `payload` verbatim
 /// with zero allocation; raw payloads gain the 9-byte `RawCustom` header. Credit frames have no
 /// public encoder: only the transport sends them.
 pub fn custom_frame_wire(payload: Bytes) -> crate::error::Result<Bytes> {

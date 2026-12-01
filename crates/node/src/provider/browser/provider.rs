@@ -277,7 +277,7 @@ impl Provider {
         mail_offer: Option<MailOffer>,
     ) -> NodeResult<Self> {
         let provider =
-            Self::new_provider_with_storage_and_mail_internal(config, stores, mail_offer).await?;
+            Self::from_node(Self::build_node_with_stores(config, stores, mail_offer).await?);
         if let Err(error) = provider
             .install_relay_onion_runtime()
             .and_then(|()| provider.set_backend())
