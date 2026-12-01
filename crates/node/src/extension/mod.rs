@@ -11,8 +11,6 @@ use rings_core::message::AppMessage;
 pub use crate::extension::dispatch::DispatchDropCounters;
 pub(crate) use crate::extension::dispatch::DispatchDrops;
 pub(crate) use crate::extension::dispatch::NamespaceRouter;
-#[cfg(test)]
-use crate::extension::ext::Extensions;
 use crate::extension::ext::LinkFact;
 
 /// Observer of peer link facts and inbound [`AppMessage`] frames routed through the node's
