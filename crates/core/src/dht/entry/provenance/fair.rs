@@ -8,8 +8,11 @@ use bytes::Bytes;
 use super::DataProofKey;
 use super::SignedDataMutation;
 use crate::consts::MAX_CO_DOTS_PER_ELEMENT;
+use crate::dht::entry::crdt::insert_max;
 use crate::dht::entry::ElementDigest;
 use crate::dht::entry::EntryDot;
+use crate::dht::entry::EntryTombstone;
+use crate::dht::entry::EntryVersion;
 use crate::dht::Did;
 use crate::ecc::keccak256;
 
@@ -190,6 +193,55 @@ pub(in crate::dht::entry) fn retain_fair_data_elements(
     by_value
 }
 
+/// Return whether `proof` attests one of the surviving normalized `adds`, `registers`, or
+/// `removes` maps in `O(log P)` time.
+pub(in crate::dht::entry) fn matches_surviving_carrier_slot(
+    proof: &SignedDataMutation,
+    surviving_adds: &BTreeMap<(ElementDigest, Did), EntryDot>,
+    surviving_registers: &BTreeMap<Did, EntryVersion>,
+    surviving_removes: &BTreeMap<(ElementDigest, Did), EntryDot>,
+) -> bool {
+    match proof.key {
+        DataProofKey::Add(digest, actor) => surviving_adds
+            .get(&(digest, actor))
+            .is_some_and(|dot| proof.matches_add(digest, *dot)),
+        DataProofKey::Register(actor) => surviving_registers
+            .get(&actor)
+            .is_some_and(|floor| proof.matches_register(*floor)),
+        DataProofKey::Remove(digest, actor) => surviving_removes
+            .get(&(digest, actor))
+            .is_some_and(|dot| proof.matches_remove(digest, *dot)),
+    }
+}
+
+/// Index surviving `(register, co_registers)` and `tombstones` by actor slot in one pass.
+pub(in crate::dht::entry) fn index_surviving_floors_and_removes(
+    register: Option<EntryVersion>,
+    co_registers: &[EntryVersion],
+    tombstones: &[EntryTombstone],
+) -> (
+    BTreeMap<Did, EntryVersion>,
+    BTreeMap<(ElementDigest, Did), EntryDot>,
+) {
+    let mut registers = BTreeMap::new();
+    for floor in register.into_iter().chain(co_registers.iter().copied()) {
+        if !floor.actor.is_default() {
+            insert_max(&mut registers, floor.actor, floor);
+        }
+    }
+    let mut removes = BTreeMap::new();
+    for tombstone in tombstones {
+        if !tombstone.dot.version.actor.is_default() {
+            insert_max(
+                &mut removes,
+                (tombstone.element, tombstone.dot.version.actor),
+                tombstone.dot,
+            );
+        }
+    }
+    (registers, removes)
+}
+
 /// Collect the surviving attributed `(ElementDigest, actor) -> EntryDot` map in one pass over
 /// `data`, `dots`, and `co_dots`.
 pub(in crate::dht::entry) fn collect_surviving_add_dots(
@@ -204,7 +256,7 @@ pub(in crate::dht::entry) fn collect_surviving_add_dots(
     let mut surviving_adds = BTreeMap::new();
     for (&digest, &dot) in digests.iter().zip(dots.iter()) {
         if !dot.version.actor.is_default() {
-            surviving_adds.insert((digest, dot.version.actor), dot);
+            insert_max(&mut surviving_adds, (digest, dot.version.actor), dot);
         }
     }
     for &(co_idx, dot) in co_dots {
@@ -213,7 +265,7 @@ pub(in crate::dht::entry) fn collect_surviving_add_dots(
                 .ok()
                 .and_then(|idx| digests.get(idx))
             {
-                surviving_adds.insert((digest, dot.version.actor), dot);
+                insert_max(&mut surviving_adds, (digest, dot.version.actor), dot);
             }
         }
     }

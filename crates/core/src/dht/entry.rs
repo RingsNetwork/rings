@@ -650,17 +650,19 @@ impl Entry {
 
         if !proofs.is_empty() {
             let surviving_adds = provenance::collect_surviving_add_dots(&data, &dots, &co_dots);
-            proofs.retain(|key, proof| match *key {
-                DataProofKey::Add(digest, actor) => surviving_adds
-                    .get(&(digest, actor))
-                    .is_some_and(|dot| proof.matches_add(digest, *dot)),
-                DataProofKey::Register(_) => register
-                    .into_iter()
-                    .chain(co_registers.iter().copied())
-                    .any(|floor| proof.matches_register(floor)),
-                DataProofKey::Remove(_, _) => tombstones
-                    .iter()
-                    .any(|t| proof.matches_remove(t.element, t.dot)),
+            let (surviving_registers, surviving_removes) =
+                provenance::index_surviving_floors_and_removes(
+                    register,
+                    &co_registers,
+                    &tombstones,
+                );
+            proofs.retain(|_, proof| {
+                provenance::matches_surviving_carrier_slot(
+                    proof,
+                    &surviving_adds,
+                    &surviving_registers,
+                    &surviving_removes,
+                )
             });
         }
 

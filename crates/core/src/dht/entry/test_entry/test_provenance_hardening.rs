@@ -518,3 +518,209 @@ fn test_dot_retract_digest_binding_expired_delegatee_and_same_ms_hlc_retract() -
     ));
     Ok(())
 }
+
+/// Regression (Pass 3):
+/// 1. Signed or synced versions with `counter > MAX_ADMITTED_HLC_COUNTER` (such as
+///    `PROOF_CHUNK_SENTINEL_COUNTER - 1`) are rejected with `Error::EntryVersionAheadOfClock` so no
+///    peer can exhaust an honest node's per-millisecond HLC stamp counter.
+/// 2. `PeerRing::stamp_and_operate_storage_entry` rejects unauthorized inbound `EntryOperation`s
+///    before `stamp_operation_by` reads storage or advances `last_stamped`, while an authorized
+///    remote write at `counter = MAX_ADMITTED_HLC_COUNTER` leaves subsequent local stamps free to
+///    ascend cleanly.
+/// 3. `MAX_PROOF_BUNDLE_BYTES` strictly bounds the widest `ENTRY_PROOF_MAX_LEN` BLS12-381 proof
+///    bundle at `MAX_MERKLE_PROOF_DEPTH`.
+#[test]
+fn test_hlc_counter_exhaustion_preflight_and_proof_bundle_supremum() -> Result<()> {
+    use crate::consts::ENTRY_PROOF_MAX_LEN;
+    use crate::consts::MAX_ADMITTED_HLC_COUNTER;
+    use crate::consts::MAX_MERKLE_PROOF_DEPTH;
+    use crate::consts::MAX_PROOF_BUNDLE_BYTES;
+    use crate::delegation::Delegation;
+    use crate::dht::chord::PeerRing;
+    use crate::dht::entry::crdt::PROOF_CHUNK_SENTINEL_COUNTER;
+    use crate::dht::entry::provenance::DataMutationClaim;
+    use crate::dht::entry::provenance::DataMutationOpKind;
+    use crate::dht::entry::provenance::SignedDataMutation;
+    use crate::message::MessageVerification;
+    use crate::storage::MemStorage;
+
+    let topic = Entry::gen_did("hlc_counter_guard")?;
+    let attacker_key = test_data_key(401);
+    let attacker = attacker_key.delegator_did();
+    let local_key = test_data_key(402);
+    let local_did = local_key.delegator_did();
+
+    // 1. Even a cryptographically signed operation with `counter = PROOF_CHUNK_SENTINEL_COUNTER - 1`
+    //    is rejected at admission with `EntryVersionAheadOfClock`.
+    let near_sentinel_floor = EntryVersion {
+        logical_time_ms: NOW_MS + TS_OFFSET_TOLERANCE_MS - 1,
+        counter: PROOF_CHUNK_SENTINEL_COUNTER - 2,
+        actor: attacker,
+        operation: attacker,
+    };
+    let signed_near_sentinel = sign_data_operation(
+        EntryOperation::Extend(with_retention(
+            Entry::new(topic, vec![Bytes::from("poison")], EntryKind::Data),
+            NOW_MS + 60_000,
+        ))
+        .stamped_after(NOW_MS, attacker, Some(near_sentinel_floor))?,
+        &attacker_key,
+        NOW_MS,
+    )?;
+    assert_eq!(
+        signed_near_sentinel.entry().crdt.dots[0].version.counter,
+        PROOF_CHUNK_SENTINEL_COUNTER - 1
+    );
+    assert!(matches!(
+        signed_near_sentinel.validate_data_write(
+            NOW_MS,
+            TEST_NETWORK_ID,
+            attacker,
+            Principal::Slot(0)
+        ),
+        Err(Error::EntryVersionAheadOfClock)
+    ));
+    assert!(matches!(
+        signed_near_sentinel
+            .entry()
+            .clone()
+            .validate_admissible_at(NOW_MS, TEST_NETWORK_ID),
+        Err(Error::EntryVersionAheadOfClock)
+    ));
+
+    // 2. Unauthorized `stamp_and_operate_storage_entry` leaves `last_stamped` untouched, and even an
+    //    authorized write at `counter = MAX_ADMITTED_HLC_COUNTER` leaves local `stamp_operation`
+    //    free to ascend without hitting `EntryVersionAheadOfClock`.
+    futures::executor::block_on(async {
+        let ring = PeerRing::new_with_storage(local_did, 3, Box::new(MemStorage::new()));
+        let mut unsigned_poison = Entry::new(topic, vec![Bytes::from("unauth")], EntryKind::Data);
+        unsigned_poison.expires_at_ms = Some(NOW_MS + 60_000);
+        unsigned_poison.crdt.dots = vec![EntryDot {
+            version: EntryVersion {
+                logical_time_ms: NOW_MS + TS_OFFSET_TOLERANCE_MS - 1,
+                counter: MAX_ADMITTED_HLC_COUNTER,
+                actor: attacker,
+                operation: attacker,
+            },
+            index: 0,
+        }];
+        let rejected = ring
+            .stamp_and_operate_storage_entry(
+                NOW_MS,
+                topic,
+                EntryOperation::Extend(unsigned_poison),
+                attacker,
+                Principal::Slot(0),
+            )
+            .await;
+        assert!(matches!(rejected, Err(Error::DataEntryWriteUnauthorized)));
+        let local_first = ring
+            .stamp_operation(
+                EntryOperation::Extend(with_retention(
+                    Entry::new(topic, vec![Bytes::from("local_0")], EntryKind::Data),
+                    NOW_MS + 60_000,
+                )),
+                NOW_MS,
+                None,
+            )
+            .await?;
+        assert_eq!(
+            local_first
+                .entry()
+                .max_observed_version()
+                .map(|v| (v.logical_time_ms, v.counter)),
+            Some((NOW_MS, 0)),
+            "unauthorized remote operation must not advance local HLC"
+        );
+
+        let edge_floor = EntryVersion {
+            logical_time_ms: NOW_MS + TS_OFFSET_TOLERANCE_MS - 1,
+            counter: MAX_ADMITTED_HLC_COUNTER - 1,
+            actor: attacker,
+            operation: attacker,
+        };
+        let signed_edge = sign_data_operation(
+            EntryOperation::Extend(with_retention(
+                Entry::new(topic, vec![Bytes::from("edge_ok")], EntryKind::Data),
+                NOW_MS + 60_000,
+            ))
+            .stamped_after(NOW_MS, attacker, Some(edge_floor))?,
+            &attacker_key,
+            NOW_MS,
+        )?;
+        assert_eq!(
+            signed_edge.entry().crdt.dots[0].version.counter,
+            MAX_ADMITTED_HLC_COUNTER
+        );
+        ring.stamp_and_operate_storage_entry(
+            NOW_MS,
+            topic,
+            signed_edge,
+            attacker,
+            Principal::Slot(0),
+        )
+        .await?;
+
+        let local_after_edge = ring
+            .stamp_operation(
+                EntryOperation::Extend(with_retention(
+                    Entry::new(topic, vec![Bytes::from("local_1")], EntryKind::Data),
+                    NOW_MS + 60_000,
+                )),
+                NOW_MS,
+                Some(topic),
+            )
+            .await?;
+        assert_eq!(
+            local_after_edge
+                .entry()
+                .max_observed_version()
+                .map(|v| v.counter),
+            Some(MAX_ADMITTED_HLC_COUNTER + 1),
+            "local HLC still ascends cleanly past MAX_ADMITTED_HLC_COUNTER"
+        );
+        Ok::<(), Error>(())
+    })?;
+
+    // 3. Verify `MAX_PROOF_BUNDLE_BYTES` strictly upper-bounds `ENTRY_PROOF_MAX_LEN` distinct widest
+    //    BLS12-381 batches at `MAX_MERKLE_PROOF_DEPTH`.
+    let widest_version = EntryVersion {
+        logical_time_ms: u128::MAX,
+        counter: u32::MAX,
+        actor: Did::from(u32::MAX),
+        operation: Did::from(u32::MAX),
+    };
+    let widest_mutation = SignedDataMutation {
+        key: DataProofKey::Remove(ElementDigest([0xff; 32]), Did::from(u32::MAX)),
+        claim: DataMutationClaim {
+            did: Did::from(u32::MAX),
+            kind: DataMutationOpKind::Retract,
+            version: widest_version,
+            leaf_count: 1024,
+            merkle_root: [0xff; 32],
+        },
+        leaf_index: 1023,
+        witness_dot: Some(EntryDot {
+            version: widest_version,
+            index: u32::MAX,
+        }),
+        merkle_siblings: vec![[0xff; 32]; MAX_MERKLE_PROOF_DEPTH],
+        proof: MessageVerification {
+            delegation: Delegation::widest_for_test(),
+            ttl_ms: u64::MAX,
+            ts_ms: u64::MAX,
+            sig: vec![0xff; 65],
+        },
+    };
+    let one_encoded = super::super::provenance::encode_proof_bundle_bounded(
+        std::slice::from_ref(&widest_mutation),
+        MAX_PROOF_BUNDLE_BYTES,
+    )
+    .ok_or_else(|| Error::InvalidMessage("single widest proof must encode".into()))?;
+    assert!(
+        one_encoded.len() * ENTRY_PROOF_MAX_LEN < MAX_PROOF_BUNDLE_BYTES,
+        "MAX_PROOF_BUNDLE_BYTES ({MAX_PROOF_BUNDLE_BYTES}) must exceed ENTRY_PROOF_MAX_LEN * widest single-item bundle ({})",
+        one_encoded.len() * ENTRY_PROOF_MAX_LEN
+    );
+    Ok(())
+}

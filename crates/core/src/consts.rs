@@ -110,12 +110,19 @@ pub const ENTRY_CO_DOTS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN * MAX_CO_DOTS_PER_EL
 /// Maximum number of secondary per-actor reset floors a data carrier may carry alongside
 /// `register`.
 pub const ENTRY_CO_REGISTERS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN;
+/// Maximum HLC logical counter admitted on peer-supplied [`crate::dht::entry::EntryVersion`]s and
+/// [`crate::dht::entry::SignedDataMutation`] claims (`2^31 - 1`), leaving over `2.14e9` local HLC
+/// ascent steps below the reserved wire sentinel counters (`u32::MAX - 2 ..= u32::MAX`) so no peer
+/// can exhaust a node's per-millisecond stamp counter.
+pub const MAX_ADMITTED_HLC_COUNTER: u32 = u32::MAX / 2;
 /// Maximum Merkle inclusion proof depth (`ceil(log2(ENTRY_DATA_MAX_LEN)) = 10`) for a batch
 /// mutation over at most [`ENTRY_DATA_MAX_LEN`] leaves.
 pub const MAX_MERKLE_PROOF_DEPTH: usize = 10;
 /// Maximum serialized byte length of a packed [`crate::dht::entry::SignedDataMutation`] proof
-/// bundle inside `WireEntryCrdt`.
-pub const MAX_PROOF_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+/// bundle inside `WireEntryCrdt` (`10 MiB`, strictly above the `~9.08 MiB` supremum of
+/// [`ENTRY_PROOF_MAX_LEN`] distinct widest BLS12-381 batches at [`MAX_MERKLE_PROOF_DEPTH`], while
+/// keeping a full carrier below [`TRANSPORT_MAX_SIZE`]).
+pub const MAX_PROOF_BUNDLE_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum number of held messages kept in a relay inbox.
 pub const RELAY_INBOX_MAX_LEN: usize = 64;
 /// The relay holds a writer keeps unacknowledged at once: one inbox's worth. A writer keeps

@@ -437,22 +437,15 @@ async fn place_entry_operation(
         OperateRoute::Owned => {
             let now_ms = context.now_ms();
             let writer = ctx.transaction.origin();
-            let applied = match dht
-                .stamp_operation_by(msg.op.clone(), now_ms, writer, Some(msg.placement))
-                .await
-            {
-                Ok(op) => {
-                    dht.operate_storage_entry(
-                        now_ms,
-                        msg.placement,
-                        op,
-                        writer,
-                        context.introducer(),
-                    )
-                    .await
-                }
-                Err(error) => Err(error),
-            };
+            let applied = dht
+                .stamp_and_operate_storage_entry(
+                    now_ms,
+                    msg.placement,
+                    msg.op.clone(),
+                    writer,
+                    context.introducer(),
+                )
+                .await;
             report_store(handler, ctx, msg, applied.is_ok()).await;
             applied
         }

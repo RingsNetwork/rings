@@ -9,6 +9,7 @@ use super::carrier_store::CarrierStore;
 use super::PeerRing;
 use super::PeerRingAction;
 use super::RemoteAction;
+use crate::consts::MAX_ADMITTED_HLC_COUNTER;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
 use crate::dht::entry::inbox::inbox_destination;
 use crate::dht::entry::inbox::inbox_key;
@@ -542,6 +543,41 @@ impl PeerRing {
         Ok(stored)
     }
 
+    /// Validate an inbound [`EntryOperation`] before stamping, disk reads, or HLC observation,
+    /// then stamp any unstamped relay witness and apply it at `placement`.
+    pub(crate) async fn stamp_and_operate_storage_entry(
+        &self,
+        now_ms: u128,
+        placement: Did,
+        op: EntryOperation,
+        writer: Did,
+        introducer: Principal,
+    ) -> Result<()> {
+        match op.entry().kind {
+            EntryKind::Data => {
+                op.validate_data_write(now_ms, self.network_id(), writer, introducer)?;
+            }
+            EntryKind::RelayMessage => {
+                op.entry().validate_pre_stamp_bounds_at(now_ms)?;
+                let admitted = match op {
+                    EntryOperation::Extend(_) => {
+                        self.admits_relay_hold(inbox_destination(placement), writer)?
+                    }
+                    _ => false,
+                };
+                op.validate_inbox_write(writer, admitted, now_ms, self.network_id())?;
+            }
+        }
+        let stamped = self
+            .stamp_operation_by(op, now_ms, writer, Some(placement))
+            .await?;
+        if stamped.kind().is_relay_inbox() {
+            stamped.entry().validate_bounds_at(now_ms)?;
+        }
+        self.apply_validated_storage_operation(now_ms, placement, stamped, writer, introducer)
+            .await
+    }
+
     /// Apply a stamped operation issued by `writer`, delivered by `introducer`, to the value
     /// stored at `placement` at time `now_ms`; the removes it raises are charged to
     /// `introducer`.
@@ -580,6 +616,19 @@ impl PeerRing {
                 op.validate_inbox_write(writer, admitted, now_ms, self.network_id())?;
             }
         }
+        self.apply_validated_storage_operation(now_ms, placement, op, writer, introducer)
+            .await
+    }
+
+    /// Persist `op` at `placement` once kind-specific write authorization and bounds have passed.
+    async fn apply_validated_storage_operation(
+        &self,
+        now_ms: u128,
+        placement: Did,
+        op: EntryOperation,
+        writer: Did,
+        introducer: Principal,
+    ) -> Result<()> {
         let store = self.carrier_store_for_write(op.kind())?;
         let slot = StorageKey::new(op.kind(), placement);
         let key = slot.to_string();
@@ -873,6 +922,7 @@ impl PeerRing {
             .saturating_sub(1);
         let cap = |version: EntryVersion| EntryVersion {
             logical_time_ms: version.logical_time_ms.min(ceiling),
+            counter: version.counter.min(MAX_ADMITTED_HLC_COUNTER),
             ..version
         };
         let mut last = self.last_stamped.lock().map_err(|_| Error::LockPoisoned)?;
@@ -905,6 +955,7 @@ impl PeerRing {
             .saturating_sub(1);
         let cap = |version: EntryVersion| EntryVersion {
             logical_time_ms: version.logical_time_ms.min(ceiling),
+            counter: version.counter.min(MAX_ADMITTED_HLC_COUNTER),
             ..version
         };
         let mut last = self.last_stamped.lock().map_err(|_| Error::LockPoisoned)?;

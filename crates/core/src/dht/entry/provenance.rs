@@ -22,6 +22,8 @@ use bundle::verify_merkle_inclusion;
 use bundle::MAX_MERKLE_LEAVES;
 use bytes::Bytes;
 pub(in crate::dht::entry) use fair::collect_surviving_add_dots;
+pub(in crate::dht::entry) use fair::index_surviving_floors_and_removes;
+pub(in crate::dht::entry) use fair::matches_surviving_carrier_slot;
 pub(in crate::dht::entry) use fair::materialize_data_elements;
 use serde::Deserialize;
 use serde::Serialize;
@@ -34,6 +36,7 @@ use super::EntryOperation;
 use super::EntryVersion;
 use crate::consts::ENTRY_CO_REGISTERS_MAX_LEN;
 use crate::consts::ENTRY_DATA_MAX_LEN;
+use crate::consts::MAX_ADMITTED_HLC_COUNTER;
 use crate::consts::MAX_CO_DOTS_PER_ELEMENT;
 use crate::consts::MAX_MERKLE_PROOF_DEPTH;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
@@ -246,13 +249,20 @@ impl SignedDataMutation {
     }
 }
 
-/// Check proof timestamps against `now_ms + TS_OFFSET_TOLERANCE_MS` and bind `claim.version` to
-/// `proof.ts_ms + TS_OFFSET_TOLERANCE_MS` before hashing or ECDSA.
+/// Check proof timestamps and HLC counters against `now_ms + TS_OFFSET_TOLERANCE_MS` and
+/// [`MAX_ADMITTED_HLC_COUNTER`], and bind `claim.version` to `proof.ts_ms + TS_OFFSET_TOLERANCE_MS`
+/// before hashing or ECDSA.
 fn verify_proof_timestamps(proofs: &[SignedDataMutation], now_ms: u128) -> Result<()> {
     let max_ts = now_ms.saturating_add(TS_OFFSET_TOLERANCE_MS);
     for item in proofs {
         let proof_ts = u128::from(item.proof.ts_ms);
-        if proof_ts > max_ts || item.claim.version.logical_time_ms > max_ts {
+        if proof_ts > max_ts
+            || item.claim.version.logical_time_ms > max_ts
+            || item.claim.version.counter > MAX_ADMITTED_HLC_COUNTER
+            || item
+                .witness_dot
+                .is_some_and(|dot| dot.version.counter > MAX_ADMITTED_HLC_COUNTER)
+        {
             return Err(Error::EntryVersionAheadOfClock);
         }
         if item.claim.version.logical_time_ms > proof_ts.saturating_add(TS_OFFSET_TOLERANCE_MS) {

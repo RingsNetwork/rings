@@ -126,6 +126,7 @@ use crate::consts::DEFAULT_TTL_MS;
 use crate::consts::ENTRY_CO_REGISTERS_MAX_LEN;
 use crate::consts::ENTRY_PAYLOAD_MAX_BYTES;
 use crate::consts::ENTRY_PROOF_MAX_LEN;
+use crate::consts::MAX_ADMITTED_HLC_COUNTER;
 use crate::consts::MAX_CO_DOTS_PER_ELEMENT;
 use crate::consts::MAX_RELAY_INBOX_TTL_MS;
 use crate::consts::MAX_TTL_MS;
@@ -377,20 +378,22 @@ impl Entry {
         } else {
             let surviving_adds =
                 super::provenance::collect_surviving_add_dots(&data, &dots, &co_dots);
+            let (surviving_registers, surviving_removes) =
+                super::provenance::index_surviving_floors_and_removes(
+                    register,
+                    &surviving_floors,
+                    &tombstones,
+                );
             self.crdt
                 .proofs
                 .into_iter()
-                .filter(|proof| match proof.key {
-                    super::provenance::DataProofKey::Register(_) => register
-                        .into_iter()
-                        .chain(surviving_floors.iter().copied())
-                        .any(|floor| proof.matches_register(floor)),
-                    super::provenance::DataProofKey::Add(digest, actor) => surviving_adds
-                        .get(&(digest, actor))
-                        .is_some_and(|dot| proof.matches_add(digest, *dot)),
-                    super::provenance::DataProofKey::Remove(_, _) => tombstones
-                        .iter()
-                        .any(|t| proof.matches_remove(t.element, t.dot)),
+                .filter(|proof| {
+                    super::provenance::matches_surviving_carrier_slot(
+                        proof,
+                        &surviving_adds,
+                        &surviving_registers,
+                        &surviving_removes,
+                    )
                 })
                 .collect()
         };
@@ -521,13 +524,10 @@ impl Entry {
         Ok(())
     }
 
-    /// The kind-independent part of the admission law: cardinality bounds, liveness, retention
-    /// bound, version clocks, payload sizes, and the tombstone bound.
-    pub(crate) fn validate_bounds_at(&self, now_ms: u128) -> Result<()> {
+    /// Structural, payload-size, retention-ceiling, and version-clock bounds that hold even on an
+    /// unstamped inbound relay operation before `stamp_operation_by` assigns a default lifetime.
+    pub(crate) fn validate_pre_stamp_bounds_at(&self, now_ms: u128) -> Result<()> {
         self.validate_cardinality_bounds()?;
-        if !self.is_live_at(now_ms) {
-            return Err(Error::EntryNotLive);
-        }
         let lifetime_bound = now_ms
             .saturating_add(u128::from(self.kind.max_lifetime_ms()))
             .saturating_add(TS_OFFSET_TOLERANCE_MS);
@@ -535,16 +535,25 @@ impl Entry {
             return Err(Error::EntryLifetimeExceedsMax);
         }
         let clock_bound = now_ms.saturating_add(TS_OFFSET_TOLERANCE_MS);
-        if self
-            .versions()
-            .any(|version| version.logical_time_ms > clock_bound)
-        {
+        if self.versions().any(|version| {
+            version.logical_time_ms > clock_bound || version.counter > MAX_ADMITTED_HLC_COUNTER
+        }) {
             return Err(Error::EntryVersionAheadOfClock);
         }
         if !self.data.iter().all(payload_within_bound) {
             return Err(Error::EntryPayloadExceedsMax);
         }
         Ok(())
+    }
+
+    /// The kind-independent part of the admission law: cardinality bounds, liveness, retention
+    /// bound, version clocks and counters, payload sizes, and the tombstone bound.
+    pub(crate) fn validate_bounds_at(&self, now_ms: u128) -> Result<()> {
+        self.validate_cardinality_bounds()?;
+        if !self.is_live_at(now_ms) {
+            return Err(Error::EntryNotLive);
+        }
+        self.validate_pre_stamp_bounds_at(now_ms)
     }
 
     /// The tombstone law of a carrier under a refusing bound (#921; removal-stability paper,
