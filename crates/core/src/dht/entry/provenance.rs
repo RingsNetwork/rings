@@ -715,6 +715,10 @@ impl EntryOperation {
 
     /// Validate a data-topic operation `self` issued by `writer` against the live carrier
     /// `local` currently held at the storage slot (#1179, #1220).
+    ///
+    /// Fails closed when `local` holds unmigrated pre-cutover removals or reset floors without
+    /// current [`SignedDataMutation`] proofs, preventing durable tombstones from being discarded
+    /// before their stability horizon.
     pub(crate) fn validate_data_write_on_local(
         &self,
         local: Option<&Entry>,
@@ -724,6 +728,9 @@ impl EntryOperation {
             return Err(Error::DataEntryWriteUnauthorized);
         }
         Entry::with_live_and_then(local, |live| {
+            if live.has_unproven_data_removals() {
+                return Err(Error::DataEntryWriteUnauthorized);
+            }
             DataProvenance::for_local(self, writer).verify_on_live(live)
         })
     }
@@ -856,12 +863,62 @@ impl Entry {
         })
     }
 
+    /// Whether this [`EntryKind::Data`](super::EntryKind::Data) carrier holds any reset floor or
+    /// tombstone without a matching [`SignedDataMutation`] proof under the current schema (such as
+    /// a durable `RemovalRecord` persisted before an upgrade cutover).
+    ///
+    /// Computed purely over CRDT metadata without hashing payload bytes.
+    pub(crate) fn has_unproven_data_removals(&self) -> bool {
+        if self.kind != super::EntryKind::Data
+            || (self.crdt.register.is_none()
+                && self.crdt.co_registers.is_empty()
+                && self.crdt.tombstones.is_empty())
+        {
+            return false;
+        }
+        let mut proofs_by_key = BTreeMap::new();
+        for item in &self.crdt.proofs {
+            let actor = item.key.actor();
+            if !actor.is_default()
+                && item.claim.did == self.did
+                && item.proof.delegation.delegator_did() == actor
+            {
+                proofs_by_key.insert(item.key, item);
+            }
+        }
+        for floor in self.register_floors() {
+            if floor.actor.is_default()
+                || !proofs_by_key
+                    .get(&DataProofKey::Register(floor.actor))
+                    .is_some_and(|p| p.matches_register(floor))
+            {
+                return true;
+            }
+        }
+        for tombstone in &self.crdt.tombstones {
+            let actor = tombstone.dot.version.actor;
+            if actor.is_default()
+                || !proofs_by_key
+                    .get(&DataProofKey::Remove(tombstone.element, actor))
+                    .is_some_and(|p| p.matches_remove(tombstone.element, tombstone.dot))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Validate a synced or fetched data carrier `self` against the live carrier `local` currently
     /// held at the slot (#1179, #1220).
     ///
     /// Enforces structural well-formedness and complete [`SignedDataMutation`] coverage over every
-    /// attributed dot, co-dot, reset floor, and tombstone without any non-cryptographic fallback.
-    pub(crate) fn validate_data_sync_on_local(&self, _local: Option<&Self>) -> Result<()> {
+    /// attributed dot, co-dot, reset floor, and tombstone without any non-cryptographic fallback,
+    /// and fails closed if `local` still holds an unmigrated pre-cutover removal or reset floor
+    /// before its stability horizon.
+    pub(crate) fn validate_data_sync_on_local(&self, local: Option<&Self>) -> Result<()> {
+        if local.is_some_and(Self::has_unproven_data_removals) {
+            return Err(Error::DataEntryWriteUnauthorized);
+        }
         self.validate_data_sync_structure()?;
         let required = RequiredCarrierProofs::of(self)?;
         required.verify_bijection(self.did, &self.crdt.proofs)

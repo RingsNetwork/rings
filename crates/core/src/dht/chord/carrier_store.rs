@@ -315,17 +315,20 @@ fn glue(
     let Some(removals) = removals else {
         return Ok(elements);
     };
+    let remove_side = removals.as_entry();
+    if remove_side.has_unproven_data_removals() {
+        return Ok(Some(remove_side));
+    }
     let Some(elements) = elements else {
-        return Ok(Some(removals.as_entry()));
+        return Ok(Some(remove_side));
     };
     if dirty
         || !elements.crdt.tombstones.is_empty()
         || elements.crdt.register.is_some()
         || !elements.crdt.co_registers.is_empty()
     {
-        return elements.join(removals.as_entry()).map(Some);
+        return elements.join(remove_side).map(Some);
     }
-    let remove_side = removals.as_entry();
     let mut proofs = elements.crdt.proofs;
     proofs.extend(remove_side.crdt.proofs);
     proofs.sort_by_key(|p| p.key);
@@ -811,8 +814,12 @@ impl CarrierStore<'_> {
                 index.clear_dirty_if_idle(&key);
                 continue;
             };
-            let normalized = held.join(record.as_entry())?;
-            let repaired = element_side(&normalized);
+            let remove_side = record.as_entry();
+            let repaired = if remove_side.has_unproven_data_removals() {
+                element_side(&remove_side)
+            } else {
+                element_side(&held.join(remove_side)?)
+            };
             if repaired != held {
                 elements.put(&key, &repaired).await?;
             }
@@ -843,13 +850,20 @@ impl CarrierStore<'_> {
             }
             return Ok(elements_entry);
         };
+        let remove_side = removals_record.as_entry();
+        if remove_side.has_unproven_data_removals() {
+            if can_clear_dirty && elements_entry.as_ref() == Some(&element_side(&remove_side)) {
+                index.clear_dirty_if_idle(key);
+            }
+            return Ok(Some(remove_side));
+        }
         let Some(held) = elements_entry else {
             if can_clear_dirty {
                 index.clear_dirty_if_idle(key);
             }
-            return Ok(Some(removals_record.as_entry()));
+            return Ok(Some(remove_side));
         };
-        let normalized = held.join(removals_record.as_entry())?;
+        let normalized = held.join(remove_side)?;
         if can_clear_dirty && element_side(&normalized) == held {
             index.clear_dirty_if_idle(key);
         }
