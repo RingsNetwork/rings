@@ -97,8 +97,8 @@ impl PeerRing {
     ///
     /// Returns an error when topology state cannot be read or committed.
     pub(crate) fn begin_stabilization(&self, request_id: uuid::Uuid) -> Result<PeerRingAction> {
-        let next = self.transition_topology(TopologyEvent::BeginStabilize { request_id })?;
-        Ok(self.topology_leaf_actions(next.actions))
+        let actions = self.transition_topology(TopologyEvent::BeginStabilize { request_id })?;
+        Ok(self.topology_leaf_actions(actions))
     }
 
     /// Claim a stabilization report before any of its candidate work starts.
@@ -169,13 +169,13 @@ impl PeerRing {
         request_id: uuid::Uuid,
         info: TopoInfo,
     ) -> Result<PeerRingAction> {
-        let next = self.transition_topology(TopologyEvent::Stabilize {
+        let actions = self.transition_topology(TopologyEvent::Stabilize {
             reporter,
             request_id,
             successors: info.successors,
             predecessor: info.predecessor,
         })?;
-        Ok(self.topology_multi_actions(next.actions))
+        Ok(self.topology_multi_actions(actions))
     }
 
     /// Record passive 1-hop bridge reachability hints for unconfirmed peers advertised by an
@@ -221,14 +221,9 @@ impl PeerRing {
         &self,
         operate: impl FnOnce(&mut topology::SuccessorSyncState, &[Did]) -> T,
     ) -> Result<T> {
-        let _transition = self.lock_transition()?;
-        let referenced: Vec<Did> = self
-            .snapshot_unlocked()?
-            .referenced_peers()
-            .into_iter()
-            .collect();
-        let mut pending = self.lock_pending_successor_sync()?;
-        Ok(operate(&mut pending, &referenced))
+        let mut topology = self.lock_topology()?;
+        let referenced: Vec<Did> = topology.state.referenced_peers().into_iter().collect();
+        Ok(operate(&mut topology.successor_sync, &referenced))
     }
 
     /// Select the next connected non-head topology peer in round-robin order and register a
@@ -248,10 +243,9 @@ impl PeerRing {
             return Ok(None);
         }
         let request_id = self.rng.next_uuid();
-        let _transition = self.lock_transition()?;
-        let current = self.snapshot_unlocked()?;
-        let current_head = topology::successor_head(&current);
-        let referenced: Vec<Did> = current.referenced_peers().into_iter().collect();
+        let mut topology = self.lock_topology()?;
+        let current_head = topology::successor_head(&topology.state);
+        let referenced: Vec<Did> = topology.state.referenced_peers().into_iter().collect();
         let candidates: Vec<Did> = connected_candidates
             .into_iter()
             .filter(|peer| Some(*peer) != current_head && referenced.contains(peer))
@@ -263,12 +257,11 @@ impl PeerRing {
             .bridge_sync_cursor
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             % candidates.len();
-        let mut pending = self.lock_pending_successor_sync()?;
         for offset in 0..candidates.len() {
             let Some(&peer) = candidates.get((start + offset) % candidates.len()) else {
                 continue;
             };
-            if pending.begin(&referenced, peer, request_id) {
+            if topology.successor_sync.begin(&referenced, peer, request_id) {
                 return Ok(Some((peer, request_id)));
             }
         }
@@ -358,8 +351,8 @@ impl PeerRing {
         reporter: Did,
         request_id: uuid::Uuid,
     ) -> Result<()> {
-        let _transition = self.lock_transition()?;
-        self.lock_pending_successor_sync()?
+        self.lock_topology()?
+            .successor_sync
             .cancel(reporter, request_id);
         Ok(())
     }
@@ -406,11 +399,11 @@ impl PeerRing {
     ///
     /// # Errors
     ///
-    /// Returns an error when a backing lock is poisoned.
+    /// Returns an error when the topology lock is poisoned.
     pub(crate) fn begin_connect_lookup(&self, peer: Did, request_id: uuid::Uuid) -> Result<()> {
-        let limit = topology::edge_slots(self.successor_seq.capacity());
-        let mut pending = self.lock_pending_connect_lookup()?;
-        ask_connect_lookup(&mut pending, peer, request_id, limit);
+        let limit = topology::edge_slots(self.successor_capacity_usize());
+        let mut topology = self.lock_topology()?;
+        ask_connect_lookup(&mut topology.connect_lookup, peer, request_id, limit);
         Ok(())
     }
 
@@ -419,20 +412,25 @@ impl PeerRing {
     ///
     /// # Errors
     ///
-    /// Returns an error when a backing lock is poisoned.
+    /// Returns an error when the topology lock is poisoned.
     pub(crate) fn claim_connect_lookup(&self, request_id: uuid::Uuid) -> Result<bool> {
-        let mut pending = self.lock_pending_connect_lookup()?;
-        Ok(take_connect_lookup(&mut pending, request_id))
+        let mut topology = self.lock_topology()?;
+        Ok(take_connect_lookup(
+            &mut topology.connect_lookup,
+            request_id,
+        ))
     }
 
     /// Release `(peer, request_id)` when sending the connect lookup failed.
     ///
     /// # Errors
     ///
-    /// Returns an error when a backing lock is poisoned.
+    /// Returns an error when the topology lock is poisoned.
     pub(crate) fn cancel_connect_lookup(&self, peer: Did, request_id: uuid::Uuid) -> Result<()> {
-        let mut pending = self.lock_pending_connect_lookup()?;
-        pending.retain(|entry| *entry != (peer, request_id));
+        let mut topology = self.lock_topology()?;
+        topology
+            .connect_lookup
+            .retain(|entry| *entry != (peer, request_id));
         Ok(())
     }
 
@@ -441,9 +439,10 @@ impl PeerRing {
     ///
     /// # Errors
     ///
-    /// Returns an error when a backing lock is poisoned.
+    /// Returns an error when the topology lock is poisoned.
     pub(crate) fn cancel_connect_lookup_for_peer(&self, peer: Did) -> Result<()> {
-        self.lock_pending_connect_lookup()?
+        self.lock_topology()?
+            .connect_lookup
             .retain(|(existing_peer, _)| *existing_peer != peer);
         Ok(())
     }
