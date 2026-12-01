@@ -82,7 +82,6 @@ fn test_sent_overlay_offer_follows_the_tie_break() {
         CrossingOfferVerdict::CounterOffer {
             final_step: false,
             handshake: Bytes::from_static(b"offer"),
-            session_id: None,
             tx_id,
         }
     );
@@ -96,7 +95,6 @@ fn test_sent_overlay_offer_follows_the_tie_break() {
         CrossingOfferVerdict::CounterOffer {
             final_step: true,
             handshake: Bytes::from_static(b"announce"),
-            session_id: None,
             tx_id,
         }
     );

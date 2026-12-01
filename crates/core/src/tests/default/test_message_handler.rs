@@ -28,7 +28,6 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::message;
 use crate::message::FindSuccessorReportHandler;
-use crate::message::FindSuccessorThen;
 use crate::message::Message;
 #[cfg(feature = "dummy")]
 use crate::message::MessageHandler;
@@ -394,19 +393,19 @@ async fn test_handle_connect_node() -> Result<()> {
     deliver_to_quiescence(&[&node1, &node2, &node3]).await?;
     assert!(p1()?, "P1 is stable once the controlled run is quiescent");
 
-    let is_send = |message: &Message| matches!(message, Message::ConnectNodeSend(_));
-    let is_report = |message: &Message| matches!(message, Message::ConnectNodeReport(_));
+    let is_send = |message: &Message| matches!(message, Message::Connect(msg) if msg.step.is_initiator_step());
+    let is_report = |message: &Message| matches!(message, Message::Connect(msg) if msg.step.is_responder_step());
     assert!(
         received_hops(&node3, node1.did(), is_send)
             .await
             .contains(&node2.did()),
-        "n3 received n1's ConnectNodeSend relayed by n2"
+        "n3 received n1's Connect offer relayed by n2"
     );
     assert!(
         received_hops(&node1, node3.did(), is_report)
             .await
             .contains(&node2.did()),
-        "n1 received n3's ConnectNodeReport relayed by n2"
+        "n1 received n3's Connect answer relayed by n2"
     );
     Ok(())
 }
@@ -471,9 +470,9 @@ async fn test_handle_find_successor_increase() -> Result<()> {
         .send_core_message_for_test(
             Message::FindSuccessorSend(message::FindSuccessorSend {
                 did: node2.did(),
-                then: FindSuccessorThen::Report(FindSuccessorReportHandler::Connect {
+                then: FindSuccessorReportHandler::Connect {
                     request_id: connect_token,
-                }),
+                },
                 strict: true,
             }),
             node1.did(),
@@ -524,9 +523,9 @@ async fn test_handle_find_successor_decrease() -> Result<()> {
         .send_core_message_for_test(
             Message::FindSuccessorSend(message::FindSuccessorSend {
                 did: node2.did(),
-                then: FindSuccessorThen::Report(FindSuccessorReportHandler::Connect {
+                then: FindSuccessorReportHandler::Connect {
                     request_id: connect_token,
-                }),
+                },
                 strict: true,
             }),
             node1.did(),

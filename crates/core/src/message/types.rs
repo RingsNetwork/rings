@@ -8,14 +8,12 @@ use rings_transport::core::pool::ChannelLane;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::consts::MAX_HANDSHAKE_BYTES;
 use crate::dht::entry::Entry;
 use crate::dht::entry::PlacedEntry;
 use crate::dht::entry::PlacedEntryOperation;
 use crate::dht::entry::PlacementMiss;
 use crate::dht::entry::SyncedEntryAck;
 use crate::dht::Did;
-use crate::dht::RelayCustody;
 use crate::dht::StorageSyncDelivery;
 use crate::dht::StorageSyncDestination;
 use crate::dht::StorageSyncPurpose;
@@ -23,9 +21,14 @@ use crate::dht::TopoInfo;
 use crate::error::Error;
 use crate::error::Result;
 
+mod connect;
 mod relay_holder;
 mod store_report;
 
+pub use connect::ConnectNode;
+pub use connect::ConnectStep;
+pub use connect::ContinuationStep;
+pub use connect::DhtProtocolMode;
 pub use relay_holder::AnnounceRelayHolder;
 pub use relay_holder::DeclareRelayCustody;
 pub use relay_holder::FetchRelayInbox;
@@ -44,132 +47,6 @@ pub use store_report::EntryStoreReport;
 pub use store_report::OperationDigest;
 pub use store_report::StoreOutcome;
 
-/// DHT protocol mode that must match before two peers join the same DHT.
-#[derive(Debug, Deserialize, Serialize, Clone, Copy, Eq, PartialEq)]
-pub struct DhtProtocolMode {
-    /// The network_id is used to distinguish different networks.
-    /// Use 1 for main network.
-    pub network_id: u32,
-    /// Storage redundancy required by this DHT protocol mode.
-    pub storage_redundancy: u16,
-    /// Storage virtual-node positions required by this DHT protocol mode.
-    pub dht_virtual_nodes: u16,
-}
-
-impl DhtProtocolMode {
-    /// Build a DHT protocol mode descriptor.
-    pub const fn new(network_id: u32, storage_redundancy: u16, dht_virtual_nodes: u16) -> Self {
-        Self {
-            network_id,
-            storage_redundancy,
-            dht_virtual_nodes,
-        }
-    }
-
-    /// Return whether both descriptors name the same DHT protocol.
-    pub fn matches(self, expected: Self) -> bool {
-        self == expected
-    }
-}
-
-/// Decode a connect-signaling binary handshake payload, refusing one above
-/// [`MAX_HANDSHAKE_BYTES`] (#1130, #1291).
-fn deserialize_connect_handshake<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Bytes, D::Error> {
-    let handshake = Bytes::deserialize(deserializer)?;
-    if handshake.len() > MAX_HANDSHAKE_BYTES {
-        return Err(serde::de::Error::custom(Error::HandshakeAboveMax(
-            handshake.len(),
-        )));
-    }
-    Ok(handshake)
-}
-
-/// Initiator connect-signaling step message (`step_index == 0` for the initial offer, even
-/// `step_index >= 2` for multi-round continuation steps).
-///
-/// Wire law: the codec writes a struct as its fields in declaration order with no framing, so
-/// `{step_index, final_step, session_id, handshake, dht_protocol_mode, relay_custody}` encodes
-/// byte-for-byte as `{step_index, final_step, session_id, handshake, network_id,
-/// storage_redundancy, dht_virtual_nodes, relay_custody}`.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
-pub struct ConnectNodeSend {
-    /// Zero-based handshake step index (`0` for the initial offer, even `2, 4, ...` for initiator
-    /// continuation steps).
-    pub step_index: u8,
-    /// Whether this step concludes outbound signaling for the initiator (`SendFinal`).
-    pub final_step: bool,
-    /// Optional 128-bit handshake session correlation identifier for multi-round (`>= 3`-step)
-    /// handshakes.
-    pub session_id: Option<[u8; 16]>,
-    /// Opaque binary transport handshake payload (at most [`MAX_HANDSHAKE_BYTES`] bytes).
-    #[serde(deserialize_with = "deserialize_connect_handshake")]
-    pub handshake: Bytes,
-    /// The DHT protocol the offering node runs; the receiver answers only a matching one.
-    pub dht_protocol_mode: DhtProtocolMode,
-    /// Whether the offering node holds relay mail; relay custody moves past one that does not.
-    pub relay_custody: RelayCustody,
-}
-
-impl ConnectNodeSend {
-    /// Construct an initial (`step_index == 0`, non-final) offer step.
-    pub fn initial_offer(
-        handshake: impl Into<Bytes>,
-        dht_protocol_mode: DhtProtocolMode,
-        relay_custody: RelayCustody,
-    ) -> Self {
-        Self {
-            step_index: 0,
-            final_step: false,
-            session_id: None,
-            handshake: handshake.into(),
-            dht_protocol_mode,
-            relay_custody,
-        }
-    }
-}
-
-/// Responder connect-signaling reply message (odd `step_index`: `1` for the initial answer,
-/// `3, 5, ...` for multi-round responder continuation replies).
-///
-/// Same wire law as [`ConnectNodeSend`].
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
-pub struct ConnectNodeReport {
-    /// Zero-based handshake step index (odd `1, 3, ...` for responder replies).
-    pub step_index: u8,
-    /// Whether this step concludes outbound signaling for the responder (`SendFinal`).
-    pub final_step: bool,
-    /// Optional 128-bit handshake session correlation identifier for multi-round (`>= 3`-step)
-    /// handshakes.
-    pub session_id: Option<[u8; 16]>,
-    /// Opaque binary transport handshake payload (at most [`MAX_HANDSHAKE_BYTES`] bytes).
-    #[serde(deserialize_with = "deserialize_connect_handshake")]
-    pub handshake: Bytes,
-    /// The DHT protocol the answering node runs; the initiator admits only a matching one.
-    pub dht_protocol_mode: DhtProtocolMode,
-    /// Whether the answering node holds relay mail; relay custody moves past one that does not.
-    pub relay_custody: RelayCustody,
-}
-
-impl ConnectNodeReport {
-    /// Construct a final 2-step answer (`step_index == 1`, `final_step == true`).
-    pub fn final_answer(
-        handshake: impl Into<Bytes>,
-        dht_protocol_mode: DhtProtocolMode,
-        relay_custody: RelayCustody,
-    ) -> Self {
-        Self {
-            step_index: 1,
-            final_step: true,
-            session_id: None,
-            handshake: handshake.into(),
-            dht_protocol_mode,
-            relay_custody,
-        }
-    }
-}
-
 /// MessageType use to find successor in a chord ring.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct FindSuccessorSend {
@@ -178,8 +55,8 @@ pub struct FindSuccessorSend {
     /// if strict is true, it will try to find the exactly did,
     /// else it will try to find the closest did.
     pub strict: bool,
-    /// events should be triggered after found successor
-    pub then: FindSuccessorThen,
+    /// Report continuation handler echoed in [`FindSuccessorReport`].
+    pub then: FindSuccessorReportHandler,
 }
 
 /// MessageType use to report origin node with report message.
@@ -328,12 +205,12 @@ pub struct SearchEntry {
     pub redundancy: u16,
 }
 
-/// MessageType used to report found DHT storage entries to the origin.
+/// MessageType used to report a found DHT storage entry (or placement misses) to the origin.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct FoundEntry {
-    /// Response of [SearchEntry], containing response data
-    pub data: Vec<Entry>,
-    /// Placement misses observed while answering [SearchEntry].
+    /// Single entry stored for [`Self::resource`], or `None` on a placement miss.
+    pub data: Option<Entry>,
+    /// Placement misses observed while answering [`SearchEntry`].
     pub misses: Vec<PlacementMiss>,
     /// Entry identity searched by the requester.
     pub resource: Did,
@@ -342,22 +219,16 @@ pub struct FoundEntry {
 }
 
 impl FoundEntry {
-    /// Returns the single found entry carried by this response.
+    /// Returns the validated single entry carried by this response.
     ///
     /// Post: `Ok(None)` iff this is a miss-only response.
-    /// Post: `Ok(Some(_))` iff this response carries exactly one entry whose DID
-    /// equals [`Self::resource`].
-    /// Error: more than one entry violates the `SearchEntry -> FoundEntry`
-    /// single-resource response model.
+    /// Post: `Ok(Some(_))` iff this response carries an entry whose DID equals [`Self::resource`].
     pub(crate) fn single_entry(&self) -> Result<Option<&Entry>> {
-        match self.data.as_slice() {
-            [] => Ok(None),
-            [entry] if entry.did == self.resource => Ok(Some(entry)),
-            [_] => Err(Error::InvalidMessage(
+        match &self.data {
+            None => Ok(None),
+            Some(entry) if entry.did == self.resource => Ok(Some(entry)),
+            Some(_) => Err(Error::InvalidMessage(
                 "FoundEntry entry DID does not match searched resource".to_string(),
-            )),
-            _ => Err(Error::InvalidMessage(
-                "FoundEntry carries more than one entry".to_string(),
             )),
         }
     }
@@ -585,14 +456,6 @@ impl AppMessage {
     }
 }
 
-/// MessageType enum Report contain FindSuccessorSend.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[non_exhaustive]
-pub enum FindSuccessorThen {
-    /// Just Report
-    Report(FindSuccessorReportHandler),
-}
-
 /// MessageType enum handle when meet the last node.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[non_exhaustive]
@@ -619,58 +482,56 @@ pub enum FindSuccessorReportHandler {
 macro_rules! with_message_variants {
     ($macro:ident) => {
         $macro! {
-            /// Remote message of try connecting a node.
-            0 => ConnectNodeSend(ConnectNodeSend): DhtControl, NoStorageRoute,
-            /// Response of ConnectNodeSend.
-            1 => ConnectNodeReport(ConnectNodeReport): DhtControl, NoStorageRoute,
+            /// Connect signaling step (initiator offer/continuation or responder answer/continuation).
+            0 => Connect(ConnectNode): DhtControl, NoStorageRoute,
             /// Remote message of find successor.
-            2 => FindSuccessorSend(FindSuccessorSend): DhtControl, NoStorageRoute,
+            1 => FindSuccessorSend(FindSuccessorSend): DhtControl, NoStorageRoute,
             /// Response of FindSuccessorSend.
-            3 => FindSuccessorReport(FindSuccessorReport): DhtControl, NoStorageRoute,
+            2 => FindSuccessorReport(FindSuccessorReport): DhtControl, NoStorageRoute,
             /// Remote message of notify a predecessor.
-            4 => NotifyPredecessorSend(NotifyPredecessorSend): DhtControl, NoStorageRoute,
+            3 => NotifyPredecessorSend(NotifyPredecessorSend): DhtControl, NoStorageRoute,
             /// Remote message for searching an entry.
-            5 => SearchEntry(SearchEntry): Storage, NoStorageRoute,
-            /// Response when entries are found.
-            6 => FoundEntry(FoundEntry): Storage, NoStorageRoute,
+            4 => SearchEntry(SearchEntry): Storage, NoStorageRoute,
+            /// Response when an entry (or miss evidence) is reported.
+            5 => FoundEntry(FoundEntry): Storage, NoStorageRoute,
             /// Remote message for entry operations.
-            7 => OperateEntry(PlacedEntryOperation): Storage, NoStorageRoute,
+            6 => OperateEntry(PlacedEntryOperation): Storage, NoStorageRoute,
             /// Remote message for entry syncing.
-            8 => SyncEntriesWithSuccessor(SyncEntriesWithSuccessor): Storage, StorageRoute,
+            7 => SyncEntriesWithSuccessor(SyncEntriesWithSuccessor): Storage, StorageRoute,
             /// Response after synced entries are durably persisted.
-            9 => SyncEntriesWithSuccessorReport(SyncEntriesWithSuccessorReport): Storage, NoStorageRoute,
+            8 => SyncEntriesWithSuccessorReport(SyncEntriesWithSuccessorReport): Storage, NoStorageRoute,
             /// Application-plane message tagged by protocol discriminator.
-            10 => App(AppMessage): Application, NoStorageRoute,
+            9 => App(AppMessage): Application, NoStorageRoute,
             /// Remote message of query topological info of a node.
-            11 => QueryForTopoInfoSend(QueryForTopoInfoSend): DhtControl, NoStorageRoute,
+            10 => QueryForTopoInfoSend(QueryForTopoInfoSend): DhtControl, NoStorageRoute,
             /// Response of QueryForTopoInfoSend.
-            12 => QueryForTopoInfoReport(QueryForTopoInfoReport): DhtControl, NoStorageRoute,
+            11 => QueryForTopoInfoReport(QueryForTopoInfoReport): DhtControl, NoStorageRoute,
             /// A node passing the previous relay holder it knows to its successor head.
-            13 => AnnounceRelayHolder(AnnounceRelayHolder): Storage, NoStorageRoute,
+            12 => AnnounceRelayHolder(AnnounceRelayHolder): Storage, NoStorageRoute,
             /// A recipient fetching its relay inbox from its holder.
-            14 => FetchRelayInbox(FetchRelayInbox): Storage, NoStorageRoute,
+            13 => FetchRelayInbox(FetchRelayInbox): Storage, NoStorageRoute,
             /// The holder's answer to FetchRelayInbox.
-            15 => RelayInboxReport(RelayInboxReport): Storage, NoStorageRoute,
+            14 => RelayInboxReport(RelayInboxReport): Storage, NoStorageRoute,
             /// A relay hold refused by its target, reported to its writer.
-            16 => RelayCarrierRefused(RelayCarrierRefused): Storage, NoStorageRoute,
+            15 => RelayCarrierRefused(RelayCarrierRefused): Storage, NoStorageRoute,
             /// A relay hold taken by its holder, acknowledged to its writer.
-            17 => RelayCarrierHeld(RelayCarrierHeld): Storage, NoStorageRoute,
+            16 => RelayCarrierHeld(RelayCarrierHeld): Storage, NoStorageRoute,
             /// A keeper asking a relay key's owner for its holder.
-            18 => FindRelayHolder(FindRelayHolder): Storage, NoStorageRoute,
+            17 => FindRelayHolder(FindRelayHolder): Storage, NoStorageRoute,
             /// The owner's answer to FindRelayHolder.
-            19 => RelayHolderFound(RelayHolderFound): Storage, NoStorageRoute,
+            18 => RelayHolderFound(RelayHolderFound): Storage, NoStorageRoute,
             /// A holder forwarding a hold it took to another member of the hold's key.
-            20 => ReplicateRelayHold(ReplicateRelayHold): Storage, NoStorageRoute,
+            19 => ReplicateRelayHold(ReplicateRelayHold): Storage, NoStorageRoute,
             /// A node's declaration of relay custody once it changes after the handshake.
-            21 => DeclareRelayCustody(DeclareRelayCustody): Storage, NoStorageRoute,
+            20 => DeclareRelayCustody(DeclareRelayCustody): Storage, NoStorageRoute,
             /// A member's coalesced repair offer to one chain neighbour.
-            22 => RelayCarrierDigests(RelayCarrierDigests): Storage, NoStorageRoute,
+            21 => RelayCarrierDigests(RelayCarrierDigests): Storage, NoStorageRoute,
             /// A chain neighbour asking for the carriers it lacks.
-            23 => RelayCarriersWanted(RelayCarriersWanted): Storage, NoStorageRoute,
+            22 => RelayCarriersWanted(RelayCarriersWanted): Storage, NoStorageRoute,
             /// The owner's report of a reported entry operation, to its origin (#866).
-            24 => EntryStoreReport(EntryStoreReport): Storage, NoStorageRoute,
+            23 => EntryStoreReport(EntryStoreReport): Storage, NoStorageRoute,
             /// A leaving node's best-effort departure announcement to its predecessor and successor head (#1057).
-            25 => Leave(Leave): DhtControl, NoStorageRoute,
+            24 => Leave(Leave): DhtControl, NoStorageRoute,
         }
     };
 }
@@ -750,7 +611,7 @@ macro_rules! define_message_model {
             /// Whether this is connect signaling, the one family whose carrier records its
             /// path (#947): the offer, and the answer or counter-offer that retraces it.
             pub(crate) const fn carries_signaling_path(self) -> bool {
-                matches!(self, Self::ConnectNodeSend | Self::ConnectNodeReport)
+                matches!(self, Self::Connect)
             }
 
             /// Whether a hop along the route may re-aim the relay carrier with

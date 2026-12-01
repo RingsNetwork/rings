@@ -839,6 +839,7 @@ async fn test_topology_report_serializes_with_generation_retirement() -> Result<
         successors: vec![peer],
         predecessor: Some(peer),
         predecessors: vec![peer],
+        relay_custody: crate::dht::RelayCustody::Holds,
     };
     let (hold_lifecycle, lifecycle_gate) = lifecycle_test_gate();
     let stabilization_transport = Arc::clone(&transport);
@@ -910,6 +911,7 @@ async fn test_empty_confirmed_stabilization_report_commits_notify_and_records_br
         successors: vec![unreachable_succ],
         predecessor: Some(unreachable_pred),
         predecessors: vec![unreachable_pred],
+        relay_custody: crate::dht::RelayCustody::Holds,
     };
 
     let committed = transport.stabilize_routable_topology(reporter, request_id, &reported)?;

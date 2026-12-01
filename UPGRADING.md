@@ -5,22 +5,22 @@ from `0.39.x` / `0.40.x` or `1.0.0-pre.*` builds.
 
 ## 1.0 Frozen Contracts
 
-- **Wire framing (`WIRE_VERSION = 6`).** Every frame and handshake payload opens with the fixed
+- **Wire framing (`WIRE_VERSION = 7`).** Every frame and handshake payload opens with the fixed
   header `"RINGS\0" ‖ wire_version` (`u16` big-endian). Nodes accept only their own `WIRE_VERSION`
-  (`6` across the `1.0.x` line) and refuse any other version before body decode with
+  (`7` across the `1.0.x` line) and refuse any other version before body decode with
   `Error::IncompatibleWireVersion` (JSON-RPC error `210`). There is no multi-version negotiation:
   any future wire-version bump is a coordinated cutover, and `1.0.x` patch/minor releases preserve
-  `WIRE_VERSION = 6`. Binary `postcard` serialization of `Did` (`[u8; 20]`) and `PublicKey<SIZE>`
-  (`[u8; SIZE]`), compact `WireHopVerification` / `WireRelay` elision in `WirePayload` (eliding
-  duplicate delegation/timestamps on initial/1-hop frames and redundant `destination`/`next_hop`
-  DIDs), and generalized multi-step binary handshake frames (`ConnectNodeSend` /
-  `ConnectNodeReport` carrying `(step_index, final_step, session_id, Bytes)`) are cut over without
-  legacy disk-format or text-SDP shims: under the `RecordAuthority` decode law, non-authoritative
-  local stores (`Disposable`, `DurableCache`, and `Retained`, including `dht-removals` and
-  `relay-inbox`) intentionally retire undecodable records from pre-`WIRE_VERSION = 6` schemas on
-  read. This wire format also carries the world-facing onion service symbol `udp` and its
-  length-prefixed session codec (`OnionUdpClientFrame` / `OnionUdpServerFrame`), so `udp` exit
-  registrations and `onion::udp` sessions interoperate only between matching `WIRE_VERSION = 6` nodes.
+  `WIRE_VERSION = 7`. Binary `postcard` serialization of `Did` (`[u8; 20]`) and `PublicKey<SIZE>`
+  (`[u8; SIZE]`), compact `PacketRoute` / `PacketSlots` elision in `WirePayload` (eliding duplicate
+  delegation/timestamps on initial/1-hop frames and redundant `destination`/`next_hop` DIDs), and
+  generalized multi-step binary handshake frames (`Message::Connect(ConnectNode)` carrying
+  `(ConnectStep, Bytes)`) are cut over without legacy disk-format or text-SDP shims: under the
+  `RecordAuthority` decode law, non-authoritative local stores (`Disposable`, `DurableCache`, and
+  `Retained`, including `dht-removals` and `relay-inbox`) intentionally retire undecodable records
+  from pre-`WIRE_VERSION = 7` schemas on read. This wire format also carries the world-facing onion
+  service symbol `udp` and its length-prefixed session codec (`OnionUdpClientFrame` /
+  `OnionUdpServerFrame`), so `udp` exit registrations and `onion::udp` sessions interoperate only
+  between matching `WIRE_VERSION = 7` nodes.
 - **Delegation verification and key binding.**
   - `DelegateeKey` deserialization and `FromStr` verify that `delegatee_secret_key` derives
     `delegation.delegatee_did()` and that the delegator signature over `delegation` is valid.

@@ -65,7 +65,8 @@ use crate::ecc::PublicKey;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::ConnectNodeSend;
+use crate::message::ConnectNode;
+use crate::message::ContinuationStep;
 use crate::message::DhtProtocolMode;
 use crate::message::DomainTag;
 use crate::message::Encoder;
@@ -85,7 +86,7 @@ use crate::simulation::SimulationRuntimeGuard;
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
     7,
-    "4ceabeb3176cb26349897d766c7007a3daef502c40a876f2498bf520f3a91229",
+    "da29d4351370ab34c63ca047ef70156049a65945ad6ff7db728911cbae191420",
 );
 
 /// The overlay every golden is signed in.
@@ -151,14 +152,11 @@ fn message_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
 
 /// A connect offer with no signaling.
 fn connect_offer() -> Message {
-    Message::ConnectNodeSend(ConnectNodeSend {
-        step_index: 0,
-        final_step: false,
-        session_id: None,
-        handshake: bytes::Bytes::from_static(b"v=0"),
-        dht_protocol_mode: DhtProtocolMode::new(1, 1, 1),
-        relay_custody: crate::dht::RelayCustody::Holds,
-    })
+    Message::Connect(ConnectNode::initial_offer(
+        bytes::Bytes::from_static(b"v=0"),
+        DhtProtocolMode::new(1, 1, 1),
+        crate::dht::RelayCustody::Holds,
+    ))
 }
 
 /// The signaling path, recorded outbound through two hops and retraced on the reply, plus a
@@ -316,6 +314,9 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
     tracer
         .trace_value(&mut samples, &version)
         .map_err(reflect)?;
+    tracer
+        .trace_value(&mut samples, &ContinuationStep::new(1, false, [0; 16])?)
+        .map_err(reflect)?;
     // An account's keys differ in width, so no one invented string reads as all of them: the
     // delegation that holds the account is replayed from a sample, and the account is traced
     // from one value per variant, checked against the variants serde declares.
@@ -354,8 +355,8 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
         super::PacketRoute<'_>,
         crate::dht::entry::EntryKind,
         crate::dht::entry::EntryOperation,
+        crate::message::ConnectStep,
         crate::message::FindSuccessorReportHandler,
-        crate::message::FindSuccessorThen,
         crate::message::QueryFor,
         crate::dht::RelayCustody,
         SignalingPath,

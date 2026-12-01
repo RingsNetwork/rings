@@ -40,8 +40,8 @@ use crate::dht::Did;
 use crate::error::DetachedWork;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::ConnectNodeReport;
-use crate::message::ConnectNodeSend;
+use crate::message::ConnectNode;
+use crate::message::ConnectStep;
 use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::message::MessageRelay;
@@ -203,7 +203,7 @@ impl SwarmTransport {
     pub(in crate::swarm) async fn send_connection_offer<S>(
         &self,
         attempt: PendingConnectionAttempt,
-        offer: ConnectNodeSend,
+        offer: ConnectNode,
         sender: &S,
     ) -> Result<uuid::Uuid>
     where
@@ -218,7 +218,7 @@ impl SwarmTransport {
             handshake_bytes = offer.handshake.len(),
             "connection offer send start"
         );
-        // Exclude `peer` itself when choosing the overlay hop for an initial `ConnectNodeSend`:
+        // Exclude `peer` itself when choosing the overlay hop for an initial `Message::Connect`:
         // if an optimistic 1-step (`SendFinal`) backend reported channel readiness before
         // returning step 0, `attempt` may already appear in `sender.is_connected(peer)` even
         // though the remote peer has not yet received step 0 or allocated its connection.
@@ -244,7 +244,7 @@ impl SwarmTransport {
         };
         let mut payload = match sender
             .originate_through(
-                Message::ConnectNodeSend(offer.clone()),
+                Message::Connect(offer.clone()),
                 hop,
                 peer,
                 origination.reply_via,
@@ -305,7 +305,7 @@ impl SwarmTransport {
         }
     }
 
-    /// Reply, from the protocol context, to a `ConnectNodeSend` carried by `request`:
+    /// Reply, from the protocol context, to an initiator `ConnectNode` carried by `request`:
     /// - for `step_index == 0`: answer it (or complete 1-step without reply), or send back this
     ///   node's prevailing offer, retracing the request's path;
     /// - for even `step_index >= 2`: route the continuation step to the matching `Answering`
@@ -314,21 +314,22 @@ impl SwarmTransport {
         self: &Arc<Self>,
         callback: SwarmTransportCallback,
         request: &MessagePayload,
-        offer: &ConnectNodeSend,
+        offer: &ConnectNode,
     ) -> Result<()> {
         let peer = request.transaction.origin();
-        if offer.step_index > 0 {
+        if !offer.step.is_initial_offer() {
+            let step_index = offer.step.step_index();
             let Some(super::ClaimedContinuation {
                 attempt,
                 connection: maybe_conn,
-                session_id: sid,
+                ..
             }) = self.claim_continuation_step(peer, offer)?
             else {
                 tracing::debug!(
                     target: "rings_core::swarm::transport::handshake",
                     local = %self.dht.did,
                     peer = %peer,
-                    step_index = offer.step_index,
+                    step_index = step_index,
                     "CONNECT_NODE continuation for no matching answering generation dropped"
                 );
                 return Ok(());
@@ -338,14 +339,12 @@ impl SwarmTransport {
                     .await;
                 return Ok(());
             };
-            if let Err(err) =
-                self.validate_inbound_handshake_step(offer.step_index, &offer.handshake)
-            {
+            if let Err(err) = self.validate_inbound_handshake_step(step_index, &offer.handshake) {
                 return Err(self
                     .classify_step_failure(attempt, err, "validating continuation offer")
                     .await?);
             }
-            let maybe_carrier = if offer.final_step {
+            let maybe_carrier = if offer.step.is_final() {
                 None
             } else {
                 match self.signaling_reply_carrier(request) {
@@ -366,24 +365,16 @@ impl SwarmTransport {
                     .classify_step_failure(attempt, err, "recording continuation relay custody")
                     .await?);
             }
-            let (transport, request, step_index, final_step, handshake) = (
+            let (transport, request, offer_step, handshake) = (
                 Arc::clone(self),
                 request.clone(),
-                offer.step_index,
-                offer.final_step,
+                offer.step,
                 offer.handshake.clone(),
             );
             return self
                 .negotiate_detached(attempt, "continuation", async move {
                     match transport
-                        .advance_responder_step(
-                            attempt,
-                            &conn,
-                            step_index,
-                            final_step,
-                            Some(sid),
-                            handshake,
-                        )
+                        .advance_responder_step(attempt, &conn, offer_step, handshake)
                         .await?
                     {
                         ResponderStepOutcome::Completed => Ok(()),
@@ -401,7 +392,7 @@ impl SwarmTransport {
                 .await;
         }
 
-        let maybe_carrier = if offer.final_step {
+        let maybe_carrier = if offer.step.is_final() {
             // Even for a 1-step offer, if a crossing local offer prevails we may still send a
             // counter-offer back along the recorded path, so validate the return carrier when the
             // request carries a non-empty return hop or resolve lazily on reply.
@@ -419,25 +410,19 @@ impl SwarmTransport {
                     None => self.signaling_reply_carrier(request)?,
                 };
                 self.protocol_egress()
-                    .send_reply(request, carrier, tx_id, Message::ConnectNodeSend(offer))
+                    .send_reply(request, carrier, tx_id, Message::Connect(offer))
                     .await
             }
             OfferReply::Answer((pending, offer_bytes)) => {
                 let attempt = pending.attempt();
-                let (transport, request, final_step, session_id) = (
-                    Arc::clone(self),
-                    request.clone(),
-                    offer.final_step,
-                    offer.session_id,
-                );
+                let (transport, request, offer_step) =
+                    (Arc::clone(self), request.clone(), offer.step);
                 self.negotiate_detached(attempt, "answer", async move {
                     match transport
                         .advance_responder_step(
                             attempt,
                             pending.connection(),
-                            0,
-                            final_step,
-                            session_id,
+                            offer_step,
                             offer_bytes,
                         )
                         .await?
@@ -466,10 +451,10 @@ impl SwarmTransport {
         attempt: PendingConnectionAttempt,
         request: &MessagePayload,
         carrier: MessageRelay,
-        report: ConnectNodeReport,
+        report: ConnectNode,
     ) -> Result<()> {
         let tx_id = request.transaction.tx_id;
-        let reply = Message::ConnectNodeReport(report);
+        let reply = Message::Connect(report);
         self.settle_handshake_step(
             attempt,
             "sending connection answer",
@@ -479,13 +464,13 @@ impl SwarmTransport {
         .await
     }
 
-    /// Handle an inbound `ConnectNodeReport` (`request`) over the DHT, completing a final answer
-    /// inline or detaching an initiator continuation step (`>= 3`-step handshake) along the
+    /// Handle an inbound responder `ConnectNode` (`request`) over the DHT, completing a final
+    /// answer inline or detaching an initiator continuation step (`>= 3`-step handshake) along the
     /// retraced signaling path.
     pub(crate) async fn handle_signaled_report(
         self: &Arc<Self>,
         request: &MessagePayload,
-        answer: &ConnectNodeReport,
+        answer: &ConnectNode,
     ) -> Result<bool> {
         let peer = request.transaction.origin();
         let tx_id = request.transaction.tx_id;
@@ -495,37 +480,31 @@ impl SwarmTransport {
         let Some((attempt, sent_step, sent_sid)) = bound else {
             return Ok(false);
         };
-        if answer.step_index != sent_step.saturating_add(1)
-            || sent_sid.is_some_and(|sid| answer.session_id != Some(sid))
+        let step_index = answer.step.step_index();
+        if step_index != sent_step.saturating_add(1)
+            || sent_sid.is_some_and(|sid| answer.step.session_id() != Some(sid))
         {
             return Ok(false);
         }
-        if answer.final_step {
+        let ConnectStep::Continuation(cont) = answer.step else {
+            return self
+                .accept_remote_connection(peer, answer, Some(attempt), Some(tx_id))
+                .await
+                .map(|_| true);
+        };
+        if cont.is_final() {
             return self
                 .accept_remote_connection(peer, answer, Some(attempt), Some(tx_id))
                 .await
                 .map(|_| true);
         }
 
-        if !self.accepts_connection_answer(answer) {
+        if !self.accepts_connection_node(answer) {
             return Err(Error::InvalidMessage(
                 "connection answer DHT protocol mismatch".to_string(),
             ));
         }
-        let Some(sid) = answer.session_id else {
-            return Err(Error::InvalidMessage(
-                "non-final ConnectNodeReport missing session_id".to_string(),
-            ));
-        };
-        if answer.step_index.saturating_add(1)
-            >= rings_transport::core::transport::MAX_HANDSHAKE_STEPS
-        {
-            return Err(Error::InvalidMessage(format!(
-                "handshake step {} exceeds MAX_HANDSHAKE_STEPS ({})",
-                answer.step_index.saturating_add(1),
-                rings_transport::core::transport::MAX_HANDSHAKE_STEPS
-            )));
-        }
+        let sid = cont.session_id();
 
         // Atomically transition `Sent -> ClaimedReply` under the lifecycle lock before detaching
         // so duplicate step-1 reports under the same `tx_id` cannot both invoke `handshake_step`.
@@ -533,7 +512,7 @@ impl SwarmTransport {
             if !self.peer_lifecycles()?.claim_offer_reply(
                 attempt,
                 Some(tx_id),
-                answer.step_index,
+                step_index,
                 false,
                 Some(sid),
             ) {
@@ -552,8 +531,7 @@ impl SwarmTransport {
             .await;
             return Ok(false);
         };
-        if let Err(err) = self.validate_inbound_handshake_step(answer.step_index, &answer.handshake)
-        {
+        if let Err(err) = self.validate_inbound_handshake_step(step_index, &answer.handshake) {
             return Err(self
                 .classify_step_failure(attempt, err, "validating continuation answer")
                 .await?);
@@ -596,7 +574,7 @@ impl SwarmTransport {
                                 &request,
                                 carrier,
                                 next_tx_id,
-                                Message::ConnectNodeSend(next_offer),
+                                Message::Connect(next_offer),
                             ),
                         )
                         .await
@@ -614,7 +592,7 @@ impl SwarmTransport {
         &self,
         peer: Did,
         tx_id: uuid::Uuid,
-        answer: &ConnectNodeReport,
+        answer: &ConnectNode,
     ) -> Result<bool> {
         let bound = self.with_connection_lifecycle(|| {
             Ok(self.peer_lifecycles()?.offer_sent_under(peer, tx_id))
@@ -622,8 +600,8 @@ impl SwarmTransport {
         let Some((attempt, sent_step, sent_sid)) = bound else {
             return Ok(false);
         };
-        if answer.step_index != sent_step.saturating_add(1)
-            || sent_sid.is_some_and(|sid| answer.session_id != Some(sid))
+        if answer.step.step_index() != sent_step.saturating_add(1)
+            || sent_sid.is_some_and(|sid| answer.step.session_id() != Some(sid))
         {
             return Ok(false);
         }

@@ -166,7 +166,7 @@ async fn test_found_entry_read_repair_backpressure_is_deferred() -> Result<()> {
     };
     let context = MessagePayload::new_send(
         Message::FoundEntry(FoundEntry {
-            data: vec![entry.clone()],
+            data: Some(entry.clone()),
             misses: vec![],
             resource: entry.did,
             redundancy: 2,
@@ -180,7 +180,7 @@ async fn test_found_entry_read_repair_backpressure_is_deferred() -> Result<()> {
 
     handler
         .handle(&HandlerContext::unbound_for_test(&context), &FoundEntry {
-            data: vec![],
+            data: None,
             misses: vec![PlacementMiss::new(remote_placement, node2.did())],
             resource: entry.did,
             redundancy: 2,
@@ -190,7 +190,7 @@ async fn test_found_entry_read_repair_backpressure_is_deferred() -> Result<()> {
     let _pending_send = PendingSendGuard::new();
     handler
         .handle(&HandlerContext::unbound_for_test(&context), &FoundEntry {
-            data: vec![entry.clone()],
+            data: Some(entry.clone()),
             misses: vec![],
             resource: entry.did,
             redundancy: 2,
@@ -378,7 +378,7 @@ async fn test_found_entry_repairs_buffered_misses_only() -> Result<()> {
     let context_session = DelegateeKey::new_with_seckey(&context_key)?;
     let context = MessagePayload::new_send(
         Message::FoundEntry(FoundEntry {
-            data: vec![],
+            data: None,
             misses: vec![PlacementMiss::new(placement_key, node.did())],
             resource: entry.did,
             redundancy: 2,
@@ -391,7 +391,7 @@ async fn test_found_entry_repairs_buffered_misses_only() -> Result<()> {
 
     handler
         .handle(&HandlerContext::unbound_for_test(&context), &FoundEntry {
-            data: vec![],
+            data: None,
             misses: vec![PlacementMiss::new(placement_key, node.did())],
             resource: entry.did,
             redundancy: 2,
@@ -399,7 +399,7 @@ async fn test_found_entry_repairs_buffered_misses_only() -> Result<()> {
         .await?;
     handler
         .handle(&HandlerContext::unbound_for_test(&context), &FoundEntry {
-            data: vec![entry.clone()],
+            data: Some(entry.clone()),
             misses: vec![],
             resource: entry.did,
             redundancy: 2,
@@ -443,7 +443,7 @@ async fn test_found_empty_reply_repairs_misses_from_a_held_carrier_past_its_boun
         .nth(1)
         .ok_or_else(|| Error::InvalidMessage("expected repair placement".to_string()))?;
     let found_empty = FoundEntry {
-        data: vec![],
+        data: None,
         misses: vec![PlacementMiss::new(placement_key, node.did())],
         resource,
         redundancy: 2,
@@ -475,41 +475,20 @@ async fn test_found_empty_reply_repairs_misses_from_a_held_carrier_past_its_boun
     Ok(())
 }
 
-#[tokio::test]
-async fn test_found_entry_rejects_multiple_entries() -> Result<()> {
-    let node = prepare_node(SecretKey::random()).await;
-    let handler = MessageHandler::new(node.swarm.transport.clone());
+#[test]
+fn test_found_entry_option_layout_rejects_trailing_extra_entry_bytes() -> Result<()> {
     let resource = Did::from(10u32);
     let first = live_entry(resource, vec![Bytes::from("first")], EntryKind::Data);
     let second = live_entry(resource, vec![Bytes::from("second")], EntryKind::Data);
-    let context_key = SecretKey::random();
-    let context_session = DelegateeKey::new_with_seckey(&context_key)?;
-    let context = MessagePayload::new_send(
-        Message::FoundEntry(FoundEntry {
-            data: vec![first.clone(), second.clone()],
-            misses: vec![],
-            resource,
-            redundancy: 2,
-        }),
-        MessageSigner::new(&context_session, TEST_NETWORK_ID),
-        node.did(),
-        node.did(),
-    )?;
-
-    let result = handler
-        .handle(&HandlerContext::unbound_for_test(&context), &FoundEntry {
-            data: vec![first, second],
-            misses: vec![],
-            resource,
-            redundancy: 2,
-        })
-        .await;
-
-    assert!(
-        matches!(result, Err(Error::InvalidMessage(message)) if message.contains("more than one"))
-    );
-    assert_eq!(node.swarm.storage_check_cache(resource).await, None);
-    assert_eq!(node.swarm.transport.storage_lookup_observation_count()?, 0);
+    let valid = FoundEntry {
+        data: Some(first),
+        misses: vec![],
+        resource,
+        redundancy: 2,
+    };
+    let mut bytes = rings_codec::serialize(&valid).map_err(Error::CodecSerialize)?;
+    bytes.extend_from_slice(&rings_codec::serialize(&second).map_err(Error::CodecSerialize)?);
+    assert!(rings_codec::deserialize::<FoundEntry>(&bytes).is_err());
     Ok(())
 }
 
@@ -527,7 +506,7 @@ async fn test_found_entry_rejects_redundancy_outside_local_protocol_mode() -> Re
     let context_session = DelegateeKey::new_with_seckey(&context_key)?;
     let context = MessagePayload::new_send(
         Message::FoundEntry(FoundEntry {
-            data: vec![entry.clone()],
+            data: Some(entry.clone()),
             misses: vec![],
             resource,
             redundancy: 3,
@@ -540,7 +519,7 @@ async fn test_found_entry_rejects_redundancy_outside_local_protocol_mode() -> Re
 
     let result = handler
         .handle(&HandlerContext::unbound_for_test(&context), &FoundEntry {
-            data: vec![entry],
+            data: Some(entry),
             misses: vec![],
             resource,
             redundancy: 3,
@@ -568,7 +547,7 @@ async fn test_found_entry_rejects_response_without_active_lookup() -> Result<()>
     let context_session = DelegateeKey::new_with_seckey(&context_key)?;
     let context = MessagePayload::new_send(
         Message::FoundEntry(FoundEntry {
-            data: vec![entry.clone()],
+            data: Some(entry.clone()),
             misses: vec![],
             resource,
             redundancy: 2,
@@ -580,7 +559,7 @@ async fn test_found_entry_rejects_response_without_active_lookup() -> Result<()>
 
     let result = handler
         .handle(&HandlerContext::unbound_for_test(&context), &FoundEntry {
-            data: vec![entry],
+            data: Some(entry),
             misses: vec![],
             resource,
             redundancy: 2,
@@ -609,7 +588,7 @@ async fn test_found_entry_rejects_resource_mismatch_without_cache_write() -> Res
     let context_session = DelegateeKey::new_with_seckey(&context_key)?;
     let context = MessagePayload::new_send(
         Message::FoundEntry(FoundEntry {
-            data: vec![entry.clone()],
+            data: Some(entry.clone()),
             misses: vec![],
             resource,
             redundancy: 2,
@@ -622,7 +601,7 @@ async fn test_found_entry_rejects_resource_mismatch_without_cache_write() -> Res
 
     let result = handler
         .handle(&HandlerContext::unbound_for_test(&context), &FoundEntry {
-            data: vec![entry.clone()],
+            data: Some(entry.clone()),
             misses: vec![],
             resource,
             redundancy: 2,
@@ -690,7 +669,7 @@ async fn test_storage_fetch_answers_are_stamped_after_every_earlier_mark() -> Re
         vec![Bytes::from("answer")],
         EntryKind::Data,
     );
-    let reply = |data: Vec<Entry>| FoundEntry {
+    let reply = |data: Option<Entry>| FoundEntry {
         data,
         misses: vec![],
         resource: entry.did,
@@ -698,7 +677,7 @@ async fn test_storage_fetch_answers_are_stamped_after_every_earlier_mark() -> Re
     };
     let context_session = DelegateeKey::new_with_seckey(&SecretKey::random())?;
     let context = MessagePayload::new_send(
-        Message::FoundEntry(reply(vec![])),
+        Message::FoundEntry(reply(None)),
         MessageSigner::new(&context_session, TEST_NETWORK_ID),
         node.did(),
         node.did(),
@@ -711,7 +690,7 @@ async fn test_storage_fetch_answers_are_stamped_after_every_earlier_mark() -> Re
         .start_storage_lookup(entry.did, redundancy)?;
     assert!(!answered_since(first)?);
     handler
-        .handle(&HandlerContext::unbound_for_test(&context), &reply(vec![]))
+        .handle(&HandlerContext::unbound_for_test(&context), &reply(None))
         .await?;
     assert!(
         !answered_since(first)?,
@@ -720,7 +699,7 @@ async fn test_storage_fetch_answers_are_stamped_after_every_earlier_mark() -> Re
     handler
         .handle(
             &HandlerContext::unbound_for_test(&context),
-            &reply(vec![entry.clone()]),
+            &reply(Some(entry.clone())),
         )
         .await?;
     assert!(answered_since(first)?);
@@ -749,7 +728,7 @@ async fn test_storage_fetch_answers_are_stamped_after_every_earlier_mark() -> Re
     handler
         .handle(
             &HandlerContext::unbound_for_test(&context),
-            &reply(vec![entry.clone()]),
+            &reply(Some(entry.clone())),
         )
         .await?;
     assert!(answered_since(second)?);
@@ -777,7 +756,7 @@ async fn test_a_reply_past_its_bound_is_no_answer_and_a_later_live_placement_is(
         version: EntryVersion::new(now_ms - 1_000, Did::from(1u32), Did::from(2u32)),
         index: 0,
     })];
-    let reply = |data: Vec<Entry>| FoundEntry {
+    let reply = |data: Option<Entry>| FoundEntry {
         data,
         misses: vec![],
         resource: live.did,
@@ -785,7 +764,7 @@ async fn test_a_reply_past_its_bound_is_no_answer_and_a_later_live_placement_is(
     };
     let context_session = DelegateeKey::new_with_seckey(&SecretKey::random())?;
     let context = MessagePayload::new_send(
-        Message::FoundEntry(reply(vec![])),
+        Message::FoundEntry(reply(None)),
         MessageSigner::new(&context_session, TEST_NETWORK_ID),
         node.did(),
         node.did(),
@@ -798,7 +777,7 @@ async fn test_a_reply_past_its_bound_is_no_answer_and_a_later_live_placement_is(
     handler
         .handle(
             &HandlerContext::unbound_for_test(&context),
-            &reply(vec![past_bound]),
+            &reply(Some(past_bound)),
         )
         .await?;
     assert!(!node.swarm.storage_fetch_answered_since(live.did, mark)?);
@@ -807,7 +786,7 @@ async fn test_a_reply_past_its_bound_is_no_answer_and_a_later_live_placement_is(
     handler
         .handle(
             &HandlerContext::unbound_for_test(&context),
-            &reply(vec![live.clone()]),
+            &reply(Some(live.clone())),
         )
         .await?;
     assert!(node.swarm.storage_fetch_answered_since(live.did, mark)?);
@@ -834,7 +813,7 @@ async fn test_expired_storage_response_does_not_update_cache_or_repair() -> Resu
     let context_session = DelegateeKey::new_with_seckey(&context_key)?;
     let context = MessagePayload::new_send(
         Message::FoundEntry(FoundEntry {
-            data: vec![],
+            data: None,
             misses: vec![PlacementMiss::new(placement_key, node.did())],
             resource: entry.did,
             redundancy: 2,
@@ -847,7 +826,7 @@ async fn test_expired_storage_response_does_not_update_cache_or_repair() -> Resu
 
     handler
         .handle(&HandlerContext::unbound_for_test(&context), &FoundEntry {
-            data: vec![],
+            data: None,
             misses: vec![PlacementMiss::new(placement_key, node.did())],
             resource: entry.did,
             redundancy: 2,
@@ -858,7 +837,7 @@ async fn test_expired_storage_response_does_not_update_cache_or_repair() -> Resu
         .expire_storage_lookup_observation(entry.did, 2)?;
     let result = handler
         .handle(&HandlerContext::unbound_for_test(&context), &FoundEntry {
-            data: vec![entry.clone()],
+            data: Some(entry.clone()),
             misses: vec![],
             resource: entry.did,
             redundancy: 2,
@@ -901,7 +880,7 @@ async fn test_found_entry_replies_join_in_the_cache() -> Result<()> {
         node.swarm.transport.start_storage_lookup(resource, 2)?;
         for reply in replies {
             let found = FoundEntry {
-                data: vec![reply.clone()],
+                data: Some(reply.clone()),
                 misses: vec![],
                 resource,
                 redundancy: 2,
@@ -988,7 +967,7 @@ async fn test_local_hit_with_remote_fetch_waits_for_remote_reply_and_joins_cache
             && matches!(
                 payload.transaction.data()?,
                 Message::FoundEntry(found)
-                    if found.resource == resource && found.data.is_empty() && !found.misses.is_empty()
+                    if found.resource == resource && found.data.is_none() && !found.misses.is_empty()
             ))
     })
     .await?;
@@ -1017,7 +996,7 @@ async fn test_local_hit_with_remote_fetch_waits_for_remote_reply_and_joins_cache
     // lookup answered.
     let handler = MessageHandler::new(reader.swarm.transport.clone());
     let found_remote = FoundEntry {
-        data: vec![remote_delta],
+        data: Some(remote_delta),
         misses: vec![],
         resource,
         redundancy: 2,

@@ -107,8 +107,7 @@ impl ApplicationData {
     pub(crate) fn project(message: Message) -> Option<Self> {
         match message {
             Message::App(message) => Some(Self::App(message)),
-            Message::ConnectNodeSend(_)
-            | Message::ConnectNodeReport(_)
+            Message::Connect(_)
             | Message::FindSuccessorSend(_)
             | Message::FindSuccessorReport(_)
             | Message::NotifyPredecessorSend(_)
@@ -272,7 +271,6 @@ mod tests {
     use crate::ecc::SecretKey;
     use crate::message::FindSuccessorReportHandler;
     use crate::message::FindSuccessorSend;
-    use crate::message::FindSuccessorThen;
     use crate::message::Message;
     use crate::message::ProtocolId;
 
@@ -297,7 +295,7 @@ mod tests {
         let core = Message::FindSuccessorSend(FindSuccessorSend {
             did,
             strict: false,
-            then: FindSuccessorThen::Report(FindSuccessorReportHandler::None),
+            then: FindSuccessorReportHandler::None,
         });
         assert_eq!(ApplicationData::project(core), None);
     }

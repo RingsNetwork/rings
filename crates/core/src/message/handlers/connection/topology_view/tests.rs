@@ -26,6 +26,7 @@ fn test_topology_report_keeps_only_confirmed_peers() {
             successors: vec![active, pending_successor],
             predecessor: Some(pending_predecessor),
             predecessors: vec![pending_predecessor],
+            relay_custody: crate::dht::RelayCustody::Holds,
         },
         |peer| peer == active,
     );
@@ -53,6 +54,7 @@ fn test_stabilization_candidate_effects_are_deduplicated_and_capacity_bounded() 
             Did::from(4u32),
             Did::from(5u32),
         ],
+        relay_custody: crate::dht::RelayCustody::Holds,
     };
 
     let candidates = bounded_connection_candidates(
@@ -88,6 +90,7 @@ fn test_sync_candidate_effects_are_deduplicated_and_capacity_bounded() {
             Did::from(3u32),
             Did::from(4u32),
         ],
+        relay_custody: crate::dht::RelayCustody::Holds,
     };
 
     let candidates = bounded_connection_candidates(local, 3, report.successors.iter().copied());

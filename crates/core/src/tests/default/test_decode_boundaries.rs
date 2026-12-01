@@ -218,7 +218,7 @@ fn generated_payload(generator: &mut DecodeBoundaryGenerator) -> Option<MessageP
     let session = DelegateeKey::new_with_seckey(&generator.secret_key()).ok()?;
     let peer: Did = generator.secret_key().address().into();
     let message = match generator.usize(3) {
-        0 => Message::ConnectNodeSend(crate::message::ConnectNodeSend::initial_offer(
+        0 => Message::Connect(crate::message::ConnectNode::initial_offer(
             bytes::Bytes::from(generator.bytes(256)),
             crate::message::DhtProtocolMode::new(TEST_NETWORK_ID, 3, 4),
             crate::dht::RelayCustody::Holds,

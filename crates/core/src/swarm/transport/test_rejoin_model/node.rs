@@ -582,6 +582,7 @@ impl NodeState {
                         successors,
                         predecessor,
                         predecessors: predecessor.into_iter().collect(),
+                        relay_custody: crate::dht::RelayCustody::Holds,
                     };
                     effects = self.stabilize_reported_by(via.peer(), request_id, reported, overlay);
                 }

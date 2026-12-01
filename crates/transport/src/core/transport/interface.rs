@@ -63,13 +63,13 @@ pub const DEFAULT_MAX_HANDSHAKE_STEP_BYTES: usize = 4096;
 /// Maximum number of signaling steps permitted in a multi-step transport handshake (`8`).
 pub const MAX_HANDSHAKE_STEPS: u8 = 8;
 
-/// Smallest `max_message_size` a transport connection may expose (`6105` bytes, #1130 / #1291 / #1367).
+/// Smallest `max_message_size` a transport connection may expose (`6105` bytes, #1130 / #1291 / #1367 / #1372).
 ///
-/// Every connection must fit the widest unchunked DHT control frame (`ConnectNodeSend` or
-/// `ConnectNodeReport`) whole without chunk fragmentation:
-/// - Variant tag (`1`) + `step_index` (`1`) + `final_step` (`1`) + `session_id: Some([u8; 16])`
-///   (`17`) + `handshake` length varint (`2`) + `DEFAULT_MAX_HANDSHAKE_STEP_BYTES` (`4096`) +
-///   widest `DhtProtocolMode` (`11`) + `RelayCustody` (`1`) = `4130` message bytes;
+/// Every connection must fit the widest unchunked DHT control frame (`Message::Connect`) whole
+/// without chunk fragmentation:
+/// - Variant tag (`1`) + `ConnectStep::Continuation` (`1 + 1 + 1 + 16 = 19`) + `handshake` length
+///   varint (`2`) + `DEFAULT_MAX_HANDSHAKE_STEP_BYTES` (`4096`) + widest `DhtProtocolMode` (`11`)
+///   + `RelayCustody` (`1`) = `4130` message bytes;
 /// - Plus the widest `< 16 KiB` `MessagePayload` `LinkFrame` envelope (`1975` bytes, zero outer
 ///   transport wrapper overhead): `4130 + 1975 = 6105`, witnessed with equality in `rings_core` by
 ///   `test_min_max_message_size_fits_widest_control_payloads_whole`.
@@ -120,7 +120,7 @@ pub enum HandshakeStep {
 ///
 /// # Transport Capabilities & Credit Law
 ///
-/// Every Rings connection multiplexes four ordered [`ChannelLane`]s governed by cumulative
+/// Every Rings connection multiplexes three ordered [`ChannelLane`]s governed by cumulative
 /// receiver-advertised credit windows ([`crate::core::credit`]). Consequently, a transport
 /// carrying more than one initial credit window (`INBOUND_PEER_FRAME_CAPACITY` frames) MUST
 /// provide a **duplex reverse path** so credit-replenishment signals return from receiver to

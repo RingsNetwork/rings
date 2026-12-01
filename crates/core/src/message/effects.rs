@@ -34,7 +34,6 @@ use crate::message::types::FindSuccessorSend;
 use crate::message::types::OperationDigest;
 use crate::message::types::StoreOutcome;
 use crate::message::FindSuccessorReportHandler;
-use crate::message::FindSuccessorThen;
 use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::message::NotifyPredecessorSend;
@@ -473,7 +472,7 @@ fn find_successor_effect<'payload>(
             Message::FindSuccessorSend(FindSuccessorSend {
                 did,
                 strict: false,
-                then: FindSuccessorThen::Report(handler),
+                then: handler,
             }),
             next,
         )
@@ -774,7 +773,7 @@ impl<'handler> CoreEffectInterpreter<'handler> {
 fn connect_lookup_request_id(msg: &Message) -> Option<uuid::Uuid> {
     match msg {
         Message::FindSuccessorSend(FindSuccessorSend {
-            then: FindSuccessorThen::Report(FindSuccessorReportHandler::Connect { request_id }),
+            then: FindSuccessorReportHandler::Connect { request_id },
             ..
         }) => Some(*request_id),
         _ => None,

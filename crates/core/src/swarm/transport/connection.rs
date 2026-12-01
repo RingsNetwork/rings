@@ -494,6 +494,8 @@ impl SwarmTransport {
                 self.is_routable_active_candidate(peer, &active)
             });
             observe_confirmation();
+            self.dht
+                .observe_relay_custody(reporter, reported.relay_custody)?;
             let action = self
                 .dht
                 .stabilize_reported_by(reporter, request_id, confirmed)?;
@@ -502,8 +504,8 @@ impl SwarmTransport {
         })
     }
 
-    /// Record passive 1-hop bridge reachability hints from a correlated topology report while
-    /// `reporter` remains a routable active connection.
+    /// Record passive 1-hop bridge reachability hints and relay custody from a correlated
+    /// topology report while `reporter` remains a routable active connection.
     pub(crate) fn sync_routable_topology_bridges(
         &self,
         reporter: Did,
@@ -514,6 +516,8 @@ impl SwarmTransport {
             if !self.is_routable_active_candidate(reporter, &active) {
                 return Ok(());
             }
+            self.dht
+                .observe_relay_custody(reporter, reported.relay_custody)?;
             let capacity = self.dht.successors().capacity();
             let unconfirmed = reported.unconfirmed_peers(self.dht.did, capacity, |peer| {
                 self.is_routable_active_candidate(peer, &active)

@@ -489,10 +489,10 @@ pub(crate) enum ConnectCommand {
         long_about = "Answers a peer's offer in the three-step manual handshake (`connect offer` -> \
                       `connect answer` -> `connect accept`) and prints the encoded reply payload to stdout \
                       with a status notice on stderr.\n\n\
-                      Normally the reply is an answer (`ConnectNodeReport`), which the offerer completes \
-                      with `rings connect accept <answer>`.\n\n\
+                      Normally the reply is a responder answer (`ConnectStep::FinalAnswer`), which \
+                      the offerer completes with `rings connect accept <answer>`.\n\n\
                       When both sides offer simultaneously and this node's pending offer prevails on the \
-                      DID tie-break (glare), the printed payload is a counter-offer (`ConnectNodeSend`) \
+                      DID tie-break (glare), the printed payload is a counter-offer (`ConnectStep::InitialOffer`) \
                       instead of an answer: pass it to the peer so the peer runs \
                       `rings connect answer <counter-offer>`, then finish on this node with \
                       `rings connect accept <answer>`."
@@ -500,9 +500,9 @@ pub(crate) enum ConnectCommand {
     Answer(ConnectAnswerCommand),
     #[command(
         about = "Accepts a peer's answer, completing the manual handshake (if given a counter-offer, run `connect answer` instead).",
-        long_about = "Accepts a peer's answer (`ConnectNodeReport`), completing the three-step manual \
-                      handshake (`connect offer` -> `connect answer` -> `connect accept`).\n\n\
-                      If `connect answer` on the peer returned a counter-offer (`ConnectNodeSend`) \
+        long_about = "Accepts a peer's responder answer (`ConnectStep::FinalAnswer`), completing the \
+                      three-step manual handshake (`connect offer` -> `connect answer` -> `connect accept`).\n\n\
+                      If `connect answer` on the peer returned a counter-offer (`ConnectStep::InitialOffer`) \
                       because both nodes offered simultaneously and the peer won the DID tie-break, \
                       do not pass it to `connect accept`: run `rings connect answer <counter-offer>` \
                       on this node and return that answer to the peer's `rings connect accept`."

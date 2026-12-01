@@ -380,6 +380,7 @@ fn assert_correct_stabilize_matches_spec(
             successors: topo_successors.to_vec(),
             predecessor: topo_predecessor,
             predecessors: topo_predecessor.into_iter().collect(),
+            relay_custody: crate::dht::RelayCustody::Holds,
         })
         .unwrap();
     let expected_successors = spec::correct_stabilize_successors(

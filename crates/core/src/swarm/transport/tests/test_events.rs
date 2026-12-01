@@ -151,38 +151,31 @@ async fn test_late_terminal_callback_cannot_remove_replacement_active_slot() -> 
 }
 
 #[test]
-fn test_connection_offer_protocol_mode_includes_storage_redundancy() -> Result<()> {
+fn test_connection_node_protocol_mode_includes_storage_redundancy() -> Result<()> {
     let transport = TransportSpec::default().build()?;
-    let matching = ConnectNodeSend::initial_offer(
+    let matching_offer = crate::message::ConnectNode::initial_offer(
         bytes::Bytes::new(),
         DhtProtocolMode::new(0, 1, 0),
         RelayCustody::Holds,
     );
-    let mismatched_redundancy = ConnectNodeSend {
+    let mismatched_offer = crate::message::ConnectNode {
         dht_protocol_mode: DhtProtocolMode::new(0, 2, 0),
-        ..matching.clone()
+        ..matching_offer.clone()
     };
-
-    assert!(transport.accepts_connection_offer(&matching));
-    assert!(!transport.accepts_connection_offer(&mismatched_redundancy));
-    Ok(())
-}
-
-#[test]
-fn test_connection_answer_protocol_mode_includes_storage_redundancy() -> Result<()> {
-    let transport = TransportSpec::default().build()?;
-    let matching = ConnectNodeReport::final_answer(
+    let matching_answer = crate::message::ConnectNode::final_answer(
         bytes::Bytes::new(),
         DhtProtocolMode::new(0, 1, 0),
         RelayCustody::Holds,
     );
-    let mismatched_redundancy = ConnectNodeReport {
+    let mismatched_answer = crate::message::ConnectNode {
         dht_protocol_mode: DhtProtocolMode::new(0, 2, 0),
-        ..matching.clone()
+        ..matching_answer.clone()
     };
 
-    assert!(transport.accepts_connection_answer(&matching));
-    assert!(!transport.accepts_connection_answer(&mismatched_redundancy));
+    assert!(transport.accepts_connection_node(&matching_offer));
+    assert!(!transport.accepts_connection_node(&mismatched_offer));
+    assert!(transport.accepts_connection_node(&matching_answer));
+    assert!(!transport.accepts_connection_node(&mismatched_answer));
     Ok(())
 }
 

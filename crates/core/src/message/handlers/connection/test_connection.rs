@@ -10,7 +10,7 @@ use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::handlers::HandlerContext;
-use crate::message::types::ConnectNodeSend;
+use crate::message::types::ConnectNode;
 use crate::message::types::FindSuccessorReport;
 use crate::message::types::Message;
 use crate::message::types::QueryFor;
@@ -123,17 +123,17 @@ async fn test_relayed_connect_over_real_webrtc() -> Result<()> {
     wait_for_connection_state(&node3, node1.did(), TransportConnectionState::Connected).await?;
     // The witness is read from the inboxes before any quiescence wait, which drains them.
 
-    let is_send = |message: &Message| matches!(message, Message::ConnectNodeSend(_));
-    let is_report = |message: &Message| matches!(message, Message::ConnectNodeReport(_));
+    let is_send = |message: &Message| matches!(message, Message::Connect(msg) if msg.step.is_initiator_step());
+    let is_report = |message: &Message| matches!(message, Message::Connect(msg) if msg.step.is_responder_step());
     assert_eq!(
         received_hops(&node3, node1.did(), is_send).await,
         vec![node2.did()],
-        "n3 received n1's ConnectNodeSend relayed by n2"
+        "n3 received n1's Connect offer relayed by n2"
     );
     assert_eq!(
         received_hops(&node1, node3.did(), is_report).await,
         vec![node2.did()],
-        "n1 received n3's ConnectNodeReport returned through n2"
+        "n1 received n3's Connect answer returned through n2"
     );
     wait_for_msgs(nodes).await;
     Ok(())
@@ -194,7 +194,7 @@ async fn test_a_refused_offer_is_logged_once_at_debug_and_answered() -> Result<(
     let node2 = prepare_node(SecretKey::random()).await;
     manually_establish_connection(&node1.swarm, &node2.swarm).await;
     wait_for_msgs([&node1, &node2]).await;
-    let offer = ConnectNodeSend::initial_offer(
+    let offer = ConnectNode::initial_offer(
         bytes::Bytes::from_static(b"never read: the slot refuses first"),
         node2.swarm.dht_protocol_mode(),
         node2.swarm.transport.dht.relay_custody(),
@@ -204,7 +204,7 @@ async fn test_a_refused_offer_is_logged_once_at_debug_and_answered() -> Result<(
         .transport
         .protocol_egress()
         .originate(
-            Message::ConnectNodeSend(offer.clone()),
+            Message::Connect(offer.clone()),
             node1.did(),
             Some(node1.did()),
         )
@@ -262,6 +262,7 @@ async fn test_sync_successor_report_requires_token_before_connecting_successor()
                     successors: vec![node3.did()],
                     predecessor: None,
                     predecessors: Vec::new(),
+                    relay_custody: crate::dht::RelayCustody::HoldsNone,
                 },
                 then: QueryFor::SyncSuccessor,
                 request_id: uuid::Uuid::from_u128(404),
@@ -271,6 +272,13 @@ async fn test_sync_successor_report_requires_token_before_connecting_successor()
         .await?;
     wait_for_msgs([&node1, &node2, &node3]).await;
     assert!(node1.swarm.transport.get_connection(node3.did()).is_none());
+    assert!(
+        !node1
+            .dht()
+            .relay_storage_less_peers()?
+            .contains(&node2.did()),
+        "stale SyncSuccessor TopoInfo report must not mutate relay_custody"
+    );
 
     let request_id = uuid::Uuid::from_u128(405);
     assert!(node1.dht().begin_successor_sync(node2.did(), request_id)?);
@@ -282,6 +290,7 @@ async fn test_sync_successor_report_requires_token_before_connecting_successor()
                     successors: vec![node3.did()],
                     predecessor: None,
                     predecessors: Vec::new(),
+                    relay_custody: crate::dht::RelayCustody::HoldsNone,
                 },
                 then: QueryFor::SyncSuccessor,
                 request_id,
@@ -293,6 +302,13 @@ async fn test_sync_successor_report_requires_token_before_connecting_successor()
     wait_for_connection_state(&node1, node3.did(), TransportConnectionState::Connected).await?;
     wait_for_successor(&node1, node3.did()).await?;
     wait_for_msgs([&node1, &node2, &node3]).await;
+    assert!(
+        node1
+            .dht()
+            .relay_storage_less_peers()?
+            .contains(&node2.did()),
+        "authorized TopoInfo report must record reporter relay_custody"
+    );
     assert_no_more_msg([&node1, &node2, &node3]).await;
     Ok(())
 }
@@ -326,6 +342,7 @@ async fn test_stale_stabilization_report_does_not_start_advertised_connections()
                     successors: vec![node3.did()],
                     predecessor: Some(node1.did()),
                     predecessors: vec![node1.did()],
+                    relay_custody: crate::dht::RelayCustody::Holds,
                 },
                 then: QueryFor::Stabilization,
                 request_id: uuid::Uuid::from_u128(404),
@@ -993,7 +1010,6 @@ async fn test_find_successor_for_query_isolates_connect_and_routes_strict_via_br
 {
     use crate::dht::PeerRingAction;
     use crate::message::FindSuccessorSend;
-    use crate::message::FindSuccessorThen;
 
     let [key1, key2, key3]: [SecretKey; 3] = gen_ordered_keys::<3>();
     let node1 = prepare_node(key1).await;
@@ -1014,7 +1030,7 @@ async fn test_find_successor_for_query_isolates_connect_and_routes_strict_via_br
     let app_query = FindSuccessorSend {
         did: node2.did(),
         strict: false,
-        then: FindSuccessorThen::Report(FindSuccessorReportHandler::None),
+        then: FindSuccessorReportHandler::None,
     };
     assert_eq!(
         handler.find_successor_for_query(&app_query)?,
@@ -1025,9 +1041,9 @@ async fn test_find_successor_for_query_isolates_connect_and_routes_strict_via_br
     let connect_query = FindSuccessorSend {
         did: node2.did(),
         strict: false,
-        then: FindSuccessorThen::Report(FindSuccessorReportHandler::Connect {
+        then: FindSuccessorReportHandler::Connect {
             request_id: crate::utils::new_uuid(),
-        }),
+        },
     };
     assert_eq!(
         handler.find_successor_for_query(&connect_query)?,
@@ -1038,9 +1054,9 @@ async fn test_find_successor_for_query_isolates_connect_and_routes_strict_via_br
     let strict_query = FindSuccessorSend {
         did: node2.did(),
         strict: true,
-        then: FindSuccessorThen::Report(FindSuccessorReportHandler::Connect {
+        then: FindSuccessorReportHandler::Connect {
             request_id: crate::utils::new_uuid(),
-        }),
+        },
     };
     assert_eq!(
         handler.find_successor_for_query(&strict_query)?,
@@ -1062,7 +1078,6 @@ async fn test_strict_bridge_lookup_must_not_return_to_the_same_query_node() -> R
     use crate::dht::types::Chord;
     use crate::dht::PeerRingAction;
     use crate::message::FindSuccessorSend;
-    use crate::message::FindSuccessorThen;
     use crate::message::HandleMsg;
     use crate::message::HandlerContext;
     use crate::message::PayloadSender;
@@ -1100,9 +1115,9 @@ async fn test_strict_bridge_lookup_must_not_return_to_the_same_query_node() -> R
     let strict_query = FindSuccessorSend {
         did: node_b.did(),
         strict: true,
-        then: FindSuccessorThen::Report(FindSuccessorReportHandler::Connect {
+        then: FindSuccessorReportHandler::Connect {
             request_id: crate::utils::new_uuid(),
-        }),
+        },
     };
 
     let handler_a = MessageHandler::new(node_a.swarm.transport.clone());

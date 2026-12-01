@@ -33,7 +33,6 @@ use crate::message::types::QueryFor;
 #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 use crate::message::yield_core_actor_step;
 use crate::message::FindSuccessorReportHandler;
-use crate::message::FindSuccessorThen;
 use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::message::MessageSigner;
@@ -191,9 +190,9 @@ fn test_dht_find_successor_for_connect_sends_direct_report() -> Result<()> {
                 assert_eq!(msg.did, target);
                 assert!(!msg.strict);
                 match msg.then {
-                    FindSuccessorThen::Report(FindSuccessorReportHandler::Connect {
-                        request_id,
-                    }) => assert!(!request_id.is_nil()),
+                    FindSuccessorReportHandler::Connect { request_id } => {
+                        assert!(!request_id.is_nil())
+                    }
                     handler => {
                         return Err(Error::InvalidMessage(format!(
                             "expected connect report handler, got {handler:?}"
@@ -258,9 +257,9 @@ fn test_dht_find_successor_for_fix_echoes_range_request() -> Result<()> {
                 assert_eq!(msg.did, target);
                 assert!(!msg.strict);
                 match msg.then {
-                    FindSuccessorThen::Report(FindSuccessorReportHandler::FixFingerTable {
+                    FindSuccessorReportHandler::FixFingerTable {
                         request: reported_request,
-                    }) => assert_eq!(reported_request, request),
+                    } => assert_eq!(reported_request, request),
                     handler => {
                         return Err(Error::InvalidMessage(format!(
                             "expected fix-finger report handler, got {handler:?}"

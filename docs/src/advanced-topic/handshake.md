@@ -17,8 +17,8 @@ active wire header (`"RINGS\0" ‖ WIRE_VERSION (7)`) and mismatched versions fa
   (`nodeDid`, `answerOffer`, and `acceptAnswer` are public without Bearer authentication) for
   fast direct onboarding (`rings connect node <url>` or `provider.connect_peer_via_http(url)`).
 - **Chord Overlay Routing:** Once connected to at least one peer, a node can connect to any DID
-  across the overlay (`rings connect did <did>`). `ConnectNodeSend` records traversed relay links so
-  `ConnectNodeReport` retraces the exact path back, with DID tie-breaking resolving concurrent
+  across the overlay (`rings connect did <did>`). `Message::Connect` records traversed relay links so
+  the responder reply retraces the exact path back, with DID tie-breaking resolving concurrent
   crossing offers cleanly.
 - **Manual Out-of-Band Exchange:** Two nodes without mutual HTTP reachability exchange encoded
   signed offers and answers directly (`rings connect offer` / `answer` / `accept`), or via

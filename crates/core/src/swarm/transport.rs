@@ -33,8 +33,7 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::measure::MeasureImpl;
 use crate::measure::MeasurementEvent;
-use crate::message::ConnectNodeReport;
-use crate::message::ConnectNodeSend;
+use crate::message::ConnectNode;
 use crate::message::DhtProtocolMode;
 use crate::message::TransactionReplay;
 use crate::swarm::application::ApplicationPort;
@@ -753,14 +752,9 @@ impl SwarmTransport {
         )
     }
 
-    /// Return whether an inbound connection offer matches this DHT protocol mode.
-    pub(crate) fn accepts_connection_offer(&self, offer: &ConnectNodeSend) -> bool {
-        offer.dht_protocol_mode.matches(self.dht_protocol_mode())
-    }
-
-    /// Return whether an inbound connection answer matches this DHT protocol mode.
-    pub(crate) fn accepts_connection_answer(&self, answer: &ConnectNodeReport) -> bool {
-        answer.dht_protocol_mode.matches(self.dht_protocol_mode())
+    /// Return whether an inbound connect-signaling step matches this DHT protocol mode.
+    pub(crate) fn accepts_connection_node(&self, msg: &ConnectNode) -> bool {
+        msg.dht_protocol_mode.matches(self.dht_protocol_mode())
     }
 
     /// Chunk reassembly limits enforced by inbound callbacks.

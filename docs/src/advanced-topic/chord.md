@@ -57,7 +57,7 @@ which hands them over its direct link. Every other report goes straight to the o
 `reply_via` reflects at most one bounded answer per request. A connection answer needs neither:
 it retraces the path its offer recorded, as the next paragraph describes.
 
-Connect signaling does not wait for convergence either. A `ConnectNodeSend` records the
+Connect signaling does not wait for convergence either. An initiator `Message::Connect` records the
 relays it crosses, outside every signature and bounded by the hop budget, and its answer retraces
 them, each hop a link the offer itself just crossed, instead of being routed afresh over a view
 that may have just dead-ended. When two nodes offer to each other at once, an offer still being
