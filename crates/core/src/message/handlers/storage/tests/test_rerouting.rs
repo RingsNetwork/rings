@@ -30,6 +30,7 @@ use crate::ecc::tests::gen_ordered_keys;
 use crate::error::Error;
 use crate::error::Result;
 use crate::lifecycle::StopSource;
+use crate::message::types::EntryMutate;
 use crate::message::types::Message;
 use crate::message::ChordStorageInterface;
 use crate::swarm::transport::Attempts;
@@ -108,7 +109,7 @@ async fn operate_entries_received(node: &Node) -> Result<usize> {
     while let Some(payload) = node.try_listen_once().await {
         count += usize::from(matches!(
             payload.transaction.data()?,
-            Message::OperateEntry(_)
+            Message::EntryMutate(EntryMutate::Placed(_))
         ));
     }
     Ok(count)
@@ -175,7 +176,7 @@ async fn test_append_refused_by_a_dead_generation_waits_and_applies_once() -> Re
     next_payload_matching(&owner, "the append's delivery", |payload| {
         Ok(matches!(
             payload.transaction.data()?,
-            Message::OperateEntry(_)
+            Message::EntryMutate(EntryMutate::Placed(_))
         ))
     })
     .await?;

@@ -89,7 +89,7 @@ use crate::fair_admission::SlotFloorUse;
 use crate::fair_admission::SlotRoster;
 use crate::fair_admission::TableAccounting;
 use crate::lifecycle::epoch::Epoch;
-use crate::message::RelayHoldDigest;
+use crate::message::OperationDigest;
 use crate::storage::KvStorageInterface;
 use crate::storage::MemStorage;
 use crate::utils::ClockFloor;
@@ -110,7 +110,7 @@ pub(crate) use relay_replicas::ReplicaAcknowledgement;
 pub(crate) use relay_replicas::ReplicationStep;
 
 /// The holds a holder replicates to the other members of their keys (see `relay_replicas`).
-type RelayReplications = BTreeMap<RelayHoldDigest, PendingReplication>;
+type RelayReplications = BTreeMap<OperationDigest, PendingReplication>;
 mod views;
 
 /// Storage accepted by [`PeerRing::new_with_storage`].
@@ -226,7 +226,7 @@ pub struct PeerRing {
     /// The relay custody this node knows of its neighbours (see `relay_custody`).
     relay_neighborhood: Mutex<RelayNeighborhood>,
     /// The relay holds this node wrote and no holder acknowledged yet (see `relay_custody`).
-    unacknowledged_relay_holds: Mutex<BTreeMap<RelayHoldDigest, KeptRelayHold>>,
+    unacknowledged_relay_holds: Mutex<BTreeMap<OperationDigest, KeptRelayHold>>,
     /// The greatest version this node has stamped or forwarded through
     /// [`Self::stamp_operation`]: the floor of its next stamp, so its own operations are
     /// totally ordered in issue order (#1075).

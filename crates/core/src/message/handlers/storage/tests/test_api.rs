@@ -15,6 +15,9 @@ use crate::ecc::tests::gen_ordered_keys;
 use crate::error::Error;
 use crate::error::Result;
 use crate::lifecycle::StopToken;
+use crate::message::types::EntryMutate;
+use crate::message::types::EntryQuery;
+use crate::message::types::EntryQueryReport;
 use crate::message::types::Message;
 use crate::message::ChordStorageInterface;
 use crate::message::ChordStorageInterfaceCacheChecker;
@@ -67,11 +70,11 @@ async fn test_storage_store_fetches_remote_entry_into_cache() -> Result<()> {
             && payload.relay.destination == node2.did()
             && matches!(
                 payload.transaction.data()?,
-                Message::OperateEntry(PlacedEntryOperation {
+                Message::EntryMutate(EntryMutate::Placed(PlacedEntryOperation {
                     placement,
                     op: EntryOperation::Overwrite(x),
                     ..
-                }) if placement == entry_key && x.did == entry_key
+                })) if placement == entry_key && x.did == entry_key
             ))
     })
     .await?;
@@ -97,7 +100,8 @@ async fn test_storage_store_fetches_remote_entry_into_cache() -> Result<()> {
             && payload.relay.destination == node2.did()
             && matches!(
                 payload.transaction.data()?,
-                Message::SearchEntry(x) if x.resource == entry_key && x.placement == entry_key
+                Message::EntryQuery(EntryQuery::Affine { resource, placement, .. })
+                    if resource == entry_key && placement == entry_key
             ))
     })
     .await?;
@@ -108,7 +112,7 @@ async fn test_storage_store_fetches_remote_entry_into_cache() -> Result<()> {
             && payload.relay.destination == node1.did()
             && matches!(
                 payload.transaction.data()?,
-                Message::FoundEntry(x)
+                Message::EntryQueryReport(EntryQueryReport::Affine(x))
                     if x.resource == entry_key
                         && x.misses.is_empty()
                         && x.data.as_ref().is_some_and(|entry| entry.did == entry_key)
@@ -274,11 +278,11 @@ async fn test_storage_extend_holds_one_delta_for_its_requested_lifetime() -> Res
     next_payload_matching(&node2, "one remote extend of both elements", |payload| {
         Ok(matches!(
             payload.transaction.data()?,
-            Message::OperateEntry(PlacedEntryOperation {
+            Message::EntryMutate(EntryMutate::Placed(PlacedEntryOperation {
                 placement,
                 op: EntryOperation::Extend(x),
                 ..
-            }) if placement == entry_key && x.data == elements
+            })) if placement == entry_key && x.data == elements
         ))
     })
     .await?;

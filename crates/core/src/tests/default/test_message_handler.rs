@@ -590,11 +590,11 @@ async fn test_handle_storage() -> Result<()> {
     node1
         .swarm
         .send_core_message_for_test(
-            Message::OperateEntry(PlacedEntryOperation {
+            Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
                 placement: entry.did,
                 op: EntryOperation::Overwrite(entry.clone()),
                 report: false,
-            }),
+            })),
             node2.did(),
         )
         .await
@@ -634,11 +634,11 @@ async fn test_an_owner_reports_a_reported_operation_once_and_an_unreported_one_n
         node1
             .swarm
             .send_core_message_for_test(
-                Message::OperateEntry(PlacedEntryOperation {
+                Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
                     placement,
                     op,
                     report,
-                }),
+                })),
                 node2.did(),
             )
             .await?;
@@ -650,8 +650,13 @@ async fn test_an_owner_reports_a_reported_operation_once_and_an_unreported_one_n
     assert_eq!(stored, Ok(()));
     let mut reports = Vec::new();
     while let Some(payload) = node1.try_listen_once().await {
-        if let Ok(Message::EntryStoreReport(report)) = payload.transaction.data::<Message>() {
-            reports.push(report);
+        if let Ok(Message::EntryMutateReport(crate::message::EntryMutateReport::Affine {
+            operation,
+            placement,
+            outcome,
+        })) = payload.transaction.data::<Message>()
+        {
+            reports.push((operation, placement, outcome));
         }
     }
     assert_eq!(
@@ -659,8 +664,8 @@ async fn test_an_owner_reports_a_reported_operation_once_and_an_unreported_one_n
         1,
         "one report, for the reported operation only"
     );
-    assert!(reports.iter().all(|report| report.operation == digest
-        && report.placement == reported.did
-        && report.outcome == StoreOutcome::Stored));
+    assert!(reports.iter().all(|(operation, placement, outcome)| {
+        *operation == digest && *placement == reported.did && *outcome == StoreOutcome::Stored
+    }));
     Ok(())
 }

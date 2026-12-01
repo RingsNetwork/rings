@@ -9,9 +9,9 @@ use crate::dht::StorageSyncDestination;
 use crate::dht::StorageSyncPurpose;
 use crate::error::Error;
 use crate::error::Result;
+use crate::message::EntrySyncPush;
 use crate::message::Message;
 use crate::message::MessagePayload;
-use crate::message::SyncEntriesWithSuccessor;
 use crate::swarm::transport::hold_frame_deadlines_for_test;
 use crate::swarm::transport::StorageSyncOutcome;
 use crate::tests::default::connected_nodes;
@@ -32,7 +32,7 @@ async fn test_tracked_storage_sync_does_not_finish_while_a_chunk_tail_is_pending
     dummy_controlled::reset_sent_count();
     let dispatched = DispatchedFrames::from_now(&node1.swarm.transport);
     let _pending_after_first_chunk = PendingAfterSentCountGuard::new(1);
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node2.did()),
         data: large_storage_sync_entries()?,
@@ -69,7 +69,7 @@ async fn test_tracked_storage_sync_timeout_closes_stalled_delivery_generation() 
 
     let dispatched = DispatchedFrames::from_now(&node1.swarm.transport);
     let pending_delivery = PendingDeliveryGuard::new();
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node2.did()),
         data: Vec::new(),
@@ -161,7 +161,7 @@ async fn test_dropping_tracked_storage_sync_requests_transfer_stop() -> Result<(
 
     let dispatched = DispatchedFrames::from_now(&node1.swarm.transport);
     let pending_delivery = PendingDeliveryGuard::new();
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node2.did()),
         data: Vec::new(),

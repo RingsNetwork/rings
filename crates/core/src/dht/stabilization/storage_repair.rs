@@ -16,13 +16,10 @@ use crate::lifecycle::StopToken;
 use crate::message::handlers::inbox::send_relay_hold;
 use crate::message::handlers::relay_repair::offer_relay_repair;
 use crate::message::handlers::relay_replica::resume_relay_replications;
-use crate::message::AnnounceRelayHolder;
-use crate::message::DeclareRelayCustody;
-use crate::message::FindRelayHolder;
+use crate::message::EntrySyncPush;
 use crate::message::Message;
 use crate::message::PayloadSender;
-use crate::message::PreviousRelayHolder;
-use crate::message::SyncEntriesWithSuccessor;
+use crate::message::RelayCustodyRoute;
 use crate::swarm::transport::StorageSyncOutcome;
 use crate::swarm::transport::TransportReadiness;
 use crate::swarm::transport::CHAIN_NEIGHBOUR_LIVENESS_PERIOD_MS;
@@ -175,7 +172,7 @@ impl Stabilizer {
         now_ms: i64,
     ) -> Result<RepairDeliveryResult> {
         let cursor = delivery.cursor_key();
-        let msg = SyncEntriesWithSuccessor::from_delivery(delivery);
+        let msg = EntrySyncPush::from_delivery(delivery);
         let purpose = msg.purpose;
         let destination = msg.destination;
         let entries = msg.data.len();
@@ -353,15 +350,7 @@ impl Stabilizer {
         let Some((head, previous)) = self.dht.previous_relay_holder_to_pass()? else {
             return Ok(());
         };
-        let record = Message::AnnounceRelayHolder(AnnounceRelayHolder {
-            previous: previous
-                .iter()
-                .map(|link| PreviousRelayHolder {
-                    holder: link.holder,
-                    run_start: link.run_start,
-                })
-                .collect(),
-        });
+        let record = Message::RelayCustodyRoute(RelayCustodyRoute::AnnouncePrevious(previous));
         if let Err(error) = self
             .transport
             .protocol_egress()
@@ -451,7 +440,7 @@ impl Stabilizer {
         let connected = self.transport.get_connection_ids();
         let egress = self.transport.protocol_egress();
         for peer in self.dht.undeclared_relay_custody_peers(connected)? {
-            let declaration = Message::DeclareRelayCustody(DeclareRelayCustody { custody });
+            let declaration = Message::RelayCustodyRoute(RelayCustodyRoute::Declare(custody));
             let payload = egress.originate(declaration, peer, None).await?;
             let tx_id = payload.transaction.tx_id;
             self.dht.record_relay_custody_declaration(peer, tx_id)?;
@@ -520,7 +509,7 @@ impl Stabilizer {
                 continue;
             };
             let (query_key, request_id) = self.dht.ask_relay_holder_query(carrier_key)?;
-            let query = Message::FindRelayHolder(FindRelayHolder {
+            let query = Message::RelayCustodyRoute(RelayCustodyRoute::FindHolder {
                 key: query_key,
                 request_id,
                 excluded: excluded.clone(),

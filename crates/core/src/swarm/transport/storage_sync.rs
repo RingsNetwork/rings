@@ -20,11 +20,12 @@ use crate::dht::StorageSyncPurpose;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::yield_core_actor_step;
+use crate::message::EntrySync;
+use crate::message::EntrySyncAck;
+use crate::message::EntrySyncPush;
 use crate::message::Message;
 use crate::message::PayloadSender;
 use crate::message::Principal;
-use crate::message::SyncEntriesWithSuccessor;
-use crate::message::SyncEntriesWithSuccessorReport;
 
 /// Maximum number of pending storage-sync acknowledgment capabilities retained per transport.
 const STORAGE_SYNC_ACK_CAPACITY: usize = 1024;
@@ -161,7 +162,7 @@ pub(crate) enum StorageSyncBatchStep {
     Complete(Vec<SyncedEntryAck>),
 }
 
-/// Incremental two-phase validator and persister for an inbound [`SyncEntriesWithSuccessor`] batch.
+/// Incremental two-phase validator and persister for an inbound [`EntrySyncPush`] batch.
 pub(crate) struct StorageSyncBatch<'data> {
     /// Admission time shared by validation and persistence, so a value admitted in the
     /// validate phase cannot expire between phases and fail the batch half-written.
@@ -190,7 +191,7 @@ pub(crate) struct StorageSyncBatch<'data> {
 impl<'data> StorageSyncBatch<'data> {
     /// Create a new batch processor starting in the validation phase.
     pub(crate) fn new(
-        msg: &'data SyncEntriesWithSuccessor,
+        msg: &'data EntrySyncPush,
         sender: Did,
         introducer: Principal,
         now_ms: u128,
@@ -494,7 +495,7 @@ impl SwarmTransport {
     /// `introducer` the principal that delivered it.
     pub(crate) async fn persist_storage_sync_entries(
         &self,
-        msg: &SyncEntriesWithSuccessor,
+        msg: &EntrySyncPush,
         sender: Did,
         introducer: Principal,
     ) -> Result<Vec<SyncedEntryAck>> {
@@ -512,7 +513,7 @@ impl SwarmTransport {
     /// Record the exact ack capability created by an outbound storage-sync payload.
     ///
     /// Pre: `tx_id` is the transaction id of the payload whose message data is
-    /// `SyncEntriesWithSuccessor { purpose, destination, data }`.
+    /// `EntrySyncPush { purpose, destination, data }`.
     /// Pre: `purpose.permits_source_cleanup()`.
     /// Pre: `route_next_hop` is the `PeerRing::next_hop_for_storage_sync`
     /// result used as that payload's relay next-hop.
@@ -566,7 +567,7 @@ impl SwarmTransport {
         &self,
         tx_id: uuid::Uuid,
         signer: Did,
-        report: &SyncEntriesWithSuccessorReport,
+        report: &EntrySyncAck,
     ) -> Result<Vec<SyncedEntryAck>> {
         if signer != report.receiver {
             return Err(Error::InvalidMessage(
@@ -614,7 +615,7 @@ impl SwarmTransport {
     /// capability before returning `Deferred`, so maintenance can safely recompute the route.
     async fn send_storage_sync_as<D: Discipline>(
         &self,
-        msg: SyncEntriesWithSuccessor,
+        msg: EntrySyncPush,
         send: StorageSyncSend<'_, '_, D>,
     ) -> Result<StorageSyncOutcome> {
         let destination = msg.destination.did();
@@ -632,7 +633,7 @@ impl SwarmTransport {
                 let payload = self
                     .protocol_egress()
                     .originate(
-                        Message::SyncEntriesWithSuccessor(msg.clone()),
+                        Message::EntrySync(EntrySync::Push(msg.clone())),
                         destination,
                         Some(next_hop),
                     )
@@ -680,7 +681,7 @@ impl SwarmTransport {
     /// Send storage repair and wait until every frame has completed or cancelled.
     pub(crate) async fn send_storage_sync_tracked(
         &self,
-        msg: SyncEntriesWithSuccessor,
+        msg: EntrySyncPush,
     ) -> Result<StorageSyncOutcome> {
         self.send_storage_sync_as(msg, StorageSyncSend::<Protocol>::Tracked)
             .await
@@ -703,7 +704,7 @@ impl SwarmTransport {
     /// `AdditiveRepair`.
     pub(crate) async fn send_storage_sync_or_defer<D: Discipline>(
         &self,
-        msg: SyncEntriesWithSuccessor,
+        msg: EntrySyncPush,
         egress: &Egress<'_, D>,
         context: &'static str,
     ) -> Result<StorageSyncOutcome> {

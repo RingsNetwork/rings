@@ -3,8 +3,15 @@ use bytes::Bytes;
 
 use super::*;
 use crate::delegation::DelegateeKey;
+use crate::dht::entry::Entry;
 use crate::dht::entry::EntryKind;
 use crate::dht::entry::EntryOperation;
+use crate::dht::entry::PlacedEntry;
+use crate::dht::entry::PlacedEntryOperation;
+use crate::dht::entry::PlacementMiss;
+use crate::dht::entry::SyncedEntryAck;
+use crate::dht::PreviousHolder;
+use crate::dht::StorageSyncPurpose;
 use crate::ecc::SecretKey;
 
 pub(super) struct MessageFixture {
@@ -91,36 +98,51 @@ sample_message_body!(NotifyPredecessorSend, |fixture| NotifyPredecessorSend {
 sample_message_body!(Leave, |fixture| Leave {
     successor_list: vec![fixture.did],
 });
-sample_message_body!(SearchEntry, |fixture| SearchEntry {
-    resource: fixture.did,
+sample_message_body!(EntryQuery, |fixture| EntryQuery::affine(
+    fixture.did,
+    fixture.did,
+    1,
+));
+sample_message_body!(EntryQueryReport, |fixture| EntryQueryReport::Affine(
+    FoundEntry {
+        data: Some(fixture.entry.clone()),
+        misses: vec![PlacementMiss::new(fixture.did, fixture.did)],
+        resource: fixture.did,
+        redundancy: 1,
+    }
+));
+sample_message_body!(EntryMutate, |fixture| EntryMutate::Placed(
+    PlacedEntryOperation {
+        placement: fixture.did,
+        op: EntryOperation::Overwrite(fixture.entry.clone()),
+        report: true,
+    }
+));
+sample_message_body!(EntryMutateReport, |fixture| EntryMutateReport::Affine {
+    operation: OperationDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?,
     placement: fixture.did,
-    redundancy: 1,
+    outcome: StoreOutcome::Stored,
 });
-sample_message_body!(FoundEntry, |fixture| FoundEntry {
-    data: Some(fixture.entry.clone()),
-    misses: vec![PlacementMiss::new(fixture.did, fixture.did)],
-    resource: fixture.did,
-    redundancy: 1,
-});
-sample_message_body!(PlacedEntryOperation, |fixture| PlacedEntryOperation {
-    placement: fixture.did,
-    op: EntryOperation::Overwrite(fixture.entry.clone()),
-    report: true,
-});
-sample_message_body!(SyncEntriesWithSuccessor, |fixture| {
-    SyncEntriesWithSuccessor {
+sample_message_body!(EntrySync, |fixture| {
+    EntrySync::Push(EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::physical_owner(fixture.did),
         data: vec![PlacedEntry::new(fixture.did, fixture.entry.clone())],
-    }
+    })
 });
-sample_message_body!(SyncEntriesWithSuccessorReport, |fixture| {
-    SyncEntriesWithSuccessorReport::new(
+sample_message_body!(EntrySyncReport, |fixture| {
+    EntrySyncReport::Persisted(EntrySyncAck::new(
         StorageSyncPurpose::AdditiveRepair,
         StorageSyncDestination::physical_owner(fixture.did),
         fixture.did,
         vec![SyncedEntryAck::new(fixture.did, fixture.entry.clone())],
-    )
+    ))
+});
+sample_message_body!(RelayCustodyRoute, |fixture| {
+    RelayCustodyRoute::AnnouncePrevious(vec![PreviousHolder {
+        holder: fixture.did,
+        run_start: fixture.did,
+    }])
 });
 sample_message_body!(AppMessage, |fixture| AppMessage::new(
     ProtocolId::ECHO,
@@ -140,51 +162,6 @@ sample_message_body!(QueryForTopoInfoReport, |fixture| QueryForTopoInfoReport {
     },
     then: QueryFor::Stabilization,
     request_id: uuid::Uuid::nil(),
-});
-sample_message_body!(AnnounceRelayHolder, |fixture| AnnounceRelayHolder {
-    previous: vec![PreviousRelayHolder {
-        holder: fixture.did,
-        run_start: fixture.did,
-    }],
-});
-sample_message_body!(FetchRelayInbox, |_fixture| FetchRelayInbox);
-sample_message_body!(RelayInboxReport, |_fixture| RelayInboxReport {
-    inbox: None
-});
-sample_message_body!(RelayCarrierRefused, |fixture| RelayCarrierRefused {
-    hold: RelayHoldDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?,
-});
-sample_message_body!(ReplicateRelayHold, |fixture| ReplicateRelayHold {
-    digest: RelayHoldDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?,
-    hold: Some(EntryOperation::Extend(fixture.entry.clone())),
-});
-sample_message_body!(RelayCarrierDigests, |fixture| RelayCarrierDigests {
-    carriers: vec![RelayCarrierDigest::of(fixture.did, &fixture.entry)?],
-});
-sample_message_body!(RelayCarriersWanted, |fixture| RelayCarriersWanted {
-    keys: vec![fixture.did],
-});
-sample_message_body!(DeclareRelayCustody, |_fixture| DeclareRelayCustody {
-    custody: crate::dht::RelayCustody::Holds,
-});
-sample_message_body!(RelayCarrierHeld, |fixture| RelayCarrierHeld {
-    hold: RelayHoldDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?,
-});
-sample_message_body!(EntryStoreReport, |fixture| EntryStoreReport {
-    operation: OperationDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?,
-    placement: fixture.did,
-    outcome: StoreOutcome::Stored,
-});
-sample_message_body!(FindRelayHolder, |fixture| FindRelayHolder {
-    key: fixture.did,
-    request_id: uuid::Uuid::nil(),
-    excluded: Vec::new(),
-});
-sample_message_body!(RelayHolderFound, |fixture| RelayHolderFound {
-    key: fixture.did,
-    request_id: uuid::Uuid::nil(),
-    holder: Some(fixture.did),
-    horizon: None,
 });
 
 fn random_did() -> Did {
@@ -469,5 +446,85 @@ fn test_protocol_id_canonical_bijection_and_decode_tightness() -> Result<()> {
             "forged Named({invalid:?}) must be rejected"
         );
     }
+    Ok(())
+}
+
+/// Proves that `EntryQuery`, `EntryMutate`, `EntrySync`, and `RelayCustodyRoute` refine
+/// `MessageKind` pre-filters (`permits_destination_reset` and `requires_storage_route`) without
+/// widening carrier destination reset or storage-route permits across sub-variants.
+#[test]
+fn test_unified_storage_and_relay_subvariants_preserve_routing_laws() -> Result<()> {
+    let fixture = MessageFixture::new()?;
+    let did = fixture.did;
+    let relay_entry = Entry::new(did, Vec::new(), EntryKind::RelayMessage);
+    let digest = OperationDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?;
+
+    let reset_cases = [
+        (Message::EntryQuery(EntryQuery::affine(did, did, 1)), true),
+        (Message::EntryQuery(EntryQuery::RelayInbox), false),
+        (
+            Message::EntryMutate(EntryMutate::Placed(PlacedEntryOperation {
+                placement: did,
+                op: EntryOperation::Overwrite(fixture.entry.clone()),
+                report: false,
+            })),
+            true,
+        ),
+        (
+            Message::EntryMutate(EntryMutate::Placed(PlacedEntryOperation {
+                placement: did,
+                op: EntryOperation::Extend(relay_entry),
+                report: false,
+            })),
+            false,
+        ),
+        (
+            Message::EntryMutate(EntryMutate::RelayReplica { digest, hold: None }),
+            false,
+        ),
+        (
+            Message::RelayCustodyRoute(RelayCustodyRoute::FindHolder {
+                key: did,
+                request_id: uuid::Uuid::nil(),
+                excluded: Vec::new(),
+            }),
+            true,
+        ),
+        (
+            Message::RelayCustodyRoute(RelayCustodyRoute::Declare(crate::dht::RelayCustody::Holds)),
+            false,
+        ),
+        (
+            Message::RelayCustodyRoute(RelayCustodyRoute::AnnouncePrevious(Vec::new())),
+            false,
+        ),
+        (
+            Message::RelayCustodyRoute(RelayCustodyRoute::HolderFound {
+                key: did,
+                request_id: uuid::Uuid::nil(),
+                holder: None,
+                horizon: None,
+            }),
+            false,
+        ),
+    ];
+    for (msg, expected_reset) in reset_cases {
+        assert!(msg.kind().permits_destination_reset());
+        assert_eq!(msg.permits_destination_reset(), expected_reset, "{msg:?}");
+    }
+
+    let dest = StorageSyncDestination::physical_owner(did);
+    let push = Message::EntrySync(EntrySync::Push(EntrySyncPush {
+        purpose: StorageSyncPurpose::OwnershipHandoff,
+        destination: dest,
+        data: Vec::new(),
+    }));
+    let offer = Message::EntrySync(EntrySync::OfferRelayDigests {
+        carriers: Vec::new(),
+    });
+    assert!(push.kind().requires_storage_route());
+    assert_eq!(push.storage_sync_destination(), Some(dest));
+    assert!(offer.kind().requires_storage_route());
+    assert_eq!(offer.storage_sync_destination(), None);
     Ok(())
 }

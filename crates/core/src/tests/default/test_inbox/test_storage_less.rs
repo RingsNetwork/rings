@@ -21,7 +21,7 @@ use crate::error::Result;
 use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::message::MessageSigner;
-use crate::message::RelayHoldDigest;
+use crate::message::OperationDigest;
 use crate::swarm::application::ApplicationData;
 use crate::tests::default::credit_starvation::starve_every_lane;
 use crate::tests::default::prepare_node;
@@ -189,7 +189,7 @@ async fn test_a_hold_whose_refusal_is_lost_is_still_placed() -> Result<()> {
     let now_ms = get_epoch_ms();
     let held = HeldMessage::hold(payload, node3.swarm.transport.message_signer(), now_ms)?;
     let hold = EntryOperation::Extend(Entry::inbox_delta(&held)?).stamped(now_ms, node3.did())?;
-    let digest = RelayHoldDigest::of(&hold)?;
+    let digest = OperationDigest::of(&hold)?;
     node3
         .dht()
         .await_relay_hold(digest, hold.clone(), Some(node1.did()))?;
@@ -197,11 +197,11 @@ async fn test_a_hold_whose_refusal_is_lost_is_still_placed() -> Result<()> {
     node3
         .swarm
         .send_core_message_for_test(
-            Message::OperateEntry(PlacedEntryOperation {
+            Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
                 placement: inbox_key(offline),
                 op: hold.clone(),
                 report: false,
-            }),
+            })),
             node1.did(),
         )
         .await?;
@@ -209,7 +209,7 @@ async fn test_a_hold_whose_refusal_is_lost_is_still_placed() -> Result<()> {
     while let Some(payload) = node1.listen_once().await {
         if matches!(
             payload.transaction.data::<Message>()?,
-            Message::OperateEntry(_)
+            Message::EntryMutate(crate::message::EntryMutate::Placed(_))
         ) {
             break;
         }

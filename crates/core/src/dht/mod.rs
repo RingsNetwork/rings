@@ -72,6 +72,7 @@ pub use did::Did;
 pub use finger::FingerFixRequest;
 pub use finger::FingerTable;
 pub use finger::DEFAULT_FINGER_TABLE_SIZE;
+pub use relay_holder::PreviousHolder;
 pub use relay_holder::RelayCustody;
 pub use relay_holder::RelayReplication;
 /// Test helper exposing the scheduler deadline for an in-flight finger lookup.

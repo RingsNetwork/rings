@@ -171,6 +171,17 @@ impl MessageHandler {
             .await
     }
 
+    /// Forward `ctx` one hop toward its relay destination when this node is not its terminal hop,
+    /// returning `true` when forwarded and `false` when `ctx` terminates at this node.
+    pub(super) async fn forward_if_not_terminal(&self, ctx: &MessagePayload) -> Result<bool> {
+        if ctx.should_forward_from(self.dht.did) {
+            self.run_effects([CoreEffect::forward_payload(ctx, None)])
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Idempotently establish a DHT-driven transport connection.
     ///
     /// Self and already-connected peers are no-ops. `AlreadyConnected` is treated

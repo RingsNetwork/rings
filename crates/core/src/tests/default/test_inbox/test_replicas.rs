@@ -316,8 +316,10 @@ async fn test_a_chain_neighbours_loss_runs_the_chain_exchange_at_once() -> Resul
         let mut scan = node4.message_scan().await;
         while let Some(payload) = scan.next().await {
             let offer = payload.transaction.data::<Message>()?;
-            if matches!(offer, Message::RelayCarrierDigests(_))
-                && payload.transaction.origin() == node1.did()
+            if matches!(
+                offer,
+                Message::EntrySync(crate::message::EntrySync::OfferRelayDigests { .. })
+            ) && payload.transaction.origin() == node1.did()
             {
                 return Ok::<bool, crate::error::Error>(true);
             }

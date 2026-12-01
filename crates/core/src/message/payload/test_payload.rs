@@ -717,14 +717,15 @@ fn test_relay_destination_is_bound_to_transaction_destination_except_for_redirec
         vec![Bytes::from_static(b"inbox-element")],
         EntryKind::RelayMessage,
     );
-    let relay_inbox_op = Message::OperateEntry(PlacedEntryOperation {
-        placement: tx_destination,
-        op: EntryOperation::Extend(Entry {
-            kind: EntryKind::RelayMessage,
-            ..relay_inbox_entry
-        }),
-        report: false,
-    });
+    let relay_inbox_op =
+        Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
+            placement: tx_destination,
+            op: EntryOperation::Extend(Entry {
+                kind: EntryKind::RelayMessage,
+                ..relay_inbox_entry
+            }),
+            report: false,
+        }));
     assert!(!relay_inbox_op.permits_destination_reset());
     let relay_inbox_tx = Transaction::new(
         tx_destination,
@@ -1108,9 +1109,10 @@ async fn test_forward_payload_preserves_storage_route_next_hop_when_destination_
     use crate::dht::PeerRing;
     use crate::dht::StorageSyncDestination;
     use crate::dht::StorageSyncPurpose;
+    use crate::message::EntrySync;
+    use crate::message::EntrySyncPush;
     use crate::message::FindSuccessorReportHandler;
     use crate::message::FindSuccessorSend;
-    use crate::message::SyncEntriesWithSuccessor;
     use crate::storage::MemStorage;
 
     struct RecordingForwardSender {
@@ -1175,11 +1177,11 @@ async fn test_forward_payload_preserves_storage_route_next_hop_when_destination_
     };
 
     let sync_payload = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(SyncEntriesWithSuccessor {
+        Message::EntrySync(EntrySync::Push(EntrySyncPush {
             purpose: StorageSyncPurpose::AdditiveRepair,
             destination: StorageSyncDestination::PhysicalOwner(destination),
             data: Vec::new(),
-        }),
+        })),
         MessageSigner::new(&origin_key, TEST_NETWORK_ID),
         forwarder_did,
         destination,

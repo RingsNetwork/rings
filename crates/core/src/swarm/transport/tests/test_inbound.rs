@@ -9,9 +9,10 @@ use crate::dht::RelayCustody;
 use crate::dht::StorageSyncDestination;
 use crate::dht::StorageSyncPurpose;
 use crate::message::ConnectNode;
-use crate::message::FetchRelayInbox;
+use crate::message::EntryQuery;
+use crate::message::EntrySync;
+use crate::message::EntrySyncPush;
 use crate::message::PeerWireVersion;
-use crate::message::SyncEntriesWithSuccessor;
 use crate::message::WireVersionMismatch;
 use crate::message::WIRE_VERSION;
 use crate::swarm::callback::inbound_application_capacity_for_test;
@@ -72,7 +73,7 @@ async fn test_a_view_refusal_is_logged_once_at_debug_and_answered() -> Result<()
     let pending = pending_peer(&transport).await?;
     pending.admit(&transport).await?;
     let fetch = local_wire(
-        Message::FetchRelayInbox(FetchRelayInbox),
+        Message::EntryQuery(EntryQuery::RelayInbox),
         &pending.session,
         transport.dht.did,
     )?;
@@ -357,11 +358,11 @@ fn storage_message(local: Did, positions: [u32; 2]) -> Message {
             PlacedEntry::new(entry.did, entry)
         })
         .collect();
-    Message::SyncEntriesWithSuccessor(SyncEntriesWithSuccessor {
+    Message::EntrySync(EntrySync::Push(EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(local),
         data: entries,
-    })
+    }))
 }
 
 /// A DHT control message reporting `did` as a successor to no handler: handled, it changes

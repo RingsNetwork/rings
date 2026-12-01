@@ -136,12 +136,12 @@ async fn test_a_reassembled_message_orders_its_own_category_only() -> Result<()>
     let after = peer.custom_message_wire(&transport, b"after-the-reassembled")?;
     let after_delivery = carried(after, MessageCategory::Application);
     let storage = local_wire(
-        Message::FoundEntry(FoundEntry {
+        Message::EntryQueryReport(crate::message::EntryQueryReport::Affine(FoundEntry {
             data: None,
             misses: Vec::new(),
             resource: Did::from(91_u32),
             redundancy: 1,
-        }),
+        })),
         &peer.session,
         local,
     )?;
@@ -160,7 +160,7 @@ async fn test_a_reassembled_message_orders_its_own_category_only() -> Result<()>
     // later application frame did not.
     assert!(matches!(
         application.next_tapped().await?,
-        Message::FoundEntry(_)
+        Message::EntryQueryReport(_)
     ));
     assert!(matches!(
         application.next_tapped().await?,
@@ -211,12 +211,12 @@ async fn test_transport_preparation_authenticates_every_reserved_lane() -> Resul
         transport.dht.did,
     )?;
     let storage = local_wire(
-        Message::FoundEntry(FoundEntry {
+        Message::EntryQueryReport(crate::message::EntryQueryReport::Affine(FoundEntry {
             data: None,
             misses: Vec::new(),
             resource: Did::from(7_u32),
             redundancy: 1,
-        }),
+        })),
         &peer_session,
         transport.dht.did,
     )?;

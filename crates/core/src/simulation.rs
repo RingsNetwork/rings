@@ -744,11 +744,12 @@ mod tests {
     use crate::dht::StorageSyncDestination;
     use crate::dht::StorageSyncPurpose;
     use crate::ecc::SecretKey;
+    use crate::message::EntrySync;
+    use crate::message::EntrySyncPush;
     use crate::message::Message;
     use crate::message::MessagePayload;
     use crate::message::MessageSigner;
     use crate::message::NotifyPredecessorSend;
-    use crate::message::SyncEntriesWithSuccessor;
 
     #[tokio::test(start_paused = true)]
     async fn same_seed_replays_clock_uuid_and_delivery_choices() {
@@ -770,11 +771,11 @@ mod tests {
                 ScheduledDeliveryClass::Control,
             ),
             (
-                Message::SyncEntriesWithSuccessor(SyncEntriesWithSuccessor {
+                Message::EntrySync(EntrySync::Push(EntrySyncPush {
                     purpose: StorageSyncPurpose::AdditiveRepair,
                     destination: StorageSyncDestination::PhysicalOwner(did),
                     data: Vec::new(),
-                }),
+                })),
                 ScheduledDeliveryClass::Storage,
             ),
             (

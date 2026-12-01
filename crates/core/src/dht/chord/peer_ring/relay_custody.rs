@@ -28,7 +28,7 @@ use crate::dht::topology::TopologyState;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::RelayHoldDigest;
+use crate::message::OperationDigest;
 
 /// A relay hold this node wrote and keeps until a holder acknowledges it.
 #[derive(Debug)]
@@ -307,7 +307,7 @@ impl PeerRing {
     /// Lock the unacknowledged holds, a leaf of `Law (Lock order)`.
     fn lock_unacknowledged_relay_holds(
         &self,
-    ) -> Result<MutexGuard<'_, BTreeMap<RelayHoldDigest, KeptRelayHold>>> {
+    ) -> Result<MutexGuard<'_, BTreeMap<OperationDigest, KeptRelayHold>>> {
         self.unacknowledged_relay_holds
             .lock()
             .map_err(|_| Error::LockPoisoned)
@@ -321,7 +321,7 @@ impl PeerRing {
     /// earlier hold is forgotten for it.
     pub(crate) fn await_relay_hold(
         &self,
-        digest: RelayHoldDigest,
+        digest: OperationDigest,
         hold: EntryOperation,
         target: Option<Did>,
     ) -> Result<()> {
@@ -343,7 +343,7 @@ impl PeerRing {
     /// took it acknowledged it. The result says whether it was kept and is now forgotten.
     pub(crate) fn acknowledge_relay_hold(
         &self,
-        digest: RelayHoldDigest,
+        digest: OperationDigest,
         from: Did,
     ) -> Result<bool> {
         let mut kept = self.lock_unacknowledged_relay_holds()?;
@@ -360,7 +360,7 @@ impl PeerRing {
     /// sent to: a refusal names only a hold this node wrote and sent there.
     pub(crate) fn refused_relay_hold(
         &self,
-        digest: RelayHoldDigest,
+        digest: OperationDigest,
         from: Did,
     ) -> Result<Option<EntryOperation>> {
         Ok(self
@@ -372,7 +372,7 @@ impl PeerRing {
 
     /// Stop keeping the hold `digest`: it took effect here, it is refused for good, or its
     /// sender proof expired.
-    pub(crate) fn forget_relay_hold(&self, digest: RelayHoldDigest) -> Result<()> {
+    pub(crate) fn forget_relay_hold(&self, digest: OperationDigest) -> Result<()> {
         self.lock_unacknowledged_relay_holds()?.remove(&digest);
         Ok(())
     }
@@ -380,7 +380,7 @@ impl PeerRing {
     /// Every kept hold with its digest, to send again.
     pub(crate) fn unacknowledged_relay_holds(
         &self,
-    ) -> Result<Vec<(RelayHoldDigest, EntryOperation)>> {
+    ) -> Result<Vec<(OperationDigest, EntryOperation)>> {
         Ok(self
             .lock_unacknowledged_relay_holds()?
             .iter()

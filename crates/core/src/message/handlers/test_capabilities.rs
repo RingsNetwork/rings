@@ -20,7 +20,8 @@ use crate::ecc::keys::SigningSecretKey;
 use crate::ecc::SecretKey;
 use crate::error::Result;
 use crate::message::types::AppMessage;
-use crate::message::types::FetchRelayInbox;
+use crate::message::types::EntryMutate;
+use crate::message::types::EntryQuery;
 use crate::message::HandleMsg;
 use crate::message::HandlerCtx;
 use crate::message::Message;
@@ -158,13 +159,13 @@ async fn test_handler_ctx_clock_drives_storage_hold_expiry_without_sleeps() -> R
 
     let offline_del = DelegateeKey::new_with_seckey(&offline_sk)?;
     let fetch_payload = MessagePayload::new_send(
-        Message::FetchRelayInbox(FetchRelayInbox),
+        Message::EntryQuery(EntryQuery::RelayInbox),
         MessageSigner::new(&offline_del, TEST_NETWORK_ID),
         swarm.did(),
         swarm.did(),
     )?;
     let fetch_ctx = HandlerCtx::new_with_clock(&fetch_payload, Principal::Local, &clock);
-    let _ = handler.handle(&fetch_ctx, &FetchRelayInbox).await;
+    let _ = handler.handle(&fetch_ctx, &EntryQuery::RelayInbox).await;
 
     // 3. Direct PlacedEntryOperation stamping uses HandlerCtx's ManualClock.
     clock.set(base_ms + 2_000);
@@ -176,13 +177,15 @@ async fn test_handler_ctx_clock_drives_storage_hold_expiry_without_sleeps() -> R
         report: false,
     };
     let op_payload = MessagePayload::new_send(
-        Message::OperateEntry(placed.clone()),
+        Message::EntryMutate(EntryMutate::Placed(placed.clone())),
         MessageSigner::new(&local_del, TEST_NETWORK_ID),
         swarm.did(),
         swarm.did(),
     )?;
     let op_ctx = HandlerCtx::new_with_clock(&op_payload, Principal::Local, &clock);
-    handler.handle(&op_ctx, &placed).await?;
+    handler
+        .handle(&op_ctx, &EntryMutate::Placed(placed))
+        .await?;
 
     Ok(())
 }

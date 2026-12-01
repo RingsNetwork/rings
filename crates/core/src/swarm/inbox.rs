@@ -70,7 +70,7 @@ use crate::dht::StorageKey;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::handlers::storage::remove_relay_elements_at;
-use crate::message::FetchRelayInbox;
+use crate::message::EntryQuery;
 use crate::message::Message;
 use crate::message::PayloadSender;
 use crate::swarm::application::RelayConsumption;
@@ -218,7 +218,7 @@ impl SwarmInboxDelivery {
             last = self
                 .transport
                 .protocol_egress()
-                .send_message(Message::FetchRelayInbox(FetchRelayInbox), *member)
+                .send_message(Message::EntryQuery(EntryQuery::RelayInbox), *member)
                 .await
                 .map(drop);
             if last.is_ok() {

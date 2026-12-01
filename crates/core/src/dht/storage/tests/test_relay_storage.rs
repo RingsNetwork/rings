@@ -14,8 +14,8 @@ use crate::dht::StorageKey;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
+use crate::message::OperationDigest;
 use crate::message::Principal;
-use crate::message::RelayHoldDigest;
 use crate::storage::file::test_root::TempRoot;
 use crate::storage::file::FileStorage;
 use crate::storage::RecordAuthority;
@@ -160,10 +160,10 @@ fn stamped_hold(
     ring: &PeerRing,
     holder: &DelegateeKey,
     destination: Did,
-) -> Result<(RelayHoldDigest, EntryOperation)> {
+) -> Result<(OperationDigest, EntryOperation)> {
     let hold = EntryOperation::Extend(held_inbox_for(destination, holder)?)
         .stamped(get_epoch_ms(), ring.did)?;
-    Ok((RelayHoldDigest::of(&hold)?, hold))
+    Ok((OperationDigest::of(&hold)?, hold))
 }
 
 /// A kept hold is forgotten only on the acknowledgement of the node it was sent to, and only a

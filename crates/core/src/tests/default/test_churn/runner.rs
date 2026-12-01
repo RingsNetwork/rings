@@ -34,7 +34,7 @@ use crate::dht::StorageRepairOutcome;
 use crate::dht::StorageSyncDestination;
 use crate::dht::StorageSyncPurpose;
 use crate::ecc::tests::deterministic_key;
-use crate::message::SyncEntriesWithSuccessor;
+use crate::message::EntrySyncPush;
 use crate::simulation::model::ScheduledChurnEvent;
 use crate::simulation::model::SimAction;
 use crate::simulation::model::SimMaintenanceOutcome;
@@ -350,7 +350,7 @@ async fn seed_initial_storage(
         let receiver = sorted[(slot + 1) % sorted.len()];
         let receiver_did = nodes[receiver].did();
         let entry = derive_entry_for_owner(&nodes[receiver], slot);
-        let msg = SyncEntriesWithSuccessor {
+        let msg = EntrySyncPush {
             purpose: StorageSyncPurpose::AdditiveRepair,
             destination: StorageSyncDestination::PhysicalOwner(receiver_did),
             data: vec![entry],

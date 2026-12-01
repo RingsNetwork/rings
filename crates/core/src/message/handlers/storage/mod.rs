@@ -29,19 +29,26 @@ use crate::error::SendClass;
 use crate::message::effects::core_actor_steps;
 use crate::message::effects::yield_core_actor_step;
 use crate::message::effects::CoreEffect;
+use crate::message::handlers::relay_holder::handle_fetch_relay_inbox;
+use crate::message::handlers::relay_holder::handle_relay_custody_mutate_report;
+use crate::message::handlers::relay_holder::handle_relay_inbox_report;
+use crate::message::handlers::relay_holder::handle_replicate_relay_hold;
+use crate::message::handlers::relay_repair::handle_offer_relay_digests;
+use crate::message::handlers::relay_repair::handle_relay_carriers_wanted;
 use crate::message::handlers::relay_replica::replicate_taken_hold;
 use crate::message::handlers::HandlerContext;
-use crate::message::types::EntryStoreReport;
+use crate::message::types::EntryMutate;
+use crate::message::types::EntryMutateReport;
+use crate::message::types::EntryQuery;
+use crate::message::types::EntryQueryReport;
+use crate::message::types::EntrySync;
+use crate::message::types::EntrySyncAck;
+use crate::message::types::EntrySyncPush;
+use crate::message::types::EntrySyncReport;
 use crate::message::types::FoundEntry;
 use crate::message::types::Message;
 use crate::message::types::OperationDigest;
-use crate::message::types::RelayCarrierHeld;
-use crate::message::types::RelayCarrierRefused;
-use crate::message::types::RelayHoldDigest;
-use crate::message::types::SearchEntry;
 use crate::message::types::StoreOutcome;
-use crate::message::types::SyncEntriesWithSuccessor;
-use crate::message::types::SyncEntriesWithSuccessorReport;
 use crate::message::HandleMsg;
 use crate::message::MessageHandler;
 use crate::message::MessagePayload;
@@ -379,14 +386,16 @@ async fn handle_placed_entry_operation(
     let result = place_entry_operation(handler, context, msg).await;
     let is_hold = matches!(&msg.op, EntryOperation::Extend(entry) if entry.kind.is_relay_inbox());
     if is_hold && ctx.transaction.origin() != handler.dht.did {
-        let hold = RelayHoldDigest::of(&msg.op)?;
+        let hold = OperationDigest::of(&msg.op)?;
         let answer = match &result {
             Ok(()) => replicate_taken_hold(&handler.transport, &msg.op, ctx.transaction.origin())
                 .await?
-                .then_some(Message::RelayCarrierHeld(RelayCarrierHeld { hold })),
-            Err(error) if is_unplaced_hold(error) => {
-                Some(Message::RelayCarrierRefused(RelayCarrierRefused { hold }))
-            }
+                .then_some(Message::EntryMutateReport(EntryMutateReport::relay_held(
+                    hold,
+                ))),
+            Err(error) if is_unplaced_hold(error) => Some(Message::EntryMutateReport(
+                EntryMutateReport::relay_refused(hold),
+            )),
             Err(_) => None,
         };
         if let Some(answer) = answer {
@@ -479,7 +488,7 @@ async fn report_store(
             return;
         }
     };
-    let report = Message::EntryStoreReport(EntryStoreReport {
+    let report = Message::EntryMutateReport(EntryMutateReport::Affine {
         operation,
         placement: msg.placement,
         outcome: if stored {
@@ -504,7 +513,7 @@ pub(crate) async fn run_storage_repair_transport_effects<D: Discipline>(
     act: PeerRingAction,
 ) -> Result<()> {
     for (delivery, has_next) in core_actor_steps(act.coalesced_storage_sync_deliveries()?) {
-        let msg = SyncEntriesWithSuccessor::from_delivery(delivery);
+        let msg = EntrySyncPush::from_delivery(delivery);
         transport
             .send_storage_sync_or_defer(msg, egress, "storage_repair")
             .await?;
@@ -530,12 +539,12 @@ async fn handle_storage_search_act(
             handler
                 .run_effects([CoreEffect::send_report_message(
                     ctx,
-                    Message::FoundEntry(FoundEntry {
+                    Message::EntryQueryReport(EntryQueryReport::Affine(FoundEntry {
                         data: Some(evidence.entry),
                         misses: evidence.misses,
                         resource,
                         redundancy,
-                    }),
+                    })),
                 )])
                 .await
         }
@@ -543,12 +552,12 @@ async fn handle_storage_search_act(
             handler
                 .run_effects([CoreEffect::send_report_message(
                     ctx,
-                    Message::FoundEntry(FoundEntry {
+                    Message::EntryQueryReport(EntryQueryReport::Affine(FoundEntry {
                         data: None,
                         misses,
                         resource,
                         redundancy,
-                    }),
+                    })),
                 )])
                 .await
         }
@@ -663,11 +672,11 @@ pub(crate) async fn remove_relay_elements_at(
     handle_storage_store_act(transport.clone(), action, Attempts::Single).await
 }
 
-/// Validate a `SyncEntriesWithSuccessor` destination and resolve its next hop, or `None` if local.
+/// Validate an `EntrySyncPush` destination and resolve its next hop, or `None` if local.
 fn next_hop_for_sync_entries(
     handler: &MessageHandler,
     ctx: &MessagePayload,
-    msg: &SyncEntriesWithSuccessor,
+    msg: &EntrySyncPush,
 ) -> Result<Option<Did>> {
     if msg.destination.did() != ctx.relay.destination {
         return Err(Error::InvalidMessage(format!(
@@ -683,7 +692,7 @@ fn next_hop_for_sync_entries(
     handler.dht.next_hop_for_storage_sync(msg.destination)
 }
 
-/// Send a [`SyncEntriesWithSuccessorReport`] acknowledging durably persisted `acks`.
+/// Send an [`EntrySyncReport::Persisted`] acknowledging durably persisted `acks`.
 async fn report_synced_entries(
     handler: &MessageHandler,
     ctx: &MessagePayload,
@@ -694,139 +703,169 @@ async fn report_synced_entries(
     handler
         .run_effects([CoreEffect::send_report_message(
             ctx,
-            Message::SyncEntriesWithSuccessorReport(SyncEntriesWithSuccessorReport::new(
+            Message::EntrySyncReport(EntrySyncReport::Persisted(EntrySyncAck::new(
                 purpose,
                 destination,
                 handler.dht.did,
                 acks,
-            )),
+            ))),
         )])
         .await
 }
 
 #[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
 #[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
-impl HandleMsg<SearchEntry> for MessageHandler {
-    /// Look up the one placement `msg` interrogates: a value stored here is answered at once,
-    /// otherwise the search is forwarded toward the placement's owner.
-    async fn handle(&self, context: &HandlerContext<'_>, msg: &SearchEntry) -> Result<()> {
-        let ctx = context.payload();
-        // Redundancy 1: the lookup covers `msg.placement` alone, the sender's other placements
-        // are interrogated by their own searches.
-        let action = self.dht.entry_lookup(msg.placement, 1).await?;
-        handle_storage_search_act(self, ctx, action, msg.resource, msg.redundancy).await
-    }
-}
-
-#[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
-impl HandleMsg<FoundEntry> for MessageHandler {
-    async fn handle(&self, context: &HandlerContext<'_>, msg: &FoundEntry) -> Result<()> {
-        let ctx = context.payload();
-        if ctx.should_forward_from(self.dht.did) {
-            return self
-                .run_effects([CoreEffect::forward_payload(ctx, None)])
-                .await;
+impl HandleMsg<EntryQuery> for MessageHandler {
+    async fn handle(&self, context: &HandlerContext<'_>, msg: &EntryQuery) -> Result<()> {
+        match msg {
+            EntryQuery::Affine {
+                resource,
+                placement,
+                redundancy,
+            } => {
+                let ctx = context.payload();
+                // Redundancy 1: the lookup covers `placement` alone; the sender's other placements
+                // are interrogated by their own queries.
+                let action = self.dht.entry_lookup(*placement, 1).await?;
+                handle_storage_search_act(self, ctx, action, *resource, *redundancy).await
+            }
+            EntryQuery::RelayInbox => handle_fetch_relay_inbox(self, context).await,
         }
-        // Pre: this node started a local lookup for (resource, redundancy).
-        // Preservation: all remote-controlled FoundEntry fields are validated
-        // before local_cache_put or read-repair can write storage state.
-        let found_entry = msg.single_entry()?.cloned();
-        self.run_effects([CoreEffect::admit_storage_lookup_reply(
-            msg.resource,
-            msg.redundancy,
-            found_entry,
-            msg.misses.clone(),
-            context.introducer(),
-            context.now_ms(),
-        )])
-        .await
     }
 }
 
 #[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
 #[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
-impl HandleMsg<PlacedEntryOperation> for MessageHandler {
-    async fn handle(&self, context: &HandlerContext<'_>, msg: &PlacedEntryOperation) -> Result<()> {
-        handle_placed_entry_operation(self, context, msg).await
-    }
-}
-
-#[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
-impl HandleMsg<EntryStoreReport> for MessageHandler {
-    /// Pass a store report on toward its origin, or take it here, where it advances the receipt
-    /// of the operation it names (`swarm::transport::store_reports`). A report of an operation
-    /// this node does not await changes nothing.
-    async fn handle(&self, context: &HandlerContext<'_>, msg: &EntryStoreReport) -> Result<()> {
+impl HandleMsg<EntryQueryReport> for MessageHandler {
+    async fn handle(&self, context: &HandlerContext<'_>, msg: &EntryQueryReport) -> Result<()> {
         let ctx = context.payload();
-        let effect = if ctx.should_forward_from(self.dht.did) {
-            CoreEffect::forward_payload(ctx, None)
-        } else {
-            CoreEffect::record_store_report(msg.operation, msg.placement, msg.outcome)
-        };
-        self.run_effects([effect]).await
-    }
-}
-
-#[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
-impl HandleMsg<SyncEntriesWithSuccessor> for MessageHandler {
-    // received remote sync entry request
-    async fn handle(
-        &self,
-        context: &HandlerContext<'_>,
-        msg: &SyncEntriesWithSuccessor,
-    ) -> Result<()> {
-        let ctx = context.payload();
-        if let Some(next) = next_hop_for_sync_entries(self, ctx, msg)? {
-            return self
-                .run_effects([CoreEffect::forward_payload(ctx, Some(next))])
-                .await;
+        if self.forward_if_not_terminal(ctx).await? {
+            return Ok(());
         }
-
-        let sender = ctx.transaction.origin();
-        let acks = self
-            .transport
-            .persist_storage_sync_entries(msg, sender, context.introducer())
-            .await?;
-        if msg.purpose.permits_source_cleanup() {
-            if let Err(e) =
-                report_synced_entries(self, ctx, msg.purpose, msg.destination, acks).await
-            {
-                tracing::warn!("Failed to report synced entries: {e:?}");
+        match msg {
+            EntryQueryReport::Affine(found) => {
+                let found_entry = found.single_entry()?.cloned();
+                self.run_effects([CoreEffect::admit_storage_lookup_reply(
+                    found.resource,
+                    found.redundancy,
+                    found_entry,
+                    found.misses.clone(),
+                    context.introducer(),
+                    context.now_ms(),
+                )])
+                .await
+            }
+            EntryQueryReport::RelayInbox { inbox } => {
+                handle_relay_inbox_report(self, context, inbox.clone()).await
             }
         }
-        Ok(())
     }
 }
 
 #[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
 #[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
-impl HandleMsg<SyncEntriesWithSuccessorReport> for MessageHandler {
-    async fn handle(
-        &self,
-        context: &HandlerContext<'_>,
-        msg: &SyncEntriesWithSuccessorReport,
-    ) -> Result<()> {
-        let ctx = context.payload();
-        if ctx.should_forward_from(self.dht.did) {
-            return self
-                .run_effects([CoreEffect::forward_payload(ctx, None)])
-                .await;
+impl HandleMsg<EntryMutate> for MessageHandler {
+    async fn handle(&self, context: &HandlerContext<'_>, msg: &EntryMutate) -> Result<()> {
+        match msg {
+            EntryMutate::Placed(op) => handle_placed_entry_operation(self, context, op).await,
+            EntryMutate::RelayReplica { digest, hold } => {
+                handle_replicate_relay_hold(self, context, *digest, hold).await
+            }
         }
+    }
+}
 
-        let origin = ctx.transaction.origin();
-        if origin != msg.receiver {
-            return Err(Error::InvalidMessage(
-                "storage sync report receiver does not match signed report origin".to_string(),
-            ));
+#[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
+#[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
+impl HandleMsg<EntryMutateReport> for MessageHandler {
+    async fn handle(&self, context: &HandlerContext<'_>, msg: &EntryMutateReport) -> Result<()> {
+        let ctx = context.payload();
+        if self.forward_if_not_terminal(ctx).await? {
+            return Ok(());
         }
-        let acks =
-            self.transport
-                .take_pending_storage_sync_ack(ctx.transaction.tx_id, origin, msg)?;
-        let action = self.dht.acknowledge_synced_entries(&acks).await?;
-        finish_storage_action(action)
+        match msg {
+            EntryMutateReport::Affine {
+                operation,
+                placement,
+                outcome,
+            } => {
+                self.run_effects([CoreEffect::record_store_report(
+                    *operation, *placement, *outcome,
+                )])
+                .await
+            }
+            EntryMutateReport::RelayCustody { hold, outcome } => {
+                handle_relay_custody_mutate_report(self, context, *hold, *outcome).await
+            }
+        }
+    }
+}
+
+#[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
+#[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
+impl HandleMsg<EntrySync> for MessageHandler {
+    async fn handle(&self, context: &HandlerContext<'_>, msg: &EntrySync) -> Result<()> {
+        let ctx = context.payload();
+        match msg {
+            EntrySync::Push(push) => {
+                if let Some(next) = next_hop_for_sync_entries(self, ctx, push)? {
+                    return self
+                        .run_effects([CoreEffect::forward_payload(ctx, Some(next))])
+                        .await;
+                }
+                let sender = ctx.transaction.origin();
+                let acks = self
+                    .transport
+                    .persist_storage_sync_entries(push, sender, context.introducer())
+                    .await?;
+                if push.purpose.permits_source_cleanup() {
+                    if let Err(e) =
+                        report_synced_entries(self, ctx, push.purpose, push.destination, acks).await
+                    {
+                        tracing::warn!("Failed to report synced entries: {e:?}");
+                    }
+                }
+                Ok(())
+            }
+            EntrySync::OfferRelayDigests { carriers } => {
+                if self.forward_if_not_terminal(ctx).await? {
+                    return Ok(());
+                }
+                handle_offer_relay_digests(self, context, carriers).await
+            }
+        }
+    }
+}
+
+#[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
+#[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
+impl HandleMsg<EntrySyncReport> for MessageHandler {
+    async fn handle(&self, context: &HandlerContext<'_>, msg: &EntrySyncReport) -> Result<()> {
+        let ctx = context.payload();
+        if self.forward_if_not_terminal(ctx).await? {
+            return Ok(());
+        }
+        match msg {
+            EntrySyncReport::Persisted(ack) => {
+                let origin = ctx.transaction.origin();
+                if origin != ack.receiver {
+                    return Err(Error::InvalidMessage(
+                        "storage sync report receiver does not match signed report origin"
+                            .to_string(),
+                    ));
+                }
+                let acks = self.transport.take_pending_storage_sync_ack(
+                    ctx.transaction.tx_id,
+                    origin,
+                    ack,
+                )?;
+                let action = self.dht.acknowledge_synced_entries(&acks).await?;
+                finish_storage_action(action)
+            }
+            EntrySyncReport::RelayCarriersWanted { keys } => {
+                handle_relay_carriers_wanted(self, context, keys).await
+            }
+        }
     }
 }
 

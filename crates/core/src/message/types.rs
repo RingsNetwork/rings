@@ -8,44 +8,32 @@ use rings_transport::core::pool::ChannelLane;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::dht::entry::Entry;
-use crate::dht::entry::PlacedEntry;
-use crate::dht::entry::PlacedEntryOperation;
-use crate::dht::entry::PlacementMiss;
-use crate::dht::entry::SyncedEntryAck;
 use crate::dht::Did;
-use crate::dht::StorageSyncDelivery;
 use crate::dht::StorageSyncDestination;
-use crate::dht::StorageSyncPurpose;
 use crate::dht::TopoInfo;
 use crate::error::Error;
 use crate::error::Result;
 
 mod connect;
-mod relay_holder;
-mod store_report;
+mod storage;
 
 pub use connect::ConnectNode;
 pub use connect::ConnectStep;
 pub use connect::ContinuationStep;
 pub use connect::DhtProtocolMode;
-pub use relay_holder::AnnounceRelayHolder;
-pub use relay_holder::DeclareRelayCustody;
-pub use relay_holder::FetchRelayInbox;
-pub use relay_holder::FindRelayHolder;
-pub use relay_holder::PreviousRelayHolder;
-pub use relay_holder::RelayCarrierDigest;
-pub use relay_holder::RelayCarrierDigests;
-pub use relay_holder::RelayCarrierHeld;
-pub use relay_holder::RelayCarrierRefused;
-pub use relay_holder::RelayCarriersWanted;
-pub use relay_holder::RelayHoldDigest;
-pub use relay_holder::RelayHolderFound;
-pub use relay_holder::RelayInboxReport;
-pub use relay_holder::ReplicateRelayHold;
-pub use store_report::EntryStoreReport;
-pub use store_report::OperationDigest;
-pub use store_report::StoreOutcome;
+pub use storage::EntryMutate;
+pub use storage::EntryMutateReport;
+pub use storage::EntryQuery;
+pub use storage::EntryQueryReport;
+pub use storage::EntrySync;
+pub use storage::EntrySyncAck;
+pub use storage::EntrySyncPush;
+pub use storage::EntrySyncReport;
+pub use storage::FoundEntry;
+pub use storage::OperationDigest;
+pub use storage::RelayCarrierDigest;
+pub use storage::RelayCustodyRoute;
+pub use storage::StoreOutcome;
 
 /// MessageType use to find successor in a chord ring.
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -191,99 +179,6 @@ impl QueryForTopoInfoSend {
     /// Returns whether this query targets `local`.
     pub(crate) fn targets(&self, local: Did) -> bool {
         self.did == local
-    }
-}
-
-/// MessageType used to search a DHT storage entry.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct SearchEntry {
-    /// Entry identity being searched.
-    pub resource: Did,
-    /// Placement key being interrogated.
-    pub placement: Did,
-    /// Redundancy used by the requester for read-repair after a hit.
-    pub redundancy: u16,
-}
-
-/// MessageType used to report a found DHT storage entry (or placement misses) to the origin.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct FoundEntry {
-    /// Single entry stored for [`Self::resource`], or `None` on a placement miss.
-    pub data: Option<Entry>,
-    /// Placement misses observed while answering [`SearchEntry`].
-    pub misses: Vec<PlacementMiss>,
-    /// Entry identity searched by the requester.
-    pub resource: Did,
-    /// Redundancy used by the requester for read-repair after this hit.
-    pub redundancy: u16,
-}
-
-impl FoundEntry {
-    /// Returns the validated single entry carried by this response.
-    ///
-    /// Post: `Ok(None)` iff this is a miss-only response.
-    /// Post: `Ok(Some(_))` iff this response carries an entry whose DID equals [`Self::resource`].
-    pub(crate) fn single_entry(&self) -> Result<Option<&Entry>> {
-        match &self.data {
-            None => Ok(None),
-            Some(entry) if entry.did == self.resource => Ok(Some(entry)),
-            Some(_) => Err(Error::InvalidMessage(
-                "FoundEntry entry DID does not match searched resource".to_string(),
-            )),
-        }
-    }
-}
-
-/// MessageType after `FindSuccessorSend` and syncing data.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct SyncEntriesWithSuccessor {
-    /// Transition kind controlling whether reports may clean up sender storage.
-    pub purpose: StorageSyncPurpose,
-    /// Destination semantics used by relay nodes for this sync payload.
-    pub destination: StorageSyncDestination,
-    /// Entries to sync to the new successor, paired with their placement keys.
-    pub data: Vec<PlacedEntry>,
-}
-
-impl SyncEntriesWithSuccessor {
-    /// Convert a lowered storage-sync delivery into the wire message.
-    pub(crate) fn from_delivery(delivery: StorageSyncDelivery) -> Self {
-        let (purpose, destination, data) = delivery.into_message_parts();
-        Self {
-            purpose,
-            destination,
-            data,
-        }
-    }
-}
-
-/// MessageType used to acknowledge durable storage of synced entries.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct SyncEntriesWithSuccessorReport {
-    /// Transition kind of the original sync payload.
-    pub purpose: StorageSyncPurpose,
-    /// Original storage-sync destination semantics.
-    pub destination: StorageSyncDestination,
-    /// Physical receiver that produced this report.
-    pub receiver: Did,
-    /// Placement keys and exact values durably persisted by the sync receiver.
-    pub acks: Vec<SyncedEntryAck>,
-}
-
-impl SyncEntriesWithSuccessorReport {
-    /// Build a durable-storage acknowledgement report.
-    pub(crate) fn new(
-        purpose: StorageSyncPurpose,
-        destination: StorageSyncDestination,
-        receiver: Did,
-        acks: Vec<SyncedEntryAck>,
-    ) -> Self {
-        Self {
-            purpose,
-            destination,
-            receiver,
-            acks,
-        }
     }
 }
 
@@ -490,48 +385,28 @@ macro_rules! with_message_variants {
             2 => FindSuccessorReport(FindSuccessorReport): DhtControl, NoStorageRoute,
             /// Remote message of notify a predecessor.
             3 => NotifyPredecessorSend(NotifyPredecessorSend): DhtControl, NoStorageRoute,
-            /// Remote message for searching an entry.
-            4 => SearchEntry(SearchEntry): Storage, NoStorageRoute,
-            /// Response when an entry (or miss evidence) is reported.
-            5 => FoundEntry(FoundEntry): Storage, NoStorageRoute,
-            /// Remote message for entry operations.
-            6 => OperateEntry(PlacedEntryOperation): Storage, NoStorageRoute,
-            /// Remote message for entry syncing.
-            7 => SyncEntriesWithSuccessor(SyncEntriesWithSuccessor): Storage, StorageRoute,
-            /// Response after synced entries are durably persisted.
-            8 => SyncEntriesWithSuccessorReport(SyncEntriesWithSuccessorReport): Storage, NoStorageRoute,
+            /// Remote query for an affine DHT entry or a recipient's relay inbox.
+            4 => EntryQuery(EntryQuery): Storage, NoStorageRoute,
+            /// Response to an [`EntryQuery`].
+            5 => EntryQueryReport(EntryQueryReport): Storage, NoStorageRoute,
+            /// Remote entry mutation (placed CRDT operation or relay-chain hold replication).
+            6 => EntryMutate(EntryMutate): Storage, NoStorageRoute,
+            /// Outcome report for an [`EntryMutate`] (affine store report or relay custody ack/refusal).
+            7 => EntryMutateReport(EntryMutateReport): Storage, NoStorageRoute,
+            /// Anti-entropy or ownership-handoff entry synchronization (entry batch push or relay digest offer).
+            8 => EntrySync(EntrySync): Storage, StorageRoute,
+            /// Response to an [`EntrySync`] (persisted entry acks or wanted relay carrier keys).
+            9 => EntrySyncReport(EntrySyncReport): Storage, NoStorageRoute,
+            /// Relay custody declaration, previous-holder propagation, or owner-routed holder resolution.
+            10 => RelayCustodyRoute(RelayCustodyRoute): Storage, NoStorageRoute,
             /// Application-plane message tagged by protocol discriminator.
-            9 => App(AppMessage): Application, NoStorageRoute,
+            11 => App(AppMessage): Application, NoStorageRoute,
             /// Remote message of query topological info of a node.
-            10 => QueryForTopoInfoSend(QueryForTopoInfoSend): DhtControl, NoStorageRoute,
+            12 => QueryForTopoInfoSend(QueryForTopoInfoSend): DhtControl, NoStorageRoute,
             /// Response of QueryForTopoInfoSend.
-            11 => QueryForTopoInfoReport(QueryForTopoInfoReport): DhtControl, NoStorageRoute,
-            /// A node passing the previous relay holder it knows to its successor head.
-            12 => AnnounceRelayHolder(AnnounceRelayHolder): Storage, NoStorageRoute,
-            /// A recipient fetching its relay inbox from its holder.
-            13 => FetchRelayInbox(FetchRelayInbox): Storage, NoStorageRoute,
-            /// The holder's answer to FetchRelayInbox.
-            14 => RelayInboxReport(RelayInboxReport): Storage, NoStorageRoute,
-            /// A relay hold refused by its target, reported to its writer.
-            15 => RelayCarrierRefused(RelayCarrierRefused): Storage, NoStorageRoute,
-            /// A relay hold taken by its holder, acknowledged to its writer.
-            16 => RelayCarrierHeld(RelayCarrierHeld): Storage, NoStorageRoute,
-            /// A keeper asking a relay key's owner for its holder.
-            17 => FindRelayHolder(FindRelayHolder): Storage, NoStorageRoute,
-            /// The owner's answer to FindRelayHolder.
-            18 => RelayHolderFound(RelayHolderFound): Storage, NoStorageRoute,
-            /// A holder forwarding a hold it took to another member of the hold's key.
-            19 => ReplicateRelayHold(ReplicateRelayHold): Storage, NoStorageRoute,
-            /// A node's declaration of relay custody once it changes after the handshake.
-            20 => DeclareRelayCustody(DeclareRelayCustody): Storage, NoStorageRoute,
-            /// A member's coalesced repair offer to one chain neighbour.
-            21 => RelayCarrierDigests(RelayCarrierDigests): Storage, NoStorageRoute,
-            /// A chain neighbour asking for the carriers it lacks.
-            22 => RelayCarriersWanted(RelayCarriersWanted): Storage, NoStorageRoute,
-            /// The owner's report of a reported entry operation, to its origin (#866).
-            23 => EntryStoreReport(EntryStoreReport): Storage, NoStorageRoute,
+            13 => QueryForTopoInfoReport(QueryForTopoInfoReport): DhtControl, NoStorageRoute,
             /// A leaving node's best-effort departure announcement to its predecessor and successor head (#1057).
-            24 => Leave(Leave): DhtControl, NoStorageRoute,
+            14 => Leave(Leave): DhtControl, NoStorageRoute,
         }
     };
 }
@@ -550,7 +425,7 @@ macro_rules! message_requires_storage_route {
 /// Extract an optional [`StorageSyncDestination`] from a message variant body according to its storage-route marker.
 macro_rules! message_storage_destination {
     (StorageRoute, $body:expr) => {
-        Some($body.destination)
+        $body.storage_sync_destination()
     };
     (NoStorageRoute, $body:expr) => {{
         let _ = $body;
@@ -624,9 +499,9 @@ macro_rules! define_message_model {
                 matches!(
                     self,
                     Self::FindSuccessorSend
-                        | Self::FindRelayHolder
-                        | Self::OperateEntry
-                        | Self::SearchEntry
+                        | Self::EntryQuery
+                        | Self::EntryMutate
+                        | Self::RelayCustodyRoute
                 )
             }
 
@@ -749,8 +624,10 @@ impl Message {
     /// holder the writer's view names and are never redirected in flight.
     pub(crate) fn permits_destination_reset(&self) -> bool {
         match self {
-            Self::FindSuccessorSend(_) | Self::FindRelayHolder(_) | Self::SearchEntry(_) => true,
-            Self::OperateEntry(msg) => !msg.op.kind().is_relay_inbox(),
+            Self::FindSuccessorSend(_)
+            | Self::EntryQuery(EntryQuery::Affine { .. })
+            | Self::RelayCustodyRoute(RelayCustodyRoute::FindHolder { .. }) => true,
+            Self::EntryMutate(EntryMutate::Placed(msg)) => !msg.op.kind().is_relay_inbox(),
             _ => false,
         }
     }

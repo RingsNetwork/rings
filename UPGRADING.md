@@ -11,13 +11,14 @@ from `0.39.x` / `0.40.x` or `1.0.0-pre.*` builds.
   `Error::IncompatibleWireVersion` (JSON-RPC error `210`). There is no multi-version negotiation:
   any future wire-version bump is a coordinated cutover, and `1.0.x` patch/minor releases preserve
   `WIRE_VERSION = 7`. Binary `postcard` serialization of `Did` (`[u8; 20]`) and `PublicKey<SIZE>`
-  (`[u8; SIZE]`), compact `PacketRoute` / `PacketSlots` elision in `WirePayload` (eliding duplicate
-  delegation/timestamps on initial/1-hop frames and redundant `destination`/`next_hop` DIDs), and
-  generalized multi-step binary handshake frames (`Message::Connect(ConnectNode)` carrying
-  `(ConnectStep, Bytes)`) are cut over without legacy disk-format or text-SDP shims: under the
-  `RecordAuthority` decode law, non-authoritative local stores (`Disposable`, `DurableCache`, and
-  `Retained`, including `dht-removals` and `relay-inbox`) intentionally retire undecodable records
-  from pre-`WIRE_VERSION = 7` schemas on read. This wire format also carries the world-facing onion
+   (`[u8; SIZE]`), compact `PacketRoute` / `PacketSlots` elision in `WirePayload` (eliding duplicate
+   delegation/timestamps on initial/1-hop frames and redundant `destination`/`next_hop` DIDs),
+   unified `EntryQuery` / `EntryMutate` / `EntrySync` / `RelayCustodyRoute` storage & relay-custody
+   messages, native `Message::App(AppMessage)`, and generalized multi-step binary handshake frames
+   (`Message::Connect(ConnectNode)` carrying `(ConnectStep, Bytes)`) are cut over without legacy
+   disk-format or text-SDP shims: under the `RecordAuthority` decode law, non-authoritative local
+   stores (`Disposable`, `DurableCache`, and `Retained`, including `dht-removals` and `relay-inbox`)
+   intentionally retire undecodable records from pre-`WIRE_VERSION = 7` schemas on read. This wire format also carries the world-facing onion
   service symbol `udp` and its length-prefixed session codec (`OnionUdpClientFrame` /
   `OnionUdpServerFrame`), so `udp` exit registrations and `onion::udp` sessions interoperate only
   between matching `WIRE_VERSION = 7` nodes.
@@ -46,14 +47,14 @@ from `0.39.x` / `0.40.x` or `1.0.0-pre.*` builds.
 
 ## Operator Upgrade Checklist (0.39 / 0.40 → 1.0)
 
-1. **Upgrade all overlay peers to `WIRE_VERSION = 6`.** Verify a remote seed's wire version via
-   `nodeDid` (`"wire_version": 6`) before connecting; pre-`1.0` nodes or older `pre.*` builds on
-   earlier wire versions are refused with JSON-RPC error `210`. Because `WIRE_VERSION = 6` cuts
-   over compact binary `WirePayload` (`Did`, `PublicKey`, `WireHopVerification`, `WireRelay`) and
-   multi-step binary handshake frames without legacy decoders, pre-`WIRE_VERSION = 6` records in
-   `Disposable`, `DurableCache`, and `Retained` stores (`data`,
-   `dht-removals`, `relay-inbox`, `onion-entry-guards`, `measure`, `provisional-evidence`) are
-   retired automatically on read under `RecordAuthority::retires_undecodable()`.
+1. **Upgrade all overlay peers to `WIRE_VERSION = 7`.** Verify a remote seed's wire version via
+   `nodeDid` (`"wire_version": 7`) before connecting; pre-`1.0` nodes or older `pre.*` builds on
+   earlier wire versions are refused with JSON-RPC error `210`. Because `WIRE_VERSION = 7` cuts
+   over unified `LinkFrame` framing, compact binary `WirePayload` (`PacketRoute` / `PacketSlots`),
+   unified `Entry` / `Relay` custody messages, and multi-step binary handshake frames without legacy
+   decoders, pre-`WIRE_VERSION = 7` records in `Disposable`, `DurableCache`, and `Retained` stores
+   (`data`, `dht-removals`, `relay-inbox`, `onion-entry-guards`, `measure`) are retired
+   automatically on read under `RecordAuthority::retires_undecodable()`.
 2. **Verify `config.yaml` fields.**
    - Remove deprecated keys (`ecdsa_key`, `session_manager`, `onion_http_proxy_service`,
      `max_circuits`, `max_streams_per_circuit`); `config.yaml` rejects unknown fields.

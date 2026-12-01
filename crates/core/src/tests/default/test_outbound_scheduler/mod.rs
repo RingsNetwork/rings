@@ -829,12 +829,12 @@ async fn test_submitted_control_preempts_a_ready_bulk_tail() -> Result<()> {
     let storage_send = tokio::spawn(async move {
         storage_swarm
             .send_direct_core_message_for_test(
-                Message::FoundEntry(FoundEntry {
+                Message::EntryQueryReport(crate::message::EntryQueryReport::Affine(FoundEntry {
                     data: None,
                     misses: Vec::new(),
                     resource: Did::from(91_u32),
                     redundancy: 1,
-                }),
+                })),
                 peer,
             )
             .await
@@ -884,7 +884,7 @@ async fn test_submitted_control_preempts_a_ready_bulk_tail() -> Result<()> {
                 .ok_or_else(|| invalid_test_state("message stream closed before control frame"))?;
             match payload.transaction.data::<Message>()? {
                 Message::App(_) => observed.push("bulk"),
-                Message::FoundEntry(_) => observed.push("storage"),
+                Message::EntryQueryReport(_) => observed.push("storage"),
                 Message::FindSuccessorReport(_) => observed.push("control"),
                 _ => {}
             }

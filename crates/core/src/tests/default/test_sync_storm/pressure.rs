@@ -53,7 +53,7 @@ async fn submit_yield_pressure(
     let outcome = nodes[sender]
         .swarm
         .transport
-        .send_storage_sync_tracked(SyncEntriesWithSuccessor {
+        .send_storage_sync_tracked(EntrySyncPush {
             purpose: StorageSyncPurpose::AdditiveRepair,
             destination: StorageSyncDestination::PhysicalOwner(nodes[receiver].did()),
             data,
