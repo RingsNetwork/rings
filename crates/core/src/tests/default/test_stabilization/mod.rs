@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 use rings_transport::connections::dummy_controlled;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
@@ -235,7 +236,10 @@ fn entry_for_remote_repair_placement(node: &Node, successor: Did) -> Result<(Ent
     ) {
         // `rotate_affine(n)[0] = self`, so choosing the witnessed placement as the entry key
         // deterministically makes it one of the repair placements for every non-zero redundancy.
-        return Ok((live_entry(placement, vec![], EntryKind::Data), placement));
+        return Ok((
+            live_entry(placement, vec![Bytes::from_static(b"v")], EntryKind::Data),
+            placement,
+        ));
     }
     Err(Error::InvalidMessage(
         "remote repair fixture DID did not route remotely".to_string(),

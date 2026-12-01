@@ -150,39 +150,31 @@ fn test_data_topic_buffer_join_commutes_across_distinct_same_timestamp_proofs() 
     let key1 = crate::ecc::SecretKey::random();
     let key2 = crate::ecc::SecretKey::random();
     let actor_did: Did = key1.address().into();
-    let signer1 = crate::delegation::DelegateeKey::new_with_seckey(&key1)?;
-    let signer2 = crate::delegation::DelegateeKey::new_with_seckey(&key2)?;
+    let signer1 = crate::delegation::DelegateeKey::new_with_seckey_at(&key1, u64::MAX / 2, 0)?;
+    let signer2 = crate::delegation::DelegateeKey::new_with_seckey_at(&key2, u64::MAX / 2, 0)?;
 
     let topic = "proven-commute";
-    let base_entry = overwrite_delta(topic, "item", 1)?;
-    let EntryOperation::Overwrite(mut op1) = EntryOperation::Overwrite(base_entry.clone())
+    let base_entry =
+        data_entry(topic, "item")?.stamp_delta(EntryVersion::new(NOW_MS, actor_did, actor_did))?;
+    let EntryOperation::Extend(op1) = EntryOperation::Extend(base_entry.clone())
         .with_author_proofs(
             actor_did,
             crate::message::MessageSigner::new(&signer1, TEST_NETWORK_ID),
             NOW_MS,
         )?
     else {
-        unreachable!("overwrite yields overwrite")
+        unreachable!("extend yields extend")
     };
-    let EntryOperation::Overwrite(op2) = EntryOperation::Overwrite(base_entry).with_author_proofs(
+    let EntryOperation::Extend(op2) = EntryOperation::Extend(base_entry).with_author_proofs(
         actor_did,
         crate::message::MessageSigner::new(&signer2, TEST_NETWORK_ID),
         NOW_MS,
     )?
     else {
-        unreachable!("overwrite yields overwrite")
+        unreachable!("extend yields extend")
     };
 
-    op1.crdt
-        .proofs
-        .retain(|p| matches!(p.key, provenance::DataProofKey::Add(_, _)));
-    let mut proofs2 = op2
-        .crdt
-        .proofs
-        .iter()
-        .filter(|p| matches!(p.key, provenance::DataProofKey::Add(_, _)))
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut proofs2 = op2.crdt.proofs.clone();
     assert!(!op1.crdt.proofs.is_empty());
     assert_eq!(op1.crdt.proofs.len(), proofs2.len());
     for (p1, p2) in op1.crdt.proofs.iter().zip(proofs2.iter_mut()) {
@@ -713,23 +705,32 @@ fn test_removal_leaves_the_retention_bound_unchanged() -> Result<()> {
 #[test]
 fn test_admission_bounds_every_payload_size() -> Result<()> {
     let did = Entry::gen_did("topic")?;
-    let at_bound = Entry::new(
-        did,
-        vec![Bytes::from("x".repeat(ENTRY_PAYLOAD_MAX_BYTES))],
-        EntryKind::Data,
-    );
-    with_retention(at_bound, NOW_MS + 1_000).validate_admissible_at(NOW_MS, TEST_NETWORK_ID)?;
+    let key = crate::tests::test_data_key(1);
+    let at_bound = crate::tests::sign_data_operation(
+        EntryOperation::Extend(with_retention(
+            Entry::new(
+                did,
+                vec![Bytes::from("x".repeat(ENTRY_PAYLOAD_MAX_BYTES))],
+                EntryKind::Data,
+            ),
+            NOW_MS + 1_000,
+        ))
+        .stamped(NOW_MS, key.delegator_did())?,
+        &key,
+        NOW_MS,
+    )?
+    .entry()
+    .clone();
+    at_bound
+        .clone()
+        .validate_admissible_at(NOW_MS, TEST_NETWORK_ID)?;
 
-    let oversize = Entry::new(
-        did,
-        vec![
-            Bytes::from("small"),
-            Bytes::from("x".repeat(ENTRY_PAYLOAD_MAX_BYTES + 1)),
-        ],
-        EntryKind::Data,
-    );
+    let mut oversize = at_bound;
+    oversize
+        .data
+        .push(Bytes::from("x".repeat(ENTRY_PAYLOAD_MAX_BYTES + 1)));
     assert!(matches!(
-        with_retention(oversize, NOW_MS + 1_000).validate_admissible_at(NOW_MS, TEST_NETWORK_ID),
+        oversize.validate_admissible_at(NOW_MS, TEST_NETWORK_ID),
         Err(Error::EntryPayloadExceedsMax)
     ));
     Ok(())
@@ -750,7 +751,16 @@ fn test_is_live_at_requires_a_bound_after_now() -> Result<()> {
 #[test]
 fn test_admission_bounds_the_retention_bound() -> Result<()> {
     let limit = NOW_MS + u128::from(MAX_TTL_MS) + TS_OFFSET_TOLERANCE_MS;
-    let delta = data_delta("topic", "value", 1)?;
+    let key = crate::tests::test_data_key(1);
+    let mut delta = crate::tests::sign_data_operation(
+        EntryOperation::Extend(data_entry("topic", "value")?)
+            .stamped(NOW_MS, key.delegator_did())?,
+        &key,
+        NOW_MS,
+    )?
+    .entry()
+    .clone();
+    delta.expires_at_ms = None;
 
     assert!(matches!(
         delta
@@ -776,7 +786,18 @@ fn test_admission_bounds_the_retention_bound() -> Result<()> {
 #[test]
 fn test_admission_bounds_every_version_logical_time() -> Result<()> {
     let clock_bound = NOW_MS + TS_OFFSET_TOLERANCE_MS;
-    let base = admissible_delta("topic", "value", 1)?;
+    let key = crate::tests::test_data_key(1);
+    let base = crate::tests::sign_data_operation(
+        EntryOperation::Extend(with_retention(
+            data_entry("topic", "value")?,
+            NOW_MS + 1_000,
+        ))
+        .stamped(NOW_MS, key.delegator_did())?,
+        &key,
+        NOW_MS,
+    )?
+    .entry()
+    .clone();
 
     let mut ahead_dot = base.clone();
     ahead_dot.crdt.dots = vec![EntryDot::for_index(version_at(clock_bound + 1), 0)?];
@@ -792,7 +813,7 @@ fn test_admission_bounds_every_version_logical_time() -> Result<()> {
         Err(Error::EntryVersionAheadOfClock)
     ));
 
-    let mut ahead_tombstone = base.clone();
+    let mut ahead_tombstone = base;
     ahead_tombstone.crdt.tombstones = vec![EntryTombstone::of(
         &element("value")?,
         EntryDot::for_index(version_at(clock_bound + 1), 0)?,
@@ -802,10 +823,20 @@ fn test_admission_bounds_every_version_logical_time() -> Result<()> {
         Err(Error::EntryVersionAheadOfClock)
     ));
 
-    let mut at_bound = base;
-    at_bound.crdt.dots = vec![EntryDot::for_index(version_at(clock_bound), 0)?];
-    at_bound.crdt.register = Some(version_at(clock_bound));
-    at_bound.validate_admissible_at(NOW_MS, TEST_NETWORK_ID)?;
+    let at_bound = crate::tests::sign_data_operation(
+        EntryOperation::Overwrite(with_retention(
+            data_entry("topic", "value")?,
+            NOW_MS + 1_000,
+        ))
+        .stamped(clock_bound, key.delegator_did())?,
+        &key,
+        clock_bound,
+    )?
+    .entry()
+    .clone();
+    at_bound
+        .clone()
+        .validate_admissible_at(NOW_MS, TEST_NETWORK_ID)?;
     Ok(())
 }
 
@@ -921,30 +952,39 @@ fn test_fair_per_actor_truncation_preserves_other_writers_and_lattice_laws() -> 
 fn test_cross_actor_tombstone_evicted_on_late_honest_arrival_and_rejected_when_held() -> Result<()>
 {
     let topic_did = Entry::gen_did("shared-topic-out-of-order")?;
-    let honest = Did::from(10u32);
-    let attacker = Did::from(99u32);
+    let honest_key = crate::tests::test_data_key(10);
+    let attacker_key = crate::tests::test_data_key(99);
+    let honest = honest_key.delegator_did();
+    let attacker = attacker_key.delegator_did();
     let honest_value = Bytes::from("honest-record");
 
-    let honest_entry = EntryOperation::Extend(Entry::new(
-        topic_did,
-        vec![honest_value.clone()],
-        EntryKind::Data,
-    ))
-    .stamped(50, honest)?
+    let honest_entry = crate::tests::sign_data_operation(
+        EntryOperation::Extend(Entry::new(
+            topic_did,
+            vec![honest_value.clone()],
+            EntryKind::Data,
+        ))
+        .stamped(50, honest)?,
+        &honest_key,
+        50,
+    )?
     .entry()
     .clone();
 
-    let mut attacker_entry = Entry::new(
-        topic_did,
-        vec![Bytes::from("attacker-record")],
-        EntryKind::Data,
-    )
-    .stamp_delta(EntryVersion::new(100, attacker, attacker))?;
-    let attacker_dot = attacker_entry.crdt.dots[0];
-    attacker_entry
-        .crdt
-        .tombstones
-        .push(EntryTombstone::of(&honest_value, attacker_dot));
+    let attacker_seed = crate::tests::sign_data_operation(
+        EntryOperation::Extend(Entry::new(
+            topic_did,
+            vec![Bytes::from("attacker-record"), honest_value.clone()],
+            EntryKind::Data,
+        ))
+        .stamped(100, attacker)?,
+        &attacker_key,
+        100,
+    )?
+    .entry()
+    .clone();
+    let attacker_entry =
+        crate::tests::signed_tombstone_on(&attacker_seed, &["honest-record"], 101, 99)?;
 
     // Actor-scoped tombstones allow both sync orders and commute (`A ⊔ B == B ⊔ A`) while keeping
     // `honest-record` alive.
@@ -956,12 +996,16 @@ fn test_cross_actor_tombstone_evicted_on_late_honest_arrival_and_rejected_when_h
     assert_entry_data_set(&honest_first, &["honest-record", "attacker-record"])?;
 
     // Forged tombstone impersonating `honest` with a synthetic operation digest is rejected.
-    let mut forged_honest_tomb = EntryOperation::Extend(Entry::new(
-        topic_did,
-        vec![Bytes::from("attacker-cover")],
-        EntryKind::Data,
-    ))
-    .stamped(120, attacker)?
+    let mut forged_honest_tomb = crate::tests::sign_data_operation(
+        EntryOperation::Extend(Entry::new(
+            topic_did,
+            vec![Bytes::from("attacker-cover")],
+            EntryKind::Data,
+        ))
+        .stamped(120, attacker)?,
+        &attacker_key,
+        120,
+    )?
     .entry()
     .clone();
     let forged_dot = EntryDot::for_index(EntryVersion::new(120, honest, Did::from(9999u32)), 0)?;
@@ -989,8 +1033,10 @@ fn test_cross_actor_tombstone_evicted_on_late_honest_arrival_and_rejected_when_h
 fn test_shared_payload_join_associativity_accumulated_register_sync_and_payload_copy_defense(
 ) -> Result<()> {
     let topic_did = Entry::gen_did("shared-payload-associativity")?;
-    let actor_a = Did::from(10u32);
-    let actor_b = Did::from(20u32);
+    let key_a = crate::tests::test_data_key(10);
+    let key_b = crate::tests::test_data_key(20);
+    let actor_a = key_a.delegator_did();
+    let actor_b = key_b.delegator_did();
 
     let mut flood_items = vec![Bytes::from("shared")];
     flood_items.extend((1..ENTRY_DATA_MAX_LEN).map(|i| Bytes::from(format!("flood-{i}"))));
@@ -1011,31 +1057,43 @@ fn test_shared_payload_join_associativity_accumulated_register_sync_and_payload_
     assert!(left_assoc.data.contains(&Bytes::from("a-newer")));
 
     // Accumulated state 1: Overwrite by A at t=100, then Extend by B at t=200.
-    let overwrite_a = EntryOperation::Overwrite(Entry::new(
-        topic_did,
-        vec![Bytes::from("a-base")],
-        EntryKind::Data,
-    ))
-    .stamped(100, actor_a)?;
+    let overwrite_a = crate::tests::sign_data_operation(
+        EntryOperation::Overwrite(Entry::new(
+            topic_did,
+            vec![Bytes::from("a-base")],
+            EntryKind::Data,
+        ))
+        .stamped(100, actor_a)?,
+        &key_a,
+        100,
+    )?;
     let base_a = overwrite_a.entry().clone();
-    let extend_b = EntryOperation::Extend(Entry::new(
-        topic_did,
-        vec![Bytes::from("b-ext")],
-        EntryKind::Data,
-    ))
-    .stamped(200, actor_b)?;
+    let extend_b = crate::tests::sign_data_operation(
+        EntryOperation::Extend(Entry::new(
+            topic_did,
+            vec![Bytes::from("b-ext")],
+            EntryKind::Data,
+        ))
+        .stamped(200, actor_b)?,
+        &key_b,
+        200,
+    )?;
     let accumulated_ab = base_a.clone().operate(200, extend_b, actor_b)?;
     accumulated_ab.validate_data_sync_on_local(None)?;
     accumulated_ab.validate_data_sync_on_local(Some(&base_a))?;
     base_a.validate_data_sync_on_local(Some(&accumulated_ab))?;
 
     // Accumulated state 2: Overwrite of 1 item by A at t=100, then Tombstone by A at t=150.
-    let tomb_a = EntryOperation::Tombstone(Entry::new(
-        topic_did,
-        vec![Bytes::from("a-base")],
-        EntryKind::Data,
-    ))
-    .stamped(150, actor_a)?;
+    let tomb_a = crate::tests::sign_data_operation(
+        EntryOperation::Tombstone(Entry::new(
+            topic_did,
+            vec![Bytes::from("a-base")],
+            EntryKind::Data,
+        ))
+        .stamped(150, actor_a)?,
+        &key_a,
+        150,
+    )?;
     let emptied_a = base_a.clone().operate(150, tomb_a, actor_a)?;
     assert!(emptied_a.data.is_empty());
     assert!(!emptied_a.crdt.tombstones.is_empty());
@@ -1043,12 +1101,16 @@ fn test_shared_payload_join_associativity_accumulated_register_sync_and_payload_
     emptied_a.validate_data_sync_on_local(Some(&base_a))?;
 
     // Unauthorized direct retraction: B cannot Tombstone A's "a-base" without holding a slot.
-    let unauthorized_tomb_b = EntryOperation::Tombstone(Entry::new(
-        topic_did,
-        vec![Bytes::from("a-base")],
-        EntryKind::Data,
-    ))
-    .stamped(240, actor_b)?;
+    let unauthorized_tomb_b = crate::tests::sign_data_operation(
+        EntryOperation::Tombstone(Entry::new(
+            topic_did,
+            vec![Bytes::from("a-base")],
+            EntryKind::Data,
+        ))
+        .stamped(240, actor_b)?,
+        &key_b,
+        240,
+    )?;
     assert!(matches!(
         unauthorized_tomb_b.validate_data_write_on_local(Some(&base_a), actor_b),
         Err(Error::DataEntryWriteUnauthorized)
@@ -1056,34 +1118,46 @@ fn test_shared_payload_join_associativity_accumulated_register_sync_and_payload_
 
     // Co-author Extend & independent slot retraction (#1220): B CAN Extend("a-base") alongside A,
     // and when B later Tombstones "a-base", only B's co-dot is retracted while A's "a-base" lives!
-    let co_extend_b = EntryOperation::Extend(Entry::new(
-        topic_did,
-        vec![Bytes::from("a-base")],
-        EntryKind::Data,
-    ))
-    .stamped(250, actor_b)?;
+    let co_extend_b = crate::tests::sign_data_operation(
+        EntryOperation::Extend(Entry::new(
+            topic_did,
+            vec![Bytes::from("a-base")],
+            EntryKind::Data,
+        ))
+        .stamped(250, actor_b)?,
+        &key_b,
+        250,
+    )?;
     co_extend_b.validate_data_write_on_local(Some(&base_a), actor_b)?;
     let co_held = base_a.clone().operate(250, co_extend_b, actor_b)?;
     assert_eq!(co_held.crdt.co_dots.len(), 1);
 
-    let retract_b = EntryOperation::Tombstone(Entry::new(
-        topic_did,
-        vec![Bytes::from("a-base")],
-        EntryKind::Data,
-    ))
-    .stamped(260, actor_b)?;
+    let retract_b = crate::tests::sign_data_operation(
+        EntryOperation::Tombstone(Entry::new(
+            topic_did,
+            vec![Bytes::from("a-base")],
+            EntryKind::Data,
+        ))
+        .stamped(260, actor_b)?,
+        &key_b,
+        260,
+    )?;
     retract_b.validate_data_write_on_local(Some(&co_held), actor_b)?;
     let after_b_retract = co_held.operate(260, retract_b, actor_b)?;
     assert_entry_data_set(&after_b_retract, &["a-base"])?;
     assert!(after_b_retract.crdt.co_dots.is_empty());
 
     // Once B's slot is retracted, B cannot Tombstone A's remaining "a-base".
-    let repeat_tomb_b = EntryOperation::Tombstone(Entry::new(
-        topic_did,
-        vec![Bytes::from("a-base")],
-        EntryKind::Data,
-    ))
-    .stamped(270, actor_b)?;
+    let repeat_tomb_b = crate::tests::sign_data_operation(
+        EntryOperation::Tombstone(Entry::new(
+            topic_did,
+            vec![Bytes::from("a-base")],
+            EntryKind::Data,
+        ))
+        .stamped(270, actor_b)?,
+        &key_b,
+        270,
+    )?;
     assert!(matches!(
         repeat_tomb_b.validate_data_write_on_local(Some(&after_b_retract), actor_b),
         Err(Error::DataEntryWriteUnauthorized)
@@ -1356,3 +1430,4 @@ fn test_issue_1220_unique_value_water_filling_resists_co_dot_amplification_and_c
 }
 
 mod test_horizon;
+mod test_provenance_hardening;

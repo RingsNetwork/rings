@@ -189,14 +189,15 @@ async fn test_local_cache_breaks_a_same_instant_overwrite_tie_by_register() -> R
 async fn test_local_cache_keeps_a_tombstone_against_a_stale_reply() -> Result<()> {
     let node = PeerRing::new_with_storage(Did::from(0u32), 3, Box::new(MemStorage::new()));
     let resource = Did::from(10u32);
+    let now_ms = get_epoch_ms();
     let added = stamped_delta(
         EntryOperation::Extend,
         resource,
         &["a"],
-        get_epoch_ms(),
+        now_ms,
         Did::from(1u32),
     )?;
-    let removed = added.tombstone(added.clone())?;
+    let removed = crate::tests::signed_tombstone_on(&added, &["a"], now_ms + 1, 1)?;
 
     node.local_cache_put(removed).await?;
     node.local_cache_put(added).await?;

@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::algebra::JoinSemilattice;
 use crate::consts::DATA_TOMBSTONE_MAX_LEN;
+use crate::consts::ENTRY_CO_REGISTERS_MAX_LEN;
 use crate::consts::ENTRY_DATA_MAX_LEN;
 use crate::consts::RELAY_INBOX_MAX_LEN;
 use crate::dht::Did;
@@ -17,6 +18,7 @@ use crate::error::Result;
 
 mod crdt;
 pub(crate) mod inbox;
+mod placed;
 mod provenance;
 mod retention;
 
@@ -31,7 +33,17 @@ pub use crdt::EntryCrdt;
 pub use crdt::EntryDot;
 pub use crdt::EntryTombstone;
 pub use crdt::EntryVersion;
+pub use placed::EntryLookupEvidence;
+pub use placed::EntryLookupKey;
+pub use placed::PlacedEntry;
+pub use placed::PlacedEntryOperation;
+pub use placed::PlacementMiss;
+pub use placed::SyncedEntryAck;
 use provenance::materialize_data_elements;
+#[cfg(test)]
+pub(crate) use provenance::provenance_hashes_computed;
+#[cfg(test)]
+pub(crate) use provenance::reset_provenance_hashes;
 pub(crate) use provenance::DataProofKey;
 use provenance::RetractionWitness;
 pub use provenance::SignedDataMutation;
@@ -154,64 +166,6 @@ pub enum EntryOperation {
     Tombstone(Entry),
 }
 
-/// A storage operation targeted at one concrete affine placement key.
-///
-/// Invariant: `placement` must be one of the affine replica keys derived from
-/// the operation's entry DID under the replication its kind gets from the
-/// receiver's configured storage redundancy (a relay inbox has one placement,
-/// its DID). The sender may choose a replica from that set, but cannot choose
-/// where the replica set itself lives.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlacedEntryOperation {
-    /// Placement key that must receive the operation.
-    pub placement: Did,
-    /// Operation to apply at `placement`.
-    pub op: EntryOperation,
-    /// Whether the owner that applies or refuses the operation at `placement` reports it to the
-    /// operation's origin (`message::types::store_report`, #866).
-    pub report: bool,
-}
-
-impl PlacedEntryOperation {
-    /// Return the entry identity carried by this operation.
-    pub fn entry_key(&self) -> Result<Did> {
-        self.op.did()
-    }
-
-    /// Enforce that `placement` belongs to the operation's entry.
-    pub fn validate_placement(&self, redundancy: u16) -> Result<()> {
-        validate_affine_placement(
-            self.entry_key()?,
-            self.placement,
-            self.op.kind(),
-            redundancy,
-            "placed entry operation",
-        )
-    }
-}
-
-/// Enforce that `placement` lies in the affine replica set of a carrier of `kind` identified
-/// by `entry_key`: the set has `kind.replication(redundancy)` keys, one for a relay inbox. The
-/// error names the rejected carrier as `what`.
-fn validate_affine_placement(
-    entry_key: Did,
-    placement: Did,
-    kind: EntryKind,
-    redundancy: u16,
-    what: &'static str,
-) -> Result<()> {
-    if entry_key
-        .rotate_affine(kind.replication(redundancy))?
-        .contains(&placement)
-    {
-        return Ok(());
-    }
-
-    Err(Error::InvalidMessage(format!(
-        "{what} targets a placement outside the entry's affine replica set"
-    )))
-}
-
 /// A DHT storage entry with an [`EntryKind`] and a ring key represented as [`Did`].
 ///
 /// An [`Entry`] is data stored by Chord storage on a [`PeerRing`](super::PeerRing). It is not a
@@ -252,197 +206,6 @@ pub struct Entry {
     /// boundary stamps it; a stored value without a bound is treated as not live.
     #[serde(default)]
     pub expires_at_ms: Option<u128>,
-}
-
-/// An [`Entry`] paired with its Chord placement key.
-///
-/// `key` is the DHT storage location. `entry.did` is the resource identity. These two
-/// values may differ for redundant replicas.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PlacedEntry {
-    /// The key used to place this value in DHT storage.
-    pub key: Did,
-    /// The stored entry value.
-    pub entry: Entry,
-    /// Local custody incarnation observed when this entry was queued for hand-off.
-    #[serde(skip)]
-    custody_incarnation: Option<u64>,
-}
-
-impl PartialEq for PlacedEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.entry == other.entry
-    }
-}
-
-impl Eq for PlacedEntry {}
-
-impl PlacedEntry {
-    /// Pair an entry value with the key where it is stored.
-    pub fn new(key: Did, entry: Entry) -> Self {
-        Self {
-            key,
-            entry,
-            custody_incarnation: None,
-        }
-    }
-
-    /// Attach the local custody incarnation observed when this entry was queued for hand-off.
-    pub(crate) fn with_custody_incarnation(mut self, incarnation: u64) -> Self {
-        self.custody_incarnation = Some(incarnation);
-        self
-    }
-
-    /// The local custody incarnation observed when this entry was queued for hand-off, if any.
-    pub(crate) const fn custody_incarnation(&self) -> Option<u64> {
-        self.custody_incarnation
-    }
-
-    /// Semilattice join of two [`PlacedEntry`] values targeting the same placement key `key` and
-    /// carrier identity `(entry.kind, entry.did)`.
-    ///
-    /// Law: over a fixed placement fibre `(key, entry.kind, entry.did)`, [`PlacedEntry`] is the
-    /// product join-semilattice `(Entry, Entry::join) × (Option<u64>, max)`.
-    pub(crate) fn join(&self, other: Self) -> Result<Self> {
-        if self.key != other.key {
-            return Err(Error::EntryDidNotEqual);
-        }
-        Ok(Self {
-            key: self.key,
-            entry: self.entry.join(other.entry)?,
-            custody_incarnation: self.custody_incarnation.max(other.custody_incarnation),
-        })
-    }
-
-    /// Enforce that `key` belongs to `entry.did`'s affine replica set.
-    pub fn validate_placement(&self, redundancy: u16) -> Result<()> {
-        validate_affine_placement(
-            self.entry.did,
-            self.key,
-            self.entry.kind,
-            redundancy,
-            "synced placed entry",
-        )
-    }
-}
-
-/// Durable-storage acknowledgement for an entry hand-off delta.
-///
-/// `key` is the placement key updated by the receiver. `entry` is the copied
-/// delta that the receiver joined into its local least upper bound. Before
-/// deleting, the sender compares the copied value with its current local value,
-/// both normalized and projected by [`Entry::retired_at`] at the sender's clock,
-/// and verifies that the acknowledgement is bound to the current local custody
-/// incarnation of that storage slot; if the sender has observed any newer durable
-/// delta or custody re-acquisition meanwhile, deletion is skipped.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SyncedEntryAck {
-    /// The placement key durably persisted by the sync receiver.
-    pub key: Did,
-    /// The copied value the sync receiver durably joined.
-    pub entry: Entry,
-    /// Local custody incarnation that emitted the hand-off this acknowledgement confirms.
-    #[serde(skip)]
-    custody_incarnation: u64,
-}
-
-impl PartialEq for SyncedEntryAck {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.entry == other.entry
-    }
-}
-
-impl Eq for SyncedEntryAck {}
-
-impl SyncedEntryAck {
-    /// Witness that `entry` was durably joined at `key`.
-    pub fn new(key: Did, entry: Entry) -> Self {
-        Self {
-            key,
-            entry,
-            custody_incarnation: 0,
-        }
-    }
-
-    /// Bind this acknowledgement to the sender's local custody incarnation `incarnation`.
-    pub(crate) fn with_custody_incarnation(mut self, incarnation: u64) -> Self {
-        self.custody_incarnation = incarnation;
-        self
-    }
-
-    /// The sender's local custody incarnation bound to this acknowledgement.
-    pub(crate) const fn custody_incarnation(&self) -> u64 {
-        self.custody_incarnation
-    }
-
-    /// Returns whether this ack proves that `local` equals the copied value at the clock
-    /// `now_ms`.
-    ///
-    /// Pre: both the copied value and `local` are normalized, and `local` is already projected
-    /// at `now_ms`: `local` is the live stored value a storage read returns, and the copy is
-    /// admitted only equal to one the sender took from its own storage.
-    /// Post: the comparison is on both values projected to the element horizon at `now_ms`
-    /// ([`Entry::retired_at`]), so an element or remove that merely crossed its horizon between
-    /// the copy and the ack is not mistaken for a newer write: the copy was projected at an
-    /// earlier clock, and projecting it again at `now_ms` yields what `local` is when nothing
-    /// was written meanwhile. It computes no digest.
-    pub fn confirms_local_value(&self, local: &Entry, now_ms: u128) -> bool {
-        self.entry.clone().retired_at(now_ms).eq(local)
-    }
-}
-
-/// A lookup request for a concrete placement of an entry identity.
-///
-/// `resource` is `id(e)`. `placement` is one element of
-/// `place(resource, REDUNDANT)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EntryLookupKey {
-    /// Entry identity being searched.
-    pub resource: Did,
-    /// Placement key being interrogated.
-    pub placement: Did,
-}
-
-impl EntryLookupKey {
-    /// Pair an entry identity with one of its placement keys.
-    pub fn new(resource: Did, placement: Did) -> Self {
-        Self {
-            resource,
-            placement,
-        }
-    }
-}
-
-/// A placement key observed missing during lookup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct PlacementMiss {
-    /// Placement key whose responsible owner returned `None`.
-    pub key: Did,
-    /// Owner that was responsible for `key` when the miss was observed.
-    pub owner: Did,
-}
-
-impl PlacementMiss {
-    /// Witness that `owner` was queried for `key` and did not have the entry.
-    pub fn new(key: Did, owner: Did) -> Self {
-        Self { key, owner }
-    }
-}
-
-/// A successful lookup result plus the missing placements observed before it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EntryLookupEvidence {
-    /// Entry found by the lookup.
-    pub entry: Entry,
-    /// Placement misses observed as part of the same lookup.
-    pub misses: Vec<PlacementMiss>,
-}
-
-impl EntryLookupEvidence {
-    /// Construct lookup evidence.
-    pub fn new(entry: Entry, misses: Vec<PlacementMiss>) -> Self {
-        Self { entry, misses }
-    }
 }
 
 impl Entry {
@@ -841,8 +604,16 @@ impl Entry {
             .filter(|&version| Some(version) != register)
             .collect::<Vec<_>>();
         co_registers.sort();
+        if co_registers.len() > ENTRY_CO_REGISTERS_MAX_LEN {
+            let skip = co_registers
+                .len()
+                .saturating_sub(ENTRY_CO_REGISTERS_MAX_LEN);
+            co_registers.drain(..skip);
+        }
         let (data, dots, co_dots) = match kind {
-            EntryKind::Data => materialize_data_elements(values, co_values, kind.max_data_len()),
+            EntryKind::Data => {
+                materialize_data_elements(values, co_values, &proofs, kind.max_data_len())
+            }
             EntryKind::RelayMessage => {
                 let mut visible = values.into_iter().collect::<Vec<_>>();
                 visible.sort_by(|(left_value, left_dot), (right_value, right_dot)| {
@@ -878,20 +649,7 @@ impl Entry {
         let tombstones: Vec<EntryTombstone> = tombstones.into_iter().skip(tombstone_skip).collect();
 
         if !proofs.is_empty() {
-            let mut surviving_adds = BTreeMap::new();
-            for (index, value) in data.iter().enumerate() {
-                let digest = ElementDigest(crate::ecc::keccak256(value.as_ref()));
-                if let Some(dot) = dots.get(index) {
-                    if !dot.version.actor.is_default() {
-                        surviving_adds.insert((digest, dot.version.actor), *dot);
-                    }
-                }
-                for &(co_idx, dot) in &co_dots {
-                    if co_idx as usize == index && !dot.version.actor.is_default() {
-                        surviving_adds.insert((digest, dot.version.actor), dot);
-                    }
-                }
-            }
+            let surviving_adds = provenance::collect_surviving_add_dots(&data, &dots, &co_dots);
             proofs.retain(|key, proof| match *key {
                 DataProofKey::Add(digest, actor) => surviving_adds
                     .get(&(digest, actor))

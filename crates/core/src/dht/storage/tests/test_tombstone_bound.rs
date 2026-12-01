@@ -198,7 +198,7 @@ async fn test_a_join_past_the_tombstone_bound_is_refused_and_changes_nothing() -
 #[tokio::test]
 async fn test_a_remove_past_the_bound_is_refused_until_the_held_removes_are_stable() -> Result<()> {
     let node = PeerRing::new_with_storage(Did::from(0u32), 3, Box::new(MemStorage::new()));
-    let writer = Did::from(7u32);
+    let writer = crate::tests::test_data_did(7);
     let now_ms = get_epoch_ms();
     let did = Did::from(10u32);
     let added = stamped_operation(EntryOperation::Extend, did, &["a"], now_ms, writer)?;
@@ -310,7 +310,8 @@ async fn test_expired_overwrite_reset_floor_syncs_across_replicas() -> Result<()
     let source = PeerRing::new_with_storage(Did::from(1u32), 3, Box::new(MemStorage::new()));
     let target = PeerRing::new_with_storage(Did::from(2u32), 3, Box::new(MemStorage::new()));
     let did = Did::from(99u32);
-    let writer = Did::from(7u32);
+    let writer_key = crate::tests::test_data_key(7);
+    let writer = writer_key.delegator_did();
     let now_ms = get_epoch_ms();
 
     let initial = stamped_operation(EntryOperation::Extend, did, &["stale"], now_ms, writer)?;
@@ -318,11 +319,15 @@ async fn test_expired_overwrite_reset_floor_syncs_across_replicas() -> Result<()
         .operate_storage_entry(now_ms, did, initial, writer, Principal::Unbound)
         .await?;
 
-    let overwrite = EntryOperation::Overwrite(crate::tests::with_retention(
-        Entry::new(did, vec![Bytes::from_static(b"ephemeral")], EntryKind::Data),
-        now_ms + 1_000,
-    ))
-    .stamped(now_ms + 10, writer)?;
+    let overwrite = crate::tests::sign_data_operation(
+        EntryOperation::Overwrite(crate::tests::with_retention(
+            Entry::new(did, vec![Bytes::from_static(b"ephemeral")], EntryKind::Data),
+            now_ms + 1_000,
+        ))
+        .stamped(now_ms + 10, writer)?,
+        &writer_key,
+        now_ms + 10,
+    )?;
     source
         .operate_storage_entry(now_ms + 10, did, overwrite, writer, Principal::Unbound)
         .await?;

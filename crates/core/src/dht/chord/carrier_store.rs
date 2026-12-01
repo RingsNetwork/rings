@@ -260,6 +260,23 @@ impl RemovalRecord {
                     .map(|register| (register.charge, stable_at(&register.version))),
             )
     }
+
+    /// Construct the [`RemovalRecord`] of a normalized carrier `value` in tests.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn for_test(value: &Entry, charge: Principal) -> Option<Self> {
+        Self::of(value, None, charge)
+    }
+
+    /// Charged principals of the unstable tombstones in this record (excluding packed proof-bundle
+    /// metadata dots).
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn tombstone_charges(&self) -> Vec<Principal> {
+        self.removes
+            .iter()
+            .filter(|remove| remove.tombstone.element != PROOF_BUNDLE_DIGEST)
+            .map(|remove| remove.charge)
+            .collect()
+    }
 }
 
 /// `E(x)`: the carrier `value` without its remove side.

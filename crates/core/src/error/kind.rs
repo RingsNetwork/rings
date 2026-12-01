@@ -198,6 +198,15 @@ pub enum Error {
     #[error("Entry payload exceeds the per-payload size bound")]
     EntryPayloadExceedsMax,
 
+    /// A data carrier or delta carries more elements than `ENTRY_DATA_MAX_LEN`.
+    #[error("Data carrier carries {count} elements, past its bound of {bound}")]
+    EntryElementsExceedMax {
+        /// Elements the delta or carrier carries.
+        count: usize,
+        /// The carrier's bound, `ENTRY_DATA_MAX_LEN`.
+        bound: usize,
+    },
+
     /// A data carrier would hold more unstable removes than its bound (#921): a delta carrying
     /// more is inadmissible, and a join or operation whose result would hold more is refused,
     /// changing nothing.

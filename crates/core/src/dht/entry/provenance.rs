@@ -1,34 +1,47 @@
 //! Data-topic write provenance and fair per-writer element retention (#1179, #1220).
 //!
 //! Write operations and replicated sync states on [`EntryKind::Data`](super::EntryKind::Data)
-//! carriers are classified through algebraic sum types ([`DataProvenance`], [`RetractionWitness`],
-//! [`SignedDataMutation`]) and higher-order continuation combinators (`with_live_and_then`,
-//! `and_then`, `then_some`), isolating per-actor provenance proofs from storage transitions.
+//! carriers enforce mandatory per-actor [`SignedDataMutation`] cryptographic provenance across all
+//! attributed dots, co-dots, reset floors, and tombstones, verified in `O(N + P)` with single-pass
+//! payload pre-hashing.
 
-use std::borrow::Borrow;
+mod bundle;
+mod fair;
+mod sign;
+
 use std::cmp::Ordering;
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use bundle::canonical_proof_slot;
+pub(in crate::dht::entry) use bundle::decode_proof_bundle;
+pub(in crate::dht::entry) use bundle::encode_proof_bundle_bounded;
+use bundle::merkle_leaf_dot;
+use bundle::merkle_leaf_element;
+use bundle::verify_merkle_inclusion;
+use bundle::MAX_MERKLE_LEAVES;
 use bytes::Bytes;
+pub(in crate::dht::entry) use fair::collect_surviving_add_dots;
+pub(in crate::dht::entry) use fair::materialize_data_elements;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::crdt::insert_max;
 use super::ElementDigest;
 use super::Entry;
 use super::EntryDot;
-use super::EntryKind;
 use super::EntryOperation;
 use super::EntryVersion;
+use crate::consts::ENTRY_CO_REGISTERS_MAX_LEN;
+use crate::consts::ENTRY_DATA_MAX_LEN;
+use crate::consts::MAX_CO_DOTS_PER_ELEMENT;
+use crate::consts::MAX_MERKLE_PROOF_DEPTH;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
-use crate::delegation::DelegateeKey;
 use crate::dht::Did;
 use crate::ecc::keccak256;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::DomainTag;
-use crate::message::MessageSigner;
 use crate::message::MessageVerification;
 use crate::message::Principal;
 use crate::message::SigningDomain;
@@ -36,6 +49,31 @@ use crate::message::SigningDomain;
 /// Domain separation tag for per-author Swarm data mutation signatures (#1220).
 pub(crate) const DATA_MUTATION_DOMAIN_TAG: DomainTag =
     crate::domain_tag!("rings-core:data-entry:mutation");
+
+#[cfg(test)]
+thread_local! {
+    /// Test instrumentation counting payload `keccak256` evaluations inside provenance validation.
+    static PROVENANCE_HASHES_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the per-thread provenance payload-hash counter.
+#[cfg(test)]
+pub(crate) fn reset_provenance_hashes() {
+    PROVENANCE_HASHES_COMPUTED.with(|count| count.set(0));
+}
+
+/// Read the number of payload `keccak256` hashes computed by provenance validation since reset.
+#[cfg(test)]
+pub(crate) fn provenance_hashes_computed() -> usize {
+    PROVENANCE_HASHES_COMPUTED.with(|count| count.get())
+}
+
+/// Compute the `keccak256` digest of one payload `value` during provenance verification.
+fn hash_payload_for_provenance(value: &Bytes) -> ElementDigest {
+    #[cfg(test)]
+    PROVENANCE_HASHES_COMPUTED.with(|count| count.set(count.get().saturating_add(1)));
+    ElementDigest(keccak256(value.as_ref()))
+}
 
 /// Key identifying which per-actor CRDT slot a [`SignedDataMutation`] attests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -49,14 +87,14 @@ pub(crate) enum DataProofKey {
 }
 
 impl DataProofKey {
-    /// Return the attributed writer DID covered by this proof key.
+    /// Return the attributed actor DID attested by this key.
     pub(crate) const fn actor(self) -> Did {
         match self {
             Self::Register(actor) | Self::Add(_, actor) | Self::Remove(_, actor) => actor,
         }
     }
 
-    /// Return whether this proof key attests an element addition.
+    /// Return whether this key attests an element addition (`Add`).
     pub(crate) const fn is_element_add(self) -> bool {
         matches!(self, Self::Add(_, _))
     }
@@ -67,281 +105,42 @@ impl DataProofKey {
 pub(crate) enum DataMutationOpKind {
     /// Full-carrier overwrite reset.
     Reset,
-    /// Element-set append.
+    /// Delta element append.
     Append,
-    /// Element retraction / tombstone.
+    /// Element retraction by dot or value.
     Retract,
 }
 
 /// Fixed-size Merkle batch claim signed inside a [`SignedDataMutation`] (#1220).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) struct DataMutationClaim {
-    /// Target entry key DID.
+    /// Carrier DID targeted by the signed mutation.
     pub(crate) did: Did,
-    /// Mutation operation kind attested by this batch claim.
+    /// Mutation operation kind.
     pub(crate) kind: DataMutationOpKind,
-    /// Entry version issued for this mutation batch.
+    /// Version stamped on the mutation batch.
     pub(crate) version: EntryVersion,
-    /// Number of leaves committed by `merkle_root`.
+    /// Number of leaves in the batch Merkle tree.
     pub(crate) leaf_count: u32,
-    /// Keccak-256 Merkle root over the batch's elements or retracted dots.
+    /// Root of the batch Merkle tree (`[0u8; 32]` only when `leaf_count == 0` on an empty `Reset`).
     pub(crate) merkle_root: [u8; 32],
 }
 
-/// Domain-separated Merkle leaf hash for an element digest (`0x01 || digest`).
-fn merkle_leaf_element(digest: [u8; 32]) -> [u8; 32] {
-    let mut buf = [0u8; 33];
-    buf[0] = 0x01;
-    buf[1..33].copy_from_slice(&digest);
-    keccak256(&buf)
-}
-
-/// Domain-separated Merkle leaf hash for a retracted [`EntryDot`] (`0x02 || dot`).
-fn merkle_leaf_dot(dot: EntryDot) -> [u8; 32] {
-    let mut buf = [0u8; 65];
-    buf[0] = 0x02;
-    buf[1..17].copy_from_slice(&dot.version.logical_time_ms.to_be_bytes());
-    buf[17..21].copy_from_slice(&dot.version.counter.to_be_bytes());
-    buf[21..41].copy_from_slice(dot.version.actor.as_bytes());
-    buf[41..61].copy_from_slice(dot.version.operation.as_bytes());
-    buf[61..65].copy_from_slice(&dot.index.to_be_bytes());
-    keccak256(&buf)
-}
-
-/// Domain-separated Merkle internal node hash (`0x03 || left || right`).
-fn merkle_parent_hash(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
-    let mut buf = [0u8; 65];
-    buf[0] = 0x03;
-    buf[1..33].copy_from_slice(&left);
-    buf[33..65].copy_from_slice(&right);
-    keccak256(&buf)
-}
-
-/// Compute the Merkle root and per-leaf inclusion sibling branches for `leaves`.
-fn compute_merkle_tree(leaves: &[[u8; 32]]) -> ([u8; 32], Vec<Vec<[u8; 32]>>) {
-    if leaves.is_empty() {
-        return ([0u8; 32], Vec::new());
-    }
-    let mut layers = vec![leaves.to_vec()];
-    while let Some(curr) = layers.last() {
-        if curr.len() <= 1 {
-            break;
-        }
-        let next = curr
-            .chunks(2)
-            .filter_map(|pair| match pair {
-                [left, right] => Some(merkle_parent_hash(*left, *right)),
-                [only] => Some(*only),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        layers.push(next);
-    }
-    let root = layers
-        .last()
-        .and_then(|top| top.first().copied())
-        .unwrap_or([0u8; 32]);
-    let non_root_layers = layers.len().saturating_sub(1);
-    let mut branches = Vec::with_capacity(leaves.len());
-    for leaf_idx in 0..leaves.len() {
-        let mut idx = leaf_idx;
-        let mut siblings = Vec::with_capacity(non_root_layers);
-        for layer in layers.iter().take(non_root_layers) {
-            if let Some(&sibling) = layer.get(idx ^ 1) {
-                siblings.push(sibling);
-            }
-            idx /= 2;
-        }
-        branches.push(siblings);
-    }
-    (root, branches)
-}
-
-/// Verify that `leaf_hash` at `leaf_index` in a tree of `leaf_count` leaves reconstructs `expected_root`.
-fn verify_merkle_inclusion(
-    leaf_hash: [u8; 32],
-    leaf_index: u32,
-    leaf_count: u32,
-    siblings: &[[u8; 32]],
-    expected_root: [u8; 32],
-) -> bool {
-    if leaf_count == 0 || leaf_index >= leaf_count {
-        return false;
-    }
-    let mut idx = leaf_index as usize;
-    let mut len = leaf_count as usize;
-    let mut current = leaf_hash;
-    let mut sib_iter = siblings.iter().copied();
-    while len > 1 {
-        let sibling_idx = idx ^ 1;
-        if sibling_idx < len {
-            let Some(sibling) = sib_iter.next() else {
-                return false;
-            };
-            current = if idx & 1 == 0 {
-                merkle_parent_hash(current, sibling)
-            } else {
-                merkle_parent_hash(sibling, current)
-            };
-        }
-        idx /= 2;
-        len = len.div_ceil(2);
-    }
-    sib_iter.next().is_none() && current == expected_root
-}
-
-/// Cryptographic author attestation over a Swarm-originated [`EntryKind::Data`] mutation (#1220).
+/// Cryptographic author attestation over a Swarm-originated [`EntryKind::Data`](super::EntryKind::Data) mutation (#1220).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedDataMutation {
-    /// Proof slot key identifying the attested mutation and actor.
+    /// Per-actor CRDT slot attested by this mutation proof.
     pub(crate) key: DataProofKey,
-    /// Signed batch claim covering this mutation.
+    /// Batch claim signed by `proof`.
     pub(crate) claim: DataMutationClaim,
-    /// Leaf index of this item inside `claim.merkle_root`.
+    /// Leaf index of this item inside `claim`'s Merkle tree.
     pub(crate) leaf_index: u32,
-    /// Specific retracted dot attested when retracting by dot.
+    /// Optional retracted dot witness for dot-targeted retractions.
     pub(crate) witness_dot: Option<EntryDot>,
-    /// Merkle inclusion sibling hashes from `leaf_index` to `claim.merkle_root`.
+    /// Merkle inclusion sibling hashes from leaf to `claim.merkle_root`.
     pub(crate) merkle_siblings: Vec<[u8; 32]>,
-    /// Cryptographic message verification signing `claim`.
+    /// Delegated session signature over `claim` under [`DATA_MUTATION_DOMAIN_TAG`].
     pub(crate) proof: MessageVerification,
-}
-
-/// Deduplicated wire representation of a bundle of [`SignedDataMutation`] proofs.
-#[derive(Serialize, Deserialize)]
-struct WireProofBundle {
-    /// Unique `(claim, verification)` pairs shared across items in the bundle.
-    batches: Vec<(DataMutationClaim, MessageVerification)>,
-    /// Per-mutation proof items referencing entries in `batches`.
-    items: Vec<WireProofItem>,
-}
-
-/// Compact wire item referencing a shared batch in [`WireProofBundle`].
-#[derive(Serialize, Deserialize)]
-struct WireProofItem {
-    /// Proof slot key identifying the attested mutation and actor.
-    key: DataProofKey,
-    /// Index into [`WireProofBundle::batches`] for this item's claim and signature.
-    batch_index: u32,
-    /// Leaf index of this item inside the batch Merkle tree.
-    leaf_index: u32,
-    /// Specific retracted dot attested when retracting by dot.
-    witness_dot: Option<EntryDot>,
-    /// Merkle inclusion sibling hashes for this leaf.
-    merkle_siblings: Vec<[u8; 32]>,
-}
-
-/// Serialize `proofs` into a deduplicated [`WireProofBundle`] byte payload.
-pub(super) fn encode_proof_bundle(proofs: &[SignedDataMutation]) -> Result<Vec<u8>> {
-    let mut batches: Vec<(DataMutationClaim, MessageVerification)> = Vec::new();
-    let mut batch_indices: BTreeMap<(DataMutationClaim, [u8; 32]), usize> = BTreeMap::new();
-    let mut items = Vec::with_capacity(proofs.len());
-    for mutation in proofs {
-        let proof_digest = rings_codec::serialize(&mutation.proof)
-            .ok()
-            .map(|bytes| keccak256(&bytes))
-            .unwrap_or([0u8; 32]);
-        let key = (mutation.claim, proof_digest);
-        let batch_pos = match batch_indices.get(&key).copied() {
-            Some(existing)
-                if batches
-                    .get(existing)
-                    .is_some_and(|(c, p)| *c == mutation.claim && *p == mutation.proof) =>
-            {
-                existing
-            }
-            _ => {
-                let idx = batches.len();
-                batches.push((mutation.claim, mutation.proof.clone()));
-                batch_indices.insert(key, idx);
-                idx
-            }
-        };
-        let batch_index = u32::try_from(batch_pos).unwrap_or(u32::MAX);
-        items.push(WireProofItem {
-            key: mutation.key,
-            batch_index,
-            leaf_index: mutation.leaf_index,
-            witness_dot: mutation.witness_dot,
-            merkle_siblings: mutation.merkle_siblings.clone(),
-        });
-    }
-    rings_codec::serialize(&WireProofBundle { batches, items }).map_err(Error::CodecSerialize)
-}
-
-/// Encode the longest actor-consistent subset of `proofs` whose serialized bundle does not exceed
-/// `max_bytes`.
-///
-/// Grouping by `mutation.key.actor()` ensures that a signed actor's proofs are either retained in
-/// full or omitted as a unit, so `DataTopicBuffer::normalize` never classifies an actor as signed
-/// while stripping a suffix of that actor's live mutations.
-pub(super) fn encode_proof_bundle_bounded(
-    proofs: &[SignedDataMutation],
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    if proofs.is_empty() {
-        return None;
-    }
-    if let Ok(encoded) = encode_proof_bundle(proofs) {
-        if encoded.len() <= max_bytes {
-            return Some(encoded);
-        }
-    }
-
-    let mut actor_groups: Vec<Vec<SignedDataMutation>> = Vec::new();
-    let mut actor_index: BTreeMap<Did, usize> = BTreeMap::new();
-    for mutation in proofs {
-        let actor = mutation.key.actor();
-        if let Some(&idx) = actor_index.get(&actor) {
-            if let Some(group) = actor_groups.get_mut(idx) {
-                group.push(mutation.clone());
-            }
-        } else {
-            let idx = actor_groups.len();
-            actor_index.insert(actor, idx);
-            actor_groups.push(vec![mutation.clone()]);
-        }
-    }
-
-    let mut retained: Vec<SignedDataMutation> = Vec::new();
-    let mut best: Option<Vec<u8>> = None;
-    for group in actor_groups {
-        let prev_len = retained.len();
-        retained.extend(group);
-        match encode_proof_bundle(&retained) {
-            Ok(encoded) if encoded.len() <= max_bytes => {
-                best = Some(encoded);
-            }
-            _ => {
-                retained.truncate(prev_len);
-            }
-        }
-    }
-    best
-}
-
-/// Deserialize a [`WireProofBundle`] byte payload back into [`SignedDataMutation`] records.
-pub(super) fn decode_proof_bundle(raw: &[u8]) -> Result<Vec<SignedDataMutation>> {
-    let bundle =
-        rings_codec::deserialize::<WireProofBundle>(raw).map_err(Error::CodecDeserialize)?;
-    if bundle.batches.is_empty() || bundle.items.is_empty() {
-        return Err(Error::DataEntryWriteUnauthorized);
-    }
-    let mut out = Vec::with_capacity(bundle.items.len());
-    for item in bundle.items {
-        let Some((claim, proof)) = bundle.batches.get(item.batch_index as usize) else {
-            return Err(Error::DataEntryWriteUnauthorized);
-        };
-        out.push(SignedDataMutation {
-            key: item.key,
-            claim: *claim,
-            leaf_index: item.leaf_index,
-            witness_dot: item.witness_dot,
-            merkle_siblings: item.merkle_siblings,
-            proof: proof.clone(),
-        });
-    }
-    Ok(out)
 }
 
 impl PartialOrd for SignedDataMutation {
@@ -374,21 +173,27 @@ impl Ord for SignedDataMutation {
 }
 
 impl SignedDataMutation {
-    /// Return the effective [`EntryVersion`] attested by this proof (witness dot version if set, else claim version).
+    /// Effective version ordered during CRDT proof tie-breaking.
     fn effective_version(&self) -> EntryVersion {
         self.witness_dot.map_or(self.claim.version, |d| d.version)
     }
 
-    /// Return whether this proof attests the register reset `floor`.
+    /// Return whether this proof structurally attests the reset floor `floor`.
     pub(crate) fn matches_register(&self, floor: EntryVersion) -> bool {
-        self.key == DataProofKey::Register(floor.actor)
+        !floor.actor.is_default()
+            && self.key == DataProofKey::Register(floor.actor)
             && self.claim.kind == DataMutationOpKind::Reset
             && self.claim.version == floor
+            && self.witness_dot.is_none()
+            && self.merkle_siblings.is_empty()
+            && self.claim.leaf_count <= MAX_MERKLE_LEAVES
+            && (self.claim.leaf_count > 0 || self.claim.merkle_root == [0u8; 32])
     }
 
-    /// Return whether this proof attests adding `digest` at `dot`.
+    /// Return whether this proof structurally attests the element addition `(digest, dot)`.
     pub(crate) fn matches_add(&self, digest: ElementDigest, dot: EntryDot) -> bool {
-        self.key == DataProofKey::Add(digest, dot.version.actor)
+        !dot.version.actor.is_default()
+            && self.key == DataProofKey::Add(digest, dot.version.actor)
             && matches!(
                 self.claim.kind,
                 DataMutationOpKind::Reset | DataMutationOpKind::Append
@@ -404,10 +209,11 @@ impl SignedDataMutation {
             )
     }
 
-    /// Return whether this proof attests removing `digest` at `remove_dot`.
+    /// Return whether this proof structurally attests the tombstone `(digest, remove_dot)`.
     pub(crate) fn matches_remove(&self, digest: ElementDigest, remove_dot: EntryDot) -> bool {
         let actor = remove_dot.version.actor;
-        if self.key != DataProofKey::Remove(digest, actor)
+        if actor.is_default()
+            || self.key != DataProofKey::Remove(digest, actor)
             || self.claim.kind != DataMutationOpKind::Retract
         {
             return false;
@@ -441,88 +247,153 @@ impl SignedDataMutation {
             }
         }
     }
+}
 
-    /// Verify that this proof's claim fields and Merkle witness are structurally valid for `carrier`.
-    fn verify_claim_structure(&self, carrier: &Entry) -> Result<()> {
-        if self.claim.did != carrier.did {
+/// Check proof timestamps against `now_ms + TS_OFFSET_TOLERANCE_MS` before hashing or ECDSA.
+fn verify_proof_timestamps(proofs: &[SignedDataMutation], now_ms: u128) -> Result<()> {
+    let max_ts = now_ms.saturating_add(TS_OFFSET_TOLERANCE_MS);
+    for item in proofs {
+        let proof_ts = u128::from(item.proof.ts_ms);
+        if proof_ts > max_ts || item.claim.version.logical_time_ms > max_ts {
+            return Err(Error::EntryVersionAheadOfClock);
+        }
+    }
+    Ok(())
+}
+
+/// Verify cryptographic batch signatures across `proofs`, deduplicating shared Merkle claims.
+fn verify_proof_batch_signatures(
+    carrier_did: Did,
+    proofs: &[SignedDataMutation],
+    network_id: u32,
+) -> Result<()> {
+    let domain = SigningDomain::new(DATA_MUTATION_DOMAIN_TAG, network_id);
+    let mut verified_batches: BTreeMap<(Did, DataMutationClaim), Vec<&MessageVerification>> =
+        BTreeMap::new();
+    for item in proofs {
+        let actor = item.key.actor();
+        if actor.is_default()
+            || item.claim.did != carrier_did
+            || item.claim.leaf_count > MAX_MERKLE_LEAVES
+            || item.merkle_siblings.len() > MAX_MERKLE_PROOF_DEPTH
+            || item.proof.delegation.delegator_did() != actor
+        {
             return Err(Error::DataEntryWriteUnauthorized);
         }
-        let actor = self.key.actor();
-        if actor.is_default() {
+        let seen = verified_batches.entry((actor, item.claim)).or_default();
+        if !seen.contains(&&item.proof) {
+            let bytes = rings_codec::serialize(&item.claim).map_err(Error::CodecSerialize)?;
+            let proof_ts = u128::from(item.proof.ts_ms);
+            if !item.proof.verify_live_at(domain, &bytes, proof_ts) {
+                return Err(Error::DataEntryWriteUnauthorized);
+            }
+            seen.push(&item.proof);
+        }
+    }
+    Ok(())
+}
+
+/// Precomputed per-slot obligations of a replicated [`EntryKind::Data`] carrier (`O(N)` single-pass
+/// payload hashing).
+struct RequiredCarrierProofs {
+    /// Required reset-floor proofs keyed by `actor`.
+    registers: BTreeMap<Did, EntryVersion>,
+    /// Required element-add proofs keyed by `(ElementDigest, actor)`.
+    adds: BTreeMap<(ElementDigest, Did), EntryDot>,
+    /// Required tombstone proofs keyed by `(ElementDigest, actor)`.
+    removes: BTreeMap<(ElementDigest, Did), EntryDot>,
+}
+
+impl RequiredCarrierProofs {
+    /// Build the exact set of required [`DataProofKey`] obligations for `carrier`, hashing each
+    /// element in `carrier.data` once.
+    fn of(carrier: &Entry) -> Result<Self> {
+        let mut registers = BTreeMap::new();
+        for floor in carrier.register_floors() {
+            if floor.actor.is_default() || registers.insert(floor.actor, floor).is_some() {
+                return Err(Error::DataEntryWriteUnauthorized);
+            }
+        }
+        let digests: Vec<ElementDigest> = carrier
+            .data
+            .iter()
+            .map(hash_payload_for_provenance)
+            .collect();
+        let mut adds = BTreeMap::new();
+        for (digest, &dot) in digests.iter().copied().zip(&carrier.crdt.dots) {
+            if dot.version.actor.is_default() {
+                return Err(Error::DataEntryWriteUnauthorized);
+            }
+            insert_max(&mut adds, (digest, dot.version.actor), dot);
+        }
+        for &(co_idx, dot) in &carrier.crdt.co_dots {
+            let Some(&digest) = digests.get(co_idx as usize) else {
+                return Err(Error::DataEntryWriteUnauthorized);
+            };
+            if dot.version.actor.is_default() {
+                return Err(Error::DataEntryWriteUnauthorized);
+            }
+            insert_max(&mut adds, (digest, dot.version.actor), dot);
+        }
+        let mut removes = BTreeMap::new();
+        for tombstone in &carrier.crdt.tombstones {
+            let actor = tombstone.dot.version.actor;
+            if actor.is_default() {
+                return Err(Error::DataEntryWriteUnauthorized);
+            }
+            insert_max(&mut removes, (tombstone.element, actor), tombstone.dot);
+        }
+        Ok(Self {
+            registers,
+            adds,
+            removes,
+        })
+    }
+
+    /// Total number of distinct [`DataProofKey`]s required to authenticate this carrier.
+    fn expected_len(&self) -> usize {
+        self.registers
+            .len()
+            .saturating_add(self.adds.len())
+            .saturating_add(self.removes.len())
+    }
+
+    /// Verify a 1-to-1 bijection between `proofs` and this carrier's required proof obligations.
+    fn verify_bijection(&self, carrier_did: Did, proofs: &[SignedDataMutation]) -> Result<()> {
+        let expected = self.expected_len();
+        if expected == 0 || proofs.len() != expected {
             return Err(Error::DataEntryWriteUnauthorized);
         }
-        let claim_matches = match (&self.key, self.claim.kind) {
-            (DataProofKey::Register(key_actor), DataMutationOpKind::Reset) => {
-                *key_actor == self.claim.version.actor
-                    && self.witness_dot.is_none()
-                    && self.merkle_siblings.is_empty()
-                    && (self.claim.leaf_count > 0 || self.claim.merkle_root == [0u8; 32])
-                    && carrier.register_floors().any(|f| f == self.claim.version)
+        let mut seen_keys = BTreeSet::new();
+        for item in proofs {
+            let actor = item.key.actor();
+            if actor.is_default()
+                || item.claim.did != carrier_did
+                || item.proof.delegation.delegator_did() != actor
+                || !seen_keys.insert(item.key)
+            {
+                return Err(Error::DataEntryWriteUnauthorized);
             }
-            (
-                DataProofKey::Add(digest, key_actor),
-                DataMutationOpKind::Reset | DataMutationOpKind::Append,
-            ) => {
-                *key_actor == self.claim.version.actor
-                    && self.witness_dot.is_none()
-                    && verify_merkle_inclusion(
-                        merkle_leaf_element(digest.0),
-                        self.leaf_index,
-                        self.claim.leaf_count,
-                        &self.merkle_siblings,
-                        self.claim.merkle_root,
-                    )
-                    && carrier.attributed_elements().any(|(value, dot)| {
-                        dot.version == self.claim.version && keccak256(value.as_ref()) == digest.0
-                    })
+            let _ = canonical_proof_slot(item.key, item.witness_dot)?;
+            let matched = match item.key {
+                DataProofKey::Register(reg_actor) => self
+                    .registers
+                    .get(&reg_actor)
+                    .is_some_and(|&floor| item.matches_register(floor)),
+                DataProofKey::Add(digest, add_actor) => self
+                    .adds
+                    .get(&(digest, add_actor))
+                    .is_some_and(|&dot| item.matches_add(digest, dot)),
+                DataProofKey::Remove(digest, rem_actor) => self
+                    .removes
+                    .get(&(digest, rem_actor))
+                    .is_some_and(|&dot| item.matches_remove(digest, dot)),
+            };
+            if !matched {
+                return Err(Error::DataEntryWriteUnauthorized);
             }
-            (DataProofKey::Remove(digest, key_actor), DataMutationOpKind::Retract) => {
-                *key_actor == actor
-                    && match self.witness_dot {
-                        Some(dot) => {
-                            dot.version.actor == actor
-                                && verify_merkle_inclusion(
-                                    merkle_leaf_dot(dot),
-                                    self.leaf_index,
-                                    self.claim.leaf_count,
-                                    &self.merkle_siblings,
-                                    self.claim.merkle_root,
-                                )
-                                && (carrier
-                                    .crdt
-                                    .tombstones
-                                    .iter()
-                                    .any(|t| t.element == *digest && t.dot == dot)
-                                    || (carrier.crdt.tombstones.is_empty()
-                                        && *digest == ElementDigest([0u8; 32])
-                                        && carrier.crdt.dots.contains(&dot)))
-                        }
-                        None => {
-                            !self.claim.version.actor.is_default()
-                                && self.claim.version.actor == actor
-                                && verify_merkle_inclusion(
-                                    merkle_leaf_element(digest.0),
-                                    self.leaf_index,
-                                    self.claim.leaf_count,
-                                    &self.merkle_siblings,
-                                    self.claim.merkle_root,
-                                )
-                                && (carrier.crdt.tombstones.iter().any(|t| {
-                                    t.element == *digest && self.matches_remove(t.element, t.dot)
-                                }) || (carrier.crdt.tombstones.is_empty()
-                                    && carrier.crdt.dots.is_empty()
-                                    && carrier
-                                        .data
-                                        .iter()
-                                        .any(|v| keccak256(v.as_ref()) == digest.0)))
-                        }
-                    }
-            }
-            _ => false,
-        };
-        claim_matches
-            .then_some(())
-            .ok_or(Error::DataEntryWriteUnauthorized)
+        }
+        Ok(())
     }
 }
 
@@ -563,30 +434,30 @@ impl<'a> RetractionWitness<'a> {
 enum DataProvenance<'a> {
     /// Full-carrier reset (`Overwrite`) authored by `writer`.
     Reset {
-        /// Incoming reset entry.
+        /// Carried overwrite entry.
         entry: &'a Entry,
-        /// Attributed author DID.
+        /// Authenticated writer DID.
         writer: Did,
     },
     /// Element-set append (`Extend`) authored by `writer`.
     Append {
-        /// Incoming delta entry.
+        /// Carried append entry.
         entry: &'a Entry,
-        /// Attributed author DID.
+        /// Authenticated writer DID.
         writer: Did,
     },
     /// Element retraction (`Tombstone`) authored by `writer` under `witness`.
     Retract {
-        /// Witness identifying which elements or dots are retracted.
+        /// Selector naming the retracted dots or values.
         witness: RetractionWitness<'a>,
-        /// Attributed author DID.
+        /// Authenticated writer DID.
         writer: Did,
     },
 }
 
 impl<'a> DataProvenance<'a> {
-    /// Construct a provenance proof for `(op, writer, introducer)`, or reject with
-    /// [`Error::DataEntryWriteUnauthorized`].
+    /// Construct a provenance envelope check for `(op, writer, introducer)`, or reject with
+    /// [`Error::DataEntryWriteUnauthorized`] before any hashing or signature verification.
     fn try_new(op: &'a EntryOperation, writer: Did, introducer: Principal) -> Result<Self> {
         (!writer.is_default()
             && op.entry().is_exclusively_authored_by(writer)
@@ -600,17 +471,18 @@ impl<'a> DataProvenance<'a> {
                 && entry.permits_reset_envelope_from(introducer))
             .then_some(Self::Reset { entry, writer })
             .ok_or(Error::DataEntryWriteUnauthorized),
-            EntryOperation::Extend(entry) => (entry.crdt.dots.len() == entry.data.len()
+            EntryOperation::Extend(entry) => (!entry.data.is_empty()
+                && entry.crdt.dots.len() == entry.data.len()
                 && entry.has_delta_envelope())
             .then_some(Self::Append { entry, writer })
             .ok_or(Error::DataEntryWriteUnauthorized),
-            EntryOperation::Tombstone(entry) => entry
-                .has_delta_envelope()
-                .then(|| Self::Retract {
-                    witness: RetractionWitness::of(entry),
-                    writer,
-                })
-                .ok_or(Error::DataEntryWriteUnauthorized),
+            EntryOperation::Tombstone(entry) => (entry.has_delta_envelope()
+                && (entry.data.is_empty() != entry.crdt.dots.is_empty()))
+            .then(|| Self::Retract {
+                witness: RetractionWitness::of(entry),
+                writer,
+            })
+            .ok_or(Error::DataEntryWriteUnauthorized),
         })
     }
 
@@ -650,202 +522,106 @@ impl EntryDot {
     }
 
     /// Return the attributed author of this dot, or `None` when unattributed.
-    fn attributed_actor(self) -> Option<Did> {
+    pub(super) fn attributed_actor(self) -> Option<Did> {
         self.is_attributed().then_some(self.version.actor)
     }
 }
 
 impl EntryOperation {
-    /// Attach cryptographic author proofs signed by `signer` (`actor`) to a stamped `Data`
-    /// operation before it is sent or applied by `Swarm` (#1220).
-    pub(crate) fn with_author_proofs(
-        self,
-        actor: Did,
-        signer: MessageSigner<impl Borrow<DelegateeKey>>,
+    /// Infer the sole author DID carried on a data operation for standalone admission checks.
+    pub(super) fn inferred_data_writer(&self) -> Result<Did> {
+        let entry = self.entry();
+        let candidate = entry
+            .crdt
+            .register
+            .map(|r| r.actor)
+            .or_else(|| entry.crdt.dots.first().map(|d| d.version.actor))
+            .or_else(|| entry.crdt.proofs.first().map(|p| p.key.actor()))
+            .unwrap_or_default();
+        (!candidate.is_default())
+            .then_some(candidate)
+            .ok_or(Error::DataEntryWriteUnauthorized)
+    }
+
+    /// Verify mandatory [`SignedDataMutation`] proofs for a direct data-topic operation authored by
+    /// `writer`, running `O(N)` pre-hashed Merkle checks before ECDSA batch verification.
+    fn validate_data_operation_proofs(
+        &self,
         now_ms: u128,
-    ) -> Result<Self> {
-        if self.kind() != EntryKind::Data || actor.is_default() {
-            return Ok(self);
-        }
+        network_id: u32,
+        writer: Did,
+    ) -> Result<()> {
         match self {
-            EntryOperation::Overwrite(mut entry) => {
-                if let Some(version) = entry.crdt.register {
-                    let elements = entry
-                        .data
-                        .iter()
-                        .map(|value| keccak256(value.as_ref()))
-                        .collect::<Vec<_>>();
-                    let leaves = elements
-                        .iter()
-                        .map(|&elem| merkle_leaf_element(elem))
-                        .collect::<Vec<_>>();
-                    let (merkle_root, branches) = compute_merkle_tree(&leaves);
-                    let leaf_count = u32::try_from(elements.len()).map_err(|_| {
-                        Error::EntryDotIndexOutOfBounds {
-                            index: elements.len(),
-                        }
-                    })?;
-                    let claim = DataMutationClaim {
-                        did: entry.did,
-                        kind: DataMutationOpKind::Reset,
-                        version,
-                        leaf_count,
-                        merkle_root,
-                    };
-                    let bytes = rings_codec::serialize(&claim).map_err(Error::CodecSerialize)?;
-                    let sig = signer.sign_at(DATA_MUTATION_DOMAIN_TAG, &bytes, now_ms)?;
-                    let mut proofs = Vec::with_capacity(elements.len().saturating_add(1));
-                    proofs.push(SignedDataMutation {
-                        key: DataProofKey::Register(actor),
-                        claim,
-                        leaf_index: 0,
-                        witness_dot: None,
-                        merkle_siblings: Vec::new(),
-                        proof: sig.clone(),
-                    });
-                    for (idx, (elem, merkle_siblings)) in
-                        elements.into_iter().zip(branches).enumerate()
-                    {
-                        proofs.push(SignedDataMutation {
-                            key: DataProofKey::Add(ElementDigest(elem), actor),
-                            claim,
-                            leaf_index: u32::try_from(idx).unwrap_or(u32::MAX),
-                            witness_dot: None,
-                            merkle_siblings,
-                            proof: sig.clone(),
-                        });
+            EntryOperation::Overwrite(entry) | EntryOperation::Extend(entry) => {
+                entry.validate_data_carrier_proofs(now_ms, network_id)
+            }
+            EntryOperation::Tombstone(entry) => {
+                verify_proof_timestamps(&entry.crdt.proofs, now_ms)?;
+                if !entry.crdt.dots.is_empty() {
+                    let unique_dots: BTreeSet<EntryDot> = entry.crdt.dots.iter().copied().collect();
+                    if entry.crdt.proofs.len() != unique_dots.len() {
+                        return Err(Error::DataEntryWriteUnauthorized);
                     }
-                    entry.crdt.proofs = proofs;
-                }
-                Ok(EntryOperation::Overwrite(entry))
-            }
-            EntryOperation::Extend(mut entry) => {
-                if let Some(first_dot) = entry.crdt.dots.first().copied() {
-                    let elements = entry
-                        .data
-                        .iter()
-                        .map(|value| keccak256(value.as_ref()))
-                        .collect::<Vec<_>>();
-                    let leaves = elements
-                        .iter()
-                        .map(|&elem| merkle_leaf_element(elem))
-                        .collect::<Vec<_>>();
-                    let (merkle_root, branches) = compute_merkle_tree(&leaves);
-                    let leaf_count = u32::try_from(elements.len()).map_err(|_| {
-                        Error::EntryDotIndexOutOfBounds {
-                            index: elements.len(),
+                    let mut seen_dots = BTreeSet::new();
+                    for item in &entry.crdt.proofs {
+                        let Some(dot) = item.witness_dot else {
+                            return Err(Error::DataEntryWriteUnauthorized);
+                        };
+                        if item.key != DataProofKey::Remove(ElementDigest([0u8; 32]), writer)
+                            || item.claim.kind != DataMutationOpKind::Retract
+                            || !unique_dots.contains(&dot)
+                            || !seen_dots.insert(dot)
+                            || !verify_merkle_inclusion(
+                                merkle_leaf_dot(dot),
+                                item.leaf_index,
+                                item.claim.leaf_count,
+                                &item.merkle_siblings,
+                                item.claim.merkle_root,
+                            )
+                        {
+                            return Err(Error::DataEntryWriteUnauthorized);
                         }
-                    })?;
-                    let claim = DataMutationClaim {
-                        did: entry.did,
-                        kind: DataMutationOpKind::Append,
-                        version: first_dot.version,
-                        leaf_count,
-                        merkle_root,
-                    };
-                    let bytes = rings_codec::serialize(&claim).map_err(Error::CodecSerialize)?;
-                    let sig = signer.sign_at(DATA_MUTATION_DOMAIN_TAG, &bytes, now_ms)?;
-                    entry.crdt.proofs = elements
-                        .into_iter()
-                        .zip(branches)
-                        .enumerate()
-                        .map(|(idx, (elem, merkle_siblings))| SignedDataMutation {
-                            key: DataProofKey::Add(ElementDigest(elem), actor),
-                            claim,
-                            leaf_index: u32::try_from(idx).unwrap_or(u32::MAX),
-                            witness_dot: None,
-                            merkle_siblings,
-                            proof: sig.clone(),
-                        })
-                        .collect();
-                }
-                Ok(EntryOperation::Extend(entry))
-            }
-            EntryOperation::Tombstone(mut entry) => {
-                if entry.data.is_empty() {
-                    let dots = entry.crdt.dots.clone();
-                    let leaves = dots
-                        .iter()
-                        .map(|&dot| merkle_leaf_dot(dot))
-                        .collect::<Vec<_>>();
-                    let (merkle_root, branches) = compute_merkle_tree(&leaves);
-                    let leaf_count = u32::try_from(dots.len())
-                        .map_err(|_| Error::EntryDotIndexOutOfBounds { index: dots.len() })?;
-                    let version = dots
-                        .iter()
-                        .map(|dot| dot.version)
-                        .max()
-                        .unwrap_or_else(|| EntryVersion::new(now_ms, actor, Did::default()));
-                    let claim = DataMutationClaim {
-                        did: entry.did,
-                        kind: DataMutationOpKind::Retract,
-                        version,
-                        leaf_count,
-                        merkle_root,
-                    };
-                    let bytes = rings_codec::serialize(&claim).map_err(Error::CodecSerialize)?;
-                    let sig = signer.sign_at(DATA_MUTATION_DOMAIN_TAG, &bytes, now_ms)?;
-                    entry.crdt.proofs = dots
-                        .into_iter()
-                        .zip(branches)
-                        .enumerate()
-                        .map(|(idx, (dot, merkle_siblings))| SignedDataMutation {
-                            key: DataProofKey::Remove(ElementDigest([0u8; 32]), actor),
-                            claim,
-                            leaf_index: u32::try_from(idx).unwrap_or(u32::MAX),
-                            witness_dot: Some(dot),
-                            merkle_siblings,
-                            proof: sig.clone(),
-                        })
-                        .collect();
+                    }
                 } else {
-                    let elements = entry
-                        .data
-                        .iter()
-                        .map(|value| keccak256(value.as_ref()))
-                        .collect::<Vec<_>>();
-                    let leaves = elements
-                        .iter()
-                        .map(|&elem| merkle_leaf_element(elem))
-                        .collect::<Vec<_>>();
-                    let (merkle_root, branches) = compute_merkle_tree(&leaves);
-                    let leaf_count = u32::try_from(elements.len()).map_err(|_| {
-                        Error::EntryDotIndexOutOfBounds {
-                            index: elements.len(),
+                    let unique_digests: BTreeSet<ElementDigest> =
+                        entry.data.iter().map(hash_payload_for_provenance).collect();
+                    if unique_digests.is_empty() || entry.crdt.proofs.len() != unique_digests.len()
+                    {
+                        return Err(Error::DataEntryWriteUnauthorized);
+                    }
+                    let mut seen_digests = BTreeSet::new();
+                    for item in &entry.crdt.proofs {
+                        let DataProofKey::Remove(digest, key_actor) = item.key else {
+                            return Err(Error::DataEntryWriteUnauthorized);
+                        };
+                        if key_actor != writer
+                            || item.witness_dot.is_some()
+                            || item.claim.kind != DataMutationOpKind::Retract
+                            || !item.claim.version.is_authored_by(writer)
+                            || !unique_digests.contains(&digest)
+                            || !seen_digests.insert(digest)
+                            || !verify_merkle_inclusion(
+                                merkle_leaf_element(digest.0),
+                                item.leaf_index,
+                                item.claim.leaf_count,
+                                &item.merkle_siblings,
+                                item.claim.merkle_root,
+                            )
+                        {
+                            return Err(Error::DataEntryWriteUnauthorized);
                         }
-                    })?;
-                    let op_digest = entry.operation_digest_for(actor, &entry.data)?;
-                    let version = EntryVersion::new(now_ms, actor, op_digest);
-                    let claim = DataMutationClaim {
-                        did: entry.did,
-                        kind: DataMutationOpKind::Retract,
-                        version,
-                        leaf_count,
-                        merkle_root,
-                    };
-                    let bytes = rings_codec::serialize(&claim).map_err(Error::CodecSerialize)?;
-                    let sig = signer.sign_at(DATA_MUTATION_DOMAIN_TAG, &bytes, now_ms)?;
-                    entry.crdt.proofs = elements
-                        .into_iter()
-                        .zip(branches)
-                        .enumerate()
-                        .map(|(idx, (elem, merkle_siblings))| SignedDataMutation {
-                            key: DataProofKey::Remove(ElementDigest(elem), actor),
-                            claim,
-                            leaf_index: u32::try_from(idx).unwrap_or(u32::MAX),
-                            witness_dot: None,
-                            merkle_siblings,
-                            proof: sig.clone(),
-                        })
-                        .collect();
+                    }
                 }
-                Ok(EntryOperation::Tombstone(entry))
+                verify_proof_batch_signatures(entry.did, &entry.crdt.proofs, network_id)
             }
         }
     }
 
     /// Validate a data-topic write operation `self` issued by `writer` and introduced by
     /// `introducer` at `now_ms` inside `network_id` (#1179, #1220).
+    ///
+    /// Runs cheap `O(N)` bounds and [`DataProvenance::try_new`] envelope checks before payload
+    /// hashing and signature verification.
     pub(crate) fn validate_data_write(
         &self,
         now_ms: u128,
@@ -853,8 +629,9 @@ impl EntryOperation {
         writer: Did,
         introducer: Principal,
     ) -> Result<()> {
-        self.validate_admissible_at(now_ms, network_id)
-            .and_then(|()| DataProvenance::try_new(self, writer, introducer).map(drop))
+        self.entry().validate_bounds_at(now_ms)?;
+        DataProvenance::try_new(self, writer, introducer)?;
+        self.validate_data_operation_proofs(now_ms, network_id, writer)
     }
 
     /// Validate a data-topic operation `self` issued by `writer` against the live carrier
@@ -891,61 +668,14 @@ impl Entry {
             .chain(self.crdt.co_registers.iter().copied())
     }
 
-    /// Verify any cryptographic [`SignedDataMutation`] proofs carried on `self`, deduplicating
-    /// signature checks across shared Merkle batch claims (#1220).
-    pub(super) fn validate_data_proofs(&self, now_ms: u128, network_id: u32) -> Result<()> {
-        if self.crdt.proofs.is_empty() {
-            return Ok(());
-        }
-        let domain = SigningDomain::new(DATA_MUTATION_DOMAIN_TAG, network_id);
-        let max_ts = now_ms.saturating_add(TS_OFFSET_TOLERANCE_MS);
-        let mut verified_batches: Vec<(Did, DataMutationClaim, MessageVerification)> = Vec::new();
-        for item in &self.crdt.proofs {
-            let proof = &item.proof;
-            let proof_ts = u128::from(proof.ts_ms);
-            if proof_ts > max_ts || item.claim.version.logical_time_ms > max_ts {
-                return Err(Error::EntryVersionAheadOfClock);
-            }
-            let actor = item.key.actor();
-            item.verify_claim_structure(self)?;
-            let already_verified = verified_batches
-                .iter()
-                .any(|(a, c, p)| *a == actor && *c == item.claim && p == proof);
-            if !already_verified {
-                let data = rings_codec::serialize(&item.claim).map_err(Error::CodecSerialize)?;
-                if !proof.verify_live_at(domain, &data, proof_ts)
-                    || proof.delegation.delegator_did() != actor
-                {
-                    return Err(Error::DataEntryWriteUnauthorized);
-                }
-                verified_batches.push((actor, item.claim, proof.clone()));
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether `self` carries at least one verified cryptographic proof for `actor`.
-    fn has_signed_proof_for(&self, actor: Did) -> bool {
-        self.crdt
-            .proofs
-            .iter()
-            .any(|proof| proof.key.actor() == actor)
-    }
-
-    /// Whether `self` carries a verified cryptographic register proof matching `floor`.
-    fn has_signed_register_proof(&self, floor: EntryVersion) -> bool {
-        self.crdt
-            .proofs
-            .iter()
-            .any(|proof| proof.matches_register(floor))
-    }
-
-    /// Whether `self` carries a verified cryptographic remove proof matching `(element, remove_dot)`.
-    fn has_signed_remove_proof(&self, element: ElementDigest, remove_dot: EntryDot) -> bool {
-        self.crdt
-            .proofs
-            .iter()
-            .any(|proof| proof.matches_remove(element, remove_dot))
+    /// Verify mandatory cryptographic [`SignedDataMutation`] proofs across every attributed dot,
+    /// co-dot, reset floor, and tombstone of this data carrier in `O(N + P)` (#1220).
+    pub(super) fn validate_data_carrier_proofs(&self, now_ms: u128, network_id: u32) -> Result<()> {
+        self.validate_data_sync_structure()?;
+        verify_proof_timestamps(&self.crdt.proofs, now_ms)?;
+        let required = RequiredCarrierProofs::of(self)?;
+        required.verify_bijection(self.did, &self.crdt.proofs)?;
+        verify_proof_batch_signatures(self.did, &self.crdt.proofs, network_id)
     }
 
     /// Whether every version and proof carried by `self` is explicitly authored by `writer`.
@@ -1040,38 +770,29 @@ impl Entry {
     /// Validate a synced or fetched data carrier `self` against the live carrier `local` currently
     /// held at the slot (#1179, #1220).
     ///
-    /// Enforces:
-    /// - Every version in `self` is explicitly attributed (`!actor.is_default() && !operation.is_default()`),
-    ///   `dots.len() == data.len()`, `co_dots` indices are in bounds, and no active element dot is
-    ///   reused in `tombstones`.
-    /// - Per-actor reset floors are self-consistent (`v.actor == floor.actor => v >= floor`).
-    /// - Cross-actor floors and tombstones merge commutatively without rejection because
-    ///   `DataTopicBuffer` scopes floors and tombstones by `actor`.
-    /// - Same-actor floors and tombstones retiring `live`'s state must carry `actor`'s
-    ///   [`SignedDataMutation`] whenever `live` holds Swarm-signed state for `actor`, and must
-    ///   carry a consistent operation witness otherwise.
-    pub(crate) fn validate_data_sync_on_local(&self, local: Option<&Self>) -> Result<()> {
-        self.validate_data_sync_structure()
-            .and_then(|()| self.permits_synced_register_on(local))
-            .and_then(|()| {
-                Self::with_live_and_then(local, |live| self.permits_synced_tombstones_on(live))
-            })
+    /// Enforces structural well-formedness and complete [`SignedDataMutation`] coverage over every
+    /// attributed dot, co-dot, reset floor, and tombstone without any non-cryptographic fallback.
+    pub(crate) fn validate_data_sync_on_local(&self, _local: Option<&Self>) -> Result<()> {
+        self.validate_data_sync_structure()?;
+        let required = RequiredCarrierProofs::of(self)?;
+        required.verify_bijection(self.did, &self.crdt.proofs)
     }
 
-    /// Verify structural CRDT invariants required for a synced or fetched data entry.
+    /// Verify the structural invariants of a replicated [`EntryKind::Data`] carrier before hashing
+    /// payloads or verifying signatures.
     fn validate_data_sync_structure(&self) -> Result<()> {
-        if self.crdt.dots.len() != self.data.len() {
+        if self.data.len() > ENTRY_DATA_MAX_LEN
+            || self.crdt.dots.len() != self.data.len()
+            || self.crdt.co_dots.len() > self.data.len().saturating_mul(MAX_CO_DOTS_PER_ELEMENT)
+            || self.crdt.co_registers.len() > ENTRY_CO_REGISTERS_MAX_LEN
+            || (self.data.is_empty()
+                && self.crdt.register.is_none()
+                && self.crdt.tombstones.is_empty())
+            || self.crdt.proofs.is_empty()
+        {
             return Err(Error::DataEntryWriteUnauthorized);
         }
         if self.versions().any(|version| version.actor.is_default()) {
-            return Err(Error::DataEntryWriteUnauthorized);
-        }
-        if self
-            .crdt
-            .co_dots
-            .iter()
-            .any(|&(index, _)| (index as usize) >= self.data.len())
-        {
             return Err(Error::DataEntryWriteUnauthorized);
         }
         if self.crdt.register.is_none() && !self.crdt.co_registers.is_empty() {
@@ -1082,252 +803,42 @@ impl Entry {
                 return Err(Error::DataEntryWriteUnauthorized);
             }
         }
-        let mut seen_floor_actors = BTreeSet::new();
+        let mut floors_by_actor = BTreeMap::new();
         for floor in self.register_floors() {
-            if !seen_floor_actors.insert(floor.actor) {
+            if floors_by_actor.insert(floor.actor, floor).is_some() {
+                return Err(Error::DataEntryWriteUnauthorized);
+            }
+        }
+        for version in self.versions() {
+            if let Some(&floor) = floors_by_actor.get(&version.actor) {
+                if version < floor {
+                    return Err(Error::DataEntryWriteUnauthorized);
+                }
+            }
+        }
+        let mut co_counts = vec![0usize; self.data.len()];
+        let mut seen_co_actors = BTreeSet::new();
+        for &(index, co_dot) in &self.crdt.co_dots {
+            let idx = index as usize;
+            let (Some(primary_dot), Some(count)) =
+                (self.crdt.dots.get(idx), co_counts.get_mut(idx))
+            else {
+                return Err(Error::DataEntryWriteUnauthorized);
+            };
+            if co_dot.version.actor == primary_dot.version.actor
+                || !seen_co_actors.insert((index, co_dot.version.actor))
+                || *count >= MAX_CO_DOTS_PER_ELEMENT
+            {
+                return Err(Error::DataEntryWriteUnauthorized);
+            }
+            *count = count.saturating_add(1);
+        }
+        let mut seen_tombstone_slots = BTreeSet::new();
+        for tombstone in &self.crdt.tombstones {
+            if !seen_tombstone_slots.insert((tombstone.element, tombstone.dot.version.actor)) {
                 return Err(Error::DataEntryWriteUnauthorized);
             }
         }
         Ok(())
     }
-
-    /// Verify that a synced reset `floor` has a valid signed proof or operation witness against `live`.
-    fn floor_witness_valid_on_live(&self, floor: EntryVersion, live: &Self) -> bool {
-        if live.has_signed_proof_for(floor.actor) {
-            return self.has_signed_register_proof(floor);
-        }
-        let retires_live_same_actor = live
-            .versions()
-            .any(|version| version.actor == floor.actor && version < floor);
-        if !retires_live_same_actor {
-            return true;
-        }
-        let floor_elements = self
-            .data
-            .iter()
-            .enumerate()
-            .filter(|&(index, _)| {
-                self.crdt
-                    .dots
-                    .get(index)
-                    .is_some_and(|d| d.version == floor)
-                    || self
-                        .crdt
-                        .co_dots
-                        .iter()
-                        .any(|&(co_idx, d)| co_idx as usize == index && d.version == floor)
-            })
-            .map(|(_, value)| value.clone())
-            .collect::<Vec<_>>();
-        if floor_elements.is_empty() {
-            floor.operation != floor.actor
-        } else {
-            let live_uses_synthetic_op = live
-                .versions()
-                .any(|v| v.actor == floor.actor && v.operation == floor.actor);
-            live_uses_synthetic_op
-                || self
-                    .operation_digest_for(floor.actor, &floor_elements)
-                    .is_ok_and(|digest| floor.operation == digest)
-        }
-    }
-
-    /// Verify that every per-actor reset floor on `self` is self-consistent and authenticated
-    /// against `local`.
-    fn permits_synced_register_on(&self, local: Option<&Self>) -> Result<()> {
-        let valid = self.register_floors().all(|floor| {
-            (!self.has_signed_proof_for(floor.actor) || self.has_signed_register_proof(floor))
-                && self
-                    .versions()
-                    .filter(|version| version.actor == floor.actor)
-                    .all(|version| version >= floor)
-                && local.is_none_or(|live| self.floor_witness_valid_on_live(floor, live))
-        });
-        valid.then_some(()).ok_or(Error::DataEntryWriteUnauthorized)
-    }
-
-    /// Verify that any same-actor tombstone on `self` covering a live element in `live` carries an
-    /// authentic removal witness for that actor.
-    fn permits_synced_tombstones_on(&self, live: &Self) -> Result<()> {
-        if self.crdt.tombstones.is_empty() {
-            return Ok(());
-        }
-        let mut by_element_actor = BTreeMap::<(ElementDigest, Did), EntryDot>::new();
-        for tombstone in &self.crdt.tombstones {
-            let actor = tombstone.dot.version.actor;
-            if (self.has_signed_proof_for(actor) || live.has_signed_proof_for(actor))
-                && !self.has_signed_remove_proof(tombstone.element, tombstone.dot)
-            {
-                return Err(Error::DataEntryWriteUnauthorized);
-            }
-            let key = (tombstone.element, actor);
-            if by_element_actor
-                .get(&key)
-                .is_none_or(|current| current < &tombstone.dot)
-            {
-                by_element_actor.insert(key, tombstone.dot);
-            }
-        }
-        live.attributed_elements()
-            .all(|(value, held_dot)| {
-                let actor = held_dot.version.actor;
-                let digest = ElementDigest(keccak256(value.as_ref()));
-                let Some(&remove_dot) = by_element_actor.get(&(digest, actor)) else {
-                    return true;
-                };
-                if held_dot > remove_dot {
-                    return true;
-                }
-                if live.has_signed_proof_for(actor) {
-                    return self.has_signed_remove_proof(digest, remove_dot);
-                }
-                if remove_dot == held_dot {
-                    return true;
-                }
-                let live_uses_synthetic_op = held_dot.version.operation == actor;
-                live_uses_synthetic_op
-                    || self
-                        .operation_digest_for(actor, std::slice::from_ref(value))
-                        .is_ok_and(|expected| remove_dot.version.operation == expected)
-            })
-            .then_some(())
-            .ok_or(Error::DataEntryWriteUnauthorized)
-    }
-
-    /// Iterate over `(value, dot)` pairs in `self` (both primary and co-author dots) whose dot
-    /// carries a non-default author.
-    fn attributed_elements(&self) -> impl Iterator<Item = (&Bytes, EntryDot)> + '_ {
-        self.data
-            .iter()
-            .zip(self.crdt.dots.iter().copied())
-            .chain(self.crdt.co_dots.iter().filter_map(|&(index, dot)| {
-                self.data.get(index as usize).map(|value| (value, dot))
-            }))
-            .filter(|(_, dot)| dot.is_attributed())
-    }
-}
-
-/// Materialize normalized data-topic elements under the fair per-writer cap `max_len`,
-/// returning `(data, dots, co_dots)` (#1179, #1220).
-///
-/// Eviction ([`retain_fair_data_elements`]) triggers only when unique `Bytes` values exceed
-/// `max_len`, and advances water-filling until `max_len` unique `Bytes` values are admitted so
-/// co-author dots neither consume extra `max_len` slots nor regress a value's primary timestamp
-/// at or below capacity, while preserving semilattice associativity across co-authored floods.
-pub(super) fn materialize_data_elements(
-    values: BTreeMap<Bytes, EntryDot>,
-    mut co_values: BTreeMap<Bytes, BTreeMap<Did, EntryDot>>,
-    max_len: usize,
-) -> (Vec<Bytes>, Vec<EntryDot>, Vec<(u32, EntryDot)>) {
-    if max_len == 0 {
-        return (Vec::new(), Vec::new(), Vec::new());
-    }
-    if values.len() <= max_len {
-        let mut visible = values.into_iter().collect::<Vec<_>>();
-        visible.sort_by(|(left_value, left_dot), (right_value, right_dot)| {
-            left_dot
-                .cmp(right_dot)
-                .then_with(|| left_value.cmp(right_value))
-        });
-        let mut data = Vec::with_capacity(visible.len());
-        let mut dots = Vec::with_capacity(visible.len());
-        let mut co_dots = Vec::new();
-        for (index, (value, primary_dot)) in visible.into_iter().enumerate() {
-            if let Some(actors) = co_values.remove(&value) {
-                if let Ok(index_u32) = u32::try_from(index) {
-                    let mut extra_dots = actors
-                        .into_values()
-                        .filter(|&dot| dot != primary_dot)
-                        .collect::<Vec<_>>();
-                    extra_dots.sort();
-                    co_dots.extend(extra_dots.into_iter().map(|dot| (index_u32, dot)));
-                }
-            }
-            data.push(value);
-            dots.push(primary_dot);
-        }
-        return (data, dots, co_dots);
-    }
-
-    let mut attributions = Vec::with_capacity(values.len());
-    for (value, primary_dot) in values {
-        match co_values.remove(&value) {
-            Some(actors) if !actors.is_empty() => {
-                if !primary_dot.is_attributed() {
-                    attributions.push((value.clone(), primary_dot));
-                }
-                attributions.extend(actors.into_values().map(|dot| (value.clone(), dot)));
-            }
-            _ => attributions.push((value, primary_dot)),
-        }
-    }
-    attributions.sort_by(|(left_value, left_dot), (right_value, right_dot)| {
-        left_dot
-            .cmp(right_dot)
-            .then_with(|| left_value.cmp(right_value))
-    });
-    let by_value = retain_fair_data_elements(attributions, max_len);
-    let mut primary = by_value
-        .into_iter()
-        .filter_map(|(value, mut actor_dots)| {
-            actor_dots.sort();
-            actor_dots
-                .pop()
-                .map(|primary_dot| (value, primary_dot, actor_dots))
-        })
-        .collect::<Vec<_>>();
-    primary.sort_by(|(left_value, left_dot, _), (right_value, right_dot, _)| {
-        left_dot
-            .cmp(right_dot)
-            .then_with(|| left_value.cmp(right_value))
-    });
-    let mut data = Vec::with_capacity(primary.len());
-    let mut dots = Vec::with_capacity(primary.len());
-    let mut co_dots = Vec::new();
-    for (index, (value, primary_dot, extra_dots)) in primary.into_iter().enumerate() {
-        if let Ok(index_u32) = u32::try_from(index) {
-            co_dots.extend(extra_dots.into_iter().map(|dot| (index_u32, dot)));
-        }
-        data.push(value);
-        dots.push(primary_dot);
-    }
-    (data, dots, co_dots)
-}
-
-/// Retain up to `max_len` unique `Bytes` values from `visible` (already sorted ascending by
-/// `(dot, value)`), bounding each authenticated writer (`!dot.version.actor.is_default()`) by
-/// water-filling recency rank so neither single-writer floods nor multi-writer co-dot amplification
-/// can evict honest writers' newest elements (#1179, #1220).
-pub(super) fn retain_fair_data_elements(
-    visible: Vec<(Bytes, EntryDot)>,
-    max_len: usize,
-) -> BTreeMap<Bytes, Vec<EntryDot>> {
-    let total = visible.len();
-    let (_, mut ranked) = visible.into_iter().rev().fold(
-        (BTreeMap::<Did, usize>::new(), Vec::with_capacity(total)),
-        |(mut seen_per_actor, mut ranked), (value, dot)| {
-            let rank = dot.attributed_actor().map_or(usize::MAX, |actor| {
-                let count = seen_per_actor.entry(actor).or_insert(0);
-                std::mem::replace(count, count.saturating_add(1))
-            });
-            ranked.push((rank, value, dot));
-            (seen_per_actor, ranked)
-        },
-    );
-    ranked.sort_by(
-        |(left_rank, left_value, left_dot), (right_rank, right_value, right_dot)| {
-            left_rank
-                .cmp(right_rank)
-                .then_with(|| Reverse(*left_dot).cmp(&Reverse(*right_dot)))
-                .then_with(|| Reverse(left_value).cmp(&Reverse(right_value)))
-        },
-    );
-    let mut by_value = BTreeMap::<Bytes, Vec<EntryDot>>::new();
-    for (_, value, dot) in ranked {
-        by_value.entry(value).or_default().push(dot);
-        if by_value.len() == max_len {
-            break;
-        }
-    }
-    by_value
 }

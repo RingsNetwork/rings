@@ -587,12 +587,18 @@ async fn test_handle_storage() -> Result<()> {
     let message = String::from("this is a test string");
     // the entry_key is hash of string
     let entry: Entry = (message.clone(), message.clone()).try_into().unwrap();
+    let now_ms = node1.swarm.transport.now_ms();
+    let op = node1
+        .dht()
+        .stamp_operation(EntryOperation::Overwrite(entry.clone()), now_ms, None)
+        .await?
+        .with_author_proofs(node1.did(), node1.swarm.transport.message_signer(), now_ms)?;
     node1
         .swarm
         .send_core_message_for_test(
             Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
                 placement: entry.did,
-                op: EntryOperation::Overwrite(entry.clone()),
+                op,
                 report: false,
             })),
             node2.did(),
@@ -615,7 +621,17 @@ async fn test_an_owner_reports_a_reported_operation_once_and_an_unreported_one_n
     let (node1, node2) = connected_storage_pair().await?;
     let unreported: Entry = ("unreported".to_string(), "a".to_string()).try_into()?;
     let reported: Entry = ("reported".to_string(), "b".to_string()).try_into()?;
-    let reported_op = EntryOperation::Overwrite(reported.clone());
+    let now_ms = node1.swarm.transport.now_ms();
+    let unreported_op = node1
+        .dht()
+        .stamp_operation(EntryOperation::Overwrite(unreported.clone()), now_ms, None)
+        .await?
+        .with_author_proofs(node1.did(), node1.swarm.transport.message_signer(), now_ms)?;
+    let reported_op = node1
+        .dht()
+        .stamp_operation(EntryOperation::Overwrite(reported.clone()), now_ms, None)
+        .await?
+        .with_author_proofs(node1.did(), node1.swarm.transport.message_signer(), now_ms)?;
     let digest = OperationDigest::of(&reported_op)?;
     let receipt = node1.swarm.transport.store_reports.expect(
         digest,
@@ -624,11 +640,7 @@ async fn test_an_owner_reports_a_reported_operation_once_and_an_unreported_one_n
     );
 
     for (placement, op, report) in [
-        (
-            unreported.did,
-            EntryOperation::Overwrite(unreported.clone()),
-            false,
-        ),
+        (unreported.did, unreported_op, false),
         (reported.did, reported_op, true),
     ] {
         node1

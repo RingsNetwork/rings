@@ -8,11 +8,8 @@ use super::test_support::split_owner_keys;
 use super::test_support::split_redundant_entry;
 use crate::delegation::DelegateeKey;
 use crate::dht::entry::Entry;
-use crate::dht::entry::EntryDot;
 use crate::dht::entry::EntryKind;
 use crate::dht::entry::EntryOperation;
-use crate::dht::entry::EntryTombstone;
-use crate::dht::entry::EntryVersion;
 use crate::dht::entry::PlacedEntryOperation;
 use crate::dht::entry::PlacementMiss;
 use crate::dht::Did;
@@ -82,7 +79,12 @@ async fn test_leave_dht_defers_repair_until_maintenance_runs() -> Result<()> {
     );
     let departed = Did::from(100u32);
     node.dht().successors().update(departed)?;
-    let entry = live_entry(key.address().into(), vec![], EntryKind::Data);
+    let entry = live_entry(
+        key.address().into(),
+        vec![Bytes::from_static(b"v")],
+        EntryKind::Data,
+    )
+    .try_into_storage_entry()?;
     let placement_keys = entry.did.rotate_affine(2)?;
     node.dht()
         .storage
@@ -445,11 +447,7 @@ async fn test_found_empty_reply_repairs_misses_from_a_held_carrier_past_its_boun
     let handler = MessageHandler::new(node.swarm.transport.clone());
     let now_ms = get_epoch_ms();
     let resource = Did::from(10u32);
-    let mut carrier = Entry::new(resource, vec![], EntryKind::Data);
-    carrier.crdt.tombstones = vec![EntryTombstone::of(&Bytes::from("removed"), EntryDot {
-        version: EntryVersion::new(now_ms - 1_000, Did::from(1u32), Did::from(2u32)),
-        index: 0,
-    })];
+    let mut carrier = crate::tests::removes_only_carrier(resource, 1, now_ms - 1_000, "removed")?;
     carrier.expires_at_ms = Some(now_ms - 1);
     node.dht()
         .cache
@@ -782,12 +780,9 @@ async fn test_a_reply_past_its_bound_is_no_answer_and_a_later_live_placement_is(
         vec![Bytes::from("answer")],
         EntryKind::Data,
     );
-    let mut past_bound = live.clone();
+    let mut past_bound =
+        crate::tests::removes_only_carrier(live.did, 1, now_ms - 1_000, "removed")?;
     past_bound.expires_at_ms = Some(now_ms - 1);
-    past_bound.crdt.tombstones = vec![EntryTombstone::of(&Bytes::from("removed"), EntryDot {
-        version: EntryVersion::new(now_ms - 1_000, Did::from(1u32), Did::from(2u32)),
-        index: 0,
-    })];
     let reply = |data: Option<Entry>| {
         EntryQueryReport::Affine(FoundEntry {
             data,
@@ -966,14 +961,14 @@ async fn test_local_hit_with_remote_fetch_waits_for_remote_reply_and_joins_cache
         resource,
         &["local-a"],
         now_ms,
-        reader.did(),
+        Did::from(1u32),
     )?;
     let remote_delta = stamped_delta(
         EntryOperation::Extend,
         resource,
         &["remote-b"],
         now_ms,
-        remote.did(),
+        Did::from(2u32),
     )?;
 
     // Place ONLY `local_delta` on `reader`, leaving `remote` empty so `remote` sends a `FoundEntry`
@@ -1071,7 +1066,7 @@ async fn test_local_hit_with_remote_fetch_waits_for_remote_reply_and_joins_cache
         solo_resource,
         &["solo"],
         now_ms,
-        solo.did(),
+        Did::from(3u32),
     )?;
     let solo_first = solo_resource
         .rotate_affine(2)?

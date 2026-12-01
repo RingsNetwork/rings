@@ -61,9 +61,13 @@ fn stamped(
     )
 }
 
-/// A fresh node whose cache is empty.
+/// A fresh node whose cache is empty, keyed by the deterministic test signer for [`WRITER`].
 fn reader() -> PeerRing {
-    PeerRing::new_with_storage(Did::from(WRITER), 3, Box::new(MemStorage::new()))
+    PeerRing::new_with_storage(
+        crate::tests::test_data_did(WRITER),
+        3,
+        Box::new(MemStorage::new()),
+    )
 }
 
 /// Whether `entry` serves the element `value`.
@@ -84,7 +88,7 @@ fn replica_states(now_ms: u128) -> Result<Vec<Option<Entry>>> {
     let older_overwrite = stamped(EntryOperation::Overwrite, &["c"], now_ms - 2, OTHER)?;
     let older_copy = stamped(EntryOperation::Extend, &["a", "b"], now_ms - 2, OTHER)?;
     let older_copy = older_copy.entry().clone();
-    let removed_b = older_copy.tombstone(carrier(&["b"], now_ms))?;
+    let removed_b = crate::tests::signed_tombstone_on(&older_copy, &["b"], now_ms, OTHER)?;
     Ok(vec![
         None,
         Some(other.entry().clone()),
@@ -99,7 +103,15 @@ fn applied(replica: &Option<Entry>, op: &EntryOperation, now_ms: u128) -> Result
         Some(replica) => replica.clone(),
         None => op.gen_default_entry()?,
     };
-    local.operate(now_ms, op.clone(), Did::from(OWNER))
+    let actor = op
+        .entry()
+        .crdt
+        .register
+        .map(|r| r.actor)
+        .or_else(|| op.entry().crdt.dots.first().map(|d| d.version.actor))
+        .or_else(|| op.entry().crdt.proofs.first().map(|p| p.key.actor()))
+        .unwrap_or(Did::from(OWNER));
+    local.operate(now_ms, op.clone(), actor)
 }
 
 /// Soundness: an overwrite or an extend observed by its writer is below every replica that
@@ -219,9 +231,12 @@ async fn test_writer_reads_its_own_removal() -> Result<()> {
     let held = stamped(EntryOperation::Extend, &["a", "b"], now_ms - 1, WRITER)?;
     writer.local_cache_put(held.entry().clone()).await?;
 
-    writer
-        .local_cache_observe_write(EntryOperation::Tombstone(carrier(&["a"], now_ms)))
-        .await?;
+    let tomb_op = crate::tests::sign_data_operation(
+        EntryOperation::Tombstone(carrier(&["a"], now_ms)).stamped(now_ms, writer.did)?,
+        &crate::tests::test_data_key(WRITER),
+        now_ms,
+    )?;
+    writer.local_cache_observe_write(tomb_op).await?;
     writer.local_cache_put(held.entry().clone()).await?;
 
     let read = writer.local_cache_get(Did::from(RESOURCE)).await?;
@@ -277,13 +292,17 @@ async fn test_successive_writes_keep_issue_order_whatever_the_clock() -> Result<
             let writer = reader();
             let mut replica = None;
             for (value, at_ms) in order.into_iter().zip(clock) {
-                let op = writer
-                    .stamp_operation(
-                        EntryOperation::Extend(carrier(&[value], at_ms)),
-                        at_ms,
-                        None,
-                    )
-                    .await?;
+                let op = crate::tests::sign_data_operation(
+                    writer
+                        .stamp_operation(
+                            EntryOperation::Extend(carrier(&[value], at_ms)),
+                            at_ms,
+                            None,
+                        )
+                        .await?,
+                    &crate::tests::test_data_key(WRITER),
+                    at_ms,
+                )?;
                 replica = Some(applied(&replica, &op, at_ms)?);
                 writer.local_cache_observe_write(op).await?;
             }
@@ -312,13 +331,17 @@ async fn test_write_follows_every_value_its_writer_read() -> Result<()> {
     let ahead = stamped(EntryOperation::Extend, &["read"], now_ms + 50, OTHER)?;
     writer.local_cache_put(ahead.entry().clone()).await?;
 
-    let op = writer
-        .stamp_operation(
-            EntryOperation::Extend(carrier(&["written"], now_ms)),
-            now_ms,
-            None,
-        )
-        .await?;
+    let op = crate::tests::sign_data_operation(
+        writer
+            .stamp_operation(
+                EntryOperation::Extend(carrier(&["written"], now_ms)),
+                now_ms,
+                None,
+            )
+            .await?,
+        &crate::tests::test_data_key(WRITER),
+        now_ms,
+    )?;
     writer.local_cache_observe_write(op).await?;
     assert_eq!(cached_data(&writer).await?, ["read", "written"]);
     Ok(())
@@ -339,13 +362,17 @@ async fn test_write_after_a_value_at_the_tolerance_is_admitted() -> Result<()> {
     )?;
     writer.local_cache_put(edge.entry().clone()).await?;
 
-    let op = writer
-        .stamp_operation(
-            EntryOperation::Extend(carrier(&["written"], now_ms)),
-            now_ms,
-            None,
-        )
-        .await?;
+    let op = crate::tests::sign_data_operation(
+        writer
+            .stamp_operation(
+                EntryOperation::Extend(carrier(&["written"], now_ms)),
+                now_ms,
+                None,
+            )
+            .await?,
+        &crate::tests::test_data_key(WRITER),
+        now_ms,
+    )?;
     op.entry().validate_bounds_at(now_ms)?;
     assert!(op.entry().max_observed_version().is_some_and(
         |version| version.logical_time_ms <= now_ms + crate::consts::TS_OFFSET_TOLERANCE_MS

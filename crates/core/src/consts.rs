@@ -99,6 +99,23 @@ const _: () = assert!(
 pub const MIN_CHUNK_DATA: usize = 1024;
 /// Maximum number of encoded payloads kept in a data topic.
 pub const ENTRY_DATA_MAX_LEN: usize = 1024;
+/// Maximum number of secondary co-author add dots retained alongside the primary dot of one data
+/// element (up to `1 + MAX_CO_DOTS_PER_ELEMENT = 10` concurrent co-authors per shared payload).
+///
+/// Retained as the greatest dots per element (`top_K` in `EntryDot` order), which is a
+/// join-semilattice homomorphism that commutes with element-horizon retirement `retire_t`.
+pub const MAX_CO_DOTS_PER_ELEMENT: usize = 9;
+/// Maximum number of secondary co-author add dots a data carrier may carry across all elements.
+pub const ENTRY_CO_DOTS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN * MAX_CO_DOTS_PER_ELEMENT;
+/// Maximum number of secondary per-actor reset floors a data carrier may carry alongside
+/// `register`.
+pub const ENTRY_CO_REGISTERS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN;
+/// Maximum Merkle inclusion proof depth (`ceil(log2(ENTRY_DATA_MAX_LEN)) = 10`) for a batch
+/// mutation over at most [`ENTRY_DATA_MAX_LEN`] leaves.
+pub const MAX_MERKLE_PROOF_DEPTH: usize = 10;
+/// Maximum serialized byte length of a packed [`crate::dht::entry::SignedDataMutation`] proof
+/// bundle inside `WireEntryCrdt`.
+pub const MAX_PROOF_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of held messages kept in a relay inbox.
 pub const RELAY_INBOX_MAX_LEN: usize = 64;
 /// The relay holds a writer keeps unacknowledged at once: one inbox's worth. A writer keeps
@@ -131,6 +148,13 @@ pub const ENTRY_PAYLOAD_MAX_BYTES: usize = 32 * 1024;
 /// about 10 removes a minute per topic, sustained; an application that needs more shards the
 /// topic.
 pub const DATA_TOMBSTONE_MAX_LEN: usize = ENTRY_DATA_MAX_LEN;
+/// Maximum number of unique [`crate::dht::entry::SignedDataMutation`] items a data carrier may
+/// hold (`register` + `co_registers` + `dots` + `co_dots` + `tombstones`).
+pub const ENTRY_PROOF_MAX_LEN: usize = 1
+    + ENTRY_CO_REGISTERS_MAX_LEN
+    + ENTRY_DATA_MAX_LEN
+    + ENTRY_CO_DOTS_MAX_LEN
+    + DATA_TOMBSTONE_MAX_LEN;
 /// The unstable removes an owner's removal store holds in all at the default successor capacity,
 /// `B(3) = 328·128 + 16 384 + 7 168 + 16 384` (#920, #907; load-bounds paper, Sec. V), at most
 /// about 19.6 MB stored ([`REMOVAL_STORED_ITEM_WIRE_MAX`] each): each connection slot's floor of
