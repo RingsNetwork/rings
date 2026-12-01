@@ -99,14 +99,12 @@ const _: () = assert!(
 pub const MIN_CHUNK_DATA: usize = 1024;
 /// Maximum number of encoded payloads kept in a data topic.
 pub const ENTRY_DATA_MAX_LEN: usize = 1024;
-/// Maximum number of secondary co-author add dots retained alongside the primary dot of one data
-/// element (up to `1 + MAX_CO_DOTS_PER_ELEMENT = 10` concurrent co-authors per shared payload).
+/// Maximum number of secondary co-author add dots a data carrier may hold across all elements
+/// without truncating live attributions (`4 * ENTRY_DATA_MAX_LEN`).
 ///
-/// Retained as the greatest dots per element (`top_K` in `EntryDot` order), which is a
-/// join-semilattice homomorphism that commutes with element-horizon retirement `retire_t`.
-pub const MAX_CO_DOTS_PER_ELEMENT: usize = 9;
-/// Maximum number of secondary co-author add dots a data carrier may carry across all elements.
-pub const ENTRY_CO_DOTS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN * MAX_CO_DOTS_PER_ELEMENT;
+/// Enforced by refusal (`Error::EntryElementsExceedMax`) rather than per-element truncation so
+/// carrier join commutes and associates across concurrent co-authors and per-actor tombstones.
+pub const ENTRY_CO_DOTS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN * 4;
 /// Maximum number of secondary per-actor reset floors a data carrier may carry alongside
 /// `register`.
 pub const ENTRY_CO_REGISTERS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN;

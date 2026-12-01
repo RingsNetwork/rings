@@ -19,7 +19,6 @@ use super::NOW_MS;
 use crate::consts::ENTRY_CO_DOTS_MAX_LEN;
 use crate::consts::ENTRY_DATA_MAX_LEN;
 use crate::consts::ENTRY_PAYLOAD_MAX_BYTES;
-use crate::consts::MAX_CO_DOTS_PER_ELEMENT;
 use crate::consts::MAX_TTL_MS;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
 use crate::dht::Did;
@@ -297,13 +296,15 @@ fn test_structural_bounds_proof_dedup_and_single_pass_payload_hashing() -> Resul
     let encoded = rings_codec::serialize(&wire_flood).map_err(Error::CodecSerialize)?;
     assert!(rings_codec::deserialize::<Entry>(&encoded).is_err());
 
-    // 4. Multi-co-author carrier with `MAX_CO_DOTS_PER_ELEMENT` co-dots on each 32 KiB element
-    //    computes `keccak256(payload)` strictly ONCE per element in `data` (`O(N)` instead of
-    //    `O(P * (N + C))`)!
+    // 4. Multi-co-author carrier with 12 co-authors on each 32 KiB element preserves all 12
+    //    attributions without per-element truncation, proves merge associativity across tombstone
+    //    join orders, and computes `keccak256(payload)` strictly ONCE per element in `data`!
+    const CO_AUTHORS: usize = 12;
     let shared_a = Bytes::from(vec![0x11u8; ENTRY_PAYLOAD_MAX_BYTES]);
     let shared_b = Bytes::from(vec![0x22u8; ENTRY_PAYLOAD_MAX_BYTES]);
+    let mut author_deltas = Vec::with_capacity(CO_AUTHORS);
     let mut multi_carrier: Option<Entry> = None;
-    for seed in 0..=(MAX_CO_DOTS_PER_ELEMENT as u32) {
+    for seed in 0..(CO_AUTHORS as u32) {
         let key = test_data_key(400 + seed);
         let did = key.delegator_did();
         let ts = NOW_MS + u128::from(seed);
@@ -318,20 +319,58 @@ fn test_structural_bounds_proof_dedup_and_single_pass_payload_hashing() -> Resul
         .stamped(ts, did)?
         .with_author_proofs(did, MessageSigner::new(&key, TEST_NETWORK_ID), ts)?
         .entry()
-        .clone();
+        .clone()
+        .try_into_storage_entry()?;
+        author_deltas.push(delta.clone());
         multi_carrier = Some(match multi_carrier {
-            None => delta.try_into_storage_entry()?,
+            None => delta,
             Some(acc) => acc.join(delta)?,
         });
     }
     let carrier =
         multi_carrier.ok_or_else(|| Error::InvalidMessage("carrier built".to_string()))?;
     assert_eq!(carrier.data.len(), 2);
-    assert_eq!(carrier.crdt.co_dots.len(), 2 * MAX_CO_DOTS_PER_ELEMENT);
+    assert_eq!(carrier.crdt.co_dots.len(), 2 * (CO_AUTHORS - 1));
     assert_eq!(
         carrier.crdt.proofs.len(),
-        2 * (1 + MAX_CO_DOTS_PER_ELEMENT),
-        "20 distinct (Add, actor) proofs across 2 shared 32 KiB elements"
+        2 * CO_AUTHORS,
+        "24 distinct (Add, actor) proofs across 2 shared 32 KiB elements"
+    );
+
+    // Verify merge associativity across 12 co-authors + tombstone of the newest author:
+    // `((A_0 ⊔ ... ⊔ A_11) ⊔ Tomb(A_11)) == (A_0 ⊔ ((A_1 ⊔ ... ⊔ A_11) ⊔ Tomb(A_11)))`.
+    let newest_key = test_data_key(400 + (CO_AUTHORS as u32) - 1);
+    let newest_did = newest_key.delegator_did();
+    let newest_tomb_op = sign_data_operation(
+        EntryOperation::Tombstone(with_retention(
+            Entry::new(topic, vec![shared_a.clone()], EntryKind::Data),
+            NOW_MS + 60_000,
+        ))
+        .stamped(NOW_MS + 50, newest_did)?,
+        &newest_key,
+        NOW_MS + 50,
+    )?;
+    let lhs_assoc = carrier
+        .clone()
+        .operate(NOW_MS + 50, newest_tomb_op.clone(), newest_did)?;
+    let tail_joined = author_deltas[1..]
+        .iter()
+        .cloned()
+        .try_fold(None::<Entry>, |acc, item| {
+            Ok::<_, Error>(Some(match acc {
+                None => item,
+                Some(prev) => prev.join(item)?,
+            }))
+        })?
+        .ok_or_else(|| Error::InvalidMessage("tail built".to_string()))?;
+    let rhs_assoc = author_deltas[0].clone().join(tail_joined.operate(
+        NOW_MS + 50,
+        newest_tomb_op,
+        newest_did,
+    )?)?;
+    assert_eq!(
+        lhs_assoc, rhs_assoc,
+        "co-author join + tombstone must be associative"
     );
 
     reset_provenance_hashes();
@@ -767,5 +806,131 @@ fn test_hlc_counter_exhaustion_preflight_and_proof_bundle_supremum() -> Result<(
         "MAX_PROOF_BUNDLE_BYTES ({MAX_PROOF_BUNDLE_BYTES}) must exceed ENTRY_PROOF_MAX_LEN * widest single-item bundle ({})",
         one_encoded.len() * ENTRY_PROOF_MAX_LEN
     );
+
+    // 5. Dot-targeted `Tombstone` with conflicting dots `[d1, d2]` (`d1 < d2`) for the same
+    //    payload digest is rejected with `DataEntryWriteUnauthorized` even if `d2` is proven.
+    let d1 = EntryDot::for_index(EntryVersion::new(NOW_MS + 10, attacker, attacker), 0)?;
+    let d2 = EntryDot::for_index(EntryVersion::new(NOW_MS + 20, attacker, attacker), 0)?;
+    let mut conflicting_dot_tomb = Entry::new(
+        topic,
+        vec![Bytes::from("dup-retract"), Bytes::from("dup-retract")],
+        EntryKind::Data,
+    );
+    conflicting_dot_tomb.expires_at_ms = Some(NOW_MS + 60_000);
+    conflicting_dot_tomb.crdt.dots = vec![d1, d2];
+    let conflicting_op = EntryOperation::Tombstone(conflicting_dot_tomb).with_author_proofs(
+        attacker,
+        MessageSigner::new(&attacker_key, TEST_NETWORK_ID),
+        NOW_MS + 20,
+    )?;
+    assert!(matches!(
+        conflicting_op.validate_data_write(
+            NOW_MS + 20,
+            TEST_NETWORK_ID,
+            attacker,
+            Principal::Slot(0)
+        ),
+        Err(Error::DataEntryWriteUnauthorized)
+    ));
+
+    // 6. Restart floor preservation: on a fresh `PeerRing` (`last_stamped == None`) holding both
+    //    `local_did`'s own reset floor at `(t, HLC_EXTERNAL_COUNTER_CAP + 5)` and `attacker`'s
+    //    foreign dot at `(t, MAX_ADMITTED_HLC_COUNTER)` (`t > real_now`), `stamp_operation` caps
+    //    each version before taking `max`, stamping `HLC_EXTERNAL_COUNTER_CAP + 6` above its floor.
+    futures::executor::block_on(async {
+        let real_now = crate::utils::get_epoch_ms();
+        let restart_topic = Entry::gen_did("restart_floor_topic")?;
+        let restarted_ring = PeerRing::new_with_storage(local_did, 3, Box::new(MemStorage::new()));
+        let future_t = real_now + 500;
+        let local_high_floor = EntryVersion {
+            logical_time_ms: future_t,
+            counter: HLC_EXTERNAL_COUNTER_CAP + 4,
+            actor: local_did,
+            operation: local_did,
+        };
+        let local_reset = sign_data_operation(
+            EntryOperation::Overwrite(with_retention(
+                Entry::new(
+                    restart_topic,
+                    vec![Bytes::from("local_seed")],
+                    EntryKind::Data,
+                ),
+                real_now + 60_000,
+            ))
+            .stamped_after(real_now, local_did, Some(local_high_floor))?,
+            &local_key,
+            real_now,
+        )?
+        .entry()
+        .clone();
+        assert_eq!(
+            local_reset.crdt.register.map(|r| r.counter),
+            Some(HLC_EXTERNAL_COUNTER_CAP + 5)
+        );
+        let foreign_max = sign_data_operation(
+            EntryOperation::Extend(with_retention(
+                Entry::new(
+                    restart_topic,
+                    vec![Bytes::from("foreign_max")],
+                    EntryKind::Data,
+                ),
+                real_now + 60_000,
+            ))
+            .stamped_after(
+                real_now,
+                attacker,
+                Some(EntryVersion {
+                    logical_time_ms: future_t,
+                    counter: MAX_ADMITTED_HLC_COUNTER - 1,
+                    actor: attacker,
+                    operation: attacker,
+                }),
+            )?,
+            &attacker_key,
+            real_now,
+        )?
+        .entry()
+        .clone();
+        let combined = local_reset.join(foreign_max)?;
+        restarted_ring
+            .local_cache_put_at(combined, real_now)
+            .await?;
+
+        let post_restart_append = sign_data_operation(
+            restarted_ring
+                .stamp_operation(
+                    EntryOperation::Extend(with_retention(
+                        Entry::new(
+                            restart_topic,
+                            vec![Bytes::from("post_restart_live")],
+                            EntryKind::Data,
+                        ),
+                        real_now + 60_000,
+                    )),
+                    real_now,
+                    None,
+                )
+                .await?,
+            &local_key,
+            real_now,
+        )?;
+        assert_eq!(
+            post_restart_append.entry().crdt.dots[0].version.counter,
+            HLC_EXTERNAL_COUNTER_CAP + 6,
+            "foreign MAX_ADMITTED_HLC_COUNTER must not mask higher local reset floor on restart"
+        );
+        restarted_ring
+            .local_cache_observe_write_at(post_restart_append, real_now)
+            .await?;
+        let cached = restarted_ring
+            .local_cache_get_at(restart_topic, real_now)
+            .await?
+            .ok_or_else(|| Error::InvalidMessage("cached carrier present".to_string()))?;
+        assert!(
+            cached.data.contains(&Bytes::from("post_restart_live")),
+            "post-restart append must survive above local reset floor"
+        );
+        Ok::<(), Error>(())
+    })?;
     Ok(())
 }

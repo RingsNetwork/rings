@@ -455,7 +455,7 @@ impl Entry {
 
     /// Every version this entry carries: element dots, co-author dots, tombstones, and reset
     /// floors.
-    pub(super) fn versions(&self) -> impl Iterator<Item = EntryVersion> + '_ {
+    pub(crate) fn versions(&self) -> impl Iterator<Item = EntryVersion> + '_ {
         self.crdt
             .dots
             .iter()

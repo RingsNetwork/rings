@@ -7,7 +7,6 @@ use bytes::Bytes;
 
 use super::DataProofKey;
 use super::SignedDataMutation;
-use crate::consts::MAX_CO_DOTS_PER_ELEMENT;
 use crate::dht::entry::crdt::insert_max;
 use crate::dht::entry::ElementDigest;
 use crate::dht::entry::EntryDot;
@@ -28,15 +27,6 @@ struct RankedAttribution {
     dot: EntryDot,
 }
 
-/// Cap sorted ascending secondary co-dots `extra_dots` to the greatest
-/// [`MAX_CO_DOTS_PER_ELEMENT`] entries (`top_K` in [`EntryDot`] order).
-fn cap_extra_co_dots(extra_dots: &mut Vec<EntryDot>) {
-    if extra_dots.len() > MAX_CO_DOTS_PER_ELEMENT {
-        let drop_count = extra_dots.len().saturating_sub(MAX_CO_DOTS_PER_ELEMENT);
-        extra_dots.drain(..drop_count);
-    }
-}
-
 /// Check whether `proofs` holds a matching [`SignedDataMutation`] add proof for `(digest, dot)`.
 fn is_proven_add(
     proofs: &BTreeMap<DataProofKey, SignedDataMutation>,
@@ -55,7 +45,7 @@ fn is_proven_add(
 ///
 /// Eviction ([`retain_fair_data_elements`]) triggers only when unique `Bytes` values exceed
 /// `max_len`, ranking cryptographically proven writers strictly ahead of any unproven attributions
-/// as defense in depth while bounding secondary co-dots per element by [`MAX_CO_DOTS_PER_ELEMENT`].
+/// as defense in depth while preserving all surviving co-author attributions without truncation.
 pub(in crate::dht::entry) fn materialize_data_elements(
     values: BTreeMap<Bytes, EntryDot>,
     mut co_values: BTreeMap<Bytes, BTreeMap<Did, EntryDot>>,
@@ -83,7 +73,6 @@ pub(in crate::dht::entry) fn materialize_data_elements(
                         .filter(|&dot| dot != primary_dot)
                         .collect::<Vec<_>>();
                     extra_dots.sort();
-                    cap_extra_co_dots(&mut extra_dots);
                     co_dots.extend(extra_dots.into_iter().map(|dot| (index_u32, dot)));
                 }
             }
@@ -125,10 +114,9 @@ pub(in crate::dht::entry) fn materialize_data_elements(
         .into_iter()
         .filter_map(|(value, mut actor_dots)| {
             actor_dots.sort();
-            actor_dots.pop().map(|primary_dot| {
-                cap_extra_co_dots(&mut actor_dots);
-                (value, primary_dot, actor_dots)
-            })
+            actor_dots
+                .pop()
+                .map(|primary_dot| (value, primary_dot, actor_dots))
         })
         .collect::<Vec<_>>();
     primary.sort_by(|(left_value, left_dot, _), (right_value, right_dot, _)| {

@@ -123,11 +123,11 @@ use super::EntryVersion;
 use super::TombstoneBound;
 use crate::consts::DEFAULT_RELAY_INBOX_TTL_MS;
 use crate::consts::DEFAULT_TTL_MS;
+use crate::consts::ENTRY_CO_DOTS_MAX_LEN;
 use crate::consts::ENTRY_CO_REGISTERS_MAX_LEN;
 use crate::consts::ENTRY_PAYLOAD_MAX_BYTES;
 use crate::consts::ENTRY_PROOF_MAX_LEN;
 use crate::consts::MAX_ADMITTED_HLC_COUNTER;
-use crate::consts::MAX_CO_DOTS_PER_ELEMENT;
 use crate::consts::MAX_RELAY_INBOX_TTL_MS;
 use crate::consts::MAX_TTL_MS;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
@@ -501,8 +501,7 @@ impl Entry {
         match self.kind {
             EntryKind::Data => {
                 if self.crdt.dots.len() > bound
-                    || self.crdt.co_dots.len() > count.saturating_mul(MAX_CO_DOTS_PER_ELEMENT)
-                    || self.crdt.co_registers.len() > ENTRY_CO_REGISTERS_MAX_LEN
+                    || (count == 0 && !self.crdt.co_dots.is_empty())
                     || self.crdt.proofs.len() > ENTRY_PROOF_MAX_LEN
                 {
                     return Err(Error::DataEntryWriteUnauthorized);
@@ -575,6 +574,12 @@ impl Entry {
             return Err(Error::EntryTombstonesExceedMax {
                 count: self.crdt.co_registers.len(),
                 bound: ENTRY_CO_REGISTERS_MAX_LEN,
+            });
+        }
+        if self.kind == EntryKind::Data && self.crdt.co_dots.len() > ENTRY_CO_DOTS_MAX_LEN {
+            return Err(Error::EntryElementsExceedMax {
+                count: self.crdt.co_dots.len(),
+                bound: ENTRY_CO_DOTS_MAX_LEN,
             });
         }
         Ok(())

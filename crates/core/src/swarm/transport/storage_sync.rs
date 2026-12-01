@@ -376,7 +376,8 @@ impl<'data> StorageSyncBatch<'data> {
             // acknowledged, so the sender keeps the entry and offers it again once removes here
             // are collected; the rest of the batch persists.
             Err(
-                error @ (Error::EntryTombstonesExceedMax { .. }
+                error @ (Error::EntryElementsExceedMax { .. }
+                | Error::EntryTombstonesExceedMax { .. }
                 | Error::RemovalCapacityExhausted { .. }
                 | Error::DataEntryWriteUnauthorized),
             ) => {

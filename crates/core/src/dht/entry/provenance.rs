@@ -34,10 +34,10 @@ use super::Entry;
 use super::EntryDot;
 use super::EntryOperation;
 use super::EntryVersion;
+use crate::consts::ENTRY_CO_DOTS_MAX_LEN;
 use crate::consts::ENTRY_CO_REGISTERS_MAX_LEN;
 use crate::consts::ENTRY_DATA_MAX_LEN;
 use crate::consts::MAX_ADMITTED_HLC_COUNTER;
-use crate::consts::MAX_CO_DOTS_PER_ELEMENT;
 use crate::consts::MAX_MERKLE_PROOF_DEPTH;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
 use crate::dht::Did;
@@ -586,7 +586,13 @@ fn verify_dot_tombstone_proofs(entry: &Entry, writer: Did) -> Result<()> {
     let mut required_by_digest: BTreeMap<ElementDigest, EntryDot> = BTreeMap::new();
     for (value, &dot) in entry.data.iter().zip(&entry.crdt.dots) {
         let digest = hash_payload_for_provenance(value);
-        insert_max(&mut required_by_digest, digest, dot);
+        if let Some(&prev_dot) = required_by_digest.get(&digest) {
+            if prev_dot != dot {
+                return Err(Error::DataEntryWriteUnauthorized);
+            }
+        } else {
+            required_by_digest.insert(digest, dot);
+        }
     }
     if required_by_digest.is_empty() || entry.crdt.proofs.len() != required_by_digest.len() {
         return Err(Error::DataEntryWriteUnauthorized);
@@ -866,7 +872,8 @@ impl Entry {
     fn validate_data_sync_structure(&self) -> Result<()> {
         if self.data.len() > ENTRY_DATA_MAX_LEN
             || self.crdt.dots.len() != self.data.len()
-            || self.crdt.co_dots.len() > self.data.len().saturating_mul(MAX_CO_DOTS_PER_ELEMENT)
+            || self.crdt.co_dots.len() > ENTRY_CO_DOTS_MAX_LEN
+            || (self.data.is_empty() && !self.crdt.co_dots.is_empty())
             || self.crdt.co_registers.len() > ENTRY_CO_REGISTERS_MAX_LEN
             || (self.data.is_empty()
                 && self.crdt.register.is_none()
@@ -899,22 +906,17 @@ impl Entry {
                 }
             }
         }
-        let mut co_counts = vec![0usize; self.data.len()];
         let mut seen_co_actors = BTreeSet::new();
         for &(index, co_dot) in &self.crdt.co_dots {
             let idx = index as usize;
-            let (Some(primary_dot), Some(count)) =
-                (self.crdt.dots.get(idx), co_counts.get_mut(idx))
-            else {
+            let Some(primary_dot) = self.crdt.dots.get(idx) else {
                 return Err(Error::DataEntryWriteUnauthorized);
             };
             if co_dot.version.actor == primary_dot.version.actor
                 || !seen_co_actors.insert((index, co_dot.version.actor))
-                || *count >= MAX_CO_DOTS_PER_ELEMENT
             {
                 return Err(Error::DataEntryWriteUnauthorized);
             }
-            *count = count.saturating_add(1);
         }
         let mut seen_tombstone_slots = BTreeSet::new();
         for tombstone in &self.crdt.tombstones {

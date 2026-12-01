@@ -917,7 +917,6 @@ impl PeerRing {
         actor: Did,
         placement: Option<Did>,
     ) -> Result<EntryOperation> {
-        let observed = self.observed_version(&op, now_ms, placement).await?;
         let ceiling = now_ms
             .saturating_add(TS_OFFSET_TOLERANCE_MS)
             .saturating_sub(1);
@@ -930,12 +929,15 @@ impl PeerRing {
             },
             ..version
         };
+        let observed = self
+            .observed_version_capped(&op, now_ms, placement, cap)
+            .await?;
         let mut last = self.last_stamped.lock().map_err(|_| Error::LockPoisoned)?;
-        let floor = (*last).map(cap).max(observed.map(cap));
+        let floor = (*last).map(cap).max(observed);
         let stamped = op.stamped_after(now_ms, actor, floor)?;
-        // The last value is kept capped per actor, so a foreign version passed through above
-        // `HLC_EXTERNAL_COUNTER_CAP` never overwrites a higher local counter already stamped here.
-        *last = floor.max(stamped.entry().max_observed_version().map(cap));
+        // Every version is capped per actor before `.max()`, so a foreign version above
+        // `HLC_EXTERNAL_COUNTER_CAP` never masks or overwrites a higher local counter.
+        *last = floor.max(stamped.entry().versions().map(cap).max());
         Ok(stamped)
     }
 
@@ -953,8 +955,7 @@ impl PeerRing {
         };
         if entry.kind != EntryKind::Data || !entry.crdt.dots.is_empty() {
             return Ok(None);
-        }
-        let observed = self.observed_version(op, now_ms, None).await?;
+        };
         let ceiling = now_ms
             .saturating_add(TS_OFFSET_TOLERANCE_MS)
             .saturating_sub(1);
@@ -967,34 +968,37 @@ impl PeerRing {
             },
             ..version
         };
+        let observed = self.observed_version_capped(op, now_ms, None, cap).await?;
         let mut last = self.last_stamped.lock().map_err(|_| Error::LockPoisoned)?;
-        let floor = (*last).map(cap).max(observed.map(cap));
+        let floor = (*last).map(cap).max(observed);
         let issued = entry.issue_version_after(now_ms, actor, floor)?;
         *last = floor.max(Some(cap(issued)));
         Ok(Some(issued))
     }
 
-    /// The greatest version this node has read at `op`'s key: of the cached carrier of a data
-    /// key, and of the replica it stores at `placement`, if it is given one.
-    async fn observed_version(
+    /// The greatest capped version this node has read at `op`'s key: applying `cap` to each
+    /// individual version in the cached carrier and local replica before taking `max` so a high
+    /// foreign counter never shadows this node's own higher capped floor after a restart.
+    async fn observed_version_capped(
         &self,
         op: &EntryOperation,
         now_ms: u128,
         placement: Option<Did>,
+        cap: impl Copy + Fn(EntryVersion) -> EntryVersion,
     ) -> Result<Option<EntryVersion>> {
         let entry = op.entry();
         let cached = match entry.kind {
             EntryKind::Data => self
                 .local_cache_held(entry.did, now_ms)
                 .await?
-                .and_then(|held| held.max_observed_version()),
+                .and_then(|held| held.versions().map(cap).max()),
             EntryKind::RelayMessage => None,
         };
         let replica = match placement {
             Some(placement) => self
                 .live_storage_entry(StorageKey::new(entry.kind, placement), now_ms)
                 .await?
-                .and_then(|held| held.max_observed_version()),
+                .and_then(|held| held.versions().map(cap).max()),
             None => None,
         };
         Ok(cached.max(replica))
@@ -1227,7 +1231,12 @@ impl ChordStorageCache<PeerRingAction> for PeerRing {
                 self.observe_admitted_entry_hlc(&stored);
                 Ok(())
             }
-            Ok(None) | Err(Error::DataEntryWriteUnauthorized) => Ok(()),
+            Ok(None)
+            | Err(
+                Error::DataEntryWriteUnauthorized
+                | Error::EntryElementsExceedMax { .. }
+                | Error::EntryTombstonesExceedMax { .. },
+            ) => Ok(()),
             Err(err) => Err(err),
         }
     }
