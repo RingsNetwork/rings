@@ -468,11 +468,15 @@ pub fn resolve_network_config_descriptor(
     factory(&descriptor.params)
 }
 
-/// ProcessorConfig is usually serialized as json or yaml.
-/// There is a `from_config` method in [ProcessorBuilder] used to initialize the Builder with a serialized ProcessorConfig.
+/// [`NodeConfig`] (aliased as [`ProcessorConfig`]) is usually serialized as JSON or YAML.
+/// [`NodeBuilder::from_config`](super::NodeBuilder::from_config) initializes a builder from a
+/// validated [`NodeConfig`].
 #[derive(Clone, Debug)]
-#[wasm_export]
-pub struct ProcessorConfig {
+#[cfg_attr(
+    target_family = "wasm",
+    wasm_bindgen::prelude::wasm_bindgen(js_name = ProcessorConfig)
+)]
+pub struct NodeConfig {
     /// The network_id is used to distinguish different networks.
     /// Use 1 for main network.
     pub(in crate::processor) network_id: u32,
@@ -506,9 +510,15 @@ pub struct ProcessorConfig {
     pub(in crate::processor) clock: SharedClock,
 }
 
-#[wasm_export]
-impl ProcessorConfig {
-    /// Creates a new `ProcessorConfig` instance without an external endpoint hint.
+/// Compatibility alias for [`NodeConfig`].
+pub type ProcessorConfig = NodeConfig;
+
+#[cfg_attr(
+    target_family = "wasm",
+    wasm_bindgen::prelude::wasm_bindgen(js_class = ProcessorConfig)
+)]
+impl NodeConfig {
+    /// Creates a new `NodeConfig` instance without an external endpoint hint.
     pub fn new(
         network_id: u32,
         traversal_servers: String,
@@ -577,7 +587,7 @@ impl ProcessorConfig {
     }
 }
 
-impl ProcessorConfig {
+impl NodeConfig {
     /// Override the runtime family advertised in the online-node registry.
     pub fn online_node_type(mut self, node_type: OnlineNodeType) -> Self {
         self.online_node_type = node_type;
@@ -656,25 +666,27 @@ impl ProcessorConfig {
     }
 }
 
-impl FromStr for ProcessorConfig {
+impl FromStr for NodeConfig {
     type Err = Error;
     /// Reveal config from serialized string (with YAML error source snippets disabled so secret
     /// `delegatee_key` lines are never echoed in formatted error messages).
     fn from_str(ser: &str) -> Result<Self> {
         let mut options = serde_saphyr::Options::default();
         options.with_snippet = false;
-        Ok(serde_saphyr::from_str_with_options::<ProcessorConfig>(
+        Ok(serde_saphyr::from_str_with_options::<NodeConfig>(
             ser, options,
         )?)
     }
 }
 
-/// `ProcessorConfigSerialized` is a serialized version of `ProcessorConfig`.
-/// Instead of storing the `DelegateeKey` instance, it stores the dumped string representation of
-/// the delegatee key.
+/// [`NodeConfigSerialized`] (aliased as [`ProcessorConfigSerialized`]) is the serialized form of
+/// [`NodeConfig`], storing the dumped string representation of the [`DelegateeKey`].
 #[derive(Serialize, Deserialize, Clone)]
-#[wasm_export]
-pub struct ProcessorConfigSerialized {
+#[cfg_attr(
+    target_family = "wasm",
+    wasm_bindgen::prelude::wasm_bindgen(js_name = ProcessorConfigSerialized)
+)]
+pub struct NodeConfigSerialized {
     /// The network_id is used to distinguish different networks.
     /// Use 1 for main network.
     pub(crate) network_id: u32,
@@ -744,6 +756,9 @@ pub struct ProcessorConfigSerialized {
     pub(crate) remote_rpc_proxy_url: Option<String>,
 }
 
+/// Compatibility alias for [`NodeConfigSerialized`].
+pub type ProcessorConfigSerialized = NodeConfigSerialized;
+
 /// Parses an optional `(min, max)` UDP port pair, rejecting half-specified or inverted ranges.
 pub(crate) fn parse_udp_port_range(
     min: Option<u16>,
@@ -802,9 +817,9 @@ pub(in crate::processor) fn validate_onion_role_config(
     Ok(())
 }
 
-impl TryFrom<ProcessorConfig> for ProcessorConfigSerialized {
+impl TryFrom<NodeConfig> for NodeConfigSerialized {
     type Error = Error;
-    fn try_from(ins: ProcessorConfig) -> Result<Self> {
+    fn try_from(ins: NodeConfig) -> Result<Self> {
         let (ice_servers, external_address, udp_port_min, udp_port_max, network) = if let Some(
             transport_config,
         ) =
@@ -865,9 +880,9 @@ impl TryFrom<ProcessorConfig> for ProcessorConfigSerialized {
     }
 }
 
-impl TryFrom<ProcessorConfigSerialized> for ProcessorConfig {
+impl TryFrom<NodeConfigSerialized> for NodeConfig {
     type Error = Error;
-    fn try_from(ins: ProcessorConfigSerialized) -> Result<Self> {
+    fn try_from(ins: NodeConfigSerialized) -> Result<Self> {
         let network_parameters: Arc<dyn NodeNetworkParameters> = match ins.network.as_ref() {
             Some(descriptor) => {
                 if !ins.ice_servers.trim().is_empty()
@@ -940,25 +955,25 @@ impl TryFrom<ProcessorConfigSerialized> for ProcessorConfig {
     }
 }
 
-impl Serialize for ProcessorConfig {
+impl Serialize for NodeConfig {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
     ) -> core::result::Result<S::Ok, S::Error> {
-        let ins: ProcessorConfigSerialized = self
+        let ins: NodeConfigSerialized = self
             .clone()
             .try_into()
             .map_err(|e: Error| serde::ser::Error::custom(e.to_string()))?;
-        ProcessorConfigSerialized::serialize(&ins, serializer)
+        NodeConfigSerialized::serialize(&ins, serializer)
     }
 }
 
-impl<'de> serde::de::Deserialize<'de> for ProcessorConfig {
+impl<'de> serde::de::Deserialize<'de> for NodeConfig {
     fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
     where D: serde::Deserializer<'de> {
-        match ProcessorConfigSerialized::deserialize(deserializer) {
+        match NodeConfigSerialized::deserialize(deserializer) {
             Ok(ins) => {
-                let cfg: ProcessorConfig = ins
+                let cfg: NodeConfig = ins
                     .try_into()
                     .map_err(|e: Error| serde::de::Error::custom(e.to_string()))?;
                 Ok(cfg)

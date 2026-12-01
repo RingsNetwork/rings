@@ -35,6 +35,7 @@ mod delegation;
 mod interpret;
 mod protocol;
 mod registry;
+mod scope;
 
 pub use interpret::Interpret;
 pub use protocol::Ctx;
@@ -48,7 +49,7 @@ pub use protocol::Reject;
 pub use protocol::Transition;
 pub use protocol::Wire;
 pub(crate) use registry::Core;
-pub use registry::EffectScope;
 pub use registry::Extensions;
 pub(crate) use registry::Route;
-pub use registry::Scope;
+pub use scope::EffectScope;
+pub use scope::Scope;

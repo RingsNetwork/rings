@@ -47,6 +47,17 @@ use rings_node::descriptor::SignedDescriptor;
 use rings_node::descriptor::SignedDescriptorBody;
 use rings_node::error::Error;
 use rings_node::error::Result;
+use rings_node::node::LocalRpcMethod;
+use rings_node::node::LookupRegistryResponse;
+use rings_node::node::Node;
+#[cfg(all(
+    any(feature = "native", feature = "dummy"),
+    not(target_family = "wasm")
+))]
+use rings_node::node::NodeBuilder;
+use rings_node::node::OnionEligibleStage;
+use rings_node::node::OnionInvokeRpcRequest;
+use rings_node::node::OnionInvokeRpcResponse;
 use rings_node::onion::OnionBackendName;
 use rings_node::onion::OnionInputType;
 use rings_node::onion::OnionInvokeOffer;
@@ -62,11 +73,6 @@ use rings_node::onion::OnionWidthClass;
 use rings_node::prelude::entry;
 use rings_node::processor::Processor;
 use rings_node::processor::ProcessorBuilder;
-use rings_node::provider::LocalRpcMethod;
-use rings_node::provider::LookupRegistryResponse;
-use rings_node::provider::OnionEligibleStage;
-use rings_node::provider::OnionInvokeRpcRequest;
-use rings_node::provider::OnionInvokeRpcResponse;
 use rings_node::provider::Provider;
 use rings_node::registration::validate_schedule;
 use rings_node::registration::DhtRegistrationPublisher;
@@ -682,12 +688,12 @@ pub fn decode_turn_services_from_registry_response(
     ))
 }
 
-/// List live, publicly routable [`TurnServiceDescriptor`]s via [`Provider::lookup_registry_raw`].
+/// List live, publicly routable [`TurnServiceDescriptor`]s via [`Node::lookup_registry_raw`].
 pub async fn lookup_turn_services_via_provider(
-    provider: &Provider,
+    node: &Node,
     include_expired: bool,
 ) -> Result<Vec<TurnServiceDescriptor>> {
-    let raw = provider.lookup_registry_raw(TURN_SERVICES_TOPIC).await?;
+    let raw = node.lookup_registry_raw(TURN_SERVICES_TOPIC).await?;
     decode_turn_services_from_registry_response(&raw, include_expired)
 }
 
@@ -1243,24 +1249,19 @@ pub async fn acquire_turn_ticket(
     .await
 }
 
-/// Cross-platform helper acquiring an [`AcquiredTurnTicket`] directly through [`Provider`]'s
-/// generic `lookup_registry_raw` + `onion_invoke_raw` primitives (identical on native and browser
-/// WASM).
+/// Cross-platform helper acquiring an [`AcquiredTurnTicket`] directly through [`Node`]'s generic
+/// `lookup_registry_raw` + `onion_invoke_raw` primitives (identical on native and browser WASM).
 pub async fn request_turn_ticket(
-    provider: &Provider,
+    node: &Node,
     ttl: Duration,
     target_did: Option<Did>,
 ) -> Result<AcquiredTurnTicket> {
-    let registry = provider.lookup_registry_raw(TURN_SERVICES_TOPIC).await?;
+    let registry = node.lookup_registry_raw(TURN_SERVICES_TOPIC).await?;
     let services = decode_turn_services_from_registry_response(&registry, false)?;
-    let (pending, invoke_req) = prepare_turn_ticket_onion_invoke(
-        services,
-        Some(provider.processor().did()),
-        ttl,
-        target_did,
-    )?;
-    let invoke_resp = provider.onion_invoke_raw(invoke_req).await?;
-    pending.complete(&invoke_resp, provider.processor().clock().now_ms())
+    let (pending, invoke_req) =
+        prepare_turn_ticket_onion_invoke(services, Some(node.did()), ttl, target_did)?;
+    let invoke_resp = node.onion_invoke_raw(invoke_req).await?;
+    pending.complete(&invoke_resp, node.clock().now_ms())
 }
 
 /// Query live (or optionally expired) signed [`TurnServiceDescriptor`]s from a running Rings node
@@ -1382,23 +1383,29 @@ impl LocalRpcMethod for RequestTurnTicketRpc {
     }
 }
 
+/// Register `"lookupTurnServices"` and `"requestTurnTicket"` directly on an `Arc<Node>` via
+/// [`Node::register_local_rpc_method`].
+pub fn install_turn_client_rpc_on_node(node: &Arc<Node>) -> Result<()> {
+    let pipeline = node.onion_pipeline()?;
+    let weak = Arc::downgrade(node);
+    node.register_local_rpc_method("lookupTurnServices", LookupTurnServicesRpc {
+        provider_processor: weak.clone(),
+    })?;
+    node.register_local_rpc_method("requestTurnTicket", RequestTurnTicketRpc {
+        processor: weak,
+        pipeline,
+    })
+}
+
 /// Optional convenience helper registering `"lookupTurnServices"` and `"requestTurnTicket"` on an
-/// in-process [`Provider`] via [`Provider::register_local_rpc_method`].
+/// in-process [`Provider`] via [`Node::register_local_rpc_method`].
 ///
 /// External C FFI (`librings_node`) and `rings-node` WASM callers that link only `rings-node` can
 /// instead invoke `rings-node`'s built-in `"lookupRegistry"` (`topic: "turn_services"`) and
 /// `"onionInvoke"` primitives directly (paired with [`decode_turn_services_from_registry_response`]
 /// and [`prepare_turn_ticket_onion_invoke`]).
 pub fn install_turn_client_rpc(provider: &Provider) -> Result<()> {
-    let pipeline = provider.onion_pipeline()?;
-    let weak = Arc::downgrade(provider.processor());
-    provider.register_local_rpc_method("lookupTurnServices", LookupTurnServicesRpc {
-        provider_processor: weak.clone(),
-    })?;
-    provider.register_local_rpc_method("requestTurnTicket", RequestTurnTicketRpc {
-        processor: weak,
-        pipeline,
-    })
+    install_turn_client_rpc_on_node(provider.node())
 }
 
 /// Browser WASM binding to list live, validated [`TurnServiceDescriptor`]s from a [`Provider`].
@@ -2030,32 +2037,29 @@ struct TurnDaemonHooks {
 ))]
 #[async_trait]
 impl rings_node::native::daemon::NativeDaemonHooks for TurnDaemonHooks {
-    fn configure_builder(
-        &mut self,
-        mut builder: ProcessorBuilder,
-    ) -> anyhow::Result<ProcessorBuilder> {
+    fn configure_builder(&mut self, mut builder: NodeBuilder) -> anyhow::Result<NodeBuilder> {
         if let Some(ref turn_invoke) = self.turn_invoke {
             builder = apply_turn_invoke_offer_to_builder(builder, turn_invoke.clone())?;
         }
         Ok(announce_turn_service(builder, self.offer.clone()))
     }
 
-    async fn configure_provider(&mut self, provider: &Arc<Provider>) -> anyhow::Result<()> {
+    async fn configure_node(&mut self, node: &Arc<Node>) -> anyhow::Result<()> {
         if let Some(ref factory) = self.onion_udp_factory {
-            factory.attach_provider(provider)?;
+            factory.attach_node(node)?;
         }
         if self.turn_invoke.is_some() {
-            let pipeline = provider.onion_pipeline()?;
+            let pipeline = node.onion_pipeline()?;
             register_turn_ticket_invoke_backend(
                 &pipeline,
                 self.ticket_invoke_policy,
                 Arc::clone(&self.turn_server),
             )?;
         }
-        install_turn_client_rpc(provider)?;
+        install_turn_client_rpc_on_node(node)?;
         self.turn_server.resume();
         tracing::info!(
-            did = %provider.processor().did(),
+            did = %node.did(),
             turn_listen = %self.turn_server.local_addr(),
             turn_advertised = %self.turn_server.advertised_addr(),
             issue_tickets = self.turn_invoke.is_some(),
@@ -2901,11 +2905,11 @@ mod tests {
             .local_addr()
             .map_err(|e| Error::InvalidConfig(e.to_string()))?;
         let mut api_tasks = tokio::task::JoinSet::new();
-        let api_provider = Arc::clone(&client.provider);
+        let api_node = Arc::clone(&client.processor);
         api_tasks.spawn(async move {
             rings_node::native::endpoint::serve_internal_api_on_listener(
                 listener,
-                api_provider,
+                api_node,
                 None,
                 api_security,
             )

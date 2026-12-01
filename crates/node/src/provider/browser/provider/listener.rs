@@ -170,9 +170,9 @@ impl Provider {
     pub fn listen(&self) -> ProviderListener {
         // Install before spawning, so the task holds only the installation's outcome.
         let installed = self.install_relay_onion_runtime();
-        // Clone the processor before spawning the JS promise so the exported
+        // Clone the node before spawning the JS promise so the exported
         // Provider value can be dropped independently of the listener task.
-        let processor = self.processor.clone();
+        let processor = self.node.clone();
         let stop = StopSource::new();
         // The token is moved into `listen_with`; the source stays in the handle
         // so JS callers can request shutdown later.
@@ -204,13 +204,5 @@ impl Provider {
             started,
             task,
         }
-    }
-
-    #[cfg(test)]
-    /// Return the processor-owned listener lifecycle lock for lifecycle tests.
-    pub(crate) fn listener_lifecycle_lock_for_test(
-        &self,
-    ) -> std::sync::Arc<futures::lock::Mutex<()>> {
-        self.processor.listener_lifecycle_lock_for_test()
     }
 }

@@ -14,8 +14,8 @@ use crate::mail::registration::MailOffer;
 use crate::mail::registration::MailRegistration;
 use crate::prelude::rings_core::dht::RelayReplication;
 
-/// ProcessorBuilder is used to initialize a [Processor] instance.
-pub struct ProcessorBuilder {
+/// [`NodeBuilder`] (aliased as [`ProcessorBuilder`]) constructs a configured [`Node`] instance.
+pub struct NodeBuilder {
     /// Overlay network identifier.
     pub(in crate::processor) network_id: u32,
     /// Abstract network parameters customizing this node's transport.
@@ -85,15 +85,18 @@ pub struct ProcessorBuilder {
     pub(in crate::processor) remote_rpc_proxy: Option<crate::remote_endpoint::RemoteRpcProxy>,
 }
 
-impl ProcessorBuilder {
-    /// initialize a [ProcessorBuilder] with a serialized [ProcessorConfig].
+/// Compatibility alias for [`NodeBuilder`].
+pub type ProcessorBuilder = NodeBuilder;
+
+impl NodeBuilder {
+    /// Initialize a [`NodeBuilder`] from a serialized [`NodeConfig`] (YAML or JSON).
     pub fn from_serialized(config: &str) -> Result<Self> {
-        let config = ProcessorConfig::from_str(config)?;
+        let config = NodeConfig::from_str(config)?;
         Self::from_config(&config)
     }
 
-    /// initialize a [ProcessorBuilder] with a [ProcessorConfig].
-    pub fn from_config(config: &ProcessorConfig) -> Result<Self> {
+    /// Initialize a [`NodeBuilder`] from a [`NodeConfig`].
+    pub fn from_config(config: &NodeConfig) -> Result<Self> {
         Ok(Self {
             network_id: config.network_id,
             network_parameters: Arc::clone(&config.network_parameters),
@@ -335,14 +338,14 @@ impl ProcessorBuilder {
         self
     }
 
-    /// Build the [Processor].
-    pub fn build(self) -> Result<Processor> {
+    /// Build the [`Node`].
+    pub fn build(self) -> Result<Node> {
         let now_ms = self.clock.now_ms();
         self.build_at(now_ms)
     }
 
-    /// Build the [Processor] validating delegation liveness and signing horizon at `now_ms`.
-    pub(crate) fn build_at(self, now_ms: u128) -> Result<Processor> {
+    /// Build the [`Node`] validating delegation liveness and signing horizon at `now_ms`.
+    pub(crate) fn build_at(self, now_ms: u128) -> Result<Node> {
         self.validate()?;
         self.delegatee_key
             .verify_at(now_ms)
@@ -462,21 +465,41 @@ impl ProcessorBuilder {
         }
         let swarm = Arc::new(swarm_builder.build());
         let local_did = swarm.did();
+        let session_keys = Arc::new(SessionKeyRing::new(delegatee_key));
+        let onion_entry_guards = Arc::new(OnionEntryGuards::new_for_did(
+            onion_entry_guard_storage,
+            local_did,
+        ));
+        let tasks = NodeTasks::new();
+        let tasks_drop_guard = Arc::new(TasksDropGuard(tasks.clone()));
+        let extensions = crate::extension::ext::Extensions::for_node_parts(
+            &swarm,
+            &session_keys,
+            &onion_entry_guards,
+            tasks.clone(),
+            &self.onion_role,
+            self.onion_idle_floor,
+            onion_udp_bind_config,
+            onion_process_epoch.clone(),
+        );
+        let e2e_inbox: Arc<crate::extension::protocols::e2e::E2eInbox> = Arc::default();
+        extensions.register(
+            crate::extension::protocols::e2e::E2eProtocol,
+            crate::extension::protocols::e2e::E2eInterpret::new(Arc::clone(&e2e_inbox)),
+        )?;
 
-        Ok(Processor {
+        Ok(Node {
             swarm,
-            session_keys: Arc::new(SessionKeyRing::new(delegatee_key)),
+            session_keys,
             network_parameters: self.network_parameters,
             onion_process_epoch,
-            onion_entry_guards: Arc::new(OnionEntryGuards::new_for_did(
-                onion_entry_guard_storage,
-                local_did,
-            )),
+            onion_entry_guards,
             stabilize_interval: self.stabilize_interval,
             online_node_registration,
             measure,
             stores_released: self.stores_released,
-            tasks: NodeTasks::new(),
+            tasks,
+            _tasks_drop_guard: tasks_drop_guard,
             listener_lifecycle_lock: Arc::new(futures::lock::Mutex::new(())),
             onion_role: self.onion_role,
             onion_idle_floor: self.onion_idle_floor,
@@ -485,6 +508,13 @@ impl ProcessorBuilder {
             registration_tasks,
             observability,
             remote_rpc_proxy: self.remote_rpc_proxy,
+            extensions,
+            dispatch_drops: Arc::default(),
+            e2e_inbox,
+            custom_rpc: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            onion_runtime: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(all(feature = "browser", target_family = "wasm"))]
+            onion_directory_endpoint: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 

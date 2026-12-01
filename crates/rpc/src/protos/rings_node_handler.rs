@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use jsonrpc_core::types::error::Error;
 use jsonrpc_core::types::error::ErrorCode;
@@ -28,12 +26,13 @@ impl InternalRpcHandler {
     /// Handle rpc request.
     pub async fn handle_request<P>(
         &self,
-        processor: Arc<P>,
+        processor: &P,
         method: String,
         params: serde_json::Value,
     ) -> Result<serde_json::Value>
     where
-        P: HandleRpc<ConnectPeerViaHttpRequest, ConnectPeerViaHttpResponse>
+        P: ?Sized
+            + HandleRpc<ConnectPeerViaHttpRequest, ConnectPeerViaHttpResponse>
             + HandleRpc<ConnectWithDidRequest, ConnectWithDidResponse>
             + HandleRpc<ConnectWithSeedRequest, ConnectWithSeedResponse>
             + HandleRpc<ListPeersRequest, ListPeersResponse>
@@ -196,12 +195,13 @@ impl ExternalRpcHandler {
     /// Handle rpc request.
     pub async fn handle_request<P>(
         &self,
-        processor: Arc<P>,
+        processor: &P,
         method: String,
         params: serde_json::Value,
     ) -> Result<serde_json::Value>
     where
-        P: HandleRpc<AnswerOfferRequest, AnswerOfferResponse>
+        P: ?Sized
+            + HandleRpc<AnswerOfferRequest, AnswerOfferResponse>
             + HandleRpc<AcceptAnswerRequest, AcceptAnswerResponse>
             + HandleRpc<LookupOnlineNodesRequest, LookupOnlineNodesResponse>
             + HandleRpc<LookupOnionExitsRequest, LookupOnionExitsResponse>

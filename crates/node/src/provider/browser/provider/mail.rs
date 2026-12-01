@@ -249,10 +249,10 @@ impl Provider {
         records: LockedBrowserStorage,
         on_mail: Option<Function>,
     ) -> Result<(), BrowserMailError> {
-        let tasks = self.processor.tasks();
+        let tasks = self.node.tasks();
         let spawner = tasks.spawner()?;
         let recipient = Rc::new(Recipient::start(
-            Arc::clone(&self.processor),
+            Arc::clone(&self.node),
             NotifyingInbox {
                 inbox: Rc::clone(&inbox),
                 on_mail,
@@ -360,9 +360,9 @@ impl Provider {
 
 #[cfg(test)]
 impl Provider {
-    /// Share the processor with browser gateway tests without changing the JavaScript API.
-    pub(crate) fn mail_processor_for_test(&self) -> Arc<crate::processor::Processor> {
-        Arc::clone(&self.processor)
+    /// Share the node with browser gateway tests without changing the JavaScript API.
+    pub(crate) fn mail_processor_for_test(&self) -> Arc<crate::node::Node> {
+        Arc::clone(&self.node)
     }
 
     /// Poll the same recipient as the node task; its poll lock serializes both paths.

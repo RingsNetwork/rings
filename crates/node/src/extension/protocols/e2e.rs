@@ -376,7 +376,7 @@ impl Protocol for E2eProtocol {
 
 /// Imperative interpreter shell for [`E2eProtocol`].
 pub(crate) struct E2eInterpret {
-    /// Bounded inbox shared with [`Provider::take_e2e_events`](crate::provider::Provider::take_e2e_events).
+    /// Bounded inbox shared with [`Node::take_e2e_events`](crate::node::Node::take_e2e_events).
     inbox: Arc<E2eInbox>,
 }
 

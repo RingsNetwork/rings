@@ -88,9 +88,9 @@ fn browser_onion_route_info(route: &crate::onion::OnionRoute) -> NodeResult<Brow
 }
 
 /// Directory reader combining local browser DHT state with an optional remote RPC endpoint.
-struct BrowserOnionDirectoryReader {
-    /// Node processor used for local DHT queries and peer metrics.
-    processor: Arc<Processor>,
+struct BrowserOnionDirectoryReader<'a> {
+    /// Node kernel used for local DHT queries and peer metrics.
+    processor: &'a Processor,
     /// Optional remote directory RPC endpoint queried alongside the local DHT.
     endpoint: Option<BrowserDirectoryEndpoint>,
 }
@@ -103,7 +103,7 @@ fn authenticated_rpc_client(endpoint: &BrowserDirectoryEndpoint) -> NodeResult<R
 }
 
 #[async_trait::async_trait(?Send)]
-impl OnionDirectoryReader for BrowserOnionDirectoryReader {
+impl OnionDirectoryReader for BrowserOnionDirectoryReader<'_> {
     fn local_did(&self) -> Did {
         self.processor.did()
     }
@@ -209,7 +209,7 @@ impl OnionDirectoryReader for BrowserOnionDirectoryReader {
 
 /// Builds a filtered onion invoke pipeline route using browser directory lookups.
 pub(crate) async fn build_browser_onion_pipeline_route_filtered(
-    processor: Arc<Processor>,
+    processor: &Processor,
     directory_endpoint: Option<BrowserDirectoryEndpoint>,
     pipeline: &crate::onion::OnionInvokePipeline,
     predicate: impl Fn(&crate::onion::OnionInvokeDescriptor) -> bool,
@@ -223,7 +223,7 @@ pub(crate) async fn build_browser_onion_pipeline_route_filtered(
 
 /// Build an HTTPS proxy route through `reader` whose first hop is a direct peer.
 async fn build_browser_route_from_reader(
-    reader: &BrowserOnionDirectoryReader,
+    reader: &BrowserOnionDirectoryReader<'_>,
     target: OnionProxyTarget,
 ) -> NodeResult<OnionProxyRoute> {
     directory::build_onion_proxy_route(reader, OnionProxyProtocol::HttpsProxy, target).await
@@ -275,7 +275,7 @@ fn merge_onion_exit_descriptors(
 
 /// Builds an HTTPS onion proxy route for `target` from local and optional remote directory sources.
 async fn build_browser_onion_proxy_route(
-    processor: Arc<Processor>,
+    processor: &Processor,
     target: OnionProxyTarget,
     directory_endpoint: Option<BrowserDirectoryEndpoint>,
 ) -> NodeResult<OnionProxyRoute> {
@@ -355,12 +355,8 @@ pub(super) fn parse_browser_https_request(
 impl BrowserOnionProxy {
     /// Builds an HTTPS onion proxy route for `target` using this proxy's directory configuration.
     async fn build_route(&self, target: OnionProxyTarget) -> NodeResult<OnionProxyRoute> {
-        build_browser_onion_proxy_route(
-            self.processor.clone(),
-            target,
-            self.directory_endpoint.clone(),
-        )
-        .await
+        build_browser_onion_proxy_route(&self.processor, target, self.directory_endpoint.clone())
+            .await
     }
 
     /// Build one typed HTTPS onion route without crossing a JavaScript promise boundary.
