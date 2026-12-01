@@ -80,10 +80,6 @@ impl FingerTable {
     }
 
     /// Replace the hint vector and invalidate only the evidence it changed.
-    ///
-    /// Production hints change only through the pure topology transition,
-    /// which commits them with [`Self::replace_state`]; this test seam applies
-    /// the same hint-change law to a table mutated in place.
     #[cfg(test)]
     fn mutate_hints(&mut self, next: Vec<Option<Did>>) {
         self.convergence
@@ -132,13 +128,32 @@ impl FingerTable {
         self.size
     }
 
-    /// Borrow the convergence state associated with these finger hints.
-    ///
-    /// The immutable borrow lets topology and scheduling code inspect evidence,
-    /// ownership, and retry projections without bypassing `FingerTable`'s hint
-    /// mutation boundary.
+    /// Construct a [`FingerTable`] from raw hints and convergence state in tests.
+    #[cfg(all(test, not(all(feature = "wasm", target_family = "wasm"))))]
+    pub(crate) fn from_parts(
+        did: Did,
+        finger: Vec<Option<Did>>,
+        convergence: FingerConvergenceState,
+    ) -> Self {
+        let size = finger.len();
+        Self {
+            did,
+            size,
+            finger,
+            convergence,
+        }
+    }
+
+    /// Borrow the convergence state associated with these finger hints in dummy transport tests.
+    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(crate) fn convergence_state(&self) -> &FingerConvergenceState {
         &self.convergence
+    }
+
+    /// Decompose a test [`FingerTable`] back into its hints and convergence state.
+    #[cfg(all(test, not(all(feature = "wasm", target_family = "wasm"))))]
+    pub(crate) fn into_parts(self) -> (Vec<Option<Did>>, FingerConvergenceState) {
+        (self.finger, self.convergence)
     }
 
     /// Prepare an exact slot request through the real convergence path.
@@ -158,19 +173,6 @@ impl FingerTable {
     /// get finger list
     pub fn list(&self) -> &Vec<Option<Did>> {
         &self.finger
-    }
-
-    /// Replace the full finger state with a value produced by the pure topology transition.
-    ///
-    /// Pre: the transition mapped over this table's own `fingers`, so the
-    /// width is unchanged; the table has no resize path.
-    pub(crate) fn replace_state(
-        &mut self,
-        fingers: &[Option<Did>],
-        convergence: FingerConvergenceState,
-    ) {
-        self.finger = fingers.to_vec();
-        self.convergence = convergence;
     }
 
     /// Reset finger table to empty vector

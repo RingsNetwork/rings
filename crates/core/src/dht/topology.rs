@@ -197,41 +197,58 @@ impl TopologyState {
         }
     }
 
-    /// Restore a state snapshot from the mutable peer-ring shell.
-    ///
-    /// Every value is copied verbatim: the shell owns transport validation and
-    /// the finger width is fixed at construction, so this constructor only
-    /// restores the pure transition model's atomic snapshot.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn restore(
-        local: Did,
-        successors: Vec<Did>,
-        predecessor: Option<Did>,
-        predecessors: Vec<Did>,
-        fingers: Vec<Option<Did>>,
-        bridged: BTreeMap<Did, Did>,
-        finger_convergence: FingerConvergenceState,
-        pending_stabilization: Option<StabilizationRequest>,
-    ) -> Self {
-        Self {
-            local,
-            successors,
-            predecessor,
-            predecessors,
-            fingers,
-            bridged,
-            finger_convergence,
-            pending_stabilization,
-        }
+    /// Construct an empty initial topology state with `finger_table_size` clamped to
+    /// [`DEFAULT_FINGER_TABLE_SIZE`].
+    pub(crate) fn empty(local: Did, finger_table_size: usize) -> Self {
+        let size = finger_table_size.min(DEFAULT_FINGER_TABLE_SIZE);
+        Self::new(local, Vec::new(), None, vec![None; size])
     }
 
-    /// Return the pending stabilization token for peer-ring persistence.
-    ///
-    /// The value includes reporter, request identity, and claim phase, allowing
-    /// the mutable shell to round-trip the pure model without widening field
-    /// visibility or reconstructing correlation state from transport events.
-    pub(crate) const fn pending_stabilization(&self) -> Option<StabilizationRequest> {
-        self.pending_stabilization
+    /// Replace finger hints and convergence state from a mutated test [`super::FingerTable`].
+    #[cfg(all(test, not(all(feature = "wasm", target_family = "wasm"))))]
+    pub(crate) fn set_fingers_from_table(&mut self, table: super::FingerTable) {
+        let (fingers, convergence) = table.into_parts();
+        self.fingers = fingers;
+        self.finger_convergence = convergence;
+    }
+
+    /// Project a test [`super::FingerTable`] view from this topology state.
+    #[cfg(all(test, not(all(feature = "wasm", target_family = "wasm"))))]
+    pub(crate) fn to_finger_table_for_test(&self) -> super::FingerTable {
+        super::FingerTable::from_parts(
+            self.local,
+            self.fingers.clone(),
+            self.finger_convergence.clone(),
+        )
+    }
+
+    /// Replace all finger hints with test `fixtures`, resetting convergence metadata.
+    #[cfg(test)]
+    pub(crate) fn replace_fingers_for_test(
+        &mut self,
+        fixtures: &[(usize, Did)],
+    ) -> crate::error::Result<()> {
+        let slot_count = self.fingers.len();
+        for (index, did) in fixtures {
+            if *index >= slot_count {
+                return Err(crate::error::Error::InvalidMessage(format!(
+                    "test finger index {index} exceeds slot count {slot_count}"
+                )));
+            }
+            if *did == self.local {
+                return Err(crate::error::Error::InvalidMessage(
+                    "test finger fixture cannot contain the local DID".to_owned(),
+                ));
+            }
+        }
+        self.fingers.fill(None);
+        self.finger_convergence = FingerConvergenceState::new(slot_count);
+        for &(index, did) in fixtures {
+            if let Some(slot) = self.fingers.get_mut(index) {
+                *slot = Some(did);
+            }
+        }
+        Ok(())
     }
 
     /// Whether an authenticated report may claim this exact stabilization token.
@@ -268,15 +285,6 @@ impl TopologyState {
                 request_id,
                 phase: ClaimPhase::Processing,
             })
-    }
-
-    /// Borrow the finger convergence metadata attached to this topology snapshot.
-    ///
-    /// Callers receive an immutable view so proof ranges, in-flight ownership,
-    /// and retry deadlines can be persisted or inspected without changing them
-    /// independently of the corresponding topology state.
-    pub(crate) fn finger_convergence_state(&self) -> &FingerConvergenceState {
-        &self.finger_convergence
     }
 
     #[cfg(test)]
@@ -627,6 +635,40 @@ pub enum TopologyAction {
     },
     /// The successor head moved to this node (see the head law).
     SuccessorHeadChanged(Did),
+}
+
+impl TopologyAction {
+    /// Translate one pure [`TopologyAction`] emitted by `local` into the effectful
+    /// [`super::PeerRingAction`] executed by the transport.
+    pub(crate) fn into_peer_ring_action(self, local: Did) -> super::PeerRingAction {
+        use super::PeerRingAction;
+        use super::PeerRingRemoteAction as RemoteAction;
+
+        match self {
+            Self::FindSuccessorForConnect { next, did } => {
+                PeerRingAction::RemoteAction(next, RemoteAction::FindSuccessorForConnect(did))
+            }
+            Self::FindSuccessorForFix { next, did, request } => {
+                PeerRingAction::RemoteAction(next, RemoteAction::FindSuccessorForFix {
+                    did,
+                    request,
+                })
+            }
+            Self::QuerySuccessorList(did) => {
+                PeerRingAction::RemoteAction(did, RemoteAction::QueryForSuccessorList)
+            }
+            Self::Notify(did) => PeerRingAction::RemoteAction(did, RemoteAction::Notify(local)),
+            Self::QuerySuccessorTopology {
+                successor,
+                request_id,
+            } => PeerRingAction::RemoteAction(
+                successor,
+                RemoteAction::QueryForSuccessorListAndPred { request_id },
+            ),
+            // The repair pass reads the current head when it runs, so the head is not carried.
+            Self::SuccessorHeadChanged(_) => PeerRingAction::StorageRepairDue,
+        }
+    }
 }
 
 /// Result of applying one pure topology transition.

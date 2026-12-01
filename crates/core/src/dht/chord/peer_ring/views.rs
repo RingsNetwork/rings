@@ -13,6 +13,8 @@
 //! predicate under the transition lock would acquire the two locks in the opposite order, and
 //! a routed send would deadlock against a concurrent admission (#946).
 
+use std::sync::Arc;
+
 use super::PeerRing;
 use crate::dht::delivery;
 use crate::dht::delivery::NextHop;
@@ -28,9 +30,13 @@ use crate::lifecycle::epoch::Epoch;
 
 /// Read-only views.
 impl PeerRing {
-    /// Return the successor sequence.
+    /// Return the successor sequence view backed by this ring's canonical topology state.
     pub fn successors(&self) -> SuccessorSeq {
-        self.successor_seq.clone()
+        SuccessorSeq::from_ring(
+            self.did,
+            self.successor_capacity,
+            Arc::clone(&self.topology),
+        )
     }
 
     /// The overlay this ring belongs to; every stored value is admitted inside it.
@@ -49,36 +55,29 @@ impl PeerRing {
         &self.topology_epoch
     }
 
-    /// An owned copy of the current topology state, assembled under the transition lock and
-    /// returned after the lock is released.
+    /// An owned copy of the current topology state, cloned under the topology lock and returned
+    /// after the lock is released.
     pub(crate) fn topology_state(&self) -> Result<TopologyState> {
-        let _transition = self.lock_transition()?;
-        self.snapshot_unlocked()
+        Ok(self.lock_topology()?.state.clone())
     }
 
-    /// Run a pure observation `TopologyState → T` against one coherent snapshot.
+    /// Run a pure observation `TopologyState → T` in place against the canonical [`TopologyState`]
+    /// without cloning.
     ///
-    /// The transition lock is held while the snapshot is assembled, so
-    /// `observe` sees exactly the state the next transition would start from,
-    /// never a torn view in which one field has already moved on. `observe`
-    /// borrows the snapshot, cannot reach the ring, and must not block, because
-    /// every transition waits behind the lock while it runs. Nor may it acquire
-    /// any lock ordered before `topology_transition` (`Law (Lock order)` in the
-    /// module documentation): it may run under a lifecycle boundary its caller
-    /// already holds, as the storage-sync route check does, but must not take
-    /// one. An observation that needs the transport's link predicate runs on
-    /// [`Self::topology_state`] instead.
+    /// The topology lock is held while `observe` runs, so `observe` sees the exact committed state
+    /// the next transition starts from. `observe` must not block or acquire any lock ordered
+    /// before `topology` (`Law (Lock order)` in the module documentation). An observation that
+    /// needs the transport's link predicate runs on [`Self::topology_state`] instead.
     ///
     /// # Errors
     ///
-    /// Returns an error when a backing lock is poisoned.
+    /// Returns an error when the topology lock is poisoned.
     pub(crate) fn with_topology_state<T>(
         &self,
         observe: impl FnOnce(&TopologyState) -> T,
     ) -> Result<T> {
-        let _transition = self.lock_transition()?;
-        let state = self.snapshot_unlocked()?;
-        Ok(observe(&state))
+        let topology = self.lock_topology()?;
+        Ok(observe(&topology.state))
     }
 
     /// Whether this node is the Chord successor of the position `did`, i.e.
