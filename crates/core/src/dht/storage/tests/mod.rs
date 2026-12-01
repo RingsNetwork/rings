@@ -1779,10 +1779,10 @@ async fn test_issue_1220_signed_data_mutation_authenticates_swarm_sync_and_local
         .entry()
         .clone();
     if let Some(reg) = &mut preplanted.crdt.register {
-        reg.counter = u32::MAX - 10;
+        reg.counter = crate::consts::MAX_ADMITTED_HLC_COUNTER;
     }
     if let Some(dot) = preplanted.crdt.dots.first_mut() {
-        dot.version.counter = u32::MAX - 10;
+        dot.version.counter = crate::consts::MAX_ADMITTED_HLC_COUNTER;
     }
     let preplanted_dot = preplanted.crdt.dots[0];
     preplanted.data.clear();
@@ -1794,9 +1794,24 @@ async fn test_issue_1220_signed_data_mutation_authenticates_swarm_sync_and_local
             &Bytes::from("v-target"),
             preplanted_dot,
         ));
-    // 7. Pre-planted unsigned future floor/tombstone on an empty replica is now rejected outright
-    //    at `join_storage_entry`, and `RemovalRecord` preserves `Register`/`Remove` proofs even
-    //    when the disposable `elements` store evicts the entry.
+    // 7. Pre-planted unsigned future floor/tombstone on an empty replica is rejected outright with
+    //    `DataEntryWriteUnauthorized` (and near-sentinel counters with `EntryVersionAheadOfClock`),
+    //    and `RemovalRecord` preserves `Register`/`Remove` proofs even when `elements` evicts.
+    let mut near_sentinel_preplanted = preplanted.clone();
+    if let Some(reg) = &mut near_sentinel_preplanted.crdt.register {
+        reg.counter = u32::MAX - 10;
+    }
+    assert!(matches!(
+        fresh_replica
+            .join_storage_entry(
+                now_ms + 15,
+                fresh_topic,
+                near_sentinel_preplanted,
+                Principal::Unbound,
+            )
+            .await,
+        Err(Error::EntryVersionAheadOfClock)
+    ));
     assert!(matches!(
         fresh_replica
             .join_storage_entry(now_ms + 15, fresh_topic, preplanted, Principal::Unbound)
