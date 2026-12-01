@@ -86,7 +86,7 @@ use crate::simulation::SimulationRuntimeGuard;
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
     7,
-    "da29d4351370ab34c63ca047ef70156049a65945ad6ff7db728911cbae191420",
+    "b228c03b80ecaf92f50b55d1ca46ecf44ed72159dad91891c1fcf4f80c04ad50",
 );
 
 /// The overlay every golden is signed in.
@@ -356,9 +356,16 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
         crate::dht::entry::EntryKind,
         crate::dht::entry::EntryOperation,
         crate::message::ConnectStep,
+        crate::message::EntryMutate,
+        crate::message::EntryMutateReport,
+        crate::message::EntryQuery,
+        crate::message::EntryQueryReport,
+        crate::message::EntrySync,
+        crate::message::EntrySyncReport,
         crate::message::FindSuccessorReportHandler,
         crate::message::QueryFor,
         crate::dht::RelayCustody,
+        crate::message::RelayCustodyRoute,
         SignalingPath,
         crate::dht::StorageSyncDestination,
         crate::dht::StorageSyncPurpose,

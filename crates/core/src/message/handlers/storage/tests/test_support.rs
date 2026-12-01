@@ -22,8 +22,9 @@ use crate::dht::PeerRingRemoteAction;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
+use crate::message::types::EntrySyncAck;
+use crate::message::types::EntrySyncReport;
 use crate::message::types::Message;
-use crate::message::types::SyncEntriesWithSuccessorReport;
 use crate::message::ChordStorageInterfaceCacheChecker;
 use crate::message::HopBudget;
 use crate::message::MessagePayload;
@@ -232,7 +233,7 @@ pub(super) fn next_generated_key(keys: &mut impl Iterator<Item = SecretKey>) -> 
 
 pub(super) fn storage_sync_report_payload(
     request: &MessagePayload,
-    report: SyncEntriesWithSuccessorReport,
+    report: EntrySyncAck,
     signer: MessageSigner<impl Borrow<DelegateeKey>>,
     next_hop: Did,
     destination: Did,
@@ -242,7 +243,7 @@ pub(super) fn storage_sync_report_payload(
         request.transaction.tx_id,
         request.transaction.sequence,
         None,
-        Message::SyncEntriesWithSuccessorReport(report),
+        Message::EntrySyncReport(EntrySyncReport::Persisted(report)),
         signer.by_ref(),
     )?;
     let relay = MessageRelay::new(NextHop::toward(next_hop), destination, HopBudget::MAX);

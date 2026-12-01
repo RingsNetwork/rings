@@ -177,7 +177,7 @@ async fn test_full_inbox_drops_a_reassembled_message_without_stalling_storage() 
             Message::App(custom) if custom.payload.as_ref() == b"reassembled-and-dropped" => {
                 saw_custom = true;
             }
-            Message::SyncEntriesWithSuccessor(_) => {
+            Message::EntrySync(_) => {
                 saw_storage = true;
             }
             other => {

@@ -17,8 +17,9 @@ use crate::dht::Did;
 use crate::dht::StorageKey;
 use crate::error::Error;
 use crate::error::Result;
+use crate::message::types::EntrySync;
+use crate::message::types::EntrySyncPush;
 use crate::message::types::Message;
-use crate::message::types::SyncEntriesWithSuccessor;
 
 /// Maximum wire budget for one `SyncEntriesWithSuccessor` hand-off batch.
 ///
@@ -41,13 +42,13 @@ fn add_wire_cost(total: usize, next: usize) -> Result<usize> {
     total.checked_add(next).ok_or(Error::MessageSizeOverflow)
 }
 
-/// Return the fixed envelope and empty-message wire byte overhead of a `SyncEntriesWithSuccessor` batch.
+/// Return the fixed envelope and empty-message wire byte overhead of an `EntrySync::Push` batch.
 fn sync_entries_fixed_wire_cost() -> Result<usize> {
-    let empty_message = Message::SyncEntriesWithSuccessor(SyncEntriesWithSuccessor {
+    let empty_message = Message::EntrySync(EntrySync::Push(EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(Did::from(0u32)),
         data: Vec::new(),
-    });
+    }));
     add_wire_cost(
         serialized_wire_size(&empty_message)?,
         SYNC_BATCH_ENVELOPE_HEADROOM_BYTES,

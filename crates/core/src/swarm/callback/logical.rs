@@ -183,10 +183,12 @@ impl LogicalInbound {
                 LookupKind::Successor,
                 LookupCorrelation::Transaction(payload.transaction.tx_id),
             )),
-            Message::FoundEntry(response) => Some((
-                LookupKind::Storage,
-                LookupCorrelation::StorageResource(response.resource),
-            )),
+            Message::EntryQueryReport(crate::message::EntryQueryReport::Affine(response)) => {
+                Some((
+                    LookupKind::Storage,
+                    LookupCorrelation::StorageResource(response.resource),
+                ))
+            }
             _ => None,
         };
 
@@ -290,12 +292,15 @@ impl LogicalInbound {
                 crate::dht::PeerRingAction::Some(did)
                     if msg.accepts_local_successor(local) || did == local
             )),
-            Message::FindRelayHolder(msg) => Ok(payload.is_relay_destination_for(local)
+            Message::RelayCustodyRoute(crate::message::RelayCustodyRoute::FindHolder {
+                key,
+                ..
+            }) => Ok(payload.is_relay_destination_for(local)
                 && matches!(
-                    self.transport.dht.find_successor(msg.key)?,
+                    self.transport.dht.find_successor(*key)?,
                     crate::dht::PeerRingAction::Some(_)
                 )),
-            Message::OperateEntry(msg) => {
+            Message::EntryMutate(crate::message::EntryMutate::Placed(msg)) => {
                 if msg.op.kind().is_relay_inbox() {
                     return Ok(payload.is_relay_destination_for(local));
                 }
@@ -309,13 +314,14 @@ impl LogicalInbound {
                         crate::dht::OperateRoute::Owned
                     ))
             }
-            Message::SearchEntry(msg) => {
+            Message::EntryQuery(crate::message::EntryQuery::Affine { placement, .. }) => {
                 self.transport
                     .dht
-                    .search_entry_terminates_locally(msg.placement, self.transport.now_ms())
+                    .search_entry_terminates_locally(*placement, self.transport.now_ms())
                     .await
             }
-            Message::SyncEntriesWithSuccessor(msg) => Ok(payload.is_relay_destination_for(local)
+            Message::EntrySync(crate::message::EntrySync::Push(msg)) => Ok(payload
+                .is_relay_destination_for(local)
                 || msg.destination.did() != payload.relay.destination
                 || self
                     .transport

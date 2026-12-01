@@ -27,10 +27,10 @@ use crate::dht::PeerRingAction;
 use crate::dht::TopoInfo;
 use crate::error::Error;
 use crate::error::Result;
+use crate::message::EntrySyncPush;
 use crate::message::Leave;
 use crate::message::Message;
 use crate::message::PayloadSender;
-use crate::message::SyncEntriesWithSuccessor;
 use crate::utils::sleep;
 
 /// Maximum wait for the data channel to open after the peer connection is usable.
@@ -390,7 +390,7 @@ impl SwarmTransport {
             .and_then(|action| action.coalesced_storage_sync_deliveries())
         {
             join_all(deliveries.into_iter().map(|delivery| async move {
-                let msg = SyncEntriesWithSuccessor::from_delivery(delivery);
+                let msg = EntrySyncPush::from_delivery(delivery);
                 let _ = self.send_storage_sync_tracked(msg).await;
             }))
             .await;

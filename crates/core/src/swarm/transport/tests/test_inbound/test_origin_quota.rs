@@ -221,9 +221,10 @@ async fn redirected_frames_enforce_replay_and_origin_quota_at_terminating_node()
     use crate::dht::entry::EntryKind;
     use crate::dht::entry::EntryOperation;
     use crate::dht::entry::PlacedEntryOperation;
+    use crate::message::EntryMutate;
+    use crate::message::EntryQuery;
     use crate::message::FindSuccessorReportHandler;
     use crate::message::FindSuccessorSend;
-    use crate::message::SearchEntry;
 
     let lane = OriginQuotaLaneConfig::new(1, 2, 64 * 1024, 64 * 1024, 8)
         .map_err(|error| Error::InvalidMessage(error.to_string()))?;
@@ -277,38 +278,34 @@ async fn redirected_frames_enforce_replay_and_origin_quota_at_terminating_node()
         EntryKind::Data,
     );
     let operate_b = redirected_wire(
-        Message::OperateEntry(PlacedEntryOperation {
+        Message::EntryMutate(EntryMutate::Placed(PlacedEntryOperation {
             placement: local_did,
             op: EntryOperation::Overwrite(entry.clone()),
             report: false,
-        }),
+        })),
         first_hop_b,
         first_hop_b,
         1,
     )?;
     relay.receive(&operate_b).await?;
 
-    // 2. Redirected SearchEntry with `relay.destination == local_did` and
+    // 2. Redirected EntryQuery::Affine with `relay.destination == local_did` and
     // `transaction.destination == first_hop_a` (terminated locally because `local_did` now holds a
     // live entry).
     let search_a = redirected_wire(
-        Message::SearchEntry(SearchEntry {
-            resource: local_did,
-            placement: local_did,
-            redundancy: 1,
-        }),
+        Message::EntryQuery(EntryQuery::affine(local_did, local_did, 1)),
         first_hop_a,
         local_did,
         1,
     )?;
     relay.receive(&search_a).await?;
 
-    // Replaying the exact redirected SearchEntry must be rejected by TransactionReplay.
+    // Replaying the exact redirected EntryQuery::Affine must be rejected by TransactionReplay.
     let replay_err = relay
         .callback
         .on_admitted_message_for_test(&relay.peer.to_string(), &search_a)
         .await
-        .expect_err("replayed redirected SearchEntry must be rejected");
+        .expect_err("replayed redirected EntryQuery::Affine must be rejected");
     assert!(matches!(
         replay_err.downcast_ref::<Error>(),
         Some(Error::TransactionReplay { .. })
@@ -319,11 +316,7 @@ async fn redirected_frames_enforce_replay_and_origin_quota_at_terminating_node()
     // terminating node's quota bucket (burst = 2), even when using a third `transaction.destination`.
     let first_hop_c: Did = SecretKey::random().address().into();
     let exhausted_storage = redirected_wire(
-        Message::SearchEntry(SearchEntry {
-            resource: local_did,
-            placement: local_did,
-            redundancy: 1,
-        }),
+        Message::EntryQuery(EntryQuery::affine(local_did, local_did, 1)),
         first_hop_c,
         local_did,
         1,
@@ -665,11 +658,11 @@ async fn intermediate_redirecting_hop_does_not_charge_local_admission() -> Resul
         EntryKind::Data,
     );
     let operate = redirected_wire(
-        Message::OperateEntry(PlacedEntryOperation {
+        Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
             placement: target_did,
             op: EntryOperation::Overwrite(entry),
             report: false,
-        }),
+        })),
         1,
     )?;
     let _ = relay
@@ -735,11 +728,12 @@ async fn compressed_storage_frames_charge_decompressed_bytes_and_reject_invalid_
         vec![Bytes::from(vec![b'A'; 8192])],
         EntryKind::Data,
     );
-    let sample_msg = Message::OperateEntry(PlacedEntryOperation {
-        placement: local_did,
-        op: EntryOperation::Extend(sample_entry),
-        report: false,
-    });
+    let sample_msg =
+        Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
+            placement: local_did,
+            op: EntryOperation::Extend(sample_entry),
+            report: false,
+        }));
     let sample_tx = Transaction::new(
         local_did,
         crate::utils::new_uuid(),
@@ -775,11 +769,11 @@ async fn compressed_storage_frames_charge_decompressed_bytes_and_reject_invalid_
             vec![Bytes::from(vec![b'A'; 8192])],
             EntryKind::Data,
         );
-        let msg = Message::OperateEntry(PlacedEntryOperation {
+        let msg = Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
             placement: local_did,
             op: EntryOperation::Extend(entry),
             report: false,
-        });
+        }));
         MessagePayload::new_send_with_sequence(
             msg,
             MessageSigner::new(&relay.session, TEST_NETWORK_ID),

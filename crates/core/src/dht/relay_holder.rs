@@ -316,12 +316,12 @@ pub(crate) fn owner_answer_excluding(
 
 /// The nearest node behind this one that holds relay mail, and the head of its successor list:
 /// the first node of the storage-less run between them, or this node when there is none.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PreviousHolder {
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub struct PreviousHolder {
     /// The previous holder.
-    pub(crate) holder: Did,
+    pub holder: Did,
     /// Its successor head.
-    pub(crate) run_start: Did,
+    pub run_start: Did,
 }
 
 /// The previous holders as the predecessor `from` passed them.

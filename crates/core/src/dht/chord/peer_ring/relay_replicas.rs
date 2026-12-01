@@ -34,7 +34,7 @@ use crate::dht::relay_holder::RelayMembers;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::RelayHoldDigest;
+use crate::message::OperationDigest;
 
 /// A hold this node took and forwards down the chain of its key, while the rest of the chain
 /// has not acknowledged it.
@@ -408,7 +408,7 @@ impl PeerRing {
     /// [`UNACKNOWLEDGED_RELAY_HOLDS_MAX`] replications are tracked already.
     pub(crate) fn replicate_relay_hold(
         &self,
-        digest: RelayHoldDigest,
+        digest: OperationDigest,
         hold: EntryOperation,
         upstream: Did,
     ) -> Result<ReplicationStep> {
@@ -639,7 +639,7 @@ impl PeerRing {
     /// and the replication is forgotten; `NotReplicated` otherwise.
     pub(crate) fn acknowledge_relay_replica(
         &self,
-        digest: RelayHoldDigest,
+        digest: OperationDigest,
         member: Did,
     ) -> Result<ReplicaAcknowledgement> {
         let mut replications = self.lock_relay_replications()?;
@@ -662,7 +662,7 @@ impl PeerRing {
     /// (`RelayCarrierRefused` of a forward that carried the digest alone).
     pub(crate) fn refused_relay_replica(
         &self,
-        digest: RelayHoldDigest,
+        digest: OperationDigest,
         member: Did,
     ) -> Result<Option<EntryOperation>> {
         Ok(self
@@ -675,7 +675,7 @@ impl PeerRing {
     /// The hold `digest`, iff this node forwards it: a forward of its digest alone is known.
     pub(crate) fn replicated_relay_hold(
         &self,
-        digest: RelayHoldDigest,
+        digest: OperationDigest,
     ) -> Result<Option<EntryOperation>> {
         Ok(self
             .lock_relay_replications()?

@@ -10,9 +10,11 @@ use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::handlers::HandlerContext;
+use crate::message::types::EntrySync;
+use crate::message::types::EntrySyncAck;
+use crate::message::types::EntrySyncPush;
+use crate::message::types::EntrySyncReport;
 use crate::message::types::Message;
-use crate::message::types::SyncEntriesWithSuccessor;
-use crate::message::types::SyncEntriesWithSuccessorReport;
 use crate::message::HandleMsg;
 use crate::message::MessageHandler;
 use crate::message::MessagePayload;
@@ -32,13 +34,13 @@ async fn test_sync_entries_report_handler_deletes_only_acked_keys() -> Result<()
     let acked_entry = live_entry(Did::from(10u32), vec![], EntryKind::Data);
     let acked_storage_entry = acked_entry.clone().try_into_storage_entry()?;
     let pending_entry = live_entry(Did::from(20u32), vec![], EntryKind::Data);
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(node.did()),
         data: vec![PlacedEntry::new(acked_key, acked_entry.clone())],
     };
     let request = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(sync_msg.clone()),
+        Message::EntrySync(EntrySync::Push(sync_msg.clone())),
         node.swarm.transport.message_signer(),
         node.did(),
         node.did(),
@@ -59,12 +61,9 @@ async fn test_sync_entries_report_handler_deletes_only_acked_keys() -> Result<()
         .put(&pending_key.to_string(), &pending_entry)
         .await?;
 
-    let report = SyncEntriesWithSuccessorReport::new(
-        sync_msg.purpose,
-        sync_msg.destination,
-        node.did(),
-        vec![SyncedEntryAck::new(acked_key, acked_storage_entry)],
-    );
+    let report = EntrySyncAck::new(sync_msg.purpose, sync_msg.destination, node.did(), vec![
+        SyncedEntryAck::new(acked_key, acked_storage_entry),
+    ]);
     let context = storage_sync_report_payload(
         &request,
         report.clone(),
@@ -74,7 +73,10 @@ async fn test_sync_entries_report_handler_deletes_only_acked_keys() -> Result<()
     )?;
 
     handler
-        .handle(&HandlerContext::unbound_for_test(&context), &report)
+        .handle(
+            &HandlerContext::unbound_for_test(&context),
+            &EntrySyncReport::Persisted(report.clone()),
+        )
         .await?;
 
     assert_eq!(node.dht().storage.get(&acked_key.to_string()).await?, None);
@@ -97,23 +99,20 @@ async fn test_sync_entries_report_handler_rejects_untracked_acks() -> Result<()>
         .put(&acked_key.to_string(), &acked_entry)
         .await?;
 
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(node.did()),
         data: vec![PlacedEntry::new(acked_key, acked_entry.clone())],
     };
     let request = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(sync_msg.clone()),
+        Message::EntrySync(EntrySync::Push(sync_msg.clone())),
         node.swarm.transport.message_signer(),
         node.did(),
         node.did(),
     )?;
-    let report = SyncEntriesWithSuccessorReport::new(
-        sync_msg.purpose,
-        sync_msg.destination,
-        node.did(),
-        vec![SyncedEntryAck::new(acked_key, acked_storage_entry)],
-    );
+    let report = EntrySyncAck::new(sync_msg.purpose, sync_msg.destination, node.did(), vec![
+        SyncedEntryAck::new(acked_key, acked_storage_entry),
+    ]);
     let context = storage_sync_report_payload(
         &request,
         report.clone(),
@@ -123,7 +122,10 @@ async fn test_sync_entries_report_handler_rejects_untracked_acks() -> Result<()>
     )?;
 
     let result = handler
-        .handle(&HandlerContext::unbound_for_test(&context), &report)
+        .handle(
+            &HandlerContext::unbound_for_test(&context),
+            &EntrySyncReport::Persisted(report.clone()),
+        )
         .await;
 
     assert!(matches!(
@@ -147,18 +149,18 @@ async fn test_sync_entries_report_handler_forwards_before_pending_capability_che
     assert_no_more_msg([&sender, &relay]).await;
 
     let handler = MessageHandler::new(relay.swarm.transport.clone());
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(receiver.did()),
         data: vec![],
     };
     let request = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(sync_msg.clone()),
+        Message::EntrySync(EntrySync::Push(sync_msg.clone())),
         sender.swarm.transport.message_signer(),
         receiver.did(),
         receiver.did(),
     )?;
-    let report = SyncEntriesWithSuccessorReport::new(
+    let report = EntrySyncAck::new(
         sync_msg.purpose,
         sync_msg.destination,
         receiver.did(),
@@ -173,12 +175,15 @@ async fn test_sync_entries_report_handler_forwards_before_pending_capability_che
     )?;
 
     handler
-        .handle(&HandlerContext::unbound_for_test(&context), &report)
+        .handle(
+            &HandlerContext::unbound_for_test(&context),
+            &EntrySyncReport::Persisted(report.clone()),
+        )
         .await?;
 
     let forwarded = next_payload_for_tx(&sender, request.transaction.tx_id).await?;
     match forwarded.transaction.data::<Message>()? {
-        Message::SyncEntriesWithSuccessorReport(forwarded_report) => {
+        Message::EntrySyncReport(EntrySyncReport::Persisted(forwarded_report)) => {
             assert_eq!(forwarded_report.purpose, report.purpose);
             assert_eq!(forwarded_report.destination, report.destination);
             assert_eq!(forwarded_report.receiver, report.receiver);
@@ -186,7 +191,7 @@ async fn test_sync_entries_report_handler_forwards_before_pending_capability_che
         }
         message => {
             return Err(Error::InvalidMessage(format!(
-                "expected SyncEntriesWithSuccessorReport, got {message:?}"
+                "expected EntrySyncReport::Persisted, got {message:?}"
             )))
         }
     }
@@ -198,13 +203,13 @@ async fn test_additive_repair_sync_cannot_create_pending_cleanup_capability() ->
     let node = prepare_node(SecretKey::random()).await;
     let placement_key = Did::from(100u32);
     let entry = live_entry(Did::from(100u32), vec![], EntryKind::Data);
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node.did()),
         data: vec![PlacedEntry::new(placement_key, entry)],
     };
     let request = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(sync_msg.clone()),
+        Message::EntrySync(EntrySync::Push(sync_msg.clone())),
         node.swarm.transport.message_signer(),
         node.did(),
         node.did(),
@@ -232,7 +237,7 @@ async fn test_send_storage_sync_applies_local_destination_without_transport_send
     let entry = live_entry(Did::from(100u32), vec![], EntryKind::Data);
     let placement_key = entry.did;
     let stored_entry = entry.clone().try_into_storage_entry()?;
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node.did()),
         data: vec![PlacedEntry::new(placement_key, entry)],
@@ -262,7 +267,7 @@ async fn test_local_storage_sync_validates_entire_batch_before_persisting() -> R
     let valid_key = valid_entry.did;
     let invalid_entry = live_entry(Did::from(102u32), vec![], EntryKind::Data);
     let invalid_key = non_affine_placement(invalid_entry.did, node.swarm.storage_redundancy())?;
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node.did()),
         data: vec![
@@ -310,13 +315,13 @@ async fn test_sync_entries_report_handler_rejects_wrong_physical_receiver() -> R
         .put(&acked_key.to_string(), &acked_entry)
         .await?;
 
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(receiver.did()),
         data: vec![PlacedEntry::new(acked_key, acked_entry.clone())],
     };
     let request = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(sync_msg.clone()),
+        Message::EntrySync(EntrySync::Push(sync_msg.clone())),
         sender.swarm.transport.message_signer(),
         receiver.did(),
         receiver.did(),
@@ -328,12 +333,9 @@ async fn test_sync_entries_report_handler_rejects_wrong_physical_receiver() -> R
         receiver.did(),
         &sync_msg.data,
     )?;
-    let report = SyncEntriesWithSuccessorReport::new(
-        sync_msg.purpose,
-        sync_msg.destination,
-        sender.did(),
-        vec![SyncedEntryAck::new(acked_key, acked_storage_entry)],
-    );
+    let report = EntrySyncAck::new(sync_msg.purpose, sync_msg.destination, sender.did(), vec![
+        SyncedEntryAck::new(acked_key, acked_storage_entry),
+    ]);
     let context = storage_sync_report_payload(
         &request,
         report.clone(),
@@ -343,7 +345,10 @@ async fn test_sync_entries_report_handler_rejects_wrong_physical_receiver() -> R
     )?;
 
     let result = handler
-        .handle(&HandlerContext::unbound_for_test(&context), &report)
+        .handle(
+            &HandlerContext::unbound_for_test(&context),
+            &EntrySyncReport::Persisted(report.clone()),
+        )
         .await;
 
     assert!(matches!(
@@ -372,13 +377,13 @@ async fn test_sync_entries_report_handler_rejects_unproven_placement_receiver() 
         .put(&placement_key.to_string(), &acked_entry)
         .await?;
 
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PlacementKey(placement_key),
         data: vec![PlacedEntry::new(placement_key, acked_entry.clone())],
     };
     let request = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(sync_msg.clone()),
+        Message::EntrySync(EntrySync::Push(sync_msg.clone())),
         sender.swarm.transport.message_signer(),
         route_next_hop.did(),
         sync_msg.destination.did(),
@@ -390,7 +395,7 @@ async fn test_sync_entries_report_handler_rejects_unproven_placement_receiver() 
         route_next_hop.did(),
         &sync_msg.data,
     )?;
-    let report = SyncEntriesWithSuccessorReport::new(
+    let report = EntrySyncAck::new(
         sync_msg.purpose,
         sync_msg.destination,
         final_receiver.did(),
@@ -405,7 +410,10 @@ async fn test_sync_entries_report_handler_rejects_unproven_placement_receiver() 
     )?;
 
     let result = handler
-        .handle(&HandlerContext::unbound_for_test(&context), &report)
+        .handle(
+            &HandlerContext::unbound_for_test(&context),
+            &EntrySyncReport::Persisted(report.clone()),
+        )
         .await;
 
     assert!(matches!(
@@ -452,7 +460,7 @@ async fn test_delayed_duplicate_handoff_report_does_not_delete_reacquired_same_v
         )
         .await?;
 
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(node_b.did()),
         data: vec![PlacedEntry::new(placement_key, storage_value.clone())],
@@ -460,7 +468,7 @@ async fn test_delayed_duplicate_handoff_report_does_not_delete_reacquired_same_v
 
     // Node A originates two distinct hand-off transactions T1 and T2 during incarnation 0.
     let request_t1 = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(sync_msg.clone()),
+        Message::EntrySync(EntrySync::Push(sync_msg.clone())),
         node_a.swarm.transport.message_signer(),
         node_b.did(),
         node_b.did(),
@@ -474,7 +482,7 @@ async fn test_delayed_duplicate_handoff_report_does_not_delete_reacquired_same_v
     )?;
 
     let request_t2 = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(sync_msg.clone()),
+        Message::EntrySync(EntrySync::Push(sync_msg.clone())),
         node_a.swarm.transport.message_signer(),
         node_b.did(),
         node_b.did(),
@@ -488,12 +496,9 @@ async fn test_delayed_duplicate_handoff_report_does_not_delete_reacquired_same_v
         &sync_msg.data,
     )?;
 
-    let report = SyncEntriesWithSuccessorReport::new(
-        sync_msg.purpose,
-        sync_msg.destination,
-        node_b.did(),
-        vec![SyncedEntryAck::new(placement_key, storage_value.clone())],
-    );
+    let report = EntrySyncAck::new(sync_msg.purpose, sync_msg.destination, node_b.did(), vec![
+        SyncedEntryAck::new(placement_key, storage_value.clone()),
+    ]);
 
     // Step 1: ACK1 for T1 arrives and deletes V at incarnation 0.
     let report_t1 = storage_sync_report_payload(
@@ -504,7 +509,10 @@ async fn test_delayed_duplicate_handoff_report_does_not_delete_reacquired_same_v
         node_a.did(),
     )?;
     handler_a
-        .handle(&HandlerContext::unbound_for_test(&report_t1), &report)
+        .handle(
+            &HandlerContext::unbound_for_test(&report_t1),
+            &EntrySyncReport::Persisted(report.clone()),
+        )
         .await?;
     assert_eq!(
         node_a.dht().storage.get(&placement_key.to_string()).await?,
@@ -535,7 +543,10 @@ async fn test_delayed_duplicate_handoff_report_does_not_delete_reacquired_same_v
         node_a.did(),
     )?;
     handler_a
-        .handle(&HandlerContext::unbound_for_test(&report_t2), &report)
+        .handle(
+            &HandlerContext::unbound_for_test(&report_t2),
+            &EntrySyncReport::Persisted(report.clone()),
+        )
         .await?;
 
     // Re-acquired value V at incarnation 1 is retained!

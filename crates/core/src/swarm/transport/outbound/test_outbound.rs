@@ -630,11 +630,13 @@ fn test_message_classification_is_local_and_control_first() {
     let dht = Message::NotifyPredecessorSend(crate::message::NotifyPredecessorSend {
         did: Did::from(1_u32),
     });
-    let storage = Message::SyncEntriesWithSuccessor(crate::message::SyncEntriesWithSuccessor {
-        purpose: crate::dht::StorageSyncPurpose::AdditiveRepair,
-        destination: crate::dht::StorageSyncDestination::PhysicalOwner(Did::from(1_u32)),
-        data: Vec::new(),
-    });
+    let storage = Message::EntrySync(crate::message::EntrySync::Push(
+        crate::message::EntrySyncPush {
+            purpose: crate::dht::StorageSyncPurpose::AdditiveRepair,
+            destination: crate::dht::StorageSyncDestination::PhysicalOwner(Did::from(1_u32)),
+            data: Vec::new(),
+        },
+    ));
     let query = Message::QueryForTopoInfoSend(crate::message::QueryForTopoInfoSend::new_for_sync(
         Did::from(2_u32),
     ));
@@ -645,7 +647,7 @@ fn test_message_classification_is_local_and_control_first() {
     );
 
     assert_wire_classification(&dht, "NotifyPredecessorSend", TransferClass::DhtControl);
-    assert_wire_classification(&storage, "SyncEntriesWithSuccessor", TransferClass::Storage);
+    assert_wire_classification(&storage, "EntrySync", TransferClass::Storage);
     assert_wire_classification(&app, "App", TransferClass::Application);
     assert_wire_classification(&e2e_app, "App", TransferClass::Application);
     assert_wire_classification(&query, "QueryForTopoInfoSend", TransferClass::DhtControl);

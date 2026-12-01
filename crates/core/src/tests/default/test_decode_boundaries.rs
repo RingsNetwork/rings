@@ -223,11 +223,7 @@ fn generated_payload(generator: &mut DecodeBoundaryGenerator) -> Option<MessageP
             crate::message::DhtProtocolMode::new(TEST_NETWORK_ID, 3, 4),
             crate::dht::RelayCustody::Holds,
         )),
-        1 => Message::SearchEntry(crate::message::SearchEntry {
-            placement: peer,
-            resource: peer,
-            redundancy: 1,
-        }),
+        1 => Message::EntryQuery(crate::message::EntryQuery::affine(peer, peer, 1)),
         _ => Message::custom(&generator.bytes(256)).ok()?,
     };
     MessagePayload::new_send(

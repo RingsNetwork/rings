@@ -12,6 +12,7 @@ use crate::dht::StorageSyncPurpose;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
+use crate::message::EntrySyncPush;
 use crate::message::FindSuccessorReport;
 use crate::message::FindSuccessorReportHandler;
 use crate::message::Message;
@@ -19,7 +20,6 @@ use crate::message::MessageCategory;
 use crate::message::MessageLimit;
 use crate::message::MessagePayload;
 use crate::message::ProtocolId;
-use crate::message::SyncEntriesWithSuccessor;
 use crate::message::TRANSACTION_REPLAY_WINDOW;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::application::ApplicationDelivery;
@@ -52,7 +52,7 @@ async fn test_native_transport_control_interleaves_the_shared_multiframe_storage
         .swarm
         .transport
         .start_outbound_frame_trace_for_test(node2.did());
-    let storage = SyncEntriesWithSuccessor {
+    let storage = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node2.did()),
         data: multi_frame_storage_sync_entries()?,

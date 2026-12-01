@@ -27,10 +27,10 @@ use crate::dht::StorageSyncPurpose;
 use crate::ecc::tests::deterministic_key;
 use crate::error::Error;
 use crate::fair_admission::retained_wire_bytes;
+use crate::message::EntrySyncPush;
 use crate::message::FindSuccessorReport;
 use crate::message::FindSuccessorReportHandler;
 use crate::message::Message;
-use crate::message::SyncEntriesWithSuccessor;
 use crate::simulation::model::SimAction;
 use crate::simulation::model::SimConnectionState;
 use crate::simulation::model::SimEventId;
@@ -514,7 +514,7 @@ async fn submit_workload(nodes: &[Node], kind: ScenarioTopology) -> Vec<BTreeMap
             "receiver does not own generated placement: {owner_action:?}"
         );
         expected_by_node[receiver].insert(entry.key.to_string(), entry.entry.clone());
-        let msg = SyncEntriesWithSuccessor {
+        let msg = EntrySyncPush {
             purpose: StorageSyncPurpose::AdditiveRepair,
             destination: StorageSyncDestination::PhysicalOwner(receiver_did),
             data: vec![entry],
