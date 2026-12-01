@@ -111,7 +111,7 @@ async fn test_storage_store_fetches_remote_entry_into_cache() -> Result<()> {
                 Message::FoundEntry(x)
                     if x.resource == entry_key
                         && x.misses.is_empty()
-                        && x.data.first().is_some_and(|entry| entry.did == entry_key)
+                        && x.data.as_ref().is_some_and(|entry| entry.did == entry_key)
             ))
     })
     .await?;

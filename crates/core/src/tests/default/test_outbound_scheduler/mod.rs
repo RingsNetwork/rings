@@ -830,7 +830,7 @@ async fn test_submitted_control_preempts_a_ready_bulk_tail() -> Result<()> {
         storage_swarm
             .send_direct_core_message_for_test(
                 Message::FoundEntry(FoundEntry {
-                    data: Vec::new(),
+                    data: None,
                     misses: Vec::new(),
                     resource: Did::from(91_u32),
                     redundancy: 1,

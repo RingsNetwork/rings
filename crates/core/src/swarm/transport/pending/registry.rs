@@ -827,7 +827,7 @@ impl ConnectionLifecycleRegistry {
         })
     }
 
-    /// Atomically validate and claim an inbound `ConnectNodeReport` (`report_step_index`,
+    /// Atomically validate and claim an inbound responder `ConnectNode` (`report_step_index`,
     /// `report_final`, `report_session_id`) on `attempt`:
     /// - Requires `Handshake::Offering` in `OfferPhase::Sent { final_step: false, .. }` (never
     ///   matches `Answering`, `ClaimedReply`, `Answered`, or a 1-step `final_step: true` offer);
@@ -932,7 +932,7 @@ impl ConnectionLifecycleRegistry {
 
     /// The pending generation of `peer` (along with the outbound `step_index` and optional
     /// `session_id`) whose sent, unanswered step left under `tx_id`: the only generation a
-    /// `ConnectNodeReport` echoing `tx_id` may be applied to.
+    /// responder `ConnectNode` echoing `tx_id` may be applied to.
     pub(in crate::swarm::transport) fn offer_sent_under(
         &self,
         peer: Did,

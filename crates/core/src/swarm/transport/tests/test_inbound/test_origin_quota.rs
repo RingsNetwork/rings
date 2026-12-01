@@ -223,7 +223,6 @@ async fn redirected_frames_enforce_replay_and_origin_quota_at_terminating_node()
     use crate::dht::entry::PlacedEntryOperation;
     use crate::message::FindSuccessorReportHandler;
     use crate::message::FindSuccessorSend;
-    use crate::message::FindSuccessorThen;
     use crate::message::SearchEntry;
 
     let lane = OriginQuotaLaneConfig::new(1, 2, 64 * 1024, 64 * 1024, 8)
@@ -360,7 +359,7 @@ async fn redirected_frames_enforce_replay_and_origin_quota_at_terminating_node()
         Message::FindSuccessorSend(FindSuccessorSend {
             did: local_did,
             strict: false,
-            then: FindSuccessorThen::Report(FindSuccessorReportHandler::None),
+            then: FindSuccessorReportHandler::None,
         }),
         first_hop_a,
         local_did,
@@ -592,7 +591,6 @@ async fn intermediate_redirecting_hop_does_not_charge_local_admission() -> Resul
     use crate::dht::entry::PlacedEntryOperation;
     use crate::message::FindSuccessorReportHandler;
     use crate::message::FindSuccessorSend;
-    use crate::message::FindSuccessorThen;
     use crate::message::QueryForTopoInfoSend;
 
     let lane = OriginQuotaLaneConfig::new(1, 1, 64 * 1024, 64 * 1024, 8)
@@ -648,7 +646,7 @@ async fn intermediate_redirecting_hop_does_not_charge_local_admission() -> Resul
         Message::FindSuccessorSend(FindSuccessorSend {
             did: target_did,
             strict: false,
-            then: FindSuccessorThen::Report(FindSuccessorReportHandler::None),
+            then: FindSuccessorReportHandler::None,
         }),
         0,
     )?;

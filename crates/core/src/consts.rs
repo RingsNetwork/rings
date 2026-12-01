@@ -69,29 +69,27 @@ pub const MAX_CHUNK_ENVELOPE_OVERHEAD: usize = 55;
 /// `MAX_CHANNEL_MESSAGE_SIZE` bytes; the supremum, witnessed with equality by
 /// `test_payload_envelope_reserve_is_the_widest_envelope`.
 pub const MAX_PAYLOAD_ENVELOPE_OVERHEAD: usize = 1976;
-/// Maximum bytes of one binary handshake step payload (`ConnectNodeSend.handshake` and
-/// `ConnectNodeReport.handshake`), enforced at creation, deserialization, and handshake admission
-/// (#1130, #1291).
+/// Maximum bytes of one binary handshake step payload (`ConnectNode.handshake`), enforced at
+/// creation, deserialization, and handshake admission (#1130, #1291).
 ///
 /// Bounds the widest DHT control message below [`MIN_MAX_MESSAGE_SIZE`] regardless of the concrete
 /// transport backend's handshake format.
 pub const MAX_HANDSHAKE_BYTES: usize = 4096;
-/// Encoded bytes of a `Message::ConnectNodeSend` or `Message::ConnectNodeReport`, at most
-/// (#1130, #1291): the `Message` variant tag (1), `step_index` (1), `final_step` (1),
-/// `session_id: Some([u8; 16])` (`1 + 16 = 17`), the varint length prefix of
+/// Encoded bytes of a `Message::Connect`, at most (#1130, #1291, #1372): the `Message` variant
+/// tag (1), `ConnectStep::Continuation` (`1 + 1 + 1 + 16 = 19`), the varint length prefix of
 /// [`MAX_HANDSHAKE_BYTES`] (2), [`MAX_HANDSHAKE_BYTES`] (4096), `DhtProtocolMode` at its widest
 /// (`u32::MAX` network ID, 5; two `u16::MAX` counts, 3 each), and `RelayCustody` (1),
-/// `1 + 1 + 1 + 17 + 2 + 4096 + 5 + 3 + 3 + 1 = 4130`; witnessed with equality by
+/// `1 + 19 + 2 + 4096 + 5 + 3 + 3 + 1 = 4130`; witnessed with equality by
 /// `test_min_max_message_size_fits_widest_control_payloads_whole`.
 pub const CONNECT_NODE_WIRE_MAX: usize = MAX_HANDSHAKE_BYTES + 34;
-/// Control-frame law (#1130, #1367): the transport's [`MIN_MAX_MESSAGE_SIZE`] floor equals the
-/// widest `ConnectNodeSend` / `ConnectNodeReport` payload (`CONNECT_NODE_WIRE_MAX` plus the
-/// `1975`-byte `LinkFrame` envelope around a `< 16 KiB` message, whose 2-byte `transaction.data`
-/// length prefix is one byte shorter than [`MAX_PAYLOAD_ENVELOPE_OVERHEAD`]), so
-/// `WireReserves::PRODUCTION.plan` keeps every DHT control frame `Framing::Whole`.
+/// Control-frame law (#1130, #1367, #1372): the transport's [`MIN_MAX_MESSAGE_SIZE`] floor equals
+/// the widest `Message::Connect` payload (`CONNECT_NODE_WIRE_MAX` plus the `1975`-byte
+/// `LinkFrame` envelope around a `< 16 KiB` message, whose 2-byte `transaction.data` length prefix
+/// is one byte shorter than [`MAX_PAYLOAD_ENVELOPE_OVERHEAD`]), so `WireReserves::PRODUCTION.plan`
+/// keeps every DHT control frame `Framing::Whole`.
 const _: () = assert!(
     MIN_MAX_MESSAGE_SIZE == CONNECT_NODE_WIRE_MAX + (MAX_PAYLOAD_ENVELOPE_OVERHEAD - 1),
-    "MIN_MAX_MESSAGE_SIZE must match the widest ConnectNodeSend / ConnectNodeReport frame"
+    "MIN_MAX_MESSAGE_SIZE must match the widest Message::Connect frame"
 );
 /// Smallest per-chunk *data* payload we are willing to produce. A peer that advertises a
 /// `max_message_size` so small that, after the envelope reserves, fewer than this many data bytes

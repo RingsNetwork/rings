@@ -86,15 +86,15 @@ pub fn format_answer_offer_output(reply: String) -> Output<String> {
     ClientOutput::ok_with_stderr(reply.clone(), reply, notice)
 }
 
-/// Reject an encoded `ConnectNodeSend` counter-offer passed to `connect accept` with a clear
-/// operator message pointing to `rings connect answer`.
+/// Reject an encoded initiator `Message::Connect` counter-offer passed to `connect accept` with a
+/// clear operator message pointing to `rings connect answer`.
 pub fn ensure_accept_answer_is_not_counter_offer(answer: &str) -> anyhow::Result<()> {
     if matches!(
         OfferReplyKind::from_encoded_reply(answer),
         Ok(OfferReplyKind::CounterOffer)
     ) {
         anyhow::bail!(
-            "payload is a counter-offer (`ConnectNodeSend`), not an answer (`ConnectNodeReport`); \
+            "payload is a counter-offer (`ConnectStep::InitialOffer`), not an answer; \
              answer it with `rings connect answer <counter_offer>` and pass the resulting answer \
              to the peer's `rings connect accept`"
         );
@@ -196,10 +196,10 @@ impl Client {
     /// offerer.
     ///
     /// Consumes the encoded offer emitted by [`create_offer`](Self::create_offer) and returns the
-    /// base58-check encoded reply payload. When the reply is an answer (`ConnectNodeReport`), the
-    /// offerer feeds it to [`accept_answer`](Self::accept_answer). When the reply is a
-    /// counter-offer (`ConnectNodeSend`), the peer answers it with `answer_offer` and returns
-    /// that answer to this node's [`accept_answer`](Self::accept_answer).
+    /// base58-check encoded reply payload. When the reply is a responder answer, the offerer feeds
+    /// it to [`accept_answer`](Self::accept_answer). When the reply is an initiator counter-offer,
+    /// the peer answers it with `answer_offer` and returns that answer to this node's
+    /// [`accept_answer`](Self::accept_answer).
     pub async fn answer_offer(&mut self, offer: &str) -> Output<String> {
         let answer = self
             .client
@@ -216,8 +216,8 @@ impl Client {
     /// Accepts a peer's answer, completing the manual handshake initiated by
     /// [`create_offer`](Self::create_offer).
     ///
-    /// Refuses a counter-offer (`ConnectNodeSend`) before sending the RPC request, pointing the
-    /// operator to `rings connect answer` instead.
+    /// Refuses an initiator counter-offer before sending the RPC request, pointing the operator to
+    /// `rings connect answer` instead.
     pub async fn accept_answer(&mut self, answer: &str) -> Output<()> {
         ensure_accept_answer_is_not_counter_offer(answer)?;
         self.client
@@ -527,8 +527,7 @@ mod credential_transport_tests {
     use rings_core::dht::Did;
     use rings_core::dht::RelayCustody;
     use rings_core::ecc::SecretKey;
-    use rings_core::message::ConnectNodeReport;
-    use rings_core::message::ConnectNodeSend;
+    use rings_core::message::ConnectNode;
     use rings_core::message::DhtProtocolMode;
     use rings_core::message::Encoder;
     use rings_core::message::Message;
@@ -558,25 +557,19 @@ mod credential_transport_tests {
     }
 
     fn encoded_answer_fixture() -> String {
-        encoded_handshake_payload(Message::ConnectNodeReport(ConnectNodeReport {
-            step_index: 1,
-            final_step: true,
-            session_id: None,
-            handshake: bytes::Bytes::from_static(b"{\"type\":\"answer\"}"),
-            dht_protocol_mode: DhtProtocolMode::new(1, 1, 1),
-            relay_custody: RelayCustody::Holds,
-        }))
+        encoded_handshake_payload(Message::Connect(ConnectNode::final_answer(
+            bytes::Bytes::from_static(b"{\"type\":\"answer\"}"),
+            DhtProtocolMode::new(1, 1, 1),
+            RelayCustody::Holds,
+        )))
     }
 
     fn encoded_counter_offer_fixture() -> String {
-        encoded_handshake_payload(Message::ConnectNodeSend(ConnectNodeSend {
-            step_index: 0,
-            final_step: false,
-            session_id: None,
-            handshake: bytes::Bytes::from_static(b"{\"type\":\"offer\"}"),
-            dht_protocol_mode: DhtProtocolMode::new(1, 1, 1),
-            relay_custody: RelayCustody::Holds,
-        }))
+        encoded_handshake_payload(Message::Connect(ConnectNode::initial_offer(
+            bytes::Bytes::from_static(b"{\"type\":\"offer\"}"),
+            DhtProtocolMode::new(1, 1, 1),
+            RelayCustody::Holds,
+        )))
     }
 
     /// An endpoint override cannot carry the API credential over remote cleartext HTTP.
@@ -603,8 +596,8 @@ mod credential_transport_tests {
         }
     }
 
-    /// `answer_offer` output for an answer (`ConnectNodeReport`, `answered: true`) keeps the
-    /// raw payload on stdout and labels the reply as an answer for `connect accept` on stderr.
+    /// `answer_offer` output for a responder answer (`answered: true`) keeps the raw payload on
+    /// stdout and labels the reply as an answer for `connect accept` on stderr.
     #[test]
     fn answer_offer_formats_answer_reply() {
         let answer = encoded_answer_fixture();
@@ -624,9 +617,9 @@ mod credential_transport_tests {
         );
     }
 
-    /// `answer_offer` output for a counter-offer (`ConnectNodeSend`, `answered: false`) keeps
-    /// the raw payload on stdout and explains on stderr that the peer must run `connect answer`
-    /// and return that answer to this node's `connect accept`.
+    /// `answer_offer` output for an initiator counter-offer (`answered: false`) keeps the raw
+    /// payload on stdout and explains on stderr that the peer must run `connect answer` and return
+    /// that answer to this node's `connect accept`.
     #[test]
     fn answer_offer_formats_counter_offer_reply() {
         let counter_offer = encoded_counter_offer_fixture();
@@ -661,8 +654,8 @@ mod credential_transport_tests {
         );
     }
 
-    /// `connect accept` refuses a counter-offer (`ConnectNodeSend`) with an explanation pointing
-    /// to `rings connect answer`, while allowing an answer (`ConnectNodeReport`).
+    /// `connect accept` refuses an initiator counter-offer with an explanation pointing to
+    /// `rings connect answer`, while allowing a responder answer.
     #[test]
     fn accept_answer_refuses_counter_offer_with_clear_instruction() {
         let answer = encoded_answer_fixture();

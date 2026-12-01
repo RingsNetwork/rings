@@ -88,7 +88,7 @@ pub enum RemoteAction {
     },
 }
 
-/// Information about a node's successors and predecessors.
+/// Information about a node's successors, predecessors, and relay custody.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize, Clone)]
 pub struct TopoInfo {
     /// Successor list.
@@ -96,8 +96,9 @@ pub struct TopoInfo {
     /// Primary predecessor.
     pub predecessor: Option<Did>,
     /// Bounded multi-predecessor list ordered by descending clockwise distance from the reporter.
-    #[serde(default)]
     pub predecessors: Vec<Did>,
+    /// Whether the reporting node currently holds relay mail.
+    pub relay_custody: crate::dht::RelayCustody,
 }
 
 impl TopoInfo {
@@ -131,6 +132,7 @@ impl TopoInfo {
             successors,
             predecessor,
             predecessors,
+            relay_custody: self.relay_custody,
         }
     }
 
@@ -187,6 +189,7 @@ impl TryFrom<&PeerRing> for TopoInfo {
             successors: state.successors,
             predecessor: state.predecessor,
             predecessors: state.predecessors,
+            relay_custody: dht.relay_custody(),
         })
     }
 }

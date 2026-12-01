@@ -21,7 +21,6 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::message::FindSuccessorReportHandler;
 use crate::message::FindSuccessorSend;
-use crate::message::FindSuccessorThen;
 use crate::message::Message;
 use crate::message::PayloadSender;
 use crate::message::QueryForTopoInfoSend;
@@ -757,9 +756,7 @@ impl Stabilizer {
                 ) => {
                     let msg = Message::FindSuccessorSend(FindSuccessorSend {
                         did: finger_did,
-                        then: FindSuccessorThen::Report(
-                            FindSuccessorReportHandler::FixFingerTable { request },
-                        ),
+                        then: FindSuccessorReportHandler::FixFingerTable { request },
                         strict: false,
                     });
                     let payload = match self

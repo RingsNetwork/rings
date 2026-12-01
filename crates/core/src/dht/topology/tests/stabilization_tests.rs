@@ -267,6 +267,7 @@ fn test_record_bridged_peers_enforces_per_reporter_and_total_capacity_bounds() {
         successors: (100u32..600).map(did).collect(),
         predecessor: Some(did(600)),
         predecessors: (601u32..1100).map(did).collect(),
+        relay_custody: crate::dht::RelayCustody::Holds,
     };
     let unconfirmed = oversized_report.unconfirmed_peers(local, capacity, |_| false);
     assert_eq!(unconfirmed.len(), 2 * capacity);

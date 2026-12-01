@@ -204,7 +204,7 @@ Answer an encoded offer. Public on the external listener.
 * Result: `answer`, the encoded answer. Any compatible offer handed to `answerOffer` prevails
   over this node's own pending overlay offer to the offering peer, which is released. On a
   simultaneous manual/out-of-band DID tie-break where this node's pending external offer prevails,
-  it returns a counter-offer (`ConnectNodeSend` payload): answer it with `answerOffer` on the
+  it returns a counter-offer (`ConnectStep::InitialOffer` payload): answer it with `answerOffer` on the
   other node and return that answer via `acceptAnswer`.
 
 ### acceptAnswer

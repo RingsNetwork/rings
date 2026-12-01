@@ -531,7 +531,7 @@ async fn handle_storage_search_act(
                 .run_effects([CoreEffect::send_report_message(
                     ctx,
                     Message::FoundEntry(FoundEntry {
-                        data: vec![evidence.entry],
+                        data: Some(evidence.entry),
                         misses: evidence.misses,
                         resource,
                         redundancy,
@@ -544,7 +544,7 @@ async fn handle_storage_search_act(
                 .run_effects([CoreEffect::send_report_message(
                     ctx,
                     Message::FoundEntry(FoundEntry {
-                        data: vec![],
+                        data: None,
                         misses,
                         resource,
                         redundancy,

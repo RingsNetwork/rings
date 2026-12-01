@@ -8,7 +8,7 @@ use crate::dht::entry::PlacedEntry;
 use crate::dht::RelayCustody;
 use crate::dht::StorageSyncDestination;
 use crate::dht::StorageSyncPurpose;
-use crate::message::ConnectNodeSend;
+use crate::message::ConnectNode;
 use crate::message::FetchRelayInbox;
 use crate::message::PeerWireVersion;
 use crate::message::SyncEntriesWithSuccessor;
@@ -37,7 +37,7 @@ async fn test_a_link_frame_of_another_wire_version_is_refused_before_decoding() 
     let recorder = ApplicationRecorder::attach(&transport)?;
     let pending = pending_peer(&transport).await?;
     pending.admit(&transport).await?;
-    let offer = Message::ConnectNodeSend(ConnectNodeSend::initial_offer(
+    let offer = Message::Connect(ConnectNode::initial_offer(
         bytes::Bytes::new(),
         transport.dht_protocol_mode(),
         RelayCustody::Holds,

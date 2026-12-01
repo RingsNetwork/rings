@@ -141,7 +141,7 @@ When `Node 2` already holds its own pending overlay offer to `Node 1`, any compa
 to `answerOffer` prevails: `Node 2` releases its own pending overlay offer and answers. If both
 sides simultaneously hold un-answered manual out-of-band offers to each other and `Node 2`'s pending
 external offer prevails on the DID tie-break (the smaller DID prevails), `answerOffer` returns that
-offer as a counter-offer (`ConnectNodeSend` payload rather than `ConnectNodeReport`): pass it to
+offer as a counter-offer (`ConnectStep::InitialOffer` rather than `ConnectStep::FinalAnswer`): pass it to
 `Node 1`'s `answerOffer`, and return the resulting answer to `Node 2`'s `acceptAnswer`. The edge
 is then `Node 2`'s handshake, and `Node 1`'s own offer is released.
 

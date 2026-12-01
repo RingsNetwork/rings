@@ -832,9 +832,7 @@ mod tests {
         let msg = Message::FindSuccessorSend(crate::message::FindSuccessorSend {
             did: pred_did,
             strict: true,
-            then: crate::message::FindSuccessorThen::Report(
-                crate::message::FindSuccessorReportHandler::None,
-            ),
+            then: crate::message::FindSuccessorReportHandler::None,
         });
         let payload = MessagePayload::new_send_with_sequence(
             msg.clone(),

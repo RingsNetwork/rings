@@ -270,7 +270,7 @@ impl TransportInterface for SocketBoundTransport {
 }
 
 fn bound_host_candidates(offer: &MessagePayload) -> Result<Vec<SocketAddr>> {
-    let Message::ConnectNodeSend(send) = offer.transaction.data::<Message>()? else {
+    let Message::Connect(send) = offer.transaction.data::<Message>()? else {
         return Err(Error::InvalidMessage(
             "the offer carries no handshake".to_string(),
         ));

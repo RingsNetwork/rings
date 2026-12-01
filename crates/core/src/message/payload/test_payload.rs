@@ -190,15 +190,16 @@ fn test_payload_envelope_reserve_is_the_widest_envelope() -> Result<()> {
     Ok(())
 }
 
-/// The control-frame floor [`MIN_MAX_MESSAGE_SIZE`] (#1130, #1367): the widest `ConnectNodeSend`
-/// and `ConnectNodeReport` messages (at [`MAX_HANDSHAKE_BYTES`]) encode to [`CONNECT_NODE_WIRE_MAX`]
-/// bytes, and when wrapped in the widest `MessagePayload` `LinkFrame` envelope reach
-/// [`MIN_MAX_MESSAGE_SIZE`] with equality, so `WireReserves::PRODUCTION.plan` keeps
-/// `ConnectNodeSend` and `ConnectNodeReport` `Framing::Whole` at the floor and
+/// The control-frame floor [`MIN_MAX_MESSAGE_SIZE`] (#1130, #1367, #1372): the widest
+/// `Message::Connect` message (at [`MAX_HANDSHAKE_BYTES`] with `ConnectStep::Continuation`)
+/// encodes to [`CONNECT_NODE_WIRE_MAX`] bytes, and when wrapped in the widest `MessagePayload`
+/// `LinkFrame` envelope reaches [`MIN_MAX_MESSAGE_SIZE`] with equality, so
+/// `WireReserves::PRODUCTION.plan` keeps `Message::Connect` `Framing::Whole` at the floor and
 /// switches the widest connect frame to `Framing::Chunked` one byte below it.
 #[test]
 fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> {
     use rings_transport::core::transport::custom_frame_wire;
+    use rings_transport::core::transport::MAX_HANDSHAKE_STEPS;
 
     use crate::chunk::Framing;
     use crate::chunk::WireReserves;
@@ -209,8 +210,8 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
     use crate::delegation::Delegation;
     use crate::dht::delivery::RouteStage;
     use crate::dht::RelayCustody;
-    use crate::message::ConnectNodeReport;
-    use crate::message::ConnectNodeSend;
+    use crate::message::ConnectNode;
+    use crate::message::ConnectStep;
     use crate::message::DhtProtocolMode;
     use crate::message::HopBudget;
     use crate::message::SignalingPath;
@@ -246,22 +247,18 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
 
     let mode = DhtProtocolMode::new(u32::MAX, u16::MAX, u16::MAX);
     let max_handshake = Bytes::from(vec![b'x'; MAX_HANDSHAKE_BYTES]);
-    let send = Message::ConnectNodeSend(ConnectNodeSend {
-        step_index: u8::MAX,
-        final_step: true,
-        session_id: Some([u8::MAX; 16]),
-        handshake: max_handshake.clone(),
-        dht_protocol_mode: mode,
-        relay_custody: RelayCustody::HoldsNone,
-    });
-    let report = Message::ConnectNodeReport(ConnectNodeReport {
-        step_index: u8::MAX,
-        final_step: true,
-        session_id: Some([u8::MAX; 16]),
-        handshake: max_handshake,
-        dht_protocol_mode: mode,
-        relay_custody: RelayCustody::HoldsNone,
-    });
+    let send = Message::Connect(ConnectNode::new(
+        ConnectStep::continuation(MAX_HANDSHAKE_STEPS - 2, true, [u8::MAX; 16])?,
+        max_handshake.clone(),
+        mode,
+        RelayCustody::HoldsNone,
+    ));
+    let report = Message::Connect(ConnectNode::new(
+        ConnectStep::continuation(MAX_HANDSHAKE_STEPS - 1, true, [u8::MAX; 16])?,
+        max_handshake,
+        mode,
+        RelayCustody::HoldsNone,
+    ));
 
     for connect_msg in [send, report] {
         let msg_wire = rings_codec::serialize(&connect_msg).map_err(Error::CodecSerialize)?;
@@ -289,14 +286,14 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
         assert!(framed.len() <= MIN_MAX_MESSAGE_SIZE);
     }
 
-    // ConnectNodeSend / ConnectNodeReport with a handshake exceeding MAX_HANDSHAKE_BYTES do not decode.
+    // ConnectNode with a handshake exceeding MAX_HANDSHAKE_BYTES does not decode.
     for oversized in [
-        Message::ConnectNodeSend(ConnectNodeSend::initial_offer(
+        Message::Connect(ConnectNode::initial_offer(
             Bytes::from(vec![b'x'; MAX_HANDSHAKE_BYTES + 1]),
             mode,
             RelayCustody::Holds,
         )),
-        Message::ConnectNodeReport(ConnectNodeReport::final_answer(
+        Message::Connect(ConnectNode::final_answer(
             Bytes::from(vec![b'x'; MAX_HANDSHAKE_BYTES + 1]),
             mode,
             RelayCustody::Holds,
@@ -975,7 +972,7 @@ fn test_compressed_payload_preserves_canonical_signatures_across_slot_encodings(
         uuid::Uuid::new_v4(),
         42,
         None,
-        Message::ConnectNodeSend(crate::message::ConnectNodeSend::initial_offer(
+        Message::Connect(crate::message::ConnectNode::initial_offer(
             Bytes::from("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".repeat(8)),
             crate::message::DhtProtocolMode::new(TEST_NETWORK_ID, 3, 4),
             crate::dht::RelayCustody::Holds,
@@ -1070,7 +1067,7 @@ fn test_wire_compression_dict_and_binary_pubkey_encoding_shrink_control_frames()
     );
     let next_hop: Did = SecretKey::random().address().into();
     let payload = new_payload(
-        Message::ConnectNodeSend(crate::message::ConnectNodeSend::initial_offer(
+        Message::Connect(crate::message::ConnectNode::initial_offer(
             sdp,
             crate::message::DhtProtocolMode::new(TEST_NETWORK_ID, 3, 4),
             crate::dht::RelayCustody::Holds,
@@ -1113,7 +1110,6 @@ async fn test_forward_payload_preserves_storage_route_next_hop_when_destination_
     use crate::dht::StorageSyncPurpose;
     use crate::message::FindSuccessorReportHandler;
     use crate::message::FindSuccessorSend;
-    use crate::message::FindSuccessorThen;
     use crate::message::SyncEntriesWithSuccessor;
     use crate::storage::MemStorage;
 
@@ -1196,7 +1192,7 @@ async fn test_forward_payload_preserves_storage_route_next_hop_when_destination_
         Message::FindSuccessorSend(FindSuccessorSend {
             did: destination,
             strict: false,
-            then: FindSuccessorThen::Report(FindSuccessorReportHandler::None),
+            then: FindSuccessorReportHandler::None,
         }),
         MessageSigner::new(&origin_key, TEST_NETWORK_ID),
         forwarder_did,

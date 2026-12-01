@@ -71,22 +71,15 @@ macro_rules! sample_message_body {
     };
 }
 
-sample_message_body!(ConnectNodeSend, |_fixture| ConnectNodeSend::initial_offer(
+sample_message_body!(ConnectNode, |_fixture| ConnectNode::initial_offer(
     Bytes::new(),
     DhtProtocolMode::new(1, 1, 1),
-    RelayCustody::Holds,
+    crate::dht::RelayCustody::Holds,
 ));
-sample_message_body!(ConnectNodeReport, |_fixture| {
-    ConnectNodeReport::final_answer(
-        Bytes::new(),
-        DhtProtocolMode::new(1, 1, 1),
-        RelayCustody::Holds,
-    )
-});
 sample_message_body!(FindSuccessorSend, |fixture| FindSuccessorSend {
     did: fixture.did,
     strict: false,
-    then: FindSuccessorThen::Report(FindSuccessorReportHandler::None),
+    then: FindSuccessorReportHandler::None,
 });
 sample_message_body!(FindSuccessorReport, |fixture| FindSuccessorReport {
     did: fixture.did,
@@ -104,7 +97,7 @@ sample_message_body!(SearchEntry, |fixture| SearchEntry {
     redundancy: 1,
 });
 sample_message_body!(FoundEntry, |fixture| FoundEntry {
-    data: vec![fixture.entry.clone()],
+    data: Some(fixture.entry.clone()),
     misses: vec![PlacementMiss::new(fixture.did, fixture.did)],
     resource: fixture.did,
     redundancy: 1,
@@ -143,6 +136,7 @@ sample_message_body!(QueryForTopoInfoReport, |fixture| QueryForTopoInfoReport {
         successors: vec![fixture.did],
         predecessor: Some(fixture.did),
         predecessors: vec![fixture.did],
+        relay_custody: crate::dht::RelayCustody::Holds,
     },
     then: QueryFor::Stabilization,
     request_id: uuid::Uuid::nil(),
@@ -201,7 +195,7 @@ fn random_did() -> Did {
 fn test_find_successor_send_predicate_names_local_report_rule() {
     let local = random_did();
     let remote = random_did();
-    let then = FindSuccessorThen::Report(FindSuccessorReportHandler::None);
+    let then = FindSuccessorReportHandler::None;
 
     let strict_local = FindSuccessorSend {
         did: local,
@@ -323,60 +317,102 @@ fn test_message_metadata_wire_indices_follow_enum_declaration_order() -> Result<
     Ok(())
 }
 
-/// The embedded [`DhtProtocolMode`] encodes exactly as the three fields it replaced did:
-/// the codec writes a struct as its fields in declaration order with no framing, so
-/// nesting changes nothing on the wire.
+/// The embedded [`DhtProtocolMode`] encodes as its flattened fields and [`ConnectStep`] enforces
+/// canonical 1-byte single-round headers and 19-byte validated continuation headers (`|Rep| == |Spec|`).
 #[test]
-fn test_connect_node_advertisement_encodes_as_its_flattened_fields() -> Result<()> {
+fn test_connect_step_canonical_bijection_and_decode_tightness() -> Result<()> {
     #[derive(Serialize)]
     struct Flattened {
-        step_index: u8,
-        final_step: bool,
-        session_id: Option<[u8; 16]>,
+        step: ConnectStep,
         handshake: Bytes,
         network_id: u32,
         storage_redundancy: u16,
         dht_virtual_nodes: u16,
-        relay_custody: RelayCustody,
+        relay_custody: crate::dht::RelayCustody,
     }
 
+    let cont = ConnectStep::continuation(2, true, [7u8; 16])?;
     let flattened = Flattened {
-        step_index: 1,
-        final_step: true,
-        session_id: Some([7u8; 16]),
+        step: cont,
         handshake: Bytes::from_static(b"hs-payload"),
         network_id: 7,
         storage_redundancy: 3,
         dht_virtual_nodes: 160,
-        relay_custody: RelayCustody::HoldsNone,
+        relay_custody: crate::dht::RelayCustody::HoldsNone,
     };
-    let mode = DhtProtocolMode::new(7, 3, 160);
-    let offer = ConnectNodeSend {
-        step_index: 1,
-        final_step: true,
-        session_id: Some([7u8; 16]),
-        handshake: Bytes::from_static(b"hs-payload"),
-        dht_protocol_mode: mode,
-        relay_custody: RelayCustody::HoldsNone,
-    };
-    let answer = ConnectNodeReport {
-        step_index: 1,
-        final_step: true,
-        session_id: Some([7u8; 16]),
-        handshake: Bytes::from_static(b"hs-payload"),
-        dht_protocol_mode: mode,
-        relay_custody: RelayCustody::HoldsNone,
-    };
+    let node = ConnectNode::new(
+        cont,
+        Bytes::from_static(b"hs-payload"),
+        DhtProtocolMode::new(7, 3, 160),
+        crate::dht::RelayCustody::HoldsNone,
+    );
+    assert_eq!(
+        rings_codec::serialize(&node).map_err(Error::CodecSerialize)?,
+        rings_codec::serialize(&flattened).map_err(Error::CodecSerialize)?,
+    );
 
-    let expected = rings_codec::serialize(&flattened).map_err(Error::CodecSerialize)?;
+    for (step, expected_index, expected_final, expected_init) in [
+        (ConnectStep::InitialOffer, 0, false, true),
+        (ConnectStep::OneStepOffer, 0, true, true),
+        (ConnectStep::FinalAnswer, 1, true, false),
+    ] {
+        let wire = rings_codec::serialize(&step).map_err(Error::CodecSerialize)?;
+        assert_eq!(
+            wire.len(),
+            1,
+            "single-round ConnectStep must encode in 1 byte"
+        );
+        assert_eq!(step.step_index(), expected_index);
+        assert_eq!(step.is_final(), expected_final);
+        assert_eq!(step.is_initiator_step(), expected_init);
+        assert_eq!(step.session_id(), None);
+        let decoded: ConnectStep =
+            rings_codec::deserialize(&wire).map_err(Error::CodecDeserialize)?;
+        assert_eq!(decoded, step);
+    }
+
+    let valid_wire = rings_codec::serialize(&cont).map_err(Error::CodecSerialize)?;
+    assert_eq!(valid_wire.len(), 19);
     assert_eq!(
-        rings_codec::serialize(&offer).map_err(Error::CodecSerialize)?,
-        expected
+        rings_codec::deserialize::<ConnectStep>(&valid_wire).map_err(Error::CodecDeserialize)?,
+        cont
     );
-    assert_eq!(
-        rings_codec::serialize(&answer).map_err(Error::CodecSerialize)?,
-        expected
-    );
+
+    #[derive(Serialize)]
+    enum ForgedConnectStep {
+        _InitialOffer,
+        _OneStepOffer,
+        _FinalAnswer,
+        Continuation {
+            step_index: u8,
+            final_step: bool,
+            session_id: [u8; 16],
+        },
+    }
+
+    for (bad_index, bad_final) in [
+        (0, false),
+        (0, true),
+        (1, true),
+        (7, false),
+        (8, true),
+        (255, true),
+    ] {
+        assert!(
+            ConnectStep::continuation(bad_index, bad_final, [1u8; 16]).is_err(),
+            "constructor must reject ({bad_index}, {bad_final})"
+        );
+        let forged = rings_codec::serialize(&ForgedConnectStep::Continuation {
+            step_index: bad_index,
+            final_step: bad_final,
+            session_id: [1u8; 16],
+        })
+        .map_err(Error::CodecSerialize)?;
+        assert!(
+            rings_codec::deserialize::<ConnectStep>(&forged).is_err(),
+            "deserializer must reject forged Continuation ({bad_index}, {bad_final})"
+        );
+    }
     Ok(())
 }
 
