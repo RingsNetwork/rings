@@ -104,7 +104,7 @@ const fn credit(limit: u64) -> crate::core::credit::LaneSignal {
 fn reserve_window(
     callback: &InnerTransportCallback,
     lane: ChannelLane,
-) -> Vec<crate::callback::link_credit::CreditReservation> {
+) -> Vec<crate::callback::link_credit::LaneCreditReservation> {
     use futures::FutureExt;
 
     let view = callback.send_credit_view(lane);

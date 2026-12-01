@@ -49,7 +49,7 @@ impl InnerTransportCallback {
     ///
     /// Canonical protocol frames (`tag in 0..=2`) pass through verbatim with zero allocation or
     /// copy. The credit is held until the send is decided and then settled by its outcome (see
-    /// [`CreditReservation`](super::link_credit::CreditReservation)).
+    /// [`LaneCreditReservation`](super::link_credit::LaneCreditReservation)).
     pub(crate) async fn send_custom<S>(
         &self,
         sink: &S,

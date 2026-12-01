@@ -938,6 +938,14 @@ impl SwarmConnection {
         rings_transport::connections::dummy_generation_id(&self.connection).map_err(Into::into)
     }
 
+    /// Try to reserve one credit to send a frame on `lane` synchronously without boxing a wait
+    /// future.
+    fn try_reserve_send_credit(&self, lane: ChannelLane) -> Result<Option<LaneCreditReservation>> {
+        self.connection
+            .try_reserve_send_credit(lane)
+            .map_err(Into::into)
+    }
+
     /// Wait for one credit to send a frame on `lane`: the receiver's backpressure, untimed (see
     /// `rings_transport::core::credit`). The wait owns the lane's credit state only, so it
     /// keeps no connection alive however long it lasts.

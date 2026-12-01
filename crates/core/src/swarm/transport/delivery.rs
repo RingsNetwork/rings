@@ -430,46 +430,48 @@ fn build_transport_send_permit(
     stop: &TransferStop,
     detached_admission: Option<&DetachedAdmission>,
 ) -> SendPermit {
-    let admission = admitted.clone();
-    let route = permit.clone();
-    let transfer_stop = stop.clone();
-    let send_permit = SendPermit::new(move || {
-        admission
-            .with_current_connection(|connection| {
-                route.admits(|| {
-                    !transfer_stop.should_stop() && connection.readiness().can_make_progress()
+    struct FrameSendContext {
+        admission: AdmittedConnection,
+        route: ChunkSendPermit,
+        stop: TransferStop,
+    }
+    impl FrameSendContext {
+        fn admits_with(&self, f: impl FnOnce() -> bool) -> bool {
+            self.admission
+                .with_current_connection(|connection| {
+                    self.route.admits(|| {
+                        if self.stop.should_stop() || !connection.readiness().can_make_progress() {
+                            return false;
+                        }
+                        f()
+                    })
                 })
-            })
-            .ok()
-            .flatten()
-            .unwrap_or(false)
+                .ok()
+                .flatten()
+                .unwrap_or(false)
+        }
+    }
+
+    let ctx = Arc::new(FrameSendContext {
+        admission: admitted.clone(),
+        route: permit.clone(),
+        stop: stop.clone(),
     });
-    let final_admission = admitted.clone();
-    let final_route = permit.clone();
-    let final_stop = stop.clone();
+    let guard_ctx = Arc::clone(&ctx);
     let final_detached_admission = detached_admission.cloned();
-    send_permit.with_irrevocable_guard(move |claim| {
+    SendPermit::new(move || ctx.admits_with(|| true)).with_irrevocable_guard(move |claim| {
         let mut claimed = false;
         let mut newly_detached = false;
-        let _permitted = final_admission
-            .with_current_connection(|connection| {
-                final_route.admits(|| {
-                    if final_stop.should_stop() || !connection.readiness().can_make_progress() {
-                        return false;
-                    }
-                    if let Some(admission) = &final_detached_admission {
-                        let Some(detached_claim) = admission.try_mark_irrevocable() else {
-                            return false;
-                        };
-                        newly_detached = detached_claim == DetachedAdmissionClaim::New;
-                    }
-                    claimed = claim.try_claim();
-                    claimed
-                })
-            })
-            .ok()
-            .flatten()
-            .unwrap_or(false);
+        let _permitted = guard_ctx.admits_with(|| {
+            if let Some(admission) = &final_detached_admission {
+                let Some(detached_claim) = admission.try_mark_irrevocable() else {
+                    return false;
+                };
+                newly_detached = detached_claim == DetachedAdmissionClaim::New;
+            }
+            claimed = claim.try_claim();
+            claimed
+        });
         if !claimed && newly_detached {
             if let Some(admission) = &final_detached_admission {
                 admission.rollback_irrevocable_send();

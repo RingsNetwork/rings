@@ -419,7 +419,6 @@ async fn test_a_lane_hands_its_frames_over_in_arrival_order() {
 fn test_a_send_carrying_another_connections_credit_is_refused() {
     use futures::FutureExt;
 
-    use crate::callback::link_credit::LaneCreditReservation;
     use crate::core::transport::SendPermit;
     use crate::error::Error;
 
@@ -431,7 +430,7 @@ fn test_a_send_carrying_another_connections_credit_is_refused() {
         .now_or_never()
         .expect("a fresh lane has credit")
         .expect("a fresh lane is open");
-    let mut permit = SendPermit::always().with_credit(LaneCreditReservation(foreign));
+    let mut permit = SendPermit::always().with_credit(foreign);
     assert!(matches!(
         own.credit_for_custom_send(lane, &mut permit)
             .now_or_never()

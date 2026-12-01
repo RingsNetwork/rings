@@ -1,29 +1,25 @@
-//! Bounded inbound admission and per-lane actor scheduling.
+//! Bounded inbound admission and direct per-lane execution.
 //!
 //! Transport first bounds undecoded frames by per-lane credit and transfers an opaque
-//! credit lease. Core then verifies the frame and reserves per-peer plus class-aware actor
-//! capacity, and only then takes its lane ticket. The transport lease is released after the
-//! ticket, when both capacity ownership and lane order are established, which returns the
-//! sender's credit. Decode, validation, reassembly, and dispatch retain only the core permit.
+//! credit lease. Core then verifies the frame, reserves per-peer plus class-aware
+//! [`InboundCapacity`], releases the transport lease at the handoff, and executes the frame
+//! directly in FIFO order on its [`InboundLane`] without an intermediate `mpsc` actor or
+//! `oneshot` reply hop (#1376).
 //!
 //! Capacity pressure parks the arrival instead of refusing it: the arrival keeps its lease, so
 //! the pressure reaches the sender as transport backpressure. Parked arrivals are admitted in
-//! resource order (`capacity::InboundResource`). The wait cannot deadlock against the actor that
-//! releases capacity, because a waiting arrival holds no ticket: the actor never orders its
-//! lanes behind it, and releases capacity as the events it already admitted complete.
+//! resource order (`capacity::InboundResource`). Because a waiting arrival holds no lane turn,
+//! active turns on every lane run to completion and release capacity without deadlock.
 
 use std::collections::VecDeque;
-use std::future::Future;
-use std::pin::Pin;
+use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 
-use futures::channel::mpsc;
-use futures::channel::oneshot;
-use futures::stream::FuturesUnordered;
 use futures::FutureExt;
-use futures::StreamExt;
 use rings_transport::core::pool::ChannelLane;
 
 use super::logical::Arrival;
@@ -38,6 +34,8 @@ use crate::chunk::ReassemblyRejection;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
+use crate::lifecycle::StopSource;
+use crate::lifecycle::StopToken;
 use crate::measure::Authentication;
 use crate::message::MessagePayload;
 use crate::message::Principal;
@@ -53,7 +51,6 @@ mod lane;
 /// Inbound chunk reassembly execution and expiration sweeping.
 mod reassembly;
 mod reassembly_clock;
-mod ticket;
 
 use self::capacity::memory_reservation;
 pub(super) use self::capacity::HeldCharge;
@@ -77,26 +74,10 @@ pub(crate) const INBOUND_MODEL_PEER_BYTES: usize = INBOUND_PEER_BYTE_CAPACITY;
 pub(crate) const INBOUND_MODEL_PEER_EVENTS: usize = INBOUND_PEER_CAPACITY;
 use self::lane::INBOUND_LANE_COUNT;
 pub(super) use self::reassembly_clock::ReassemblyClock;
-use self::ticket::InboundCommand;
-use self::ticket::InboundSender;
-#[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-use self::ticket::InboundTicket;
 
-/// Select the element of a per-lane array corresponding to `$lane`.
-macro_rules! inbound_lane_entry {
-    ($lanes:expr, $lane:expr) => {{
-        let [control, storage, application] = $lanes;
-        match $lane {
-            InboundLane::DhtControl => control,
-            InboundLane::Storage => storage,
-            InboundLane::Application => application,
-        }
-    }};
-}
-
-/// Total logical events retained across queued and executing actor work.
+/// Total logical events retained across queued and executing lane work.
 const INBOUND_MAILBOX_CAPACITY: usize = 256;
-/// Weighted decoded representations retained by the actor.
+/// Weighted decoded representations retained simultaneously across all lanes.
 const INBOUND_MAILBOX_BYTE_CAPACITY: usize = 256 * 1024 * 1024;
 /// Per-lane slots preserved when other lanes borrow shared capacity.
 const INBOUND_RESERVED_TRANSFERS_PER_LANE: usize = 16;
@@ -108,57 +89,20 @@ const INBOUND_RESERVED_TRANSFERS: [usize; INBOUND_LANE_COUNT] =
 /// Per-lane reserved byte budgets indexed by [`InboundLane::index`].
 const INBOUND_RESERVED_BYTES: [usize; INBOUND_LANE_COUNT] =
     [INBOUND_RESERVED_BYTES_PER_LANE; INBOUND_LANE_COUNT];
-/// Per-peer share prevents one connection from occupying the node-wide actor.
+/// Per-peer share prevents one connection from occupying the node-wide budget.
 const INBOUND_PEER_CAPACITY: usize = 32;
 const _: () =
     assert!((rings_transport::core::pool::CHANNEL_POOL_SIZE as usize) < INBOUND_PEER_CAPACITY);
 /// Maximum decoded byte weight retained simultaneously for a single peer.
 const INBOUND_PEER_BYTE_CAPACITY: usize = 128 * 1024 * 1024;
-/// Bounds command work before completed lane tasks are observed.
-const INBOUND_COMMAND_DRAIN_BUDGET: usize = 32;
 /// Interval between periodic reassembly expiration sweeps in dummy test builds.
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 const REASSEMBLY_CLEANUP_INTERVAL: Duration = Duration::from_millis(50);
 /// Interval between periodic reassembly expiration sweeps.
 #[cfg(not(all(test, feature = "dummy", not(target_family = "wasm"))))]
 const REASSEMBLY_CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
-/// Where the drainer that handed an event over learns its logical outcome.
-type InboundReply = oneshot::Sender<Result<()>>;
 
-/// How the submitter of an event learns its logical outcome, which is also how the transport
-/// lane that carried it is paced.
-///
-/// ```text
-///   lane FIFO ─drainer─▶ hand-off (credit returned) ─▶ actor ─▶ handler done ─▶ reply
-///        ▲                                                                       │
-///        └──────────── the drainer takes the lane's next frame only now ◀────────┘
-/// ```
-///
-/// Law (lane-local pacing). An arrived frame is submitted with [`Self::Await`], and the
-/// transport's drainer of its lane hands the next frame over only once this one completed, so
-/// every transport lane of a peer has at most one event in the actor. A peer has
-/// `CHANNEL_POOL_SIZE` lanes, fewer than the events of its per-peer share
-/// (`INBOUND_PEER_CAPACITY`), so arrived frames never contend for those events, which the share
-/// reserves for no lane; its bytes hold at most one data-channel message per lane, the peer's
-/// own. A lane slow to process holds its own frames, and their transport credit, in its FIFO,
-/// and backpressure reaches the peer through that lane's credit alone (per-lane isolation). Without
-/// it, credit returned at hand-off would let one lane fill the shared per-peer capacity and
-/// stall the others, lane 0 included; the composed liveness model refutes that design
-/// (`HandOffWithoutAwait`). The dummy transport's "delivered = processed" rests on it too.
-///
-/// A frame released from the pre-admission hold is submitted with [`Self::LogHeld`] and is not
-/// paced: the hold bounds how many are released, once, at admission.
-enum InboundCompletion {
-    /// Reply with the outcome once the event's logical processing is done.
-    Await(InboundReply),
-    /// Nobody awaits: a failure is logged against `peer`.
-    LogHeld {
-        /// Peer DID to associate with logged failures.
-        peer: Did,
-    },
-}
-
-/// Verified protocol message payload queued on an [`InboundLane`].
+/// Verified protocol message payload scheduled on an [`InboundLane`].
 struct InboundPayloadEvent {
     /// Verified outer message payload.
     payload: MessagePayload,
@@ -168,7 +112,7 @@ struct InboundPayloadEvent {
     admitted_final: bool,
 }
 
-/// Payload or liveness-control body executed by an [`InboundEvent`].
+/// Payload or liveness-control body executed on an [`InboundLane`].
 enum InboundEventBody {
     /// Verified protocol message payload.
     Payload(Box<InboundPayloadEvent>),
@@ -179,24 +123,6 @@ enum InboundEventBody {
         /// Liveness challenge or response nonce.
         control: super::LivenessControl,
     },
-}
-
-/// Sequenced inbound frame admitted to the actor and awaiting lane execution.
-struct InboundEvent {
-    /// Monotonic ingress sequence number assigned by [`InboundSender`].
-    sequence: u64,
-    /// Parsed remote peer DID, if available.
-    peer: Option<Did>,
-    /// Authentication status of `peer` at ingress.
-    authentication: Authentication,
-    /// Logical scheduling lane that executes this event.
-    lane: InboundLane,
-    /// Payload or liveness-control body executed on `lane`.
-    body: InboundEventBody,
-    /// Capacity permit held as an RAII drop guard until this event finishes executing.
-    _permit: InboundCapacityPermit,
-    /// Completion channel or logging target for the event's logical outcome.
-    completion: InboundCompletion,
 }
 
 /// Verified inbound frame and transport lease ready to be admitted into [`InboundMailbox`].
@@ -228,108 +154,263 @@ impl InboundSubmission {
     }
 }
 
-impl InboundEvent {
-    /// Return the [`InboundLane`] assigned to this event.
-    const fn lane(&self) -> InboundLane {
-        self.lane
+/// Internal FIFO sequence state for one [`InboundLane`].
+struct LaneTurnState {
+    /// Next monotonic sequence ticket to assign on this lane.
+    next_sequence: u64,
+    /// Active sequence tickets in FIFO order, with each waiter's latest waker.
+    in_line: VecDeque<(u64, Option<Waker>)>,
+}
+
+/// Zero-channel per-lane FIFO turn sequencer.
+struct LaneTurnGate {
+    /// Synchronized sequence queue for this lane.
+    state: Mutex<LaneTurnState>,
+}
+
+impl LaneTurnGate {
+    /// Create an empty [`LaneTurnGate`].
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LaneTurnState {
+                next_sequence: 0,
+                in_line: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Reserve the next FIFO turn on this lane synchronously.
+    fn reserve(self: &Arc<Self>) -> Result<LaneTurn> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sequence = state.next_sequence;
+        state.next_sequence = sequence
+            .checked_add(1)
+            .ok_or(Error::InboundActorInvariantViolation)?;
+        state.in_line.push_back((sequence, None));
+        Ok(LaneTurn {
+            gate: Arc::clone(self),
+            sequence,
+        })
     }
 }
 
-/// Handle for admitting verified frames to a connection's [`InboundActor`].
+/// RAII FIFO turn on one [`InboundLane`]: waits until every earlier turn on that lane drops, and
+/// wakes the next waiter on drop even if cancelled out of order.
+struct LaneTurn {
+    /// Owning lane gate.
+    gate: Arc<LaneTurnGate>,
+    /// Assigned monotonic sequence ticket.
+    sequence: u64,
+}
+
+impl LaneTurn {
+    /// Wait until this turn reaches the front of its lane's FIFO queue.
+    async fn wait(&self) {
+        poll_fn(|cx| {
+            let mut state = self
+                .gate
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.in_line.front().map(|(seq, _)| *seq) == Some(self.sequence) {
+                return Poll::Ready(());
+            }
+            if let Some((_, slot)) = state
+                .in_line
+                .iter_mut()
+                .find(|(seq, _)| *seq == self.sequence)
+            {
+                *slot = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        })
+        .await;
+    }
+}
+
+impl Drop for LaneTurn {
+    fn drop(&mut self) {
+        let waker = {
+            let mut state = self
+                .gate
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_front = state.in_line.front().map(|(seq, _)| *seq) == Some(self.sequence);
+            if let Some(pos) = state
+                .in_line
+                .iter()
+                .position(|(seq, _)| *seq == self.sequence)
+            {
+                state.in_line.remove(pos);
+            }
+            if was_front {
+                state
+                    .in_line
+                    .front_mut()
+                    .and_then(|(_, waker)| waker.take())
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// Shared lifetime guard that signals mailbox shutdown once all [`InboundMailbox`] handles drop.
+struct MailboxOwner {
+    /// Cooperative stop source shared with in-flight lane work and the reassembly sweeper.
+    stop: StopSource,
+}
+
+impl Drop for MailboxOwner {
+    fn drop(&mut self) {
+        self.stop.request_stop();
+    }
+}
+
+/// Direct per-lane inbound dispatcher for one connection (#1376).
 #[derive(Clone)]
 pub(crate) struct InboundMailbox {
-    /// Sequenced command sender feeding the inbound actor.
-    sender: Arc<Mutex<InboundSender>>,
+    /// Lifetime owner whose drop requests shutdown of in-flight work and close-time reassembly sweep.
+    owner: Arc<MailboxOwner>,
+    /// Weak handle to the connection's inbound processor for detached pre-admission releases.
+    weak_processor: InboundProcessor<WeakLogical>,
+    /// Per-lane FIFO turn gates (`Control`, `Storage`, `Application`).
+    lanes: [Arc<LaneTurnGate>; INBOUND_LANE_COUNT],
     /// Shared node-wide and per-peer inbound capacity ledger.
     capacity: Arc<InboundCapacity>,
-    /// Whether the detached inbound actor task was successfully spawned.
-    actor_available: bool,
+    /// Whether an async runtime was available when this connection's callback was constructed.
+    runtime_available: bool,
     /// Bumped after each raw transport lease is released at the core handoff.
     handoffs: Arc<GenerationWitness>,
-    /// Bumped by the actor after each completed reassembly cleanup pass,
-    /// periodic or close-time; the mailbox only reads it for tests.
+    /// Bumped after each completed reassembly cleanup pass, periodic or close-time.
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     cleanup_passes: Arc<GenerationWitness>,
 }
 
 impl InboundMailbox {
-    /// Spawn the detached [`InboundActor`] for `processor` and return its mailbox handle.
+    /// Construct the [`InboundMailbox`] for `processor` and start its background reassembly
+    /// expiration sweeper.
     pub(super) fn spawn(
         processor: InboundProcessor<WeakLogical>,
         capacity: Arc<InboundCapacity>,
         reassembly_clock: ReassemblyClock,
     ) -> Self {
-        let (sender, receiver) = mpsc::unbounded();
+        let stop = StopSource::new();
+        let stop_token = stop.token();
         let cleanup_passes = Arc::new(GenerationWitness::default());
-        let actor = InboundActor::new(
-            processor,
-            receiver,
+        let sweeper = run_reassembly_sweeper(
+            processor.clone(),
+            stop_token,
             reassembly_clock,
             Arc::clone(&cleanup_passes),
         );
-        let actor_available = spawn_detached(Box::pin(actor.run())).is_ok();
+        let runtime_available = spawn_detached(Box::pin(sweeper)).is_ok();
         Self {
-            sender: Arc::new(Mutex::new(InboundSender::new(sender))),
+            owner: Arc::new(MailboxOwner { stop }),
+            weak_processor: processor,
+            lanes: std::array::from_fn(|_| Arc::new(LaneTurnGate::new())),
             capacity,
-            actor_available,
+            runtime_available,
             handoffs: Arc::new(GenerationWitness::default()),
             #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
             cleanup_passes,
         }
     }
 
-    /// Admit `submission` into its lane and await its logical processing outcome.
+    /// Return the [`LaneTurnGate`] for `lane`.
+    const fn lane_gate(&self, lane: InboundLane) -> &Arc<LaneTurnGate> {
+        let [control, storage, application] = &self.lanes;
+        match lane {
+            InboundLane::DhtControl => control,
+            InboundLane::Storage => storage,
+            InboundLane::Application => application,
+        }
+    }
+
+    /// Verify that a runtime was present at spawn time and this mailbox has not been closed.
+    fn ensure_open(&self) -> Result<()> {
+        if !self.runtime_available {
+            return Err(Error::InboundMailboxRuntimeUnavailable);
+        }
+        if self.owner.stop.is_stop_requested() {
+            return Err(Error::InboundMailboxClosed);
+        }
+        Ok(())
+    }
+
+    /// Acquire an [`InboundCapacityPermit`] while observing mailbox closure.
+    async fn acquire_capacity(
+        &self,
+        key: (Option<Did>, InboundLane, Option<ChannelLane>),
+        charge: InboundCharge,
+    ) -> Result<InboundCapacityPermit> {
+        let stop = self.owner.stop.token();
+        let acquire = self.capacity.acquire(key, charge).fuse();
+        let stopped = stop.stopped().fuse();
+        futures::pin_mut!(acquire, stopped);
+        futures::select! {
+            result = acquire => result,
+            () = stopped => Err(Error::InboundMailboxClosed),
+        }
+    }
+
+    /// Admit `submission` into its lane and execute its logical processing inline.
     pub(super) async fn submit_prepared(
         &self,
         processor: &InboundProcessor,
         submission: InboundSubmission,
     ) -> Result<()> {
-        self.ensure_actor_available()?;
-        let (reply, completion) = oneshot::channel();
-        self.enqueue_to_lane(processor, submission, InboundCompletion::Await(reply))
-            .await?;
-        match completion.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(Error::InboundMailboxClosed),
-        }
+        self.ensure_open()?;
+        let Some((peer, authentication, lane, body, permit, turn)) =
+            self.prepare_submission(processor, submission).await?
+        else {
+            return Ok(());
+        };
+        self.run_arrived_on_lane(processor, (peer, authentication), lane, body, permit, turn)
+            .await
     }
 
-    /// Admit a held `submission` into its lane without awaiting logical completion.
+    /// Admit a pre-admission held `submission` into its lane in arrival order without awaiting
+    /// logical handler completion.
     pub(super) async fn submit_prepared_detached(
         &self,
         processor: &InboundProcessor,
         peer: Did,
         submission: InboundSubmission,
     ) -> Result<()> {
-        self.ensure_actor_available()?;
-        self.enqueue_to_lane(processor, submission, InboundCompletion::LogHeld { peer })
-            .await
+        self.ensure_open()?;
+        let Some((event_peer, authentication, lane, body, permit, turn)) =
+            self.prepare_submission(processor, submission).await?
+        else {
+            return Ok(());
+        };
+        self.spawn_released_on_lane(peer, (event_peer, authentication), lane, body, permit, turn)
     }
 
-    /// Verify that the inbound actor was spawned and its command channel is still open.
-    fn ensure_actor_available(&self) -> Result<()> {
-        if !self.actor_available {
-            return Err(Error::InboundMailboxRuntimeUnavailable);
-        }
-        if self
-            .sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_closed()
-        {
-            return Err(Error::InboundMailboxClosed);
-        }
-        Ok(())
-    }
-
-    /// Reserve inbound capacity, commit final admission if local, and enqueue a verified whole frame.
-    async fn enqueue_to_lane(
+    /// Reserve inbound capacity, hand off the raw transport lease, commit pre-lane admission, and
+    /// claim the next FIFO turn on the frame's [`InboundLane`].
+    async fn prepare_submission(
         &self,
         processor: &InboundProcessor,
         submission: InboundSubmission,
-        completion: InboundCompletion,
-    ) -> Result<()> {
+    ) -> Result<
+        Option<(
+            Option<Did>,
+            Authentication,
+            InboundLane,
+            InboundEventBody,
+            InboundCapacityPermit,
+            LaneTurn,
+        )>,
+    > {
         let InboundSubmission {
             peer,
             authentication,
@@ -346,27 +427,19 @@ impl InboundMailbox {
         } = submission;
         let lane = prepared.lane;
         if !processor.pending_connection_admits(peer).await? {
-            finish_completion(completion, Ok(()));
-            return Ok(());
+            return Ok(None);
         }
-        // Capacity before the ticket and durable replay admission: an arrival waiting for
-        // capacity holds no sequence and burns no durable replay sequence if dropped or
-        // cancelled while waiting.
         let charge = InboundCharge::Bytes(memory_reservation(uncompressed_bytes));
-        let permit = self.capacity.acquire((peer, lane, carrier), charge).await?;
+        let permit = self.acquire_capacity((peer, lane, carrier), charge).await?;
         let PreparedInboundFrame {
             payload, message, ..
         } = prepared;
-        // Core now owns both retained decoded representations. Release the raw
-        // bytes and their transport lease together at this handoff boundary.
         drop((bytes, transport_credit));
-        // Test builds: the actor's capacity permit now covers the frame.
         #[cfg(test)]
         drop(in_flight);
         self.handoffs.bump();
         if !processor.pending_connection_admits(peer).await? {
-            finish_completion(completion, Ok(()));
-            return Ok(());
+            return Ok(None);
         }
         let payload = processor
             .accept_verified_logical_message(peer, authentication, payload)
@@ -378,23 +451,14 @@ impl InboundMailbox {
         let admitted_final = processor
             .admit_final_transaction(&payload, &message, lane, arrival)
             .await?;
-        self.sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .submit_ready(|sequence| InboundEvent {
-                sequence,
-                peer,
-                authentication,
-                lane,
-                body: InboundEventBody::Payload(Box::new(InboundPayloadEvent {
-                    payload,
-                    message,
-                    admitted_final,
-                })),
-                _permit: permit,
-                completion,
-            })?;
-        Ok(())
+        self.ensure_open()?;
+        let turn = self.lane_gate(lane).reserve()?;
+        let body = InboundEventBody::Payload(Box::new(InboundPayloadEvent {
+            payload,
+            message,
+            admitted_final,
+        }));
+        Ok(Some((peer, authentication, lane, body, permit, turn)))
     }
 
     /// Admit an unsigned `LinkControl::Ping` / `Pong` liveness frame onto
@@ -407,7 +471,7 @@ impl InboundMailbox {
         lease: InboundFrameLease,
         provenance: FrameProvenance,
     ) -> Result<()> {
-        self.ensure_actor_available()?;
+        self.ensure_open()?;
         let peer_did = attempt.peer();
         let peer = Some(peer_did);
         let authentication = processor.authentication_of(peer);
@@ -424,7 +488,7 @@ impl InboundMailbox {
         }
         let lane = InboundLane::DhtControl;
         let charge = InboundCharge::Bytes(memory_reservation(uncompressed_bytes));
-        let permit = self.capacity.acquire((peer, lane, carrier), charge).await?;
+        let permit = self.acquire_capacity((peer, lane, carrier), charge).await?;
         drop((bytes, transport_credit));
         #[cfg(test)]
         drop(in_flight);
@@ -432,45 +496,34 @@ impl InboundMailbox {
         if !processor.pending_connection_admits(peer).await? {
             return Ok(());
         }
+        self.ensure_open()?;
+        let turn = self.lane_gate(lane).reserve()?;
+        let body = InboundEventBody::Liveness { attempt, control };
         match provenance {
             FrameProvenance::Arrived => {
-                let (reply, completion) = oneshot::channel();
-                self.sender
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .submit_ready(|sequence| InboundEvent {
-                        sequence,
-                        peer,
-                        authentication,
-                        lane,
-                        body: InboundEventBody::Liveness { attempt, control },
-                        _permit: permit,
-                        completion: InboundCompletion::Await(reply),
-                    })?;
-                match completion.await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => Err(Error::InboundMailboxClosed),
-                }
-            }
-            FrameProvenance::Released => self
-                .sender
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .submit_ready(|sequence| InboundEvent {
-                    sequence,
-                    peer,
-                    authentication,
+                self.run_arrived_on_lane(
+                    processor,
+                    (peer, authentication),
                     lane,
-                    body: InboundEventBody::Liveness { attempt, control },
-                    _permit: permit,
-                    completion: InboundCompletion::LogHeld { peer: peer_did },
-                }),
+                    body,
+                    permit,
+                    turn,
+                )
+                .await
+            }
+            FrameProvenance::Released => self.spawn_released_on_lane(
+                peer_did,
+                (peer, authentication),
+                lane,
+                body,
+                permit,
+                turn,
+            ),
         }
     }
 
     /// Admit one sub-signature [`crate::chunk::Chunk`] fragment, reassembling it inline before
-    /// verification and submitting the completed payload to its category lane (#1368).
+    /// verification and executing the completed payload on its category lane (#1368).
     pub(super) async fn submit_fragment(
         &self,
         processor: &InboundProcessor,
@@ -479,7 +532,7 @@ impl InboundMailbox {
         lease: InboundFrameLease,
         provenance: FrameProvenance,
     ) -> Result<()> {
-        self.ensure_actor_available()?;
+        self.ensure_open()?;
         if !processor.pending_connection_admits(peer).await? {
             return Ok(());
         }
@@ -503,7 +556,7 @@ impl InboundMailbox {
             processor.logical.transport.reassembly_limits(),
             (carrier, introducer),
         );
-        let mut permit = self.capacity.acquire((peer, lane, carrier), charge).await?;
+        let mut permit = self.acquire_capacity((peer, lane, carrier), charge).await?;
         drop((bytes, transport_credit));
         #[cfg(test)]
         drop(in_flight);
@@ -548,60 +601,107 @@ impl InboundMailbox {
                 max_message_bytes,
             )
             .await?;
+        self.ensure_open()?;
+        let target_lane = reassembled.lane;
+        let turn = self.lane_gate(target_lane).reserve()?;
+        let body = InboundEventBody::Payload(Box::new(InboundPayloadEvent {
+            payload: reassembled.payload,
+            message: reassembled.message,
+            admitted_final: reassembled.admitted_final,
+        }));
         match provenance {
             FrameProvenance::Arrived => {
-                let (reply, completion) = oneshot::channel();
-                self.sender
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .submit_ready(|sequence| InboundEvent {
-                        sequence,
-                        peer,
-                        authentication,
-                        lane: reassembled.lane,
-                        body: InboundEventBody::Payload(Box::new(InboundPayloadEvent {
-                            payload: reassembled.payload,
-                            message: reassembled.message,
-                            admitted_final: reassembled.admitted_final,
-                        })),
-                        _permit: permit,
-                        completion: InboundCompletion::Await(reply),
-                    })?;
-                match completion.await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => Err(Error::InboundMailboxClosed),
-                }
+                self.run_arrived_on_lane(
+                    processor,
+                    (peer, authentication),
+                    target_lane,
+                    body,
+                    permit,
+                    turn,
+                )
+                .await
             }
             FrameProvenance::Released => {
                 let log_peer = peer.ok_or(Error::InboundActorInvariantViolation)?;
-                self.sender
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .submit_ready(|sequence| InboundEvent {
-                        sequence,
-                        peer,
-                        authentication,
-                        lane: reassembled.lane,
-                        body: InboundEventBody::Payload(Box::new(InboundPayloadEvent {
-                            payload: reassembled.payload,
-                            message: reassembled.message,
-                            admitted_final: reassembled.admitted_final,
-                        })),
-                        _permit: permit,
-                        completion: InboundCompletion::LogHeld { peer: log_peer },
-                    })
+                self.spawn_released_on_lane(
+                    log_peer,
+                    (peer, authentication),
+                    target_lane,
+                    body,
+                    permit,
+                    turn,
+                )
             }
         }
     }
 
-    /// Reserve the next sequence on `lane`.
-    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-    fn reserve_ticket(&self, lane: InboundLane) -> Result<InboundTicket> {
-        self.sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reserve(lane)
+    /// Execute an arrived event directly inline in the caller's transport lane drainer, racing
+    /// against cooperative mailbox shutdown.
+    async fn run_arrived_on_lane(
+        &self,
+        processor: &InboundProcessor,
+        (peer, authentication): (Option<Did>, Authentication),
+        lane: InboundLane,
+        body: InboundEventBody,
+        permit: InboundCapacityPermit,
+        turn: LaneTurn,
+    ) -> Result<()> {
+        let stop = self.owner.stop.token();
+        let run = async move {
+            turn.wait().await;
+            let _turn = turn;
+            let _permit = permit;
+            execute_inbound_event(processor, (peer, authentication), lane, body).await
+        }
+        .fuse();
+        let stopped = stop.stopped().fuse();
+        futures::pin_mut!(run, stopped);
+        let result = futures::select! {
+            result = run => result,
+            () = stopped => return Err(Error::InboundMailboxClosed),
+        };
+        normalize_event_outcome(result)
+    }
+
+    /// Spawn execution for a pre-admission released frame whose lane turn has already been
+    /// reserved synchronously in arrival order.
+    fn spawn_released_on_lane(
+        &self,
+        log_peer: Did,
+        (peer, authentication): (Option<Did>, Authentication),
+        lane: InboundLane,
+        body: InboundEventBody,
+        permit: InboundCapacityPermit,
+        turn: LaneTurn,
+    ) -> Result<()> {
+        let weak_processor = self.weak_processor.clone();
+        let stop = self.owner.stop.token();
+        let task = async move {
+            let run = async move {
+                turn.wait().await;
+                let _turn = turn;
+                let _permit = permit;
+                let Some(processor) = weak_processor.upgrade() else {
+                    return Ok(());
+                };
+                execute_inbound_event(&processor, (peer, authentication), lane, body).await
+            }
+            .fuse();
+            let stopped = stop.stopped().fuse();
+            futures::pin_mut!(run, stopped);
+            let result = futures::select! {
+                result = run => result,
+                () = stopped => return,
+            };
+            if let Err(error) = normalize_event_outcome(result) {
+                tracing::warn!(
+                    peer = %log_peer,
+                    error = ?error,
+                    "failed to deliver a message released from the pre-admission hold"
+                );
+            }
+        };
+        spawn_detached(Box::pin(task)).map_err(|_| Error::InboundMailboxRuntimeUnavailable)
     }
 
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
@@ -637,7 +737,8 @@ impl InboundMailbox {
 
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(crate) fn hold_application_admission_for_test(&self) -> Result<impl Drop> {
-        self.reserve_ticket(InboundLane::Application)
+        self.ensure_open()?;
+        self.lane_gate(InboundLane::Application).reserve()
     }
 
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
@@ -652,10 +753,7 @@ impl InboundMailbox {
 
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(crate) fn close_for_test(&self) {
-        self.sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .close_channel();
+        self.owner.stop.request_stop();
     }
 }
 
@@ -670,328 +768,112 @@ pub(super) const fn peer_capacity() -> usize {
     INBOUND_PEER_CAPACITY
 }
 
-/// Per-lane sequence-ordered queues held by [`InboundActor`].
-struct InboundQueues {
-    /// Queued entries for each [`InboundLane`], ordered by sequence number.
-    lanes: [VecDeque<InboundQueueEntry>; INBOUND_LANE_COUNT],
-}
-
-/// One sequence slot in an [`InboundQueues`] lane, holding either a pending reservation or a ready event.
-struct InboundQueueEntry {
-    /// Monotonic ingress sequence number for ordering within the lane.
-    sequence: u64,
-    /// Ready event once delivered, or `None` while only a pending reservation exists.
-    event: Option<InboundEvent>,
-}
-
-impl InboundQueues {
-    /// Create empty queues for all inbound lanes.
-    fn new() -> Self {
-        Self {
-            lanes: std::array::from_fn(|_| VecDeque::new()),
-        }
-    }
-
-    #[cfg(test)]
-    fn push_pending(&mut self, sequence: u64, lane: InboundLane) {
-        let queue = inbound_lane_entry!(&mut self.lanes, lane);
-        debug_assert!(queue.back().is_none_or(|entry| entry.sequence < sequence));
-        queue.push_back(InboundQueueEntry {
-            sequence,
-            event: None,
-        });
-    }
-
-    /// Insert `event` into its lane queue in sequence order, filling any matching pending slot.
-    fn push_ready(&mut self, event: InboundEvent) {
-        let queue = inbound_lane_entry!(&mut self.lanes, event.lane());
-        if let Some(entry) = queue
-            .iter_mut()
-            .find(|entry| entry.sequence == event.sequence)
-        {
-            entry.event = Some(event);
-            return;
-        }
-        let entry = InboundQueueEntry {
-            sequence: event.sequence,
-            event: Some(event),
-        };
-        let position = queue.partition_point(|queued| queued.sequence < entry.sequence);
-        queue.insert(position, entry);
-    }
-
-    #[cfg(test)]
-    fn cancel(&mut self, sequence: u64, lane: InboundLane) {
-        let queue = inbound_lane_entry!(&mut self.lanes, lane);
-        if let Some(index) = queue.iter().position(|entry| entry.sequence == sequence) {
-            queue.remove(index);
-        }
-    }
-
-    /// Pop and return the front event of `lane` if it is ready.
-    fn pop(&mut self, lane: InboundLane) -> Option<InboundEvent> {
-        let queue = inbound_lane_entry!(&mut self.lanes, lane);
-        queue.front()?.event.as_ref()?;
-        queue.pop_front()?.event
-    }
-
-    /// Return the sequence number at the front of `lane`, if non-empty.
-    fn front_sequence(&self, lane: InboundLane) -> Option<u64> {
-        inbound_lane_entry!(&self.lanes, lane)
-            .front()
-            .map(|entry| entry.sequence)
-    }
-}
-
-/// Completion report returned by an executing inbound lane task.
-struct InboundTaskCompletion {
-    /// Lane that finished executing.
-    lane: InboundLane,
-    /// Sequence number of the completed event.
-    sequence: u64,
-}
-
-/// Boxed future representing one executing inbound lane task on non-WASM targets.
-#[cfg(not(all(feature = "wasm", target_family = "wasm")))]
-type InboundTaskFuture = Pin<Box<dyn Future<Output = InboundTaskCompletion> + Send>>;
-/// Boxed future representing one executing inbound lane task on WASM targets.
-#[cfg(all(feature = "wasm", target_family = "wasm"))]
-type InboundTaskFuture = Pin<Box<dyn Future<Output = InboundTaskCompletion>>>;
-
-/// The inbound actor of one connection.
-///
-/// It runs until its mailbox closes, which happens when the connection's callback is dropped,
-/// so it is the connection's, and holds the connection's stage weakly (the release law of
-/// [`WeakLogical`]): each event and each cleanup pass binds it, and a pass that finds the
-/// transport gone stops the actor, since nothing it holds can be delivered any more.
-struct InboundActor {
-    /// Weak handle to the connection's inbound processor.
+/// Background task sweeping expired partial reassemblies while the connection callback lives, and
+/// retaining bounded close-time reassembly state until protocol TTL after close.
+async fn run_reassembly_sweeper(
     processor: InboundProcessor<WeakLogical>,
-    /// Command receiver fed by [`InboundMailbox`].
-    receiver: mpsc::UnboundedReceiver<InboundCommand>,
-    /// Per-lane sequence-ordered event queues.
-    queues: InboundQueues,
-    /// Currently executing per-lane event futures.
-    active: FuturesUnordered<InboundTaskFuture>,
-    /// Sequence number currently executing in each lane, if any.
-    active_lanes: [Option<u64>; INBOUND_LANE_COUNT],
-    /// Clock used to judge reassembly expiration during cleanup sweeps.
+    stop: StopToken,
     reassembly_clock: ReassemblyClock,
-    /// Next monotonic instant at which to run a reassembly expiration sweep.
-    next_reassembly_cleanup: Instant,
-    /// Whether the command receiver has observed channel closure.
-    input_closed: bool,
-    /// Generation counter bumped after each completed reassembly cleanup pass.
     cleanup_passes: Arc<GenerationWitness>,
-}
-
-impl InboundActor {
-    /// Create a new [`InboundActor`] for `processor` reading commands from `receiver`.
-    fn new(
-        processor: InboundProcessor<WeakLogical>,
-        receiver: mpsc::UnboundedReceiver<InboundCommand>,
-        reassembly_clock: ReassemblyClock,
-        cleanup_passes: Arc<GenerationWitness>,
-    ) -> Self {
-        Self {
-            processor,
-            receiver,
-            queues: InboundQueues::new(),
-            active: FuturesUnordered::new(),
-            active_lanes: [None; INBOUND_LANE_COUNT],
-            reassembly_clock,
-            next_reassembly_cleanup: Instant::now() + REASSEMBLY_CLEANUP_INTERVAL,
-            input_closed: false,
-            cleanup_passes,
-        }
-    }
-
-    /// Run the actor loop until its mailbox closes and close-time reassembly cleanup finishes.
-    async fn run(mut self) {
-        loop {
-            let cleanup_due = self.reassembly_cleanup_delay().is_zero();
-            if cleanup_due && !self.cleanup_expired_reassembly().await {
-                return;
-            }
-            self.drain_available();
-            if self.input_closed {
-                self.finish_reassembly_after_close().await;
-                return;
-            }
-            self.dispatch_runnable();
-            if self.active.is_empty() {
-                if !self.wait_for_input().await {
-                    return;
-                }
-                continue;
-            }
-            let cleanup_delay = self.reassembly_cleanup_delay();
-            let input = self.receiver.next().fuse();
-            let completed = self.active.next().fuse();
-            let cleanup = try_sleep(cleanup_delay).fuse();
-            futures::pin_mut!(input, completed, cleanup);
-            futures::select! {
-                event = input => self.handle_input(event),
-                completion = completed => {
-                    if let Some(completion) = completion {
-                        self.handle_completion(completion);
-                    }
-                },
-                completed = cleanup => {
-                    if !self.handle_reassembly_cleanup_timer(completed).await {
-                        return;
-                    }
-                },
-            }
-        }
-    }
-
-    /// Drain up to [`INBOUND_COMMAND_DRAIN_BUDGET`] queued commands without blocking.
-    fn drain_available(&mut self) {
-        for _ in 0..INBOUND_COMMAND_DRAIN_BUDGET {
-            match self.receiver.try_recv() {
-                Ok(command) => self.handle_command(command),
-                Err(error) if error.is_closed() => {
-                    self.input_closed = true;
-                    return;
-                }
-                Err(_) => return,
-            }
-        }
-    }
-
-    /// Start the front event of every idle lane that has a ready event.
-    fn dispatch_runnable(&mut self) {
-        for (lane, active_lane) in InboundLane::ALL
-            .into_iter()
-            .zip(self.active_lanes.iter_mut())
-        {
-            if active_lane.is_some() {
-                continue;
-            }
-            let Some(sequence) = self.queues.front_sequence(lane) else {
-                continue;
-            };
-            let Some(event) = self.queues.pop(lane) else {
-                continue;
-            };
-            *active_lane = Some(sequence);
-            self.active
-                .push(Box::pin(process_event(self.processor.clone(), event)));
-        }
-    }
-
-    /// Wait for either the next inbound command or the reassembly cleanup timer when idle.
-    async fn wait_for_input(&mut self) -> bool {
-        let cleanup_delay = self.reassembly_cleanup_delay();
-        let input = self.receiver.next().fuse();
-        let cleanup = try_sleep(cleanup_delay).fuse();
-        futures::pin_mut!(input, cleanup);
-        futures::select! {
-            event = input => {
-                self.handle_input(event);
-                true
-            },
-            completed = cleanup => self.handle_reassembly_cleanup_timer(completed).await,
-        }
-    }
-
-    /// Run reassembly cleanup when the timer fires, or discard reassembly state if timer scheduling failed.
-    async fn handle_reassembly_cleanup_timer(&mut self, completed: bool) -> bool {
-        if completed {
-            return self.cleanup_expired_reassembly().await;
-        }
-        tracing::error!("stopping inbound actor after reassembly timer scheduling failed");
-        self.processor
-            .discard_reassembly_after_close_timer_failure()
-            .await;
-        false
-    }
-
-    /// Return the remaining duration until the next scheduled reassembly cleanup sweep.
-    fn reassembly_cleanup_delay(&self) -> Duration {
-        self.next_reassembly_cleanup
-            .saturating_duration_since(Instant::now())
-    }
-
-    /// Remove the reassemblies expired by now, charging their peers. Post: `false` iff the
-    /// transport is gone, and nothing was removed; the actor then stops.
-    async fn cleanup_expired_reassembly(&mut self) -> bool {
-        let Some(processor) = self.processor.upgrade() else {
-            return false;
-        };
-        let now_ms = self.reassembly_clock.now_ms();
-        processor.remove_expired_reassembly_at(now_ms).await;
-        self.next_reassembly_cleanup = Instant::now() + REASSEMBLY_CLEANUP_INTERVAL;
-        self.cleanup_passes.bump();
-        true
-    }
-
-    /// Cancel queued work on mailbox close and sweep any remaining pending reassemblies until expiry.
-    async fn finish_reassembly_after_close(&mut self) {
-        // Preserve the old shutdown contract for queued/application work: all
-        // unfinished futures and their permits are cancelled immediately.
-        // Only the bounded reassembly state survives until its protocol TTL so
-        // an authenticated peer cannot erase an incomplete-message outcome by
-        // closing its callback early.
-        self.queues = InboundQueues::new();
-        self.active = FuturesUnordered::new();
-        self.active_lanes = [None; INBOUND_LANE_COUNT];
-        if !self.processor.prepare_reassembly_for_close().await {
+) {
+    let mut next_cleanup = Instant::now() + REASSEMBLY_CLEANUP_INTERVAL;
+    loop {
+        if stop.should_stop() {
+            finish_reassembly_after_close(&processor, &reassembly_clock, &cleanup_passes).await;
             return;
         }
-        loop {
-            if !self.cleanup_expired_reassembly().await
-                || !self.processor.has_pending_reassembly().await
+        let delay = next_cleanup.saturating_duration_since(Instant::now());
+        if delay.is_zero() {
+            if !cleanup_expired_reassembly(
+                &processor,
+                &reassembly_clock,
+                &cleanup_passes,
+                &mut next_cleanup,
+            )
+            .await
             {
                 return;
             }
-            if !try_sleep(self.reassembly_cleanup_delay()).await {
-                tracing::error!(
-                    "disabled close-time reassembly cleanup after timer scheduling failed"
-                );
-                self.processor
-                    .discard_reassembly_after_close_timer_failure()
-                    .await;
+            continue;
+        }
+        let sleep_fut = try_sleep(delay).fuse();
+        let stopped = stop.stopped().fuse();
+        futures::pin_mut!(sleep_fut, stopped);
+        futures::select! {
+            completed = sleep_fut => {
+                if !completed {
+                    tracing::error!("stopping reassembly sweeper after timer scheduling failed");
+                    processor.discard_reassembly_after_close_timer_failure().await;
+                    return;
+                }
+                if !cleanup_expired_reassembly(
+                    &processor,
+                    &reassembly_clock,
+                    &cleanup_passes,
+                    &mut next_cleanup,
+                )
+                .await
+                {
+                    return;
+                }
+            }
+            () = stopped => {
+                finish_reassembly_after_close(&processor, &reassembly_clock, &cleanup_passes).await;
                 return;
             }
         }
     }
+}
 
-    /// Process a command received from the mailbox channel, or mark the channel closed on `None`.
-    fn handle_input(&mut self, command: Option<InboundCommand>) {
-        match command {
-            Some(command) => self.handle_command(command),
-            None => self.input_closed = true,
-        }
+/// Sweep expired reassemblies once and advance `next_cleanup`, returning `false` once the
+/// transport has been dropped.
+async fn cleanup_expired_reassembly(
+    processor: &InboundProcessor<WeakLogical>,
+    reassembly_clock: &ReassemblyClock,
+    cleanup_passes: &GenerationWitness,
+    next_cleanup: &mut Instant,
+) -> bool {
+    let Some(bound) = processor.upgrade() else {
+        return false;
+    };
+    bound
+        .remove_expired_reassembly_at(reassembly_clock.now_ms())
+        .await;
+    *next_cleanup = Instant::now() + REASSEMBLY_CLEANUP_INTERVAL;
+    cleanup_passes.bump();
+    true
+}
+
+/// Sweep remaining incomplete reassemblies until TTL expiry after mailbox close so an
+/// authenticated peer cannot erase an incomplete-message penalty by closing early.
+async fn finish_reassembly_after_close(
+    processor: &InboundProcessor<WeakLogical>,
+    reassembly_clock: &ReassemblyClock,
+    cleanup_passes: &GenerationWitness,
+) {
+    if !processor.prepare_reassembly_for_close().await {
+        return;
     }
-
-    /// Apply one [`InboundCommand`] to the actor's lane queues.
-    fn handle_command(&mut self, command: InboundCommand) {
-        match command {
-            #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-            InboundCommand::Pending { sequence, lane } => {
-                self.queues.push_pending(sequence, lane);
-            }
-            InboundCommand::Ready(event) => {
-                self.queues.push_ready(*event);
-            }
-            #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-            InboundCommand::Cancel { sequence, lane } => {
-                self.queues.cancel(sequence, lane);
-            }
+    let mut next_cleanup = Instant::now();
+    loop {
+        if !cleanup_expired_reassembly(
+            processor,
+            reassembly_clock,
+            cleanup_passes,
+            &mut next_cleanup,
+        )
+        .await
+            || !processor.has_pending_reassembly().await
+        {
+            return;
         }
-    }
-
-    /// Record completion of an executing lane task.
-    fn handle_completion(&mut self, completion: InboundTaskCompletion) {
-        let active = inbound_lane_entry!(&mut self.active_lanes, completion.lane);
-        if active.take() != Some(completion.sequence) {
-            tracing::error!(
-                lane = ?completion.lane,
-                sequence = completion.sequence,
-                "inbound actor completed a non-active sequence"
-            );
+        let delay = next_cleanup.saturating_duration_since(Instant::now());
+        if !try_sleep(delay).await {
+            tracing::error!("disabled close-time reassembly cleanup after timer scheduling failed");
+            processor
+                .discard_reassembly_after_close_timer_failure()
+                .await;
+            return;
         }
     }
 }
@@ -1031,31 +913,17 @@ fn fragment_arrival_charge(
     }
 }
 
-/// Execute one [`InboundEvent`] on its lane, binding `processor` for the span of the event.
-async fn process_event(
-    processor: InboundProcessor<WeakLogical>,
-    event: InboundEvent,
-) -> InboundTaskCompletion {
-    let lane = event.lane();
-    let sequence = event.sequence;
-    // The event binds the transport for its span; one whose transport is gone is dropped with
-    // its completion, which tells a waiting submitter that the mailbox closed.
-    let Some(processor) = processor.upgrade() else {
-        return InboundTaskCompletion { lane, sequence };
-    };
-    match processor.pending_connection_admits(event.peer).await {
-        Ok(true) => {}
-        Ok(false) => {
-            finish_completion(event.completion, Ok(()));
-            return InboundTaskCompletion { lane, sequence };
-        }
-        Err(error) => {
-            finish_completion(event.completion, Err(error));
-            return InboundTaskCompletion { lane, sequence };
-        }
+/// Execute one [`InboundEventBody`] once its FIFO [`LaneTurn`] has reached the front of `lane`.
+async fn execute_inbound_event(
+    processor: &InboundProcessor,
+    (peer, authentication): (Option<Did>, Authentication),
+    lane: InboundLane,
+    body: InboundEventBody,
+) -> Result<()> {
+    if !processor.pending_connection_admits(peer).await? {
+        return Ok(());
     }
-
-    match event.body {
+    match body {
         InboundEventBody::Payload(payload_event) => {
             let InboundPayloadEvent {
                 payload,
@@ -1065,28 +933,21 @@ async fn process_event(
             processor.logical.tap_inbound(&payload);
             processor.logical.pass_tapped_lane(lane).await;
             let arrival = Arrival {
-                peer: event.peer,
-                authentication: event.authentication,
+                peer,
+                authentication,
             };
             if !admitted_final {
-                if let Err(error) = processor
+                processor
                     .admit_final_transaction(&payload, &message, lane, arrival)
-                    .await
-                {
-                    finish_completion(event.completion, Err(error));
-                    return InboundTaskCompletion { lane, sequence };
-                }
+                    .await?;
             }
             let introducer = arrival.introducer(processor.logical.transport.dht.edges());
-            let result =
-                process_logical_message(&processor.logical, &payload, introducer, Some(message))
-                    .await;
-            finish_completion(event.completion, result);
+            process_logical_message(&processor.logical, &payload, introducer, Some(message)).await
         }
         InboundEventBody::Liveness { attempt, control } => {
             processor.logical.pass_tapped_lane(lane).await;
             let transport = &processor.logical.transport;
-            let result = match control {
+            match control {
                 super::LivenessControl::Ping(nonce) => {
                     match transport.send_probe_pong(attempt, nonce).await {
                         Ok(()) => Ok(()),
@@ -1097,11 +958,9 @@ async fn process_event(
                 super::LivenessControl::Pong(nonce) => transport
                     .answer_liveness_probe_attempt_at(attempt, nonce, transport.now_ms_i64())
                     .map(drop),
-            };
-            finish_completion(event.completion, result);
+            }
         }
     }
-    InboundTaskCompletion { lane, sequence }
 }
 
 /// Dispatch `payload`, delivered by `introducer`, then hand its application data, if any, to the
@@ -1129,34 +988,17 @@ async fn process_logical_message(
     Ok(())
 }
 
-/// Report an event's logical `result` as its `completion` asks: to the awaiting drainer, or to
-/// the log for a message released from the pre-admission hold, which nobody awaits.
-///
-/// A view refusal is the protocol's answer, not a failure (#1151): it is logged here once, at
-/// debug, and reported as done, so neither the drainer's transport nor the hold logs it again.
-fn finish_completion(completion: InboundCompletion, result: Result<()>) {
-    let result = result.or_else(|error| {
+/// Normalize an event's logical `result`: a view refusal is the protocol's answer, not a failure
+/// (#1151), so it is logged here once at debug and treated as `Ok(())`.
+fn normalize_event_outcome(result: Result<()>) -> Result<()> {
+    result.or_else(|error| {
         if error.is_view_refusal() {
             tracing::debug!(error = ?error, "refused a message this node's view does not assign it");
             Ok(())
         } else {
             Err(error)
         }
-    });
-    match completion {
-        InboundCompletion::Await(reply) => {
-            let _ = reply.send(result);
-        }
-        InboundCompletion::LogHeld { peer } => {
-            if let Err(error) = result {
-                tracing::warn!(
-                    peer = %peer,
-                    error = ?error,
-                    "failed to deliver a message released from the pre-admission hold"
-                );
-            }
-        }
-    }
+    })
 }
 
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
