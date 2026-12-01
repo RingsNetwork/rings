@@ -159,15 +159,20 @@ enum Wake {
 }
 
 impl BootstrapSupervisor {
-    /// Supervision of `targets` over a live processor, or `None` when there is nothing to
-    /// supervise, in which case no observer is needed either.
-    pub fn over_processor(targets: BootstrapTargets, processor: Arc<Processor>) -> Option<Self> {
+    /// Supervision of `targets` over a live [`Node`](crate::node::Node), or `None` when there is
+    /// nothing to supervise, in which case no observer is needed either.
+    pub fn over_node(targets: BootstrapTargets, node: Arc<crate::node::Node>) -> Option<Self> {
         if targets.is_empty() {
             return None;
         }
         let evidence = Arc::new(ReachabilityEvidence::default());
-        let port = Arc::new(ProcessorPort::new(processor, evidence.clone()));
+        let port = Arc::new(ProcessorPort::new(node, evidence.clone()));
         Some(Self::new(targets, port, evidence, rand::random()))
+    }
+
+    /// Compatibility alias for [`Self::over_node`].
+    pub fn over_processor(targets: BootstrapTargets, processor: Arc<Processor>) -> Option<Self> {
+        Self::over_node(targets, processor)
     }
 
     /// Supervisor over `port` reading `evidence`, with every target due immediately and jitter

@@ -83,7 +83,7 @@ async fn main() -> ExitCode {
     };
     let Some(label) = node
         .as_ref()
-        .map(|node| node.processor.did().to_string())
+        .map(|embedded| embedded.node.did().to_string())
         .or_else(|| args.did.as_deref().map(str::to_ascii_lowercase))
     else {
         eprintln!("--did or --rings-config names the mailbox");
@@ -119,7 +119,7 @@ async fn main() -> ExitCode {
         let records = config.dir.join("recipient");
         let store = Arc::clone(&running.store);
         let recipient_stop = embedded.stop_token();
-        match receive::recipient(Arc::clone(&embedded.processor), store, &records).await {
+        match receive::recipient(Arc::clone(&embedded.node), store, &records).await {
             Ok(recipient) => {
                 running
                     .tasks

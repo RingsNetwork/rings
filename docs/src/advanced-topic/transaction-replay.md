@@ -225,7 +225,7 @@ canonical wire byte cap (`TRANSACTION_REPLAY_STORAGE_CAPACITY`), which evicts no
 record beyond either bound fails with `StorageBudgetExhausted`, and so does an open under a lowered
 capacity. Both are sized
 never to reach their limits, so the refusal is a bound, not an expected path. A custom
-`SwarmBuilder` or `ProcessorBuilder` must supply an authoritative `ReplayStorage`. Without one,
+`SwarmBuilder` or `NodeBuilder` must supply an authoritative `ReplayStorage`. Without one,
 the node refuses every reservation and admission with `TransactionReplayStorageUnavailable`, so
 it neither sends nor accepts a transaction: an in-memory store would lose every stream's
 window at each restart, reopening replay on the receiver and re-signing used sequences on the

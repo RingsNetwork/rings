@@ -5,7 +5,7 @@
 //!   goldens = formats             the serde format of every node wire root and nested enum
 //!           ∪ descriptors         signed DHT descriptors, signing transcripts, and topic names
 //!           ∪ mail                sealed mail manifest, chunk, digest, and AEAD associated data
-//!           ∪ extensions          extension Envelope, every Frame variant, every RelayCommand variant
+//!           ∪ extensions          every E2ePacket, Frame, and RelayCommand variant
 //!           ∪ onion               KDF salts/infos, derived carry seeds/slots, loop classes, symbols,
 //!                                 uniform layers, session arguments/frames, SURB, seeded loop cell,
 //!                                 every OnionLinkFact variant, HTTPS fetch codec
@@ -18,16 +18,14 @@
 //!
 //! - The formats are traced by serde reflection from each `rings-node` serde wire root
 //!   (`OnlineNodeDescriptor`, `OnionExitDescriptor`, `ServiceDescriptor`, `MailDescriptor` and
-//!   their signed bodies, `MailElement`/`MailManifest`/`MailDigest`/`AeadCiphertext`, extension
-//!   `Envelope`, transport `Frame`, `RelayCommand`, `OnionLinkFact`, and `OnionHttpsRequest`/
+//!   their signed bodies, `MailElement`/`MailManifest`/`MailDigest`/`AeadCiphertext`, `E2ePacket`,
+//!   transport `Frame`, `RelayCommand`, `OnionLinkFact`, and `OnionHttpsRequest`/
 //!   `OnionHttpsResponse`/`OnionHttpsOutcome`) plus every nested enum (`OnlineNodeType`,
 //!   `ProxyProtocol`, `Initiator`, `SocketAddr`, `OnionExitFailure`).
-//! - The canonical frames and elements cover custom and signed encodings that format reflection
-//!   alone does not show: signed descriptors as stored in the DHT, sealed mail (`#1124`),
-//!   extension envelopes, every `Frame` and `RelayCommand` variant (checked against
-//!   [`declared_variants`]), Sphinx headers, uniform layers, session arguments and frames,
-//!   reply blocks (SURBs), carry seeds/slots, KDF salts and info labels, every `OnionLinkFact`
-//!   variant, and HTTPS fetch request/outcome encodings.
+//! - Custom and signed encodings cover signed DHT descriptors, sealed mail (`#1124`),
+//!   `E2ePacket`/`Frame`/`RelayCommand` variants (checked against [`declared_variants`]), Sphinx
+//!   headers, uniform layers, session frames, SURBs, carry seeds/slots, KDF salts/infos,
+//!   `OnionLinkFact` variants, and HTTPS fetch request/outcome encodings.
 //!
 //! Law (pin): `PINNED = (WIRE_VERSION, hash(goldens))`. A change that moves a byte fails here
 //! until the same commit updates `PINNED`, and with it [`WIRE_VERSION`] by the bump rule in

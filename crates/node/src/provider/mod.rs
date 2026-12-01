@@ -6,20 +6,29 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use rings_core::delegation::DelegateeKey;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use rings_core::delegation::DelegationBuilder;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use rings_core::dht::EntryStorage;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use rings_core::dht::RemovalStorage;
 #[cfg(feature = "node")]
 use rings_core::lifecycle::StopToken;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use rings_core::message::ReplayStorage;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use rings_core::storage::MemStorage;
 
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use crate::error::Error;
 use crate::error::Result;
 pub use crate::extension::protocols::e2e::E2eEvent;
 pub use crate::extension::protocols::e2e::TakeE2eEventsResponse;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use crate::mail::registration::MailOffer;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use crate::measure::MeasureStorage;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use crate::measure::PeriodicMeasure;
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 pub(crate) use crate::node::BrowserDirectoryEndpoint;
@@ -28,7 +37,9 @@ use crate::node::DelegationHorizon;
 pub use crate::node::LocalRpcMethod;
 pub use crate::node::LookupRegistryResponse;
 use crate::node::Node;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use crate::node::NodeBuilder;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use crate::node::NodeConfig;
 pub use crate::node::OnionEligibleStage;
 pub use crate::node::OnionInvokeRpcRequest;
@@ -36,8 +47,10 @@ pub use crate::node::OnionInvokeRpcResponse;
 pub use crate::node::RegistryElementSnapshot;
 pub use crate::node::SigningHorizonSnapshot;
 use crate::node::CLOSE_DRAIN_TIMEOUT;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use crate::onion::OnionEntryGuardStorage;
 use crate::prelude::wasm_export;
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 use crate::release::StoresReleased;
 
 #[cfg(all(feature = "browser", target_family = "wasm"))]
@@ -91,6 +104,7 @@ pub enum Signer {
 }
 
 /// Persistent stores a [`Provider`] / [`Node`] is built over, each optional.
+#[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
 #[derive(Default)]
 pub(crate) struct ProviderStores {
     /// The DHT data store (element sides).
@@ -171,22 +185,13 @@ impl Provider {
         node.finish_close_release(closed, drain_timeout).await
     }
 
-    /// Create a provider instance over `stores`.
-    #[allow(dead_code)]
-    pub(crate) async fn new_provider_with_storage_internal(
-        config: NodeConfig,
-        stores: ProviderStores,
-    ) -> Result<Provider> {
-        Self::new_provider_with_storage_and_mail_internal(config, stores, None).await
-    }
-
-    /// Build a [`Node`] over `stores` (with optional `mail_offer`) and wrap it in a [`Provider`].
-    #[allow(dead_code)]
-    async fn new_provider_with_storage_and_mail_internal(
+    /// Build a [`Node`] over `stores` (with optional `mail_offer`).
+    #[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
+    pub(crate) async fn build_node_with_stores(
         config: NodeConfig,
         stores: ProviderStores,
         mail_offer: Option<MailOffer>,
-    ) -> Result<Provider> {
+    ) -> Result<Arc<Node>> {
         let ProviderStores {
             entry: entry_storage,
             relay: relay_storage,
@@ -226,35 +231,11 @@ impl Provider {
             None => builder,
         };
 
-        Ok(Self::from_node(Arc::new(builder.build()?)))
-    }
-
-    /// Create a [`Provider`] by minting a session key via `signer` over `stores`.
-    #[allow(dead_code)]
-    pub(crate) async fn new_provider_internal(
-        network_id: u32,
-        ice_servers: String,
-        stabilize_interval: u64,
-        account: String,
-        account_type: String,
-        signer: Signer,
-        stores: ProviderStores,
-    ) -> Result<Provider> {
-        Self::new_provider_internal_with_config(
-            network_id,
-            ice_servers,
-            stabilize_interval,
-            account,
-            account_type,
-            signer,
-            stores,
-            core::convert::identity,
-        )
-        .await
+        Ok(Arc::new(builder.build()?))
     }
 
     /// Mints a new delegated session key for `account` using the supplied `signer`.
-    #[allow(dead_code)]
+    #[cfg(any(feature = "ffi", all(feature = "browser", target_family = "wasm")))]
     pub(crate) async fn mint_delegatee_key(
         account: String,
         account_type: String,
@@ -270,24 +251,6 @@ impl Provider {
         };
         sk_builder = sk_builder.set_delegator_signature(sig);
         sk_builder.build().map_err(Error::InternalError)
-    }
-
-    /// Mints a session key, customizes [`NodeConfig`] via `configure`, and constructs a [`Provider`].
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(crate) async fn new_provider_internal_with_config(
-        network_id: u32,
-        ice_servers: String,
-        stabilize_interval: u64,
-        account: String,
-        account_type: String,
-        signer: Signer,
-        stores: ProviderStores,
-        configure: impl FnOnce(NodeConfig) -> NodeConfig,
-    ) -> Result<Provider> {
-        let delegatee_key = Self::mint_delegatee_key(account, account_type, signer).await?;
-        let config = NodeConfig::new(network_id, ice_servers, delegatee_key, stabilize_interval);
-        let config = configure(config);
-        Self::new_provider_with_storage_internal(config, stores).await
     }
 }
 

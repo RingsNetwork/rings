@@ -268,7 +268,7 @@ impl Client {
     }
 
     /// Sends a namespaced message to the specified peer, routed to the peer's protocol
-    /// registered under `namespace` (the extension `Envelope` model).
+    /// registered under `namespace` (`AppMessage`).
     pub async fn send_message(&self, did: &str, namespace: &str, data: &str) -> Output<()> {
         self.client
             .send_backend_message(&SendBackendMessageRequest {

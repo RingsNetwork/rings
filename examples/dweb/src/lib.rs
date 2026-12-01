@@ -23,14 +23,14 @@ use js_sys::Function;
 use js_sys::Object;
 use js_sys::Reflect;
 use js_sys::Uint8Array;
+use rings_node::node::NodeBuilder;
+use rings_node::node::NodeConfig;
 use rings_node::prelude::rings_core::delegation::DelegateeKey;
 use rings_node::prelude::rings_core::ecc::SecretKey;
 use rings_node::prelude::rings_core::message::TRANSACTION_REPLAY_STORE_MAX_RECORDS;
 use rings_node::prelude::rings_core::storage::idb::IdbStorage;
 use rings_node::prelude::rings_core::storage::RecordAuthority;
 use rings_node::prelude::rings_core::swarm::observer::SharedSwarmObserver;
-use rings_node::processor::ProcessorBuilder;
-use rings_node::processor::ProcessorConfig;
 use rings_node::provider::Provider;
 use serde::Deserialize;
 use serde::Serialize;
@@ -83,9 +83,8 @@ impl DwebNode {
 /// Build an in-browser node (IndexedDB under `storage_name`), install the backend, start
 /// the message loop. Distinct `storage_name`s let two nodes coexist (e.g. in a test).
 ///
-/// The browser provider is used only on the single-threaded wasm event loop, but
-/// the upstream `Provider` constructor takes an `Arc<Processor>`; keep that shape
-/// at this adapter boundary instead of introducing a parallel wasm-only provider.
+/// The browser provider is used only on the single-threaded wasm event loop, projecting
+/// directly over `Arc<Node>` via [`Provider::from_node`].
 async fn build_node(storage_name: &str) -> DwebNode {
     build_node_with(storage_name, APP_ICE_SERVERS, None).await
 }
@@ -94,7 +93,7 @@ async fn build_node(storage_name: &str) -> DwebNode {
 const APP_ICE_SERVERS: &str = "stun://stun.l.google.com:19302";
 
 /// [`build_node`] with explicit ICE servers and an optional observer chained after the
-/// processor's own, so a test can run host-only and observe swarm activity.
+/// node's own, so a test can run host-only and observe swarm activity.
 #[allow(clippy::arc_with_non_send_sync)]
 async fn build_node_with(
     storage_name: &str,
@@ -103,7 +102,7 @@ async fn build_node_with(
 ) -> DwebNode {
     let key = SecretKey::random();
     let delegatee_key = DelegateeKey::new_with_seckey(&key).expect("session sk");
-    let config = ProcessorConfig::new(0, ice_servers.to_string(), delegatee_key, 200);
+    let config = NodeConfig::new(0, ice_servers.to_string(), delegatee_key, 200);
     let storage = Box::new(
         IdbStorage::new_with_cap_and_name(50_000, storage_name)
             .await
@@ -119,17 +118,17 @@ async fn build_node_with(
         .await
         .expect("replay idb storage"),
     );
-    let builder = ProcessorBuilder::from_config(&config)
-        .expect("processor builder")
+    let builder = NodeBuilder::from_config(&config)
+        .expect("node builder")
         .storage(storage)
         .replay_storage(replay_storage);
     let builder = match observer {
         Some(observer) => builder.observer(observer),
         None => builder,
     };
-    let processor = Arc::new(builder.build().expect("build processor"));
-    let listening = processor.clone();
-    let provider = Arc::new(Provider::from_processor(processor));
+    let node = Arc::new(builder.build().expect("build node"));
+    let listening = node.clone();
+    let provider = Arc::new(Provider::from_node(node));
     provider.set_backend().expect("install backend");
 
     let (listen_abort, listen_registration) = AbortHandle::new_pair();

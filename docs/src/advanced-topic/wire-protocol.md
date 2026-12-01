@@ -82,9 +82,10 @@ traffic to compression-oracle or length-leak risks:
 ## Large-message chunking
 
 Logical messages larger than a connection's negotiated `max_message_size` (up to
-`TRANSPORT_MAX_SIZE = 60_000_000` bytes / 60 MB) are segmented into `MessagePayload` chunks,
-reassembled by bounded `ReassemblyLimits` (`production` or `constrained` profile), and charged to
-inbound lane credit and origin quotas once per logical message.
+`TRANSPORT_MAX_SIZE = 60_000_000` bytes / 60 MB) are segmented into `FrameKind::Fragment` link
+frames, reassembled prior to signature verification by bounded `ReassemblyLimits` (`production` or
+`constrained` profile), and charged to inbound lane credit and origin quotas once per reassembled
+message.
 
 ## Related chapters
 

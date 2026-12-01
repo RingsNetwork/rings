@@ -22,8 +22,9 @@ void rings_node_init_logging(enum LogLevel level);
  * # Safety
  *
  * `provider_ptr` must be NULL or a live ProviderHandle returned by
- * `rings_node_new_provider_with_callback`. NULL is logged and ignored. Using a
- * handle after `rings_node_provider_destroy` is undefined behavior.
+ * `rings_node_new_provider_with_callback` or
+ * `rings_node_new_provider_with_serialized_config`. NULL is logged and ignored.
+ * Using a handle after `rings_node_provider_destroy` is undefined behavior.
  */
 void rings_node_listen(const struct ProviderHandle *provider_ptr);
 
@@ -33,10 +34,11 @@ void rings_node_listen(const struct ProviderHandle *provider_ptr);
  * # Safety
  *
  * `provider_ptr` must be NULL or a live ProviderHandle returned by
- * `rings_node_new_provider_with_callback`; `method` and `params` must be valid
- * null-terminated UTF-8 strings. Returns NULL when request validation or
- * execution fails. Every non-NULL returned string must be released exactly once
- * with `rings_node_string_free`.
+ * `rings_node_new_provider_with_callback` or
+ * `rings_node_new_provider_with_serialized_config`; `method` and `params` must
+ * be valid null-terminated UTF-8 strings. Returns NULL when request validation
+ * or execution fails. Every non-NULL returned string must be released exactly
+ * once with `rings_node_string_free`.
  */
 char *rings_node_request(const struct ProviderHandle *provider_ptr,
                          const char *method,
@@ -52,7 +54,8 @@ char *rings_node_request(const struct ProviderHandle *provider_ptr,
 void rings_node_string_free(char *value);
 
 /**
- * Destroy a ProviderHandle returned by `rings_node_new_provider_with_callback`.
+ * Destroy a ProviderHandle returned by `rings_node_new_provider_with_callback`
+ * or `rings_node_new_provider_with_serialized_config`.
  *
  * Passing NULL is a no-op. The pointer is invalid after this call. Do not call
  * concurrently with other functions that use the same handle.
@@ -96,9 +99,9 @@ struct ProviderHandle *rings_node_new_provider_with_callback(uint32_t network_id
                                                              size_t (*signer)(const char *, char *, size_t));
 
 /**
- * Create a new ProviderHandle from a serialized YAML or JSON ProcessorConfig
- * document (including optional `network: { kind, params }` transport
- * configuration) and a durable `storage_path`.
+ * Create a new ProviderHandle from a serialized YAML or JSON NodeConfig
+ * (ProcessorConfig) document (including optional `network: { kind, params }`
+ * transport configuration) and a durable `storage_path`.
  *
  * # Safety
  *

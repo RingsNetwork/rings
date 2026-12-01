@@ -422,7 +422,7 @@ impl Node {
 
     /// Install the onion runtime when this node's role registers `relay`, so a node never
     /// advertises a relay it does not run; an already-installed runtime is kept.
-    pub(crate) fn install_relay_onion_runtime(&self) -> Result<()> {
+    pub fn install_relay_onion_runtime(&self) -> Result<()> {
         if self.onion_role.registers_relay() {
             self.onion_runtime().map(drop)
         } else {

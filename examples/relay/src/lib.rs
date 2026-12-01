@@ -21,10 +21,9 @@ use rings_core::ecc::SecretKey;
 use rings_core::swarm::OfferReply;
 use rings_node::extension::protocols::relay::RelayHandle;
 use rings_node::native::stores::NodeStores;
-use rings_node::processor::Processor;
-use rings_node::processor::ProcessorBuilder;
-use rings_node::processor::ProcessorConfig;
-use rings_node::provider::Provider;
+use rings_node::node::Node;
+use rings_node::node::NodeBuilder;
+use rings_node::node::NodeConfig;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::net::UdpSocket;
@@ -32,17 +31,15 @@ use tokio::net::UdpSocket;
 /// A boxed error result for the example/test glue.
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// Build a fresh in-memory node and start its message loop.
+/// Build a fresh node and start its message loop.
 ///
 /// The relay is an opt-in extension that owns its engine, so we install it explicitly
-/// (`RelayHandle::install`) rather than baking it into the provider; `set_backend()` then
-/// installs the extension backend so inbound overlay envelopes reach the protocol registry.
-/// Returns the processor (for the handshake), the provider (generic node capabilities), and
-/// the relay handle (open tunnels / register services).
-pub async fn spawn_node() -> (Arc<Processor>, Arc<Provider>, RelayHandle) {
+/// (`RelayHandle::install`) on [`Node::extensions`] and attach the direct namespace router via
+/// [`Node::set_backend`]. Returns the canonical [`Node`] handle and its [`RelayHandle`].
+pub async fn spawn_node() -> (Arc<Node>, RelayHandle) {
     let key = SecretKey::random();
     let delegatee_key = DelegateeKey::new_with_seckey(&key).expect("session sk");
-    let config = ProcessorConfig::new(
+    let config = NodeConfig::new(
         0,
         "stun://stun.l.google.com:19302".to_string(),
         delegatee_key,
@@ -51,32 +48,28 @@ pub async fn spawn_node() -> (Arc<Processor>, Arc<Provider>, RelayHandle) {
     // Each node keeps its stores in a directory of its own (#1022).
     let root = std::env::temp_dir().join(format!("rings-relay-example-{}", key.address()));
     let stores = NodeStores::open_under(&root).await.expect("node stores");
-    let processor = Arc::new(
-        ProcessorBuilder::from_config(&config)
-            .expect("processor builder")
+    let node = Arc::new(
+        NodeBuilder::from_config(&config)
+            .expect("node builder")
             .storage(stores.data)
             .relay_storage(stores.relay)
             .replay_storage(stores.replay)
             .onion_entry_guard_storage(stores.guards)
             .build()
-            .expect("build processor"),
+            .expect("build node"),
     );
-    let provider = Arc::new(Provider::from_processor(processor.clone()));
-    let relay = RelayHandle::install(&provider.extensions()).expect("install relay");
-    provider.set_backend().expect("install backend");
+    let relay = RelayHandle::install(&node.extensions()).expect("install relay");
+    node.set_backend().expect("install backend");
 
-    let listening = processor.clone();
+    let listening = Arc::clone(&node);
     tokio::spawn(async move { listening.listen().await });
 
-    (processor, provider, relay)
+    (node, relay)
 }
 
 /// Establish an overlay link between two nodes via the offer/answer handshake, then
 /// wait until the connection reports `connected` (or time out).
-///
-/// `b` answers `a`'s offer. A `b` of 0.34.2 or earlier holding its own unanswered offer to `a`
-/// that prevails on the tie-break replies with that counter-offer instead, which `a` answers.
-pub async fn connect(a: &Arc<Processor>, b: &Arc<Processor>) -> Result<()> {
+pub async fn connect(a: &Arc<Node>, b: &Arc<Node>) -> Result<()> {
     let offer = a.swarm.create_offer(b.swarm.did()).await?;
     match b.swarm.answer_offer(offer).await? {
         OfferReply::Answer(answer) => a.swarm.accept_answer(answer).await?,
@@ -98,7 +91,7 @@ pub async fn connect(a: &Arc<Processor>, b: &Arc<Processor>) -> Result<()> {
 }
 
 /// Poll `a`'s connection table until `peer` is connected, or `timeout` elapses.
-pub async fn wait_connected(a: &Arc<Processor>, peer: Did, timeout: Duration) -> bool {
+pub async fn wait_connected(a: &Arc<Node>, peer: Did, timeout: Duration) -> bool {
     let peer = peer.to_string();
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
@@ -161,15 +154,15 @@ pub async fn spawn_udp_echo() -> SocketAddr {
 
 /// Run the full TCP relay round-trip and return what the relay echoed back.
 ///
-/// server exposes a local echo service; client binds a tunnel that forwards to it over
+/// Server exposes a local echo service; client binds a tunnel that forwards to it over
 /// the overlay; we then talk plain TCP to the tunnel and read the echoed bytes.
 pub async fn tcp_round_trip(request: &[u8]) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
 
-    let (server_p, _server, server_relay) = spawn_node().await;
-    let (client_p, _client, client_relay) = spawn_node().await;
-    connect(&client_p, &server_p).await?;
+    let (server, server_relay) = spawn_node().await;
+    let (client, client_relay) = spawn_node().await;
+    connect(&client, &server).await?;
 
     let echo_addr = spawn_tcp_echo().await;
     server_relay
@@ -178,7 +171,7 @@ pub async fn tcp_round_trip(request: &[u8]) -> Result<Vec<u8>> {
 
     let tunnel_addr = free_local_addr().await;
     client_relay
-        .open_tcp_tunnel(tunnel_addr, server_p.swarm.did(), "echo".to_string())
+        .open_tcp_tunnel(tunnel_addr, server.swarm.did(), "echo".to_string())
         .await?;
     // Give the tunnel listener a moment to bind.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -200,9 +193,9 @@ pub async fn tcp_stream_relay_round_trip(request: &[u8]) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
 
-    let (server_p, _server, server_relay) = spawn_node().await;
-    let (client_p, _client, client_relay) = spawn_node().await;
-    connect(&client_p, &server_p).await?;
+    let (server, server_relay) = spawn_node().await;
+    let (client, client_relay) = spawn_node().await;
+    connect(&client, &server).await?;
 
     let echo_addr = spawn_tcp_echo().await;
     server_relay
@@ -211,7 +204,7 @@ pub async fn tcp_stream_relay_round_trip(request: &[u8]) -> Result<Vec<u8>> {
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_addr = listener.local_addr()?;
-    let peer = server_p.swarm.did();
+    let peer = server.swarm.did();
     tokio::spawn(async move {
         if let Ok((stream, _)) = listener.accept().await {
             let _ = client_relay
@@ -229,18 +222,13 @@ pub async fn tcp_stream_relay_round_trip(request: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Relay an HTTP request to a real external host **through a peer**: `A → B → host`.
-///
-/// The server node B registers a service pointing at `target` (e.g. `google.com:80`);
-/// the client node A binds a tunnel to it and we speak plain HTTP to that tunnel, so the
-/// request travels client → overlay → B → `target` and the response comes back the same
-/// way. Returns the raw bytes B relayed back from `target`.
 pub async fn relay_http_get(target: &str, request: &[u8]) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
 
-    let (server_p, _server, server_relay) = spawn_node().await;
-    let (client_p, _client, client_relay) = spawn_node().await;
-    connect(&client_p, &server_p).await?;
+    let (server, server_relay) = spawn_node().await;
+    let (client, client_relay) = spawn_node().await;
+    connect(&client, &server).await?;
 
     // B's exit service → the external host (resolved to a socket address).
     let target_addr = tokio::net::lookup_host(target)
@@ -253,12 +241,10 @@ pub async fn relay_http_get(target: &str, request: &[u8]) -> Result<Vec<u8>> {
 
     let tunnel_addr = free_local_addr().await;
     client_relay
-        .open_tcp_tunnel(tunnel_addr, server_p.swarm.did(), "web".to_string())
+        .open_tcp_tunnel(tunnel_addr, server.swarm.did(), "web".to_string())
         .await?;
 
-    // Talk HTTP to the local tunnel; bytes flow A → overlay → B → target and back. Each
-    // `connect` opens a fresh relay session; retry until one yields an HTTP response (the
-    // first attempt can race tunnel/service warmup).
+    // Talk HTTP to the local tunnel; bytes flow A → overlay → B → target and back.
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let Ok(mut stream) = TcpStream::connect(tunnel_addr).await else {
@@ -278,9 +264,9 @@ pub async fn relay_http_get(target: &str, request: &[u8]) -> Result<Vec<u8>> {
 
 /// Run the full UDP relay round-trip and return what the relay echoed back.
 pub async fn udp_round_trip(request: &[u8]) -> Result<Vec<u8>> {
-    let (server_p, _server, server_relay) = spawn_node().await;
-    let (client_p, _client, client_relay) = spawn_node().await;
-    connect(&client_p, &server_p).await?;
+    let (server, server_relay) = spawn_node().await;
+    let (client, client_relay) = spawn_node().await;
+    connect(&client, &server).await?;
 
     let echo_addr = spawn_udp_echo().await;
     server_relay
@@ -289,7 +275,7 @@ pub async fn udp_round_trip(request: &[u8]) -> Result<Vec<u8>> {
 
     let tunnel_addr = free_local_addr().await;
     client_relay
-        .open_udp_tunnel(tunnel_addr, server_p.swarm.did(), "echo".to_string())
+        .open_udp_tunnel(tunnel_addr, server.swarm.did(), "echo".to_string())
         .await?;
     tokio::time::sleep(Duration::from_millis(300)).await;
 

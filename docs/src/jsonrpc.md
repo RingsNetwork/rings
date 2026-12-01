@@ -337,17 +337,17 @@ One page of this node's peer measurements, in DID order.
 In addition to the 21 `rings_rpc::method::Method` endpoints above, both the native daemon's
 Bearer-authenticated internal HTTP JSON-RPC listener (`internal_api_port`, default `50000`) and
 embedded hosts using [`rings_node_request`](ffi.md) (C FFI) or `provider.request(method, params)`
-(Browser WASM) expose six built-in local methods handled by `Provider::request_internal` (never
+(Browser WASM) expose six built-in local methods handled by `Node::request_internal` (never
 exposed on the peer-facing external listener):
 
 | Method | Params | Result | Purpose |
 |---|---|---|---|
 | `takeE2eEvents` | `{}` | `{ events, dropped }` | Drain up to 4096 buffered E2E handshake and decrypted stream-frame events (`dropped` counts overflow) |
-| `dispatchDropCounters` | `{}` | drop counters by reason | Inspect `Backend` envelope drop counts per reason |
+| `dispatchDropCounters` | `{}` | drop counters by reason | Inspect `ApplicationRouter` drop counts per reason |
 | `signingHorizon` | `{}` | `{ expires_at_ms, horizon_ms, remaining_ms, signs_now }` | Inspect active delegation signing horizon (`25 s` before expiry) |
 | `renewDelegateeKey` | `{ delegatee_key }` | same as `signingHorizon` | Hot-swap a newly minted `DelegateeKey` in process without restarting |
 | `lookupRegistry` | `{ topic }` | `{ topic, network_id, now_ms, elements: [{ data_base64, heartbeat_at_ms }] }` | Read raw normalized registry elements with CRDT dots (used by `turn_services`, `onion_invokes`, etc.) |
 | `onionInvoke` | `{ shape, backend, constants_base64?, input_base64, eligible_dids?, eligible_stages?, timeout_ms? }` | `{ stage_did, stage_process_epoch, stage_delegatee_public_key, output_base64 }` | Evaluate a 1-stage Kleisli `invoke` loop over a guard-closed Sphinx circuit |
 
-Crates embedding `Provider` can also attach domain methods via `Provider::register_local_rpc_method`
+Crates embedding `Node` (or `Provider`) can also attach domain methods via `Node::register_local_rpc_method`
 (for example `lookupTurnServices` and `requestTurnTicket` installed by `rings-turn-service`).

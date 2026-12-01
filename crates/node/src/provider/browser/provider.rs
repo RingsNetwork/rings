@@ -277,7 +277,7 @@ impl Provider {
         mail_offer: Option<MailOffer>,
     ) -> NodeResult<Self> {
         let provider =
-            Self::new_provider_with_storage_and_mail_internal(config, stores, mail_offer).await?;
+            Self::from_node(Self::build_node_with_stores(config, stores, mail_offer).await?);
         if let Err(error) = provider
             .install_relay_onion_runtime()
             .and_then(|()| provider.set_backend())
@@ -516,8 +516,7 @@ impl Provider {
         future_to_promise(async move {
             let did = get_did(address.as_str(), addr_type.unwrap_or(AddressType::DEFAULT))?;
             let measurement = p.peer_measurement(did).await;
-            let measurement = crate::rpc_dto::optional_peer_measurement_info(measurement)
-                .map_err(JsError::from)?;
+            let measurement = crate::rpc_dto::optional_peer_measurement_info(measurement);
             let v = js_value::serialize(&measurement).map_err(JsError::from)?;
             Ok(v)
         })

@@ -168,7 +168,7 @@ pub fn example_message_request(destination_did: String) -> SendBackendMessageReq
 
 /// Exercise the example's E2E encryption model with session keys.
 ///
-/// This is the same ECIES stream model used by [`rings_node::processor::Processor`]:
+/// This is the same ECIES stream model used by [`rings_node::node::Node`]:
 /// the sender encrypts with its session public key to the recipient session public key, and the
 /// recipient decrypts with its session secret key.
 pub fn e2e_example_round_trip(
@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn test_e2e_example_round_trip_decrypts_direct_elgamal_stream() {
+    fn test_e2e_example_round_trip_decrypts_session_ecies_stream() {
         let sender = SecretKey::random();
         let recipient = SecretKey::random();
         let plaintext = b"native example encrypted e2e body";

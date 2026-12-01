@@ -32,7 +32,7 @@ Note: The reason for using a git path instead of a local path is that npm, after
 
 - **Constructors**:
   - `new Provider(network_id, ice_servers, stabilize_interval, account, account_type, signer)` — mints a session delegation via `async function signer(proof: string): Promise<Uint8Array>` (`eip191`, `secp256k1`, `bip137`, `ed25519`, `secp256r1`, `bls12-381`) and opens exclusive Web-Locked IndexedDB stores.
-  - `Provider.new_provider_with_config(config)` / `Provider.new_provider_with_storage(config, storage_name)` / `Provider.new_provider_with_serialized_config(config)` — build from a `ProcessorConfig` or YAML/JSON string.
+  - `Provider.new_provider_with_config(config)` / `Provider.new_provider_with_storage(config, storage_name)` / `Provider.new_provider_with_serialized_config(config)` — build from a `NodeConfig` (`ProcessorConfig`) or YAML/JSON string.
   - `Provider.new_https_exit_instance(network_id, ice_servers, stabilize_interval, account, account_type, signer, allowed_targets, denied_targets)` — create a browser node advertising an `https` onion exit (targets must satisfy browser egress rules).
   - `Provider.new_provider_with_mail(config, storage_name, new BrowserMailOptions(), on_mail)` — enable [DID mail reception](mail-gateway.md#receiving-in-a-browser).
 - **Lifecycle & locks**:
