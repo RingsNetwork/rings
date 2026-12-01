@@ -30,10 +30,10 @@ use crate::extension::protocols::e2e::E2eInbox;
 use crate::extension::protocols::e2e::E2eInterpret;
 use crate::extension::protocols::e2e::E2eProtocol;
 pub use crate::extension::protocols::e2e::TakeE2eEventsResponse;
-use crate::extension::Backend;
 use crate::extension::BackendObserver;
 use crate::extension::DispatchDropCounters;
 use crate::extension::DispatchDrops;
+use crate::extension::NamespaceRouter;
 use crate::mail::registration::MailOffer;
 use crate::measure::MeasureStorage;
 use crate::measure::PeriodicMeasure;
@@ -488,8 +488,8 @@ impl Provider {
         })
     }
 
-    /// The shared protocol registry. The [`Backend`] serving core's application inbox clones
-    /// this, so registration (via the provider) and dispatch see the same table.
+    /// The shared protocol registry. The direct namespace router clones this, so registration
+    /// (via the provider) and inbound dispatch see the same table.
     pub fn extensions(&self) -> crate::extension::ext::Extensions {
         self.extensions.clone()
     }
@@ -536,12 +536,12 @@ impl Provider {
             .map(crate::onion::OnionPipelineHandle::new)
     }
 
-    /// The drop counters the [`Backend`] serving this provider's application inbox records in.
+    /// The drop counters the namespace router records in.
     pub(crate) fn dispatch_drops(&self) -> Arc<DispatchDrops> {
         Arc::clone(&self.dispatch_drops)
     }
 
-    /// The application envelopes the [`Backend`] dropped instead of dispatching, by reason.
+    /// The application envelopes the namespace router dropped instead of dispatching, by reason.
     pub fn dispatch_drop_counters(&self) -> DispatchDropCounters {
         self.dispatch_drops.counters()
     }
@@ -890,22 +890,19 @@ impl Provider {
         Self::new_provider_with_storage_internal(config, stores).await
     }
 
-    /// Serve the swarm's application inbox with the extension [`Backend`] on a detached task,
-    /// so inbound [`AppMessage`](rings_core::message::AppMessage)s are routed to their
-    /// namespace's protocol.
+    /// Attach the direct per-namespace extension router onto the swarm's application outlet.
+    ///
     /// Call once, after registering every protocol whose messages may already be on their way
-    /// (relay mail included): from the claim on, a message of a namespace not yet registered
-    /// is dropped, counted. The inbox is claimed once, so a second call fails with
-    /// `ApplicationInboxClaimed`. Serving lasts until the node is closed ([`Provider::close`]):
-    /// the service is a node task (#1085). Use
-    /// [`application_service`](Provider::application_service) for one under a stop of the
-    /// caller's.
-    /// Spawn the application-inbox consumer over this provider's protocol registry.
+    /// (relay mail included): from attachment on, a message of a namespace not yet registered is
+    /// dropped, counted. The outlet is claimed once, so a second call fails with
+    /// `ApplicationInboxClaimed`. Routing lasts until the node is closed ([`Provider::close`]);
+    /// use [`application_service`](Provider::application_service) for one under a caller-owned
+    /// stop token.
     pub fn set_backend(&self) -> Result<()> {
         self.serve_application(None)
     }
 
-    /// Spawn the application-inbox consumer with an explicit [`BackendObserver`].
+    /// Attach the direct per-namespace extension router with an explicit [`BackendObserver`].
     pub fn set_backend_with_observer(&self, observer: Arc<dyn BackendObserver>) -> Result<()> {
         self.serve_application(Some(observer))
     }
@@ -916,7 +913,7 @@ impl Provider {
         observer: Option<Arc<dyn BackendObserver>>,
     ) -> Result<()> {
         let tasks = self.processor.tasks();
-        // Acquired before the inbox is claimed, so a missing runtime claims nothing.
+        // Acquired before the outlet is claimed, so a missing runtime claims nothing.
         let spawner = tasks.spawner().map_err(|_| {
             Error::ExtensionError("no runtime to serve the application inbox".to_owned())
         })?;
@@ -925,37 +922,34 @@ impl Provider {
         Ok(())
     }
 
-    /// Claim the swarm's application inbox now and return the future that serves it with the
-    /// extension [`Backend`] over this provider's protocol registry, handing peer facts and
-    /// inbound application messages to `observer`, until the swarm is gone or `stop` is requested.
-    ///
-    /// ```text
-    ///   application_service(o, s) = claim inbox  ;  pure (serve_o(inbox, s))
-    ///   serve_o                    = Backend::new(self).observed_by(o).serve
-    /// ```
-    ///
-    /// The claim is eager, so data that arrives before the caller spawns the future waits in
-    /// the inbox instead of being discarded unclaimed; the caller owns only the spawner and the
-    /// stop token. As with [`set_backend`](Provider::set_backend), register protocols first:
-    /// a message of a namespace not yet registered when it is read is dropped, counted. The
-    /// inbox is claimed once (see
-    /// [`Swarm::application_inbox`](rings_core::swarm::Swarm::application_inbox)), so a second
-    /// call fails.
+    /// Eagerly attach the direct per-namespace router over this provider's
+    /// [`Extensions`](crate::extension::ext::Extensions) registry onto the swarm's application
+    /// outlet, handing peer facts and inbound application messages to `observer`, and return the
+    /// lifecycle future that releases it once the swarm closes or `stop` is requested.
     pub fn application_service(
         &self,
         observer: Option<Arc<dyn BackendObserver>>,
         stop: StopToken,
     ) -> Result<impl Future<Output = ()> + 'static> {
-        let inbox = self
+        let router = Arc::new(NamespaceRouter::new(
+            self.extensions.core(),
+            self.dispatch_drops(),
+            observer,
+            stop.clone(),
+        ));
+        let guard = self
             .processor
             .swarm
-            .application_inbox()
+            .attach_application_router(router)
             .map_err(Error::InternalError)?;
-        let mut backend = Backend::new(Arc::new(self.clone()));
-        if let Some(observer) = observer {
-            backend = backend.observed_by(observer);
-        }
-        Ok(backend.serve(inbox, stop))
+        Ok(async move {
+            use futures::FutureExt;
+            futures::select_biased! {
+                () = stop.stopped().fuse() => {},
+                () = guard.outlet_closed().fuse() => {},
+            }
+            drop(guard);
+        })
     }
 
     /// Request local rpc interface

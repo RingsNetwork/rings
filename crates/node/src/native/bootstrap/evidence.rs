@@ -1,6 +1,6 @@
-//! What the swarm reports about the managed targets, as two records written by the
-//! [`Backend`] and read by the dial and the supervisor. A probe's lookup report needs no record:
-//! the probe awaits the handle `Swarm::lookup_successor` returns.
+//! What the swarm reports about the managed targets, as two records written via
+//! [`BackendObserver`] and read by the dial and the supervisor. A probe's lookup report needs no
+//! record: the probe awaits the handle `Swarm::lookup_successor` returns.
 //!
 //! ```text
 //!   BackendObserver::link_fact(Admitted(p)) ─▶ admissions: Admissions ─▶ dial waiting for p
@@ -12,9 +12,7 @@
 //!
 //! Each record is bounded: admissions by one waiter per peer in flight (one per dial), losses
 //! by the distinct peers that leave between two drains. Writers never block and never fail the
-//! [`Backend`]'s observer call: a poisoned record is logged at the observer boundary.
-//!
-//! [`Backend`]: crate::extension::Backend
+//! observer call: a poisoned record is logged at the observer boundary.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -183,10 +181,7 @@ impl PeerLosses {
 }
 
 /// What the swarm reports about the managed targets: the admissions the dial waits for and the
-/// retirements the supervisor reacts to. Installed on the [`Backend`] as its
-/// [`BackendObserver`].
-///
-/// [`Backend`]: crate::extension::Backend
+/// retirements the supervisor reacts to. Installed as the node's [`BackendObserver`].
 #[derive(Default)]
 pub(crate) struct ReachabilityEvidence {
     /// Rendezvous for dials waiting on peer admission facts.

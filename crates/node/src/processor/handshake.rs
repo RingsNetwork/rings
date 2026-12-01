@@ -211,8 +211,8 @@ impl Processor {
     /// unadmitted handshake to it, and before any offer if the endpoint answers as another
     /// node; then create, exchange and accept the offer. Returns the generation the offer
     /// reserved once the answer is accepted; admission of the resulting transport completes
-    /// asynchronously and reaches the [`Backend`](crate::extension::Backend) as an item of the
-    /// core's `ApplicationInbox`. The answer is pinned to that
+    /// asynchronously and is announced on the swarm's application outlet. The answer is pinned to
+    /// that
     /// generation, so it is never applied to a handshake the peer started meanwhile; a failure
     /// after the offer was created cancels the generation iff it is still pending.
     ///

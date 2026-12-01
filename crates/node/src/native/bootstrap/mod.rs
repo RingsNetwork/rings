@@ -18,7 +18,7 @@
 //!   runs at most one turn per target; exits on the run's stop token.
 //! - `evidence::ReachabilityEvidence` (crate-private) — what the swarm reports about the
 //!   targets: admissions the dial waits for and retirements the supervisor reads as losses;
-//!   written by the [`Backend`] through [`BackendObserver`], which the supervisor hands out as
+//!   written through [`BackendObserver`], which the supervisor hands out as
 //!   [`BootstrapSupervisor::observer`].
 //!
 //! ```text
@@ -42,7 +42,6 @@
 //! the core already reserved expires under the core's own pending timeout. Transient failures
 //! stay inside the loop; only configuration is validated up front and fails fast.
 //!
-//! [`Backend`]: crate::extension::Backend
 //! [`BackendObserver`]: crate::extension::BackendObserver
 
 use std::collections::BTreeMap;

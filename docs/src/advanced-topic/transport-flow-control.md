@@ -197,9 +197,9 @@ waiting) at its own pace, and no inbound lane ever waits for it to read:
   drop is told once while one waits, so a peer has at most four facts queued
   (`[MessageDropped] [PeerRetired] [PeerAdmitted] [MessageDropped]`).
 - Mail stored for this node in its relay inbox is offered only through a reservation of room
-  in the inbox, and retired from storage once the application has taken it from the inbox.
+  in the application inbox or target namespace queue, and retired from storage once dequeued.
   Taking ends core's custody: what the application does with the message afterwards is its
-  own (the node's `Backend`, below, may drop it beyond its namespace queues). Mail that finds
+  own. Mail that finds
   no room or no reader, or whose origin's quota is spent for now, stays stored for a later
   pass; an origin with a spent quota does not hold back the others. Crash-consistent at-least-once
   delivery across restarts is guaranteed by co-persisting the sequence window and receiver custody
@@ -208,10 +208,11 @@ waiting) at its own pace, and no inbound lane ever waits for it to read:
   released only after the application takes the message (leaving at most a single-record-write
   duplicate window deduplicated by `tx_id`, with zero silent mail loss).
 
-The node's `Backend` reads the inbox and dispatches each registered namespace (`AppMessage`) on its
-own queue, bounded by 256 messages and by 16 MiB of payload bytes (an empty queue admits any one
-message), in arrival order, so one slow protocol holds back neither another namespace nor the peer
-facts. A namespaced message that names no registered namespace, finds its queue full or its
+In `rings-node`, `Provider::set_backend` attaches a direct `ApplicationRouter` onto core's
+`ApplicationOutlet`, routing each registered namespace (`AppMessage`) directly into its own
+`SharedPeerFactQueue` (bounded by 256 messages and 16 MiB of payload bytes; an empty queue admits
+any one message) without an intermediate 64 MiB staging queue or pump task, so one slow protocol
+holds back neither another namespace nor peer facts. A namespaced message that names no registered namespace, finds its queue full or its
 namespace unserved is dropped, counted by reason
 (`Provider::dispatch_drop_counters`, [local RPC `dispatchDropCounters`](../jsonrpc.md#provider-local-rpc-methods)), and rate-limited at `warn` to power-of-two milestones (`debug` between milestones, `#1314`) so chatty peers never flood operator logs. Protocols are registered
 before the inbox is claimed: from the claim on, a message of a namespace not yet registered

@@ -13,10 +13,10 @@
 //!    destructible handle that owns the Rust provider resources behind a raw C pointer. Callers
 //!    never receive raw `Arc` ownership tokens.
 //!
-//! 2. **Application inbox for FFI**: the extension [`Backend`] consumes the swarm's application
-//!    inbox on the provider runtime; its observer retains E2E messages, bounded, for the
-//!    `takeE2eEvents` request, which also reports how many it dropped. The
-//!    `dispatchDropCounters` request reports the envelopes the backend dropped, by reason.
+//! 2. **Application routing for FFI**: [`Provider::set_backend`] attaches the direct namespace
+//!    router onto the swarm's application outlet; the built-in `"e2e"` extension retains E2E
+//!    messages, bounded, for the `takeE2eEvents` request, which also reports how many it dropped.
+//!    The `dispatchDropCounters` request reports the envelopes the router dropped, by reason.
 //!
 //! 3. **Functions for Provider Interaction**: The `rings_node_*` C ABI functions create providers,
 //!    start listeners, configure logging, and make internal requests. The prefix prevents symbol
@@ -33,8 +33,6 @@
 //! # Examples
 //!
 //! Please check python example at examples/ffi/rings.py
-//!
-//! [`Backend`]: crate::extension::Backend
 
 use std::ffi::c_char;
 use std::ffi::CStr;
@@ -146,11 +144,8 @@ impl ProviderHandle {
         }
     }
 
-    /// Serve the swarm's application inbox with the extension [`Backend`], retaining inbound E2E
-    /// events in the provider's bounded inbox as a node task on the provider runtime until the
-    /// provider is closed.
-    ///
-    /// [`Backend`]: crate::extension::Backend
+    /// Attach the direct extension namespace router onto the swarm's application outlet on the
+    /// provider runtime until the provider is closed.
     fn spawn_application(&self) -> Result<()> {
         let _entered = self.runtime.enter();
         self.provider.set_backend()
@@ -407,12 +402,8 @@ pub unsafe extern "C" fn rings_node_provider_destroy(provider_ptr: *mut Provider
 /// fails to open it, and creation returns NULL, instead of interleaving writes with it. The lock
 /// is per store: providers with distinct roots never conflict.
 ///
-/// Installs the extension [`Backend`] so inbound custom messages are decoded as
-/// namespaced envelopes and routed to the protocol registry. (The old per-variant C
-/// message callback is gone with `BackendMessage`; an FFI protocol-registration path
-/// would replace it.)
-///
-/// [`Backend`]: crate::extension::Backend
+/// Installs the direct extension namespace router so inbound application messages are routed to
+/// the protocol registry.
 ///
 /// # Safety
 ///
