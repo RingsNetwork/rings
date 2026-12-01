@@ -519,9 +519,14 @@ fn test_unified_storage_and_relay_subvariants_preserve_routing_laws() -> Result<
         destination: dest,
         data: Vec::new(),
     }));
-    let offer = Message::EntrySync(EntrySync::OfferRelayDigests {
-        carriers: Vec::new(),
-    });
+    let offer = Message::EntrySync(EntrySync::ReconcileSketch(EntryReconcileSketch {
+        scope: ReconcileScope::RelayChain,
+        fingerprint: crate::algebra::SetFingerprint::default(),
+        payload: ReconcilePayload::Symbols {
+            start_index: 0,
+            symbols: Vec::new(),
+        },
+    }));
     assert!(push.kind().requires_storage_route());
     assert_eq!(push.storage_sync_destination(), Some(dest));
     assert!(offer.kind().requires_storage_route());

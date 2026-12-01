@@ -51,6 +51,7 @@ pub mod types;
 /// Chord-style virtual positions for storage ownership.
 pub mod virtual_node;
 
+pub(crate) use chord::build_initial_reconcile_sketch;
 pub use chord::ChargedRegister;
 pub use chord::ChargedRemove;
 pub use chord::EntryStorage;
@@ -101,6 +102,8 @@ pub(crate) use storage::StorageSyncDeliveryCursor;
 pub use storage::StorageSyncDestination;
 pub use storage::StorageSyncPurpose;
 pub use storage::StorageSyncRoute;
+#[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+pub(crate) use storage::StorageSyncTarget;
 pub use types::Chord;
 pub use types::ChordStorageCache;
 pub use types::ChordStorageRepair;

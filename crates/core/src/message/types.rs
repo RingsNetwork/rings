@@ -15,12 +15,23 @@ use crate::error::Error;
 use crate::error::Result;
 
 mod connect;
+/// Rateless IBLT anti-entropy reconciliation payloads (#1381).
+mod reconcile;
 mod storage;
 
 pub use connect::ConnectNode;
 pub use connect::ConnectStep;
 pub use connect::ContinuationStep;
 pub use connect::DhtProtocolMode;
+pub use reconcile::EntryReconcileRequest;
+pub use reconcile::EntryReconcileSketch;
+pub use reconcile::ReconcileContinuation;
+pub use reconcile::ReconcilePayload;
+pub use reconcile::ReconcileScope;
+pub use reconcile::INITIAL_RECONCILE_SYMBOLS;
+pub use reconcile::MAX_RECONCILE_FALLBACK_ITEMS;
+pub use reconcile::MAX_RECONCILE_WANTED_KEYS;
+pub use reconcile::MAX_RECONCILE_WINDOW_SYMBOLS;
 pub use storage::EntryMutate;
 pub use storage::EntryMutateReport;
 pub use storage::EntryQuery;
@@ -31,7 +42,6 @@ pub use storage::EntrySyncPush;
 pub use storage::EntrySyncReport;
 pub use storage::FoundEntry;
 pub use storage::OperationDigest;
-pub use storage::RelayCarrierDigest;
 pub use storage::RelayCustodyRoute;
 pub use storage::StoreOutcome;
 
