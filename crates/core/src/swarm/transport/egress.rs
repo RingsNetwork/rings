@@ -108,13 +108,6 @@ pub(crate) struct Application;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Protocol;
 
-/// A liveness probe's answer: a protocol send that holds its next hop's answer slot instead of
-/// shared capacity when it goes straight to the prober it answers (`outbound::sender_bounded`);
-/// an answer relayed through a neighbour is an ordinary protocol send, so other origins'
-/// probes routed through that neighbour cannot occupy its slot.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ProbeAnswer;
-
 impl Discipline for Application {
     fn admission(_next_hop: Did, _payload: &MessagePayload) -> QueueAdmission {
         QueueAdmission::Waiting
@@ -124,16 +117,6 @@ impl Discipline for Application {
 impl Discipline for Protocol {
     fn admission(_next_hop: Did, _payload: &MessagePayload) -> QueueAdmission {
         QueueAdmission::Immediate
-    }
-}
-
-impl Discipline for ProbeAnswer {
-    fn admission(next_hop: Did, payload: &MessagePayload) -> QueueAdmission {
-        if payload.transaction.destination == next_hop {
-            QueueAdmission::Bounded(SenderBound::Answer)
-        } else {
-            QueueAdmission::Immediate
-        }
     }
 }
 
@@ -162,11 +145,6 @@ impl<'transport, D: Discipline> Egress<'transport, D> {
 impl SwarmTransport {
     /// The protocol-context sender over this transport.
     pub(crate) fn protocol_egress(&self) -> Egress<'_, Protocol> {
-        Egress::over(self)
-    }
-
-    /// The sender of liveness-probe answers.
-    pub(crate) fn probe_answer_egress(&self) -> Egress<'_, ProbeAnswer> {
         Egress::over(self)
     }
 
@@ -246,21 +224,22 @@ impl<D: Discipline> Egress<'_, D> {
 }
 
 impl Egress<'_, Protocol> {
-    /// Queue an issued liveness probe toward its peer and return, as every protocol send does.
+    /// Queue an issued `LinkControl::Ping` liveness probe toward its peer and return, as every
+    /// protocol send does (#1370).
     ///
     /// The probe takes no shared outbound capacity (see `outbound::sender_bounded`), and its
     /// transfer waits for credit as long as the probe's answer deadline, no shorter. Only a
     /// failure before the queue, no ready connection, is returned. Only a protocol sender
     /// sends probes.
     pub(crate) async fn send_probe(&self, probe: IssuedProbe) -> Result<()> {
-        let (attempt, payload, deadline) = probe.into_send();
+        let (attempt, nonce, deadline) = probe.into_send();
         self.transport
-            .send_payload_enqueued(
-                attempt.peer,
-                payload,
-                QueueAdmission::Bounded(SenderBound::Probe {
+            .send_liveness_control_enqueued(
+                attempt,
+                crate::message::LinkControl::Ping(nonce),
+                SenderBound::Probe {
                     generation: attempt.generation,
-                }),
+                },
                 Some(deadline),
             )
             .await

@@ -15,10 +15,6 @@ use rings_core::dht::DEFAULT_FINGER_TABLE_SIZE;
 use rings_core::inspect::DHTInspect;
 use rings_core::lifecycle::StopSource;
 use rings_core::lifecycle::StopToken;
-use rings_core::measure::EvidenceCounters;
-use rings_core::measure::EvidenceDigest;
-use rings_core::measure::EvidenceError;
-use rings_core::measure::EvidencePage;
 use rings_core::measure::MeasureImpl;
 use rings_core::measure::PeerMeasurement;
 use rings_core::measure::PeerMeasurementPage;
@@ -168,7 +164,7 @@ pub struct Processor {
     stabilize_interval: Duration,
     /// Online-node presence registration definition for this processor.
     online_node_registration: OnlineNodeRegistration,
-    /// Optional periodic peer measurement and provisional-evidence tracker.
+    /// Optional periodic peer measurement tracker.
     measure: Option<Arc<PeriodicMeasure>>,
     /// The release witnesses of the file stores this processor is built over (#1085).
     stores_released: StoresReleased,
@@ -986,29 +982,6 @@ impl Processor {
         limit: NonZeroUsize,
     ) -> PeerMeasurementPage {
         self.swarm.peer_measurements_page(after, limit).await
-    }
-
-    /// Return one bounded page of locally collected provisional receipts.
-    pub async fn provisional_evidence_page(
-        &self,
-        after: Option<EvidenceDigest>,
-        limit: NonZeroUsize,
-    ) -> std::result::Result<EvidencePage<Did>, EvidenceError> {
-        let Some(measure) = &self.measure else {
-            return Err(EvidenceError::StorageUnavailable);
-        };
-        rings_core::measure::Measure::provisional_evidence_page(measure.as_ref(), after, limit)
-            .await
-    }
-
-    /// Return aggregate receipt admission and eviction counters without account labels.
-    pub async fn provisional_evidence_counters(&self) -> EvidenceCounters {
-        match &self.measure {
-            Some(measure) => {
-                rings_core::measure::Measure::provisional_evidence_counters(measure.as_ref()).await
-            }
-            None => EvidenceCounters::default(),
-        }
     }
 
     /// Return aggregate final-destination origin-quota drops by lane and reason.

@@ -38,7 +38,6 @@ mod relay_holder;
 pub(crate) mod relay_repair;
 /// Chain replication of relay holds: each member forwarding a hold to its next member.
 pub(crate) mod relay_replica;
-mod service_receipt;
 /// Operator and handler for DHT stabilization
 pub mod stabilization;
 /// Operator and Handler for Storage

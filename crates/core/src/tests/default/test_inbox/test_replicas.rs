@@ -19,7 +19,6 @@ use crate::ecc::SecretKey;
 use crate::error::Result;
 use crate::lifecycle::StopSource;
 use crate::message::Message;
-use crate::message::ProbeRequest;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::transport::ProbeScope;
 use crate::swarm::transport::ProbeWork;
@@ -336,9 +335,9 @@ async fn test_a_chain_neighbours_loss_runs_the_chain_exchange_at_once() -> Resul
 }
 
 /// Suspect node1's next chain neighbour `peer` on a probe issued the chain timeout ago, and
-/// return the probe's challenge.
-async fn suspect_by_a_late_probe(node1: &Node, peer: Did) -> Result<ProbeRequest> {
-    let request = node1.swarm.transport.force_peer_liveness_probe_issued_at(
+/// return the probe's nonce.
+async fn suspect_by_a_late_probe(node1: &Node, peer: Did) -> Result<u64> {
+    let nonce = node1.swarm.transport.force_peer_liveness_probe_issued_at(
         peer,
         get_epoch_ms_i64() - CHAIN_NEIGHBOUR_SUSPICION_MS - 1,
     )?;
@@ -347,12 +346,12 @@ async fn suspect_by_a_late_probe(node1: &Node, peer: Did) -> Result<ProbeRequest
         .stabilizer()
         .probe_relay_chain_neighbours()
         .await?;
-    Ok(request)
+    Ok(nonce)
 }
 
-/// Answer `peer`'s outstanding probe of `request` at node1.
-fn answer(node1: &Node, peer: Did, request: ProbeRequest) -> Result<()> {
-    assert!(node1.swarm.transport.answer_liveness_probe(peer, request)?);
+/// Answer `peer`'s outstanding probe of `nonce` at node1.
+fn answer(node1: &Node, peer: Did, nonce: u64) -> Result<()> {
+    assert!(node1.swarm.transport.answer_liveness_probe(peer, nonce)?);
     Ok(())
 }
 

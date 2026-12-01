@@ -38,7 +38,6 @@ use crate::consts::TRANSACTION_REPLAY_STORAGE_CAPACITY;
 use crate::error::Error;
 use crate::error::Result as NodeResult;
 use crate::mail::registration::MailOffer;
-use crate::measure::EvidenceStorage;
 use crate::measure::MeasureStorage;
 use crate::onion::https::OnionHttpsClient;
 use crate::onion::https_onion_exit_services;
@@ -143,7 +142,7 @@ fn wrapped_signer(signer: js_sys::Function) -> AsyncSigner {
 /// beyond it is refused, never evicting held mail (the budget law of a retained store).
 const RELAY_STORAGE_ROWS: u32 = 1024;
 
-/// Acquire the exclusive Web Lock `rings-node/<storage_name>` (#1055) and open the seven
+/// Acquire the exclusive Web Lock `rings-node/<storage_name>` (#1055) and open the six
 /// IndexedDB stores of `storage_name` under it.
 ///
 /// Law: if another tab or node in this origin holds `rings-node/<storage_name>`, this fails
@@ -160,8 +159,6 @@ const RELAY_STORAGE_ROWS: u32 = 1024;
 ///   error so tombstoned data can never resurrect across reloads.
 /// - **Peer measurement store** (`Disposable`, 50,000 rows, [`DEFAULT_STORAGE_CAPACITY`]): falls
 ///   back to in-memory storage.
-/// - **Provisional evidence store** (`Disposable`, 2 rows, [`DEFAULT_STORAGE_CAPACITY`]): required;
-///   fails closed on open error.
 /// - **Onion entry-guard store** (`DurableCache`, 1,024 rows,
 ///   [`ONION_ENTRY_GUARD_STORAGE_CAPACITY`], #911): retires undecodable guards; fails closed on
 ///   open error so entry-guard pinning survives browser restarts.
@@ -215,17 +212,6 @@ pub(super) async fn open_browser_provider_stores(
     )
     .await
     .map(|storage| Box::new(storage) as MeasureStorage);
-    let evidence_storage = Some(
-        lock::LockedBrowserStorage::open_with_byte_cap(
-            1024,
-            DEFAULT_STORAGE_CAPACITY,
-            &format!("{storage_name}/provisional-evidence"),
-            RecordAuthority::Disposable,
-            &storage_lock,
-        )
-        .await
-        .map(|storage| Box::new(storage) as EvidenceStorage)?,
-    );
     let onion_entry_guard_storage = Some(
         lock::LockedBrowserStorage::open_with_byte_cap(
             1024,
@@ -260,7 +246,6 @@ pub(super) async fn open_browser_provider_stores(
             relay: relay_storage,
             removals: removal_storage,
             measure: measure_storage,
-            evidence: evidence_storage,
             guards: onion_entry_guard_storage,
             replay: Some(replay_storage),
             released: StoresReleased::of([released]),

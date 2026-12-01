@@ -670,8 +670,9 @@ impl<'a> WirePayload<'a> {
     }
 }
 
-/// What the two ends of one link tell each other about delegation references. See the module
-/// documentation for why these are unsigned.
+/// Unsigned link-local control signals exchanged over an authenticated transport edge:
+/// delegation reference leases (`Known` / `Unknown`) and neighbor liveness challenges
+/// (`Ping` / `Pong`, #1370).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) enum LinkControl {
     /// "A frame of yours carried this session inline and it verified: you may reference it for
@@ -687,13 +688,30 @@ pub(crate) enum LinkControl {
     /// "A frame of yours referenced this digest and I do not hold it: the frame was dropped;
     /// send the session inline."
     Unknown(DelegationDigest),
+    /// Unsigned link-local liveness challenge (`nonce`) carried on `ChannelLane::PRIORITY`.
+    Ping(u64),
+    /// Unsigned link-local liveness answer echoing `Ping(nonce)` on `ChannelLane::PRIORITY`.
+    Pong(u64),
 }
 
 impl LinkControl {
-    /// The session this frame is about.
-    pub(crate) const fn digest(&self) -> DelegationDigest {
+    /// The session this frame is about, if it is a delegation lease control frame.
+    pub(crate) const fn session_digest(&self) -> Option<DelegationDigest> {
         match self {
-            Self::Known { digest, .. } | Self::Unknown(digest) => *digest,
+            Self::Known { digest, .. } | Self::Unknown(digest) => Some(*digest),
+            Self::Ping(_) | Self::Pong(_) => None,
+        }
+    }
+
+    /// Deterministic transfer correlation identity shared by a liveness `Ping(nonce)` and its
+    /// echoing `Pong(nonce)` (`None` for delegation-lease `Known`/`Unknown` frames), tagged in
+    /// the upper 64 bits (`1 << 64`) to avoid RFC 4122 v4 UUID collisions.
+    pub(crate) const fn liveness_correlation_id(&self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Ping(nonce) | Self::Pong(nonce) => {
+                Some(uuid::Uuid::from_u128((1_u128 << 64) | (*nonce as u128)))
+            }
+            Self::Known { .. } | Self::Unknown(_) => None,
         }
     }
 

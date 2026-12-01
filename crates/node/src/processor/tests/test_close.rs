@@ -17,7 +17,6 @@ use super::common::*;
 use super::*;
 use crate::extension::ext::LinkFact;
 use crate::extension::BackendObserver;
-use crate::measure::EvidenceCollectorIdentity;
 use crate::native::stores::NodeStores;
 use crate::tests::activity::record_activity;
 use crate::tests::test_processor_builder;
@@ -33,19 +32,15 @@ impl BackendObserver for LinkActivity {
     }
 }
 
-/// A processor over the native stores under `root`, its measurement over the two measure
-/// stores, carrying the stores' release witnesses.
+/// A processor over the native stores under `root`, carrying the stores' release witnesses.
 async fn node_under(root: &Path) -> Arc<Processor> {
     let stores = NodeStores::open_under(root)
         .await
         .expect("the stores under the root open");
     let config = test_processor_config(&SecretKey::random(), 0);
-    let collector =
-        EvidenceCollectorIdentity::new(config.network_id(), config.delegatee_key().delegator_did());
-    let measure =
-        PeriodicMeasure::new_with_evidence_storage(stores.measure, stores.evidence, collector)
-            .await
-            .expect("the measurement opens over its stores");
+    let measure = PeriodicMeasure::new(stores.measure)
+        .await
+        .expect("the measurement opens over its store");
     let processor = test_processor_builder(&config)
         .storage(stores.data)
         .relay_storage(stores.relay)
@@ -143,7 +138,7 @@ async fn test_a_shared_provider_releases_its_stores_when_its_last_clone_drops() 
         panic!("a held clone shares the node");
     };
 
-    assert_eq!(released.len(), 7, "every store of the node is witnessed");
+    assert_eq!(released.len(), 6, "every store of the node is witnessed");
     assert!(matches!(
         p1.swarm
             .create_offer(SecretKey::random().address().into())

@@ -191,21 +191,10 @@ impl LogicalInbound {
             _ => None,
         };
 
-        macro_rules! dispatch_message_body {
-            (ProbeOffer, $msg:expr) => {
-                self.message_handler.handle(&context, $msg.as_ref()).await
-            };
-            (ProbeAcknowledgement, $msg:expr) => {
-                self.message_handler.handle(&context, $msg.as_ref()).await
-            };
-            ($variant:ident, $msg:expr) => {
-                self.message_handler.handle(&context, $msg).await
-            };
-        }
         macro_rules! dispatch_message {
             ($( $(#[$docs:meta])* $index:literal => $variant:ident($body:ty): $class:ident, $storage_route:ident ),+ $(,)?) => {
                 match message {
-                    $(Message::$variant(ref msg) => dispatch_message_body!($variant, msg)),+
+                    $(Message::$variant(ref msg) => self.message_handler.handle(&context, msg).await),+
                 }
             };
         }

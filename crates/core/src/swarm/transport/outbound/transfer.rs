@@ -20,6 +20,7 @@ use crate::chunk::Chunk;
 use crate::dht::Did;
 use crate::error::Result;
 use crate::lifecycle::StopToken;
+use crate::message::LinkControl;
 use crate::message::MessagePayload;
 
 /// Oneshot sender delivering the terminal outcome of an outbound transfer.
@@ -38,6 +39,8 @@ pub(super) enum OutboundFrame {
     Payload(Box<MessagePayload>),
     /// An unsigned sub-signature link fragment of an already-signed payload.
     Fragment(Chunk),
+    /// An unsigned link-control liveness frame (`Ping` / `Pong`, #1370).
+    Control(LinkControl),
 }
 
 /// Payload producer backing an [`OutboundTransfer`].
@@ -46,6 +49,8 @@ enum FrameSource {
     Whole(Option<Box<MessagePayload>>),
     /// A multi-chunk payload streamed one link fragment at a time.
     Chunked(ChunkedFrameSource),
+    /// A single unsigned link-control frame (`Ping` / `Pong`).
+    Control(Option<LinkControl>),
 }
 
 /// Chunked payload source holding the fragment iterator and completion flag.
@@ -73,6 +78,7 @@ impl FrameSource {
         let more = match self {
             Self::Whole(frame) => frame.is_some(),
             Self::Chunked(source) => !source.emitted_last,
+            Self::Control(frame) => frame.is_some(),
         };
         if more {
             FrameRemainder::More
@@ -102,6 +108,9 @@ impl FrameSource {
                 };
                 Some((OutboundFrame::Fragment(chunk), context))
             }
+            Self::Control(frame) => frame
+                .take()
+                .map(|control| (OutboundFrame::Control(control), "liveness_control")),
         }
     }
 }
@@ -270,6 +279,24 @@ impl OutboundTransfer {
         )
     }
 
+    /// An unsigned link-control liveness transfer (`Ping` / `Pong`, #1370).
+    pub(in crate::swarm::transport) fn control(
+        route: OutboundTransferRoute,
+        control: LinkControl,
+        completion: OutboundCompletion,
+        stop: StopToken,
+        detached_admission: Option<DetachedAdmission>,
+    ) -> (Self, oneshot::Receiver<Result<SendCompletionOutcome>>) {
+        Self::new(
+            route,
+            FrameSource::Control(Some(control)),
+            0,
+            completion,
+            stop,
+            detached_admission,
+        )
+    }
+
     /// Construct an outbound transfer and its completion receiver from a route and frame source.
     fn new(
         route: OutboundTransferRoute,
@@ -309,6 +336,11 @@ impl OutboundTransfer {
     /// Useful bytes in the original logical payload, independent of framing.
     pub(super) const fn useful_bytes(&self) -> u64 {
         self.useful_bytes
+    }
+
+    /// Whether completion of this transfer records a logical payload send measurement.
+    pub(super) const fn records_sent_measurement(&self) -> bool {
+        !matches!(self.source, FrameSource::Control(_))
     }
 
     /// Produce the next outbound frame and its logging context label.

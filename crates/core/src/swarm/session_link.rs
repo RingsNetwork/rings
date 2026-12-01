@@ -427,7 +427,10 @@ impl DelegationLessee {
         if !self.is_current(generation) {
             return;
         }
-        let Some(entry) = self.sent.get_mut(control.digest()) else {
+        let Some(digest) = control.session_digest() else {
+            return;
+        };
+        let Some(entry) = self.sent.get_mut(digest) else {
             return;
         };
         entry.annotation = match *control {
@@ -440,6 +443,7 @@ impl DelegationLessee {
                 )
             }
             LinkControl::Unknown(_) => None,
+            LinkControl::Ping(_) | LinkControl::Pong(_) => return,
         };
     }
 }

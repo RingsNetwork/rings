@@ -1,11 +1,9 @@
-//! A probe pass runs alone, a probe rides only its own generation's connection, and only a
-//! direct answer takes its next hop's answer slot.
+//! A probe pass runs alone, and both `Ping` probes and `Pong` answers ride only their own
+//! generation's connection.
 
-use super::super::super::egress::Discipline;
-use super::super::super::egress::ProbeAnswer;
 use super::super::super::egress::QueueAdmission;
 use super::super::super::outbound::SenderBound;
-use crate::ecc::SecretKey;
+use super::super::super::PendingConnectionAttempt;
 use crate::error::Result;
 use crate::swarm::transport::tests::test_lifecycle::transport_with_routable_peer;
 use crate::swarm::transport::ProbeScope;
@@ -69,30 +67,23 @@ async fn test_a_probe_rides_only_its_own_generation() -> Result<()> {
     Ok(())
 }
 
-/// The answer slot: only an answer that goes straight to the prober it answers holds its next
-/// hop's slot; an answer relayed through that neighbour for another origin is an ordinary
-/// protocol send, so a flood of relayed probes cannot occupy the neighbour's slot.
+/// Link-local `LinkControl::Pong` answers also verify `attempt` generation before queueing, so an
+/// inbound `Ping` received on a superseded attempt never emits a `Pong` on a newer connection.
 #[tokio::test]
-async fn test_only_a_direct_answer_takes_the_answer_slot() -> Result<()> {
-    let (transport, neighbour, _attempt) = transport_with_routable_peer().await?;
-    let origin = SecretKey::random().address().into();
-    let answer = |destination| {
-        MessagePayload::new_send(
-            Message::custom(b"probe-answer")?,
-            transport.message_signer(),
-            neighbour,
-            destination,
-        )
+async fn test_a_probe_pong_rides_only_its_own_generation() -> Result<()> {
+    let (transport, peer, attempt) = transport_with_routable_peer().await?;
+    let stale_attempt = PendingConnectionAttempt {
+        peer,
+        generation: attempt.generation.wrapping_sub(1),
     };
-    assert_eq!(
-        ProbeAnswer::admission(neighbour, &answer(neighbour)?),
-        QueueAdmission::Bounded(SenderBound::Answer),
-        "a direct answer holds the neighbour's slot"
-    );
-    assert_eq!(
-        ProbeAnswer::admission(neighbour, &answer(origin)?),
-        QueueAdmission::Immediate,
-        "a relayed answer takes shared capacity"
+    let refused = transport.send_probe_pong(stale_attempt, 0x1370).await;
+    assert!(
+        matches!(
+            refused,
+            Err(Error::ConnectionAttemptSuperseded { peer: refused_peer, generation })
+                if refused_peer == peer && generation == stale_attempt.generation
+        ),
+        "a Pong answer for a superseded generation is refused: {refused:?}"
     );
     Ok(())
 }

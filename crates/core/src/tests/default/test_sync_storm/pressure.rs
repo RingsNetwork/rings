@@ -179,15 +179,16 @@ fn mixed_pressure_sends<'a>(
         }
         .boxed_local(),
     );
-    for ordinal in 0..OUTBOUND_CONTROL_BURST + 3 {
+    for _ in 0..OUTBOUND_CONTROL_BURST + 3 {
         sends.push(
             async move {
                 nodes[sender]
                     .swarm
                     .send_direct_core_message_for_test(
-                        Message::ProbeRequest(test_probe_request(
-                            u8::try_from(ordinal).unwrap_or(u8::MAX),
-                        )),
+                        Message::FindSuccessorReport(FindSuccessorReport {
+                            did: peer,
+                            handler: FindSuccessorReportHandler::None,
+                        }),
                         peer,
                     )
                     .await

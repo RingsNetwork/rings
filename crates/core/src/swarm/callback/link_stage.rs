@@ -82,10 +82,38 @@ impl BoundCallback {
                 }
             };
         let frame = match frame {
-            LinkFrame::Control(control) => {
-                self.handle_link_control(peer, control);
-                return Ok(());
-            }
+            LinkFrame::Control(control) => match control {
+                LinkControl::Known { .. } | LinkControl::Unknown(_) => {
+                    self.handle_link_control(peer, control);
+                    return Ok(());
+                }
+                LinkControl::Ping(nonce) => {
+                    let lease = InboundFrameLease {
+                        bytes: msg,
+                        uncompressed_bytes,
+                        transport_credit,
+                        carrier,
+                        #[cfg(test)]
+                        in_flight,
+                    };
+                    return self
+                        .gate_liveness_control(peer, super::LivenessControl::Ping(nonce), lease)
+                        .await;
+                }
+                LinkControl::Pong(nonce) => {
+                    let lease = InboundFrameLease {
+                        bytes: msg,
+                        uncompressed_bytes,
+                        transport_credit,
+                        carrier,
+                        #[cfg(test)]
+                        in_flight,
+                    };
+                    return self
+                        .gate_liveness_control(peer, super::LivenessControl::Pong(nonce), lease)
+                        .await;
+                }
+            },
             LinkFrame::Fragment(chunk) => {
                 let lease = InboundFrameLease {
                     bytes: msg,

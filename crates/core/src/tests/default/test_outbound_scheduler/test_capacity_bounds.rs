@@ -10,7 +10,8 @@ use super::wait_until;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::test_probe_request;
+use crate::message::FindSuccessorReport;
+use crate::message::FindSuccessorReportHandler;
 use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::swarm::application::ApplicationData;
@@ -75,11 +76,14 @@ fn spawn_reserved_control_transfers(
     peer: Did,
     sends: &mut Vec<JoinHandle<Result<uuid::Uuid>>>,
 ) {
-    for index in 0..OUTBOUND_CONTROL_RESERVED_TRANSFERS {
+    for _ in 0..OUTBOUND_CONTROL_RESERVED_TRANSFERS {
         let swarm = node.swarm.clone();
         sends.push(tokio::spawn(async move {
             let payload = MessagePayload::new_send(
-                Message::ProbeRequest(test_probe_request(u8::try_from(index).unwrap_or(u8::MAX))),
+                Message::FindSuccessorReport(FindSuccessorReport {
+                    did: peer,
+                    handler: FindSuccessorReportHandler::None,
+                }),
                 swarm.transport.message_signer(),
                 peer,
                 peer,
@@ -104,7 +108,13 @@ async fn assert_control_capacity_is_bounded(node: &Node, peer: Did) -> Result<()
     .await?;
     let control_error = node
         .swarm
-        .send_direct_core_message_for_test(Message::ProbeRequest(test_probe_request(255)), peer)
+        .send_direct_core_message_for_test(
+            Message::FindSuccessorReport(FindSuccessorReport {
+                did: peer,
+                handler: FindSuccessorReportHandler::None,
+            }),
+            peer,
+        )
         .await
         .expect_err("control traffic must preserve the other data-class reserves");
     assert!(matches!(

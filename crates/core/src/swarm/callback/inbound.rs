@@ -159,6 +159,29 @@ enum InboundCompletion {
     },
 }
 
+/// Verified protocol message payload queued on an [`InboundLane`].
+struct InboundPayloadEvent {
+    /// Verified outer message payload.
+    payload: MessagePayload,
+    /// Pre-decoded inner protocol message.
+    message: crate::message::Message,
+    /// Whether final transaction admission was already committed before entering the lane.
+    admitted_final: bool,
+}
+
+/// Payload or liveness-control body executed by an [`InboundEvent`].
+enum InboundEventBody {
+    /// Verified protocol message payload.
+    Payload(Box<InboundPayloadEvent>),
+    /// Unsigned link-local `Ping` / `Pong` liveness control frame (#1370).
+    Liveness {
+        /// Bound connection generation that received the control frame.
+        attempt: crate::swarm::transport::PendingConnectionAttempt,
+        /// Liveness challenge or response nonce.
+        control: super::LivenessControl,
+    },
+}
+
 /// Sequenced inbound frame admitted to the actor and awaiting lane execution.
 struct InboundEvent {
     /// Monotonic ingress sequence number assigned by [`InboundSender`].
@@ -167,14 +190,10 @@ struct InboundEvent {
     peer: Option<Did>,
     /// Authentication status of `peer` at ingress.
     authentication: Authentication,
-    /// Verified outer message payload.
-    payload: MessagePayload,
-    /// Pre-decoded inner protocol message, if already decoded before queuing.
-    prepared_message: Option<crate::message::Message>,
     /// Logical scheduling lane that executes this event.
     lane: InboundLane,
-    /// Whether final transaction admission was already committed before entering the lane.
-    admitted_final: bool,
+    /// Payload or liveness-control body executed on `lane`.
+    body: InboundEventBody,
     /// Capacity permit held as an RAII drop guard until this event finishes executing.
     _permit: InboundCapacityPermit,
     /// Completion channel or logging target for the event's logical outcome.
@@ -367,14 +386,88 @@ impl InboundMailbox {
                 sequence,
                 peer,
                 authentication,
-                payload,
-                prepared_message: Some(message),
                 lane,
-                admitted_final,
+                body: InboundEventBody::Payload(Box::new(InboundPayloadEvent {
+                    payload,
+                    message,
+                    admitted_final,
+                })),
                 _permit: permit,
                 completion,
             })?;
         Ok(())
+    }
+
+    /// Admit an unsigned `LinkControl::Ping` / `Pong` liveness frame onto
+    /// [`InboundLane::DhtControl`] (#1370).
+    pub(super) async fn submit_liveness_control(
+        &self,
+        processor: &InboundProcessor,
+        attempt: crate::swarm::transport::PendingConnectionAttempt,
+        control: super::LivenessControl,
+        lease: InboundFrameLease,
+        provenance: FrameProvenance,
+    ) -> Result<()> {
+        self.ensure_actor_available()?;
+        let peer_did = attempt.peer();
+        let peer = Some(peer_did);
+        let authentication = processor.authentication_of(peer);
+        let InboundFrameLease {
+            bytes,
+            uncompressed_bytes,
+            transport_credit,
+            carrier,
+            #[cfg(test)]
+            in_flight,
+        } = lease;
+        if !processor.pending_connection_admits(peer).await? {
+            return Ok(());
+        }
+        let lane = InboundLane::DhtControl;
+        let charge = InboundCharge::Bytes(memory_reservation(uncompressed_bytes));
+        let permit = self.capacity.acquire((peer, lane, carrier), charge).await?;
+        drop((bytes, transport_credit));
+        #[cfg(test)]
+        drop(in_flight);
+        self.handoffs.bump();
+        if !processor.pending_connection_admits(peer).await? {
+            return Ok(());
+        }
+        match provenance {
+            FrameProvenance::Arrived => {
+                let (reply, completion) = oneshot::channel();
+                self.sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .submit_ready(|sequence| InboundEvent {
+                        sequence,
+                        peer,
+                        authentication,
+                        lane,
+                        body: InboundEventBody::Liveness { attempt, control },
+                        _permit: permit,
+                        completion: InboundCompletion::Await(reply),
+                    })?;
+                match completion.await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(Error::InboundMailboxClosed),
+                }
+            }
+            FrameProvenance::Released => self
+                .sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .submit_ready(|sequence| InboundEvent {
+                    sequence,
+                    peer,
+                    authentication,
+                    lane,
+                    body: InboundEventBody::Liveness { attempt, control },
+                    _permit: permit,
+                    completion: InboundCompletion::LogHeld { peer: peer_did },
+                }),
+        }
     }
 
     /// Admit one sub-signature [`crate::chunk::Chunk`] fragment, reassembling it inline before
@@ -466,10 +559,12 @@ impl InboundMailbox {
                         sequence,
                         peer,
                         authentication,
-                        payload: reassembled.payload,
-                        prepared_message: Some(reassembled.message),
                         lane: reassembled.lane,
-                        admitted_final: reassembled.admitted_final,
+                        body: InboundEventBody::Payload(Box::new(InboundPayloadEvent {
+                            payload: reassembled.payload,
+                            message: reassembled.message,
+                            admitted_final: reassembled.admitted_final,
+                        })),
                         _permit: permit,
                         completion: InboundCompletion::Await(reply),
                     })?;
@@ -488,10 +583,12 @@ impl InboundMailbox {
                         sequence,
                         peer,
                         authentication,
-                        payload: reassembled.payload,
-                        prepared_message: Some(reassembled.message),
                         lane: reassembled.lane,
-                        admitted_final: reassembled.admitted_final,
+                        body: InboundEventBody::Payload(Box::new(InboundPayloadEvent {
+                            payload: reassembled.payload,
+                            message: reassembled.message,
+                            admitted_final: reassembled.admitted_final,
+                        })),
                         _permit: permit,
                         completion: InboundCompletion::LogHeld { peer: log_peer },
                     })
@@ -948,7 +1045,7 @@ async fn process_event(
         return InboundTaskCompletion { lane, sequence };
     };
     match processor.pending_connection_admits(event.peer).await {
-        Ok(true) => processor.logical.tap_inbound(&event.payload),
+        Ok(true) => {}
         Ok(false) => {
             finish_completion(event.completion, Ok(()));
             return InboundTaskCompletion { lane, sequence };
@@ -959,39 +1056,52 @@ async fn process_event(
         }
     }
 
-    processor.logical.pass_tapped_lane(lane).await;
-    let arrival = Arrival {
-        peer: event.peer,
-        authentication: event.authentication,
-    };
-    let message = match event.prepared_message {
-        Some(message) => message,
-        None => match event.payload.transaction.data() {
-            Ok(message) => message,
-            Err(error) => {
-                finish_completion(event.completion, Err(error));
-                return InboundTaskCompletion { lane, sequence };
+    match event.body {
+        InboundEventBody::Payload(payload_event) => {
+            let InboundPayloadEvent {
+                payload,
+                message,
+                admitted_final,
+            } = *payload_event;
+            processor.logical.tap_inbound(&payload);
+            processor.logical.pass_tapped_lane(lane).await;
+            let arrival = Arrival {
+                peer: event.peer,
+                authentication: event.authentication,
+            };
+            if !admitted_final {
+                if let Err(error) = processor
+                    .admit_final_transaction(&payload, &message, lane, arrival)
+                    .await
+                {
+                    finish_completion(event.completion, Err(error));
+                    return InboundTaskCompletion { lane, sequence };
+                }
             }
-        },
-    };
-    if !event.admitted_final {
-        if let Err(error) = processor
-            .admit_final_transaction(&event.payload, &message, lane, arrival)
-            .await
-        {
-            finish_completion(event.completion, Err(error));
-            return InboundTaskCompletion { lane, sequence };
+            let introducer = arrival.introducer(processor.logical.transport.dht.edges());
+            let result =
+                process_logical_message(&processor.logical, &payload, introducer, Some(message))
+                    .await;
+            finish_completion(event.completion, result);
+        }
+        InboundEventBody::Liveness { attempt, control } => {
+            processor.logical.pass_tapped_lane(lane).await;
+            let transport = &processor.logical.transport;
+            let result = match control {
+                super::LivenessControl::Ping(nonce) => {
+                    match transport.send_probe_pong(attempt, nonce).await {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.is_transient_routing_refusal() => Ok(()),
+                        Err(error) => Err(error),
+                    }
+                }
+                super::LivenessControl::Pong(nonce) => transport
+                    .answer_liveness_probe_attempt_at(attempt, nonce, transport.now_ms_i64())
+                    .map(drop),
+            };
+            finish_completion(event.completion, result);
         }
     }
-    let introducer = arrival.introducer(processor.logical.transport.dht.edges());
-    let result = process_logical_message(
-        &processor.logical,
-        &event.payload,
-        introducer,
-        Some(message),
-    )
-    .await;
-    finish_completion(event.completion, result);
     InboundTaskCompletion { lane, sequence }
 }
 

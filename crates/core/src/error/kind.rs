@@ -148,14 +148,6 @@ pub enum Error {
     #[error(transparent)]
     OriginQuota(#[from] crate::message::OriginQuotaError),
 
-    /// A provisional service receipt or probe transcript is invalid.
-    #[error(transparent)]
-    ServiceReceipt(#[from] crate::message::ServiceReceiptError),
-
-    /// Bounded provisional-evidence state rejected a transition.
-    #[error(transparent)]
-    ProvisionalEvidence(#[from] rings_measure::EvidenceError),
-
     /// The bytes are no Rings frame: they open with no frame header, or with the header of this
     /// wire version and a kind it does not know.
     #[error("Bytes carry no rings frame header")]
@@ -846,10 +838,6 @@ pub enum Error {
     /// Message invalid: {0}
     #[error("Message invalid: {0}")]
     InvalidMessage(String),
-
-    /// An inbound probe transcript message arrived via relay or a non-origin hop.
-    #[error("probe transcript messages must be delivered directly without relaying")]
-    NonDirectProbeTranscript,
 
     /// Message encryption failed
     #[error("Message encryption failed")]

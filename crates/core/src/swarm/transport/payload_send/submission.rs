@@ -81,17 +81,19 @@ impl SubmittedTransfer {
             Ok(SendCompletionOutcome::Succeeded) => ObservationOutcome::Succeeded,
             Ok(SendCompletionOutcome::Cancelled) | Err(_) => ObservationOutcome::Failed,
         };
-        let activity = if log.origin == local {
-            MessageActivity::Sent
-        } else {
-            MessageActivity::Forwarded
-        };
-        observer.observe_message(MessageObservation {
-            activity,
-            category: log.category,
-            message_class: log.message_kind,
-            outcome: observation_outcome,
-        });
+        if log.observes_message {
+            let activity = if log.origin == local {
+                MessageActivity::Sent
+            } else {
+                MessageActivity::Forwarded
+            };
+            observer.observe_message(MessageObservation {
+                activity,
+                category: log.category,
+                message_class: log.message_kind,
+                outcome: observation_outcome,
+            });
+        }
         if let Some(correlation) = successor_lookup {
             if matches!(observation_outcome, ObservationOutcome::Failed) {
                 observer.lookup_finished(LookupKind::Successor, correlation, LookupOutcome::Failed);

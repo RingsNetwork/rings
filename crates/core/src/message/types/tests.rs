@@ -6,24 +6,16 @@ use crate::delegation::DelegateeKey;
 use crate::dht::entry::EntryKind;
 use crate::dht::entry::EntryOperation;
 use crate::ecc::SecretKey;
-use crate::message::MessageSigner;
-use crate::message::ProbeCompletion;
-use crate::message::ProvisionalEpoch;
-use crate::message::ProvisionalServiceClaim;
-use crate::message::ProvisionalServiceReceipt;
-use crate::message::Transaction;
 
 pub(super) struct MessageFixture {
     did: Did,
     public_key: crate::ecc::PublicKey<33>,
     entry: Entry,
-    provider: DelegateeKey,
-    beneficiary: DelegateeKey,
 }
 
-/// The instant the fixture's sessions were delegated.
+/// The instant the fixture's session was delegated.
 const FIXTURE_DELEGATED_AT_MS: u128 = 1_700_000_000_000;
-/// The lifetime of the fixture's sessions.
+/// The lifetime of the fixture's session.
 const FIXTURE_SESSION_TTL_MS: u64 = 86_400_000;
 
 /// The fixture session of the account key `account` over the delegatee key `delegatee`, both
@@ -46,17 +38,11 @@ impl MessageFixture {
             "0000000000000000000000000000000000000000000000000000000000000001",
             "0000000000000000000000000000000000000000000000000000000000000002",
         )?;
-        let beneficiary = fixture_session(
-            "0000000000000000000000000000000000000000000000000000000000000003",
-            "0000000000000000000000000000000000000000000000000000000000000004",
-        )?;
         let did = provider.delegator_did();
         Ok(Self {
             did,
             public_key: provider.delegatee_public_key(),
             entry: Entry::new(did, Vec::new(), EntryKind::Data),
-            provider,
-            beneficiary,
         })
     }
 }
@@ -114,20 +100,6 @@ sample_message_body!(NotifyPredecessorSend, |fixture| NotifyPredecessorSend {
 sample_message_body!(Leave, |fixture| Leave {
     successor_list: vec![fixture.did],
 });
-sample_message_body!(ProbeRequest, |fixture| ProbeRequest {
-    epoch: ProvisionalEpoch { slot: 1 },
-    nonce: [u8::from(fixture.did != Did::from(0_u32)); 32],
-});
-impl SampleMessageBody for ProbeOffer {
-    fn sample(fixture: &MessageFixture) -> Result<Self> {
-        sample_probe_offer(fixture).map(|(offer, _)| offer)
-    }
-}
-impl SampleMessageBody for ProbeAcknowledgement {
-    fn sample(fixture: &MessageFixture) -> Result<Self> {
-        sample_probe_offer(fixture).map(|(_, receipt)| ProbeAcknowledgement { receipt })
-    }
-}
 sample_message_body!(SearchEntry, |fixture| SearchEntry {
     resource: fixture.did,
     placement: fixture.did,
@@ -235,62 +207,6 @@ sample_message_body!(RelayHolderFound, |fixture| RelayHolderFound {
     holder: Some(fixture.did),
     horizon: None,
 });
-
-fn sample_probe_offer(fixture: &MessageFixture) -> Result<(ProbeOffer, ProvisionalServiceReceipt)> {
-    let network_id = 1;
-    let tx_id = uuid::Uuid::nil();
-    let request_body = ProbeRequest {
-        epoch: ProvisionalEpoch { slot: 1 },
-        nonce: [7; 32],
-    };
-    let request = Transaction::new(
-        fixture.provider.delegator_did(),
-        tx_id,
-        0,
-        None,
-        Message::ProbeRequest(request_body),
-        MessageSigner::new(&fixture.beneficiary, network_id),
-    )?;
-    let request_digest = request.digest()?.into_bytes();
-    let completion = Transaction::new(
-        fixture.beneficiary.delegator_did(),
-        tx_id,
-        0,
-        None,
-        ProbeCompletion {
-            request_digest,
-            nonce: request_body.nonce,
-        },
-        MessageSigner::new(&fixture.provider, network_id),
-    )?;
-    let claim = ProvisionalServiceClaim::probe(
-        network_id,
-        fixture.provider.delegator_did(),
-        fixture.beneficiary.delegator_did(),
-        request_body.epoch,
-        request_body.nonce,
-        request_digest,
-        completion.digest()?.into_bytes(),
-    );
-    let provider_attestation =
-        claim.sign_provider(MessageSigner::new(&fixture.provider, network_id))?;
-    let beneficiary_attestation =
-        claim.sign_beneficiary(MessageSigner::new(&fixture.beneficiary, network_id))?;
-    let receipt = ProvisionalServiceReceipt::new(
-        claim.clone(),
-        provider_attestation.clone(),
-        beneficiary_attestation,
-    )?;
-    Ok((
-        ProbeOffer {
-            request,
-            completion,
-            claim,
-            provider_attestation,
-        },
-        receipt,
-    ))
-}
 
 fn random_did() -> Did {
     SecretKey::random().address().into()

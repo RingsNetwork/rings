@@ -211,12 +211,28 @@ pub(super) struct InboundFrameLease {
     in_flight: crate::swarm::transport::FrameInFlight,
 }
 
+/// Unsigned link-local liveness challenge or answer routed onto [`InboundLane::DhtControl`] (#1370).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum LivenessControl {
+    /// Liveness challenge echoed back by the receiver as `Pong(nonce)`.
+    Ping(u64),
+    /// Liveness answer clearing the matching outstanding probe on `attempt`.
+    Pong(u64),
+}
+
 /// Payload body retained by [`HeldInboundFrame`] while awaiting connection admission.
 enum HeldInboundBody {
     /// Whole verified protocol payload frame.
     Prepared(Box<PreparedInboundFrame>),
     /// Sub-signature fragment awaiting ordered reassembly upon admission.
     Fragment(Chunk),
+    /// Unsigned link-local `Ping` / `Pong` liveness control frame.
+    Liveness {
+        /// Bound connection generation that received the control frame.
+        attempt: PendingConnectionAttempt,
+        /// Liveness challenge or response nonce.
+        control: LivenessControl,
+    },
 }
 
 /// One frame waiting for admission, with everything its delivery needs.

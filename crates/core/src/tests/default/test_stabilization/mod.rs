@@ -1,10 +1,7 @@
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use rings_measure::EvidenceLimits;
-use rings_measure::ProvisionalEvidenceStore;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 use rings_transport::connections::dummy_controlled;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
@@ -26,21 +23,12 @@ use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
 use crate::measure::BehaviourJudgement;
-use crate::measure::EvidenceAdmissionReport;
-use crate::measure::EvidenceCounters;
-use crate::measure::EvidenceDigest;
-use crate::measure::EvidenceError;
-use crate::measure::EvidencePage;
 use crate::measure::Measure;
 use crate::measure::MeasureImpl;
 use crate::measure::MeasurementEvent;
 use crate::measure::PeerQuality;
 use crate::measure::PeerQualityThresholds;
-use crate::measure::ProvisionalEvidenceRecord;
-#[cfg(all(feature = "dummy", not(target_family = "wasm")))]
-use crate::message::ProvisionalServiceReceipt;
 use crate::storage::MemStorage;
-#[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 use crate::swarm::transport::PEER_LIVENESS_TIMEOUT_MS;
 use crate::swarm::SwarmBuilder;
@@ -66,50 +54,13 @@ mod test_credit_liveness;
 mod test_storage_handoff;
 mod test_storage_repair;
 
+#[derive(Default)]
 struct CountingMeasure {
     counters: Mutex<Vec<(Did, MeasurementEvent)>>,
-    evidence: Mutex<ProvisionalEvidenceStore<Did>>,
-}
-
-impl Default for CountingMeasure {
-    fn default() -> Self {
-        Self {
-            counters: Mutex::new(Vec::new()),
-            evidence: Mutex::new(ProvisionalEvidenceStore::new(EvidenceLimits::default())),
-        }
-    }
 }
 
 #[async_trait]
 impl Measure for CountingMeasure {
-    async fn admit_provisional_evidence(
-        &self,
-        record: ProvisionalEvidenceRecord<Did>,
-    ) -> std::result::Result<EvidenceAdmissionReport<Did>, EvidenceError> {
-        self.evidence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .admit(record)
-    }
-
-    async fn provisional_evidence_page(
-        &self,
-        after: Option<EvidenceDigest>,
-        limit: NonZeroUsize,
-    ) -> std::result::Result<EvidencePage<Did>, EvidenceError> {
-        Ok(self
-            .evidence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .page(after, limit))
-    }
-
-    async fn provisional_evidence_counters(&self) -> EvidenceCounters {
-        self.evidence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .counters()
-    }
     /// Apply one explicitly attributed observation in this test double.
     async fn record(
         &self,
@@ -441,7 +392,8 @@ async fn test_liveness_probe_backpressure_does_not_degrade_peer() -> Result<()> 
 
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 #[tokio::test]
-async fn test_liveness_probe_round_trip_admits_provider_evidence() -> Result<()> {
+async fn test_liveness_probe_round_trip_clears_outstanding_without_measurement_traffic(
+) -> Result<()> {
     let provider_measure = Arc::new(CountingMeasure::default());
     let measure_impl: MeasureImpl = provider_measure.clone();
     let beneficiary = prepare_node(SecretKey::random()).await;
@@ -451,6 +403,11 @@ async fn test_liveness_probe_round_trip_admits_provider_evidence() -> Result<()>
     wait_for_successor(&beneficiary, provider.did()).await?;
     wait_for_successor(&provider, beneficiary.did()).await?;
     wait_for_msgs([&beneficiary, &provider]).await;
+    let recv_before = provider_measure
+        .counters
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
     beneficiary
         .swarm
         .transport
@@ -463,22 +420,23 @@ async fn test_liveness_probe_round_trip_admits_provider_evidence() -> Result<()>
         .await?;
     wait_for_msgs([&beneficiary, &provider]).await;
 
-    let page = provider_measure
-        .provisional_evidence_page(None, NonZeroUsize::MIN)
-        .await?;
-    let receipt = page
-        .records()
-        .first()
-        .ok_or_else(|| Error::InvalidMessage("provider admitted no probe receipt".to_string()))?;
-    let decoded = ProvisionalServiceReceipt::from_canonical_bytes(receipt.canonical_receipt())?;
-    let counters = provider_measure.provisional_evidence_counters().await;
-
-    assert_eq!(page.records().len(), 1);
-    assert_eq!(decoded.claim.provider_account, provider.did());
-    assert_eq!(decoded.claim.beneficiary_account, beneficiary.did());
-    assert_eq!(counters.admitted(), 1);
-    assert_eq!(counters.duplicates(), 0);
-    assert_eq!(counters.conflicts(), 0);
+    assert_eq!(
+        beneficiary
+            .swarm
+            .transport
+            .peer_liveness_outstanding_since_for_test(provider.did())?,
+        None,
+        "LinkControl Ping/Pong round trip must clear the outstanding liveness probe"
+    );
+    let recv_after = provider_measure
+        .counters
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
+    assert_eq!(
+        recv_after, recv_before,
+        "LinkControl Ping/Pong frames must not record logical payload measurement events"
+    );
     Ok(())
 }
 
