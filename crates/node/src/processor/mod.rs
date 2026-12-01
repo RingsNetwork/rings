@@ -64,8 +64,6 @@ use crate::onion::OnionProcessEpochCell;
 use crate::onion::OnionRole;
 use crate::onion::OnionServiceName;
 use crate::online::OnlineNodeType;
-#[cfg(all(test, feature = "node"))]
-use crate::prelude::entry;
 use crate::prelude::DelegateeKey;
 use crate::registration::default_advertise_presence;
 use crate::registration::default_online_node_heartbeat_interval_secs;
