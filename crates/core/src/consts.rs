@@ -110,11 +110,14 @@ pub const ENTRY_CO_DOTS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN * MAX_CO_DOTS_PER_EL
 /// Maximum number of secondary per-actor reset floors a data carrier may carry alongside
 /// `register`.
 pub const ENTRY_CO_REGISTERS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN;
-/// Maximum HLC logical counter admitted on peer-supplied [`crate::dht::entry::EntryVersion`]s and
-/// [`crate::dht::entry::SignedDataMutation`] claims (`2^31 - 1`), leaving over `2.14e9` local HLC
-/// ascent steps below the reserved wire sentinel counters (`u32::MAX - 2 ..= u32::MAX`) so no peer
-/// can exhaust a node's per-millisecond stamp counter.
-pub const MAX_ADMITTED_HLC_COUNTER: u32 = u32::MAX / 2;
+/// Ceiling applied to foreign-actor HLC counters observed from cache, replicated storage, or
+/// inbound operations during local stamping (`2^30 - 1`), leaving over `3.22e9` strictly
+/// admissible local HLC steps below [`MAX_ADMITTED_HLC_COUNTER`].
+pub const HLC_EXTERNAL_COUNTER_CAP: u32 = u32::MAX / 4;
+/// Maximum HLC logical counter admitted on [`crate::dht::entry::EntryVersion`]s and
+/// [`crate::dht::entry::SignedDataMutation`] claims (`u32::MAX - 3`, matching the exact ceiling of
+/// `EntryVersion::after` immediately below the reserved wire sentinels `u32::MAX - 2 ..= u32::MAX`).
+pub const MAX_ADMITTED_HLC_COUNTER: u32 = u32::MAX - 3;
 /// Maximum Merkle inclusion proof depth (`ceil(log2(ENTRY_DATA_MAX_LEN)) = 10`) for a batch
 /// mutation over at most [`ENTRY_DATA_MAX_LEN`] leaves.
 pub const MAX_MERKLE_PROOF_DEPTH: usize = 10;

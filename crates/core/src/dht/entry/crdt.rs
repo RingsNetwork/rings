@@ -29,6 +29,11 @@ use serde::Serialize;
 use wire::WireEntryCrdt;
 pub(in crate::dht::entry) use wire::PROOF_CHUNK_SENTINEL_COUNTER;
 
+const _: () = assert!(
+    crate::consts::MAX_ADMITTED_HLC_COUNTER == PROOF_CHUNK_SENTINEL_COUNTER - 1,
+    "MAX_ADMITTED_HLC_COUNTER must match EntryVersion::after's exact ceiling"
+);
+
 use crate::algebra::JoinSemilattice;
 use crate::dht::Did;
 use crate::ecc::keccak256;

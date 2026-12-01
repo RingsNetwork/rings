@@ -566,10 +566,18 @@ impl Entry {
         let count = self.crdt.tombstones.len();
         match self.kind.tombstone_bound() {
             TombstoneBound::Refuse(bound) if count > bound => {
-                Err(Error::EntryTombstonesExceedMax { count, bound })
+                return Err(Error::EntryTombstonesExceedMax { count, bound });
             }
-            TombstoneBound::Refuse(_) | TombstoneBound::Truncate(_) => Ok(()),
+            TombstoneBound::Refuse(_) | TombstoneBound::Truncate(_) => {}
         }
+        if self.kind == EntryKind::Data && self.crdt.co_registers.len() > ENTRY_CO_REGISTERS_MAX_LEN
+        {
+            return Err(Error::EntryTombstonesExceedMax {
+                count: self.crdt.co_registers.len(),
+                bound: ENTRY_CO_REGISTERS_MAX_LEN,
+            });
+        }
+        Ok(())
     }
 }
 

@@ -8,7 +8,6 @@ use serde::Serialize;
 
 use crate::algebra::JoinSemilattice;
 use crate::consts::DATA_TOMBSTONE_MAX_LEN;
-use crate::consts::ENTRY_CO_REGISTERS_MAX_LEN;
 use crate::consts::ENTRY_DATA_MAX_LEN;
 use crate::consts::RELAY_INBOX_MAX_LEN;
 use crate::dht::Did;
@@ -604,12 +603,6 @@ impl Entry {
             .filter(|&version| Some(version) != register)
             .collect::<Vec<_>>();
         co_registers.sort();
-        if co_registers.len() > ENTRY_CO_REGISTERS_MAX_LEN {
-            let skip = co_registers
-                .len()
-                .saturating_sub(ENTRY_CO_REGISTERS_MAX_LEN);
-            co_registers.drain(..skip);
-        }
         let (data, dots, co_dots) = match kind {
             EntryKind::Data => {
                 materialize_data_elements(values, co_values, &proofs, kind.max_data_len())

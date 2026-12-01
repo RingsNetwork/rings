@@ -1799,7 +1799,7 @@ async fn test_issue_1220_signed_data_mutation_authenticates_swarm_sync_and_local
     //    and `RemovalRecord` preserves `Register`/`Remove` proofs even when `elements` evicts.
     let mut near_sentinel_preplanted = preplanted.clone();
     if let Some(reg) = &mut near_sentinel_preplanted.crdt.register {
-        reg.counter = u32::MAX - 10;
+        reg.counter = u32::MAX;
     }
     assert!(matches!(
         fresh_replica

@@ -410,12 +410,21 @@ impl RequiredCarrierProofs {
 
 /// The selector by which a [`EntryOperation::Tombstone`] names the elements to retract from a
 /// carrier: bound `(value, dot)` pairs for dot-targeted data retractions, bare `Dots` for relay
-/// inbox removals, or raw payload `Values` for value-targeted retractions.
+/// inbox removals, version-bounded `BoundedValues` for signed value-targeted retractions, or raw
+/// payload `Values` for unattributed retractions.
 pub(super) enum RetractionWitness<'a> {
     /// Retract only elements matching both the specified payload bytes and add dot.
     ElementDots(BTreeSet<(&'a Bytes, EntryDot)>),
     /// Retract only elements held at one of the specified add dots (relay inbox removals).
     Dots(BTreeSet<EntryDot>),
+    /// Retract elements in `values` only when `dot.version` is at or below the signed retraction
+    /// ceiling in `bounds`, preventing out-of-order retractions from erasing newer re-adds.
+    BoundedValues {
+        /// Candidate payload values carried on the retraction operation.
+        values: BTreeSet<&'a Bytes>,
+        /// Greatest signed retraction claim version per element digest.
+        bounds: BTreeMap<ElementDigest, EntryVersion>,
+    },
     /// Retract elements whose payload bytes match one of the specified values.
     Values(BTreeSet<&'a Bytes>),
 }
@@ -437,6 +446,20 @@ impl<'a> RetractionWitness<'a> {
                 return Self::Dots(entry.crdt.dots.iter().copied().collect());
             }
         }
+        if !entry.crdt.proofs.is_empty() {
+            let mut bounds = BTreeMap::new();
+            for item in &entry.crdt.proofs {
+                if let DataProofKey::Remove(digest, _) = item.key {
+                    if item.witness_dot.is_none() {
+                        insert_max(&mut bounds, digest, item.claim.version);
+                    }
+                }
+            }
+            return Self::BoundedValues {
+                values: entry.data.iter().collect(),
+                bounds,
+            };
+        }
         Self::Values(entry.data.iter().collect())
     }
 
@@ -445,6 +468,12 @@ impl<'a> RetractionWitness<'a> {
         match self {
             Self::ElementDots(pairs) => pairs.contains(&(value, *dot)),
             Self::Dots(dots) => dots.contains(dot),
+            Self::BoundedValues { values, bounds } => {
+                values.contains(value)
+                    && bounds
+                        .get(&ElementDigest(keccak256(value.as_ref())))
+                        .is_some_and(|&max_version| dot.version <= max_version)
+            }
             Self::Values(values) => values.contains(value),
         }
     }
@@ -787,7 +816,8 @@ impl Entry {
     fn permits_retraction_by(&self, witness: &RetractionWitness<'_>, writer: Did) -> Result<()> {
         self.topic_buffer().and_then(|buffer| {
             let permitted = match witness {
-                RetractionWitness::Values(values) => values.iter().all(|value| {
+                RetractionWitness::Values(values)
+                | RetractionWitness::BoundedValues { values, .. } => values.iter().all(|value| {
                     !buffer.values.contains_key(*value)
                         || buffer
                             .co_values

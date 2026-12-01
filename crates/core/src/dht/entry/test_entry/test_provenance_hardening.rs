@@ -483,7 +483,7 @@ fn test_dot_retract_digest_binding_expired_delegatee_and_same_ms_hlc_retract() -
     let tomb_101 = EntryOperation::Tombstone(raw_tomb)
         .stamped(NOW_MS, actor)?
         .with_author_proofs_versioned(actor, signer, NOW_MS, Some(retract_v101))?;
-    let retracted_101 = add_100.operate(NOW_MS, tomb_101, actor)?;
+    let retracted_101 = add_100.operate(NOW_MS, tomb_101.clone(), actor)?;
     retracted_101
         .clone()
         .validate_admissible_at(NOW_MS, TEST_NETWORK_ID)?;
@@ -506,8 +506,16 @@ fn test_dot_retract_digest_binding_expired_delegatee_and_same_ms_hlc_retract() -
     assert_eq!(dot_102.version.counter, 102);
 
     // Legitimate join keeps `readd_102` visible (`102 > 100`).
-    let joined_legit = retracted_101.join(readd_102)?;
+    let joined_legit = retracted_101.clone().join(readd_102.clone())?;
     assert_eq!(joined_legit.data, vec![Bytes::from("burst")]);
+
+    // Out-of-order operation delivery (`tomb_101` arriving AFTER `readd_102`) preserves `readd_102`
+    // and keeps the carrier 100% cryptographically admissible (never creating an unsigned tombstone).
+    let reordered = readd_102.operate(NOW_MS, tomb_101, actor)?;
+    assert_eq!(reordered.data, vec![Bytes::from("burst")]);
+    assert_eq!(reordered.crdt.dots, vec![dot_102]);
+    assert!(reordered.crdt.tombstones.is_empty());
+    reordered.validate_admissible_at(NOW_MS, TEST_NETWORK_ID)?;
 
     // Forged carrier bumping `tombstone.dot` to `dot_102` under `retract_v101`'s proof is rejected!
     let mut forged_replay_102 = retracted_101;
@@ -519,19 +527,22 @@ fn test_dot_retract_digest_binding_expired_delegatee_and_same_ms_hlc_retract() -
     Ok(())
 }
 
-/// Regression (Pass 3):
-/// 1. Signed or synced versions with `counter > MAX_ADMITTED_HLC_COUNTER` (such as
-///    `PROOF_CHUNK_SENTINEL_COUNTER - 1`) are rejected with `Error::EntryVersionAheadOfClock` so no
-///    peer can exhaust an honest node's per-millisecond HLC stamp counter.
+/// Regression (Pass 3 & Codex Review):
+/// 1. Versions with `counter > MAX_ADMITTED_HLC_COUNTER` (wire sentinels) are rejected with
+///    `Error::EntryVersionAheadOfClock`.
 /// 2. `PeerRing::stamp_and_operate_storage_entry` rejects unauthorized inbound `EntryOperation`s
-///    before `stamp_operation_by` reads storage or advances `last_stamped`, while an authorized
-///    remote write at `counter = MAX_ADMITTED_HLC_COUNTER` leaves subsequent local stamps free to
-///    ascend cleanly.
-/// 3. `MAX_PROOF_BUNDLE_BYTES` strictly bounds the widest `ENTRY_PROOF_MAX_LEN` BLS12-381 proof
+///    before `stamp_operation_by` reads storage or advances `last_stamped`, while repeated
+///    authorized remote writes at `counter = MAX_ADMITTED_HLC_COUNTER` clamp foreign floors to
+///    `HLC_EXTERNAL_COUNTER_CAP` so subsequent local stamps ascend cleanly AND pass full admission.
+/// 3. Joining carriers past `ENTRY_CO_REGISTERS_MAX_LEN` never truncates live reset floors (avoiding
+///    historical add resurrection) and is refused cleanly at `check_tombstone_bound`.
+/// 4. `MAX_PROOF_BUNDLE_BYTES` strictly bounds the widest `ENTRY_PROOF_MAX_LEN` BLS12-381 proof
 ///    bundle at `MAX_MERKLE_PROOF_DEPTH`.
 #[test]
 fn test_hlc_counter_exhaustion_preflight_and_proof_bundle_supremum() -> Result<()> {
+    use crate::consts::ENTRY_CO_REGISTERS_MAX_LEN;
     use crate::consts::ENTRY_PROOF_MAX_LEN;
+    use crate::consts::HLC_EXTERNAL_COUNTER_CAP;
     use crate::consts::MAX_ADMITTED_HLC_COUNTER;
     use crate::consts::MAX_MERKLE_PROOF_DEPTH;
     use crate::consts::MAX_PROOF_BUNDLE_BYTES;
@@ -550,47 +561,35 @@ fn test_hlc_counter_exhaustion_preflight_and_proof_bundle_supremum() -> Result<(
     let local_key = test_data_key(402);
     let local_did = local_key.delegator_did();
 
-    // 1. Even a cryptographically signed operation with `counter = PROOF_CHUNK_SENTINEL_COUNTER - 1`
-    //    is rejected at admission with `EntryVersionAheadOfClock`.
-    let near_sentinel_floor = EntryVersion {
-        logical_time_ms: NOW_MS + TS_OFFSET_TOLERANCE_MS - 1,
-        counter: PROOF_CHUNK_SENTINEL_COUNTER - 2,
-        actor: attacker,
-        operation: attacker,
-    };
-    let signed_near_sentinel = sign_data_operation(
+    // 1. Sentinel / above-ceiling counter (`PROOF_CHUNK_SENTINEL_COUNTER`) is rejected at admission.
+    let mut sentinel_forged = sign_data_operation(
         EntryOperation::Extend(with_retention(
             Entry::new(topic, vec![Bytes::from("poison")], EntryKind::Data),
             NOW_MS + 60_000,
         ))
-        .stamped_after(NOW_MS, attacker, Some(near_sentinel_floor))?,
+        .stamped(NOW_MS, attacker)?,
         &attacker_key,
         NOW_MS,
     )?;
-    assert_eq!(
-        signed_near_sentinel.entry().crdt.dots[0].version.counter,
-        PROOF_CHUNK_SENTINEL_COUNTER - 1
-    );
+    if let EntryOperation::Extend(inner) = &mut sentinel_forged {
+        inner.crdt.dots[0].version.counter = PROOF_CHUNK_SENTINEL_COUNTER;
+        inner.crdt.proofs[0].claim.version.counter = PROOF_CHUNK_SENTINEL_COUNTER;
+    }
     assert!(matches!(
-        signed_near_sentinel.validate_data_write(
-            NOW_MS,
-            TEST_NETWORK_ID,
-            attacker,
-            Principal::Slot(0)
-        ),
+        sentinel_forged.validate_data_write(NOW_MS, TEST_NETWORK_ID, attacker, Principal::Slot(0)),
         Err(Error::EntryVersionAheadOfClock)
     ));
     assert!(matches!(
-        signed_near_sentinel
+        sentinel_forged
             .entry()
             .clone()
             .validate_admissible_at(NOW_MS, TEST_NETWORK_ID),
         Err(Error::EntryVersionAheadOfClock)
     ));
 
-    // 2. Unauthorized `stamp_and_operate_storage_entry` leaves `last_stamped` untouched, and even an
-    //    authorized write at `counter = MAX_ADMITTED_HLC_COUNTER` leaves local `stamp_operation`
-    //    free to ascend without hitting `EntryVersionAheadOfClock`.
+    // 2. Unauthorized `stamp_and_operate_storage_entry` leaves `last_stamped` untouched, and
+    //    repeated authorized peer writes at `counter = MAX_ADMITTED_HLC_COUNTER` leave local
+    //    stamps strictly ascending and 100% admissible through `stamp_and_operate_storage_entry`.
     futures::executor::block_on(async {
         let ring = PeerRing::new_with_storage(local_did, 3, Box::new(MemStorage::new()));
         let mut unsigned_poison = Entry::new(topic, vec![Bytes::from("unauth")], EntryKind::Data);
@@ -633,56 +632,102 @@ fn test_hlc_counter_exhaustion_preflight_and_proof_bundle_supremum() -> Result<(
             "unauthorized remote operation must not advance local HLC"
         );
 
-        let edge_floor = EntryVersion {
-            logical_time_ms: NOW_MS + TS_OFFSET_TOLERANCE_MS - 1,
-            counter: MAX_ADMITTED_HLC_COUNTER - 1,
-            actor: attacker,
-            operation: attacker,
-        };
-        let signed_edge = sign_data_operation(
-            EntryOperation::Extend(with_retention(
-                Entry::new(topic, vec![Bytes::from("edge_ok")], EntryKind::Data),
-                NOW_MS + 60_000,
-            ))
-            .stamped_after(NOW_MS, attacker, Some(edge_floor))?,
-            &attacker_key,
-            NOW_MS,
-        )?;
-        assert_eq!(
-            signed_edge.entry().crdt.dots[0].version.counter,
-            MAX_ADMITTED_HLC_COUNTER
-        );
-        ring.stamp_and_operate_storage_entry(
-            NOW_MS,
-            topic,
-            signed_edge,
-            attacker,
-            Principal::Slot(0),
-        )
-        .await?;
-
-        let local_after_edge = ring
-            .stamp_operation(
+        for round in 0..2u32 {
+            let edge_floor = EntryVersion {
+                logical_time_ms: NOW_MS + TS_OFFSET_TOLERANCE_MS - 1,
+                counter: MAX_ADMITTED_HLC_COUNTER - 1,
+                actor: attacker,
+                operation: attacker,
+            };
+            let signed_edge = sign_data_operation(
                 EntryOperation::Extend(with_retention(
-                    Entry::new(topic, vec![Bytes::from("local_1")], EntryKind::Data),
+                    Entry::new(
+                        topic,
+                        vec![Bytes::from(format!("edge_ok_{round}"))],
+                        EntryKind::Data,
+                    ),
                     NOW_MS + 60_000,
-                )),
+                ))
+                .stamped_after(NOW_MS, attacker, Some(edge_floor))?,
+                &attacker_key,
                 NOW_MS,
-                Some(topic),
+            )?;
+            assert_eq!(
+                signed_edge.entry().crdt.dots[0].version.counter,
+                MAX_ADMITTED_HLC_COUNTER
+            );
+            ring.stamp_and_operate_storage_entry(
+                NOW_MS,
+                topic,
+                signed_edge,
+                attacker,
+                Principal::Slot(0),
             )
             .await?;
-        assert_eq!(
-            local_after_edge
+
+            let local_stamped = sign_data_operation(
+                ring.stamp_operation(
+                    EntryOperation::Extend(with_retention(
+                        Entry::new(
+                            topic,
+                            vec![Bytes::from(format!("local_ok_{round}"))],
+                            EntryKind::Data,
+                        ),
+                        NOW_MS + 60_000,
+                    )),
+                    NOW_MS,
+                    Some(topic),
+                )
+                .await?,
+                &local_key,
+                NOW_MS,
+            )?;
+            assert_eq!(
+                local_stamped.entry().crdt.dots[0].version.counter,
+                HLC_EXTERNAL_COUNTER_CAP + 1 + round
+            );
+            local_stamped
                 .entry()
-                .max_observed_version()
-                .map(|v| v.counter),
-            Some(MAX_ADMITTED_HLC_COUNTER + 1),
-            "local HLC still ascends cleanly past MAX_ADMITTED_HLC_COUNTER"
-        );
+                .clone()
+                .validate_admissible_at(NOW_MS, TEST_NETWORK_ID)?;
+            ring.stamp_and_operate_storage_entry(
+                NOW_MS,
+                topic,
+                local_stamped,
+                local_did,
+                Principal::Local,
+            )
+            .await?;
+        }
         Ok::<(), Error>(())
     })?;
 
-    // 3. Verify `MAX_PROOF_BUNDLE_BYTES` strictly upper-bounds `ENTRY_PROOF_MAX_LEN` distinct widest
+    // 3. Excess `co_registers` (`> ENTRY_CO_REGISTERS_MAX_LEN`) are never truncated during
+    //    materialization and are refused by `check_tombstone_bound`.
+    let mut excess_floors = sign_data_operation(
+        EntryOperation::Overwrite(with_retention(
+            Entry::new(topic, vec![Bytes::from("floor_top")], EntryKind::Data),
+            NOW_MS + 60_000,
+        ))
+        .stamped(NOW_MS + 2_000, local_did)?,
+        &local_key,
+        NOW_MS + 2_000,
+    )?
+    .entry()
+    .clone()
+    .try_into_storage_entry()?;
+    for idx in 0..=(ENTRY_CO_REGISTERS_MAX_LEN as u32) {
+        let synthetic_actor = Did::from(10_000 + idx);
+        let floor = EntryVersion::new(NOW_MS + u128::from(idx), synthetic_actor, synthetic_actor);
+        excess_floors.crdt.co_registers.push(floor);
+    }
+    assert!(matches!(
+        excess_floors.check_tombstone_bound(),
+        Err(Error::EntryTombstonesExceedMax { count, bound })
+            if count == ENTRY_CO_REGISTERS_MAX_LEN + 1 && bound == ENTRY_CO_REGISTERS_MAX_LEN
+    ));
+
+    // 4. Verify `MAX_PROOF_BUNDLE_BYTES` strictly upper-bounds `ENTRY_PROOF_MAX_LEN` distinct widest
     //    BLS12-381 batches at `MAX_MERKLE_PROOF_DEPTH`.
     let widest_version = EntryVersion {
         logical_time_ms: u128::MAX,

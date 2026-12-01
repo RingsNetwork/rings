@@ -9,6 +9,7 @@ use super::carrier_store::CarrierStore;
 use super::PeerRing;
 use super::PeerRingAction;
 use super::RemoteAction;
+use crate::consts::HLC_EXTERNAL_COUNTER_CAP;
 use crate::consts::MAX_ADMITTED_HLC_COUNTER;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
 use crate::dht::entry::inbox::inbox_destination;
@@ -922,14 +923,18 @@ impl PeerRing {
             .saturating_sub(1);
         let cap = |version: EntryVersion| EntryVersion {
             logical_time_ms: version.logical_time_ms.min(ceiling),
-            counter: version.counter.min(MAX_ADMITTED_HLC_COUNTER),
+            counter: if version.actor == self.did {
+                version.counter.min(MAX_ADMITTED_HLC_COUNTER)
+            } else {
+                version.counter.min(HLC_EXTERNAL_COUNTER_CAP)
+            },
             ..version
         };
         let mut last = self.last_stamped.lock().map_err(|_| Error::LockPoisoned)?;
-        let floor = (*last).max(observed).map(cap);
+        let floor = (*last).map(cap).max(observed.map(cap));
         let stamped = op.stamped_after(now_ms, actor, floor)?;
-        // The last value is kept capped, so a version passed through above the cap leaves this
-        // node's own stamps free to ascend by the counter below it.
+        // The last value is kept capped per actor, so a foreign version passed through above
+        // `HLC_EXTERNAL_COUNTER_CAP` never overwrites a higher local counter already stamped here.
         *last = floor.max(stamped.entry().max_observed_version().map(cap));
         Ok(stamped)
     }
@@ -955,11 +960,15 @@ impl PeerRing {
             .saturating_sub(1);
         let cap = |version: EntryVersion| EntryVersion {
             logical_time_ms: version.logical_time_ms.min(ceiling),
-            counter: version.counter.min(MAX_ADMITTED_HLC_COUNTER),
+            counter: if version.actor == self.did {
+                version.counter.min(MAX_ADMITTED_HLC_COUNTER)
+            } else {
+                version.counter.min(HLC_EXTERNAL_COUNTER_CAP)
+            },
             ..version
         };
         let mut last = self.last_stamped.lock().map_err(|_| Error::LockPoisoned)?;
-        let floor = (*last).max(observed).map(cap);
+        let floor = (*last).map(cap).max(observed.map(cap));
         let issued = entry.issue_version_after(now_ms, actor, floor)?;
         *last = floor.max(Some(cap(issued)));
         Ok(Some(issued))
