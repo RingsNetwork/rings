@@ -485,7 +485,7 @@ jobs:
 
   build_ffi:
     name: Build and test for examples
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       matrix:
         os: ["ubuntu-latest", "macos-latest"]

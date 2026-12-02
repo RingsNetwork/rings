@@ -76,7 +76,8 @@ async fn test_a_probe_pong_rides_only_its_own_generation() -> Result<()> {
         peer,
         generation: attempt.generation.wrapping_sub(1),
     };
-    let refused = transport.send_probe_pong(stale_attempt, 0x1370).await;
+    let nonce = rand::RngCore::next_u64(&mut transport.rng().lock_rng());
+    let refused = transport.send_probe_pong(stale_attempt, nonce).await;
     assert!(
         matches!(
             refused,
