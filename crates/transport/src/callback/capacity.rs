@@ -21,8 +21,8 @@ use crate::core::pool::ChannelLane;
 use crate::core::pool::CHANNEL_POOL_SIZE;
 
 /// Raw frames one peer may have admitted at this end and not yet taken over by the protocol
-/// callback: one credit window per lane, 64 frames of at most `MAX_CHANNEL_MESSAGE_SIZE`
-/// bytes each, 4 MiB in all.
+/// callback: one credit window per lane, 48 frames of at most `MAX_CHANNEL_MESSAGE_SIZE`
+/// bytes each, 3 MiB in all.
 pub const INBOUND_PEER_FRAME_CAPACITY: usize =
     CHANNEL_POOL_SIZE as usize * LANE_CREDIT_WINDOW as usize;
 

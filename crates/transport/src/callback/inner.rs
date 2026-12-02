@@ -75,7 +75,7 @@ pub const CREDIT_RESEND_PAUSE: Duration = Duration::from_secs(1);
 /// automatically requeued onto the lane's outbox so the peer's sender can never stall permanently.
 #[derive(Debug)]
 pub struct CreditFrame {
-    /// Wire-encoded `CreditSignal` (`tag = 3`) frame bytes.
+    /// Wire-encoded `CreditSignal` (`tag = 4`) frame bytes.
     wire: Bytes,
     /// Credit lane index this control frame belongs to.
     index: CreditIndex,
@@ -86,7 +86,7 @@ pub struct CreditFrame {
 }
 
 impl CreditFrame {
-    /// Borrow the wire-encoded `CreditSignal` (`tag = 3`) bytes to transmit on [`Self::lane`].
+    /// Borrow the wire-encoded `CreditSignal` (`tag = 4`) bytes to transmit on [`Self::lane`].
     pub const fn wire(&self) -> &Bytes {
         &self.wire
     }

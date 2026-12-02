@@ -1,9 +1,14 @@
 //! E2E handshake, multi-curve session-key binding, rotation, and streaming-decryption tests.
 
+use std::time::Duration;
+
+use rand::RngCore;
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
+use rings_core::delegation::DelegateeKey;
 use rings_core::delegation::DelegationBuilder;
 use rings_core::ecc::signers;
+use rings_core::ecc::SecretKey;
 
 use super::*;
 
@@ -548,4 +553,120 @@ fn test_session_key_rotation_decrypts_inflight_frames_with_retained_delegatee_ke
         expired_decryptor.decrypt_next(&frames[0], 0),
         Err(E2eError::RecipientKeyUnavailable { .. })
     ));
+}
+
+#[test]
+fn test_e2e_inbox_byte_budget_and_host_event_decryption_across_rotation() {
+    let sender_account = SecretKey::random();
+    let sender_session = DelegateeKey::new_with_seckey(&sender_account).unwrap();
+    let recipient_account = SecretKey::random();
+    let old_recipient_session = DelegateeKey::new_with_seckey(&recipient_account).unwrap();
+    let rotated_recipient_session = DelegateeKey::new_with_seckey(&recipient_account).unwrap();
+
+    // F-03: Oversized (> 1 MiB + 16) or truncated (< 16) ciphertexts are rejected on decode.
+    let mut rng = ChaCha20Rng::seed_from_u64(404);
+    let stream_id = uuid::Uuid::new_v4();
+    let valid_frames = encrypt_stream_with_rng(
+        b"host-decrypted across rotation",
+        stream_id,
+        sender_session.delegatee_public_key(),
+        old_recipient_session.delegatee_public_key(),
+        10,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(valid_frames.len() > 2);
+
+    let mut truncated = valid_frames[0].clone();
+    truncated.ciphertext.truncate(E2E_AEAD_TAG_LEN - 1);
+    let raw_truncated = rings_codec::serialize(&E2ePacket::StreamFrame(truncated)).unwrap();
+    assert!(matches!(
+        E2ePacket::decode(&raw_truncated),
+        Err(E2eError::CiphertextSizeOutOfBounds { .. })
+    ));
+
+    let mut oversized = valid_frames[0].clone();
+    oversized.ciphertext = vec![0xAA; MAX_E2E_FRAME_CIPHERTEXT_BYTES + 1];
+    let raw_oversized = rings_codec::serialize(&E2ePacket::StreamFrame(oversized)).unwrap();
+    assert!(matches!(
+        E2ePacket::decode(&raw_oversized),
+        Err(E2eError::CiphertextSizeOutOfBounds { .. })
+    ));
+
+    // F-04: `e2e_event_from_packet` decrypts stream frames against `[rotated, retained_old]` into
+    // Base64 `plaintext` + `recipient_public_key`, and drops tampered/unmatched frames (`None`).
+    let key_ring = vec![
+        rotated_recipient_session.clone(),
+        old_recipient_session.clone(),
+    ];
+    let mut reassembled = Vec::new();
+    for frame in &valid_frames {
+        let ev = e2e_event_from_packet(
+            sender_session.delegator_did(),
+            &E2ePacket::StreamFrame(frame.clone()),
+            &key_ring,
+        )
+        .unwrap()
+        .expect("retained session key must decrypt frame");
+        assert!(ev.recipient_public_key.is_some());
+        reassembled.extend_from_slice(&base64::decode(ev.plaintext.unwrap()).unwrap());
+    }
+    assert_eq!(reassembled, b"host-decrypted across rotation");
+
+    let mut tampered = valid_frames[0].clone();
+    tampered.ciphertext[0] ^= 0xFF;
+    assert!(
+        e2e_event_from_packet(
+            sender_session.delegator_did(),
+            &E2ePacket::StreamFrame(tampered),
+            &key_ring,
+        )
+        .unwrap()
+        .is_none(),
+        "tampered AEAD frame must never enter E2eInbox"
+    );
+
+    // F-03: `E2eInbox` enforces `MAX_E2E_INBOX_BYTES` (16 MiB) even well below `4096` events,
+    // incrementing `dropped` and recovering capacity cleanly after `take()`.
+    let inbox = E2eInbox::default();
+    let big_b64 = "A".repeat(512 * 1024);
+    for seq in 0..40_u64 {
+        inbox
+            .push(E2eEvent {
+                kind: "streamFrame".to_owned(),
+                from: sender_session.delegator_did().to_string(),
+                public_key: None,
+                recipient_public_key: None,
+                ephemeral_public_key: None,
+                stream_id: Some(stream_id.to_string()),
+                sequence: Some(seq),
+                is_final: Some(false),
+                ciphertext_blocks: Some(1),
+                ciphertext: Some(big_b64.clone()),
+                plaintext: Some(big_b64.clone()),
+            })
+            .unwrap();
+    }
+    let drained = inbox.take().unwrap();
+    assert!(drained.events.len() < 40);
+    assert!(drained.dropped > 0);
+
+    // After `take()`, byte ledger resets to 0 so new events are admitted again.
+    inbox
+        .push(E2eEvent {
+            kind: "handshakeRequest".to_owned(),
+            from: sender_session.delegator_did().to_string(),
+            public_key: None,
+            recipient_public_key: None,
+            ephemeral_public_key: None,
+            stream_id: None,
+            sequence: None,
+            is_final: None,
+            ciphertext_blocks: None,
+            ciphertext: None,
+            plaintext: None,
+        })
+        .unwrap();
+    let after_reset = inbox.take().unwrap();
+    assert_eq!(after_reset.events.len(), 1);
 }

@@ -443,14 +443,24 @@ async fn main() -> anyhow::Result<()> {
             delegatee_key,
             public_ip,
         } => {
+            let expanded_output = expand_home(&output)
+                .with_context(|| format!("expanding output path {}", output.display()))?;
+            if let Some(parent) = expanded_output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("creating config parent directory {}", parent.display())
+                })?;
+            }
             let daemon_cfg = build_init_daemon_config(delegatee_key, public_ip);
             let yaml = serde_saphyr::to_string(&daemon_cfg)
                 .context("serializing TurnServiceDaemonConfig to YAML")?;
-            fs::write(&output, yaml)
-                .with_context(|| format!("writing config to {}", output.display()))?;
-            load_or_create_api_token(&output, daemon_cfg.node.api_token_path.as_deref())?;
+            fs::write(&expanded_output, yaml)
+                .with_context(|| format!("writing config to {}", expanded_output.display()))?;
+            load_or_create_api_token(&expanded_output, daemon_cfg.node.api_token_path.as_deref())?;
             tracing::info!(
-                path = %output.display(),
+                path = %expanded_output.display(),
                 "wrote sample rings-turn-service configuration and initialized API token file"
             );
             Ok(())

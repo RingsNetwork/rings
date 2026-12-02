@@ -277,6 +277,17 @@ impl InboundProcessor {
                     return Err(e);
                 }
             };
+        if let Some(bound_peer) =
+            peer.filter(|&did| self.pending_attempt().is_some_and(|a| a.is_with(did)))
+        {
+            if payload.last_hop_signer() != bound_peer {
+                self.record_receive_failure(peer, authentication).await;
+                return Err(crate::error::Error::InvalidMessage(format!(
+                    "inbound link hop signer {} does not match bound peer {bound_peer}",
+                    payload.last_hop_signer()
+                )));
+            }
+        }
         let network_id = self.logical.transport.network_id;
         if !payload.verify_transaction_and_payload_at(network_id, self.now_ms()) {
             log_inbound_verification_failure(peer, &payload, uncompressed_bytes);

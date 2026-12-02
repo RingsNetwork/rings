@@ -127,6 +127,9 @@ impl Discipline for Protocol {
 pub(crate) struct Egress<'transport, D> {
     /// Underlying transport used to dispatch outbound payloads.
     transport: &'transport SwarmTransport,
+    /// Optional snapped session key pinned across a multi-frame send so concurrent session renewal
+    /// cannot desynchronize inner E2E sender keys from outer transaction signatures.
+    pinned_delegatee: Option<&'transport DelegateeKey>,
     /// Zero-sized marker selecting the queue-admission discipline.
     discipline: PhantomData<D>,
 }
@@ -137,8 +140,15 @@ impl<'transport, D: Discipline> Egress<'transport, D> {
     fn over(transport: &'transport SwarmTransport) -> Self {
         Self {
             transport,
+            pinned_delegatee: None,
             discipline: PhantomData,
         }
+    }
+
+    /// Pin an explicit `delegatee` key for every transaction signed through this sender.
+    fn with_delegatee(mut self, delegatee: &'transport DelegateeKey) -> Self {
+        self.pinned_delegatee = Some(delegatee);
+        self
     }
 }
 
@@ -154,6 +164,14 @@ impl SwarmTransport {
         Egress::over(self)
     }
 
+    /// [`Self::application_egress`] signing with an explicit snapped `delegatee` key.
+    pub(in crate::swarm) fn application_egress_with_delegatee<'a>(
+        &'a self,
+        delegatee: &'a DelegateeKey,
+    ) -> Egress<'a, Application> {
+        Egress::over(self).with_delegatee(delegatee)
+    }
+
     /// The signer of every payload this transport originates; signing sends nothing.
     pub(crate) fn message_signer(&self) -> MessageSigner<DelegateeKey> {
         MessageSigner::new(self.delegatee_key(), self.network_id)
@@ -164,7 +182,10 @@ impl SwarmTransport {
 #[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
 impl<D: Discipline> PayloadSender for Egress<'_, D> {
     fn message_signer(&self) -> MessageSigner<DelegateeKey> {
-        self.transport.message_signer()
+        match self.pinned_delegatee {
+            Some(key) => MessageSigner::new(key.clone(), self.transport.network_id),
+            None => self.transport.message_signer(),
+        }
     }
 
     fn dht(&self) -> Arc<PeerRing> {

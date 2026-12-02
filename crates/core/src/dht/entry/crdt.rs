@@ -76,6 +76,11 @@ impl EntryVersion {
         }
     }
 
+    /// Whether this version carries an attributed non-default write witness.
+    pub(super) fn has_write_witness(&self) -> bool {
+        !self.actor.is_default() && (!self.operation.is_default() || self.counter != 0)
+    }
+
     /// The HLC issue step: `max(self, (l_f, c_f + 1, actor, operation))`.
     pub(super) fn after(self, floor: Option<Self>) -> Result<Self> {
         if self.counter >= PROOF_CHUNK_SENTINEL_COUNTER {
@@ -206,16 +211,18 @@ pub struct EntryCrdt {
 impl EntryCrdt {
     /// Return whether any register or dot carries an attributed non-default write witness.
     pub(super) fn has_write_witness(&self) -> bool {
-        let witnessed = |version: &EntryVersion| {
-            !version.actor.is_default() && (!version.operation.is_default() || version.counter != 0)
-        };
-        self.register.as_ref().is_some_and(witnessed)
-            || self.co_registers.iter().any(witnessed)
+        self.register
+            .as_ref()
+            .is_some_and(EntryVersion::has_write_witness)
+            || self
+                .co_registers
+                .iter()
+                .any(EntryVersion::has_write_witness)
             || self
                 .dots
                 .iter()
                 .chain(self.co_dots.iter().map(|(_, dot)| dot))
-                .any(|dot| witnessed(&dot.version))
+                .any(|dot| dot.version.has_write_witness())
     }
 
     /// Return the bottom floor used only to lift legacy payloads without dots.

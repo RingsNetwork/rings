@@ -83,6 +83,11 @@ impl Scope {
         self.core.application_credit(peer)
     }
 
+    /// Current wall/simulation clock timestamp in milliseconds.
+    pub(crate) fn now_ms(&self) -> u128 {
+        self.core.clock().now_ms()
+    }
+
     /// This node's active session key followed by any retained unexpired previous keys at
     /// `now_ms` (#1153, #1223).
     pub(crate) fn decryption_keys_at(
@@ -92,9 +97,27 @@ impl Scope {
         self.core.decryption_keys_at(now_ms)
     }
 
+    /// This node's active session delegatee key.
+    pub(crate) fn active_delegatee_key(&self) -> Result<rings_core::delegation::DelegateeKey> {
+        self.core.active_delegatee_key()
+    }
+
     /// This node's active session delegatee public key.
+    #[allow(dead_code)]
     pub(crate) fn delegatee_public_key(&self) -> Result<rings_core::ecc::PublicKey<33>> {
         self.core.delegatee_public_key()
+    }
+
+    /// Put a message on the overlay to `to` under this scope's namespace, signed by `delegatee`.
+    pub(crate) async fn send_with_delegatee(
+        &self,
+        to: Did,
+        payload: Bytes,
+        delegatee: &rings_core::delegation::DelegateeKey,
+    ) -> Result<()> {
+        self.core
+            .send_with_delegatee(to, self.namespace.as_str(), payload, delegatee)
+            .await
     }
 
     /// Self-inject `payload` into this interpreter's **own** namespace (`from = this node`).
@@ -175,9 +198,39 @@ impl EffectScope {
         }
     }
 
+    /// Current wall/simulation clock timestamp in milliseconds.
+    pub(crate) fn now_ms(&self) -> u128 {
+        self.scope.now_ms()
+    }
+
+    /// This node's active session key followed by any retained unexpired previous keys at
+    /// `now_ms` (#1153, #1223).
+    pub(crate) fn decryption_keys_at(
+        &self,
+        now_ms: u128,
+    ) -> Vec<rings_core::delegation::DelegateeKey> {
+        self.scope.decryption_keys_at(now_ms)
+    }
+
+    /// This node's active session delegatee key.
+    pub(crate) fn active_delegatee_key(&self) -> Result<rings_core::delegation::DelegateeKey> {
+        self.scope.active_delegatee_key()
+    }
+
     /// This node's active session delegatee public key.
+    #[allow(dead_code)]
     pub(crate) fn delegatee_public_key(&self) -> Result<rings_core::ecc::PublicKey<33>> {
         self.scope.delegatee_public_key()
+    }
+
+    /// Put a message on the overlay under this effect's namespace, signed by `delegatee`.
+    pub(crate) async fn send_with_delegatee(
+        &self,
+        to: Did,
+        payload: Bytes,
+        delegatee: &rings_core::delegation::DelegateeKey,
+    ) -> Result<()> {
+        self.scope.send_with_delegatee(to, payload, delegatee).await
     }
 
     /// Hand the lifecycle capability to an explicitly long-lived engine task.

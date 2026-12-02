@@ -45,6 +45,7 @@ use super::SendCompletionOutcome;
 use super::SwarmTransport;
 use super::TransferCapacityPermit;
 use crate::chunk::WireReserves;
+use crate::consts::MAX_PAYLOAD_ENVELOPE_OVERHEAD;
 use crate::consts::TRANSPORT_MAX_SIZE;
 use crate::dht::delivery::NextHop;
 use crate::dht::Did;
@@ -57,9 +58,9 @@ use crate::swarm::application::ApplicationData;
 use crate::swarm::transport::AdmittedConnection;
 use crate::utils::sleep;
 
-/// Conservative upper bound in bytes on inline-session `Transaction` + `MessageRelay` wire
-/// overhead around an `AppMessage` body when reserving outbound memory before signing.
-const MAX_ORIGIN_ENVELOPE_WIRE_OVERHEAD: usize = 512;
+/// Exact upper bound on `Message::App` inner framing bytes around `(proto.extra_weight(), payload)`:
+/// `1` (`Message` variant) + `3` (`ProtocolId` tag + varint) + `4` (`payload` varint up to 60 MB).
+const MAX_APP_MESSAGE_INNER_FRAMING_BYTES: usize = 8;
 
 /// One synchronously admitted application send awaiting FIFO durable sequence assignment.
 struct PendingAppOriginate {
@@ -131,15 +132,15 @@ impl SwarmTransport {
             .map_err(|_| Error::OutboundSchedulerRuntimeUnavailable)?;
 
         let app = data.as_app();
-        let body_bytes = 4usize
+        let body_bytes = MAX_APP_MESSAGE_INNER_FRAMING_BYTES
             .saturating_add(app.proto.extra_weight())
             .saturating_add(app.payload.len());
-        if body_bytes > TRANSPORT_MAX_SIZE {
-            return Err(Error::MessageTooLarge(body_bytes));
-        }
         let estimated_wire_bytes = body_bytes
-            .saturating_add(MAX_ORIGIN_ENVELOPE_WIRE_OVERHEAD)
-            .min(TRANSPORT_MAX_SIZE);
+            .saturating_add(MAX_PAYLOAD_ENVELOPE_OVERHEAD)
+            .saturating_add(1);
+        if estimated_wire_bytes > TRANSPORT_MAX_SIZE {
+            return Err(Error::MessageTooLarge(estimated_wire_bytes));
+        }
 
         let (hop, reply_via) = match direct_hop {
             Some(peer) => (
@@ -518,5 +519,47 @@ mod tests {
 
         let expected: Vec<Bytes> = (0..8).map(|i| Bytes::from(format!("msg-{i}"))).collect();
         assert_eq!(received, expected);
+    }
+
+    /// Synchronous envelope-headroom witness (`F-10`): a payload whose raw body fits under
+    /// `TRANSPORT_MAX_SIZE` (`59_999_500 <= 60_000_000`) but whose worst-case framed envelope
+    /// exceeds `TRANSPORT_MAX_SIZE` is rejected synchronously by `try_send_application` with
+    /// `Error::MessageTooLarge`, before enqueueing onto `AppOriginator` or consuming a durable
+    /// transaction sequence, so a subsequent valid send still starts cleanly at sequence `0`.
+    #[tokio::test]
+    async fn try_send_application_rejects_near_ceiling_payload_before_sequence_reservation() {
+        let sender = prepare_node(SecretKey::random()).await;
+        let receiver = prepare_node(SecretKey::random()).await;
+        let inbox = receiver.swarm.application_inbox().expect("receiver inbox");
+        manually_establish_connection(&sender.swarm, &receiver.swarm).await;
+        await_admitted(&sender.swarm, &receiver.swarm).await;
+
+        let near_ceiling = Bytes::from(vec![0x5Au8; super::TRANSPORT_MAX_SIZE - 500]);
+        let rejected = sender.swarm.try_send_app(
+            AppMessage::new(ProtocolId::E2E, near_ceiling),
+            receiver.did(),
+        );
+        assert!(
+            matches!(rejected, Err(Error::MessageTooLarge(_))),
+            "expected synchronous MessageTooLarge, got {rejected:?}"
+        );
+
+        sender
+            .swarm
+            .try_send_app(
+                AppMessage::new(ProtocolId::E2E, Bytes::from_static(b"after-reject")),
+                receiver.did(),
+            )
+            .expect("valid follow-up send succeeds");
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(ApplicationDelivery::Message(msg)) = inbox.next().await {
+                    break msg.data.into_app().payload;
+                }
+            }
+        })
+        .await
+        .expect("follow-up payload delivered");
+        assert_eq!(delivered, Bytes::from_static(b"after-reject"));
     }
 }

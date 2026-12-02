@@ -518,7 +518,7 @@ fn rotating_over_1024_origins_on_one_slot_occupies_one_record_and_never_evicts_h
 }
 
 /// Simultaneous unreplenished rotation of >1024 `origin_account`s on a single connection slot
-/// across all four lanes (`DhtControl`, `Storage`, `E2e`, `Application`) is bounded by
+/// across all three lanes (`DhtControl`, `Storage`, `Application`) is bounded by
 /// [`ORIGIN_QUOTA_SHARES`] and cannot cause `Capacity` exhaustion for any other connection slot
 /// within its floor, [`Principal::Local`], or [`Principal::Inbox`] (#1178).
 #[test]

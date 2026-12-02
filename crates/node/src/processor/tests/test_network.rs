@@ -592,8 +592,14 @@ async fn test_provider_exposes_sent_and_received_peer_measurements() {
 async fn test_processor_e2e_handshake_exchanges_verified_public_keys() {
     let _network_guard = network_test_guard().await;
 
-    let p1 = Arc::new(prepare_processor().await);
-    let p2 = Arc::new(prepare_processor().await);
+    let k1 = SecretKey::random();
+    let k2 = SecretKey::random();
+    let p1 = Arc::new(
+        prepare_processor_with_identity_key_network_and_virtual_nodes(k1.clone(), 1, 0).await,
+    );
+    let p2 = Arc::new(
+        prepare_processor_with_identity_key_network_and_virtual_nodes(k2.clone(), 1, 0).await,
+    );
     let provider1 = Provider::from_processor(Arc::clone(&p1));
     let provider2 = Provider::from_processor(Arc::clone(&p2));
     provider1.set_backend().unwrap();
@@ -659,6 +665,53 @@ async fn test_processor_e2e_handshake_exchanges_verified_public_keys() {
                 .unwrap()
         )
     );
+
+    // F-04 & F-06 end-to-end witness: rotate p2's session key (so responder_public_key becomes a
+    // retained previous session key) AND rotate p1's session key concurrently with multi-frame
+    // stream emission; every frame still verifies `sender_public_key == origin_delegatee` and
+    // arrives in `take_e2e_events()` with authenticated Base64 `plaintext`.
+    let now_ms = rings_core::utils::get_epoch_ms();
+    p2.renew_delegatee_key(
+        rings_core::delegation::DelegateeKey::new_with_seckey(&k2).unwrap(),
+        now_ms,
+    )
+    .unwrap();
+    let expected_body = b"multi-frame e2e body across sender and receiver session rotation";
+    let (send_res, _) = tokio::join!(
+        p1.send_e2e_message_with_frame_len(did2, responder_public_key, expected_body, 8),
+        async {
+            p1.renew_delegatee_key(
+                rings_core::delegation::DelegateeKey::new_with_seckey(&k1).unwrap(),
+                now_ms,
+            )
+            .unwrap();
+        }
+    );
+    let stream_id = send_res.unwrap().to_string();
+    let mut frames = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            for ev in provider2.take_e2e_events().unwrap().events {
+                if ev.kind == "streamFrame" && ev.stream_id.as_deref() == Some(stream_id.as_str()) {
+                    frames.push(ev);
+                }
+            }
+            if frames.iter().any(|ev| ev.is_final == Some(true))
+                && frames.len() == expected_body.len().div_ceil(8)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("provider2 must decrypt all E2E stream frames across session rotation");
+    frames.sort_by_key(|ev| ev.sequence);
+    let decrypted: Vec<u8> = frames
+        .iter()
+        .flat_map(|ev| base64::decode(ev.plaintext.as_ref().expect("decrypted plaintext")).unwrap())
+        .collect();
+    assert_eq!(decrypted, expected_body);
 }
 
 /// Secret of the sender key on [`e2e_test_frame`]; any fixed key serves, since only sequence

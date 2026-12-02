@@ -241,6 +241,65 @@ impl BuiltinProtocol {
     }
 }
 
+/// Validated custom extension namespace (`1..=MAX_PROTOCOL_NAMESPACE_LEN` UTF-8 bytes, disjoint
+/// from every [`BuiltinProtocol`] name so `|Rep| == |Spec|` holds at the Rust type level).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct CustomProtocolName(String);
+
+impl CustomProtocolName {
+    /// Construct a validated custom extension namespace, rejecting empty, oversized, or builtin names.
+    pub fn new(namespace: impl Into<String>) -> Result<Self> {
+        let name = namespace.into();
+        if name.is_empty() || name.len() > MAX_PROTOCOL_NAMESPACE_LEN {
+            return Err(Error::InvalidMessage(format!(
+                "invalid protocol namespace length {}",
+                name.len()
+            )));
+        }
+        if BuiltinProtocol::from_namespace(name.as_str()).is_some() {
+            return Err(Error::InvalidMessage(format!(
+                "custom protocol namespace {name:?} shadows builtin protocol"
+            )));
+        }
+        Ok(Self(name))
+    }
+
+    /// Borrow the validated custom namespace string.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::ops::Deref for CustomProtocolName {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for CustomProtocolName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for CustomProtocolName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CustomProtocolName {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Protocol discriminator of an application-plane message ([`AppMessage`]).
 ///
 /// Canonical wire law (`|Rep| == |Spec|`):
@@ -249,48 +308,14 @@ impl BuiltinProtocol {
 ///   [`Self::Builtin`], and
 /// - custom extension namespaces (`1..=128` UTF-8 bytes disjoint from every builtin name) travel
 ///   as [`Self::Named`].
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum ProtocolId {
     /// Raw caller payload bytes without an extension namespace.
     Raw,
     /// Builtin extension protocol identifier.
     Builtin(BuiltinProtocol),
     /// Custom named extension protocol (`1..=128` UTF-8 bytes, never shadowing a builtin name).
-    Named(String),
-}
-
-/// Serde wire mirror of [`ProtocolId`] validated on deserialization.
-#[derive(Deserialize)]
-#[serde(rename = "ProtocolId")]
-enum ProtocolIdWire {
-    /// Raw caller payload bytes without an extension namespace.
-    Raw,
-    /// Builtin extension protocol identifier.
-    Builtin(BuiltinProtocol),
-    /// Custom named extension protocol.
-    Named(String),
-}
-
-impl<'de> Deserialize<'de> for ProtocolId {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        match ProtocolIdWire::deserialize(deserializer)? {
-            ProtocolIdWire::Raw => Ok(Self::Raw),
-            ProtocolIdWire::Builtin(builtin) => Ok(Self::Builtin(builtin)),
-            ProtocolIdWire::Named(name) => {
-                if name.is_empty() || name.len() > MAX_PROTOCOL_NAMESPACE_LEN {
-                    return Err(serde::de::Error::custom("invalid ProtocolId::Named length"));
-                }
-                if BuiltinProtocol::from_namespace(name.as_str()).is_some() {
-                    return Err(serde::de::Error::custom(
-                        "non-canonical ProtocolId::Named shadows builtin protocol",
-                    ));
-                }
-                Ok(Self::Named(name))
-            }
-        }
-    }
+    Named(CustomProtocolName),
 }
 
 impl ProtocolId {
@@ -307,16 +332,10 @@ impl ProtocolId {
 
     /// Map a non-empty extension `namespace` (`<= 128` bytes) to its canonical [`ProtocolId`].
     pub fn from_namespace(namespace: &str) -> Result<Self> {
-        if namespace.is_empty() || namespace.len() > MAX_PROTOCOL_NAMESPACE_LEN {
-            return Err(Error::InvalidMessage(format!(
-                "invalid protocol namespace length {}",
-                namespace.len()
-            )));
-        }
         if let Some(builtin) = BuiltinProtocol::from_namespace(namespace) {
             return Ok(Self::Builtin(builtin));
         }
-        Ok(Self::Named(namespace.to_owned()))
+        CustomProtocolName::new(namespace).map(Self::Named)
     }
 
     /// Return the extension namespace string of this protocol, or `None` for [`Self::Raw`].

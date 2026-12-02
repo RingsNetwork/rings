@@ -158,14 +158,27 @@ impl BoundCallback {
 
     /// Verify one frame resolved on `link`, lease the sessions it carried inline and renew the
     /// leases its references found short, confirm them, then gate the frame.
+    ///
+    /// Link hop-authority law: on a bound connection with `link.peer()`, the outer hop proof
+    /// (`forwarder` when relayed, or `transaction.verification` when `forwarder == None`) must be
+    /// signed by `link.peer()` so a relay cannot strip `forwarder` or inject another hop's frame.
     async fn admit_on_link(
         &self,
         link: PendingConnectionAttempt,
         resolved: ResolvedFrame,
         lease: InboundFrameLease,
     ) -> std::result::Result<(), TransportCallbackError> {
-        let peer = Some(link.peer());
+        let link_peer = link.peer();
+        let peer = Some(link_peer);
         let ResolvedFrame { payload, encoding } = resolved;
+        if payload.last_hop_signer() != link_peer {
+            self.processor.record_receive_failure_now(peer).await;
+            return Err(crate::error::Error::InvalidMessage(format!(
+                "inbound link hop signer {} does not match bound peer {link_peer}",
+                payload.last_hop_signer()
+            ))
+            .into());
+        }
         // A slot that resolved from this link's lessor table carries an established delegator
         // authorization (`SlotEncoding::delegator_authorization`).
         let authorization = encoding.map(SlotEncoding::delegator_authorization);

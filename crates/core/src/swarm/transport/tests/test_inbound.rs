@@ -477,4 +477,37 @@ fn hold_saturated_application_capacity(
     Ok(capacity_holds)
 }
 
+/// Link hop-authority refinement witness (`F-05`): when `PacketRoute::{Direct, OriginRouted}`
+/// elides `forwarder` (`#1384`), an admitted link with `pending.peer` refuses any payload whose
+/// `last_hop_signer()` is not `pending.peer` (such as a stripped `forwarder` on a third-party
+/// origin transaction), preventing an expired-session relay from injecting unauthenticated hops or
+/// occupying `LINK_PEER_RESERVE`.
+#[tokio::test]
+async fn test_bound_link_rejects_stripped_forwarder_from_third_party_origin() -> Result<()> {
+    let transport = default_transport()?;
+    let recorder = ApplicationRecorder::attach(&transport)?;
+    let pending = pending_peer(&transport).await?;
+    pending.admit(&transport).await?;
+
+    let third_party = DelegateeKey::new_with_seckey(&SecretKey::random())?;
+    let forged_direct = local_wire(
+        Message::custom(b"stripped-forwarder-hop")?,
+        &third_party,
+        transport.dht.did,
+    )?;
+    let res = pending
+        .callback
+        .on_admitted_message_for_test(&pending.peer.to_string(), &forged_direct)
+        .await;
+    assert!(
+        matches!(
+            res.as_ref().map_err(|e| e.downcast_ref::<Error>()),
+            Err(Some(Error::InvalidMessage(msg))) if msg.contains("inbound link hop signer")
+        ),
+        "expected link hop signer mismatch error, got {res:?}"
+    );
+    assert_eq!(recorder.observed(), 0);
+    Ok(())
+}
+
 mod measurement;

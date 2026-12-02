@@ -738,3 +738,98 @@ fn test_retract_claim_actor_binding_and_cache_capacity_error_propagation() -> Re
         Ok::<(), Error>(())
     })
 }
+
+/// Byzantine carrier refinement witness (`F-02` & `F-07`, `|VerifiedCarrier| == |HonestIssuedCarrier|`):
+/// 1. Mutating `dot.index` (`1`, `ENTRY_DATA_MAX_LEN as u32`, `u32::MAX`) under an honest author's
+///    valid `SignedDataMutation` (`leaf_index == 0`) is rejected on sync/fetch admission so an
+///    adversary cannot defeat a `(V, 0)` tombstone and resurrect retracted data (`NoResurrection`).
+/// 2. Mutating `remove_dot.index` to `ENTRY_DATA_MAX_LEN` or `u32::MAX`, or stripping
+///    `has_write_witness()` on a value-retraction tombstone, is rejected before entering CRDT state.
+#[test]
+fn test_byzantine_carrier_dot_index_resurrection_and_unbounded_remove_dot_rejected() -> Result<()> {
+    use crate::consts::ENTRY_DATA_MAX_LEN;
+    use crate::dht::entry::EntryTombstone;
+
+    let topic = Entry::gen_did("byzantine-dot-index-and-remove-dot-refinement")?;
+    let author_key = test_data_key(61);
+    let author_did = author_key.delegator_did();
+    let payload = Bytes::from("retracted-secret");
+
+    // Author writes `payload` at `(V, index = 0)` and then retracts it via value-witness Tombstone.
+    let add_op = sign_data_operation(
+        EntryOperation::Extend(with_retention(
+            Entry::new(topic, vec![payload.clone()], EntryKind::Data),
+            NOW_MS + 60_000,
+        ))
+        .stamped(NOW_MS, author_did)?,
+        &author_key,
+        NOW_MS,
+    )?;
+    let honest_add_carrier = add_op.entry().clone();
+    honest_add_carrier
+        .clone()
+        .validate_admissible_at(NOW_MS, TEST_NETWORK_ID)?;
+    assert_eq!(honest_add_carrier.crdt.dots[0].index, 0);
+
+    let retract_v = EntryVersion {
+        counter: 1,
+        ..honest_add_carrier.crdt.dots[0].version
+    };
+    let retract_op = EntryOperation::Tombstone(with_retention(
+        Entry::new(topic, vec![payload.clone()], EntryKind::Data),
+        NOW_MS + 60_000,
+    ))
+    .with_author_proofs_versioned(
+        author_did,
+        MessageSigner::new(&author_key, TEST_NETWORK_ID),
+        NOW_MS,
+        Some(retract_v),
+    )?;
+    let retracted = honest_add_carrier
+        .clone()
+        .operate(NOW_MS, retract_op, author_did)?;
+    assert!(retracted.data.is_empty());
+    assert_eq!(retracted.crdt.tombstones.len(), 1);
+    retracted
+        .clone()
+        .validate_admissible_at(NOW_MS, TEST_NETWORK_ID)?;
+
+    // F-02: Any bumped `dot.index != proof.leaf_index` reusing the author's original signature
+    // would sort strictly above `tombstone = (V, 0)` in `Entry::join`, so admission MUST reject it.
+    for bumped_index in [1_u32, 63, ENTRY_DATA_MAX_LEN as u32, u32::MAX] {
+        let mut forged_add = honest_add_carrier.clone();
+        forged_add.crdt.dots[0].index = bumped_index;
+        assert!(
+            matches!(
+                forged_add.validate_admissible_at(NOW_MS, TEST_NETWORK_ID),
+                Err(Error::DataEntryWriteUnauthorized)
+            ),
+            "bumped dot.index={bumped_index} must fail provenance bijection"
+        );
+    }
+
+    // F-07: Value-retraction tombstones with `remove_dot.index >= ENTRY_DATA_MAX_LEN` or
+    // `remove_dot.version > claim.version` are rejected on carrier admission.
+    let out_of_bounds = u32::try_from(ENTRY_DATA_MAX_LEN).unwrap_or(u32::MAX);
+    for invalid_index in [out_of_bounds, u32::MAX] {
+        let mut forged_remove = retracted.clone();
+        forged_remove.crdt.tombstones[0].dot.index = invalid_index;
+        assert!(matches!(
+            forged_remove.validate_admissible_at(NOW_MS, TEST_NETWORK_ID),
+            Err(Error::DataEntryWriteUnauthorized)
+        ));
+    }
+    let mut ceiling_exceeded = retracted;
+    ceiling_exceeded.crdt.tombstones[0] = EntryTombstone::of(&payload, EntryDot {
+        version: EntryVersion {
+            counter: 2,
+            ..retract_v
+        },
+        index: 0,
+    });
+    assert!(matches!(
+        ceiling_exceeded.validate_admissible_at(NOW_MS, TEST_NETWORK_ID),
+        Err(Error::DataEntryWriteUnauthorized)
+    ));
+    Ok(())
+}

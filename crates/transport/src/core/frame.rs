@@ -293,9 +293,9 @@ pub fn custom_frame_wire_len(payload: &[u8]) -> Option<usize> {
 
 /// Encode `payload` into its wire representation on a transport lane.
 ///
-/// Canonical protocol frames (`tag in 0..=2`) return `payload` unchanged with zero allocation and
+/// Canonical protocol frames (`tag in 0..=3`) return `payload` unchanged with zero allocation and
 /// zero copy (`Bytes` clone); arbitrary raw payloads are framed under `WireFrameTag::RawCustom`
-/// so `CreditSignal` (`tag = 3`) can never be forged by a custom send.
+/// so `CreditSignal` (`tag = 4`) can never be forged by a custom send.
 pub fn encode_custom_frame(payload: Bytes) -> Option<Bytes> {
     if is_canonical_protocol_frame(&payload) {
         Some(payload)
@@ -304,7 +304,7 @@ pub fn encode_custom_frame(payload: Bytes) -> Option<Bytes> {
     }
 }
 
-/// Encode a transport-private [`LaneSignal`] credit control frame (`tag = 3`).
+/// Encode a transport-private [`LaneSignal`] credit control frame (`tag = 4`).
 #[cfg_attr(
     not(any(feature = "native-webrtc", feature = "web-sys-webrtc", test)),
     allow(dead_code)
@@ -330,9 +330,9 @@ pub(crate) enum DecodedTransportFrame {
 
 /// Decode one raw wire datagram arriving on a transport lane.
 ///
-/// Canonical protocol frames (`tag in 0..=2`) return `raw` verbatim (zero copy); `RawCustom`
-/// frames (`tag = 4`) slice off the 9-byte header (`raw.slice(FRAME_HEADER_LEN..)`, zero copy);
-/// `CreditSignal` frames (`tag = 3`) deserialize their [`LaneSignal`] body.
+/// Canonical protocol frames (`tag in 0..=3`) return `raw` verbatim (zero copy); `RawCustom`
+/// frames (`tag = 5`) slice off the 9-byte header (`raw.slice(FRAME_HEADER_LEN..)`, zero copy);
+/// `CreditSignal` frames (`tag = 4`) deserialize their [`LaneSignal`] body.
 pub(crate) fn decode_transport_frame(
     raw: Bytes,
 ) -> Result<DecodedTransportFrame, InboundFrameError> {

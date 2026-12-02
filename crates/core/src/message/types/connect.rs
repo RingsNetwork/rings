@@ -244,6 +244,25 @@ pub struct ConnectNode {
 }
 
 impl ConnectNode {
+    /// Construct a [`ConnectNode`] after verifying `handshake.len() <= MAX_HANDSHAKE_BYTES`.
+    pub fn try_new(
+        step: ConnectStep,
+        handshake: impl Into<Bytes>,
+        dht_protocol_mode: DhtProtocolMode,
+        relay_custody: RelayCustody,
+    ) -> Result<Self> {
+        let handshake = handshake.into();
+        if handshake.len() > MAX_HANDSHAKE_BYTES {
+            return Err(Error::HandshakeAboveMax(handshake.len()));
+        }
+        Ok(Self {
+            step,
+            handshake,
+            dht_protocol_mode,
+            relay_custody,
+        })
+    }
+
     /// Construct a [`ConnectNode`] for an explicit [`ConnectStep`].
     pub fn new(
         step: ConnectStep,

@@ -373,6 +373,21 @@ impl Swarm {
             .await
     }
 
+    /// [`Self::send_message`] signing the transaction with a caller-pinned `delegatee` session key
+    /// so multi-frame encrypted streams remain bound to a single `origin_delegatee` across
+    /// concurrent session renewals.
+    pub async fn send_message_with_delegatee(
+        &self,
+        data: ApplicationData,
+        destination: Did,
+        delegatee: &DelegateeKey,
+    ) -> Result<uuid::Uuid> {
+        self.transport
+            .application_egress_with_delegatee(delegatee)
+            .send_message(Message::from(data), destination)
+            .await
+    }
+
     /// Send application `data` directly to an already connected peer, without a Chord lookup.
     ///
     /// This preserves an application protocol's explicit next-hop selection. Callers must
