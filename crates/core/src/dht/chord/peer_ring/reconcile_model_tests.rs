@@ -552,9 +552,33 @@ fn law_fallback_pagination_preserves_cursor_across_bounded_sessions_until_tail_c
         Some(synthetic_item(shared_prefix_len).key)
     );
 
-    // Periodic offer #2: resumes fallback directly at `after: Some(key(32_768))` and recovers all
-    // 300 missing tail keys in one page (`FallbackPage::Last`), clearing `fallback_cursor`!
+    // Interrupted resumption: if the resumed FallbackItems request/reply is dropped and the active
+    // session expires after `RECONCILE_SESSION_IDLE_TTL_MS`, the checkpoint is still preserved!
     now_ms += 15_000;
+    let mut dropped_cur = Some(sketch_0.clone());
+    while let Some(inbound) = dropped_cur.take() {
+        if let Some(req) = pure_receiver_step(&mut sessions, peer, &local_now, &inbound, now_ms)? {
+            if matches!(req.continuation, ReconcileContinuation::FallbackItems { after } if after.is_some())
+            {
+                // Drop the fallback response!
+                break;
+            }
+            dropped_cur = build_continuation_sketch(
+                scope,
+                req.target_fingerprint,
+                req.continuation,
+                sender_items.clone(),
+            );
+        }
+    }
+    now_ms += RECONCILE_SESSION_IDLE_TTL_MS + 1_000;
+    assert_eq!(
+        sessions.fallback_cursor(&(peer, scope)),
+        Some(synthetic_item(shared_prefix_len).key)
+    );
+
+    // Periodic offer #2 (after interruption): resumes fallback directly at `after: Some(key(32_768))`
+    // and recovers all 300 missing tail keys in one page (`FallbackPage::Last`), clearing `fallback_cursor`!
     let mut cur = Some(sketch_0);
     while let Some(inbound) = cur.take() {
         if let Some(req) = pure_receiver_step(&mut sessions, peer, &local_now, &inbound, now_ms)? {

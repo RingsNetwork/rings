@@ -277,8 +277,14 @@ impl ReconcileSessions {
                 phase,
                 updated_at_ms,
             } => {
-                if matches!(phase, SessionPhase::Fallback { .. }) {
-                    self.remove_fallback_cursor(&key);
+                if let SessionPhase::Fallback {
+                    expected_after: Some(cursor),
+                    pages_remaining,
+                } = phase
+                {
+                    if pages_remaining < MAX_RECONCILE_FALLBACK_PAGES {
+                        self.put_fallback_cursor(key, cursor, pinned);
+                    }
                 }
                 self.put(key, remote_fingerprint, phase, pinned, updated_at_ms);
             }

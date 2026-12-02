@@ -898,6 +898,16 @@ fn test_key_path_for_config_aligns_cli_init_relative_paths_with_read_fs() {
             fs::canonicalize(&stored_symlink).expect("canonical stored symlink key"),
             fs::canonicalize(&srv_key).expect("canonical srv/keys/key")
         );
+
+        // Leaf key-file symlinks (`node/key_link -> key-v1`) preserve the symlink name `"key_link"`
+        // rather than dereferencing to `"key-v1"`, keeping atomic symlink rotation intact.
+        fs::write(node_dir.join("key-v1"), dumped_delegatee_key()).expect("write node/key-v1");
+        std::os::unix::fs::symlink("key-v1", node_dir.join("key_link"))
+            .expect("symlink node/key_link -> key-v1");
+        let rel_leaf_symlink = rel_node_key.with_file_name("key_link");
+        let stored_leaf = Config::key_path_for_config(&rel_leaf_symlink, &rel_node_cfg)
+            .expect("preserve leaf symlink name");
+        assert_eq!(stored_leaf, "key_link");
     }
 
     let _ = fs::remove_dir_all(root);

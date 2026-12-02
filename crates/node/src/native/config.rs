@@ -489,18 +489,21 @@ impl Config {
         }
         let cwd = std::env::current_dir().map_err(|e| Error::OpenFileError(e.to_string()))?;
         let raw_abs_key = cwd.join(&expanded_key);
-        let canonicalize_target = |target: &std::path::Path| -> Option<std::path::PathBuf> {
-            if let Ok(canon) = fs::canonicalize(target) {
-                return Some(canon);
-            }
-            match target.components().next_back()? {
-                std::path::Component::Normal(name) => {
-                    let parent = target.parent()?;
-                    Some(fs::canonicalize(parent).ok()?.join(name))
+        let canonicalize_parent_preserving_leaf =
+            |target: &std::path::Path| -> Option<std::path::PathBuf> {
+                match target.components().next_back()? {
+                    std::path::Component::Normal(name) => {
+                        let parent = target.parent()?;
+                        let dir = if parent.as_os_str().is_empty() {
+                            std::path::Path::new(".")
+                        } else {
+                            parent
+                        };
+                        Some(fs::canonicalize(dir).ok()?.join(name))
+                    }
+                    _ => fs::canonicalize(target).ok(),
                 }
-                _ => None,
-            }
-        };
+            };
         let expanded_cfg = expand_home(config_path.as_ref())?;
         let raw_abs_cfg = if expanded_cfg.is_absolute() {
             expanded_cfg
@@ -513,7 +516,7 @@ impl Config {
             }
             _ => None,
         };
-        if let Some(real_key) = canonicalize_target(&raw_abs_key) {
+        if let Some(real_key) = canonicalize_parent_preserving_leaf(&raw_abs_key) {
             if let Some(ref cfg_dir) = canon_cfg_dir {
                 if let Ok(rel) = real_key.strip_prefix(cfg_dir) {
                     if !rel.as_os_str().is_empty() {
