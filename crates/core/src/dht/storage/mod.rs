@@ -227,6 +227,15 @@ impl StorageTargetSnapshot {
         !self.vnodes.positions_for_owner(peer).is_empty()
     }
 
+    /// Return a view of this snapshot whose virtual-node ring also includes `peer` (`owners ∪ {peer}`),
+    /// enabling symmetric scope agreement across directed Chord edges when `peer` is connected.
+    pub(crate) fn with_vnode_peer(&self, peer: Did) -> Self {
+        Self {
+            state: self.state.clone(),
+            vnodes: self.vnodes.with_extra_owner(peer),
+        }
+    }
+
     /// Classify whether `placement_key` is owned locally or by a remote [`StorageSyncDestination`]
     /// in this snapshot.
     pub(crate) fn target_for(&self, placement_key: Did) -> StorageSyncTarget {

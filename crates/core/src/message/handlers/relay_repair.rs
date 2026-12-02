@@ -41,7 +41,15 @@ pub(crate) async fn send_reconcile_sketches(
             continue;
         };
         let msg = Message::EntrySync(EntrySync::ReconcileSketch(sketch));
-        if let Err(error) = transport.protocol_egress().send_message(msg, peer).await {
+        let send_res = if transport.get_connection(peer).is_some() {
+            transport
+                .protocol_egress()
+                .send_direct_message(msg, peer)
+                .await
+        } else {
+            transport.protocol_egress().send_message(msg, peer).await
+        };
+        if let Err(error) = send_res {
             outcome = StorageRepairOutcome::Deferred;
             tracing::debug!(
                 local = %transport.dht.did,
@@ -74,24 +82,29 @@ pub(super) async fn handle_reconcile_sketch(
     sketch: &EntryReconcileSketch,
 ) -> Result<()> {
     let ctx = context.payload();
+    let origin = ctx.transaction.origin();
+    let peer_connected =
+        ctx.forwarder.is_none() && handler.transport.get_connection(origin).is_some();
     let Some(request) = handler
         .dht
-        .ingest_reconcile_sketch(
-            ctx.transaction.origin(),
+        .ingest_reconcile_sketch_with_connection(
+            origin,
             sketch,
             handler.transport.storage_redundancy(),
+            peer_connected,
             context.now_ms(),
         )
         .await?
     else {
         return Ok(());
     };
-    handler
-        .run_effects([CoreEffect::send_report_message(
-            ctx,
-            Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request)),
-        )])
-        .await
+    let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request));
+    let effect = if peer_connected {
+        CoreEffect::send_direct_message(reply, origin)
+    } else {
+        CoreEffect::send_report_message(ctx, reply)
+    };
+    handler.run_effects([effect]).await
 }
 
 /// Answer an inbound [`EntryReconcileRequest`] from the authenticated origin by copying any
@@ -103,12 +116,15 @@ pub(super) async fn handle_reconcile_request(
 ) -> Result<()> {
     let ctx = context.payload();
     let requester = ctx.transaction.origin();
+    let peer_connected =
+        ctx.forwarder.is_none() && handler.transport.get_connection(requester).is_some();
     let (copies, next_sketch) = handler
         .dht
-        .answer_reconcile_request(
+        .answer_reconcile_request_with_connection(
             requester,
             request,
             handler.transport.storage_redundancy(),
+            peer_connected,
             context.now_ms(),
         )
         .await?;
@@ -125,12 +141,13 @@ pub(super) async fn handle_reconcile_request(
         .await?;
     }
     if let Some(sketch) = next_sketch {
-        handler
-            .run_effects([CoreEffect::send_report_message(
-                ctx,
-                Message::EntrySync(EntrySync::ReconcileSketch(sketch)),
-            )])
-            .await?;
+        let msg = Message::EntrySync(EntrySync::ReconcileSketch(sketch));
+        let effect = if peer_connected {
+            CoreEffect::send_direct_message(msg, requester)
+        } else {
+            CoreEffect::send_report_message(ctx, msg)
+        };
+        handler.run_effects([effect]).await?;
     }
     Ok(())
 }

@@ -761,3 +761,116 @@ async fn test_repeated_initial_sketch_preserves_frontier_and_clock_rollback_is_f
     node_b.swarm.close().await?;
     Ok(())
 }
+
+/// Law (Asymmetric Directed Topology Edge Push-Parity):
+/// When `node_a` references connected peer `node_b` (`knows_vnode_owner(b) == true`) while
+/// `node_b` has NOT admitted `node_a` into `node_b`'s routing table (`knows_vnode_owner(a) == false`),
+/// `node_a`'s `repair_storage()` replaces `EntrySync::Push` with `EntryReconcileSketch`, and
+/// `node_b` reconciles and persists all missing `b`-owned placements over the direct link without
+/// starving behind the asymmetric topology edge.
+#[tokio::test]
+async fn test_asymmetric_topology_edge_reconciles_affine_storage_without_push_starvation(
+) -> Result<()> {
+    let k1 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000011")?;
+    let k2 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000022")?;
+    let k3 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000033")?;
+    let redundancy = 4_u16;
+    let node_a = build_vnode_node(&k1, redundancy, 8)?;
+    let node_b = build_vnode_node(&k2, redundancy, 8)?;
+    let node_c = build_vnode_node(&k3, redundancy, 8)?;
+
+    manually_establish_connection(&node_a.swarm, &node_b.swarm).await;
+    manually_establish_connection(&node_a.swarm, &node_c.swarm).await;
+    manually_establish_connection(&node_b.swarm, &node_c.swarm).await;
+    wait_for_msgs([&node_a, &node_b, &node_c]).await;
+
+    // Directed edge `A -> B`: A knows `{A, B, C}`, whereas B only knows `{B, C}` (B excludes A!).
+    node_a.dht().admit_connected(node_b.did(), None)?;
+    node_a.dht().admit_connected(node_c.did(), None)?;
+    node_b.dht().remove(node_a.did())?;
+    node_b.dht().admit_connected(node_c.did(), None)?;
+    node_c.dht().admit_connected(node_a.did(), None)?;
+    node_c.dht().admit_connected(node_b.did(), None)?;
+    assert!(node_a
+        .dht()
+        .storage_target_snapshot()?
+        .knows_vnode_owner(node_b.did()));
+    assert!(!node_b
+        .dht()
+        .storage_target_snapshot()?
+        .knows_vnode_owner(node_a.did()));
+
+    // Seed 12 entries ONLY at A-owned placements; collect exact push-parity placements `p` that
+    // `node_a` targets to `PhysicalOwner(node_b)` and `node_b` admits as `Local`.
+    let _ = seed_shared_entries(&node_a, &node_b, redundancy, "asym-edge", 0, 12, false).await?;
+    let b_target = crate::dht::StorageSyncTarget::Remote(
+        crate::dht::StorageSyncDestination::PhysicalOwner(node_b.did()),
+    );
+    let mut expected_on_b = Vec::new();
+    for (k, entry) in node_a.dht().storage.get_all().await? {
+        let entry: Entry = entry;
+        for p in entry.did.rotate_affine(redundancy)? {
+            if node_a.dht().storage_sync_target(p)? == b_target
+                && node_b.dht().storage_sync_target(p)? == StorageSyncTarget::Local
+            {
+                expected_on_b.push(p);
+            }
+        }
+        let _ = k;
+    }
+    expected_on_b.sort();
+    expected_on_b.dedup();
+    assert!(!expected_on_b.is_empty());
+    while node_a.try_listen_once().await.is_some() {}
+    while node_b.try_listen_once().await.is_some() {}
+    while node_c.try_listen_once().await.is_some() {}
+
+    node_a.swarm.stabilizer().repair_storage().await?;
+    wait_until_result("asymmetric repair quiescent", || {
+        Ok(swarms_quiescent([
+            node_a.swarm.as_ref(),
+            node_b.swarm.as_ref(),
+            node_c.swarm.as_ref(),
+        ]))
+    })
+    .await?;
+
+    for &b_placement in &expected_on_b {
+        let key_str = StorageKey::new(EntryKind::Data, b_placement).to_string();
+        assert!(
+            node_b.dht().storage.get(&key_str).await?.is_some(),
+            "asymmetric edge A -> B failed to deliver B-owned placement {b_placement}"
+        );
+    }
+
+    // Subsequent repair pass must settle silently in 1 sketch with 0 requests and 0 pushes!
+    while node_a.try_listen_once().await.is_some() {}
+    while node_b.try_listen_once().await.is_some() {}
+    while node_c.try_listen_once().await.is_some() {}
+    node_a.swarm.stabilizer().repair_storage().await?;
+    wait_until_result("asymmetric converged repair quiescent", || {
+        Ok(swarms_quiescent([
+            node_a.swarm.as_ref(),
+            node_b.swarm.as_ref(),
+            node_c.swarm.as_ref(),
+        ]))
+    })
+    .await?;
+    while let Some(payload) = node_b.try_listen_once().await {
+        assert!(
+            !matches!(
+                payload.transaction.data::<Message>()?,
+                Message::EntrySync(EntrySync::Push(_))
+            ),
+            "converged asymmetric edge must emit zero Push frames"
+        );
+    }
+
+    node_a.swarm.close().await?;
+    node_b.swarm.close().await?;
+    node_c.swarm.close().await?;
+    Ok(())
+}

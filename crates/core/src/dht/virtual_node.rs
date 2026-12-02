@@ -152,6 +152,15 @@ impl StorageVirtualNodes {
         self.derive_owner_positions(owner_did)
     }
 
+    /// Return a cloned registry additionally including `owner_did` when virtual nodes are enabled.
+    pub fn with_extra_owner(&self, owner_did: Did) -> Self {
+        let mut next = self.clone();
+        if next.config.is_enabled() {
+            next.owners.insert(owner_did);
+        }
+        next
+    }
+
     /// Return all registered virtual positions.
     pub fn positions(&self) -> Vec<VirtualNode> {
         let mut positions = Vec::new();

@@ -54,6 +54,8 @@ struct InboundReconcileContext<'a> {
     sender: Did,
     /// Protocol mode `storage_redundancy`.
     redundancy: u16,
+    /// Whether `sender` currently holds a live direct transport connection with this node.
+    peer_connected: bool,
     /// Captured topology snapshot when `scope == ReconcileScope::AffineStorage`.
     snapshot: Option<&'a StorageTargetSnapshot>,
     /// Current logical epoch timestamp (ms).
@@ -86,12 +88,18 @@ impl PeerRing {
         Ok(())
     }
 
-    /// Return whether `peer` is an authorized topology partner for `scope`.
+    /// Return whether `peer` is an authorized partner for `scope`.
+    ///
+    /// For `AffineStorage`, Chord topology references are directed: `A` may reference connected
+    /// peer `B` (suppressing `EntrySync::Push` in favor of a sketch) before `B`'s routing table
+    /// includes `A`. Admitting `peer_connected || knows_vnode_owner(peer)` preserves asymmetric
+    /// push-parity while still rejecting unreferenced non-neighbor Sybils in `O(1)`.
     fn permits_reconcile_peer(
         &self,
         peer: Did,
         scope: ReconcileScope,
         redundancy: u16,
+        peer_connected: bool,
         snapshot: Option<&StorageTargetSnapshot>,
     ) -> Result<bool> {
         if peer == self.did {
@@ -102,9 +110,8 @@ impl PeerRing {
                 let (prev, next) = self.relay_chain_neighbours()?;
                 Ok(prev == Some(peer) || next == Some(peer))
             }
-            ReconcileScope::AffineStorage => {
-                Ok(redundancy > 1 && snapshot.is_some_and(|s| s.knows_vnode_owner(peer)))
-            }
+            ReconcileScope::AffineStorage => Ok(redundancy > 1
+                && (peer_connected || snapshot.is_some_and(|s| s.knows_vnode_owner(peer)))),
         }
     }
 
@@ -229,11 +236,18 @@ impl PeerRing {
                 let Some(snapshot) = ctx.snapshot.filter(|_| ctx.redundancy > 1) else {
                     return Ok(Vec::new());
                 };
+                let augmented;
+                let effective = if ctx.peer_connected && !snapshot.knows_vnode_owner(ctx.sender) {
+                    augmented = snapshot.with_vnode_peer(ctx.sender);
+                    &augmented
+                } else {
+                    snapshot
+                };
                 let (by_placement, coalesced) = self
                     .live_data_by_placement_and_coalesced(ctx.now_ms)
                     .await?;
                 reconcile_model::compute_local_affine_items(
-                    snapshot,
+                    effective,
                     &by_placement,
                     &coalesced,
                     ctx.sender,
@@ -322,7 +336,8 @@ impl PeerRing {
         ))
     }
 
-    /// Process an inbound [`EntryReconcileSketch`] from `sender`.
+    /// Process an inbound [`EntryReconcileSketch`] from `sender` (topology-only admission).
+    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(crate) async fn ingest_reconcile_sketch(
         &self,
         sender: Did,
@@ -330,17 +345,37 @@ impl PeerRing {
         redundancy: u16,
         now_ms: u128,
     ) -> Result<Option<EntryReconcileRequest>> {
+        self.ingest_reconcile_sketch_with_connection(sender, sketch, redundancy, false, now_ms)
+            .await
+    }
+
+    /// Process an inbound [`EntryReconcileSketch`] from `sender` with explicit link-liveness witness.
+    pub(crate) async fn ingest_reconcile_sketch_with_connection(
+        &self,
+        sender: Did,
+        sketch: &EntryReconcileSketch,
+        redundancy: u16,
+        peer_connected: bool,
+        now_ms: u128,
+    ) -> Result<Option<EntryReconcileRequest>> {
         let now_ms = self.read_epoch_ms_for(now_ms);
         let snapshot = matches!(sketch.scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
             .transpose()?;
-        if !self.permits_reconcile_peer(sender, sketch.scope, redundancy, snapshot.as_ref())? {
+        if !self.permits_reconcile_peer(
+            sender,
+            sketch.scope,
+            redundancy,
+            peer_connected,
+            snapshot.as_ref(),
+        )? {
             return Ok(None);
         }
         let session_key = (sender, sketch.scope);
         let ctx = InboundReconcileContext {
             sender,
             redundancy,
+            peer_connected,
             snapshot: snapshot.as_ref(),
             now_ms,
         };
@@ -416,7 +451,8 @@ impl PeerRing {
         self.commit_round_plan(ctx, sketch, plan).await
     }
 
-    /// Answer an inbound [`EntryReconcileRequest`] from `requester` without mutating local storage.
+    /// Answer an inbound [`EntryReconcileRequest`] from `requester` (topology-only admission).
+    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(crate) async fn answer_reconcile_request(
         &self,
         requester: Did,
@@ -424,11 +460,30 @@ impl PeerRing {
         redundancy: u16,
         now_ms: u128,
     ) -> Result<(Vec<PlacedEntry>, Option<EntryReconcileSketch>)> {
+        self.answer_reconcile_request_with_connection(requester, request, redundancy, false, now_ms)
+            .await
+    }
+
+    /// Answer an inbound [`EntryReconcileRequest`] from `requester` without mutating local storage.
+    pub(crate) async fn answer_reconcile_request_with_connection(
+        &self,
+        requester: Did,
+        request: &EntryReconcileRequest,
+        redundancy: u16,
+        peer_connected: bool,
+        now_ms: u128,
+    ) -> Result<(Vec<PlacedEntry>, Option<EntryReconcileSketch>)> {
         let now_ms = self.read_epoch_ms_for(now_ms);
         let snapshot = matches!(request.scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
             .transpose()?;
-        if !self.permits_reconcile_peer(requester, request.scope, redundancy, snapshot.as_ref())? {
+        if !self.permits_reconcile_peer(
+            requester,
+            request.scope,
+            redundancy,
+            peer_connected,
+            snapshot.as_ref(),
+        )? {
             return Ok((Vec::new(), None));
         }
         let need_items = !matches!(
@@ -463,9 +518,16 @@ impl PeerRing {
             }
             ReconcileScope::AffineStorage => match snapshot.as_ref() {
                 Some(snap) if !request.wanted_keys.is_empty() || need_items => {
+                    let augmented;
+                    let effective = if peer_connected && !snap.knows_vnode_owner(requester) {
+                        augmented = snap.with_vnode_peer(requester);
+                        &augmented
+                    } else {
+                        snap
+                    };
                     let (_, coalesced) = self.live_data_by_placement_and_coalesced(now_ms).await?;
                     reconcile_model::compute_affine_answer(
-                        snap,
+                        effective,
                         &coalesced,
                         requester,
                         redundancy,
