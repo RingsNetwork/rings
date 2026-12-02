@@ -1,5 +1,16 @@
 [
   {
+    "slug": "how-rings-guarantees-network-correctness-with-formal-verification",
+    "title": "How Rings Guarantees Network Correctness with Formal Verification",
+    "published": "2026-12-02",
+    "author": "Ryan Kung",
+    "author_url": "https://medium.com/@ryankung",
+    "medium_url": "",
+    "cover": "/assets/blog/how-rings-guarantees-network-correctness-with-formal-verification/cover.png",
+    "summary": "From algebraic carriers and monadic effect isolation to zero-drift Stateright suites, an in-house Wasm-compatible Rust model checker, and 54 refuted safety mutants across 9.50M reachable states.",
+    "tags": ["Formal Verification", "Stateright", "Chord DHT", "WebAssembly", "Correctness"]
+  },
+  {
     "slug": "we-removed-the-last-dark-cloud-over-rings-network",
     "title": "We Removed the Last Dark Cloud Over Rings Network",
     "published": "2026-11-23",

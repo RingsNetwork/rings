@@ -434,6 +434,11 @@ def render_blog_index_html(posts: list[BlogPost]) -> str:
     cards: list[str] = []
     for post in posts:
         tags_html = "".join(f"<li>{html.escape(tag)}</li>" for tag in post.tags)
+        medium_card_html = (
+            f'\n              <span>&middot;</span>\n              <a href="{html.escape(post.medium_url)}" target="_blank" rel="noreferrer">Medium</a>'
+            if post.medium_url
+            else ""
+        )
         cards.append(
             f"""\
         <article class="blog-card">
@@ -444,9 +449,7 @@ def render_blog_index_html(posts: list[BlogPost]) -> str:
             <div class="blog-meta">
               <time datetime="{html.escape(post.published)}">{html.escape(post.published)}</time>
               <span>&middot;</span>
-              <a href="{html.escape(post.author_url)}" target="_blank" rel="noreferrer">{html.escape(post.author)}</a>
-              <span>&middot;</span>
-              <a href="{html.escape(post.medium_url)}" target="_blank" rel="noreferrer">Medium</a>
+              <a href="{html.escape(post.author_url)}" target="_blank" rel="noreferrer">{html.escape(post.author)}</a>{medium_card_html}
               <span>&middot;</span>
               <a href="{html.escape(post.markdown_url)}">Markdown</a>
             </div>
@@ -530,6 +533,11 @@ def render_blog_post_html(post: BlogPost, newer: BlogPost | None, older: BlogPos
     if older:
         nav_links.append(f'<a rel="next" href="{html.escape(older.url)}">{html.escape(older.title)} &rarr;</a>')
     nav_html = "\n          ".join(nav_links)
+    medium_meta_html = (
+        f'\n            <span>&middot;</span>\n            <a href="{html.escape(post.medium_url)}" target="_blank" rel="noreferrer">Read on Medium</a>'
+        if post.medium_url
+        else ""
+    )
 
     return f"""\
 <!doctype html>
@@ -577,9 +585,7 @@ def render_blog_post_html(post: BlogPost, newer: BlogPost | None, older: BlogPos
           <div class="blog-meta">
             <time datetime="{html.escape(post.published)}">{html.escape(post.published)}</time>
             <span>&middot;</span>
-            <a href="{html.escape(post.author_url)}" target="_blank" rel="noreferrer">{html.escape(post.author)}</a>
-            <span>&middot;</span>
-            <a href="{html.escape(post.medium_url)}" target="_blank" rel="noreferrer">Read on Medium</a>
+            <a href="{html.escape(post.author_url)}" target="_blank" rel="noreferrer">{html.escape(post.author)}</a>{medium_meta_html}
             <span>&middot;</span>
             <a href="{html.escape(post.markdown_url)}">Raw Markdown</a>
           </div>
@@ -655,12 +661,13 @@ def render_blog_index_markdown(posts: list[BlogPost]) -> str:
 def render_post_markdown_artifact(post: BlogPost) -> str:
     """Render `https://rings.rs/blog/<slug>.md` with title and canonical frontmatter block."""
 
+    medium_line = f"- Medium URL: {post.medium_url}\n" if post.medium_url else ""
     return (
         f"# {post.title}\n\n"
         f"- Published: {post.published}\n"
         f"- Author: [{post.author}]({post.author_url})\n"
         f"- Canonical URL: {post.url}\n"
-        f"- Medium URL: {post.medium_url}\n\n"
+        f"{medium_line}\n"
         f"{post.markdown}\n"
     )
 

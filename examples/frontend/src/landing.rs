@@ -214,9 +214,9 @@ fn blog_section() -> Html {
                 </p>
             </div>
             <div class="landing-example-grid">
+                { landing_link_card("How Rings Guarantees Network Correctness with Formal Verification", "Zero-drift Stateright suites, an in-house Wasm-compatible Rust model checker, and 54 refuted safety mutants across 9.50M reachable states.", "https://rings.rs/blog/how-rings-guarantees-network-correctness-with-formal-verification/") }
                 { landing_link_card("We Removed the Last Dark Cloud Over Rings Network", "Bridging stateless cryptographic TURN allocations over multi-hop onion::udp circuits so even Symmetric NAT traversal preserves Tor-grade endpoint separation.", "https://rings.rs/blog/we-removed-the-last-dark-cloud-over-rings-network/") }
                 { landing_link_card("From Onion Routing to Onion OP", "Expanding onion privacy from hiding communication endpoints to composing multi-step operations across mutually untrusted nodes.", "https://rings.rs/blog/from-onion-routing-to-onion-op-the-evolution-of-privacy-in-rings/") }
-                { landing_link_card("One Lookup, Many Fingers", "Range-proved finger table convergence for browser meshes and the Stateright finite-state models that verified it.", "https://rings.rs/blog/one-lookup-many-fingers/") }
             </div>
             <div class="landing-actions">
                 { ProjectLink::Blog.anchor("landing-secondary-action") }
