@@ -879,5 +879,26 @@ fn test_key_path_for_config_aligns_cli_init_relative_paths_with_read_fs() {
         "~/.rings/delegatee_key"
     );
 
+    // 4. Symlink + `..` traversal resolves through the symlink target rather than collapsing lexically.
+    #[cfg(unix)]
+    {
+        let real_keys = root.join("srv/keys");
+        let real_subdir = real_keys.join("subdir");
+        fs::create_dir_all(&real_subdir).expect("create srv/keys/subdir");
+        let srv_key = real_keys.join("key");
+        fs::write(&srv_key, dumped_delegatee_key()).expect("write srv/keys/key");
+        let link_path = node_dir.join("link");
+        std::os::unix::fs::symlink(&real_subdir, &link_path)
+            .expect("symlink node/link -> srv/keys/subdir");
+
+        let symlink_dotdot_key = rel_node_key.with_file_name("link").join("../key");
+        let stored_symlink = Config::key_path_for_config(&symlink_dotdot_key, &rel_node_cfg)
+            .expect("normalize symlink/../key");
+        assert_eq!(
+            fs::canonicalize(&stored_symlink).expect("canonical stored symlink key"),
+            fs::canonicalize(&srv_key).expect("canonical srv/keys/key")
+        );
+    }
+
     let _ = fs::remove_dir_all(root);
 }

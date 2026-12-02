@@ -276,7 +276,12 @@ impl ReconcileSessions {
                 remote_fingerprint,
                 phase,
                 updated_at_ms,
-            } => self.put(key, remote_fingerprint, phase, pinned, updated_at_ms),
+            } => {
+                if matches!(phase, SessionPhase::Fallback { .. }) {
+                    self.remove_fallback_cursor(&key);
+                }
+                self.put(key, remote_fingerprint, phase, pinned, updated_at_ms);
+            }
         }
     }
 
@@ -547,7 +552,10 @@ fn precheck_fallback(
                 };
             }
             let first_key = page.items().first().map(|item| item.key);
-            if expected_after.is_some_and(|cursor| first_key.is_none_or(|k| k <= cursor)) {
+            let is_initial_resumed_page = *pages_remaining == MAX_RECONCILE_FALLBACK_PAGES;
+            if !is_initial_resumed_page
+                && expected_after.is_some_and(|cursor| first_key.is_none_or(|k| k <= cursor))
+            {
                 return SketchPrecheck::Settled {
                     session: SessionEffect::Unchanged,
                     reply: None,
@@ -941,7 +949,8 @@ pub(super) fn compute_affine_answer(
     ))
 }
 
-/// Purely build one strictly key-ascending [`FallbackPage`] after `after`.
+/// Purely build one strictly key-ascending [`FallbackPage`] after `after` (wrapping once to `None`
+/// when `after = Some(cursor)` lies at or past the last live item after set shrinkage).
 fn build_fallback_page_sketch(
     scope: ReconcileScope,
     after: Option<Did>,
@@ -950,10 +959,17 @@ fn build_fallback_page_sketch(
     let distinct = unique_items_by_key(items);
     let fingerprint = SetFingerprint::of_items(distinct.iter().copied());
     let mut page: Vec<ReconcileItem> = distinct
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|item| after.is_none_or(|cursor| item.key > cursor))
         .take(MAX_RECONCILE_FALLBACK_ITEMS + 1)
         .collect();
+    if page.is_empty() && after.is_some() {
+        page = distinct
+            .into_iter()
+            .take(MAX_RECONCILE_FALLBACK_ITEMS + 1)
+            .collect();
+    }
     let has_more = page.len() > MAX_RECONCILE_FALLBACK_ITEMS;
     page.truncate(MAX_RECONCILE_FALLBACK_ITEMS);
     let asc = NonEmptyAscItems::try_from_vec(page)?;

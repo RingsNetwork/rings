@@ -575,5 +575,37 @@ fn law_fallback_pagination_preserves_cursor_across_bounded_sessions_until_tail_c
     }
     assert_eq!(collected, expected_missing);
     assert_eq!(sessions.fallback_cursor(&(peer, scope)), None);
+
+    // Regression: if a 64-page scan saves `cursor = key(32_768)` and the sender then expires the
+    // entire suffix `> key(32_768)` while mutating `300` prefix keys (`1..=300`), the next offer
+    // consumes and wraps the stale cursor immediately, repairing all `300` prefix keys in one round!
+    sessions.apply((peer, scope), true, SessionEffect::ExhaustedFallback {
+        next_after: synthetic_item(shared_prefix_len).key,
+    });
+    let mut shrunk_sender = local_now.clone();
+    for (idx, slot) in shrunk_sender.iter_mut().enumerate().take(300) {
+        *slot = synthetic_versioned_item((idx + 1) as u32, 9);
+    }
+    shrunk_sender.truncate(shared_prefix_len as usize);
+    let shrunk_sketch =
+        build_initial_reconcile_sketch(scope, shrunk_sender.clone()).expect("shrunk round-0");
+    let mut repaired_prefix = BTreeSet::new();
+    now_ms += 15_000;
+    let mut cur = Some(shrunk_sketch);
+    while let Some(inbound) = cur.take() {
+        if let Some(req) = pure_receiver_step(&mut sessions, peer, &local_now, &inbound, now_ms)? {
+            for &w in &req.wanted_keys {
+                repaired_prefix.insert(w);
+            }
+            cur = build_continuation_sketch(
+                scope,
+                req.target_fingerprint,
+                req.continuation,
+                shrunk_sender.clone(),
+            );
+        }
+    }
+    assert_eq!(repaired_prefix.len(), 300);
+    assert_eq!(sessions.fallback_cursor(&(peer, scope)), None);
     Ok(())
 }

@@ -469,10 +469,9 @@ impl Config {
     }
 
     /// Express a CLI-supplied `key_path` (`--delegatee-key`) for persistence inside a config file
-    /// at `config_path`: preserves `~`-prefixed and absolute paths verbatim, and resolves CWD-relative
-    /// paths against the current directory before stripping `config_path`'s parent when nested under
-    /// it (so `rings init --delegatee-key node/key --location node/config.yaml` writes `key` and
-    /// `Config::read_fs("node/config.yaml")` loads `node/key` rather than `node/node/key`).
+    /// at `config_path`: preserves `~`-prefixed and absolute paths verbatim, canonicalizes existing
+    /// parent directories before stripping `config_path`'s parent (preserving symlink + `..` OS
+    /// resolution), and falls back to `cwd.join(expanded_key)` without lexical `..` collapsing.
     pub fn key_path_for_config<K, C>(key_path: K, config_path: C) -> Result<String>
     where
         K: AsRef<std::path::Path>,
@@ -484,41 +483,47 @@ impl Config {
                 return Ok(raw_str.to_owned());
             }
         }
-        let normalize_lexical = |path: &std::path::Path| -> std::path::PathBuf {
-            let mut out = std::path::PathBuf::new();
-            for comp in path.components() {
-                match comp {
-                    std::path::Component::CurDir => {}
-                    std::path::Component::ParentDir => {
-                        if !out.pop() {
-                            out.push(comp);
-                        }
-                    }
-                    other => out.push(other),
-                }
-            }
-            out
-        };
         let expanded_key = expand_home(raw_key)?;
         if expanded_key.is_absolute() {
             return Ok(expanded_key.to_string_lossy().into_owned());
         }
         let cwd = std::env::current_dir().map_err(|e| Error::OpenFileError(e.to_string()))?;
-        let abs_key = normalize_lexical(&cwd.join(&expanded_key));
-        let expanded_cfg = expand_home(config_path.as_ref())?;
-        let abs_cfg = if expanded_cfg.is_absolute() {
-            normalize_lexical(&expanded_cfg)
-        } else {
-            normalize_lexical(&cwd.join(&expanded_cfg))
+        let raw_abs_key = cwd.join(&expanded_key);
+        let canonicalize_target = |target: &std::path::Path| -> Option<std::path::PathBuf> {
+            if let Ok(canon) = fs::canonicalize(target) {
+                return Some(canon);
+            }
+            match target.components().next_back()? {
+                std::path::Component::Normal(name) => {
+                    let parent = target.parent()?;
+                    Some(fs::canonicalize(parent).ok()?.join(name))
+                }
+                _ => None,
+            }
         };
-        if let Some(cfg_dir) = abs_cfg.parent() {
-            if let Ok(rel) = abs_key.strip_prefix(cfg_dir) {
-                if !rel.as_os_str().is_empty() {
-                    return Ok(rel.to_string_lossy().into_owned());
+        let expanded_cfg = expand_home(config_path.as_ref())?;
+        let raw_abs_cfg = if expanded_cfg.is_absolute() {
+            expanded_cfg
+        } else {
+            cwd.join(&expanded_cfg)
+        };
+        let canon_cfg_dir = match raw_abs_cfg.components().next_back() {
+            Some(std::path::Component::Normal(_)) => {
+                raw_abs_cfg.parent().and_then(|p| fs::canonicalize(p).ok())
+            }
+            _ => None,
+        };
+        if let Some(real_key) = canonicalize_target(&raw_abs_key) {
+            if let Some(ref cfg_dir) = canon_cfg_dir {
+                if let Ok(rel) = real_key.strip_prefix(cfg_dir) {
+                    if !rel.as_os_str().is_empty() {
+                        return Ok(rel.to_string_lossy().into_owned());
+                    }
                 }
             }
+            return Ok(real_key.to_string_lossy().into_owned());
         }
-        Ok(abs_key.to_string_lossy().into_owned())
+        Ok(raw_abs_key.to_string_lossy().into_owned())
     }
 
     /// Normalize relative file paths in this configuration (`delegatee_key` and `delegator_key`)
