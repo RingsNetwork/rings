@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use rings_transport::connections::dummy_controlled;
 use rings_transport::connections::dummy_controlled::QueuedDeliveryKind;
 use rings_transport::core::pool::ChannelLane;
+use rings_transport::core::transport::TransportConnectionState;
+use sha2::Digest;
+use sha2::Sha256;
 
 use super::with_runtime_mut;
 use super::SimulationRuntimeError;
@@ -31,6 +34,15 @@ pub(crate) enum ScheduledDeliveryClass {
     Reassembly,
     /// Application payload.
     Application,
+}
+
+/// Causal origin of a [`ScheduledDelivery`], orthogonal to [`ScheduledDeliveryClass`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) enum DeliveryOrigin {
+    /// Self-originated inside the receiving endpoint's own adapter (unaffected by wire cuts).
+    Local,
+    /// Induced by the remote peer across the simulated network link (subject to partitions/loss).
+    RemoteWire,
 }
 
 /// Reproducible policies for selecting the next real dummy-transport event.
@@ -69,6 +81,8 @@ pub(crate) struct ScheduledDelivery {
     pub(crate) transaction_id: Option<uuid::Uuid>,
     /// Semantic class decoded through the production wire format.
     pub(crate) class: ScheduledDeliveryClass,
+    /// Causal origin distinguishing local adapter transitions from wire-borne peer events.
+    pub(crate) origin: DeliveryOrigin,
     /// Exact core payload bytes, or zero for lifecycle events.
     pub(crate) bytes: usize,
     /// Virtual monotonic production submission time, including admission and
@@ -79,6 +93,9 @@ pub(crate) struct ScheduledDelivery {
     /// The transport lane a message travels on; `None` for a lifecycle event.
     #[serde(skip)]
     pub(crate) lane: Option<ChannelLane>,
+    /// Collision-resistant SHA-256 digest of the canonical event variant, lane, and raw bytes.
+    #[serde(skip)]
+    pub(crate) content_digest: [u8; 32],
 }
 
 /// Admit the controlled events queued since the last inspection into the runtime's view.
@@ -162,17 +179,73 @@ pub(super) fn remove_cached_delivery(
     })?
 }
 
+fn encode_state_tag(state: TransportConnectionState) -> u8 {
+    match state {
+        TransportConnectionState::Unspecified => 0,
+        TransportConnectionState::New => 1,
+        TransportConnectionState::Connecting => 2,
+        TransportConnectionState::Connected => 3,
+        TransportConnectionState::Disconnected => 4,
+        TransportConnectionState::Failed => 5,
+        TransportConnectionState::Closed => 6,
+    }
+}
+
+fn digest_queued_kind(kind: &QueuedDeliveryKind) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    match kind {
+        QueuedDeliveryKind::ConnectionStateChange(state) => {
+            hasher.update([1_u8, encode_state_tag(*state)]);
+        }
+        QueuedDeliveryKind::ChannelOpen => {
+            hasher.update([2_u8]);
+        }
+        QueuedDeliveryKind::ChannelClose => {
+            hasher.update([3_u8]);
+        }
+        QueuedDeliveryKind::RemotePeerClose => {
+            hasher.update([4_u8]);
+        }
+        QueuedDeliveryKind::Message(bytes, lane) => {
+            hasher.update([5_u8, lane.index()]);
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes.as_ref());
+        }
+    }
+    hasher.finalize().into()
+}
+
 fn inspect_delivery(
     queued: rings_transport::connections::dummy_controlled::QueuedDelivery,
     outbound_submission_ms: &BTreeMap<uuid::Uuid, u64>,
 ) -> Result<ScheduledDelivery, SimulationRuntimeError> {
-    let (class, bytes, transaction_id, lane) = match queued.kind() {
+    let content_digest = digest_queued_kind(queued.kind());
+    let (class, origin, bytes, transaction_id, lane) = match queued.kind() {
         QueuedDeliveryKind::ConnectionStateChange(_)
         | QueuedDeliveryKind::ChannelOpen
-        | QueuedDeliveryKind::ChannelClose => (ScheduledDeliveryClass::Lifecycle, 0, None, None),
+        | QueuedDeliveryKind::ChannelClose => (
+            ScheduledDeliveryClass::Lifecycle,
+            DeliveryOrigin::Local,
+            0,
+            None,
+            None,
+        ),
+        QueuedDeliveryKind::RemotePeerClose => (
+            ScheduledDeliveryClass::Lifecycle,
+            DeliveryOrigin::RemoteWire,
+            0,
+            None,
+            None,
+        ),
         QueuedDeliveryKind::Message(bytes, lane) => {
             let (class, transaction_id) = inspect_message(queued.sequence(), bytes)?;
-            (class, bytes.len(), transaction_id, Some(*lane))
+            (
+                class,
+                DeliveryOrigin::RemoteWire,
+                bytes.len(),
+                transaction_id,
+                Some(*lane),
+            )
         }
     };
     let enqueued_virtual_ms = transaction_id
@@ -183,11 +256,13 @@ fn inspect_delivery(
         connection_generation: queued.connection_id().to_string(),
         transaction_id,
         class,
+        origin,
         bytes,
         enqueued_virtual_ms,
         deadline_virtual_ms: (class == ScheduledDeliveryClass::Control)
             .then(|| enqueued_virtual_ms.saturating_add(CONTROL_DEADLINE_MS)),
         lane,
+        content_digest,
     })
 }
 

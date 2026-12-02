@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 use crate::swarm::transport::PEER_LIVENESS_PERIOD_MS;
 
 mod delivery;
+pub(crate) mod fault;
 pub(crate) mod model;
 mod observations;
 mod service;
@@ -29,9 +30,15 @@ mod spawn;
 use delivery::inspect_message;
 use delivery::refresh_delivery_cache;
 use delivery::remove_cached_delivery;
+pub(crate) use delivery::DeliveryOrigin;
 pub(crate) use delivery::DeliveryStrategy;
 pub(crate) use delivery::ScheduledDelivery;
 pub(crate) use delivery::ScheduledDeliveryClass;
+pub(crate) use fault::DropRatePpm;
+pub(crate) use fault::FaultRng;
+pub(crate) use fault::FaultVerdict;
+pub(crate) use fault::NetworkFaultPolicy;
+pub(crate) use fault::TimeWindow;
 pub(crate) use observations::observe_inbound_capacity;
 pub(crate) use observations::observe_outbound_global_capacity;
 pub(crate) use observations::observe_outbound_peer_capacity;
@@ -872,10 +879,12 @@ mod tests {
             connection_generation: "retired-generation".to_owned(),
             transaction_id: None,
             class: ScheduledDeliveryClass::Lifecycle,
+            origin: super::DeliveryOrigin::Local,
             bytes: 0,
             enqueued_virtual_ms: 0,
             deadline_virtual_ms: None,
             lane: None,
+            content_digest: [0_u8; 32],
         };
 
         assert!(matches!(

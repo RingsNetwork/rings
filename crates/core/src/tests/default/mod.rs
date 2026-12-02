@@ -57,6 +57,8 @@ mod test_churn;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 mod test_decode_boundaries;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
+mod test_dst;
+#[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 mod test_inbox;
 mod test_message_handler;
 #[cfg(all(feature = "std", not(feature = "dummy")))]
@@ -247,7 +249,7 @@ fn prepare_node_with_optional_measure(
 /// runs. A fixture node's buckets hold `u64::MAX` tokens instead, so no admission waits for a
 /// refill. The quota's own laws are tested on explicit instants (`message::quota`) and on swarms
 /// built with explicit limits (`test_origin_quota`).
-fn fixture_origin_quota() -> Result<OriginQuotaConfig> {
+pub(super) fn fixture_origin_quota() -> Result<OriginQuotaConfig> {
     let lane = OriginQuotaLaneConfig::new(
         DEFAULT_ORIGIN_QUOTA_MESSAGES_PER_SECOND,
         u64::MAX,

@@ -108,7 +108,9 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::storage::KvStorageInterface;
 use crate::storage::KvStorageScan;
+pub(super) use crate::storage::PutStep;
 use crate::storage::RecordAuthority;
+pub(super) use crate::storage::RemoveStep;
 use crate::storage::ScannedRecord;
 use crate::storage::UndecodableRecord;
 
@@ -120,69 +122,6 @@ impl RecordAuthority {
     const fn indexes_every_entry(self) -> bool {
         self.witnesses()
     }
-
-    /// The plan of a `put` (pure; the durability and presence laws): the flushes iff
-    /// `crash = Durable`, the marker iff the store witnesses presence.
-    const fn put_plan(self) -> &'static [PutStep] {
-        match (self.flushes(), self.witnesses()) {
-            (true, true) => &[
-                PutStep::WriteTemporary,
-                PutStep::SyncTemporary,
-                PutStep::Rename,
-                PutStep::SyncDirectory,
-                PutStep::Witness,
-            ],
-            (true, false) => &[
-                PutStep::WriteTemporary,
-                PutStep::SyncTemporary,
-                PutStep::Rename,
-                PutStep::SyncDirectory,
-            ],
-            (false, _) => &[PutStep::WriteTemporary, PutStep::Rename],
-        }
-    }
-
-    /// The plan of a removal (pure; the durability and presence laws).
-    const fn remove_plan(self) -> &'static [RemoveStep] {
-        match (self.flushes(), self.witnesses()) {
-            (true, true) => &[
-                RemoveStep::Unwitness,
-                RemoveStep::SyncDirectory,
-                RemoveStep::Remove,
-                RemoveStep::SyncDirectory,
-            ],
-            (true, false) => &[RemoveStep::Remove, RemoveStep::SyncDirectory],
-            (false, _) => &[RemoveStep::Remove],
-        }
-    }
-}
-
-/// One file-system step of a `put`, as data the store interprets (the durability law).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PutStep {
-    /// Write the record to its temporary file.
-    WriteTemporary,
-    /// Flush the temporary file's contents to stable storage.
-    SyncTemporary,
-    /// Rename the temporary file over the record, making room first (the budget law).
-    Rename,
-    /// Flush the directory's entries (the rename, and any eviction) to stable storage.
-    SyncDirectory,
-    /// Mark the record present, unless it is, and flush the directory (the presence law): only
-    /// after the rename is durable, so a marker always names a record.
-    Witness,
-}
-
-/// One file-system step of a removal, as data the store interprets (the durability law).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RemoveStep {
-    /// Remove the records' presence markers (the presence law): a directory flush must follow
-    /// before removing the records, so a marker always names a record.
-    Unwitness,
-    /// Remove the records and forget them.
-    Remove,
-    /// Flush the directory's entries (the unwitness or removals) to stable storage.
-    SyncDirectory,
 }
 
 /// The on-disk state known to this instance: file lengths by file name, in write order, and the

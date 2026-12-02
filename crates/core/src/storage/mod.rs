@@ -7,6 +7,9 @@
 //! recency. Replacing one adapter with another can therefore change both budget units and
 //! retention order.
 
+/// Deterministic crash-consistent key-value storage modeling [`RecordAuthority`] fault laws.
+#[cfg(any(test, feature = "dummy"))]
+pub mod crash;
 #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 /// Persistent storage for native runtimes.
 pub mod file;
@@ -20,6 +23,10 @@ mod write_ordered;
 use async_trait::async_trait;
 
 use crate::error::Result;
+#[cfg(any(test, feature = "dummy"))]
+pub use crate::storage::crash::CrashSummary;
+#[cfg(any(test, feature = "dummy"))]
+pub use crate::storage::crash::SimCrashStorage;
 pub use crate::storage::memory::MemStorage;
 
 /// The authority of a store's records, fixed when the store is opened: a point of the
@@ -143,10 +150,12 @@ impl RecordAuthority {
 
     /// Whether the store keeps a witness of every record's presence (the presence law):
     /// `meaning = Authoritative`, the one meaning under which an absent record must be told
-    /// apart from one never written. Only the native file store keeps markers: IndexedDB loses
-    /// no proper subset of a database's rows and evicts no authoritative row, so it needs none
-    /// (durable-records, Prop. 3), and the predicate exists only where `FileStorage` does.
-    #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
+    /// apart from one never written.
+    #[cfg(any(
+        not(all(feature = "wasm", target_family = "wasm")),
+        test,
+        feature = "dummy"
+    ))]
     pub(crate) const fn witnesses(self) -> bool {
         matches!(self.meaning(), Meaning::Authoritative)
     }
@@ -162,6 +171,88 @@ impl RecordAuthority {
             );
         }
     }
+
+    /// Canonical persistence plan of a single-key `put` (pure; shared single source of truth
+    /// between native `FileStorage` and deterministic `SimCrashStorage`).
+    #[cfg(any(
+        not(all(feature = "wasm", target_family = "wasm")),
+        test,
+        feature = "dummy"
+    ))]
+    pub(crate) const fn put_plan(self) -> &'static [PutStep] {
+        match (self.flushes(), self.witnesses()) {
+            (true, true) => &[
+                PutStep::WriteTemporary,
+                PutStep::SyncTemporary,
+                PutStep::Rename,
+                PutStep::SyncDirectory,
+                PutStep::Witness,
+            ],
+            (true, false) => &[
+                PutStep::WriteTemporary,
+                PutStep::SyncTemporary,
+                PutStep::Rename,
+                PutStep::SyncDirectory,
+            ],
+            (false, _) => &[PutStep::WriteTemporary, PutStep::Rename],
+        }
+    }
+
+    /// Canonical persistence plan of a removal (pure; shared single source of truth between
+    /// native `FileStorage` and deterministic `SimCrashStorage`).
+    #[cfg(any(
+        not(all(feature = "wasm", target_family = "wasm")),
+        test,
+        feature = "dummy"
+    ))]
+    pub(crate) const fn remove_plan(self) -> &'static [RemoveStep] {
+        match (self.flushes(), self.witnesses()) {
+            (true, true) => &[
+                RemoveStep::Unwitness,
+                RemoveStep::SyncDirectory,
+                RemoveStep::Remove,
+                RemoveStep::SyncDirectory,
+            ],
+            (true, false) => &[RemoveStep::Remove, RemoveStep::SyncDirectory],
+            (false, _) => &[RemoveStep::Remove],
+        }
+    }
+}
+
+/// One persistence step of a `put`, interpreted identically by `FileStorage` and `SimCrashStorage`.
+#[cfg(any(
+    not(all(feature = "wasm", target_family = "wasm")),
+    test,
+    feature = "dummy"
+))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PutStep {
+    /// Write the record to its temporary file.
+    WriteTemporary,
+    /// Flush the temporary file's contents to stable storage.
+    SyncTemporary,
+    /// Rename the temporary file over the record, making room first (the budget law).
+    Rename,
+    /// Flush the directory's entries (the rename, and any eviction) to stable storage.
+    SyncDirectory,
+    /// Mark the record present, unless it is, and flush the directory (the presence law).
+    Witness,
+}
+
+/// One persistence step of a removal, interpreted identically by `FileStorage` and `SimCrashStorage`.
+#[cfg(any(
+    not(all(feature = "wasm", target_family = "wasm")),
+    test,
+    feature = "dummy"
+))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RemoveStep {
+    /// Remove the records' presence markers before directory sync and record unlink.
+    Unwitness,
+    /// Remove the records and forget them.
+    Remove,
+    /// Flush the directory's entries (the unwitness or removals) to stable storage.
+    SyncDirectory,
 }
 
 /// A record a storage cannot serve, named so that its owner can fail closed on it instead of
