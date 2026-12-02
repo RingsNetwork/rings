@@ -33,8 +33,8 @@ use crate::message::handlers::relay_holder::handle_fetch_relay_inbox;
 use crate::message::handlers::relay_holder::handle_relay_custody_mutate_report;
 use crate::message::handlers::relay_holder::handle_relay_inbox_report;
 use crate::message::handlers::relay_holder::handle_replicate_relay_hold;
-use crate::message::handlers::relay_repair::handle_offer_relay_digests;
-use crate::message::handlers::relay_repair::handle_relay_carriers_wanted;
+use crate::message::handlers::relay_repair::handle_reconcile_request;
+use crate::message::handlers::relay_repair::handle_reconcile_sketch;
 use crate::message::handlers::relay_replica::replicate_taken_hold;
 use crate::message::handlers::HandlerContext;
 use crate::message::types::EntryMutate;
@@ -820,11 +820,11 @@ impl HandleMsg<EntrySync> for MessageHandler {
                 }
                 Ok(())
             }
-            EntrySync::OfferRelayDigests { carriers } => {
+            EntrySync::ReconcileSketch(sketch) => {
                 if self.forward_if_not_terminal(ctx).await? {
                     return Ok(());
                 }
-                handle_offer_relay_digests(self, context, carriers).await
+                handle_reconcile_sketch(self, context, sketch).await
             }
         }
     }
@@ -855,8 +855,8 @@ impl HandleMsg<EntrySyncReport> for MessageHandler {
                 let action = self.dht.acknowledge_synced_entries(&acks).await?;
                 finish_storage_action(action)
             }
-            EntrySyncReport::RelayCarriersWanted { keys } => {
-                handle_relay_carriers_wanted(self, context, keys).await
+            EntrySyncReport::ReconcileRequest(request) => {
+                handle_reconcile_request(self, context, request).await
             }
         }
     }

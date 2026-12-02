@@ -69,6 +69,8 @@ mod group;
 mod lattice;
 /// Module action trait and law witnesses.
 mod module;
+/// Rateless Invertible Bloom Lookup Tables (`RIBLT`) set reconciliation.
+pub mod riblt;
 /// Commutative ring traits and law witnesses.
 mod ring;
 
@@ -87,6 +89,15 @@ pub use lattice::JoinSemilattice;
 #[cfg(test)]
 pub use module::assert_module_action_laws;
 pub use module::Module;
+pub use riblt::CodedSymbol;
+pub use riblt::DecodeOutcome;
+pub use riblt::PeelDirection;
+pub use riblt::ReconcileItem;
+pub use riblt::RibltDecodeError;
+pub use riblt::RibltDecoder;
+pub use riblt::RibltEncoder;
+pub use riblt::RibltMapping;
+pub use riblt::SetFingerprint;
 #[cfg(test)]
 pub use ring::assert_commutative_ring_laws;
 pub use ring::CommutativeRing;

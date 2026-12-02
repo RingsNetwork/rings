@@ -235,18 +235,47 @@ async fn test_an_application_send_waits_for_its_first_frame_while_the_peer_withh
 }
 
 /// No idle credit: once a link is quiet, the sending end's outbound worker holds none of the
-/// control lane's credit, so the whole window is free, and a peer that stops granting credit
-/// stops this end's control traffic outright.
+/// control lane's credit, so every credit the peer advertised and has not received
+/// (`peer_unused`, bounded in `(W / 2)..=W` by half-window batching) is free at the sender
+/// (`reserved == 0`), and a peer that stops granting credit stops this end's control traffic
+/// outright.
 #[tokio::test]
 async fn test_a_quiet_link_holds_no_credit_at_its_sender() -> Result<()> {
     let (node1, node2) = connected_nodes().await?;
+    let window = rings_transport::core::credit::LANE_CREDIT_WINDOW;
+    let sender_view = node1
+        .swarm
+        .transport
+        .get_connection(node2.did())
+        .ok_or_else(|| Error::SwarmMissDidInTable(node2.did()))?
+        .send_credit_view(CONTROL_LANE);
+    let receiver_view = node2
+        .swarm
+        .transport
+        .get_connection(node1.did())
+        .ok_or_else(|| Error::SwarmMissDidInTable(node1.did()))?
+        .send_credit_view(CONTROL_LANE);
+    let peer_unused = receiver_view
+        .peer_unused()
+        .ok_or_else(|| Error::InvalidMessage("active control lane".to_string()))?;
+    assert!(
+        (window / 2) < peer_unused && peer_unused <= window,
+        "quiet control lane must advertise within one half-window batch of W: {peer_unused}"
+    );
+    timeout(TEST_HANG_GUARD, async {
+        while sender_view.free() != Some(peer_unused) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| Error::InvalidMessage("sender held idle credit or missed grant".to_string()))?;
     let free = node1
         .swarm
         .transport
         .hold_lane_credit_for_test(node2.did(), CONTROL_LANE)?;
     assert_eq!(
         u64::try_from(free.len()).map_err(|_| Error::InvalidMessage("window".to_string()))?,
-        rings_transport::core::credit::LANE_CREDIT_WINDOW
+        peer_unused
     );
     Ok(())
 }

@@ -232,8 +232,8 @@ survives.
   ask past again, and the member caches the answer until its successor list changes.
 - **Chain repair.** Every carrier a member keeps has the same chain neighbours, its previous
   holder `p₁` and its next holder `n₁`, but at the chain's ends, so each repair pass sends one
-  digest set to each (`EntrySync::OfferRelayDigests`), and a neighbour asks only for the carriers it lacks
-  or holds otherwise (`EntrySyncReport::RelayCarriersWanted`): at most two repair messages per node and pass,
+  rateless RIBLT sketch to each (`EntrySync::ReconcileSketch`), and a neighbour asks only for the carriers it lacks
+  or holds otherwise (`EntrySyncReport::ReconcileRequest`): at most two initial sketch messages per node and pass,
   whatever the carriers it keeps. A node that keeps a carrier and is no member any more hands it
   to the members and deletes its copy only after a member acknowledges holding it.
 - **Event-driven repair.** The loss of a chain neighbour, by a closed connection or a failed

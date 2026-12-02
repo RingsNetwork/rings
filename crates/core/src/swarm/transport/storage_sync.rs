@@ -372,11 +372,13 @@ impl<'data> StorageSyncBatch<'data> {
                 self.persist_index += 1;
             }
             // The join would hold more removes than the carrier's bound (#921), or than the
-            // sender's share or the removal store's total (#920): it changed nothing and is not
-            // acknowledged, so the sender keeps the entry and offers it again once removes here
-            // are collected; the rest of the batch persists.
+            // sender's share or the removal store's total (#920), or targets an affine slot
+            // already occupied by a distinct coset-colliding carrier (`EntryDidNotEqual`, #1381):
+            // it changed nothing and is not acknowledged, so the sender keeps its copy while the
+            // rest of the batch persists uninterrupted.
             Err(
-                error @ (Error::EntryElementsExceedMax { .. }
+                error @ (Error::EntryDidNotEqual
+                | Error::EntryElementsExceedMax { .. }
                 | Error::EntryTombstonesExceedMax { .. }
                 | Error::RemovalCapacityExhausted { .. }
                 | Error::DataEntryWriteUnauthorized),

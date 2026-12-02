@@ -86,7 +86,7 @@ use crate::simulation::SimulationRuntimeGuard;
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
     7,
-    "b228c03b80ecaf92f50b55d1ca46ecf44ed72159dad91891c1fcf4f80c04ad50",
+    "77b337b57217b6b4639a2109b9972e877fe9e9d0dcad3afb58f653e9f81e1048",
 );
 
 /// The overlay every golden is signed in.
@@ -295,6 +295,7 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
     let config = TracerConfig::default()
         .default_borrowed_bytes_value(&[0; 16])
         .default_byte_buf_value(vec![0; 16])
+        .default_u8_value(1)
         .default_u64_value(1)
         .default_string_value(public_key.clone())
         .default_borrowed_str_value(Box::leak(public_key.into_boxed_str()));
@@ -362,8 +363,12 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
         crate::message::EntryQueryReport,
         crate::message::EntrySync,
         crate::message::EntrySyncReport,
+        crate::message::FallbackPage,
         crate::message::FindSuccessorReportHandler,
         crate::message::QueryFor,
+        crate::message::ReconcileContinuation,
+        crate::message::ReconcilePayload,
+        crate::message::ReconcileScope,
         crate::dht::RelayCustody,
         crate::message::RelayCustodyRoute,
         SignalingPath,
