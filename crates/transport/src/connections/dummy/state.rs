@@ -20,6 +20,8 @@ use super::DeliveryGate;
 use super::Event;
 use super::HeldDeliveries;
 use crate::callback::link_credit::LinkCredit;
+use crate::core::credit::LaneSignal;
+use crate::core::pool::ChannelLane;
 
 thread_local! {
     /// Per-(test-)thread controlled-delivery state. Thread-local on purpose: a
@@ -43,6 +45,18 @@ thread_local! {
     pub(super) static SILENTLY_KILLED_CONNS: RefCell<BTreeSet<String>> = const {
         RefCell::new(BTreeSet::new())
     };
+    /// Opt-in DST wire-fault fidelity mode (`false` in legacy controlled tests): defers remote
+    /// close transitions (`Event::RemotePeerClose`) until delivery so partitions never leak
+    /// teardown state across severed links.
+    pub(super) static FAULT_WIRE_MODE: Cell<bool> = const { Cell::new(false) };
+    /// Connection generations currently isolated by a DST partition or directed cut.
+    pub(super) static PARTITIONED_CONNS: RefCell<BTreeSet<String>> = const {
+        RefCell::new(BTreeSet::new())
+    };
+    /// Latest coalesced credit signals withheld while a connection generation is partitioned,
+    /// flushed iff the link heals while both endpoints remain open (SCTP cumulative `a_rwnd` sync).
+    pub(super) static HELD_PARTITION_SIGNALS: RefCell<Vec<(String, ChannelLane, LaneSignal)>> =
+        const { RefCell::new(Vec::new()) };
     /// Messages accepted by this thread's dummy backend.
     pub(super) static SENT_COUNT: Cell<usize> = const { Cell::new(0) };
     /// Per-test negotiated message-size override; zero restores the default.
@@ -105,6 +119,21 @@ pub(super) fn is_silently_killed_remote(remote_rand_id: &std::sync::Mutex<Option
         return false;
     };
     SILENTLY_KILLED_CONNS.with(|killed| killed.borrow().contains(remote_id))
+}
+
+/// If `rand_id` is currently partitioned, withhold `signal` instead of crossing the partition.
+pub(super) fn hold_signal_if_partitioned(
+    rand_id: &str,
+    lane: ChannelLane,
+    signal: LaneSignal,
+) -> bool {
+    let is_cut = PARTITIONED_CONNS.with(|gens| gens.borrow().contains(rand_id));
+    if is_cut {
+        HELD_PARTITION_SIGNALS.with(|held| {
+            held.borrow_mut().push((rand_id.to_owned(), lane, signal));
+        });
+    }
+    is_cut
 }
 
 /// Mutable controlled queue plus stable generation and sequence counters.

@@ -72,6 +72,7 @@ async fn bootstrap_dst_ring(
     node_count: usize,
     redundancy: u16,
 ) -> (Vec<DstNodeSlot>, Vec<usize>) {
+    rings_transport::connections::dummy_controlled::set_fault_wire_mode(true);
     let mut slots: Vec<DstNodeSlot> = (0..node_count)
         .map(|idx| {
             let disk = PersistentNodeDisk::new(idx);
@@ -684,13 +685,44 @@ async fn run_two_node_digest_probe(seed: u64, body: &'static [u8]) -> [u8; 32] {
     digest
 }
 
-/// Law (Partition Remote-Close Isolation & Transcript Content Commitment):
-/// 1. When `Node A` closes its connection during an active symmetric partition `[A] | [B]`, its
-///    local side closes while `RemotePeerClose` is intercepted and discarded by the partition,
-///    leaving `Node B`'s raw link genuinely `Connected` (`channel_open() == true`) with outbound
-///    sends vanishing cleanly into the partition instead of failing synchronously.
-/// 2. Distinct payload contents under identical scheduler sequences produce distinct
-///    `execution_digest` commitments (`ker(digest) == {0}`).
+async fn assert_partition_exhausts_send_credit(
+    runtime: &SimulationRuntimeGuard,
+    slots: &mut [DstNodeSlot],
+    sender_idx: usize,
+    target_did: Did,
+    policy: &NetworkFaultPolicy,
+    ctx: &mut DstExecutionContext,
+) {
+    let mut hit_credit_exhaustion = false;
+    for i in 0..24_u8 {
+        let Some((sender_node, _)) = &slots[sender_idx].running else {
+            break;
+        };
+        let send_res = tokio::time::timeout(
+            Duration::from_millis(5),
+            sender_node
+                .swarm
+                .send_message(ApplicationData::custom(&[i; 32]), target_did),
+        )
+        .await;
+        if send_res.is_err() || send_res.is_ok_and(|r| r.is_err()) {
+            hit_credit_exhaustion = true;
+            break;
+        }
+        drain_dst_network(runtime, slots, policy, ctx).await;
+    }
+    assert!(
+        hit_credit_exhaustion,
+        "partitioned peers must NOT replenish send credit across an active partition!"
+    );
+}
+
+/// Law (Partition Remote-Close & Credit Isolation, Silent-Kill Credit Release & Trace Digest):
+/// 1. Sending frames across an active symmetric partition `[A] | [B]` drains send credit without
+///    replenishing receiver credit across the severed link.
+/// 2. Closing `Node A` inside the partition drops `RemotePeerClose`, keeping `Node B` `Connected`.
+/// 3. Silent connection retirement (`kill -9`) closes local `link_credit` (`Law (no orphaned wait)`).
+/// 4. Distinct wire payloads under identical sequences produce distinct `execution_digest`s.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn test_dst_partition_isolates_remote_close_and_trace_digest_commits_content() {
     let seed = 0x1380_face_0000_0002_u64;
@@ -715,7 +747,10 @@ async fn test_dst_partition_isolates_remote_close_and_trace_digest_commits_conte
         .expect("advance into partition window");
     assert_eq!(virtual_ms_of(&runtime), 10_000);
 
-    // Node A closes its link to Node B inside the active partition `[5_000, 60_000)`.
+    assert_partition_exhausts_send_credit(&runtime, &mut slots, idx_b, did_a, &policy, &mut ctx)
+        .await;
+
+    // 2. Node A closes its link to Node B inside the active partition `[5_000, 60_000)`.
     if let Some((node_a, _)) = &slots[idx_a].running {
         node_a
             .swarm
@@ -747,16 +782,26 @@ async fn test_dst_partition_isolates_remote_close_and_trace_digest_commits_conte
         "Node B's logical link to Node A must remain open across the partition!"
     );
 
-    // Outbound send from Node B toward already-closed Node A inside the partition must succeed at
-    // local admission and vanish on the partitioned link without leaking remote retirement state.
+    // 3. Law (Silent Kill Releases Local Credit Waiters): killing Node B's exhausted connection
+    // silently closes its local `link_credit` so subsequent credit reservations fail fast instead
+    // of parking indefinitely (`Law (no orphaned wait)`).
+    let gen_b_to_a = conn_b_to_a
+        .dummy_generation_id()
+        .expect("dummy generation id");
+    assert!(rings_transport::connections::dummy_controlled::kill_connection_silently(&gen_b_to_a));
     if let Some((node_b, _)) = &slots[idx_b].running {
-        node_b
-            .swarm
-            .send_message(ApplicationData::custom(b"into-the-partition"), did_a)
-            .await
-            .expect("partitioned peer send must vanish into partition rather than fail locally");
+        let post_kill = tokio::time::timeout(
+            Duration::from_millis(5),
+            node_b
+                .swarm
+                .send_message(ApplicationData::custom(b"after-silent-kill"), did_a),
+        )
+        .await;
+        assert!(
+            matches!(post_kill, Ok(Err(_))),
+            "silent retirement must close local link_credit and fail parked sends immediately"
+        );
     }
-    drain_dst_network(&runtime, &mut slots, &policy, &mut ctx).await;
 
     teardown_dst_slots(&runtime, &mut slots).await;
     drop(slots);

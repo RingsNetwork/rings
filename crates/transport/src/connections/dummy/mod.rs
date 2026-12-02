@@ -376,6 +376,10 @@ impl DummyConnection {
                     if WITHHELD_CREDIT.with(|withheld| withheld.borrow().contains(&conn.rand_id)) {
                         continue;
                     }
+                    if self::state::hold_signal_if_partitioned(&conn.rand_id, index.lane(), signal)
+                    {
+                        continue;
+                    }
                     if let Some(remote) = conn.remote_conn() {
                         remote.callback.link_credit().apply(index.lane(), signal);
                     }
@@ -508,58 +512,6 @@ impl DummyConnection {
             TransportConnectionState::Closed | TransportConnectionState::Disconnected
         ) {
             self.dispatch(Event::ChannelClose(None));
-        }
-    }
-
-    /// Notify this connection that its paired remote endpoint called `close()`.
-    ///
-    /// In controlled mode (`CONTROLLED == true`), enqueues [`Event::RemotePeerClose`] **without**
-    /// mutating `self.connection_state` upfront so a partition or loss fault that discards the
-    /// remote close leaves this endpoint genuinely `Connected` until its own local timeout.
-    pub(super) async fn notify_remote_peer_closed(&self) {
-        if CONTROLLED.with(|c| c.get()) {
-            let _ = self.dispatch(Event::RemotePeerClose);
-        } else {
-            self.set_connection_state(TransportConnectionState::Disconnected)
-                .await;
-            self.set_connection_state(TransportConnectionState::Closed)
-                .await;
-        }
-    }
-
-    /// Apply a delivered [`Event::RemotePeerClose`] transition (`Disconnected` -> `Closed` -> `ChannelClose`).
-    async fn apply_remote_peer_close_inline(&self) {
-        let emit_disconnected = {
-            let mut state = self.connection_state();
-            if matches!(
-                state.webrtc,
-                TransportConnectionState::Closed | TransportConnectionState::Disconnected
-            ) {
-                false
-            } else {
-                state.webrtc = TransportConnectionState::Disconnected;
-                true
-            }
-        };
-        if emit_disconnected {
-            self.callback
-                .on_connection_state_change(TransportConnectionState::Disconnected)
-                .await;
-        }
-        let emit_closed = {
-            let mut state = self.connection_state();
-            if state.webrtc == TransportConnectionState::Closed {
-                false
-            } else {
-                state.webrtc = TransportConnectionState::Closed;
-                true
-            }
-        };
-        if emit_closed {
-            self.callback
-                .on_connection_state_change(TransportConnectionState::Closed)
-                .await;
-            self.callback.on_channel_close().await;
         }
     }
 
@@ -800,6 +752,7 @@ impl FrameSink for DummyConnection {
                 // was dropped or has not yet arrived, local sends succeed and vanish on the wire
                 // rather than leaking cross-partition close state via `DummyRemoteConnectionUnavailable`.
                 None if CONTROLLED.with(std::cell::Cell::get)
+                    && self::state::FAULT_WIRE_MODE.with(std::cell::Cell::get)
                     && self.remote_rand_id().is_some() =>
                 {
                     DummySendTarget::Drop

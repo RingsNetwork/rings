@@ -3,9 +3,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use super::state::FAULT_WIRE_MODE;
 use super::DummyConnection;
 use super::DummyConnectionState;
+use super::Event;
 use super::CONNS;
+use super::CONTROLLED;
 use crate::callback::InnerTransportCallback;
 use crate::core::drop_guard::ArmedDropGuard;
 use crate::core::transport::TransportConnectionState;
@@ -133,10 +136,12 @@ impl DummyRetirementFence {
         self.finish_retirement(notify);
     }
 
-    /// Abruptly kill this dummy connection (`kill -9` / power cut): deregisters from `CONNS` and
+    /// Abruptly kill this dummy connection (`kill -9` / power cut): closes local link credit so
+    /// no local credit reservation hangs (`Law (no orphaned wait)`), deregisters from `CONNS`, and
     /// aborts its background listener while emitting **zero** local or remote close callbacks.
     pub(super) fn kill_silently(&self) {
         let _ = self.mark_closed();
+        self.callback.close_link_credit();
         self.finish_retirement(false);
     }
 }
@@ -145,5 +150,59 @@ impl DummyRetirementGuard {
     /// Complete dummy connection retirement immediately and disarm the drop guard.
     pub(super) fn finish(mut self) {
         self.cleanup.fire();
+    }
+}
+
+impl DummyConnection {
+    /// Notify this connection that its paired remote endpoint called `close()`.
+    ///
+    /// In DST wire-fault mode (`CONTROLLED && FAULT_WIRE_MODE`), enqueues [`Event::RemotePeerClose`]
+    /// **without** mutating `self.connection_state` upfront so partitions can drop remote closes;
+    /// otherwise preserves legacy immediate state transitions for non-DST tests.
+    pub(super) async fn notify_remote_peer_closed(&self) {
+        if CONTROLLED.with(std::cell::Cell::get) && FAULT_WIRE_MODE.with(std::cell::Cell::get) {
+            let _ = self.dispatch(Event::RemotePeerClose);
+        } else {
+            self.set_connection_state(TransportConnectionState::Disconnected)
+                .await;
+            self.set_connection_state(TransportConnectionState::Closed)
+                .await;
+        }
+    }
+
+    /// Apply a delivered [`Event::RemotePeerClose`] transition (`Disconnected` -> `Closed` -> `ChannelClose`).
+    pub(super) async fn apply_remote_peer_close_inline(&self) {
+        let emit_disconnected = {
+            let mut state = self.connection_state();
+            if matches!(
+                state.webrtc,
+                TransportConnectionState::Closed | TransportConnectionState::Disconnected
+            ) {
+                false
+            } else {
+                state.webrtc = TransportConnectionState::Disconnected;
+                true
+            }
+        };
+        if emit_disconnected {
+            self.callback
+                .on_connection_state_change(TransportConnectionState::Disconnected)
+                .await;
+        }
+        let emit_closed = {
+            let mut state = self.connection_state();
+            if state.webrtc == TransportConnectionState::Closed {
+                false
+            } else {
+                state.webrtc = TransportConnectionState::Closed;
+                true
+            }
+        };
+        if emit_closed {
+            self.callback
+                .on_connection_state_change(TransportConnectionState::Closed)
+                .await;
+            self.callback.on_channel_close().await;
+        }
     }
 }

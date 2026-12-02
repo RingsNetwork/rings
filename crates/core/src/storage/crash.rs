@@ -237,13 +237,12 @@ impl<V: Clone> CrashTable<V> {
     /// Rebuild `live` from `durable` in exact write order, marking every indexed durable record
     /// (`Whole` or `Torn`) when `authority.witnesses()` (`FileStore::open` presence law) and
     /// retiring oldest excess records when `authority.evicts()`.
+    ///
+    /// Law (Unflushed Open Eviction): for `Disposable` (`!flushes()`), opening-time capacity
+    /// evictions remove from `live` and append `DirtyOp::Remove` to `dirty` **without** mutating
+    /// `durable`, matching `FileStore::open`'s non-flushed unlink so a consecutive crash before
+    /// `sync()` can resurrect an opening-time eviction.
     fn reopen_from_durable(&mut self) {
-        if self.authority.evicts() {
-            if let Some(cap) = self.capacity {
-                let cap_usize = cap.get() as usize;
-                while self.durable.len() > cap_usize && self.durable.pop_oldest().is_some() {}
-            }
-        }
         self.live = WriteOrderedMap::default();
         let snapshot: Vec<(String, DiskCell<V>)> = self
             .durable
@@ -255,6 +254,21 @@ impl<V: Clone> CrashTable<V> {
                 self.witnessed.insert(key.clone());
             }
             self.live.insert(key, cell);
+        }
+        if self.authority.evicts() {
+            if let Some(cap) = self.capacity {
+                let cap_usize = cap.get() as usize;
+                while self.live.len() > cap_usize {
+                    let Some((oldest, _)) = self.live.pop_oldest() else {
+                        break;
+                    };
+                    if self.authority.flushes() {
+                        self.durable.remove(&oldest);
+                    } else {
+                        self.dirty.push_back((oldest, DirtyOp::Remove));
+                    }
+                }
+            }
         }
     }
 
@@ -877,6 +891,38 @@ mod tests {
             assert_eq!(estore.get("a").await?, Some(1));
             assert_eq!(estore.get("b").await?, Some(2));
         }
+
+        // Consecutive-crash witness: when a `Disposable` eviction of `"a"` rolls back on crash #1
+        // while `"c"` survives (`durable` temporarily has 3 records > cap 2), reopen #1 evicts
+        // `"a"` into `dirty` (NOT `durable`). If `"b"` is then unlinked and crash #2 rolls back
+        // `"a"`'s opening-time eviction while persisting `"b"`'s removal, `"a"` resurrects!
+        let mut resurrected_open_eviction = false;
+        for s1 in 1..128_u64 {
+            for s2 in 1..64_u64 {
+                let dstore = SimCrashStorage::bounded(RecordAuthority::Disposable, cap(2));
+                dstore.put("a", &10_u8).await?;
+                dstore.put("b", &20_u8).await?;
+                dstore.sync()?;
+                dstore.put("c", &30_u8).await?;
+                let _ = dstore.crash_from_seed(s1)?;
+                if dstore.get("c").await? != Some(30) || dstore.get("a").await?.is_some() {
+                    continue;
+                }
+                dstore.remove("b").await?;
+                let _ = dstore.crash_from_seed(s2)?;
+                if dstore.get("a").await? == Some(10) && dstore.get("b").await?.is_none() {
+                    resurrected_open_eviction = true;
+                    break;
+                }
+            }
+            if resurrected_open_eviction {
+                break;
+            }
+        }
+        assert!(
+            resurrected_open_eviction,
+            "unflushed Disposable reopen eviction must remain recoverable across a second crash"
+        );
         Ok(())
     }
 }

@@ -163,6 +163,7 @@ pub(super) struct DstExecutionContext {
 
 impl DstExecutionContext {
     pub(super) fn new(seed: u64) -> Self {
+        dummy_controlled::set_fault_wire_mode(true);
         Self {
             fault_rng: FaultRng::from_seed(seed ^ 0x1380_d570),
             gen_map: BTreeMap::new(),
@@ -171,6 +172,21 @@ impl DstExecutionContext {
             dropped_partition_frames: 0,
             dropped_loss_frames: 0,
         }
+    }
+}
+
+/// Synchronize per-generation link-cut flags in `dummy_controlled` so credit pumps cannot
+/// transmit credit signals across active partitions or cuts, while flushing coalesced cumulative
+/// credit once a brief cut heals on a still-open link.
+pub(super) fn sync_partitioned_wire_links(
+    gen_map: &BTreeMap<String, (SimNodeId, SimNodeId)>,
+    policy: &NetworkFaultPolicy,
+    now_ms: u64,
+) {
+    for (gen_id, &(remote_peer, local_owner)) in gen_map {
+        let cut = policy.is_partitioned(local_owner, remote_peer, now_ms)
+            || policy.is_partitioned(remote_peer, local_owner, now_ms);
+        dummy_controlled::set_link_partitioned(gen_id, cut);
     }
 }
 
@@ -277,6 +293,7 @@ async fn step_one_dst_delivery(
         refresh_generation_map(slots, &mut ctx.gen_map);
     }
     let now_ms = virtual_ms_of(runtime);
+    sync_partitioned_wire_links(&ctx.gen_map, policy, now_ms);
     let endpoints = ctx.gen_map.get(&delivery.connection_generation).copied();
     let verdict = match endpoints {
         Some((sender, receiver)) => {
@@ -346,6 +363,7 @@ pub(super) async fn drain_dst_network(
     let mut quiet = 0_usize;
     let mut in_flight_polls = 0_usize;
     refresh_generation_map(slots, &mut ctx.gen_map);
+    sync_partitioned_wire_links(&ctx.gen_map, policy, virtual_ms_of(runtime));
 
     for _ in 0..DST_MAX_DRAIN_STEPS {
         let _ = runtime
@@ -540,6 +558,7 @@ async fn drive_with_dst_network<F: std::future::Future>(
 ) -> F::Output {
     let mut pinned = std::pin::pin!(fut);
     refresh_generation_map(slots, &mut ctx.gen_map);
+    sync_partitioned_wire_links(&ctx.gen_map, policy, virtual_ms_of(runtime));
     for _ in 0..DST_MAX_DRAIN_STEPS {
         if let std::task::Poll::Ready(out) = futures::poll!(pinned.as_mut()) {
             drain_dst_network(runtime, slots, policy, ctx).await;
@@ -558,6 +577,7 @@ async fn drive_with_dst_network<F: std::future::Future>(
                 .advance(Duration::from_millis(50))
                 .await
                 .expect("step clock advance must succeed");
+            sync_partitioned_wire_links(&ctx.gen_map, policy, virtual_ms_of(runtime));
         }
         settle_polls().await;
     }
@@ -570,6 +590,8 @@ pub(super) async fn run_dst_stabilize_tick(
     policy: &NetworkFaultPolicy,
     ctx: &mut DstExecutionContext,
 ) {
+    refresh_generation_map(slots, &mut ctx.gen_map);
+    sync_partitioned_wire_links(&ctx.gen_map, policy, virtual_ms_of(runtime));
     let live_indices: Vec<usize> = slots
         .iter()
         .enumerate()
