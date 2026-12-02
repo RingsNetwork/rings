@@ -337,7 +337,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Init(args) => {
             let delegatee_key_path = args.delegation_args.new_delegation_then_write_to_fs()?;
-            let config = config::Config::new(delegatee_key_path);
+            let stored_key_path =
+                config::Config::key_path_for_config(delegatee_key_path, &args.location)?;
+            let config = config::Config::new(stored_key_path);
             let p = config.write_fs(&args.location)?;
             load_or_create_api_token(&p, config.api_token_path.as_deref())?;
             println!("Your config file has saved to: {p}");

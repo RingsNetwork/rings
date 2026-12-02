@@ -468,6 +468,59 @@ impl Config {
             .ok_or_else(|| Error::PathUtf8Error(path.display().to_string()))
     }
 
+    /// Express a CLI-supplied `key_path` (`--delegatee-key`) for persistence inside a config file
+    /// at `config_path`: preserves `~`-prefixed and absolute paths verbatim, and resolves CWD-relative
+    /// paths against the current directory before stripping `config_path`'s parent when nested under
+    /// it (so `rings init --delegatee-key node/key --location node/config.yaml` writes `key` and
+    /// `Config::read_fs("node/config.yaml")` loads `node/key` rather than `node/node/key`).
+    pub fn key_path_for_config<K, C>(key_path: K, config_path: C) -> Result<String>
+    where
+        K: AsRef<std::path::Path>,
+        C: AsRef<std::path::Path>,
+    {
+        let raw_key = key_path.as_ref();
+        if let Some(raw_str) = raw_key.to_str() {
+            if raw_str == "~" || raw_str.starts_with("~/") || raw_str.starts_with("~\\") {
+                return Ok(raw_str.to_owned());
+            }
+        }
+        let normalize_lexical = |path: &std::path::Path| -> std::path::PathBuf {
+            let mut out = std::path::PathBuf::new();
+            for comp in path.components() {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        if !out.pop() {
+                            out.push(comp);
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        let expanded_key = expand_home(raw_key)?;
+        if expanded_key.is_absolute() {
+            return Ok(expanded_key.to_string_lossy().into_owned());
+        }
+        let cwd = std::env::current_dir().map_err(|e| Error::OpenFileError(e.to_string()))?;
+        let abs_key = normalize_lexical(&cwd.join(&expanded_key));
+        let expanded_cfg = expand_home(config_path.as_ref())?;
+        let abs_cfg = if expanded_cfg.is_absolute() {
+            normalize_lexical(&expanded_cfg)
+        } else {
+            normalize_lexical(&cwd.join(&expanded_cfg))
+        };
+        if let Some(cfg_dir) = abs_cfg.parent() {
+            if let Ok(rel) = abs_key.strip_prefix(cfg_dir) {
+                if !rel.as_os_str().is_empty() {
+                    return Ok(rel.to_string_lossy().into_owned());
+                }
+            }
+        }
+        Ok(abs_key.to_string_lossy().into_owned())
+    }
+
     /// Normalize relative file paths in this configuration (`delegatee_key` and `delegator_key`)
     /// against the parent directory of `config_path`.
     pub fn resolve_paths_relative_to<P>(&mut self, config_path: P) -> Result<()>

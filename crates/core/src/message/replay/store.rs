@@ -72,6 +72,7 @@ use super::custody::RELAY_CUSTODY_CAPACITY;
 use super::lease::SenderLease;
 use super::SequenceState;
 use super::StreamKey;
+use super::PERSISTED_REPLAY_STREAM_CAPACITY;
 use super::TRANSACTION_REPLAY_STREAM_CAPACITY;
 use super::TRANSACTION_REPLAY_WINDOW;
 use crate::error::Error;
@@ -143,17 +144,13 @@ const fn stored_pair_max_bytes(table: ReplayTable, stream_bytes: usize) -> usize
 /// largest single write of the store, whatever the number of streams it retains.
 pub const TRANSACTION_REPLAY_RECORD_MAX_BYTES: usize =
     length_prefix_bytes(RECEIVER_STREAM_MAX_BYTES) + RECEIVER_STREAM_MAX_BYTES;
-/// Most records a full replay store holds: one per sender and one per receiver stream.
-pub const TRANSACTION_REPLAY_STORE_MAX_RECORDS: usize = 2 * TRANSACTION_REPLAY_STREAM_CAPACITY;
-/// Upper bound of the canonical `(storage key, record)` encodings of a full replay store,
-/// summed over its records. A byte-budgeted store must hold at least this much, or its budget
-/// would evict a retained stream and reopen replay for it (an evicting store) or refuse the
-/// writes of new streams (an authoritative file store, which evicts nothing). The custody of
-/// the whole store holds at most [`RELAY_INBOX_MAX_LEN`](crate::consts::RELAY_INBOX_MAX_LEN)
-/// deliveries (the bounded custody
-/// law), so they are counted once, not per stream; a receiver record's length prefix is two
-/// bytes with or without them.
-pub const TRANSACTION_REPLAY_STORE_MAX_BYTES: usize = TRANSACTION_REPLAY_STREAM_CAPACITY
+/// Most records a persistent replay store may hold on open: preserves the pre-`v7` `2 * 16_384 =
+/// 32_768` record ceiling so existing authoritative stores open cleanly before retired `E2e` rows
+/// are pruned.
+pub const TRANSACTION_REPLAY_STORE_MAX_RECORDS: usize = 2 * PERSISTED_REPLAY_STREAM_CAPACITY;
+/// Upper bound of the canonical `(storage key, record)` encodings of a full persistent replay
+/// store (`PERSISTED_REPLAY_STREAM_CAPACITY` pairs plus `RELAY_CUSTODY_CAPACITY` deliveries).
+pub const TRANSACTION_REPLAY_STORE_MAX_BYTES: usize = PERSISTED_REPLAY_STREAM_CAPACITY
     * (stored_pair_max_bytes(ReplayTable::Sender, SENDER_STREAM_MAX_BYTES)
         + stored_pair_max_bytes(ReplayTable::Receiver, RECEIVER_STREAM_UNHELD_MAX_BYTES))
     + RELAY_CUSTODY_CAPACITY * RELAY_DELIVERY_MAX_BYTES;
@@ -559,9 +556,9 @@ fn restore_record(bytes: &[u8]) -> std::result::Result<RestoredStream, Defect> {
 enum Contribution {
     /// A restored stream.
     Stream(RestoredStream),
-    /// A verified retired pre-`v7` `MessageCategory::E2e` record that occupies neither `tables`
-    /// nor `unrestorable`.
-    RetiredLegacy,
+    /// A verified retired pre-`v7` `MessageCategory::E2e` record whose backing storage `key` is
+    /// removed on load so it occupies neither `tables`, `unrestorable`, nor persistent quota.
+    RetiredLegacy(String),
     /// A record that does not restore, under its storage record name.
     Unrestorable {
         /// Its storage record name.
@@ -604,7 +601,7 @@ fn classify(record: ScannedRecord<ReplayRecord>, name: &impl Fn(&str) -> String)
             Ok(stream) => {
                 if matches!(stream.expected_record_key(), Ok(ref expected) if expected == &key) {
                     if matches!(stream, RestoredStream::RetiredLegacyE2e(_, _)) {
-                        Contribution::RetiredLegacy
+                        Contribution::RetiredLegacy(key)
                     } else {
                         Contribution::Stream(stream)
                     }
@@ -626,52 +623,57 @@ fn classify(record: ScannedRecord<ReplayRecord>, name: &impl Fn(&str) -> String)
     }
 }
 
-/// Restore the store from every record a scan returned (pure and total).
+/// Restore the store from every record a scan returned, returning `(restored_store, retired_keys)`
+/// (pure and total).
 ///
-/// `name` is the storage's record naming. Each record either restores its stream, retires as a
-/// verified pre-`v7` `E2e` class record, or joins the unrestorable records under its name (the
-/// fail-closed-per-stream law).
-///
-/// ```text
-/// restore = foldl step (∅, ∅) ∘ map classify
-///
-///   scanned record r ──▶ classify
-///     Undecodable(r) ────────────────────────▶ U[r.name]      := Undecodable
-///     Missing(r) ────────────────────────────▶ U[r.name]      := Missing
-///     Filed(k, v), restore_record = Err(f) ──▶ U[name(k)]     := f
-///     Filed(k, v), restore_record = Ok(s) ───▶ tables[s]      := s.state
-/// ```
+/// `name` is the storage's record naming. Each record either restores its stream, yields its
+/// verified pre-`v7` `E2e` storage key for backing-store deletion, or joins the unrestorable
+/// records under its name (the fail-closed-per-stream law).
+pub(super) fn restore_with_retired(
+    records: Vec<ScannedRecord<ReplayRecord>>,
+    name: impl Fn(&str) -> String,
+) -> (ReplayStore, Vec<String>) {
+    records
+        .into_iter()
+        .map(|record| classify(record, &name))
+        .fold(
+            (ReplayStore::default(), Vec::new()),
+            |(mut restored, mut retired_keys), contribution| {
+                match contribution {
+                    Contribution::Stream(RestoredStream::Sender(key, leased)) => {
+                        restored
+                            .tables
+                            .sender
+                            .insert(key, SenderLease::restored(leased));
+                    }
+                    Contribution::Stream(RestoredStream::Receiver(key, state, custody, charge)) => {
+                        restored.tables.receiver.insert(key, *state);
+                        if !custody.is_empty() {
+                            restored.tables.custody.insert(key, custody);
+                        }
+                        restored.tables.charges.insert(key, charge);
+                        restored.tables.spent.insert((charge.spent_at_ms, key));
+                    }
+                    Contribution::Stream(RestoredStream::RetiredLegacyE2e(_, _)) => {}
+                    Contribution::RetiredLegacy(key) => {
+                        retired_keys.push(key);
+                    }
+                    Contribution::Unrestorable { name, failure } => {
+                        restored.unrestorable.insert(name, failure);
+                    }
+                }
+                (restored, retired_keys)
+            },
+        )
+}
+
+/// Pure wrapper over [`restore_with_retired`] returning only the in-memory [`ReplayStore`].
+#[cfg(test)]
 pub(super) fn restore(
     records: Vec<ScannedRecord<ReplayRecord>>,
     name: impl Fn(&str) -> String,
 ) -> ReplayStore {
-    records
-        .into_iter()
-        .map(|record| classify(record, &name))
-        .fold(ReplayStore::default(), |mut restored, contribution| {
-            match contribution {
-                Contribution::Stream(RestoredStream::Sender(key, leased)) => {
-                    restored
-                        .tables
-                        .sender
-                        .insert(key, SenderLease::restored(leased));
-                }
-                Contribution::Stream(RestoredStream::Receiver(key, state, custody, charge)) => {
-                    restored.tables.receiver.insert(key, *state);
-                    if !custody.is_empty() {
-                        restored.tables.custody.insert(key, custody);
-                    }
-                    restored.tables.charges.insert(key, charge);
-                    restored.tables.spent.insert((charge.spent_at_ms, key));
-                }
-                Contribution::Stream(RestoredStream::RetiredLegacyE2e(_, _))
-                | Contribution::RetiredLegacy => {}
-                Contribution::Unrestorable { name, failure } => {
-                    restored.unrestorable.insert(name, failure);
-                }
-            }
-            restored
-        })
+    restore_with_retired(records, name).0
 }
 
 #[cfg(test)]

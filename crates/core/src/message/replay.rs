@@ -147,7 +147,7 @@ use self::commit::Ledger;
 pub(crate) use self::custody::RelayAdmission;
 pub(crate) use self::custody::RelayDelivery;
 use self::lease::allocate;
-use self::store::restore;
+use self::store::restore_with_retired;
 use self::store::sender_record;
 pub use self::store::ReplayRecord;
 use self::store::ReplayStore;
@@ -177,9 +177,13 @@ const _: () = assert!(REORDER_WINDOW == TRANSACTION_REPLAY_WINDOW as u64);
 pub const REORDER_DEADLINE: Duration = DELIVERY_BOUND.saturating_mul(4);
 /// Maximum distance below `high` whose sequence digest is retained in [`SequenceState`].
 const TRANSACTION_REPLAY_BACKTRACK: u64 = 31;
-/// Account-to-destination pairs whose four class streams one runtime retains in full.
+/// Account-to-destination pairs whose class streams one runtime retains in full.
 const TRANSACTION_REPLAY_PAIR_CAPACITY: usize = 4096;
-/// Maximum sender streams and maximum receiver streams retained by one runtime.
+/// Persistent backing-store stream capacity preserved across the `WIRE_VERSION = 7` removal of
+/// `MessageCategory::E2e` (`4 * 4096 = 16_384` per table, `32_768` total records), so pre-existing
+/// authoritative IndexedDB/filesystem stores open without `StorageBudgetExhausted`.
+const PERSISTED_REPLAY_STREAM_CAPACITY: usize = 4 * TRANSACTION_REPLAY_PAIR_CAPACITY;
+/// Maximum sender streams and maximum receiver streams admitted by one runtime.
 ///
 /// A pair keeps one stream per traffic class (#898), so the table holds one stream per
 /// [`MessageCategory`] for each of 4096 pairs: 4096 origins that use every class, or
@@ -187,6 +191,7 @@ const TRANSACTION_REPLAY_PAIR_CAPACITY: usize = 4096;
 /// fails closed at this bound whichever class it belongs to.
 pub const TRANSACTION_REPLAY_STREAM_CAPACITY: usize =
     MessageCategory::COUNT * TRANSACTION_REPLAY_PAIR_CAPACITY;
+const _: () = assert!(TRANSACTION_REPLAY_STREAM_CAPACITY <= PERSISTED_REPLAY_STREAM_CAPACITY);
 /// Persistent DID encoding for [`StreamKey`]: always encodes as the 42-character `0x`-prefixed
 /// hex string (`ethereum_types::H160`) so authoritative `ReplayStore` records and storage keys
 /// remain invariant across wire-encoding upgrades (#1282).
@@ -721,7 +726,19 @@ impl TransactionReplay {
                     source: Arc::new(source),
                 }
             })?;
-            let restored = restore(records, record_naming(storage));
+            let (restored, retired_keys) = restore_with_retired(records, record_naming(storage));
+            if !retired_keys.is_empty() {
+                storage
+                    .remove_batch(&retired_keys)
+                    .await
+                    .map_err(|source| {
+                        self.count_persistence_failure();
+                        Error::TransactionReplayPersistence {
+                            operation: "load",
+                            source: Arc::new(source),
+                        }
+                    })?;
+            }
             self.report_unrestorable(&restored.unrestorable);
             restored.tables.charge_all(&mut self.accounting.lock());
             *slot = Some(restored);

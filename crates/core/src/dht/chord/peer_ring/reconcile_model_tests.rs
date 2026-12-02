@@ -27,6 +27,7 @@ fn pure_receiver_step_with_pin(
     now_ms: u128,
 ) -> Result<Option<EntryReconcileRequest>> {
     let key = (peer, sketch.scope);
+    let resume_after = sessions.fallback_cursor(&key);
     let plan = match precheck_sketch(sessions, &key, sketch, now_ms)? {
         SketchPrecheck::Settled { session, reply } => {
             sessions.apply(key, pinned, session);
@@ -39,7 +40,14 @@ fn pure_receiver_step_with_pin(
             let ReconcilePayload::Symbols { symbols, .. } = &sketch.payload else {
                 return Ok(None);
             };
-            evaluate_symbol_round(decoder, start_index, symbols, sketch.fingerprint, now_ms)
+            evaluate_symbol_round(
+                decoder,
+                start_index,
+                symbols,
+                sketch.fingerprint,
+                resume_after,
+                now_ms,
+            )
         }
         SketchPrecheck::NeedsLocalItems {
             fallback_pages_remaining,
@@ -67,7 +75,14 @@ fn pure_receiver_step_with_pin(
                     sessions.apply(key, pinned, SessionEffect::Remove);
                     return Ok(None);
                 }
-                evaluate_symbol_round(decoder, *start_index, symbols, sketch.fingerprint, now_ms)
+                evaluate_symbol_round(
+                    decoder,
+                    *start_index,
+                    symbols,
+                    sketch.fingerprint,
+                    resume_after,
+                    now_ms,
+                )
             }
         },
     };
@@ -484,5 +499,81 @@ fn law_semilattice_dominated_digests_converge_in_one_pull_without_storm() -> Res
     )?
     .expect("genuinely new remote digest v3 must be pulled");
     assert_eq!(req_v3.wanted_keys.as_slice(), &[item_a_v3.key]);
+    Ok(())
+}
+
+/// Law (Bounded-Session Fallback Progress Without Tail Starvation):
+/// When two peers share a large prefix exceeding `64` fallback pages (`32_768` items) and differ
+/// on `300` tail keys (`> 256` symbol budget), exhausting the first 64-page fallback session
+/// saves `fallback_cursor` so the next periodic offer resumes immediately past the matching
+/// prefix and repairs the entire missing tail without rescanning `0..32_768`.
+#[test]
+fn law_fallback_pagination_preserves_cursor_across_bounded_sessions_until_tail_converges(
+) -> Result<()> {
+    let peer = synthetic_item(999_999).key;
+    let scope = ReconcileScope::AffineStorage;
+    let shared_prefix_len = (usize::from(MAX_RECONCILE_FALLBACK_PAGES)
+        * crate::message::MAX_RECONCILE_FALLBACK_ITEMS) as u32;
+    let tail_delta = 300_u32;
+    let mut local_now: Vec<ReconcileItem> = (1..=shared_prefix_len).map(synthetic_item).collect();
+    let sender_items: Vec<ReconcileItem> = (1..=(shared_prefix_len + tail_delta))
+        .map(synthetic_item)
+        .collect();
+    let expected_missing: BTreeSet<Did> = ((shared_prefix_len + 1)
+        ..=(shared_prefix_len + tail_delta))
+        .map(|i| synthetic_item(i).key)
+        .collect();
+    let sketch_0 =
+        build_initial_reconcile_sketch(scope, sender_items.clone()).expect("round-0 sketch");
+
+    let mut sessions = ReconcileSessions::default();
+    let mut collected = BTreeSet::new();
+    let mut now_ms = 1_700_000_000_000_u128;
+
+    // Periodic offer #1: peels 256 symbols -> falls back from `after: None` -> scans 64 matching
+    // pages -> terminates session while saving `fallback_cursor = key(32_768)`.
+    let mut cur = Some(sketch_0.clone());
+    while let Some(inbound) = cur.take() {
+        if let Some(req) = pure_receiver_step(&mut sessions, peer, &local_now, &inbound, now_ms)? {
+            for &w in &req.wanted_keys {
+                collected.insert(w);
+            }
+            cur = build_continuation_sketch(
+                scope,
+                req.target_fingerprint,
+                req.continuation,
+                sender_items.clone(),
+            );
+        }
+    }
+    assert!(collected.is_empty());
+    assert_eq!(
+        sessions.fallback_cursor(&(peer, scope)),
+        Some(synthetic_item(shared_prefix_len).key)
+    );
+
+    // Periodic offer #2: resumes fallback directly at `after: Some(key(32_768))` and recovers all
+    // 300 missing tail keys in one page (`FallbackPage::Last`), clearing `fallback_cursor`!
+    now_ms += 15_000;
+    let mut cur = Some(sketch_0);
+    while let Some(inbound) = cur.take() {
+        if let Some(req) = pure_receiver_step(&mut sessions, peer, &local_now, &inbound, now_ms)? {
+            for &w in &req.wanted_keys {
+                if let Some(found) = sender_items.iter().find(|it| it.key == w) {
+                    collected.insert(w);
+                    local_now.push(*found);
+                }
+            }
+            local_now = unique_items_by_key(local_now);
+            cur = build_continuation_sketch(
+                scope,
+                req.target_fingerprint,
+                req.continuation,
+                sender_items.clone(),
+            );
+        }
+    }
+    assert_eq!(collected, expected_missing);
+    assert_eq!(sessions.fallback_cursor(&(peer, scope)), None);
     Ok(())
 }

@@ -828,3 +828,56 @@ fn test_read_fs_resolves_relative_delegatee_and_delegator_keys_against_config_di
     ProcessorConfig::try_from(loaded).expect("relative delegatee_key resolves to valid file");
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn test_key_path_for_config_aligns_cli_init_relative_paths_with_read_fs() {
+    let cwd = std::env::current_dir().expect("cwd");
+    let root = cwd.join(format!("target/tmp-init-cfg-{}", uuid::Uuid::new_v4()));
+    let node_dir = root.join("node");
+    let other_dir = root.join("other");
+    fs::create_dir_all(&node_dir).expect("create node dir");
+    fs::create_dir_all(&other_dir).expect("create other dir");
+
+    let rel_node_cfg = node_dir
+        .strip_prefix(&cwd)
+        .expect("relative node dir")
+        .join("config.yaml");
+    let rel_node_key = node_dir
+        .strip_prefix(&cwd)
+        .expect("relative node dir")
+        .join("key");
+    let rel_other_key = other_dir
+        .strip_prefix(&cwd)
+        .expect("relative other dir")
+        .join("key");
+
+    fs::write(node_dir.join("key"), dumped_delegatee_key()).expect("write node/key");
+    fs::write(other_dir.join("key"), dumped_delegatee_key()).expect("write other/key");
+
+    // 1. `rings init --delegatee-key node/key --location node/config.yaml` stores `"key"` and loads `node/key`.
+    let stored_same_dir = Config::key_path_for_config(&rel_node_key, &rel_node_cfg)
+        .expect("normalize nested key path");
+    assert_eq!(stored_same_dir, "key");
+    Config::new(stored_same_dir)
+        .write_fs(&rel_node_cfg)
+        .expect("write node/config.yaml");
+    let loaded_same = Config::read_fs(&rel_node_cfg).expect("read node/config.yaml");
+    ProcessorConfig::try_from(loaded_same).expect("node/key loads cleanly via Config::read_fs");
+
+    // 2. `rings init --delegatee-key other/key --location node/config.yaml` stores absolute path and loads `other/key`.
+    let stored_sibling = Config::key_path_for_config(&rel_other_key, &rel_node_cfg)
+        .expect("normalize sibling key path");
+    Config::new(stored_sibling)
+        .write_fs(&rel_node_cfg)
+        .expect("overwrite node/config.yaml");
+    let loaded_sibling = Config::read_fs(&rel_node_cfg).expect("read node/config.yaml");
+    ProcessorConfig::try_from(loaded_sibling).expect("other/key loads cleanly via Config::read_fs");
+
+    // 3. Home-relative `~` paths remain portable.
+    assert_eq!(
+        Config::key_path_for_config("~/.rings/delegatee_key", &rel_node_cfg).unwrap(),
+        "~/.rings/delegatee_key"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}

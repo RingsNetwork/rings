@@ -7,6 +7,7 @@ use super::receiver_record;
 use super::record_key;
 use super::record_key_max_bytes;
 use super::restore;
+use super::restore_with_retired;
 use super::sender_record;
 use super::Defect;
 use super::LegacyE2eStreamKey;
@@ -18,6 +19,7 @@ use super::ReplayTables;
 use super::RestoreFailure;
 use super::SenderLease;
 use super::StreamCharge;
+use super::PERSISTED_REPLAY_STREAM_CAPACITY;
 use super::RECEIVER_STREAM_MAX_BYTES;
 use super::RELAY_CUSTODY_CAPACITY;
 use super::RELAY_DELIVERY_MAX_BYTES;
@@ -27,6 +29,7 @@ use super::STREAM_CHARGE_MAX_BYTES;
 use super::STREAM_KEY_MAX_BYTES;
 use super::TRANSACTION_REPLAY_RECORD_MAX_BYTES;
 use super::TRANSACTION_REPLAY_STORE_MAX_BYTES;
+use super::TRANSACTION_REPLAY_STORE_MAX_RECORDS;
 use super::TRANSACTION_REPLAY_STREAM_CAPACITY;
 use super::U64_MAX_BYTES;
 use crate::dht::Did;
@@ -118,12 +121,13 @@ fn test_record_bounds_are_exact_at_their_maxima() -> Result<()> {
     let pair = encoded_len(&(&sender_key, sender))? + unheld_pair;
     let held = encoded_len(&(&receiver_key, receiver))? - unheld_pair;
     assert_eq!(
-        pair * TRANSACTION_REPLAY_STREAM_CAPACITY + held,
+        pair * PERSISTED_REPLAY_STREAM_CAPACITY + held,
         TRANSACTION_REPLAY_STORE_MAX_BYTES
     );
-    // The figures the replay documentation states (`3 * 4096 = 12,288` streams).
+    // Persistent backing-store envelope preserves the pre-v7 16,384-pair (`32,768` record) ceiling.
     assert_eq!(TRANSACTION_REPLAY_RECORD_MAX_BYTES, 5_089);
-    assert_eq!(TRANSACTION_REPLAY_STORE_MAX_BYTES, 21_520_192);
+    assert_eq!(TRANSACTION_REPLAY_STORE_MAX_RECORDS, 32_768);
+    assert_eq!(TRANSACTION_REPLAY_STORE_MAX_BYTES, 28_692_288);
     Ok(())
 }
 
@@ -502,11 +506,14 @@ fn test_pre_v7_persisted_category_application_restores_and_legacy_e2e_retires() 
     })
     .map_err(Error::CodecSerialize)?;
 
-    let restored = restore(
+    let (restored, retired_keys) = restore_with_retired(
         decoded(vec![
-            (app_storage_key, ReplayRecord(app_bytes)),
-            (e2e_sender_key, ReplayRecord(e2e_sender_bytes.clone())),
-            (e2e_recv_key, ReplayRecord(e2e_recv_bytes)),
+            (app_storage_key.clone(), ReplayRecord(app_bytes.clone())),
+            (
+                e2e_sender_key.clone(),
+                ReplayRecord(e2e_sender_bytes.clone()),
+            ),
+            (e2e_recv_key.clone(), ReplayRecord(e2e_recv_bytes.clone())),
         ]),
         by_digest,
     );
@@ -517,15 +524,61 @@ fn test_pre_v7_persisted_category_application_restores_and_legacy_e2e_retires() 
         Some(&SenderLease::restored(55))
     );
     assert!(restored.tables.receiver.is_empty());
+    assert_eq!(retired_keys, vec![
+        e2e_sender_key.clone(),
+        e2e_recv_key.clone()
+    ]);
+    assert_eq!(TRANSACTION_REPLAY_STORE_MAX_RECORDS, 32_768);
 
     // Tampered key filing on a legacy E2e record STILL fails closed into `unrestorable`!
     let mismatched = restore(
         vec![ScannedRecord::Filed {
             key: record_key(ReplayTable::Sender, &app_new)?,
-            value: ReplayRecord(e2e_sender_bytes),
+            value: ReplayRecord(e2e_sender_bytes.clone()),
         }],
         by_digest,
     );
     assert_eq!(mismatched.unrestorable.len(), 1);
+
+    // End-to-end backing-store deletion check via `TransactionReplay::reserve`.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        struct TrackRemovals(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl crate::message::replay::test_storage::StorageHooks for TrackRemovals {
+            async fn before_remove(&self, key: &str) -> Result<()> {
+                self.0.lock().unwrap().push(key.to_owned());
+                Ok(())
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use crate::storage::KvStorageInterface;
+            let removed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let backing = crate::message::replay::test_storage::Hooked::new(TrackRemovals(
+                std::sync::Arc::clone(&removed),
+            ));
+            backing
+                .put(&app_storage_key, &ReplayRecord(app_bytes))
+                .await?;
+            backing
+                .put(&e2e_sender_key, &ReplayRecord(e2e_sender_bytes))
+                .await?;
+            backing
+                .put(&e2e_recv_key, &ReplayRecord(e2e_recv_bytes))
+                .await?;
+            assert_eq!(backing.count().await?, 3);
+
+            let replay = crate::message::replay::TransactionReplay::new_shared(Box::new(backing));
+            let range = replay.reserve(app_new, std::num::NonZeroU64::MIN).await?;
+            assert_eq!(*range.start(), 56);
+            // Both retired legacy E2e rows were physically removed from the backing store!
+            assert_eq!(*removed.lock().unwrap(), vec![e2e_recv_key, e2e_sender_key]);
+            Ok::<(), Error>(())
+        })?;
+    }
     Ok(())
 }

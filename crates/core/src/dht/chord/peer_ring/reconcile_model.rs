@@ -100,6 +100,15 @@ struct DominatedDigestPair {
     local_digest: [u8; 32],
 }
 
+/// Saved fallback pagination cursor across bounded `MAX_RECONCILE_FALLBACK_PAGES` sessions.
+#[derive(Clone, Copy, Debug)]
+struct SavedFallbackCursor {
+    /// Last key inspected in the previous bounded fallback session.
+    after: Did,
+    /// Whether `(peer, scope)` is an authenticated topology / chain neighbor.
+    pinned: bool,
+}
+
 /// Bounded cache of multi-round RIBLT session states and witnessed semilattice-dominance digests.
 #[derive(Debug, Default)]
 pub(super) struct ReconcileSessions {
@@ -107,23 +116,96 @@ pub(super) struct ReconcileSessions {
     entries: BTreeMap<(Did, ReconcileScope), ActiveSession>,
     /// Insertion-order queue used to evict the oldest session within each priority tier.
     order: VecDeque<(Did, ReconcileScope)>,
+    /// Resume cursors for offers exceeding `MAX_RECONCILE_FALLBACK_PAGES * MAX_RECONCILE_FALLBACK_ITEMS`.
+    fallback_cursors: BTreeMap<(Did, ReconcileScope), SavedFallbackCursor>,
+    /// Insertion-order queue bounding `fallback_cursors` with the same pinned/unpinned isolation.
+    fallback_cursor_order: VecDeque<(Did, ReconcileScope)>,
     /// Witnessed semilattice dominance pairs keyed by `(peer, placement_key)`.
     dominated: BTreeMap<(Did, Did), DominatedDigestPair>,
     /// Insertion-order queue bounding `dominated` at [`MAX_DOMINATED_DIGEST_ENTRIES`].
     dominated_order: VecDeque<(Did, Did)>,
 }
 
+/// Insert `(key, value)` into `(map, order)` with Sybil-isolated `!pinned` quota (`<= 8`) and
+/// total cap [`MAX_RECONCILE_SESSIONS`], ensuring `!pinned` peers never evict `pinned` entries.
+fn insert_prioritized<V>(
+    map: &mut BTreeMap<(Did, ReconcileScope), V>,
+    order: &mut VecDeque<(Did, ReconcileScope)>,
+    key: (Did, ReconcileScope),
+    value: V,
+    pinned: bool,
+    is_pinned: impl Fn(&V) -> bool,
+) {
+    if map.remove(&key).is_some() {
+        order.retain(|existing| existing != &key);
+    }
+    let evict_unpinned = |map: &mut BTreeMap<(Did, ReconcileScope), V>,
+                          order: &mut VecDeque<(Did, ReconcileScope)>| {
+        let pos = order
+            .iter()
+            .position(|k| map.get(k).is_some_and(|v| !is_pinned(v)))?;
+        let victim = order.remove(pos)?;
+        map.remove(&victim);
+        Some(())
+    };
+    if !pinned {
+        if map.values().filter(|v| !is_pinned(v)).count() >= MAX_UNREFERENCED_RECONCILE_SESSIONS {
+            let _ = evict_unpinned(map, order);
+        }
+        if map.len() >= MAX_RECONCILE_SESSIONS && evict_unpinned(map, order).is_none() {
+            return;
+        }
+    } else {
+        while map.len() >= MAX_RECONCILE_SESSIONS {
+            if evict_unpinned(map, order).is_none() {
+                let Some(oldest) = order.pop_front() else {
+                    break;
+                };
+                map.remove(&oldest);
+            }
+        }
+    }
+    order.push_back(key);
+    map.insert(key, value);
+}
+
 impl ReconcileSessions {
-    /// Drop all active reconciliation sessions and cached dominance witnesses associated with `peer`.
+    /// Drop all active reconciliation sessions, resume cursors, and cached dominance witnesses for `peer`.
     pub(super) fn remove_peer(&mut self, peer: Did) {
         for scope in [ReconcileScope::AffineStorage, ReconcileScope::RelayChain] {
             self.remove(&(peer, scope));
+            self.remove_fallback_cursor(&(peer, scope));
         }
         let had_dominated = self.dominated.keys().any(|&(p, _)| p == peer);
         if had_dominated {
             self.dominated.retain(|&(p, _), _| p != peer);
             self.dominated_order.retain(|&(p, _)| p != peer);
         }
+    }
+
+    /// Saved fallback resume cursor for `key`, if a prior bounded fallback session had `FallbackPage::More`.
+    pub(super) fn fallback_cursor(&self, key: &(Did, ReconcileScope)) -> Option<Did> {
+        self.fallback_cursors.get(key).map(|saved| saved.after)
+    }
+
+    /// Remove any saved fallback resume cursor for `key`.
+    fn remove_fallback_cursor(&mut self, key: &(Did, ReconcileScope)) {
+        if self.fallback_cursors.remove(key).is_some() {
+            self.fallback_cursor_order
+                .retain(|existing| existing != key);
+        }
+    }
+
+    /// Save `after` as the next bounded fallback session's starting cursor for `key`.
+    fn put_fallback_cursor(&mut self, key: (Did, ReconcileScope), after: Did, pinned: bool) {
+        insert_prioritized(
+            &mut self.fallback_cursors,
+            &mut self.fallback_cursor_order,
+            key,
+            SavedFallbackCursor { after, pinned },
+            pinned,
+            |c| c.pinned,
+        );
     }
 
     /// Record that `local_digest` absorbed `remote_digest` from `peer` at `key` via `Entry::join`
@@ -172,22 +254,6 @@ impl ReconcileSessions {
         }
     }
 
-    /// Evict the oldest unpinned (`!pinned`) session if one exists, returning whether one was removed.
-    fn evict_oldest_unpinned(&mut self) -> bool {
-        let Some(pos) = self
-            .order
-            .iter()
-            .position(|k| self.entries.get(k).is_some_and(|session| !session.pinned))
-        else {
-            return false;
-        };
-        if let Some(victim) = self.order.remove(pos) {
-            self.entries.remove(&victim);
-            return true;
-        }
-        false
-    }
-
     /// Apply a pure [`SessionEffect`] produced by [`evaluate_symbol_round`], [`evaluate_fallback_page`],
     /// or [`precheck_sketch`].
     pub(super) fn apply(
@@ -198,7 +264,14 @@ impl ReconcileSessions {
     ) {
         match effect {
             SessionEffect::Unchanged => {}
-            SessionEffect::Remove => self.remove(&key),
+            SessionEffect::Remove => {
+                self.remove(&key);
+                self.remove_fallback_cursor(&key);
+            }
+            SessionEffect::ExhaustedFallback { next_after } => {
+                self.remove(&key);
+                self.put_fallback_cursor(key, next_after, pinned);
+            }
             SessionEffect::Store {
                 remote_fingerprint,
                 phase,
@@ -222,32 +295,19 @@ impl ReconcileSessions {
         pinned: bool,
         updated_at_ms: u128,
     ) {
-        self.remove(&key);
-        if !pinned {
-            let unpinned_count = self.entries.values().filter(|s| !s.pinned).count();
-            if unpinned_count >= MAX_UNREFERENCED_RECONCILE_SESSIONS {
-                let _ = self.evict_oldest_unpinned();
-            }
-            if self.entries.len() >= MAX_RECONCILE_SESSIONS && !self.evict_oldest_unpinned() {
-                return;
-            }
-        } else {
-            while self.entries.len() >= MAX_RECONCILE_SESSIONS {
-                if !self.evict_oldest_unpinned() {
-                    let Some(oldest) = self.order.pop_front() else {
-                        break;
-                    };
-                    self.entries.remove(&oldest);
-                }
-            }
-        }
-        self.order.push_back(key);
-        self.entries.insert(key, ActiveSession {
-            remote_fingerprint,
-            phase,
+        insert_prioritized(
+            &mut self.entries,
+            &mut self.order,
+            key,
+            ActiveSession {
+                remote_fingerprint,
+                phase,
+                pinned,
+                updated_at_ms,
+            },
             pinned,
-            updated_at_ms,
-        });
+            |s| s.pinned,
+        );
     }
 }
 
@@ -255,8 +315,14 @@ impl ReconcileSessions {
 pub(super) enum SessionEffect {
     /// Leave the cached session entry untouched (e.g. duplicate earlier window or cursor).
     Unchanged,
-    /// Remove any cached session for `(peer, scope)`.
+    /// Remove any cached session and saved fallback cursor for `(peer, scope)`.
     Remove,
+    /// Terminate the current bounded fallback session and persist `next_after` so the next round
+    /// resumes past the 64-page prefix rather than restarting at `None`.
+    ExhaustedFallback {
+        /// Last key inspected in the 64th `FallbackPage::More` page.
+        next_after: Did,
+    },
     /// Save or replace the cached session phase for `(peer, scope)`.
     Store {
         /// Remote snapshot fingerprint bound to `phase`.
@@ -315,15 +381,16 @@ pub(super) struct AffineRepublishPlan {
     pub(super) sketches: BTreeMap<Did, Vec<ReconcileItem>>,
 }
 
-/// Construct a [`SessionEffect::Store`] initializing cursor-paged `Fallback` from page 0.
+/// Construct a [`SessionEffect::Store`] initializing cursor-paged `Fallback` from `expected_after`.
 const fn store_initial_fallback(
     remote_fingerprint: SetFingerprint,
+    expected_after: Option<Did>,
     updated_at_ms: u128,
 ) -> SessionEffect {
     SessionEffect::Store {
         remote_fingerprint,
         phase: SessionPhase::Fallback {
-            expected_after: None,
+            expected_after,
             pages_remaining: MAX_RECONCILE_FALLBACK_PAGES,
         },
         updated_at_ms,
@@ -394,16 +461,17 @@ pub(crate) fn build_initial_reconcile_sketch(
     })
 }
 
-/// Build an [`EntryReconcileRequest`] switching monotonically to page-0 `FallbackItems` (pure).
-fn fallback_from_start_request(
+/// Build an [`EntryReconcileRequest`] switching monotonically to `FallbackItems` at `after` (pure).
+fn fallback_from_cursor_request(
     scope: ReconcileScope,
     target_fingerprint: SetFingerprint,
+    after: Option<Did>,
 ) -> Result<EntryReconcileRequest> {
     Ok(EntryReconcileRequest {
         scope,
         target_fingerprint,
         wanted_keys: WantedKeys::try_from_vec(Vec::new())?,
-        continuation: ReconcileContinuation::FallbackItems { after: None },
+        continuation: ReconcileContinuation::FallbackItems { after },
     })
 }
 
@@ -551,21 +619,24 @@ pub(super) fn precheck_sketch(
                     fallback_pages_remaining: None,
                 });
             }
+            let resume_after = sessions.fallback_cursor(session_key);
             let Some(active) = sessions.get_active(session_key) else {
                 return Ok(SketchPrecheck::Settled {
-                    session: store_initial_fallback(sketch.fingerprint, now_ms),
-                    reply: Some(fallback_from_start_request(
+                    session: store_initial_fallback(sketch.fingerprint, resume_after, now_ms),
+                    reply: Some(fallback_from_cursor_request(
                         sketch.scope,
                         sketch.fingerprint,
+                        resume_after,
                     )?),
                 });
             };
             if active.remote_fingerprint != sketch.fingerprint {
                 return Ok(SketchPrecheck::Settled {
-                    session: store_initial_fallback(sketch.fingerprint, now_ms),
-                    reply: Some(fallback_from_start_request(
+                    session: store_initial_fallback(sketch.fingerprint, resume_after, now_ms),
+                    reply: Some(fallback_from_cursor_request(
                         sketch.scope,
                         sketch.fingerprint,
+                        resume_after,
                     )?),
                 });
             }
@@ -608,6 +679,7 @@ pub(super) fn evaluate_symbol_round(
     start_index: u8,
     symbols: &[CodedSymbol],
     remote_fingerprint: SetFingerprint,
+    resume_after: Option<Did>,
     now_ms: u128,
 ) -> ReconcileRoundPlan {
     match decoder.ingest_window(u32::from(start_index), symbols, remote_fingerprint) {
@@ -617,15 +689,22 @@ pub(super) fn evaluate_symbol_round(
             continuation: ReconcileContinuation::Complete,
         },
         Ok(DecodeOutcome::Incomplete { symbols_ingested }) => {
-            let continuation = next_continuation(symbols_ingested);
+            let continuation = match next_continuation(symbols_ingested) {
+                ReconcileContinuation::FallbackItems { .. } => {
+                    ReconcileContinuation::FallbackItems {
+                        after: resume_after,
+                    }
+                }
+                other => other,
+            };
             let session = match continuation {
                 ReconcileContinuation::MoreSymbols { .. } => SessionEffect::Store {
                     remote_fingerprint,
                     phase: SessionPhase::Peeling(decoder),
                     updated_at_ms: now_ms,
                 },
-                ReconcileContinuation::FallbackItems { .. } => {
-                    store_initial_fallback(remote_fingerprint, now_ms)
+                ReconcileContinuation::FallbackItems { after } => {
+                    store_initial_fallback(remote_fingerprint, after, now_ms)
                 }
                 ReconcileContinuation::Complete => SessionEffect::Remove,
             };
@@ -638,9 +717,11 @@ pub(super) fn evaluate_symbol_round(
         // Corrupted stream or 64-bit checksum false-peel collision: switch monotonically to paged
         // `FallbackItems` so reconciliation terminates accurately.
         Err(_) => ReconcileRoundPlan {
-            session: store_initial_fallback(remote_fingerprint, now_ms),
+            session: store_initial_fallback(remote_fingerprint, resume_after, now_ms),
             candidates: Vec::new(),
-            continuation: ReconcileContinuation::FallbackItems { after: None },
+            continuation: ReconcileContinuation::FallbackItems {
+                after: resume_after,
+            },
         },
     }
 }
@@ -667,7 +748,9 @@ pub(super) fn evaluate_fallback_page(
         FallbackPage::More(items) => {
             if pages_remaining <= 1 {
                 Some(ReconcileRoundPlan {
-                    session: SessionEffect::Remove,
+                    session: SessionEffect::ExhaustedFallback {
+                        next_after: items.last_key(),
+                    },
                     candidates,
                     continuation: ReconcileContinuation::Complete,
                 })

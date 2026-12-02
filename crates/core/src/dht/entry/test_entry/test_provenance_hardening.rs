@@ -940,3 +940,45 @@ fn law_out_of_order_value_tombstone_commutes_across_all_permutations() -> Result
     }
     Ok(())
 }
+
+/// Pre-`v7` `SignedDataMutation` proofs serialized with `ts_ms: u128` and 16-byte BE timestamp
+/// transcripts deserialize into `v7` `Entry` (`ts_ms: u64`), validate, and merge with post-upgrade writes.
+#[test]
+fn test_pre_v7_u128_timestamp_signed_data_mutation_round_trips_and_merges() -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct PreV7Verification {
+        delegation: crate::delegation::Delegation,
+        ttl_ms: u64,
+        ts_ms: u128,
+        sig: Vec<u8>,
+    }
+    let topic_did = Entry::gen_did("pre_v7_u128_ts_cutover")?;
+    let (key_a, key_b) = (test_data_key(501), test_data_key(502));
+    let (actor_a, actor_b) = (key_a.delegator_did(), key_b.delegator_did());
+    let mk_entry = |key, actor, elem: &'static str, ts| -> Result<Entry> {
+        let e = with_retention(
+            Entry::new(topic_did, vec![Bytes::from(elem)], EntryKind::Data),
+            ts + 60_000,
+        );
+        let op = sign_data_operation(EntryOperation::Extend(e).stamped(ts, actor)?, key, ts)?;
+        Entry::new(topic_did, Vec::new(), EntryKind::Data).operate(ts, op, actor)
+    };
+    let entry_v6 = mk_entry(&key_a, actor_a, "pre_v7_elem", NOW_MS)?;
+    let v6_proof = &entry_v6.crdt.proofs[0].proof;
+    let pre_v7_bytes = rings_codec::serialize(&PreV7Verification {
+        delegation: v6_proof.delegation.clone(),
+        ttl_ms: v6_proof.ttl_ms,
+        ts_ms: u128::from(v6_proof.ts_ms),
+        sig: v6_proof.sig.clone(),
+    })
+    .map_err(Error::CodecSerialize)?;
+    let decoded: crate::message::MessageVerification =
+        rings_codec::deserialize(&pre_v7_bytes).map_err(Error::CodecDeserialize)?;
+    assert_eq!(&decoded, v6_proof);
+    let entry_v7 = mk_entry(&key_b, actor_b, "post_v7_elem", NOW_MS + 1_000)?;
+    let admitted = entry_v6
+        .join(entry_v7)?
+        .validate_admissible_at(NOW_MS + 1_000, TEST_NETWORK_ID)?;
+    assert_eq!(admitted.as_entry().data.len(), 2);
+    Ok(())
+}

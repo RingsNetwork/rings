@@ -531,12 +531,15 @@ impl PeerRing {
         };
 
         // 1. Pure precheck against session state before performing any storage reads.
-        let precheck = {
+        let (precheck, resume_after) = {
             let sessions = self
                 .reconcile_sessions
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?;
-            reconcile_model::precheck_sketch(&sessions, &session_key, sketch, now_ms)?
+            (
+                reconcile_model::precheck_sketch(&sessions, &session_key, sketch, now_ms)?,
+                sessions.fallback_cursor(&session_key),
+            )
         };
 
         // 2. Read storage (only when `NeedsLocalItems`) and evaluate pure round transition.
@@ -555,6 +558,7 @@ impl PeerRing {
                         start_index,
                         symbols,
                         sketch.fingerprint,
+                        resume_after,
                         now_ms,
                     )
                 }
@@ -599,6 +603,7 @@ impl PeerRing {
                             *start_index,
                             symbols,
                             sketch.fingerprint,
+                            resume_after,
                             now_ms,
                         )
                     }
