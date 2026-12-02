@@ -805,3 +805,26 @@ fn test_cluster_entrypoint_rejects_malformed_bootstrap_peers() {
         let _ = fs::remove_dir_all(root);
     }
 }
+
+#[test]
+fn test_read_fs_resolves_relative_delegatee_and_delegator_keys_against_config_dir() {
+    let root = std::env::temp_dir().join(format!("rings-rel-key-cfg-{}", uuid::Uuid::new_v4()));
+    let subdir = root.join("etc/rings");
+    fs::create_dir_all(&subdir).expect("create config subdir");
+    let key_file = subdir.join("session.delegatee_key");
+    fs::write(&key_file, dumped_delegatee_key()).expect("write relative delegatee_key");
+
+    let cfg_path = subdir.join("config.yaml");
+    let mut cfg = Config::new("session.delegatee_key");
+    cfg.delegator_key = Some("keys/ecdsa_key".to_string());
+    cfg.write_fs(&cfg_path).expect("write config.yaml");
+
+    let loaded = Config::read_fs(&cfg_path).expect("read config.yaml from outside subdir");
+    assert_eq!(loaded.delegatee_key, key_file.to_string_lossy());
+    assert_eq!(
+        loaded.delegator_key.as_deref(),
+        Some(subdir.join("keys/ecdsa_key").to_string_lossy().as_ref())
+    );
+    ProcessorConfig::try_from(loaded).expect("relative delegatee_key resolves to valid file");
+    let _ = fs::remove_dir_all(root);
+}

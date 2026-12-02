@@ -190,7 +190,7 @@ pub const TRANSACTION_REPLAY_STREAM_CAPACITY: usize =
 /// Persistent DID encoding for [`StreamKey`]: always encodes as the 42-character `0x`-prefixed
 /// hex string (`ethereum_types::H160`) so authoritative `ReplayStore` records and storage keys
 /// remain invariant across wire-encoding upgrades (#1282).
-mod persisted_did {
+pub(super) mod persisted_did {
     use ethereum_types::H160;
     use serde::Deserialize;
     use serde::Deserializer;
@@ -200,15 +200,70 @@ mod persisted_did {
     use crate::dht::Did;
 
     /// Serialize a [`Did`] as its 42-character `0x`-prefixed hex [`H160`] representation.
-    pub(super) fn serialize<S>(did: &Did, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where S: Serializer {
+    pub(in crate::message::replay) fn serialize<S>(
+        did: &Did,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
         H160::from(*did).serialize(serializer)
     }
 
     /// Deserialize a [`Did`] from its 42-character `0x`-prefixed hex [`H160`] representation.
-    pub(super) fn deserialize<'de, D>(deserializer: D) -> std::result::Result<Did, D::Error>
+    pub(in crate::message::replay) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> std::result::Result<Did, D::Error>
     where D: Deserializer<'de> {
         H160::deserialize(deserializer).map(Did::from)
+    }
+}
+
+/// Persistent [`MessageCategory`] tag encoding for [`StreamKey`] (`R2-06`): pins canonical
+/// `postcard` variant tags (`DhtControl = 0`, `Storage = 1`, `Application = 3`; historical
+/// `LegacyE2e = 2` reserved and retired on scan) so removing `MessageCategory::E2e` in
+/// `WIRE_VERSION = 7` neither aliases `E2e(2)` onto `Application` nor poisons `Unrestorable`
+/// with `Application(3)`.
+pub(super) mod persisted_category {
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serialize;
+    use serde::Serializer;
+
+    use crate::message::types::MessageCategory;
+
+    /// Reserved historical tag of the retired pre-`v7` `MessageCategory::E2e` variant.
+    pub(in crate::message::replay) const LEGACY_E2E_TAG: u32 = 2;
+
+    /// Serialize `category` with its stable persistent discriminant (`0`, `1`, or `3`).
+    pub(in crate::message::replay) fn serialize<S>(
+        category: &MessageCategory,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let tag: u32 = match category {
+            MessageCategory::DhtControl => 0,
+            MessageCategory::Storage => 1,
+            MessageCategory::Application => 3,
+        };
+        tag.serialize(serializer)
+    }
+
+    /// Deserialize `MessageCategory` from its stable persistent discriminant (`0`, `1`, or `3`).
+    pub(in crate::message::replay) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> std::result::Result<MessageCategory, D::Error>
+    where D: Deserializer<'de> {
+        match u32::deserialize(deserializer)? {
+            0 => Ok(MessageCategory::DhtControl),
+            1 => Ok(MessageCategory::Storage),
+            3 => Ok(MessageCategory::Application),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown persisted replay category tag {other}"
+            ))),
+        }
     }
 }
 
@@ -231,6 +286,7 @@ pub struct StreamKey {
     #[serde(with = "persisted_did")]
     pub destination: Did,
     /// Traffic class implied by the transaction's signed data.
+    #[serde(with = "persisted_category")]
     pub class: MessageCategory,
 }
 

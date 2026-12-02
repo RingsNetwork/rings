@@ -629,8 +629,22 @@ impl AdmittedEntry {
         self.0.kind
     }
 
+    /// Borrow the admitted value before consuming it into storage.
+    pub(crate) const fn as_entry(&self) -> &Entry {
+        &self.0
+    }
+
     /// The admitted value, owned.
     pub(crate) fn into_entry(self) -> Entry {
         self.0
+    }
+}
+
+impl Entry {
+    /// Whether this carrier satisfies provenance prerequisites to participate in replicated
+    /// anti-entropy sync (`EntrySync::Push` and RIBLT set reconciliation).
+    pub(crate) fn is_syncable_data_carrier(&self) -> bool {
+        self.kind != EntryKind::Data
+            || (!self.crdt.proofs.is_empty() && !self.has_unproven_data_removals())
     }
 }

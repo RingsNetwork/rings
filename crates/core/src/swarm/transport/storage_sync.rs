@@ -6,8 +6,10 @@ use super::egress::Discipline;
 use super::egress::Egress;
 use super::egress::Protocol;
 use super::SwarmTransport;
+use crate::algebra::ReconcileItem;
 use crate::dht::entry::inbox::is_lasting_witness_failure;
 use crate::dht::entry::AdmittedEntry;
+use crate::dht::entry::Entry;
 use crate::dht::entry::PlacedEntry;
 use crate::dht::entry::SyncedEntryAck;
 use crate::dht::Did;
@@ -184,6 +186,9 @@ pub(crate) struct StorageSyncBatch<'data> {
     accepted: Vec<(Did, AdmittedEntry)>,
     /// Index of the next entry in `accepted` to persist.
     persist_index: usize,
+    /// Joined entries strictly newer than the sender's copy (`stored != remote`) queued for
+    /// one-shot reverse additive repair when `sender` is directly connected (#1381, R2-02).
+    reverse_repairs: Vec<Entry>,
     /// Active phase of the batch state machine.
     phase: StorageSyncBatchPhase,
 }
@@ -206,12 +211,16 @@ impl<'data> StorageSyncBatch<'data> {
             validate_index: 0,
             accepted: Vec::with_capacity(msg.data.len()),
             persist_index: 0,
+            reverse_repairs: Vec::new(),
             phase: StorageSyncBatchPhase::Validate,
         }
     }
 
     /// Drive the batch to completion, yielding between entries when per-entry yielding is enabled.
-    async fn run(mut self, transport: &SwarmTransport) -> Result<Vec<SyncedEntryAck>> {
+    async fn run(
+        mut self,
+        transport: &SwarmTransport,
+    ) -> Result<(Vec<SyncedEntryAck>, Vec<Entry>)> {
         let mut persistence_steps_without_yield = 0usize;
         #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
         let mut progress_probe_epoch = None;
@@ -266,7 +275,9 @@ impl<'data> StorageSyncBatch<'data> {
                         persistence_steps_without_yield = 0;
                     }
                 }
-                StorageSyncBatchStep::Complete(acks) => return Ok(acks),
+                StorageSyncBatchStep::Complete(acks) => {
+                    return Ok((acks, mem::take(&mut self.reverse_repairs)));
+                }
             }
         }
     }
@@ -360,13 +371,34 @@ impl<'data> StorageSyncBatch<'data> {
             return Ok(self.complete());
         };
         let (key, admitted) = (*key, admitted.clone());
+        let remote_digest = if self.sender != transport.dht.did {
+            Some(ReconcileItem::of_entry(key, admitted.as_entry())?.digest)
+        } else {
+            None
+        };
 
         match transport
             .dht
             .join_admitted_storage_entry(self.now_ms, key, admitted, self.introducer)
             .await
         {
-            Ok(_) => {
+            Ok(stored) => {
+                if let Some(remote_digest) = remote_digest {
+                    let stored_digest = ReconcileItem::of_entry(key, &stored)?.digest;
+                    if stored_digest != remote_digest {
+                        transport.dht.record_dominated_reconcile_digest(
+                            self.sender,
+                            key,
+                            remote_digest,
+                            stored_digest,
+                        )?;
+                        if !self.purpose.permits_source_cleanup()
+                            && transport.get_connection(self.sender).is_some()
+                        {
+                            self.reverse_repairs.push(stored);
+                        }
+                    }
+                }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
                 crate::simulation::record_storage_persisted(transport.dht.did);
                 self.persist_index += 1;
@@ -502,6 +534,20 @@ impl SwarmTransport {
         sender: Did,
         introducer: Principal,
     ) -> Result<Vec<SyncedEntryAck>> {
+        let (acks, _) = self
+            .persist_storage_sync_entries_with_repairs(msg, sender, introducer)
+            .await?;
+        Ok(acks)
+    }
+
+    /// Validate and persist a storage-sync batch, returning both the source-cleanup acks and any
+    /// strictly newer joined entries that should be pushed back to `sender` in one shot.
+    pub(crate) async fn persist_storage_sync_entries_with_repairs(
+        &self,
+        msg: &EntrySyncPush,
+        sender: Did,
+        introducer: Principal,
+    ) -> Result<(Vec<SyncedEntryAck>, Vec<Entry>)> {
         let custody =
             msg.purpose.permits_source_cleanup() && self.dht.names_previous_owner(sender)?;
         let introducer = match custody {
@@ -511,6 +557,34 @@ impl SwarmTransport {
         StorageSyncBatch::new(msg, sender, introducer, self.now_ms())
             .run(self)
             .await
+    }
+
+    /// Send one-shot reverse `AdditiveRepair` deliveries back to `sender` when local join
+    /// produced strictly newer carriers than `sender`'s pushed entries.
+    pub(crate) async fn send_reverse_reconcile_repairs(
+        &self,
+        sender: Did,
+        reverse_repairs: &[Entry],
+    ) -> Result<()> {
+        if reverse_repairs.is_empty() || self.get_connection(sender).is_none() {
+            return Ok(());
+        }
+        let redundancy = self.storage_redundancy();
+        let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
+        for joined in reverse_repairs {
+            reverse_actions.push(
+                self.dht
+                    .reverse_repair_action_for_peer(sender, joined, redundancy)?,
+            );
+        }
+        let egress = self.protocol_egress();
+        for delivery in PeerRingAction::from(reverse_actions).coalesced_storage_sync_deliveries()? {
+            let push = EntrySyncPush::from_delivery(delivery);
+            let _ = self
+                .send_storage_sync_or_defer(push, &egress, "reverse_reconcile_repair")
+                .await?;
+        }
+        Ok(())
     }
 
     /// Record the exact ack capability created by an outbound storage-sync payload.

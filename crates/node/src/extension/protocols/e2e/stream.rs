@@ -14,7 +14,6 @@ use hkdf::Hkdf;
 use rand::RngCore;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
-use rings_core::ecc::group::Point;
 use rings_core::ecc::group::Secp256k1;
 use rings_core::ecc::prime_order::NonIdentityPoint;
 use rings_core::ecc::prime_order::NonZeroScalar;
@@ -752,9 +751,6 @@ pub fn ensure_public_key_matches_did(public_key: PublicKey<33>, expected: Did) -
 /// Validate that `public_key` decodes to a valid non-identity secp256k1 curve point.
 pub fn ensure_valid_public_key(public_key: PublicKey<33>) -> Result<()> {
     let _: NonIdentityPoint<Secp256k1> = public_key
-        .try_into()
-        .map_err(|err: rings_core::error::Error| E2eError::InvalidPublicKey(err.to_string()))?;
-    let _: Point<Secp256k1> = public_key
         .try_into()
         .map_err(|err: rings_core::error::Error| E2eError::InvalidPublicKey(err.to_string()))?;
     Ok(())

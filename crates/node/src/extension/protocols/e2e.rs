@@ -69,6 +69,11 @@ pub const MAX_E2E_FRAME_PLAINTEXT_BYTES: usize = 1024 * 1024;
 /// Maximum ciphertext bytes carried by a single [`E2eStreamFrame`] (`1 MiB` + 16-byte AEAD tag).
 pub const MAX_E2E_FRAME_CIPHERTEXT_BYTES: usize = MAX_E2E_FRAME_PLAINTEXT_BYTES + E2E_AEAD_TAG_LEN;
 
+/// Maximum serialized [`E2ePacket`] byte length accepted before deserialization (`1 MiB` + 16-byte
+/// AEAD tag + 160-byte fixed header ceiling), preventing multi-megabyte chunked `AppMessage`
+/// payloads from transiently allocating a second buffer inside `rings_codec::deserialize` (R2-05).
+pub const MAX_E2E_PACKET_WIRE_BYTES: usize = MAX_E2E_FRAME_CIPHERTEXT_BYTES + 160;
+
 /// Maximum E2E events retained in a provider's bounded E2E inbox before further events drop.
 pub const E2E_EVENT_CAPACITY: usize = 4096;
 
@@ -300,9 +305,16 @@ impl E2ePacket {
             .map_err(|err| E2eError::Codec(err.to_string()))
     }
 
-    /// Deserialize an [`E2ePacket`] from canonical `rings_codec` payload bytes, enforcing frame
-    /// ciphertext bounds on [`Self::StreamFrame`].
+    /// Deserialize an [`E2ePacket`] from canonical `rings_codec` payload bytes, enforcing both
+    /// pre-decode wire size (`MAX_E2E_PACKET_WIRE_BYTES`) and frame ciphertext bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_E2E_PACKET_WIRE_BYTES {
+            return Err(E2eError::CiphertextSizeOutOfBounds {
+                actual: bytes.len(),
+                min: E2E_AEAD_TAG_LEN,
+                max: MAX_E2E_FRAME_CIPHERTEXT_BYTES,
+            });
+        }
         let packet: Self =
             rings_codec::deserialize(bytes).map_err(|err| E2eError::Codec(err.to_string()))?;
         if let Self::StreamFrame(frame) = &packet {
@@ -481,15 +493,17 @@ impl Protocol for E2eProtocol {
         })
     }
 
-    fn step(&self, _ctx: Ctx<'_, ()>, event: VerifiedE2ePacket) -> Transition<(), E2eEffect> {
-        let mut effects = Vec::with_capacity(2);
-        if matches!(event.packet, E2ePacket::HandshakeRequest(_)) {
-            effects.push(E2eEffect::ReplyHandshake { to: event.from });
-        }
+    fn step(&self, ctx: Ctx<'_, ()>, event: VerifiedE2ePacket) -> Transition<(), E2eEffect> {
+        let needs_reply =
+            matches!(event.packet, E2ePacket::HandshakeRequest(_)) && event.from != ctx.did;
+        let mut effects = Vec::with_capacity(if needs_reply { 2 } else { 1 });
         effects.push(E2eEffect::RecordEvent {
             from: event.from,
             packet: event.packet,
         });
+        if needs_reply {
+            effects.push(E2eEffect::ReplyHandshake { to: event.from });
+        }
         Transition::with((), effects)
     }
 }
@@ -524,11 +538,16 @@ impl Interpret for E2eInterpret {
                 let payload =
                     E2ePacket::HandshakeResponse(E2eHandshakeResponse::new(responder_public_key))
                         .encode()?;
-                scope.send_with_delegatee(to, payload, &delegatee).await?;
+                scope.try_send_with_delegatee_best_effort(to, payload, &delegatee)?;
             }
             E2eEffect::RecordEvent { from, packet } => {
-                let keys = scope.decryption_keys_at(scope.now_ms());
-                if let Some(event) = e2e_event_from_packet(from, &packet, &keys)? {
+                let event = if matches!(packet, E2ePacket::StreamFrame(_)) {
+                    let keys = scope.decryption_keys_at(scope.now_ms());
+                    e2e_event_from_packet(from, &packet, &keys)?
+                } else {
+                    e2e_event_from_packet(from, &packet, &[])?
+                };
+                if let Some(event) = event {
                     self.inbox.push(event)?;
                 }
             }

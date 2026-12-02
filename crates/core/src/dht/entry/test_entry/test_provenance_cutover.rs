@@ -716,7 +716,15 @@ fn test_retained_retraction_claim_recovers_hlc_floor_after_restart() -> Result<(
             Some(ahead_retract_version),
         )?;
         let old_retract_proof = tomb_op.entry().crdt.proofs[0].clone();
-        let removal_carrier = initial_carrier.operate(now_ms, tomb_op, writer)?;
+        let mut removal_carrier = initial_carrier.operate(now_ms, tomb_op, writer)?;
+        assert_eq!(
+            removal_carrier.crdt.tombstones[0].dot.version,
+            ahead_retract_version
+        );
+        // Also pin `tombstones[0].dot` back to `now_ms` so Path A & Path B explicitly verify that
+        // `max_observed_version()` recovers the higher `proofs[0].claim.version` (`ahead_retract_version`)
+        // even when a persisted carrier's tombstone dot sits at an older timestamp (`now_ms`).
+        removal_carrier.crdt.tombstones[0].dot.version = initial_carrier.crdt.dots[0].version;
         assert_eq!(
             removal_carrier.crdt.tombstones[0]
                 .dot

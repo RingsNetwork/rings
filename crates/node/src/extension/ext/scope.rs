@@ -109,6 +109,7 @@ impl Scope {
     }
 
     /// Put a message on the overlay to `to` under this scope's namespace, signed by `delegatee`.
+    #[allow(dead_code)]
     pub(crate) async fn send_with_delegatee(
         &self,
         to: Did,
@@ -118,6 +119,17 @@ impl Scope {
         self.core
             .send_with_delegatee(to, self.namespace.as_str(), payload, delegatee)
             .await
+    }
+
+    /// Synchronously admit an overlay send to `to` under this scope's namespace, signed by `delegatee`.
+    pub(crate) fn try_send_with_delegatee(
+        &self,
+        to: Did,
+        payload: Bytes,
+        delegatee: &rings_core::delegation::DelegateeKey,
+    ) -> Result<()> {
+        self.core
+            .try_send_with_delegatee(to, self.namespace.as_str(), payload, delegatee)
     }
 
     /// Self-inject `payload` into this interpreter's **own** namespace (`from = this node`).
@@ -224,6 +236,7 @@ impl EffectScope {
     }
 
     /// Put a message on the overlay under this effect's namespace, signed by `delegatee`.
+    #[allow(dead_code)]
     pub(crate) async fn send_with_delegatee(
         &self,
         to: Did,
@@ -231,6 +244,37 @@ impl EffectScope {
         delegatee: &rings_core::delegation::DelegateeKey,
     ) -> Result<()> {
         self.scope.send_with_delegatee(to, payload, delegatee).await
+    }
+
+    /// Best-effort synchronous overlay send signed by `delegatee` for off-gate protocol replies
+    /// (`"e2e"` `ReplyHandshake`, R2-05): never `.await`s inside `transition_gate`, and skips
+    /// unreachable, unready, or backpressured peers at `debug` without aborting the turn.
+    pub(crate) fn try_send_with_delegatee_best_effort(
+        &self,
+        to: Did,
+        payload: Bytes,
+        delegatee: &rings_core::delegation::DelegateeKey,
+    ) -> Result<()> {
+        match self.scope.try_send_with_delegatee(to, payload, delegatee) {
+            Ok(()) => Ok(()),
+            Err(Error::SendMessage(
+                rings_core::error::Error::RelayDestinationUnreachable { .. }
+                | rings_core::error::Error::SwarmMissDidInTable(_)
+                | rings_core::error::Error::SwarmMissTransport(_)
+                | rings_core::error::Error::TransportNotReady { .. }
+                | rings_core::error::Error::ConnectionAttemptSuperseded { .. }
+                | rings_core::error::Error::Transport(_)
+                | rings_core::error::Error::OutboundSchedulerRuntimeUnavailable,
+            )) => {
+                tracing::debug!(
+                    namespace = %self.scope.namespace(),
+                    peer = %to,
+                    "best-effort delegatee-pinned send skipped: peer unreachable or lane full"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Hand the lifecycle capability to an explicitly long-lived engine task.

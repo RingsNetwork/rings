@@ -766,15 +766,75 @@ impl Entry {
     }
 
     /// Remove observed data payloads authored by `actor`, leaving other co-authors' attributions
-    /// intact (#1220).
+    /// intact (#1220, R2-04).
+    ///
+    /// Law (Out-of-Order Retraction Commutativity):
+    /// When `other` carries cryptographic `DataProofKey::Remove(digest, actor)` proofs, each
+    /// verified retraction folds its exact causal ceiling dot (`witness_dot` for dot-targeted
+    /// retractions; `(claim.version, ENTRY_DATA_MAX_LEN - 1)` for value-witness retractions) into
+    /// `self`'s normalized semilattice buffer even if `self` is currently `⊥` or holds an older
+    /// add dot (`d1 < d2 < claim.version`), so `Extend` and `Tombstone` commute across arbitrary
+    /// network delivery permutations without resurrecting retracted elements.
     pub fn tombstone_by(&self, other: Self, actor: Did) -> Result<Self> {
         if actor.is_default() || !self.is_data_entry() {
             return self.tombstone(other);
         }
         self.validate_same_carrier(&other)?;
+        let mut buffer = self.topic_buffer()?;
+        if !other.crdt.proofs.is_empty() {
+            let max_leaf_idx = u32::try_from(ENTRY_DATA_MAX_LEN.saturating_sub(1)).unwrap_or(0);
+            for value in &other.data {
+                if buffer.values.contains_key(value)
+                    && buffer
+                        .co_values
+                        .get(value)
+                        .is_none_or(|actors| !actors.contains_key(&actor))
+                {
+                    continue;
+                }
+                let digest = ElementDigest(crate::ecc::keccak256(value.as_ref()));
+                let key = DataProofKey::Remove(digest, actor);
+                let Some(exact) = other.crdt.proofs.iter().find(|p| {
+                    p.key == key && p.claim.did == self.did && p.claim.version.is_authored_by(actor)
+                }) else {
+                    continue;
+                };
+                let auth_dot = match exact.witness_dot {
+                    Some(dot) => dot,
+                    None => EntryDot {
+                        version: exact.claim.version,
+                        index: max_leaf_idx,
+                    },
+                };
+                if !exact.matches_remove(digest, auth_dot) {
+                    continue;
+                }
+                insert_max(&mut buffer.proofs, key, exact.clone());
+                DataTopicBuffer::insert_remove_with_proofs(
+                    &mut buffer.removes,
+                    &mut buffer.co_removes,
+                    &buffer.proofs,
+                    digest,
+                    auth_dot,
+                );
+            }
+            buffer = DataTopicBuffer::normalize(
+                buffer.register,
+                buffer.co_registers,
+                buffer.values,
+                buffer.co_values,
+                buffer.removes,
+                buffer.co_removes,
+                buffer.proofs,
+            );
+            let expires_at_ms = self
+                .expires_at_ms
+                .or_else(|| (!buffer.co_removes.is_empty()).then_some(0));
+            return Ok(self.materialize_topic_buffer(buffer, expires_at_ms));
+        }
+
         let expires_at_ms = self.expires_at_ms;
         let witness = RetractionWitness::of(&other);
-        let mut buffer = self.topic_buffer()?;
         let removed = buffer
             .values
             .iter()
@@ -791,13 +851,6 @@ impl Entry {
             .collect::<Vec<_>>();
         for value in removed {
             buffer.remove_by(&value, actor);
-            if !other.crdt.proofs.is_empty() {
-                let digest = ElementDigest(crate::ecc::keccak256(value.as_ref()));
-                let key = DataProofKey::Remove(digest, actor);
-                if let Some(exact) = other.crdt.proofs.iter().find(|p| p.key == key) {
-                    insert_max(&mut buffer.proofs, key, exact.clone());
-                }
-            }
         }
         Ok(self.materialize_topic_buffer(buffer, expires_at_ms))
     }

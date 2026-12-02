@@ -85,6 +85,7 @@ mod reconcile_model;
 pub(crate) use reconcile_model::build_initial_reconcile_sketch;
 /// Thin effect shell binding [`reconcile_model`] to [`PeerRing`] storage and locks (#1381).
 mod relay_repair;
+pub(crate) use relay_repair::is_skippable_local_republish_error;
 mod relay_replicas;
 use relay_replicas::NextHolder;
 use relay_replicas::PendingReplication;
@@ -607,6 +608,7 @@ impl PeerRing {
     ) -> Result<Option<TopologyRemoval>> {
         (sender != self.did)
             .then(|| {
+                self.clear_reconcile_sessions_for_peer(sender)?;
                 let (previous, next) = self.relay_chain_neighbours()?;
                 let chain_neighbour = previous == Some(sender) || next == Some(sender);
                 let (_, acted) = self.transition(|state, _| {
@@ -646,7 +648,6 @@ impl PeerRing {
                 acted
                     .then(|| -> Result<TopologyRemoval> {
                         self.forget_relay_custody(sender)?;
-                        self.clear_reconcile_sessions_for_peer(sender)?;
                         chain_neighbour.then(|| self.relay_chain_changed());
                         Ok(TopologyRemoval::Referenced)
                     })

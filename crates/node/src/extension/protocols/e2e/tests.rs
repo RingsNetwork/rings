@@ -476,12 +476,12 @@ fn test_e2e_protocol_accepts_non_secp256k1_delegator_account_and_rejects_delegat
         decoded,
     );
     assert_eq!(transition.effects, vec![
-        E2eEffect::ReplyHandshake {
-            to: sender_account_did,
-        },
         E2eEffect::RecordEvent {
             from: sender_account_did,
             packet: handshake_packet.clone(),
+        },
+        E2eEffect::ReplyHandshake {
+            to: sender_account_did,
         },
     ]);
 
@@ -669,4 +669,59 @@ fn test_e2e_inbox_byte_budget_and_host_event_decryption_across_rotation() {
         .unwrap();
     let after_reset = inbox.take().unwrap();
     assert_eq!(after_reset.events.len(), 1);
+}
+
+#[test]
+fn test_e2e_step_records_before_reply_skips_self_and_bounds_raw_wire_decode() {
+    let local_account = SecretKey::random();
+    let local_did: Did = local_account.address().into();
+    let peer_account = SecretKey::random();
+    let peer_session = DelegateeKey::new_with_seckey(&peer_account).unwrap();
+    let peer_did = peer_session.delegator_did();
+    let req_packet = E2ePacket::HandshakeRequest(E2eHandshakeRequest::new(
+        peer_session.delegatee_public_key(),
+    ));
+
+    // 1. Remote HandshakeRequest emits `[RecordEvent, ReplyHandshake]` so inbox delivery precedes egress.
+    let remote_step = E2eProtocol.step(
+        Ctx {
+            did: local_did,
+            state: &(),
+        },
+        VerifiedE2ePacket {
+            from: peer_did,
+            packet: req_packet.clone(),
+        },
+    );
+    assert_eq!(remote_step.effects, vec![
+        E2eEffect::RecordEvent {
+            from: peer_did,
+            packet: req_packet.clone(),
+        },
+        E2eEffect::ReplyHandshake { to: peer_did },
+    ]);
+
+    // 2. Self-addressed HandshakeRequest (`from == ctx.did`) records the event without self-replying.
+    let self_step = E2eProtocol.step(
+        Ctx {
+            did: peer_did,
+            state: &(),
+        },
+        VerifiedE2ePacket {
+            from: peer_did,
+            packet: req_packet,
+        },
+    );
+    assert_eq!(self_step.effects.len(), 1);
+    assert!(matches!(
+        self_step.effects[0],
+        E2eEffect::RecordEvent { .. }
+    ));
+
+    // 3. Oversized raw wire slice (`> MAX_E2E_PACKET_WIRE_BYTES`) fails BEFORE `rings_codec::deserialize`.
+    let huge_wire = vec![0xFF; MAX_E2E_PACKET_WIRE_BYTES + 1];
+    assert!(matches!(
+        E2ePacket::decode(&huge_wire),
+        Err(E2eError::CiphertextSizeOutOfBounds { .. })
+    ));
 }

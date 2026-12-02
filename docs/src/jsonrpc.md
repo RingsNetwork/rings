@@ -342,7 +342,7 @@ exposed on the peer-facing external listener):
 
 | Method | Params | Result | Purpose |
 |---|---|---|---|
-| `takeE2eEvents` | `{}` | `{ events, dropped }` | Drain up to 4096 buffered E2E handshake and decrypted stream-frame events (`dropped` counts overflow) |
+| `takeE2eEvents` | `{}` | `{ events, dropped }` | Drain buffered E2E handshake and decrypted stream-frame events (`4096`-event / `16 MiB` inbox cap; `dropped` counts overflow) |
 | `dispatchDropCounters` | `{}` | drop counters by reason | Inspect `ApplicationRouter` drop counts per reason |
 | `signingHorizon` | `{}` | `{ expires_at_ms, horizon_ms, remaining_ms, signs_now }` | Inspect active delegation signing horizon (`25 s` before expiry) |
 | `renewDelegateeKey` | `{ delegatee_key }` | same as `signingHorizon` | Hot-swap a newly minted `DelegateeKey` in process without restarting |

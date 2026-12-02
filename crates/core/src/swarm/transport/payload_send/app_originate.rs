@@ -47,6 +47,7 @@ use super::TransferCapacityPermit;
 use crate::chunk::WireReserves;
 use crate::consts::MAX_PAYLOAD_ENVELOPE_OVERHEAD;
 use crate::consts::TRANSPORT_MAX_SIZE;
+use crate::delegation::DelegateeKey;
 use crate::dht::delivery::NextHop;
 use crate::dht::Did;
 use crate::error::Error;
@@ -54,6 +55,7 @@ use crate::error::Result;
 use crate::message::Message;
 use crate::message::MessageCategory;
 use crate::message::MessagePayload;
+use crate::message::MessageSigner;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::transport::AdmittedConnection;
 use crate::utils::sleep;
@@ -72,6 +74,8 @@ struct PendingAppOriginate {
     hop: NextHop,
     /// Optional reply-via hint snapshot from origination.
     reply_via: Option<Did>,
+    /// Optional caller-pinned session [`DelegateeKey`] binding `origin_delegatee` to payload content.
+    pinned_delegatee: Option<DelegateeKey>,
     /// Admitted connection generation on `hop.peer` verified at admission time.
     admitted: AdmittedConnection,
     /// Pre-reserved per-peer and global outbound capacity permit for `hop.peer`.
@@ -128,6 +132,19 @@ impl SwarmTransport {
         destination: Did,
         direct_hop: Option<Did>,
     ) -> Result<()> {
+        self.try_send_application_with_delegatee(data, destination, direct_hop, None)
+    }
+
+    /// [`Self::try_send_application`] signing with an optional caller-pinned `DelegateeKey` so
+    /// off-gate protocol replies (`"e2e"` `ReplyHandshake`) bind `origin_delegatee` without
+    /// `.await`ing inside `transition_gate` (R2-05).
+    pub(crate) fn try_send_application_with_delegatee(
+        self: &Arc<Self>,
+        data: ApplicationData,
+        destination: Did,
+        direct_hop: Option<Did>,
+        pinned_delegatee: Option<DelegateeKey>,
+    ) -> Result<()> {
         let spawner = rings_runtime::Spawner::current()
             .map_err(|_| Error::OutboundSchedulerRuntimeUnavailable)?;
 
@@ -176,6 +193,7 @@ impl SwarmTransport {
             destination,
             hop,
             reply_via,
+            pinned_delegatee,
             admitted,
             capacity_permit,
         };
@@ -210,6 +228,7 @@ impl SwarmTransport {
             destination,
             hop,
             reply_via,
+            pinned_delegatee,
             admitted,
             capacity_permit,
         } = item;
@@ -224,15 +243,30 @@ impl SwarmTransport {
             )
             .await?
             .start();
-        let signer = self.message_signer();
-        let payload = MessagePayload::new_send_with_sequence(
-            msg,
-            signer.by_ref(),
-            hop,
-            destination,
-            sequence,
-            reply_via,
-        )?;
+        let payload = match pinned_delegatee.as_ref() {
+            Some(delegatee) => {
+                let signer = MessageSigner::new(delegatee, self.network_id);
+                MessagePayload::new_send_with_sequence(
+                    msg,
+                    signer,
+                    hop,
+                    destination,
+                    sequence,
+                    reply_via,
+                )?
+            }
+            None => {
+                let signer = self.message_signer();
+                MessagePayload::new_send_with_sequence(
+                    msg,
+                    signer.by_ref(),
+                    hop,
+                    destination,
+                    sequence,
+                    reply_via,
+                )?
+            }
+        };
 
         let wire_bytes = payload.wire_size()?;
         if wire_bytes > TRANSPORT_MAX_SIZE {

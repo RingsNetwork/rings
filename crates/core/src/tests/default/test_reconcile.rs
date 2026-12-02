@@ -874,3 +874,112 @@ async fn test_asymmetric_topology_edge_reconciles_affine_storage_without_push_st
     node_c.swarm.close().await?;
     Ok(())
 }
+
+/// Regression witness for Round-2 findings `R2-01` & `R2-02`:
+/// 1. `R2-01`: An unreferenced peer with `peer_connected == true` sending an unsolicited
+///    `EntryReconcileRequest(FallbackItems)` receives `(Vec::new(), None)` without enumerating
+///    keys or synthesizing virtual-node ownership.
+/// 2. `R2-02`: When `node_b` holds strictly newer CRDT / lifetime state (`entry_b > entry_a`) over
+///    asymmetric edge `A -> B`, pass 1 reconciles both replicas to `entry_b` via reverse additive
+///    repair and pass 2 emits **zero** `ReconcileRequest` and **zero** `EntrySync::Push` frames.
+#[tokio::test]
+async fn test_unsolicited_request_rejected_and_strictly_newer_receiver_converges() -> Result<()> {
+    let k1 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000011")?;
+    let k2 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000022")?;
+    let k3 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000033")?;
+    let redundancy = 4_u16;
+    let node_a = build_vnode_node(&k1, redundancy, 8)?;
+    let node_b = build_vnode_node(&k2, redundancy, 8)?;
+    let node_c = build_vnode_node(&k3, redundancy, 8)?;
+
+    manually_establish_connection(&node_a.swarm, &node_b.swarm).await;
+    manually_establish_connection(&node_a.swarm, &node_c.swarm).await;
+    manually_establish_connection(&node_b.swarm, &node_c.swarm).await;
+    wait_for_msgs([&node_a, &node_b, &node_c]).await;
+
+    // Directed edge `A -> B`: A knows `{A, B, C}`, whereas B only knows `{B, C}` (B excludes A!).
+    node_a.dht().admit_connected(node_b.did(), None)?;
+    node_a.dht().admit_connected(node_c.did(), None)?;
+    node_b.dht().remove(node_a.did())?;
+    node_b.dht().admit_connected(node_c.did(), None)?;
+    node_c.dht().admit_connected(node_a.did(), None)?;
+    node_c.dht().admit_connected(node_b.did(), None)?;
+
+    let b_slots = seed_shared_entries(&node_a, &node_b, redundancy, "r2-dom", 0, 4, true).await?;
+    let now_ms = node_b.swarm.transport.now_ms();
+
+    // 1. R2-01: `node_a` is connected to `node_b`, NOT in `node_b`'s vnode ring. An unsolicited
+    //    `FallbackItems` request from `node_a` to `node_b` must return empty `(copies, None)`.
+    let unsolicited = EntryReconcileRequest {
+        scope: ReconcileScope::AffineStorage,
+        target_fingerprint: SetFingerprint([0x55; 32]),
+        wanted_keys: WantedKeys::try_from_vec(b_slots.clone())?,
+        continuation: ReconcileContinuation::FallbackItems { after: None },
+    };
+    let (leaked_copies, leaked_sketch) = node_b
+        .dht()
+        .answer_reconcile_request_with_connection(
+            node_a.did(),
+            &unsolicited,
+            redundancy,
+            true,
+            now_ms,
+        )
+        .await?;
+    assert!(leaked_copies.is_empty() && leaked_sketch.is_none());
+
+    // 2. R2-02: Advance every seeded entry on `node_b` so `entry_b > entry_a` (higher lifetime).
+    for (slot_key, mut entry_b) in node_b.dht().storage.get_all().await? {
+        entry_b.expires_at_ms = Some(now_ms + 120_000);
+        node_b.dht().storage.put(&slot_key, &entry_b).await?;
+    }
+    while node_a.try_listen_once().await.is_some() {}
+    while node_b.try_listen_once().await.is_some() {}
+    while node_c.try_listen_once().await.is_some() {}
+
+    // Pass 1: `node_a` initiates `repair_storage()`. `node_b` pulls once, joins `entry_b ⊔ entry_a`,
+    // records dominance, and pushes `entry_b` back so `node_a` upgrades too.
+    node_a.swarm.stabilizer().repair_storage().await?;
+    wait_until_result("pass-1 dominance convergence quiescent", || {
+        Ok(swarms_quiescent([
+            node_a.swarm.as_ref(),
+            node_b.swarm.as_ref(),
+            node_c.swarm.as_ref(),
+        ]))
+    })
+    .await?;
+    while node_a.try_listen_once().await.is_some() {}
+    while node_b.try_listen_once().await.is_some() {}
+    while node_c.try_listen_once().await.is_some() {}
+
+    // Pass 2: must emit ZERO `ReconcileRequest` at A and ZERO `EntrySync::Push` at B!
+    node_a.swarm.stabilizer().repair_storage().await?;
+    wait_until_result("pass-2 dominance silence quiescent", || {
+        Ok(swarms_quiescent([
+            node_a.swarm.as_ref(),
+            node_b.swarm.as_ref(),
+            node_c.swarm.as_ref(),
+        ]))
+    })
+    .await?;
+    while let Some(payload) = node_a.try_listen_once().await {
+        assert!(!matches!(
+            payload.transaction.data::<Message>()?,
+            Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(_))
+        ));
+    }
+    while let Some(payload) = node_b.try_listen_once().await {
+        assert!(!matches!(
+            payload.transaction.data::<Message>()?,
+            Message::EntrySync(EntrySync::Push(_))
+        ));
+    }
+
+    node_a.swarm.close().await?;
+    node_b.swarm.close().await?;
+    node_c.swarm.close().await?;
+    Ok(())
+}

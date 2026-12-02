@@ -548,12 +548,12 @@ fn test_dot_retract_digest_binding_expired_delegatee_and_same_ms_hlc_retract() -
     let joined_legit = retracted_101.clone().join(readd_102.clone())?;
     assert_eq!(joined_legit.data, vec![Bytes::from("burst")]);
 
-    // Out-of-order operation delivery (`tomb_101` arriving AFTER `readd_102`) preserves `readd_102`
-    // and keeps the carrier 100% cryptographically admissible (never creating an unsigned tombstone).
+    // Out-of-order operation delivery (`tomb_101` arriving AFTER `readd_102`) preserves `readd_102`,
+    // converges to the exact same semilattice state as `joined_legit`, and stays 100% admissible.
     let reordered = readd_102.operate(NOW_MS, tomb_101, actor)?;
     assert_eq!(reordered.data, vec![Bytes::from("burst")]);
     assert_eq!(reordered.crdt.dots, vec![dot_102]);
-    assert!(reordered.crdt.tombstones.is_empty());
+    assert_eq!(reordered, joined_legit);
     reordered.validate_admissible_at(NOW_MS, TEST_NETWORK_ID)?;
 
     // Forged carrier bumping `tombstone.dot` to `dot_102` under `retract_v101`'s proof is rejected!
@@ -831,5 +831,112 @@ fn test_byzantine_carrier_dot_index_resurrection_and_unbounded_remove_dot_reject
         ceiling_exceeded.validate_admissible_at(NOW_MS, TEST_NETWORK_ID),
         Err(Error::DataEntryWriteUnauthorized)
     ));
+    Ok(())
+}
+
+/// Law (All-Permutation Retraction & Append Commutativity — R2-04):
+/// Across all $3! = 6$ delivery permutations of `{Extend(v@100), Extend(v@150), Tombstone(v@200)}`
+/// starting from empty `⊥` (including `Tombstone(200)` arriving before `Extend(150)` or on `⊥`),
+/// every replica converges to the **exact same** admissible empty-data carrier with zero element
+/// resurrection; and across all $3! = 6$ permutations of
+/// `{Extend(v@150), Tombstone(v@200), Extend(v@250)}`, every replica converges to `[v]` at `250`.
+#[test]
+fn law_out_of_order_value_tombstone_commutes_across_all_permutations() -> Result<()> {
+    let topic = Entry::gen_did("r2-04-commutativity")?;
+    let author_key = test_data_key(422);
+    let author = author_key.delegator_did();
+    let signer = MessageSigner::new(&author_key, TEST_NETWORK_ID);
+    let payload = Bytes::from_static(b"commuting-item");
+    let exp_ms = NOW_MS + 60_000;
+
+    let ext_100 = sign_data_operation(
+        EntryOperation::Extend(with_retention(
+            Entry::new(topic, vec![payload.clone()], EntryKind::Data),
+            exp_ms,
+        ))
+        .stamped(NOW_MS + 100, author)?,
+        &author_key,
+        NOW_MS + 100,
+    )?;
+    let ext_150 = sign_data_operation(
+        EntryOperation::Extend(with_retention(
+            Entry::new(topic, vec![payload.clone()], EntryKind::Data),
+            exp_ms,
+        ))
+        .stamped(NOW_MS + 150, author)?,
+        &author_key,
+        NOW_MS + 150,
+    )?;
+    let raw_tomb = with_retention(
+        Entry::new(topic, vec![payload.clone()], EntryKind::Data),
+        exp_ms,
+    );
+    let retract_v200 = raw_tomb.issue_version_after(NOW_MS + 200, author, None)?;
+    let tomb_200 = EntryOperation::Tombstone(raw_tomb)
+        .stamped(NOW_MS + 200, author)?
+        .with_author_proofs_versioned(author, signer, NOW_MS + 200, Some(retract_v200))?;
+    let ext_250 = sign_data_operation(
+        EntryOperation::Extend(with_retention(
+            Entry::new(topic, vec![payload.clone()], EntryKind::Data),
+            exp_ms,
+        ))
+        .stamped(NOW_MS + 250, author)?,
+        &author_key,
+        NOW_MS + 250,
+    )?;
+
+    let perms = [
+        [0_usize, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    // 1. Retract wins over all `Extend <= 200` regardless of arrival order (even starting on `⊥`).
+    let ops_retracted = [&ext_100, &ext_150, &tomb_200];
+    let mut canonical_retracted: Option<Entry> = None;
+    for perm in perms {
+        let mut replica = Entry::new(topic, Vec::new(), EntryKind::Data);
+        for idx in perm {
+            replica = replica.operate(NOW_MS + 200, ops_retracted[idx].clone(), author)?;
+            assert!(replica.is_live_at(NOW_MS + 200));
+            replica
+                .clone()
+                .validate_admissible_at(NOW_MS + 200, TEST_NETWORK_ID)?;
+        }
+        assert!(
+            replica.data.is_empty(),
+            "delayed Extend resurrected retracted payload under permutation {perm:?}"
+        );
+        if let Some(ref expected) = canonical_retracted {
+            assert_eq!(&replica, expected, "non-commutative state at {perm:?}");
+        } else {
+            canonical_retracted = Some(replica);
+        }
+    }
+
+    // 2. Subsequent re-add `Extend(250 > 200)` wins across all 6 permutations.
+    let ops_readded = [&ext_150, &tomb_200, &ext_250];
+    let mut canonical_readded: Option<Entry> = None;
+    for perm in perms {
+        let mut replica = Entry::new(topic, Vec::new(), EntryKind::Data);
+        for idx in perm {
+            replica = replica.operate(NOW_MS + 250, ops_readded[idx].clone(), author)?;
+            replica
+                .clone()
+                .validate_admissible_at(NOW_MS + 250, TEST_NETWORK_ID)?;
+        }
+        assert_eq!(replica.data, vec![payload.clone()]);
+        if let Some(ref expected) = canonical_readded {
+            assert_eq!(
+                &replica, expected,
+                "non-commutative re-add state at {perm:?}"
+            );
+        } else {
+            canonical_readded = Some(replica);
+        }
+    }
     Ok(())
 }

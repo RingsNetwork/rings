@@ -73,4 +73,4 @@ jobs:
           git push origin "${TAG}"
 
           echo "created ${TAG}; dispatching Auto Release."
-          gh workflow run auto-release.yml --ref master -f "tags=${TAG}"
+          gh workflow run auto-release.yml --ref "refs/tags/${TAG}" -f "tags=${TAG}"

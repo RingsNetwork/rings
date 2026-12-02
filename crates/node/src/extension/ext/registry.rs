@@ -361,6 +361,21 @@ impl Core {
             .map_err(Error::SendMessage)
     }
 
+    /// [`Self::try_send`] signing with a caller-pinned `delegatee` session key.
+    pub(crate) fn try_send_with_delegatee(
+        &self,
+        to: Did,
+        namespace: &str,
+        payload: Bytes,
+        delegatee: &rings_core::delegation::DelegateeKey,
+    ) -> Result<()> {
+        let proto = ProtocolId::from_namespace(namespace)
+            .map_err(|err| Error::ExtensionError(err.to_string()))?;
+        self.upgrade_swarm()?
+            .try_send_app_with_delegatee(AppMessage::new(proto, payload), to, delegatee)
+            .map_err(Error::SendMessage)
+    }
+
     /// Re-enter the router with a *self*-addressed message (`from = this node`): a locally
     /// injected command, or an engine task feeding a lifecycle event back to its protocol (the
     /// native relay engine, and the onion data plane's reconcile at install).

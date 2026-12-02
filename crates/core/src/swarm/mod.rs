@@ -425,6 +425,22 @@ impl Swarm {
         self.try_send_message(ApplicationData::App(app), destination)
     }
 
+    /// Synchronously admit an [`AppMessage`] send toward `destination` signed by a caller-pinned
+    /// `delegatee` session key without `.await`ing network I/O (R2-05).
+    pub fn try_send_app_with_delegatee(
+        &self,
+        app: AppMessage,
+        destination: Did,
+        delegatee: &DelegateeKey,
+    ) -> Result<()> {
+        self.transport.try_send_application_with_delegatee(
+            ApplicationData::App(app),
+            destination,
+            None,
+            Some(delegatee.clone()),
+        )
+    }
+
     /// Synchronously admit an [`AppMessage`] send directly to `destination` without Chord routing.
     pub fn try_send_direct_app(&self, app: AppMessage, destination: Did) -> Result<()> {
         self.try_send_direct_message(ApplicationData::App(app), destination)

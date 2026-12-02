@@ -71,8 +71,9 @@ and `Interpret` (an async interpreter executing effects over a namespace-scoped 
 - Optional admission hooks (`delegates_admission`, `delegates_replay`) publish per-namespace
   policies into `rings-core` when `provider.register_protocol(protocol, shell)` installs the
   handler.
-- `Interpret::interpret(&self, scope: &Scope, effect: Effect)` performs network sends
-  (`scope.send(did, payload)`) or bounded self-injections confined strictly to that namespace.
+- `Interpret::run(&self, scope: &EffectScope, effect: Effect)` performs network sends
+  (`scope.send(did, payload)` / `scope.try_send(did, payload)`) or returns bounded synchronous
+  feedback confined strictly to that namespace.
 
 In Browser JavaScript/WASM, register the identical model with
 `provider.on(namespace, initialState, (ctx, event) => ({ state, effects }))`, and inspect an
