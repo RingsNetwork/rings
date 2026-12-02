@@ -117,7 +117,10 @@ pub(crate) fn test_data_key(seed: u32) -> DelegateeKey {
     material[20..24].copy_from_slice(&seed.to_be_bytes());
     let digest = keccak256(&material);
     let sk = SecretKey::from_bytes(digest).expect("keccak256 seed yields valid secp256k1 key");
-    let key = DelegateeKey::new_with_seckey_at(&sk, u64::MAX / 2, 0)
+    material[24..28].copy_from_slice(&1u32.to_be_bytes());
+    let delegatee_sk = SecretKey::from_bytes(keccak256(&material))
+        .expect("keccak256 delegatee seed yields valid secp256k1 key");
+    let key = DelegateeKey::from_test_keys(&sk, delegatee_sk, 0, u64::MAX / 2)
         .expect("deterministic test delegation");
     guard.by_did.insert(key.delegator_did(), key.clone());
     guard.by_seed.insert(seed, key.clone());

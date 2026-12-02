@@ -15,6 +15,8 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::reconcile::EntryReconcileRequest;
+use super::reconcile::EntryReconcileSketch;
 use crate::dht::entry::Entry;
 use crate::dht::entry::EntryOperation;
 use crate::dht::entry::PlacedEntry;
@@ -207,44 +209,21 @@ impl EntrySyncPush {
     }
 }
 
-/// One relay carrier's stored-state digest in an [`EntrySync::OfferRelayDigests`] offer.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
-pub struct RelayCarrierDigest {
-    /// Carrier placement key.
-    pub key: Did,
-    /// Keccak-256 of the carrier's stored state.
-    pub digest: [u8; 32],
-}
-
-impl RelayCarrierDigest {
-    /// Compute the digest of `carrier` stored at `key`.
-    pub(crate) fn of(key: Did, carrier: &Entry) -> Result<Self> {
-        let wire = rings_codec::serialize(carrier).map_err(Error::CodecSerialize)?;
-        Ok(Self {
-            key,
-            digest: keccak256(&wire),
-        })
-    }
-}
-
 /// Anti-entropy or ownership-handoff synchronization message for replicated [`Entry`] state.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub enum EntrySync {
     /// Push a batch of placed entries for ownership handoff or additive repair.
     Push(EntrySyncPush),
-    /// Offer coalesced relay-carrier digests to a custody-chain neighbour (`#777`).
-    OfferRelayDigests {
-        /// Offered carrier digests.
-        carriers: Vec<RelayCarrierDigest>,
-    },
+    /// Offer a rateless RIBLT anti-entropy sketch or fallback page (`#777`, `#1381`).
+    ReconcileSketch(EntryReconcileSketch),
 }
 
 impl EntrySync {
-    /// Return the [`StorageSyncDestination`] of [`Self::Push`], or `None` for digest offers.
+    /// Return the [`StorageSyncDestination`] of [`Self::Push`], or `None` for reconcile sketches.
     pub(crate) const fn storage_sync_destination(&self) -> Option<StorageSyncDestination> {
         match self {
             Self::Push(push) => Some(push.destination),
-            Self::OfferRelayDigests { .. } => None,
+            Self::ReconcileSketch(_) => None,
         }
     }
 }
@@ -284,11 +263,8 @@ impl EntrySyncAck {
 pub enum EntrySyncReport {
     /// Acknowledge durable persistence of entries pushed via [`EntrySync::Push`].
     Persisted(EntrySyncAck),
-    /// Request relay carriers absent or divergent at a custody-chain neighbour.
-    RelayCarriersWanted {
-        /// Relay carrier placement keys wanted by the neighbour.
-        keys: Vec<Did>,
-    },
+    /// Request decoded missing/divergent keys and/or continue a RIBLT stream (`#777`, `#1381`).
+    ReconcileRequest(EntryReconcileRequest),
 }
 
 /// Relay custody routing and membership control across storage-less runs (`#777`, `#1045`, `#1182`).

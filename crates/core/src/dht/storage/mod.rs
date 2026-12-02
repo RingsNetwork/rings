@@ -205,11 +205,55 @@ impl StorageSyncDelivery {
 }
 
 /// Local vs remote ownership target for a storage placement key.
-pub(super) enum StorageSyncTarget {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageSyncTarget {
     /// This node owns the placement locally.
     Local,
     /// A remote node owns the placement at the given wire destination.
     Remote(StorageSyncDestination),
+}
+
+/// Atomic topology + virtual-node ownership snapshot for storage reconciliation (#1381).
+pub(crate) struct StorageTargetSnapshot {
+    /// Captured authenticated Chord topology state.
+    state: TopologyState,
+    /// Precomputed virtual-node ring over `state`.
+    vnodes: StorageVirtualNodes,
+}
+
+impl StorageTargetSnapshot {
+    /// Return whether `peer` is a registered virtual-node owner in this snapshot.
+    pub(crate) fn knows_vnode_owner(&self, peer: Did) -> bool {
+        !self.vnodes.positions_for_owner(peer).is_empty()
+    }
+
+    /// Return a view of this snapshot whose virtual-node ring also includes `peer` (`owners ∪ {peer}`),
+    /// enabling symmetric scope agreement across directed Chord edges when `peer` is connected.
+    pub(crate) fn with_vnode_peer(&self, peer: Did) -> Self {
+        Self {
+            state: self.state.clone(),
+            vnodes: self.vnodes.with_extra_owner(peer),
+        }
+    }
+
+    /// Classify whether `placement_key` is owned locally or by a remote [`StorageSyncDestination`]
+    /// in this snapshot.
+    pub(crate) fn target_for(&self, placement_key: Did) -> StorageSyncTarget {
+        if let Some(owner) = self.vnodes.owner_for_key(placement_key) {
+            if owner == self.state.local {
+                StorageSyncTarget::Local
+            } else {
+                StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(owner))
+            }
+        } else {
+            match topology::find_successor(&self.state, placement_key) {
+                FindSuccessorStep::Local(_) => StorageSyncTarget::Local,
+                FindSuccessorStep::Remote { .. } => {
+                    StorageSyncTarget::Remote(StorageSyncDestination::PlacementKey(placement_key))
+                }
+            }
+        }
+    }
 }
 
 /// Quotient `items` by `key_of`, folding each fibre with the fallible semilattice `join` while
@@ -220,7 +264,7 @@ pub(super) enum StorageSyncTarget {
 /// - Order: keys appear in strictly increasing index of their first occurrence in `items`.
 /// - Completeness: each returned element for key $k$ equals the left-to-right fold under `join`
 ///   of every input element in fibre $k^{-1}(k)$.
-pub(super) fn coalesce_by_key<T, K>(
+pub(crate) fn coalesce_by_key<T, K>(
     items: impl IntoIterator<Item = T>,
     mut key_of: impl FnMut(&T) -> K,
     mut join: impl FnMut(&T, T) -> Result<T>,
@@ -391,8 +435,15 @@ impl PeerRing {
         }
     }
 
+    /// Capture an atomic [`StorageTargetSnapshot`] of local topology and virtual-node ownership.
+    pub(crate) fn storage_target_snapshot(&self) -> Result<StorageTargetSnapshot> {
+        let state = self.topology_state()?;
+        let vnodes = self.storage_virtual_nodes_for_topology(&state);
+        Ok(StorageTargetSnapshot { state, vnodes })
+    }
+
     /// Classify whether `placement_key` is owned locally or by a remote [`StorageSyncDestination`].
-    pub(super) fn storage_sync_target(&self, placement_key: Did) -> Result<StorageSyncTarget> {
+    pub(crate) fn storage_sync_target(&self, placement_key: Did) -> Result<StorageSyncTarget> {
         if let Some(owner) = self.observed_storage_virtual_owner(placement_key)? {
             if owner == self.did {
                 Ok(StorageSyncTarget::Local)

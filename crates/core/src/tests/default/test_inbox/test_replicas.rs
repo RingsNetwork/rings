@@ -318,7 +318,8 @@ async fn test_a_chain_neighbours_loss_runs_the_chain_exchange_at_once() -> Resul
             let offer = payload.transaction.data::<Message>()?;
             if matches!(
                 offer,
-                Message::EntrySync(crate::message::EntrySync::OfferRelayDigests { .. })
+                Message::EntrySync(crate::message::EntrySync::ReconcileSketch(ref s))
+                    if s.scope == crate::message::ReconcileScope::RelayChain
             ) && payload.transaction.origin() == node1.did()
             {
                 return Ok::<bool, crate::error::Error>(true);

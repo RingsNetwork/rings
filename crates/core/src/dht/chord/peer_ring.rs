@@ -80,6 +80,10 @@ use crate::utils::SystemClock;
 mod relay_custody;
 use relay_custody::KeptRelayHold;
 use relay_custody::RelayHolderHints;
+/// Pure state transitions and planners for Rateless IBLT reconciliation (#1381).
+mod reconcile_model;
+pub(crate) use reconcile_model::build_initial_reconcile_sketch;
+/// Thin effect shell binding [`reconcile_model`] to [`PeerRing`] storage and locks (#1381).
 mod relay_repair;
 mod relay_replicas;
 use relay_replicas::NextHolder;
@@ -194,6 +198,8 @@ pub struct PeerRing {
     relay_chain_repair_due: AtomicBool,
     /// Count of chain-neighbour losses, which wakes the chain repair task (`Law (Wake)`).
     relay_chain_losses: Epoch,
+    /// Bounded FIFO cache of active multi-round RIBLT reconciliation decoders (#1381).
+    reconcile_sessions: Mutex<reconcile_model::ReconcileSessions>,
 }
 
 /// Construction.
@@ -277,6 +283,7 @@ impl PeerRing {
             relay_next_holder: Mutex::new(NextHolder::default()),
             relay_chain_repair_due: AtomicBool::new(false),
             relay_chain_losses: Epoch::default(),
+            reconcile_sessions: Mutex::new(reconcile_model::ReconcileSessions::default()),
         }
     }
 
@@ -578,6 +585,7 @@ impl PeerRing {
             (self.step(state, event), removal)
         })?;
         self.forget_relay_custody(did)?;
+        self.clear_reconcile_sessions_for_peer(did)?;
         self.cancel_connect_lookup_for_peer(did)?;
         if chain_neighbour {
             self.relay_chain_changed();
@@ -638,6 +646,7 @@ impl PeerRing {
                 acted
                     .then(|| -> Result<TopologyRemoval> {
                         self.forget_relay_custody(sender)?;
+                        self.clear_reconcile_sessions_for_peer(sender)?;
                         chain_neighbour.then(|| self.relay_chain_changed());
                         Ok(TopologyRemoval::Referenced)
                     })

@@ -391,6 +391,41 @@ impl PeerRing {
         Ok(live)
     }
 
+    /// Every live entry of the single `kind` namespace with its key, retiring expired entries in
+    /// that store alone without scanning the disjoint store (#1381).
+    pub(crate) async fn live_storage_entries_of_kind(
+        &self,
+        kind: EntryKind,
+        now_ms: u128,
+    ) -> Result<Vec<(StorageKey, Entry)>> {
+        let Some(store) = self.carrier_storage(kind) else {
+            return Ok(Vec::new());
+        };
+        let _transition = SlowLockGuard::acquire(
+            "PeerRing::storage_transition",
+            self.storage_transition.lock(),
+        )
+        .await;
+        let mut live = Vec::new();
+        for (key, entry) in store.get_all().await? {
+            let slot = StorageKey::from_str(&key)?;
+            if slot.kind() != kind {
+                continue;
+            }
+            if let Some(entry) =
+                retire_unless_live(&store, &key, entry, now_ms, Projection::WrittenBack).await?
+            {
+                live.push((slot, entry));
+            }
+        }
+        let live_keys = live.iter().map(|(slot, _)| *slot).collect::<BTreeSet<_>>();
+        self.storage_custody_incarnations
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .retain(|slot, _| slot.kind() != kind || live_keys.contains(slot));
+        Ok(live)
+    }
+
     /// Current local custody incarnation for `key` (`0` when no active hand-off incarnation is
     /// registered for `key`).
     pub(crate) fn storage_custody_incarnation(&self, key: StorageKey) -> Result<u64> {
