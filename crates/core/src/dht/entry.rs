@@ -827,10 +827,7 @@ impl Entry {
                 buffer.co_removes,
                 buffer.proofs,
             );
-            let expires_at_ms = self
-                .expires_at_ms
-                .or_else(|| (!buffer.co_removes.is_empty()).then_some(0));
-            return Ok(self.materialize_topic_buffer(buffer, expires_at_ms));
+            return Ok(self.materialize_topic_buffer(buffer, self.expires_at_ms));
         }
 
         let expires_at_ms = self.expires_at_ms;

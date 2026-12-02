@@ -901,11 +901,17 @@ fn law_out_of_order_value_tombstone_commutes_across_all_permutations() -> Result
         let mut replica = Entry::new(topic, Vec::new(), EntryKind::Data);
         for idx in perm {
             replica = replica.operate(NOW_MS + 200, ops_retracted[idx].clone(), author)?;
-            assert!(replica.is_live_at(NOW_MS + 200));
-            replica
-                .clone()
-                .validate_admissible_at(NOW_MS + 200, TEST_NETWORK_ID)?;
+            if replica.expires_at_ms.is_some() {
+                assert!(replica.is_live_at(NOW_MS + 200));
+                replica
+                    .clone()
+                    .validate_admissible_at(NOW_MS + 200, TEST_NETWORK_ID)?;
+            } else {
+                // Removal law at `⊥`: a tombstone against nothing held never stamps retention.
+                assert!(!replica.is_live_at(NOW_MS + 200));
+            }
         }
+        assert!(replica.is_live_at(NOW_MS + 200));
         assert!(
             replica.data.is_empty(),
             "delayed Extend resurrected retracted payload under permutation {perm:?}"
@@ -924,10 +930,15 @@ fn law_out_of_order_value_tombstone_commutes_across_all_permutations() -> Result
         let mut replica = Entry::new(topic, Vec::new(), EntryKind::Data);
         for idx in perm {
             replica = replica.operate(NOW_MS + 250, ops_readded[idx].clone(), author)?;
-            replica
-                .clone()
-                .validate_admissible_at(NOW_MS + 250, TEST_NETWORK_ID)?;
+            if replica.expires_at_ms.is_some() {
+                replica
+                    .clone()
+                    .validate_admissible_at(NOW_MS + 250, TEST_NETWORK_ID)?;
+            } else {
+                assert!(!replica.is_live_at(NOW_MS + 250));
+            }
         }
+        assert!(replica.is_live_at(NOW_MS + 250));
         assert_eq!(replica.data, vec![payload.clone()]);
         if let Some(ref expected) = canonical_readded {
             assert_eq!(
