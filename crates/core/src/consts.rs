@@ -99,6 +99,31 @@ const _: () = assert!(
 pub const MIN_CHUNK_DATA: usize = 1024;
 /// Maximum number of encoded payloads kept in a data topic.
 pub const ENTRY_DATA_MAX_LEN: usize = 1024;
+/// Maximum number of secondary co-author add dots a data carrier may hold across all elements
+/// without truncating live attributions (`4 * ENTRY_DATA_MAX_LEN`).
+///
+/// Enforced by refusal (`Error::EntryElementsExceedMax`) rather than per-element truncation so
+/// carrier join commutes and associates across concurrent co-authors and per-actor tombstones.
+pub const ENTRY_CO_DOTS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN * 4;
+/// Maximum number of secondary per-actor reset floors a data carrier may carry alongside
+/// `register`.
+pub const ENTRY_CO_REGISTERS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN;
+/// Ceiling applied to foreign-actor HLC counters observed from cache, replicated storage, or
+/// inbound operations during local stamping (`2^30 - 1`), leaving over `3.22e9` strictly
+/// admissible local HLC steps below [`MAX_ADMITTED_HLC_COUNTER`].
+pub const HLC_EXTERNAL_COUNTER_CAP: u32 = u32::MAX / 4;
+/// Maximum HLC logical counter admitted on [`crate::dht::entry::EntryVersion`]s and
+/// [`crate::dht::entry::SignedDataMutation`] claims (`u32::MAX - 3`, matching the exact ceiling of
+/// `EntryVersion::after` immediately below the reserved wire sentinels `u32::MAX - 2 ..= u32::MAX`).
+pub const MAX_ADMITTED_HLC_COUNTER: u32 = u32::MAX - 3;
+/// Maximum Merkle inclusion proof depth (`ceil(log2(ENTRY_DATA_MAX_LEN)) = 10`) for a batch
+/// mutation over at most [`ENTRY_DATA_MAX_LEN`] leaves.
+pub const MAX_MERKLE_PROOF_DEPTH: usize = 10;
+/// Maximum serialized byte length of a packed [`crate::dht::entry::SignedDataMutation`] proof
+/// bundle inside `WireEntryCrdt` (`10 MiB`, strictly above the `~9.08 MiB` supremum of
+/// [`ENTRY_PROOF_MAX_LEN`] distinct widest BLS12-381 batches at [`MAX_MERKLE_PROOF_DEPTH`], while
+/// keeping a full carrier below [`TRANSPORT_MAX_SIZE`]).
+pub const MAX_PROOF_BUNDLE_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum number of held messages kept in a relay inbox.
 pub const RELAY_INBOX_MAX_LEN: usize = 64;
 /// The relay holds a writer keeps unacknowledged at once: one inbox's worth. A writer keeps
@@ -131,6 +156,13 @@ pub const ENTRY_PAYLOAD_MAX_BYTES: usize = 32 * 1024;
 /// about 10 removes a minute per topic, sustained; an application that needs more shards the
 /// topic.
 pub const DATA_TOMBSTONE_MAX_LEN: usize = ENTRY_DATA_MAX_LEN;
+/// Maximum number of unique [`crate::dht::entry::SignedDataMutation`] items a data carrier may
+/// hold (`register` + `co_registers` + `dots` + `co_dots` + `tombstones`).
+pub const ENTRY_PROOF_MAX_LEN: usize = 1
+    + ENTRY_CO_REGISTERS_MAX_LEN
+    + ENTRY_DATA_MAX_LEN
+    + ENTRY_CO_DOTS_MAX_LEN
+    + DATA_TOMBSTONE_MAX_LEN;
 /// The unstable removes an owner's removal store holds in all at the default successor capacity,
 /// `B(3) = 328·128 + 16 384 + 7 168 + 16 384` (#920, #907; load-bounds paper, Sec. V), at most
 /// about 19.6 MB stored ([`REMOVAL_STORED_ITEM_WIRE_MAX`] each): each connection slot's floor of

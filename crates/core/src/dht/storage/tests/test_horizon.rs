@@ -12,7 +12,6 @@ use crate::dht::entry::reset_digests;
 use crate::dht::entry::Entry;
 use crate::dht::entry::EntryDot;
 use crate::dht::entry::EntryKind;
-use crate::dht::entry::EntryTombstone;
 use crate::dht::entry::EntryVersion;
 use crate::dht::entry::PlacementMiss;
 use crate::dht::entry::SyncedEntryAck;
@@ -23,7 +22,6 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::message::Principal;
 use crate::storage::MemStorage;
-use crate::tests::live_entry;
 use crate::utils::get_epoch_ms;
 
 /// The elements of the carrier the digest-bound test stores.
@@ -32,24 +30,24 @@ const DIGEST_BOUND_ELEMENTS: usize = 256;
 /// A live data carrier of [`DIGEST_BOUND_ELEMENTS`] elements issued now, with one remove, so
 /// normalization hashes every element.
 fn carrier_with_a_remove(did: Did, now_ms: u128) -> Result<Entry> {
-    let version = EntryVersion::new(now_ms, Did::from(1u32), Did::from(2u32));
-    let dot = |index: usize| -> Result<EntryDot> {
-        let index = u32::try_from(index)
-            .map_err(|_| Error::InvalidMessage("element index overflows u32".to_string()))?;
-        Ok(EntryDot { version, index })
-    };
-    let mut entry = live_entry(
-        did,
-        (0..DIGEST_BOUND_ELEMENTS)
-            .map(|index| Bytes::from(format!("element-{index}")))
-            .collect(),
-        EntryKind::Data,
-    );
-    entry.crdt.dots = (0..DIGEST_BOUND_ELEMENTS)
-        .map(dot)
-        .collect::<Result<Vec<_>>>()?;
-    entry.crdt.tombstones = vec![EntryTombstone::of(&Bytes::from("removed"), dot(0)?)];
-    entry.try_into_storage_entry()
+    let key = crate::tests::test_data_key(1);
+    let actor = key.delegator_did();
+    let mut elements: Vec<Bytes> = (0..DIGEST_BOUND_ELEMENTS)
+        .map(|index| Bytes::from(format!("element-{index}")))
+        .collect();
+    elements.push(Bytes::from_static(b"removed"));
+    let added = crate::tests::sign_data_operation(
+        crate::dht::entry::EntryOperation::Extend(crate::tests::with_retention(
+            Entry::new(did, elements, EntryKind::Data),
+            now_ms + 3_600_000,
+        ))
+        .stamped(now_ms, actor)?,
+        &key,
+        now_ms,
+    )?
+    .entry()
+    .clone();
+    crate::tests::signed_tombstone_on(&added, &["removed"], now_ms, 1)
 }
 
 /// Run `operation` and count the element digests it computes on this thread.
@@ -93,14 +91,11 @@ async fn test_storage_join_and_ack_digest_each_element_at_most_once() -> Result<
     Ok(())
 }
 
-/// A drained data carrier holding one remove issued a second ago, with retention bound
+/// A drained data carrier holding one signed remove issued a second ago, with retention bound
 /// `expires_at_ms`.
 fn drained_carrier(did: Did, now_ms: u128, expires_at_ms: u128) -> Entry {
-    let mut entry = Entry::new(did, vec![], EntryKind::Data);
-    entry.crdt.tombstones = vec![EntryTombstone::of(&Bytes::from("removed"), EntryDot {
-        version: EntryVersion::new(now_ms - 1_000, Did::from(1u32), Did::from(2u32)),
-        index: 0,
-    })];
+    let mut entry = crate::tests::removes_only_carrier(did, 1, now_ms - 1_000, "removed")
+        .expect("signed removes_only_carrier");
     entry.expires_at_ms = Some(expires_at_ms);
     entry
 }
@@ -229,8 +224,6 @@ async fn test_peer_ring_read_epoch_fences_lagging_clock_and_prevents_resurrectio
 
     use crate::consts::MAX_TTL_MS;
     use crate::consts::TS_OFFSET_TOLERANCE_MS;
-    use crate::dht::entry::EntryDot;
-    use crate::dht::entry::EntryVersion;
     use crate::dht::ChordStorageCache;
     use crate::tests::with_retention;
     use crate::utils::ManualClock;
@@ -245,25 +238,33 @@ async fn test_peer_ring_read_epoch_fences_lagging_clock_and_prevents_resurrectio
         .with_clock(clock.clone());
 
     let resource = Did::from(300u32);
-    let mut stale_cached = with_retention(
-        Entry::new(resource, vec![Bytes::from("stale")], EntryKind::Data),
-        t0 + horizon,
-    );
-    stale_cached.crdt.dots = vec![EntryDot {
-        version: EntryVersion::new(t0, Did::from(1u32), Did::from(10u32)),
-        index: 0,
-    }];
+    let key1 = crate::tests::test_data_key(1);
+    let stale_cached = crate::tests::sign_data_operation(
+        crate::dht::entry::EntryOperation::Extend(with_retention(
+            Entry::new(resource, vec![Bytes::from("stale")], EntryKind::Data),
+            t0 + horizon,
+        ))
+        .stamped(t0, key1.delegator_did())?,
+        &key1,
+        t0,
+    )?
+    .entry()
+    .clone();
     node.local_cache_put(stale_cached.clone()).await?;
 
     clock.set(t1);
-    let mut keep_entry = with_retention(
-        Entry::new(resource, vec![Bytes::from("keep")], EntryKind::Data),
-        t1 + horizon,
-    );
-    keep_entry.crdt.dots = vec![EntryDot {
-        version: EntryVersion::new(t1, Did::from(2u32), Did::from(20u32)),
-        index: 0,
-    }];
+    let key2 = crate::tests::test_data_key(2);
+    let keep_entry = crate::tests::sign_data_operation(
+        crate::dht::entry::EntryOperation::Extend(with_retention(
+            Entry::new(resource, vec![Bytes::from("keep")], EntryKind::Data),
+            t1 + horizon,
+        ))
+        .stamped(t1, key2.delegator_did())?,
+        &key2,
+        t1,
+    )?
+    .entry()
+    .clone();
     node.local_cache_put(keep_entry.clone()).await?;
 
     let placement = resource
@@ -277,14 +278,18 @@ async fn test_peer_ring_read_epoch_fences_lagging_clock_and_prevents_resurrectio
     // Peer `node` later admits a legitimate entry at `t_later`, setting `HLC floor = t_later - σ`.
     clock.set(t_later);
     let other_key = Did::from(301u32);
-    let mut fresh = with_retention(
-        Entry::new(other_key, vec![Bytes::from("fresh")], EntryKind::Data),
-        t_later + 60_000,
-    );
-    fresh.crdt.dots = vec![EntryDot {
-        version: EntryVersion::new(t_later, Did::from(3u32), Did::from(30u32)),
-        index: 0,
-    }];
+    let key3 = crate::tests::test_data_key(3);
+    let fresh = crate::tests::sign_data_operation(
+        crate::dht::entry::EntryOperation::Extend(with_retention(
+            Entry::new(other_key, vec![Bytes::from("fresh")], EntryKind::Data),
+            t_later + 60_000,
+        ))
+        .stamped(t_later, key3.delegator_did())?,
+        &key3,
+        t_later,
+    )?
+    .entry()
+    .clone();
     node.join_storage_entry(t_later, other_key, fresh, Principal::Local)
         .await?;
 

@@ -136,7 +136,9 @@ impl Error {
             | Self::DataEntryWriteUnauthorized
             | Self::EntryDotIndexOutOfBounds { .. } | Self::EntryNotLive
             | Self::EntryLifetimeExceedsMax | Self::EntryVersionAheadOfClock
-            | Self::EntryPayloadExceedsMax | Self::EntryTombstonesExceedMax { .. }
+            | Self::EntryPayloadExceedsMax
+            | Self::EntryElementsExceedMax { .. }
+            | Self::EntryTombstonesExceedMax { .. }
             | Self::RemovalCapacityExhausted { .. }
             | Self::RelayMessageNotAddressedToInbox
             | Self::RelayMessageNotCustom | Self::RelayMessageUnverifiable

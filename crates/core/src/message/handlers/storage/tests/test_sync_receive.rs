@@ -111,14 +111,14 @@ async fn test_sync_entries_handler_stores_entry_at_placement_key() -> Result<()>
 async fn test_sync_entries_handler_caps_inbound_entry_payloads() -> Result<()> {
     let node = prepare_node(SecretKey::random()).await;
     let handler = MessageHandler::new(node.swarm.transport.clone());
-    let entry = live_entry(
+    let oversized = live_entry(
         Did::from(10u32),
         (0..ENTRY_DATA_MAX_LEN + 3)
             .map(|i| Bytes::from(format!("payload{i}")))
             .collect::<Vec<_>>(),
         EntryKind::Data,
     );
-    let placement_key = entry.did;
+    let placement_key = oversized.did;
     let context_key = SecretKey::random();
     let context_session = DelegateeKey::new_with_seckey(&context_key)?;
     let context = MessagePayload::new_send(
@@ -134,7 +134,31 @@ async fn test_sync_entries_handler_caps_inbound_entry_payloads() -> Result<()> {
             &EntrySync::Push(EntrySyncPush {
                 purpose: StorageSyncPurpose::OwnershipHandoff,
                 destination: StorageSyncDestination::PhysicalOwner(node.did()),
-                data: vec![PlacedEntry::new(placement_key, entry)],
+                data: vec![PlacedEntry::new(placement_key, oversized)],
+            }),
+        )
+        .await?;
+
+    assert_eq!(
+        node.dht().storage.get(&placement_key.to_string()).await?,
+        None,
+        "oversized inbound sync entry must be refused at admission"
+    );
+
+    let at_cap = live_entry(
+        placement_key,
+        (0..ENTRY_DATA_MAX_LEN)
+            .map(|i| Bytes::from(format!("payload{i}")))
+            .collect::<Vec<_>>(),
+        EntryKind::Data,
+    );
+    handler
+        .handle(
+            &HandlerContext::unbound_for_test(&context),
+            &EntrySync::Push(EntrySyncPush {
+                purpose: StorageSyncPurpose::OwnershipHandoff,
+                destination: StorageSyncDestination::PhysicalOwner(node.did()),
+                data: vec![PlacedEntry::new(placement_key, at_cap)],
             }),
         )
         .await?;
@@ -147,11 +171,6 @@ async fn test_sync_entries_handler_caps_inbound_entry_payloads() -> Result<()> {
         .ok_or_else(|| Error::InvalidMessage("expected stored sync entry".to_string()))?;
 
     assert_eq!(stored.data.len(), ENTRY_DATA_MAX_LEN);
-    let first_payload = stored
-        .data
-        .first()
-        .ok_or_else(|| Error::InvalidMessage("expected capped payload".to_string()))?;
-    assert_eq!(first_payload, &Bytes::from("payload3"));
     Ok(())
 }
 

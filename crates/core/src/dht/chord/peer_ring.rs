@@ -356,7 +356,7 @@ impl PeerRing {
     /// Record the maximum HLC timestamp observed on an already-admitted or locally stored
     /// carrier into [`Self::read_clock_floor`] minus `TS_OFFSET_TOLERANCE_MS` (#1332).
     pub(crate) fn observe_admitted_entry_hlc(&self, entry: &Entry) {
-        let Some(version) = entry.max_observed_version() else {
+        let Some(version) = entry.hlc_versions().max() else {
             return;
         };
         self.read_clock_floor

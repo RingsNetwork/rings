@@ -9,6 +9,8 @@ use super::carrier_store::CarrierStore;
 use super::PeerRing;
 use super::PeerRingAction;
 use super::RemoteAction;
+use crate::consts::HLC_EXTERNAL_COUNTER_CAP;
+use crate::consts::MAX_ADMITTED_HLC_COUNTER;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
 use crate::dht::entry::inbox::inbox_destination;
 use crate::dht::entry::inbox::inbox_key;
@@ -245,6 +247,9 @@ async fn join_live_entry(
         None => admitted,
     }
     .retired_at(now_ms);
+    if store.enforces_data_provenance(joined.kind) && joined.has_unproven_data_removals() {
+        return Err(Error::DataEntryWriteUnauthorized);
+    }
     joined.check_tombstone_bound()?;
     store.put(key, &joined, introducer, now_ms).await?;
     Ok(joined)
@@ -278,6 +283,9 @@ async fn operate_live_entry(
     };
     match local.operate(now_ms, op, actor)?.live_at(now_ms) {
         Some(value) => {
+            if store.enforces_data_provenance(value.kind) && value.has_unproven_data_removals() {
+                return Err(Error::DataEntryWriteUnauthorized);
+            }
             value.check_tombstone_bound()?;
             store.put(key, &value, introducer, now_ms).await?;
             Ok(Some(value))
@@ -505,6 +513,9 @@ impl PeerRing {
             None => incoming.try_into_storage_entry()?,
         }
         .retired_at(now_ms);
+        if store.enforces_data_provenance(stored.kind) && stored.has_unproven_data_removals() {
+            return Err(Error::DataEntryWriteUnauthorized);
+        }
         stored.check_tombstone_bound()?;
         store.put(&key, &stored, introducer, now_ms).await?;
         self.observe_admitted_entry_hlc(&stored);
@@ -540,6 +551,51 @@ impl PeerRing {
         self.observe_admitted_entry_hlc(&stored);
         self.note_storage_custody_write(slot)?;
         Ok(stored)
+    }
+
+    /// Validate an inbound [`EntryOperation`] before stamping, disk reads, or HLC observation,
+    /// then stamp any unstamped relay witness and apply it at `placement`.
+    pub(crate) async fn stamp_and_operate_storage_entry(
+        &self,
+        now_ms: u128,
+        placement: Did,
+        op: EntryOperation,
+        writer: Did,
+        introducer: Principal,
+    ) -> Result<()> {
+        let pre_stamp_crdt = (op.kind() == EntryKind::Data).then(|| op.entry().crdt.clone());
+        match op.entry().kind {
+            EntryKind::Data => {
+                op.validate_data_write(now_ms, self.network_id(), writer, introducer)?;
+            }
+            EntryKind::RelayMessage => {
+                op.entry().validate_pre_stamp_bounds_at(now_ms)?;
+                let admitted = match op {
+                    EntryOperation::Extend(_) => {
+                        self.admits_relay_hold(inbox_destination(placement), writer)?
+                    }
+                    _ => false,
+                };
+                op.validate_inbox_write(writer, admitted, now_ms, self.network_id())?;
+            }
+        }
+        let stamped = self
+            .stamp_operation_by(op, now_ms, writer, Some(placement))
+            .await?;
+        match stamped.kind() {
+            EntryKind::Data => {
+                if pre_stamp_crdt.as_ref() != Some(&stamped.entry().crdt) {
+                    stamped.validate_data_write(now_ms, self.network_id(), writer, introducer)?;
+                } else {
+                    stamped.entry().validate_bounds_at(now_ms)?;
+                }
+            }
+            EntryKind::RelayMessage => {
+                stamped.entry().validate_bounds_at(now_ms)?;
+            }
+        }
+        self.apply_validated_storage_operation(now_ms, placement, stamped, writer, introducer)
+            .await
     }
 
     /// Apply a stamped operation issued by `writer`, delivered by `introducer`, to the value
@@ -580,6 +636,19 @@ impl PeerRing {
                 op.validate_inbox_write(writer, admitted, now_ms, self.network_id())?;
             }
         }
+        self.apply_validated_storage_operation(now_ms, placement, op, writer, introducer)
+            .await
+    }
+
+    /// Persist `op` at `placement` once kind-specific write authorization and bounds have passed.
+    async fn apply_validated_storage_operation(
+        &self,
+        now_ms: u128,
+        placement: Did,
+        op: EntryOperation,
+        writer: Did,
+        introducer: Principal,
+    ) -> Result<()> {
         let store = self.carrier_store_for_write(op.kind())?;
         let slot = StorageKey::new(op.kind(), placement);
         let key = slot.to_string();
@@ -859,6 +928,23 @@ impl PeerRing {
             .await
     }
 
+    /// Construct the per-actor HLC ceiling clamp at `now_ms`.
+    fn hlc_version_cap(&self, now_ms: u128) -> impl Copy + Fn(EntryVersion) -> EntryVersion {
+        let self_did = self.did;
+        let ceiling = now_ms
+            .saturating_add(TS_OFFSET_TOLERANCE_MS)
+            .saturating_sub(1);
+        move |version: EntryVersion| EntryVersion {
+            logical_time_ms: version.logical_time_ms.min(ceiling),
+            counter: if version.actor == self_did {
+                version.counter.min(MAX_ADMITTED_HLC_COUNTER)
+            } else {
+                version.counter.min(HLC_EXTERNAL_COUNTER_CAP)
+            },
+            ..version
+        }
+    }
+
     /// [`Self::stamp_operation`] attributing any newly issued write witness to `actor` (#1179).
     pub(crate) async fn stamp_operation_by(
         &self,
@@ -867,47 +953,96 @@ impl PeerRing {
         actor: Did,
         placement: Option<Did>,
     ) -> Result<EntryOperation> {
-        let observed = self.observed_version(&op, now_ms, placement).await?;
-        let ceiling = now_ms
-            .saturating_add(TS_OFFSET_TOLERANCE_MS)
-            .saturating_sub(1);
-        let cap = |version: EntryVersion| EntryVersion {
-            logical_time_ms: version.logical_time_ms.min(ceiling),
-            ..version
-        };
+        self.stamp_operation_across_placements(op, now_ms, actor, placement.as_slice())
+            .await
+    }
+
+    /// [`Self::stamp_operation_by`] observing HLC versions across `placements` in local replica
+    /// storage as well as the fetch cache.
+    pub(crate) async fn stamp_operation_across_placements(
+        &self,
+        op: EntryOperation,
+        now_ms: u128,
+        actor: Did,
+        placements: &[Did],
+    ) -> Result<EntryOperation> {
+        let cap = self.hlc_version_cap(now_ms);
+        let observed = self
+            .observed_version_capped(&op, now_ms, placements, cap)
+            .await?;
         let mut last = self.last_stamped.lock().map_err(|_| Error::LockPoisoned)?;
-        let floor = (*last).max(observed).map(cap);
+        let floor = (*last).map(cap).max(observed);
         let stamped = op.stamped_after(now_ms, actor, floor)?;
-        // The last value is kept capped, so a version passed through above the cap leaves this
-        // node's own stamps free to ascend by the counter below it.
-        *last = floor.max(stamped.entry().max_observed_version().map(cap));
+        // Every CRDT and retained proof version is capped per actor before `.max()`, so a foreign
+        // version above `HLC_EXTERNAL_COUNTER_CAP` never masks or overwrites a higher local counter.
+        *last = floor.max(stamped.entry().hlc_versions().map(cap).max());
         Ok(stamped)
     }
 
-    /// The greatest version this node has read at `op`'s key: of the cached carrier of a data
-    /// key, and of the replica it stores at `placement`, if it is given one.
-    async fn observed_version(
+    /// Issue a strictly ascending HLC [`EntryVersion`] for a value-witness data `Tombstone` at
+    /// `now_ms`, observing HLC versions across `placements` in local replica storage as well as the
+    /// fetch cache and advancing `last_stamped` so same-millisecond retractions and subsequent
+    /// re-adds are strictly ordered without counter slack.
+    pub(crate) async fn issue_retract_version_across_placements(
         &self,
         op: &EntryOperation,
         now_ms: u128,
-        placement: Option<Did>,
+        actor: Did,
+        placements: &[Did],
+    ) -> Result<Option<EntryVersion>> {
+        let EntryOperation::Tombstone(entry) = op else {
+            return Ok(None);
+        };
+        if entry.kind != EntryKind::Data || !entry.crdt.dots.is_empty() {
+            return Ok(None);
+        };
+        let cap = self.hlc_version_cap(now_ms);
+        let observed = self
+            .observed_version_capped(op, now_ms, placements, cap)
+            .await?;
+        let mut last = self.last_stamped.lock().map_err(|_| Error::LockPoisoned)?;
+        let floor = (*last).map(cap).max(observed);
+        let issued = entry.issue_version_after(now_ms, actor, floor)?;
+        *last = floor.max(Some(cap(issued)));
+        Ok(Some(issued))
+    }
+
+    /// Read the live local replica at `key` without write-back or custody mutation, for read-only
+    /// HLC floor recovery.
+    async fn replica_held(&self, key: StorageKey, now_ms: u128) -> Result<Option<Entry>> {
+        let Some(store) = self.carrier_storage(key.kind()) else {
+            return Ok(None);
+        };
+        live_entry(&store, &key.to_string(), now_ms, Projection::ReturnedOnly).await
+    }
+
+    /// The greatest capped HLC version this node has read at `op`'s key across CRDT state and
+    /// retained proof claims: applying `cap` to each individual version in the cached carrier and
+    /// local replicas before taking `max` so a high foreign counter never shadows this node's own
+    /// higher capped floor, and retained value-retraction claims prevent post-restart version reuse.
+    async fn observed_version_capped(
+        &self,
+        op: &EntryOperation,
+        now_ms: u128,
+        placements: &[Did],
+        cap: impl Copy + Fn(EntryVersion) -> EntryVersion,
     ) -> Result<Option<EntryVersion>> {
         let entry = op.entry();
-        let cached = match entry.kind {
+        let mut best = match entry.kind {
             EntryKind::Data => self
                 .local_cache_held(entry.did, now_ms)
                 .await?
-                .and_then(|held| held.max_observed_version()),
+                .and_then(|held| held.hlc_versions().map(cap).max()),
             EntryKind::RelayMessage => None,
         };
-        let replica = match placement {
-            Some(placement) => self
-                .live_storage_entry(StorageKey::new(entry.kind, placement), now_ms)
+        for &placement in placements {
+            let replica = self
+                .replica_held(StorageKey::new(entry.kind, placement), now_ms)
                 .await?
-                .and_then(|held| held.max_observed_version()),
-            None => None,
-        };
-        Ok(cached.max(replica))
+                .and_then(|held| held.hlc_versions().map(cap).max());
+            best = best.max(replica);
+        }
+        Ok(best)
     }
 
     /// The recipient's removal `op` of elements of its inbox, sent to `member`, the member of its
@@ -964,12 +1099,14 @@ impl PeerRing {
         report: bool,
     ) -> Result<PeerRingAction> {
         let now_ms = self.epoch_ms();
-        let op = self.stamp_operation(op, now_ms, None).await?;
         let entry_key = op.did()?;
         let kind = op.entry().kind;
-        let redundancy = kind.replication(redundancy);
+        let placements = entry_key.rotate_affine(kind.replication(redundancy))?;
+        let op = self
+            .stamp_operation_across_placements(op, now_ms, self.did, &placements)
+            .await?;
         let mut ret = vec![];
-        for placement in entry_key.rotate_affine(redundancy)? {
+        for placement in placements {
             match self.operate_route(placement, kind)? {
                 OperateRoute::Owned => {
                     self.operate_storage_entry(

@@ -153,10 +153,23 @@ impl ScopedStorage<'_> {
     /// nothing.
     async fn operate_observed(&self, operation: EntryOperation, now_ms: u128) -> Result<()> {
         let dht = &self.transport.dht;
+        let placements = operation.did()?.rotate_affine(
+            operation
+                .kind()
+                .replication(self.transport.storage_redundancy()),
+        )?;
         let operation = dht
-            .stamp_operation(operation, now_ms, None)
-            .await?
-            .with_author_proofs(dht.did, self.transport.message_signer(), now_ms)?;
+            .stamp_operation_across_placements(operation, now_ms, dht.did, &placements)
+            .await?;
+        let retract_version = dht
+            .issue_retract_version_across_placements(&operation, now_ms, dht.did, &placements)
+            .await?;
+        let operation = operation.with_author_proofs_versioned(
+            dht.did,
+            self.transport.message_signer(),
+            now_ms,
+            retract_version,
+        )?;
         operate_entry(self.transport, operation.clone(), self.attempts()).await?;
         dht.local_cache_observe_write_at(operation, now_ms).await
     }
@@ -171,10 +184,23 @@ impl ScopedStorage<'_> {
         quorum: StoreQuorum,
     ) -> Result<StoreReceipt> {
         let dht = &self.transport.dht;
+        let placements = operation.did()?.rotate_affine(
+            operation
+                .kind()
+                .replication(self.transport.storage_redundancy()),
+        )?;
         let operation = dht
-            .stamp_operation(operation, now_ms, None)
-            .await?
-            .with_author_proofs(dht.did, self.transport.message_signer(), now_ms)?;
+            .stamp_operation_across_placements(operation, now_ms, dht.did, &placements)
+            .await?;
+        let retract_version = dht
+            .issue_retract_version_across_placements(&operation, now_ms, dht.did, &placements)
+            .await?;
+        let operation = operation.with_author_proofs_versioned(
+            dht.did,
+            self.transport.message_signer(),
+            now_ms,
+            retract_version,
+        )?;
         let receipt =
             operate_entry_reported(self.transport, operation.clone(), self.attempts(), quorum)
                 .await?;

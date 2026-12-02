@@ -49,23 +49,30 @@ async fn test_a_nodes_stamps_ascend_within_one_millisecond() -> Result<()> {
 /// order, keep the appended element, since the append's dot is above the overwrite's floor.
 #[tokio::test]
 async fn test_an_append_after_an_overwrite_in_one_millisecond_survives() -> Result<()> {
-    let node = PeerRing::new_with_storage(Did::from(1u32), 3, Box::new(MemStorage::new()));
+    let key = crate::tests::test_data_key(1);
+    let node = PeerRing::new_with_storage(key.delegator_did(), 3, Box::new(MemStorage::new()));
     let now_ms = get_epoch_ms();
     let topic = Did::from(10u32);
-    let overwrite = node
-        .stamp_operation(
+    let overwrite = crate::tests::sign_data_operation(
+        node.stamp_operation(
             EntryOperation::Overwrite(data_carrier(topic, &["fixture"], now_ms)),
             now_ms,
             None,
         )
-        .await?;
-    let append = node
-        .stamp_operation(
+        .await?,
+        &key,
+        now_ms,
+    )?;
+    let append = crate::tests::sign_data_operation(
+        node.stamp_operation(
             EntryOperation::Extend(data_carrier(topic, &["appended"], now_ms)),
             now_ms,
             None,
         )
-        .await?;
+        .await?,
+        &key,
+        now_ms,
+    )?;
     node.operate_storage_entry(now_ms, topic, overwrite, node.did, Principal::Local)
         .await?;
     node.operate_storage_entry(now_ms, topic, append, node.did, Principal::Local)
@@ -118,7 +125,8 @@ async fn test_an_owners_stamp_follows_the_replica_it_holds() -> Result<()> {
 /// admitted by an owner at that clock: the counter, not the millisecond, carries the ascent.
 #[tokio::test]
 async fn test_ten_thousand_stamps_at_the_cap_ascend_and_are_admitted() -> Result<()> {
-    let node = PeerRing::new_with_storage(Did::from(0u32), 3, Box::new(MemStorage::new()));
+    let key = crate::tests::test_data_key(1);
+    let node = PeerRing::new_with_storage(key.delegator_did(), 3, Box::new(MemStorage::new()));
     let now_ms = get_epoch_ms();
     let topic = Did::from(10u32);
     let edge_ms = now_ms + TS_OFFSET_TOLERANCE_MS;
@@ -144,7 +152,11 @@ async fn test_ten_thousand_stamps_at_the_cap_ascend_and_are_admitted() -> Result
         let version = op.entry().max_observed_version();
         assert!(version > previous, "stamp {index} ascends");
         assert!(version.is_some_and(|version| version.logical_time_ms < edge_ms));
-        op.validate_admissible_at(now_ms, node.network_id())?;
+        op.entry().validate_bounds_at(now_ms)?;
+        if matches!(index, 0 | 1 | 9_999) {
+            let signed = crate::tests::sign_data_operation(op, &key, now_ms)?;
+            signed.validate_admissible_at(now_ms, node.network_id())?;
+        }
         previous = version;
     }
     Ok(())

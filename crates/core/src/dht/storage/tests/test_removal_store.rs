@@ -17,7 +17,6 @@ use crate::consts::TS_OFFSET_TOLERANCE_MS;
 use crate::dht::entry::Entry;
 use crate::dht::entry::EntryKind;
 use crate::dht::entry::EntryOperation;
-use crate::dht::ChargedRemove;
 use crate::dht::Did;
 use crate::dht::RemovalRecord;
 use crate::dht::StorageKey;
@@ -54,7 +53,7 @@ async fn test_eviction_keeps_the_remove_a_stale_sync_would_undo() -> Result<()> 
     let topic = Did::from(10u32);
     let writer = Did::from(7u32);
     let added = stamped_delta(EntryOperation::Extend, topic, &["a"], now_ms, writer)?;
-    let removed = added.tombstone(added.clone())?;
+    let removed = crate::tests::signed_tombstone_on(&added, &["a"], now_ms, 7)?;
     node.join_storage_entry(now_ms, topic, removed, Principal::Unbound)
         .await?;
 
@@ -138,13 +137,7 @@ async fn test_a_slot_past_its_claim_is_refused_and_another_floor_is_not() -> Res
         .removal_storage
         .get(&topic.to_string())
         .await?
-        .map(|record| {
-            record
-                .removes
-                .iter()
-                .map(|remove| remove.charge)
-                .collect::<Vec<_>>()
-        });
+        .map(|record| record.tombstone_charges());
     assert_eq!(charges, Some(vec![honest]));
     Ok(())
 }
@@ -190,20 +183,9 @@ async fn test_recovery_normalizes_a_rolled_back_element_side() -> Result<()> {
     let writer = Did::from(7u32);
     let added = stamped_delta(EntryOperation::Extend, topic, &["a"], now_ms, writer)?
         .try_into_storage_entry()?;
-    let removed = added.tombstone(added.clone())?;
-    let record = RemovalRecord {
-        did: topic,
-        register: None,
-        removes: removed
-            .crdt
-            .tombstones
-            .iter()
-            .map(|tombstone| ChargedRemove {
-                tombstone: *tombstone,
-                charge: Principal::Unbound,
-            })
-            .collect(),
-    };
+    let removed = crate::tests::signed_tombstone_on(&added, &["a"], now_ms, 7)?;
+    let record = RemovalRecord::for_test(&removed, Principal::Unbound)
+        .ok_or(Error::DataEntryWriteUnauthorized)?;
     node.removal_storage
         .put(&topic.to_string(), &record)
         .await?;
@@ -515,16 +497,7 @@ fn seeded_removal_record(
     charge: Principal,
 ) -> Result<RemovalRecord> {
     let carrier = removes_only_carrier(topic, count, now_ms, tag)?;
-    Ok(RemovalRecord {
-        did: topic,
-        register: None,
-        removes: carrier
-            .crdt
-            .tombstones
-            .into_iter()
-            .map(|tombstone| ChargedRemove { tombstone, charge })
-            .collect(),
-    })
+    RemovalRecord::for_test(&carrier, charge).ok_or(Error::DataEntryWriteUnauthorized)
 }
 
 /// Regression (#1203, #1205 item 3): mid-scan `elements.get` or `elements.put` failures during
@@ -549,21 +522,12 @@ async fn test_recovery_retry_after_mid_scan_failure_charges_each_removal_once() 
         if idx == 7 {
             let added = stamped_delta(EntryOperation::Extend, topic, &["stale"], now_ms, writer)?
                 .try_into_storage_entry()?;
-            let removed = added.tombstone(added.clone())?;
-            let mut record = seeded_removal_record(topic, 511, now_ms, "batch", Principal::Local)?;
-            record
-                .removes
-                .extend(
-                    removed
-                        .crdt
-                        .tombstones
-                        .into_iter()
-                        .map(|tombstone| ChargedRemove {
-                            tombstone,
-                            charge: Principal::Local,
-                        }),
-                );
-            assert_eq!(record.removes.len(), 512);
+            let removed = crate::tests::signed_tombstone_on(&added, &["stale"], now_ms, 7)?;
+            let joined_removes =
+                removes_only_carrier(topic, 511, now_ms, "batch")?.join(removed)?;
+            let record = RemovalRecord::for_test(&joined_removes, Principal::Local)
+                .ok_or(Error::DataEntryWriteUnauthorized)?;
+            assert_eq!(record.tombstone_charges().len(), 512);
             elements.inner.put(&key, &added).await?;
             removals.inner.put(&key, &record).await?;
             last_key = key;
@@ -674,7 +638,7 @@ async fn test_uncertain_removal_commits_reconcile_accounting_on_error() -> Resul
     let key = topic.to_string();
     let added = stamped_delta(EntryOperation::Extend, topic, &["v1"], now_ms, writer)?
         .try_into_storage_entry()?;
-    let removed = added.tombstone(added.clone())?;
+    let removed = crate::tests::signed_tombstone_on(&added, &["v1"], now_ms, 7)?;
 
     let store = node
         .carrier_storage(EntryKind::Data)
@@ -762,7 +726,7 @@ async fn test_cancelled_removal_writes_and_deletes_reconcile_on_next_operation()
     let writer = Did::from(7u32);
     let added = stamped_delta(EntryOperation::Extend, topic, &["v1"], now_ms, writer)?
         .try_into_storage_entry()?;
-    let removed = added.tombstone(added.clone())?;
+    let removed = crate::tests::signed_tombstone_on(&added, &["v1"], now_ms, 7)?;
 
     let store = node
         .carrier_storage(EntryKind::Data)
@@ -854,7 +818,7 @@ async fn test_partial_carrier_write_normalizes_reads_without_restart() -> Result
     )?;
     node.join_storage_entry(now_ms, topic_a, added_a.clone(), Principal::Local)
         .await?;
-    let removed_a = added_a.tombstone(added_a.clone())?;
+    let removed_a = crate::tests::signed_tombstone_on(&added_a, &["secret-a"], now_ms, 7)?;
 
     elements.configure(|state| state.fail_put_count = 1)?;
     assert!(node
@@ -918,7 +882,7 @@ async fn test_partial_carrier_write_normalizes_reads_without_restart() -> Result
     store
         .put(&key_b, &added_b, Principal::Local, now_ms)
         .await?;
-    let removed_b = added_b.tombstone(added_b.clone())?;
+    let removed_b = crate::tests::signed_tombstone_on(&added_b, &["secret-b"], now_ms, 7)?;
 
     let (parked_tx, parked_rx) = oneshot::channel();
     let (_release_tx, release_rx) = oneshot::channel();
@@ -979,7 +943,7 @@ async fn test_recovery_waits_for_a_cancelled_backends_late_commit() -> Result<()
     let writer = Did::from(7u32);
     let added = stamped_delta(EntryOperation::Extend, topic, &["v1"], now_ms, writer)?
         .try_into_storage_entry()?;
-    let removed = added.tombstone(added.clone())?;
+    let removed = crate::tests::signed_tombstone_on(&added, &["v1"], now_ms, 7)?;
 
     let store = node
         .carrier_storage(EntryKind::Data)

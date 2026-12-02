@@ -168,12 +168,23 @@ async fn test_handler_ctx_clock_drives_storage_hold_expiry_without_sleeps() -> R
     let _ = handler.handle(&fetch_ctx, &EntryQuery::RelayInbox).await;
 
     // 3. Direct PlacedEntryOperation stamping uses HandlerCtx's ManualClock.
-    clock.set(base_ms + 2_000);
+    let now_ms = base_ms + 2_000;
+    clock.set(now_ms);
     let resource_did = swarm.did();
-    let entry = Entry::new(resource_did, Vec::new(), EntryKind::Data);
+    let entry = crate::tests::with_retention(
+        Entry::new(resource_did, Vec::new(), EntryKind::Data),
+        now_ms + 60_000,
+    );
+    let op = EntryOperation::Overwrite(entry)
+        .stamped(now_ms, swarm.did())?
+        .with_author_proofs(
+            swarm.did(),
+            MessageSigner::new(&local_del, TEST_NETWORK_ID),
+            now_ms,
+        )?;
     let placed = PlacedEntryOperation {
         placement: resource_did,
-        op: EntryOperation::Overwrite(entry),
+        op,
         report: false,
     };
     let op_payload = MessagePayload::new_send(

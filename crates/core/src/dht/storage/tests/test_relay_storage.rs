@@ -64,8 +64,12 @@ async fn test_held_mail_survives_a_restart_and_the_data_budget() -> Result<()> {
         let now_ms = get_epoch_ms();
         for topic in 0..8u32 {
             let topic = Did::from(1000 + topic);
-            let park = EntryOperation::Overwrite(data_entry_with_payload_len(topic, 1024))
-                .stamped(now_ms, node.did)?;
+            let park = crate::tests::sign_data_operation(
+                EntryOperation::Overwrite(data_entry_with_payload_len(topic, 1024))
+                    .stamped(now_ms, node.did)?,
+                &holder,
+                now_ms,
+            )?;
             node.operate_storage_entry(now_ms, topic, park, node.did, Principal::Local)
                 .await?;
         }

@@ -190,7 +190,7 @@ async fn charges_of(node: &Node, topic: Did) -> Result<Vec<Principal>> {
         .removal_storage
         .get(&key)
         .await?
-        .map(|record| record.removes.iter().map(|remove| remove.charge).collect())
+        .map(|record| record.tombstone_charges())
         .unwrap_or_default())
 }
 
