@@ -863,6 +863,19 @@ impl WebrtcConnection {
     }
 }
 
+/// Install the `aws-lc-rs` `rustls` [`rustls::crypto::CryptoProvider`] if no process-wide
+/// provider has been configured yet.
+///
+/// `webrtc-rs` (`dtls 0.17`) calls `CryptoProvider::get_default_or_install_from_crate_features`
+/// inside `DTLSConn::new`; when Cargo unifies `dtls`'s `rustls/ring` feature with workspace
+/// `rustls/aws-lc-rs`, `rustls` requires an explicit process-wide default provider before the
+/// first DTLS handshake starts.
+fn ensure_default_rustls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
+
 impl WebrtcTransport {
     /// Create a new [WebrtcTransport] instance, logging and ignoring invalid ICE configuration.
     pub fn new(
@@ -870,6 +883,7 @@ impl WebrtcTransport {
         external_address: Option<String>,
         udp_port_range: Option<UdpPortRange>,
     ) -> Self {
+        ensure_default_rustls_provider();
         let parsed_ice_servers = parse_ice_servers_or_warn(ice_servers, "native-webrtc");
 
         Self {
@@ -891,6 +905,7 @@ impl WebrtcTransport {
         external_address: Option<String>,
         udp_port_range: Option<UdpPortRange>,
     ) -> Result<Self> {
+        ensure_default_rustls_provider();
         let parsed_ice_servers = parse_ice_servers_strict(ice_servers)?;
         Ok(Self {
             ice_state: Arc::new(std::sync::RwLock::new((
@@ -1064,6 +1079,7 @@ async fn create_peer_connection_with_config(
         extra
     };
 
+    ensure_default_rustls_provider();
     let api = webrtc::api::APIBuilder::new()
         .with_setting_engine(setting)
         .build();
