@@ -202,7 +202,11 @@ fn next_widest_account(account: Option<&Account>) -> Option<Account> {
         Some(Account::BIP137(_)) => Some(Account::Secp256r1(PublicKey([u8::MAX; 33]))),
         Some(Account::Secp256r1(_)) => Some(Account::Ed25519(PublicKey([u8::MAX; 33]))),
         Some(Account::Ed25519(_)) => Some(Account::Bls12381(PublicKey([u8::MAX; 48]))),
-        Some(Account::Bls12381(_)) => None,
+        Some(Account::Bls12381(_)) => Some(Account::MlDsa44(
+            crate::ecc::BoxedPublicKey::from_boxed(Box::new([u8::MAX; 1312])),
+        )),
+        Some(Account::MlDsa44(_)) => Some(Account::SlhDsaSha2_128s(PublicKey([u8::MAX; 32]))),
+        Some(Account::SlhDsaSha2_128s(_)) => None,
     }
 }
 

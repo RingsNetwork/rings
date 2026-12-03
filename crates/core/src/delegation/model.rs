@@ -71,11 +71,46 @@ pub struct Delegation {
     pub(super) delegator_signature: Vec<u8>,
 }
 
+/// Saturating expiration instant `ts_ms + ttl_ms` in Unix epoch milliseconds.
+pub(super) const fn delegation_expires_at_ms(ts_ms: u64, ttl_ms: u64) -> u128 {
+    (ts_ms as u128).saturating_add(ttl_ms as u128)
+}
+
+/// Return whether a delegation stamped at `ts_ms` is not yet valid at `at_ms` beyond
+/// [`TS_OFFSET_TOLERANCE_MS`].
+pub(super) const fn delegation_not_yet_valid_at(ts_ms: u64, at_ms: u128) -> bool {
+    (ts_ms as u128).saturating_sub(TS_OFFSET_TOLERANCE_MS) > at_ms
+}
+
+/// Return whether a delegation stamped at `(ts_ms, ttl_ms)` has expired at `at_ms`.
+pub(super) const fn delegation_expired_at(ts_ms: u64, ttl_ms: u64, at_ms: u128) -> bool {
+    at_ms > delegation_expires_at_ms(ts_ms, ttl_ms)
+}
+
+/// Enforce both ends of the validity window `[ts_ms - TS_OFFSET_TOLERANCE_MS, ts_ms + ttl_ms]`.
+pub(super) const fn check_delegation_window_at(ts_ms: u64, ttl_ms: u64, at_ms: u128) -> Result<()> {
+    if delegation_not_yet_valid_at(ts_ms, at_ms) {
+        return Err(Error::DelegationNotYetValid);
+    }
+    if delegation_expired_at(ts_ms, ttl_ms, at_ms) {
+        return Err(Error::DelegationExpired);
+    }
+    Ok(())
+}
+
 impl Delegation {
     /// Pack the domain-separated delegator identity, delegatee DID, and validity period for
     /// signature verification.
     pub fn pack(&self) -> Vec<u8> {
         pack_delegation(&self.delegator, self.delegatee_did, self.ts_ms, self.ttl_ms).into_bytes()
+    }
+
+    /// Allocation-free strict upper bound on the Postcard-encoded byte length of `self`, valid
+    /// even before `delegator_signature` length verification.
+    pub(crate) fn encoded_upper_bound_bytes(&self) -> usize {
+        // `delegatee_did` (20) + widest `Account::MlDsa44` (`1 + 2 + 1312 = 1315`) + `ttl_ms` (<= 10)
+        // + `ts_ms` (<= 10) + `delegator_signature` varint (<= 10) = 1365 <= 1400.
+        1_400usize.saturating_add(self.delegator_signature.len())
     }
 
     /// Return the DID derived from the delegatee public signing key.
@@ -94,14 +129,14 @@ impl Delegation {
     }
 
     /// Return the Unix epoch millisecond at which this delegation expires.
-    pub fn expires_at_ms(&self) -> u128 {
-        u128::from(self.ts_ms).saturating_add(u128::from(self.ttl_ms))
+    pub const fn expires_at_ms(&self) -> u128 {
+        delegation_expires_at_ms(self.ts_ms, self.ttl_ms)
     }
 
     /// Check whether this delegation is not yet valid at `at_ms`, allowing up to
     /// [`TS_OFFSET_TOLERANCE_MS`] of future clock skew.
     pub const fn is_not_yet_valid_at(&self, at_ms: u128) -> bool {
-        (self.ts_ms as u128).saturating_sub(TS_OFFSET_TOLERANCE_MS) > at_ms
+        delegation_not_yet_valid_at(self.ts_ms, at_ms)
     }
 
     /// Check whether this delegation has expired.
@@ -110,8 +145,8 @@ impl Delegation {
     }
 
     /// Check whether this delegation had expired at the instant `at_ms`.
-    pub fn is_expired_at(&self, at_ms: u128) -> bool {
-        at_ms > u128::from(self.ts_ms).saturating_add(u128::from(self.ttl_ms))
+    pub const fn is_expired_at(&self, at_ms: u128) -> bool {
+        delegation_expired_at(self.ts_ms, self.ttl_ms, at_ms)
     }
 
     /// Verify the delegator's cryptographic signature over this delegation's packed transcript,
@@ -130,13 +165,7 @@ impl Delegation {
 
     /// Enforce both ends of the validity interval `[ts_ms - TS_OFFSET_TOLERANCE_MS, ts_ms + ttl_ms]`.
     pub(crate) fn check_validity_window_at(&self, at_ms: u128) -> Result<()> {
-        if self.is_not_yet_valid_at(at_ms) {
-            return Err(Error::DelegationNotYetValid);
-        }
-        if self.is_expired_at(at_ms) {
-            return Err(Error::DelegationExpired);
-        }
-        Ok(())
+        check_delegation_window_at(self.ts_ms, self.ttl_ms, at_ms)
     }
 
     /// Verify that the delegator authorized this currently live delegation.
@@ -234,7 +263,9 @@ impl Delegation {
             | VerificationPublicKey::Bip137(pk) => Ok(pk),
             VerificationPublicKey::Secp256r1(_)
             | VerificationPublicKey::Ed25519(_)
-            | VerificationPublicKey::Bls12381(_) => Err(Error::UnknownAccount),
+            | VerificationPublicKey::Bls12381(_)
+            | VerificationPublicKey::MlDsa44(_)
+            | VerificationPublicKey::SlhDsaSha2_128s(_) => Err(Error::UnknownAccount),
         }
     }
 
@@ -263,13 +294,35 @@ impl Delegation {
 
 #[cfg(test)]
 impl Delegation {
-    /// The delegation of the widest wire encoding: the widest account (a BLS12-381 key, which
-    /// also signs the longest signature) and every varint field at its maximum.
+    /// The delegation of the widest wire encoding: the widest account + signature pair
+    /// (`Account::SlhDsaSha2_128s`, `32` public-key bytes + `7,856` signature bytes) and every
+    /// varint field at its maximum.
     ///
     /// It authorizes nothing; it witnesses the envelope bounds of `consts`, which take its
     /// encoded size in both delegation slots. That it is the widest is itself witnessed by
     /// `test_the_widest_delegation_bounds_every_account`.
     pub(crate) fn widest_for_test() -> Self {
+        Self {
+            delegatee_did: Did::from(u32::MAX),
+            delegator: Account::SlhDsaSha2_128s(PublicKey([u8::MAX; 32])),
+            ttl_ms: u64::MAX,
+            ts_ms: u64::MAX,
+            delegator_signature: vec![u8::MAX; SignatureAlgorithm::SlhDsaSha2_128s.signature_len()],
+        }
+    }
+
+    /// A second widest delegation distinct from [`Self::widest_for_test`], so non-diagonal
+    /// (`origin != hop`) envelope supremum tests exercise `PacketRoute::Forwarded`.
+    pub(crate) fn widest_distinct_for_test() -> Self {
+        Self {
+            delegatee_did: Did::from(u32::MAX - 1),
+            ..Self::widest_for_test()
+        }
+    }
+
+    /// The widest classical delegation (`Account::Bls12381`, `48` public-key bytes + `96`
+    /// signature bytes).
+    pub(crate) fn widest_classical_for_test() -> Self {
         Self {
             delegatee_did: Did::from(u32::MAX),
             delegator: Account::Bls12381(PublicKey([u8::MAX; 48])),
@@ -279,11 +332,11 @@ impl Delegation {
         }
     }
 
-    /// A second widest delegation distinct from [`Self::widest_for_test`], so non-diagonal
-    /// (`origin != hop`) envelope supremum tests exercise `PacketRoute::Forwarded`.
-    pub(crate) fn widest_distinct_for_test() -> Self {
+    /// Widest `SLH-DSA-SHA2-128s` delegation parameterized by `pk_bytes` for distinct-delegator
+    /// proof-bundle capacity tests.
+    pub(crate) fn widest_with_slh_pubkey_for_test(pk_bytes: [u8; 32]) -> Self {
         Self {
-            delegatee_did: Did::from(u32::MAX - 1),
+            delegator: Account::SlhDsaSha2_128s(PublicKey(pk_bytes)),
             ..Self::widest_for_test()
         }
     }

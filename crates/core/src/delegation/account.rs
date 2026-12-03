@@ -5,6 +5,8 @@ use crate::dht::Did;
 use crate::ecc::keys::AccountVerifier;
 use crate::ecc::keys::SignatureAlgorithm;
 use crate::ecc::keys::VerificationPublicKey;
+use crate::ecc::signers::ml_dsa::MlDsa44PublicKey;
+use crate::ecc::signers::slh_dsa::SlhDsa128sPublicKey;
 use crate::ecc::PublicKey;
 use crate::error::Error;
 use crate::error::Result;
@@ -12,7 +14,8 @@ use crate::error::Result;
 /// An external account identity that can act as a delegator.
 ///
 /// Rings supports recoverable signatures identified by DID and non-recoverable signatures
-/// identified by their verification public key.
+/// identified by their verification public key, including both classical Web3/WebAuthn wallet
+/// schemes and native post-quantum accounts (`ML-DSA-44`, `SLH-DSA-SHA2-128s`).
 #[derive(Deserialize, Serialize, PartialEq, Eq, Debug, Clone)]
 pub enum Account {
     /// secp256k1 recoverable account.
@@ -27,6 +30,10 @@ pub enum Account {
     Ed25519(PublicKey<33>),
     /// BLS12-381 account.
     Bls12381(PublicKey<48>),
+    /// NIST FIPS 204 `ML-DSA-44` post-quantum account (`1,312` bytes, heap-boxed).
+    MlDsa44(MlDsa44PublicKey),
+    /// NIST FIPS 205 `SLH-DSA-SHA2-128s` hash-based post-quantum account (`32` bytes).
+    SlhDsaSha2_128s(SlhDsa128sPublicKey),
 }
 
 impl TryFrom<(String, String)> for Account {
@@ -54,6 +61,12 @@ impl TryFrom<(String, String)> for Account {
             }
             AccountVerifier::PublicKey(VerificationPublicKey::Bls12381(pk)) => {
                 Ok(Account::Bls12381(pk))
+            }
+            AccountVerifier::PublicKey(VerificationPublicKey::MlDsa44(pk)) => {
+                Ok(Account::MlDsa44(pk))
+            }
+            AccountVerifier::PublicKey(VerificationPublicKey::SlhDsaSha2_128s(pk)) => {
+                Ok(Account::SlhDsaSha2_128s(pk))
             }
             _ => Err(Error::UnknownAccount),
         }
@@ -86,6 +99,12 @@ impl Account {
             }
             Self::Ed25519(pk) => AccountVerifier::PublicKey(VerificationPublicKey::Ed25519(*pk)),
             Self::Bls12381(pk) => AccountVerifier::PublicKey(VerificationPublicKey::Bls12381(*pk)),
+            Self::MlDsa44(pk) => {
+                AccountVerifier::PublicKey(VerificationPublicKey::MlDsa44(pk.clone()))
+            }
+            Self::SlhDsaSha2_128s(pk) => {
+                AccountVerifier::PublicKey(VerificationPublicKey::SlhDsaSha2_128s(*pk))
+            }
         }
     }
 }
@@ -105,6 +124,8 @@ impl From<VerificationPublicKey> for Account {
             VerificationPublicKey::Secp256r1(pk) => Self::Secp256r1(pk),
             VerificationPublicKey::Ed25519(pk) => Self::Ed25519(pk),
             VerificationPublicKey::Bls12381(pk) => Self::Bls12381(pk),
+            VerificationPublicKey::MlDsa44(pk) => Self::MlDsa44(pk),
+            VerificationPublicKey::SlhDsaSha2_128s(pk) => Self::SlhDsaSha2_128s(pk),
         }
     }
 }

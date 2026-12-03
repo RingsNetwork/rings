@@ -582,6 +582,9 @@ impl Entry {
                 bound: ENTRY_CO_DOTS_MAX_LEN,
             });
         }
+        if self.kind == EntryKind::Data {
+            super::provenance::check_proof_bundle_bound(&self.crdt.proofs)?;
+        }
         Ok(())
     }
 }

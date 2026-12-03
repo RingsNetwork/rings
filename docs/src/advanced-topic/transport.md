@@ -13,7 +13,7 @@ descriptors, and runtime contracts provided by `crates/runtime`.
   `InnerTransportCallback` without exposing ICE, SDP, or WebRTC types to the DHT or replay state
   machines.
 - **`ConnectionInterface` / `DynConnection`**: owns connection lifecycle, `max_message_size()`
-  (must satisfy `MIN_MAX_MESSAGE_SIZE = 6105` bytes so widest unchunked control payloads fit
+  (must satisfy `MIN_MAX_MESSAGE_SIZE = 21595` bytes so widest unchunked control payloads fit
   whole), four ordered credit-bounded [`ChannelLane`](transport-flow-control.md) channels, and the
   multi-step handshake driver.
 - **`NodeNetworkParameters` & `NetworkConfigDescriptor`**: `crates/node/src/processor/config.rs`

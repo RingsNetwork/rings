@@ -591,7 +591,9 @@ impl TurnCredentials {
             }
             SigningSecretKey::Secp256r1(_)
             | SigningSecretKey::Ed25519(_)
-            | SigningSecretKey::Bls12381(_) => {
+            | SigningSecretKey::Bls12381(_)
+            | SigningSecretKey::MlDsa44(_)
+            | SigningSecretKey::SlhDsaSha2_128s(_) => {
                 session_key = SecretKey::random();
                 &session_key
             }

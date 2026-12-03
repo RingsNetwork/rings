@@ -68,7 +68,7 @@ pub const MAX_CHUNK_ENVELOPE_OVERHEAD: usize = 55;
 /// its DID's 20 canonical bytes, #952), and the length prefix of a message of up to
 /// `MAX_CHANNEL_MESSAGE_SIZE` bytes; the supremum, witnessed with equality by
 /// `test_payload_envelope_reserve_is_the_widest_envelope`.
-pub const MAX_PAYLOAD_ENVELOPE_OVERHEAD: usize = 1976;
+pub const MAX_PAYLOAD_ENVELOPE_OVERHEAD: usize = 17466;
 /// Maximum bytes of one binary handshake step payload (`ConnectNode.handshake`), enforced at
 /// creation, deserialization, and handshake admission (#1130, #1291).
 ///
@@ -82,8 +82,8 @@ pub const MAX_HANDSHAKE_BYTES: usize = 4096;
 /// `1 + 19 + 2 + 4096 + 5 + 3 + 3 + 1 = 4130`; witnessed with equality by
 /// `test_min_max_message_size_fits_widest_control_payloads_whole`.
 pub const CONNECT_NODE_WIRE_MAX: usize = MAX_HANDSHAKE_BYTES + 34;
-/// Control-frame law (#1130, #1367, #1372): the transport's [`MIN_MAX_MESSAGE_SIZE`] floor equals
-/// the widest `Message::Connect` payload (`CONNECT_NODE_WIRE_MAX` plus the `1975`-byte
+/// Control-frame law (#1130, #1367, #1372, #1401): the transport's [`MIN_MAX_MESSAGE_SIZE`] floor
+/// equals the widest `Message::Connect` payload (`CONNECT_NODE_WIRE_MAX` plus the `17465`-byte
 /// `LinkFrame` envelope around a `< 16 KiB` message, whose 2-byte `transaction.data` length prefix
 /// is one byte shorter than [`MAX_PAYLOAD_ENVELOPE_OVERHEAD`]), so `WireReserves::PRODUCTION.plan`
 /// keeps every DHT control frame `Framing::Whole`.
@@ -120,10 +120,14 @@ pub const MAX_ADMITTED_HLC_COUNTER: u32 = u32::MAX - 3;
 /// mutation over at most [`ENTRY_DATA_MAX_LEN`] leaves.
 pub const MAX_MERKLE_PROOF_DEPTH: usize = 10;
 /// Maximum serialized byte length of a packed [`crate::dht::entry::SignedDataMutation`] proof
-/// bundle inside `WireEntryCrdt` (`10 MiB`, strictly above the `~9.08 MiB` supremum of
-/// [`ENTRY_PROOF_MAX_LEN`] distinct widest BLS12-381 batches at [`MAX_MERKLE_PROOF_DEPTH`], while
-/// keeping a full carrier below [`TRANSPORT_MAX_SIZE`]).
-pub const MAX_PROOF_BUNDLE_BYTES: usize = 10 * 1024 * 1024;
+/// bundle inside `WireEntryCrdt` (`14 MiB`).
+///
+/// `WireProofBundle` interns distinct [`crate::delegation::Delegation`]s across batches so
+/// [`ENTRY_PROOF_MAX_LEN`] batches sharing session delegations stay compact, while
+/// `Entry::check_tombstone_bound` enforces this ceiling by refusal (`Error::EntryElementsExceedMax`)
+/// before storage mutation so `WireEntryCrdt` never silently drops actor proofs and
+/// `DATA_CARRIER_WIRE_MAX` plus packed proof dots stays strictly below [`TRANSPORT_MAX_SIZE`].
+pub const MAX_PROOF_BUNDLE_BYTES: usize = 14 * 1024 * 1024;
 /// Maximum number of held messages kept in a relay inbox.
 pub const RELAY_INBOX_MAX_LEN: usize = 64;
 /// The relay holds a writer keeps unacknowledged at once: one inbox's worth. A writer keeps

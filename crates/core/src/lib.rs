@@ -1,4 +1,4 @@
-//! Rings: Chord-based P2P overlay over WebRTC (`WIRE_VERSION = 7`).
+//! Rings: Chord-based P2P overlay over WebRTC (`WIRE_VERSION = 8`).
 //! --------------
 //! - [Chord](crate::dht::PeerRing) is a structured p2p network based on the Chord protocol and 160-bit DIDs.
 //! - [ElGamal](crate::ecc::elgamal) provides public-key group & AEAD encryption primitives over prime-order curves.

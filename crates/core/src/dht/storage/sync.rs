@@ -21,12 +21,12 @@ use crate::message::types::EntrySync;
 use crate::message::types::EntrySyncPush;
 use crate::message::types::Message;
 
-/// Maximum wire budget for one `SyncEntriesWithSuccessor` hand-off batch.
+/// Maximum wire budget for one `SyncEntriesWithSuccessor` hand-off batch (`48 KiB`).
 ///
-/// This stays below one interoperable WebRTC data-channel frame so storage
-/// anti-entropy cannot monopolize the chunk sender. The batch cost also
-/// reserves the payload/chunk envelope bytes below.
-pub(crate) const SYNC_BATCH_MAX_BYTES: usize = MAX_CHANNEL_MESSAGE_SIZE / 4;
+/// Three quarters of [`MAX_CHANNEL_MESSAGE_SIZE`] (`64 KiB`), leaving `> 31 KiB` of entry payload
+/// headroom above [`MAX_PAYLOAD_ENVELOPE_OVERHEAD`] while staying below one WebRTC data-channel
+/// frame so storage anti-entropy cannot monopolize the chunk sender.
+pub(crate) const SYNC_BATCH_MAX_BYTES: usize = MAX_CHANNEL_MESSAGE_SIZE * 3 / 4;
 
 /// The envelope a batch is sent whole in (`LinkFrame` payload envelope, zero outer transport wrapper).
 const SYNC_BATCH_ENVELOPE_HEADROOM_BYTES: usize = MAX_PAYLOAD_ENVELOPE_OVERHEAD;
