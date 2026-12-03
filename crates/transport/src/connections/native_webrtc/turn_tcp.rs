@@ -464,10 +464,18 @@ async fn can_use_os_udp() -> bool {
 }
 
 /// Build a `rustls` [`TlsConnector`] configured with `webpki-roots` for TURNS connections.
-fn build_tls_connector() -> std::io::Result<TlsConnector> {
+pub(super) fn build_tls_connector() -> std::io::Result<TlsConnector> {
     let root_store = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.into(),
     };
+    build_tls_connector_with_roots(root_store)
+}
+
+/// Build a TURNS `rustls` [`TlsConnector`] backed by `aws-lc-rs` (`X25519MLKEM768` preferred)
+/// and trusting `root_store`.
+pub(super) fn build_tls_connector_with_roots(
+    root_store: rustls::RootCertStore,
+) -> std::io::Result<TlsConnector> {
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))

@@ -396,14 +396,91 @@ fn test_each_turn_tcp_bridge_mutant_is_refuted() {
     }
 }
 
+/// Law: the production TURNS [`super::turn_tcp::build_tls_connector`] configures `aws-lc-rs`
+/// with hybrid post-quantum `X25519MLKEM768` as its first TLS 1.3 key-exchange group, and
+/// negotiates `X25519MLKEM768` end-to-end against a TLS 1.3 peer (#1400).
 #[cfg(feature = "native-webrtc")]
-#[test]
-fn test_turns_aws_lc_rs_provider_prefers_x25519_mlkem768() {
-    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
-    let first_group = provider.kx_groups.first().map(|group| group.name());
+#[tokio::test]
+async fn test_turns_tls_connector_negotiates_x25519_mlkem768() {
+    use std::sync::Arc;
+
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+    use tokio_rustls::rustls;
+    use tokio_rustls::TlsAcceptor;
+
+    let prod_connector =
+        super::turn_tcp::build_tls_connector().expect("build production TURNS TLS connector");
+    let first_group = prod_connector
+        .config()
+        .crypto_provider()
+        .kx_groups
+        .first()
+        .map(|group| group.name());
     assert_eq!(
         first_group,
-        Some(tokio_rustls::rustls::NamedGroup::X25519MLKEM768),
-        "TURNS TLS provider must offer hybrid post-quantum X25519MLKEM768 first"
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "production TURNS TLS connector must offer hybrid post-quantum X25519MLKEM768 first"
     );
+
+    let cert = rcgen::generate_simple_self_signed(vec!["turns.rings.example".to_owned()])
+        .expect("generate self-signed TURNS fixture certificate");
+    let cert_der = cert.cert.der().clone();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe default TLS protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der.clone()], key_der.into())
+    .expect("valid single server certificate");
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(cert_der)
+        .expect("add fixture certificate to root store");
+    let client_connector = super::turn_tcp::build_tls_connector_with_roots(root_store)
+        .expect("build TURNS TLS connector with fixture roots");
+
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server_task = tokio::spawn(async move {
+        let mut tls = acceptor
+            .accept(server_io)
+            .await
+            .expect("accept TURNS TLS handshake");
+        let negotiated = tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+        let mut ping = [0_u8; 4];
+        tls.read_exact(&mut ping).await.expect("read ping");
+        assert_eq!(&ping, b"turn");
+        tls.shutdown().await.expect("shutdown server TLS");
+        negotiated
+    });
+
+    let server_name = rustls::pki_types::ServerName::try_from("turns.rings.example")
+        .expect("valid DNS server name");
+    let mut client_tls = client_connector
+        .connect(server_name, client_io)
+        .await
+        .expect("complete TURNS client TLS handshake");
+    client_tls
+        .write_all(b"turn")
+        .await
+        .expect("write ping over TURNS");
+    client_tls.shutdown().await.expect("shutdown client TLS");
+
+    let client_negotiated = client_tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .map(|group| group.name());
+    let server_negotiated = server_task.await.expect("join TURNS server task");
+    assert_eq!(client_negotiated, Some(rustls::NamedGroup::X25519MLKEM768));
+    assert_eq!(server_negotiated, Some(rustls::NamedGroup::X25519MLKEM768));
 }

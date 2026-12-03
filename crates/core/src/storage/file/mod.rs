@@ -784,7 +784,7 @@ where V: Serialize + DeserializeOwned + Send + Sync
         };
         let record = scan_bytes::<V>(name, &data);
         // `scan_bytes` already ties a filed key to the file name, so this differs from
-        // `Some(value)` only on a SHA-1 collision: a collision guard, not the name check.
+        // `Some(value)` only on a SHA-256 collision: a collision guard, not the name check.
         Ok(self
             .filed_pair(data, record)
             .await?
@@ -860,8 +860,8 @@ where V: Serialize + DeserializeOwned + Send + Sync
             .collect())
     }
 
-    /// The file name of `key`'s record, the hex SHA-1 digest of the key, under which a scan
-    /// reports that record when it cannot read or decode it.
+    /// The file name of `key`'s record, the lowercase hex SHA-256 digest of the key, under which
+    /// a scan reports that record when it cannot read or decode it.
     fn record_name(&self, key: &str) -> String {
         file_name_for(key)
     }
@@ -906,7 +906,8 @@ where V: Serialize + DeserializeOwned + Send + Sync
 const RECORD_NAME_HEX_LEN: usize = 64;
 
 /// Whether `name` is a record name: 64 lower-case hex characters, the image of `file_name_for`
-/// (pure). A presence marker's name is not one.
+/// (pure). Non-record entries (including `.lock`, presence markers, and pre-cutover 40-character
+/// SHA-1 files) are excluded and ignored by directory scans (#928, #1400).
 fn is_record_name(name: &str) -> bool {
     let lower_hex = |byte: &u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte);
     name.len() == RECORD_NAME_HEX_LEN && name.as_bytes().iter().all(lower_hex)

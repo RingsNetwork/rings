@@ -869,7 +869,8 @@ impl WebrtcConnection {
 /// `webrtc-rs` (`dtls 0.17`) calls `CryptoProvider::get_default_or_install_from_crate_features`
 /// inside `DTLSConn::new`; when Cargo unifies `dtls`'s `rustls/ring` feature with workspace
 /// `rustls/aws-lc-rs`, `rustls` requires an explicit process-wide default provider before the
-/// first DTLS handshake starts.
+/// first DTLS handshake starts. Kept local to `rings-transport` so `rings-runtime` stays free of
+/// native TLS / C build dependencies.
 fn ensure_default_rustls_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

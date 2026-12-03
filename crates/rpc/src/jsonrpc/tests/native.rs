@@ -342,5 +342,14 @@ async fn tls13_rpc_handshake_negotiates_x25519_mlkem768() -> TestResult {
 
     let negotiated = server.await??;
     assert_eq!(negotiated, Some(rustls::NamedGroup::X25519MLKEM768));
+    assert!(super::super::default_tls_provider_prefers_pq());
     Ok(())
+}
+
+/// Law: `ensure_default_tls_provider` is idempotent and installs `X25519MLKEM768` first.
+#[test]
+fn default_tls_provider_prefers_x25519_mlkem768() {
+    super::super::ensure_default_tls_provider();
+    super::super::ensure_default_tls_provider();
+    assert!(super::super::default_tls_provider_prefers_pq());
 }

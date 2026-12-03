@@ -8,7 +8,9 @@ mod transport;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "std"))]
+pub use transport::default_tls_provider_prefers_pq;
+#[cfg(all(not(target_family = "wasm"), feature = "std"))]
 pub use transport::ensure_default_tls_provider;
 
 use crate::method::Method;

@@ -46,11 +46,23 @@ fn is_literal_loopback(url: &Url) -> bool {
 /// Post: `rustls::crypto::CryptoProvider::get_default().is_some()`, preserving any provider
 /// already installed by the host application and otherwise installing `aws-lc-rs` (offering
 /// hybrid post-quantum `X25519MLKEM768` as the preferred TLS 1.3 key-exchange group).
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "std"))]
 pub fn ensure_default_tls_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
+}
+
+/// Whether the active process-default `rustls` [`rustls::crypto::CryptoProvider`] offers hybrid
+/// post-quantum `X25519MLKEM768` as its preferred TLS 1.3 key-exchange group.
+///
+/// Returns `false` if no process-default provider is installed or if an embedding host installed
+/// a classical-only provider (such as `ring`) before [`ensure_default_tls_provider`] ran.
+#[cfg(all(not(target_family = "wasm"), feature = "std"))]
+pub fn default_tls_provider_prefers_pq() -> bool {
+    rustls::crypto::CryptoProvider::get_default()
+        .and_then(|provider| provider.kx_groups.first())
+        .is_some_and(|group| group.name() == rustls::NamedGroup::X25519MLKEM768)
 }
 
 /// Preserve caller transport configuration except ambient proxies and redirects, which could
@@ -61,6 +73,7 @@ pub(super) fn build_client(
     builder: ClientBuilder,
     proxy: Option<reqwest::Proxy>,
 ) -> Result<Client> {
+    #[cfg(feature = "std")]
     ensure_default_tls_provider();
     let builder = builder
         .no_proxy()

@@ -593,3 +593,30 @@ fn test_file_name_for_uses_sha256_and_rejects_sha1_lengths() {
         "uppercase hex must not be accepted as a canonical record name"
     );
 }
+
+/// Law: an authoritative store ignores pre-cutover 40-char SHA-1 files and `<40-hex>.p` presence
+/// markers without reporting false missing or undecodable records (#928, #1400).
+#[tokio::test]
+async fn test_authoritative_open_ignores_legacy_sha1_records_and_markers() {
+    let root = temp_root("legacy-sha1-ignored");
+    std::fs::create_dir_all(&root).expect("create root directory");
+    let legacy_sha1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+    let orphan_sha1_marker = "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d.p";
+    std::fs::write(root.join(legacy_sha1), b"legacy-sha1-bytes").expect("write legacy SHA-1 file");
+    std::fs::write(root.join(orphan_sha1_marker), b"").expect("write legacy SHA-1 marker");
+
+    let storage =
+        FileStorage::new_with_cap_path_and_authority(4096, &root, RecordAuthority::Authoritative)
+            .await
+            .expect("authoritative store opens cleanly despite legacy SHA-1 entries");
+    let scanned = <FileStorage as KvStorageScan<String>>::scan(&storage)
+        .await
+        .expect("scan succeeds");
+    assert!(scanned.is_empty());
+    assert_eq!(
+        <FileStorage as KvStorageInterface<String>>::count(&storage)
+            .await
+            .expect("count succeeds"),
+        0
+    );
+}
