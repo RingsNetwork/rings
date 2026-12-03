@@ -21,13 +21,14 @@ workspace = true
 default = ["tokio/rt", "tokio/time", "tokio-util", "rings-runtime/tokio"]
 dummy = ["rand", "lazy_static", "tokio/rt", "tokio/sync", "tokio/time", "rings-runtime/tokio"]
 turn-tcp-io = ["tokio/io-util", "tokio/time"]
-native-webrtc = ["turn-tcp-io", "webrtc", "tokio-util", "tokio/io-util", "tokio/macros", "tokio/net", "tokio/rt", "tokio/sync", "tokio/time", "dep:tokio-rustls", "dep:webpki-roots", "rings-runtime/tokio"]
+native-webrtc = ["turn-tcp-io", "webrtc", "tokio-util", "tokio/io-util", "tokio/macros", "tokio/net", "tokio/rt", "tokio/sync", "tokio/time", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "rings-runtime/tokio"]
 web-sys-webrtc = ["dep:futures-util", "dep:futures-channel", "wasm-bindgen", "js-sys", "web-sys", "wasm-bindgen-futures", "rings-runtime/browser"]
 
 [dependencies]
 # Dependencies for native-webrtc feature
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"], optional = true }
 tokio = { version = "1.32.0", optional = true }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"], optional = true }
 tokio-util = { version = "0.7.8", optional = true }
 webpki-roots = { version = "1.0", optional = true }
 webrtc = { workspace = true, optional = true }

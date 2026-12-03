@@ -38,7 +38,7 @@ fn tls_fixture_for(domain: &str) -> TestResult<(TlsAcceptor, reqwest::Certificat
     let root = reqwest::Certificate::from_der(certificate.cert.der())?;
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der());
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
@@ -309,5 +309,38 @@ async fn proxied_client_rejects_loopback_http_credentials() -> TestResult {
         client.with_bearer_token(TOKEN),
         Err(RpcError::InsecureAuthenticatedEndpoint)
     ));
+    Ok(())
+}
+
+/// Law: native TLS 1.3 RPC connections negotiate hybrid post-quantum `X25519MLKEM768` by default.
+#[tokio::test]
+async fn tls13_rpc_handshake_negotiates_x25519_mlkem768() -> TestResult {
+    let (acceptor, root) = tls_fixture()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(5), async move {
+            let (tcp, _) = listener.accept().await?;
+            let tls = acceptor.accept(tcp).await?;
+            let negotiated = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name());
+            let _ = exchange(tls, success_reply()).await?;
+            Ok::<_, std::io::Error>(negotiated)
+        })
+        .await?
+    });
+
+    let builder = reqwest::Client::builder()
+        .add_root_certificate(root)
+        .resolve("localhost", addr);
+    let endpoint = format!("https://localhost:{}", addr.port());
+    let client = Client::with_http_client_builder(&endpoint, builder)?.with_bearer_token(TOKEN)?;
+    assert_eq!(client.node_did(&NodeDidRequest {}).await?.did, "fixture");
+
+    let negotiated = server.await??;
+    assert_eq!(negotiated, Some(rustls::NamedGroup::X25519MLKEM768));
     Ok(())
 }

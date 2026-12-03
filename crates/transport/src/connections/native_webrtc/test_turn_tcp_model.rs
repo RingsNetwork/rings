@@ -395,3 +395,15 @@ fn test_each_turn_tcp_bridge_mutant_is_refuted() {
         );
     }
 }
+
+#[cfg(feature = "native-webrtc")]
+#[test]
+fn test_turns_aws_lc_rs_provider_prefers_x25519_mlkem768() {
+    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    let first_group = provider.kx_groups.first().map(|group| group.name());
+    assert_eq!(
+        first_group,
+        Some(tokio_rustls::rustls::NamedGroup::X25519MLKEM768),
+        "TURNS TLS provider must offer hybrid post-quantum X25519MLKEM768 first"
+    );
+}

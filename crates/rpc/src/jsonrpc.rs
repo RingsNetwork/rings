@@ -8,6 +8,8 @@ mod transport;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+#[cfg(not(target_family = "wasm"))]
+pub use transport::ensure_default_tls_provider;
 
 use crate::method::Method;
 use crate::prelude::reqwest::Client as HttpClient;

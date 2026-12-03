@@ -90,6 +90,7 @@ pub(super) async fn native_fetch_with_timeout(
 ) -> Result<OnionHttpsResponse> {
     let method = reqwest::Method::from_bytes(normalize_method(&request.method).as_bytes())
         .map_err(|error| Error::HttpRequestError(format!("invalid HTTPS proxy method: {error}")))?;
+    rings_rpc::jsonrpc::ensure_default_tls_provider();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout);

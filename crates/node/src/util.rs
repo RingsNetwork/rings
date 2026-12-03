@@ -117,6 +117,7 @@ pub mod loader {
                 anyhow::bail!("resource URL resolved to a non-public IP address");
             }
 
+            rings_rpc::jsonrpc::ensure_default_tls_provider();
             let mut builder = reqwest::Client::builder()
                 .timeout(RESOURCE_FETCH_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())

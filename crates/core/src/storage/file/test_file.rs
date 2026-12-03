@@ -573,3 +573,23 @@ async fn test_a_durable_cache_retires_a_torn_record() {
         "a durable cache keeps no markers"
     );
 }
+
+/// Law: record file names are 64-character lowercase SHA-256 hex digests; legacy 40-character
+/// SHA-1 digests and non-hex strings are not recognized as record file names (#1400).
+#[test]
+fn test_file_name_for_uses_sha256_and_rejects_sha1_lengths() {
+    let empty_digest = file_name_for("");
+    assert_eq!(
+        empty_digest,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert!(super::is_record_name(&empty_digest));
+    assert!(
+        !super::is_record_name("da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+        "40-char SHA-1 hex digest must not be accepted as a record name"
+    );
+    assert!(
+        !super::is_record_name(&empty_digest.to_ascii_uppercase()),
+        "uppercase hex must not be accepted as a canonical record name"
+    );
+}

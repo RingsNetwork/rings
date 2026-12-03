@@ -91,8 +91,8 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use sha1::Digest;
-use sha1::Sha1;
+use sha2::Digest;
+use sha2::Sha256;
 
 mod batch;
 mod lock;
@@ -744,9 +744,9 @@ fn sync_directory_io(_root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The file name of `key`'s record: the hex SHA-1 digest of the key.
+/// The file name of `key`'s record: the lowercase hex SHA-256 digest of the key.
 fn file_name_for(key: &str) -> String {
-    let mut hasher = Sha1::new();
+    let mut hasher = Sha256::new();
     hasher.update(key.as_bytes());
     hex::encode(hasher.finalize())
 }
@@ -902,11 +902,14 @@ where V: Serialize + DeserializeOwned + Send + Sync
     }
 }
 
-/// Whether `name` is a record name: 40 lower-case hex characters, the image of `file_name_for`
+/// Length in lowercase ASCII hex characters of a SHA-256 record file name.
+const RECORD_NAME_HEX_LEN: usize = 64;
+
+/// Whether `name` is a record name: 64 lower-case hex characters, the image of `file_name_for`
 /// (pure). A presence marker's name is not one.
 fn is_record_name(name: &str) -> bool {
     let lower_hex = |byte: &u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte);
-    name.len() == 40 && name.as_bytes().iter().all(lower_hex)
+    name.len() == RECORD_NAME_HEX_LEN && name.as_bytes().iter().all(lower_hex)
 }
 
 /// The record name of a directory entry, or `None` for any other entry.

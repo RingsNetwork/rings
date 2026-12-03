@@ -206,6 +206,7 @@ impl HttpNodeClient {
             None => None,
         };
 
+        rings_rpc::jsonrpc::ensure_default_tls_provider();
         let rpc_builder = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
         let rpc = RpcClient::with_http_client_builder(&trimmed_url, rpc_builder)?;
         let rpc = match bearer_token {
@@ -1437,6 +1438,7 @@ mod tests {
             format!("http://{addr}/status")
         }
 
+        rings_rpc::jsonrpc::ensure_default_tls_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .build()
