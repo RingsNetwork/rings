@@ -1,3 +1,5 @@
+#![deny(missing_docs)]
+
 //! Thin effect shell for Rateless IBLT (`RIBLT`) anti-entropy on [`PeerRing`] (#777, #1381).
 //!
 //! All pure protocol transitions, set canonicalization, cursor paging, and republication planning
@@ -24,6 +26,7 @@ use crate::dht::storage::StorageTargetSnapshot;
 use crate::dht::Did;
 use crate::dht::PeerRingAction;
 use crate::dht::StorageKey;
+use crate::dht::StorageSyncDestination;
 use crate::error::Error;
 use crate::error::Result;
 use crate::fair_admission::Principal;
@@ -36,11 +39,12 @@ use crate::message::MAX_RECONCILE_WANTED_KEYS;
 
 /// Return whether `err` from a local self-placement join should skip only that slot rather than
 /// aborting the entire storage republication pass.
-const fn is_skippable_local_republish_error(err: &Error) -> bool {
+pub(crate) const fn is_skippable_local_republish_error(err: &Error) -> bool {
     matches!(
         err,
         Error::InvalidMessage(_)
             | Error::EntryDidNotEqual
+            | Error::EntryElementsExceedMax { .. }
             | Error::EntryTombstonesExceedMax { .. }
             | Error::RemovalCapacityExhausted { .. }
             | Error::DataEntryWriteUnauthorized
@@ -56,6 +60,8 @@ struct InboundReconcileContext<'a> {
     redundancy: u16,
     /// Whether `sender` currently holds a live direct transport connection with this node.
     peer_connected: bool,
+    /// Whether `(sender, scope)` occupies the pinned topology tier in `ReconcileSessions`.
+    pinned: bool,
     /// Captured topology snapshot when `scope == ReconcileScope::AffineStorage`.
     snapshot: Option<&'a StorageTargetSnapshot>,
     /// Current logical epoch timestamp (ms).
@@ -63,7 +69,7 @@ struct InboundReconcileContext<'a> {
 }
 
 impl PeerRing {
-    /// Drop all active RIBLT reconciliation sessions for `peer`.
+    /// Drop all active RIBLT reconciliation sessions and dominance witnesses for `peer`.
     pub(super) fn clear_reconcile_sessions_for_peer(&self, peer: Did) -> Result<()> {
         self.reconcile_sessions
             .lock()
@@ -72,10 +78,99 @@ impl PeerRing {
         Ok(())
     }
 
+    /// Record that `local_digest` absorbed `remote_digest` from `peer` at `key` via `Entry::join`
+    /// so subsequent sketches from `peer` offering the same stale `remote_digest` settle silently.
+    pub(crate) fn record_dominated_reconcile_digest(
+        &self,
+        peer: Did,
+        key: Did,
+        remote_digest: [u8; 32],
+        local_digest: [u8; 32],
+    ) -> Result<()> {
+        if peer == self.did || remote_digest == local_digest {
+            return Ok(());
+        }
+        self.reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .record_dominated_digest(peer, key, remote_digest, local_digest);
+        Ok(())
+    }
+
+    /// Return whether `(peer, key, remote_digest)` was already proven dominated by `local_digest`.
+    fn is_dominated_reconcile_digest(
+        &self,
+        peer: Did,
+        key: Did,
+        remote_digest: [u8; 32],
+        local_digest: [u8; 32],
+    ) -> Result<bool> {
+        Ok(self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .is_dominated_digest(peer, key, remote_digest, local_digest))
+    }
+
+    /// Build a one-shot additive-repair action pushing `joined` back to connected `peer`'s
+    /// placements when `joined` strictly dominates the copy `peer` just delivered (#1381, R2-02).
+    pub(crate) fn reverse_repair_action_for_peer(
+        &self,
+        peer: Did,
+        joined: &Entry,
+        redundancy: u16,
+    ) -> Result<PeerRingAction> {
+        if peer == self.did || !joined.is_syncable_data_carrier() {
+            return Ok(PeerRingAction::None);
+        }
+        match joined.kind {
+            EntryKind::RelayMessage => {
+                let (prev, next) = self.relay_chain_neighbours()?;
+                if prev != Some(peer) && next != Some(peer) {
+                    return Ok(PeerRingAction::None);
+                }
+                Ok(PeerRingAction::sync_entries_for_repair(
+                    StorageSyncDestination::PhysicalOwner(peer),
+                    vec![PlacedEntry::new(joined.did, joined.clone())],
+                ))
+            }
+            EntryKind::Data => {
+                if redundancy <= 1 {
+                    return Ok(PeerRingAction::None);
+                }
+                let snapshot = self.storage_target_snapshot()?;
+                let augmented;
+                let effective = if !snapshot.knows_vnode_owner(peer) {
+                    augmented = snapshot.with_vnode_peer(peer);
+                    &augmented
+                } else {
+                    &snapshot
+                };
+                let peer_target =
+                    StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(peer));
+                let mut copies = Vec::new();
+                for placement_key in joined.did.rotate_affine(redundancy)? {
+                    if effective.target_for(placement_key) == peer_target {
+                        copies.push(PlacedEntry::new(placement_key, joined.clone()));
+                    }
+                }
+                if copies.is_empty() {
+                    Ok(PeerRingAction::None)
+                } else {
+                    Ok(PeerRingAction::sync_entries_for_repair(
+                        StorageSyncDestination::PhysicalOwner(peer),
+                        copies,
+                    ))
+                }
+            }
+        }
+    }
+
     /// Apply a pure [`SessionEffect`] to [`Self::reconcile_sessions`].
     fn commit_session_effect(
         &self,
         key: (Did, ReconcileScope),
+        pinned: bool,
         effect: SessionEffect,
     ) -> Result<()> {
         if matches!(effect, SessionEffect::Unchanged) {
@@ -84,34 +179,76 @@ impl PeerRing {
         self.reconcile_sessions
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .apply(key, effect);
+            .apply(key, pinned, effect);
         Ok(())
     }
 
-    /// Return whether `peer` is an authorized partner for `scope`.
+    /// Classify whether `sender` may initiate or continue an inbound [`EntryReconcileSketch`],
+    /// returning `Some(pinned)` when admitted and `None` when rejected.
     ///
-    /// For `AffineStorage`, Chord topology references are directed: `A` may reference connected
-    /// peer `B` (suppressing `EntrySync::Push` in favor of a sketch) before `B`'s routing table
-    /// includes `A`. Admitting `peer_connected || knows_vnode_owner(peer)` preserves asymmetric
-    /// push-parity while still rejecting unreferenced non-neighbor Sybils in `O(1)`.
-    fn permits_reconcile_peer(
+    /// Security & Topology Law (R2-01, R2-03):
+    /// - `RelayChain`: admits only direct chain neighbors (`prev` or `next`, `pinned = true`).
+    /// - `AffineStorage`: admits direct 1-hop referenced topology peers (`pinned = true`) and
+    ///   live direct connections (`peer_connected`, `pinned = is_referenced_peer`) for asymmetric
+    ///   directed-edge push parity, while rejecting unconnected 2-hop `bridged` hints so forged
+    ///   2-hop identities can never allocate or evict sessions.
+    fn classify_sketch_peer(
         &self,
-        peer: Did,
+        sender: Did,
+        scope: ReconcileScope,
+        redundancy: u16,
+        peer_connected: bool,
+        snapshot: Option<&StorageTargetSnapshot>,
+    ) -> Result<Option<bool>> {
+        if sender == self.did {
+            return Ok(None);
+        }
+        match scope {
+            ReconcileScope::RelayChain => {
+                let (prev, next) = self.relay_chain_neighbours()?;
+                Ok((prev == Some(sender) || next == Some(sender)).then_some(true))
+            }
+            ReconcileScope::AffineStorage => {
+                let Some(snap) = snapshot.filter(|_| redundancy > 1) else {
+                    return Ok(None);
+                };
+                let referenced = snap.is_referenced_peer(sender);
+                Ok((referenced || peer_connected).then_some(referenced))
+            }
+        }
+    }
+
+    /// Return whether `requester` is authorized to pull entries or request continuation sketches
+    /// via [`EntryReconcileRequest`].
+    ///
+    /// Security Law (R2-01):
+    /// Unlike [`Self::classify_sketch_peer`], this node only initiates `AffineStorage` sketches to
+    /// peers already registered in its own virtual-node ring (`snap.knows_vnode_owner(requester)`).
+    /// Requiring `snap.knows_vnode_owner(requester) && (peer_connected || snap.is_referenced_peer(requester))`
+    /// prevents unreferenced connected peers from enumerating keys or synthesizing virtual-node
+    /// ownership via unsolicited `FallbackItems` requests, and blocks unconnected 2-hop `bridged`
+    /// peers from triggering multi-hop relay amplification.
+    fn permits_reconcile_request_peer(
+        &self,
+        requester: Did,
         scope: ReconcileScope,
         redundancy: u16,
         peer_connected: bool,
         snapshot: Option<&StorageTargetSnapshot>,
     ) -> Result<bool> {
-        if peer == self.did {
+        if requester == self.did {
             return Ok(false);
         }
         match scope {
             ReconcileScope::RelayChain => {
                 let (prev, next) = self.relay_chain_neighbours()?;
-                Ok(prev == Some(peer) || next == Some(peer))
+                Ok(prev == Some(requester) || next == Some(requester))
             }
             ReconcileScope::AffineStorage => Ok(redundancy > 1
-                && (peer_connected || snapshot.is_some_and(|s| s.knows_vnode_owner(peer)))),
+                && snapshot.is_some_and(|s| {
+                    s.knows_vnode_owner(requester)
+                        && (peer_connected || s.is_referenced_peer(requester))
+                })),
         }
     }
 
@@ -125,7 +262,7 @@ impl PeerRing {
             .collect())
     }
 
-    /// Read all live `Data` entries both by placement key and coalesced by `(kind, did)`.
+    /// Read all live, sync-admissible `Data` entries both by placement key and coalesced by `(kind, did)`.
     async fn live_data_by_placement_and_coalesced(
         &self,
         now_ms: u128,
@@ -135,7 +272,9 @@ impl PeerRing {
             .live_storage_entries_of_kind(EntryKind::Data, now_ms)
             .await?
         {
-            by_placement.insert(key.placement(), entry);
+            if entry.is_syncable_data_carrier() {
+                by_placement.insert(key.placement(), entry);
+            }
         }
         let coalesced = coalesce_by_key(
             by_placement.values().cloned(),
@@ -299,12 +438,21 @@ impl PeerRing {
             let should_pull = match held {
                 None => true,
                 Some(entry) => {
-                    // Only pull when `candidate` updates the same carrier `entry.did`. If the
-                    // local slot is already occupied by a distinct coset-colliding `Entry::did`,
-                    // `Entry::join` would refuse it with `EntryDidNotEqual`, so skipping here
-                    // prevents doomed pull loops while keeping same-carrier CRDT updates intact.
-                    entry.did == candidate.entry_did
-                        && ReconcileItem::of_entry(candidate.key, &entry)? != *candidate
+                    // Skip slots occupied by a distinct coset-colliding `Entry::did`, slots gated
+                    // by unmigrated pre-cutover removals, or stale remote digests already proven
+                    // dominated by the current local copy (`local_entry >= remote_entry`, R2-02).
+                    if entry.did != candidate.entry_did || entry.has_unproven_data_removals() {
+                        false
+                    } else {
+                        let local_item = ReconcileItem::of_entry(candidate.key, &entry)?;
+                        local_item != *candidate
+                            && !self.is_dominated_reconcile_digest(
+                                ctx.sender,
+                                candidate.key,
+                                candidate.digest,
+                                local_item.digest,
+                            )?
+                    }
                 }
             };
             if should_pull {
@@ -321,7 +469,7 @@ impl PeerRing {
         sketch: &EntryReconcileSketch,
         plan: ReconcileRoundPlan,
     ) -> Result<Option<EntryReconcileRequest>> {
-        self.commit_session_effect((ctx.sender, sketch.scope), plan.session)?;
+        self.commit_session_effect((ctx.sender, sketch.scope), ctx.pinned, plan.session)?;
         let wanted_keys = if plan.candidates.is_empty() {
             WantedKeys::try_from_vec(Vec::new())?
         } else {
@@ -362,37 +510,42 @@ impl PeerRing {
         let snapshot = matches!(sketch.scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
             .transpose()?;
-        if !self.permits_reconcile_peer(
+        let Some(pinned) = self.classify_sketch_peer(
             sender,
             sketch.scope,
             redundancy,
             peer_connected,
             snapshot.as_ref(),
-        )? {
+        )?
+        else {
             return Ok(None);
-        }
+        };
         let session_key = (sender, sketch.scope);
         let ctx = InboundReconcileContext {
             sender,
             redundancy,
             peer_connected,
+            pinned,
             snapshot: snapshot.as_ref(),
             now_ms,
         };
 
         // 1. Pure precheck against session state before performing any storage reads.
-        let precheck = {
+        let (precheck, resume_after) = {
             let sessions = self
                 .reconcile_sessions
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?;
-            reconcile_model::precheck_sketch(&sessions, &session_key, sketch, now_ms)?
+            (
+                reconcile_model::precheck_sketch(&sessions, &session_key, sketch, now_ms)?,
+                sessions.fallback_cursor(&session_key),
+            )
         };
 
         // 2. Read storage (only when `NeedsLocalItems`) and evaluate pure round transition.
         let plan = match precheck {
             SketchPrecheck::Settled { session, reply } => {
-                self.commit_session_effect(session_key, session)?;
+                self.commit_session_effect(session_key, pinned, session)?;
                 return Ok(reply);
             }
             SketchPrecheck::ResumeCachedSymbols {
@@ -405,23 +558,33 @@ impl PeerRing {
                         start_index,
                         symbols,
                         sketch.fingerprint,
+                        resume_after,
                         now_ms,
                     )
                 }
                 ReconcilePayload::Fallback(_) => return Ok(None),
             },
-            SketchPrecheck::NeedsLocalItems => {
+            SketchPrecheck::NeedsLocalItems {
+                fallback_pages_remaining,
+            } => {
                 let local_items = self.read_local_reconcile_items(ctx, sketch.scope).await?;
                 match &sketch.payload {
                     ReconcilePayload::Fallback(page) => {
+                        let pages_remaining = fallback_pages_remaining.unwrap_or(0);
                         match reconcile_model::evaluate_fallback_page(
                             local_items,
                             sketch.fingerprint,
                             page,
+                            pages_remaining,
+                            now_ms,
                         ) {
                             Some(plan) => plan,
                             None => {
-                                self.commit_session_effect(session_key, SessionEffect::Remove)?;
+                                self.commit_session_effect(
+                                    session_key,
+                                    pinned,
+                                    SessionEffect::Remove,
+                                )?;
                                 return Ok(None);
                             }
                         }
@@ -432,7 +595,7 @@ impl PeerRing {
                     } => {
                         let decoder = Box::new(RibltDecoder::from_local_items(local_items));
                         if decoder.local_fingerprint() == sketch.fingerprint {
-                            self.commit_session_effect(session_key, SessionEffect::Remove)?;
+                            self.commit_session_effect(session_key, pinned, SessionEffect::Remove)?;
                             return Ok(None);
                         }
                         reconcile_model::evaluate_symbol_round(
@@ -440,6 +603,7 @@ impl PeerRing {
                             *start_index,
                             symbols,
                             sketch.fingerprint,
+                            resume_after,
                             now_ms,
                         )
                     }
@@ -477,7 +641,7 @@ impl PeerRing {
         let snapshot = matches!(request.scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
             .transpose()?;
-        if !self.permits_reconcile_peer(
+        if !self.permits_reconcile_request_peer(
             requester,
             request.scope,
             redundancy,
@@ -518,16 +682,9 @@ impl PeerRing {
             }
             ReconcileScope::AffineStorage => match snapshot.as_ref() {
                 Some(snap) if !request.wanted_keys.is_empty() || need_items => {
-                    let augmented;
-                    let effective = if peer_connected && !snap.knows_vnode_owner(requester) {
-                        augmented = snap.with_vnode_peer(requester);
-                        &augmented
-                    } else {
-                        snap
-                    };
                     let (_, coalesced) = self.live_data_by_placement_and_coalesced(now_ms).await?;
                     reconcile_model::compute_affine_answer(
-                        effective,
+                        snap,
                         &coalesced,
                         requester,
                         redundancy,

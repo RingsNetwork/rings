@@ -56,6 +56,25 @@ impl Processor {
             .map_err(Error::SendMessage)
     }
 
+    /// Send a typed [`ProtocolId`] application payload to `destination` over the P2P overlay,
+    /// signing the transaction with a caller-pinned `delegatee` session key.
+    async fn send_app_with_delegatee(
+        &self,
+        destination: Did,
+        proto: ProtocolId,
+        payload: Bytes,
+        delegatee: &rings_core::delegation::DelegateeKey,
+    ) -> Result<uuid::Uuid> {
+        self.swarm
+            .send_message_with_delegatee(
+                ApplicationData::App(AppMessage::new(proto, payload)),
+                destination,
+                delegatee,
+            )
+            .await
+            .map_err(Error::SendMessage)
+    }
+
     /// Send a typed [`ProtocolId`] application payload directly to an already connected peer.
     pub async fn send_direct_app(
         &self,
@@ -144,11 +163,13 @@ impl Processor {
     }
 
     /// Send an E2E handshake request advertising this node's active session public key to
-    /// `destination`.
+    /// `destination`, pinning the same session key for both the request body and transaction proof.
     pub async fn send_e2e_handshake(&self, destination: Did) -> Result<uuid::Uuid> {
-        let public_key = self.delegatee_key().delegatee_public_key();
+        let delegatee = self.delegatee_key();
+        let public_key = delegatee.delegatee_public_key();
         let payload = E2ePacket::HandshakeRequest(E2eHandshakeRequest::new(public_key)).encode()?;
-        self.send_app(destination, ProtocolId::E2E, payload).await
+        self.send_app_with_delegatee(destination, ProtocolId::E2E, payload, &delegatee)
+            .await
     }
 
     /// Send an ECIES-encrypted E2E message to `destination` under `recipient_public_key` (the
@@ -170,7 +191,9 @@ impl Processor {
         .await
     }
 
-    /// Send an ECIES-encrypted E2E stream with an explicit plaintext frame size.
+    /// Send an ECIES-encrypted E2E stream with an explicit plaintext frame size, pinning one
+    /// snapped `DelegateeKey` across every emitted frame so concurrent session renewal never
+    /// desynchronizes `frame.sender_public_key` from `origin_delegatee`.
     ///
     /// Returns the stream id shared by all emitted E2E stream frames.
     pub async fn send_e2e_message_with_frame_len(
@@ -181,7 +204,8 @@ impl Processor {
         max_plaintext_frame_len: usize,
     ) -> Result<uuid::Uuid> {
         e2e::ensure_valid_public_key(recipient_public_key)?;
-        let sender_public_key = self.delegatee_key().delegatee_public_key();
+        let delegatee = self.delegatee_key();
+        let sender_public_key = delegatee.delegatee_public_key();
         let stream_id = self.rng().next_uuid();
         let frames = e2e::encrypt_stream_frames_with_rng(
             msg,
@@ -195,7 +219,8 @@ impl Processor {
 
         for frame in frames {
             let payload = E2ePacket::StreamFrame(frame).encode()?;
-            self.send_app(destination, ProtocolId::E2E, payload).await?;
+            self.send_app_with_delegatee(destination, ProtocolId::E2E, payload, &delegatee)
+                .await?;
         }
 
         Ok(stream_id)

@@ -32,6 +32,7 @@ use std::collections::VecDeque;
 use std::ops::Add;
 use std::ops::Neg;
 use std::ops::Sub;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::Deserializer;
@@ -65,14 +66,15 @@ const MAP_DOMAIN_PREFIX: &[u8] = b"rings-riblt-map-v1\0";
 /// 256-bit `xoshiro256++` PRNG step (Blackman & Vigna), ensuring $2^{128}$ birthday resistance
 /// against adversarial stopping-set collisions.
 const fn next_xoshiro256pp(s: &mut [u64; 4]) -> u64 {
-    let result = s[0].wrapping_add(s[3]).rotate_left(23).wrapping_add(s[0]);
-    let t = s[1] << 17;
-    s[2] ^= s[0];
-    s[3] ^= s[1];
-    s[1] ^= s[2];
-    s[0] ^= s[3];
-    s[2] ^= t;
-    s[3] = s[3].rotate_left(45);
+    let [s0, s1, s2, s3] = s;
+    let result = s0.wrapping_add(*s3).rotate_left(23).wrapping_add(*s0);
+    let t = *s1 << 17;
+    *s2 ^= *s0;
+    *s3 ^= *s1;
+    *s1 ^= *s2;
+    *s0 ^= *s3;
+    *s2 ^= t;
+    *s3 = s3.rotate_left(45);
     result
 }
 
@@ -120,8 +122,33 @@ impl ReconcileItem {
     }
 
     /// Construct the canonical reconciliation item of `entry` stored at `key`.
+    ///
+    /// Law (Factored / Whole Carrier Quotient): when `entry.data` is empty (only remove-side
+    /// registers or tombstones remain after element expiration), `expires_at_ms` is normalized to
+    /// `Some(0)` so `CarrierStore::Factored` (`RemovalRecord::as_entry`) and `CarrierStore::Whole`
+    /// (`Entry::without_elements`) hash to the exact same [`ReconcileItem`].
     pub fn of_entry(key: Did, entry: &Entry) -> Result<Self> {
-        let wire = rings_codec::serialize(entry).map_err(Error::CodecSerialize)?;
+        #[derive(Serialize)]
+        struct CanonicalEntryView<'a> {
+            did: Did,
+            data: &'a [bytes::Bytes],
+            kind: crate::dht::entry::EntryKind,
+            crdt: &'a crate::dht::entry::EntryCrdt,
+            expires_at_ms: Option<u128>,
+        }
+        let canonical_expires = if entry.data.is_empty() {
+            Some(0)
+        } else {
+            entry.expires_at_ms
+        };
+        let wire = rings_codec::serialize(&CanonicalEntryView {
+            did: entry.did,
+            data: &entry.data,
+            kind: entry.kind,
+            crdt: &entry.crdt,
+            expires_at_ms: canonical_expires,
+        })
+        .map_err(Error::CodecSerialize)?;
         Ok(Self {
             key,
             entry_did: entry.did,
@@ -800,14 +827,14 @@ impl PeelState {
 /// Incremental rateless peeling decoder recovering `remote \ local` and `local \ remote`.
 ///
 /// Precomputes the bounded `MAX_RIBLT_TOTAL_SYMBOLS` (`256`) local coded symbols on construction
-/// and verifies completion against the collision-resistant Keccak-256 [`SetFingerprint`] of the
-/// reconstructed remote set.
+/// and shares the immutable local basis behind [`Arc`] so multi-round session clones copy only
+/// the small active `PeelState`.
 #[derive(Clone, Debug)]
 pub struct RibltDecoder {
     /// Immutable canonical local item set used to validate peels and reconstruct remote commitments.
-    local_items: BTreeSet<ReconcileItem>,
+    local_items: Arc<BTreeSet<ReconcileItem>>,
     /// Immutable precomputed local coded symbols `[0 .. MAX_RIBLT_TOTAL_SYMBOLS)`.
-    local_symbols: Vec<CodedSymbol>,
+    local_symbols: Arc<[CodedSymbol]>,
     /// Immutable collision-resistant 256-bit commitment of `local_items`.
     local_fingerprint: SetFingerprint,
     /// Transactional peel state committed only after a window step succeeds.
@@ -820,13 +847,13 @@ impl RibltDecoder {
         let distinct: BTreeSet<ReconcileItem> = local_items.into_iter().collect();
         let mut local_encoder = RibltEncoder::from_distinct(&distinct);
         let local_fingerprint = local_encoder.fingerprint();
-        let local_symbols = if local_encoder.is_empty() {
-            Vec::new()
+        let local_symbols: Arc<[CodedSymbol]> = if local_encoder.is_empty() {
+            Arc::from([])
         } else {
-            local_encoder.produce_window(0, MAX_RIBLT_TOTAL_SYMBOLS)
+            Arc::from(local_encoder.produce_window(0, MAX_RIBLT_TOTAL_SYMBOLS))
         };
         Self {
-            local_items: distinct,
+            local_items: Arc::new(distinct),
             local_symbols,
             local_fingerprint,
             state: PeelState::default(),

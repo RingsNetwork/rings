@@ -45,7 +45,9 @@ use super::SendCompletionOutcome;
 use super::SwarmTransport;
 use super::TransferCapacityPermit;
 use crate::chunk::WireReserves;
+use crate::consts::MAX_PAYLOAD_ENVELOPE_OVERHEAD;
 use crate::consts::TRANSPORT_MAX_SIZE;
+use crate::delegation::DelegateeKey;
 use crate::dht::delivery::NextHop;
 use crate::dht::Did;
 use crate::error::Error;
@@ -53,13 +55,14 @@ use crate::error::Result;
 use crate::message::Message;
 use crate::message::MessageCategory;
 use crate::message::MessagePayload;
+use crate::message::MessageSigner;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::transport::AdmittedConnection;
 use crate::utils::sleep;
 
-/// Conservative upper bound in bytes on inline-session `Transaction` + `MessageRelay` wire
-/// overhead around an `AppMessage` body when reserving outbound memory before signing.
-const MAX_ORIGIN_ENVELOPE_WIRE_OVERHEAD: usize = 512;
+/// Exact upper bound on `Message::App` inner framing bytes around `(proto.extra_weight(), payload)`:
+/// `1` (`Message` variant) + `3` (`ProtocolId` tag + varint) + `4` (`payload` varint up to 60 MB).
+const MAX_APP_MESSAGE_INNER_FRAMING_BYTES: usize = 8;
 
 /// One synchronously admitted application send awaiting FIFO durable sequence assignment.
 struct PendingAppOriginate {
@@ -71,6 +74,8 @@ struct PendingAppOriginate {
     hop: NextHop,
     /// Optional reply-via hint snapshot from origination.
     reply_via: Option<Did>,
+    /// Optional caller-pinned session [`DelegateeKey`] binding `origin_delegatee` to payload content.
+    pinned_delegatee: Option<DelegateeKey>,
     /// Admitted connection generation on `hop.peer` verified at admission time.
     admitted: AdmittedConnection,
     /// Pre-reserved per-peer and global outbound capacity permit for `hop.peer`.
@@ -127,19 +132,32 @@ impl SwarmTransport {
         destination: Did,
         direct_hop: Option<Did>,
     ) -> Result<()> {
+        self.try_send_application_with_delegatee(data, destination, direct_hop, None)
+    }
+
+    /// [`Self::try_send_application`] signing with an optional caller-pinned `DelegateeKey` so
+    /// off-gate protocol replies (`"e2e"` `ReplyHandshake`) bind `origin_delegatee` without
+    /// `.await`ing inside `transition_gate` (R2-05).
+    pub(crate) fn try_send_application_with_delegatee(
+        self: &Arc<Self>,
+        data: ApplicationData,
+        destination: Did,
+        direct_hop: Option<Did>,
+        pinned_delegatee: Option<DelegateeKey>,
+    ) -> Result<()> {
         let spawner = rings_runtime::Spawner::current()
             .map_err(|_| Error::OutboundSchedulerRuntimeUnavailable)?;
 
         let app = data.as_app();
-        let body_bytes = 4usize
+        let body_bytes = MAX_APP_MESSAGE_INNER_FRAMING_BYTES
             .saturating_add(app.proto.extra_weight())
             .saturating_add(app.payload.len());
-        if body_bytes > TRANSPORT_MAX_SIZE {
-            return Err(Error::MessageTooLarge(body_bytes));
-        }
         let estimated_wire_bytes = body_bytes
-            .saturating_add(MAX_ORIGIN_ENVELOPE_WIRE_OVERHEAD)
-            .min(TRANSPORT_MAX_SIZE);
+            .saturating_add(MAX_PAYLOAD_ENVELOPE_OVERHEAD)
+            .saturating_add(1);
+        if estimated_wire_bytes > TRANSPORT_MAX_SIZE {
+            return Err(Error::MessageTooLarge(estimated_wire_bytes));
+        }
 
         let (hop, reply_via) = match direct_hop {
             Some(peer) => (
@@ -175,6 +193,7 @@ impl SwarmTransport {
             destination,
             hop,
             reply_via,
+            pinned_delegatee,
             admitted,
             capacity_permit,
         };
@@ -209,6 +228,7 @@ impl SwarmTransport {
             destination,
             hop,
             reply_via,
+            pinned_delegatee,
             admitted,
             capacity_permit,
         } = item;
@@ -223,15 +243,30 @@ impl SwarmTransport {
             )
             .await?
             .start();
-        let signer = self.message_signer();
-        let payload = MessagePayload::new_send_with_sequence(
-            msg,
-            signer.by_ref(),
-            hop,
-            destination,
-            sequence,
-            reply_via,
-        )?;
+        let payload = match pinned_delegatee.as_ref() {
+            Some(delegatee) => {
+                let signer = MessageSigner::new(delegatee, self.network_id);
+                MessagePayload::new_send_with_sequence(
+                    msg,
+                    signer,
+                    hop,
+                    destination,
+                    sequence,
+                    reply_via,
+                )?
+            }
+            None => {
+                let signer = self.message_signer();
+                MessagePayload::new_send_with_sequence(
+                    msg,
+                    signer.by_ref(),
+                    hop,
+                    destination,
+                    sequence,
+                    reply_via,
+                )?
+            }
+        };
 
         let wire_bytes = payload.wire_size()?;
         if wire_bytes > TRANSPORT_MAX_SIZE {
@@ -518,5 +553,47 @@ mod tests {
 
         let expected: Vec<Bytes> = (0..8).map(|i| Bytes::from(format!("msg-{i}"))).collect();
         assert_eq!(received, expected);
+    }
+
+    /// Synchronous envelope-headroom witness (`F-10`): a payload whose raw body fits under
+    /// `TRANSPORT_MAX_SIZE` (`59_999_500 <= 60_000_000`) but whose worst-case framed envelope
+    /// exceeds `TRANSPORT_MAX_SIZE` is rejected synchronously by `try_send_application` with
+    /// `Error::MessageTooLarge`, before enqueueing onto `AppOriginator` or consuming a durable
+    /// transaction sequence, so a subsequent valid send still starts cleanly at sequence `0`.
+    #[tokio::test]
+    async fn try_send_application_rejects_near_ceiling_payload_before_sequence_reservation() {
+        let sender = prepare_node(SecretKey::random()).await;
+        let receiver = prepare_node(SecretKey::random()).await;
+        let inbox = receiver.swarm.application_inbox().expect("receiver inbox");
+        manually_establish_connection(&sender.swarm, &receiver.swarm).await;
+        await_admitted(&sender.swarm, &receiver.swarm).await;
+
+        let near_ceiling = Bytes::from(vec![0x5Au8; super::TRANSPORT_MAX_SIZE - 500]);
+        let rejected = sender.swarm.try_send_app(
+            AppMessage::new(ProtocolId::E2E, near_ceiling),
+            receiver.did(),
+        );
+        assert!(
+            matches!(rejected, Err(Error::MessageTooLarge(_))),
+            "expected synchronous MessageTooLarge, got {rejected:?}"
+        );
+
+        sender
+            .swarm
+            .try_send_app(
+                AppMessage::new(ProtocolId::E2E, Bytes::from_static(b"after-reject")),
+                receiver.did(),
+            )
+            .expect("valid follow-up send succeeds");
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(ApplicationDelivery::Message(msg)) = inbox.next().await {
+                    break msg.data.into_app().payload;
+                }
+            }
+        })
+        .await
+        .expect("follow-up payload delivered");
+        assert_eq!(delivered, Bytes::from_static(b"after-reject"));
     }
 }

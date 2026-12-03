@@ -203,6 +203,7 @@ impl SignedDataMutation {
             )
             && self.witness_dot.is_none()
             && self.claim.version == dot.version
+            && self.leaf_index == dot.index
             && verify_merkle_inclusion(
                 merkle_leaf_element(digest.0),
                 self.leaf_index,
@@ -235,7 +236,8 @@ impl SignedDataMutation {
                     )
             }
             None => {
-                remove_dot.version <= self.claim.version
+                usize::try_from(remove_dot.index).is_ok_and(|idx| idx < ENTRY_DATA_MAX_LEN)
+                    && remove_dot.version <= self.claim.version
                     && verify_merkle_inclusion(
                         merkle_leaf_element(digest.0),
                         self.leaf_index,

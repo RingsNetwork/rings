@@ -807,9 +807,12 @@ impl HandleMsg<EntrySync> for MessageHandler {
                         .await;
                 }
                 let sender = ctx.transaction.origin();
-                let acks = self
+                let (acks, reverse_repairs) = self
                     .transport
-                    .persist_storage_sync_entries(push, sender, context.introducer())
+                    .persist_storage_sync_entries_with_repairs(push, sender, context.introducer())
+                    .await?;
+                self.transport
+                    .send_reverse_reconcile_repairs(sender, &reverse_repairs)
                     .await?;
                 if push.purpose.permits_source_cleanup() {
                     if let Err(e) =

@@ -13,7 +13,7 @@ use tracing_subscriber::Registry;
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 pub use self::browser::init_logging;
 #[cfg(feature = "node")]
-pub use self::node::rings_node_init_logging as init_logging;
+pub use self::node::init_logging;
 use crate::prelude::wasm_export;
 
 /// Logging verbosity accepted by native CLI and browser bindings.
@@ -32,6 +32,20 @@ pub enum LogLevel {
     Error,
     /// Trace-level diagnostic output.
     Trace,
+}
+
+impl LogLevel {
+    /// Convert a raw C ABI discriminant (`0..=4`) into a validated [`LogLevel`].
+    pub const fn from_c_abi(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Debug),
+            1 => Some(Self::Info),
+            2 => Some(Self::Warn),
+            3 => Some(Self::Error),
+            4 => Some(Self::Trace),
+            _ => None,
+        }
+    }
 }
 
 impl From<LogLevel> for Level {
@@ -165,9 +179,8 @@ pub mod node {
         )
     }
 
-    /// Initializes native tracing and panic logging for the requested level.
-    #[no_mangle]
-    pub extern "C" fn rings_node_init_logging(level: LogLevel) {
+    /// Initializes native tracing and panic logging for the requested [`LogLevel`].
+    pub fn init_logging(level: LogLevel) {
         set_panic_hook();
 
         let subscriber = Registry::default();
@@ -197,6 +210,18 @@ pub mod node {
 
         // Ignore errors returned by set_global_default.
         let _ = tracing::subscriber::set_global_default(subscriber);
+    }
+
+    /// C FFI entrypoint initializing native tracing for a raw C `enum LogLevel` discriminant
+    /// (`0..=4`), rejecting out-of-range values without undefined behavior and catching panics.
+    #[no_mangle]
+    pub extern "C" fn rings_node_init_logging(level: u32) {
+        let _ = std::panic::catch_unwind(|| match LogLevel::from_c_abi(level) {
+            Some(parsed) => init_logging(parsed),
+            None => {
+                eprintln!("rings_node_init_logging: ignoring invalid LogLevel discriminant {level}")
+            }
+        });
     }
 }
 
@@ -262,5 +287,19 @@ mod tests {
             assert!(spec.contains("turn=off"));
             assert!(spec.contains("webrtc_ice=off"));
         }
+    }
+
+    #[cfg(feature = "node")]
+    #[test]
+    fn test_c_abi_init_logging_rejects_out_of_range_discriminants_safely() {
+        assert_eq!(LogLevel::from_c_abi(0), Some(LogLevel::Debug));
+        assert_eq!(LogLevel::from_c_abi(1), Some(LogLevel::Info));
+        assert_eq!(LogLevel::from_c_abi(2), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::from_c_abi(3), Some(LogLevel::Error));
+        assert_eq!(LogLevel::from_c_abi(4), Some(LogLevel::Trace));
+        assert_eq!(LogLevel::from_c_abi(5), None);
+        assert_eq!(LogLevel::from_c_abi(u32::MAX), None);
+        super::node::rings_node_init_logging(99);
+        super::node::rings_node_init_logging(u32::MAX);
     }
 }

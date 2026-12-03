@@ -54,7 +54,11 @@ from `0.39.x` / `0.40.x` or `1.0.0-pre.*` builds.
    unified `Entry` / `Relay` custody messages, and multi-step binary handshake frames without legacy
    decoders, pre-`WIRE_VERSION = 7` records in `Disposable`, `DurableCache`, and `Retained` stores
    (`data`, `dht-removals`, `relay-inbox`, `onion-entry-guards`, `measure`) are retired
-   automatically on read under `RecordAuthority::retires_undecodable()`.
+   automatically on read under `RecordAuthority::retires_undecodable()`. Authoritative
+   `transaction-replay` records for `DhtControl`, `Storage`, and `Application` preserve their
+   persisted stream-key encoding across the upgrade (`persisted_did` + `persisted_category`), while
+   verified historical `MessageCategory::E2e` records are retired automatically during replay-store
+   recovery without consuming stream capacity.
 2. **Verify `config.yaml` fields.**
    - Remove deprecated keys (`ecdsa_key`, `session_manager`, `onion_http_proxy_service`,
      `max_circuits`, `max_streams_per_circuit`); `config.yaml` rejects unknown fields.

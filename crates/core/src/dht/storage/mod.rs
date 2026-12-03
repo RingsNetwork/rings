@@ -5,6 +5,7 @@
 //! placement, storage virtual-node ownership, read repair, and sync hand-off.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -217,6 +218,8 @@ pub(crate) enum StorageSyncTarget {
 pub(crate) struct StorageTargetSnapshot {
     /// Captured authenticated Chord topology state.
     state: TopologyState,
+    /// Direct 1-hop referenced peers in `state` (excluding unauthenticated 2-hop `bridged` hints).
+    referenced: BTreeSet<Did>,
     /// Precomputed virtual-node ring over `state`.
     vnodes: StorageVirtualNodes,
 }
@@ -224,7 +227,12 @@ pub(crate) struct StorageTargetSnapshot {
 impl StorageTargetSnapshot {
     /// Return whether `peer` is a registered virtual-node owner in this snapshot.
     pub(crate) fn knows_vnode_owner(&self, peer: Did) -> bool {
-        !self.vnodes.positions_for_owner(peer).is_empty()
+        self.vnodes.contains_owner(peer)
+    }
+
+    /// Return whether `peer` is a direct 1-hop referenced neighbor in `state` (excluding 2-hop `bridged`).
+    pub(crate) fn is_referenced_peer(&self, peer: Did) -> bool {
+        self.referenced.contains(&peer)
     }
 
     /// Return a view of this snapshot whose virtual-node ring also includes `peer` (`owners ∪ {peer}`),
@@ -232,6 +240,7 @@ impl StorageTargetSnapshot {
     pub(crate) fn with_vnode_peer(&self, peer: Did) -> Self {
         Self {
             state: self.state.clone(),
+            referenced: self.referenced.clone(),
             vnodes: self.vnodes.with_extra_owner(peer),
         }
     }
@@ -438,8 +447,13 @@ impl PeerRing {
     /// Capture an atomic [`StorageTargetSnapshot`] of local topology and virtual-node ownership.
     pub(crate) fn storage_target_snapshot(&self) -> Result<StorageTargetSnapshot> {
         let state = self.topology_state()?;
+        let referenced = state.referenced_peers();
         let vnodes = self.storage_virtual_nodes_for_topology(&state);
-        Ok(StorageTargetSnapshot { state, vnodes })
+        Ok(StorageTargetSnapshot {
+            state,
+            referenced,
+            vnodes,
+        })
     }
 
     /// Classify whether `placement_key` is owned locally or by a remote [`StorageSyncDestination`].

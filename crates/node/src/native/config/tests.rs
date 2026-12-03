@@ -805,3 +805,110 @@ fn test_cluster_entrypoint_rejects_malformed_bootstrap_peers() {
         let _ = fs::remove_dir_all(root);
     }
 }
+
+#[test]
+fn test_read_fs_resolves_relative_delegatee_and_delegator_keys_against_config_dir() {
+    let root = std::env::temp_dir().join(format!("rings-rel-key-cfg-{}", uuid::Uuid::new_v4()));
+    let subdir = root.join("etc/rings");
+    fs::create_dir_all(&subdir).expect("create config subdir");
+    let key_file = subdir.join("session.delegatee_key");
+    fs::write(&key_file, dumped_delegatee_key()).expect("write relative delegatee_key");
+
+    let cfg_path = subdir.join("config.yaml");
+    let mut cfg = Config::new("session.delegatee_key");
+    cfg.delegator_key = Some("keys/ecdsa_key".to_string());
+    cfg.write_fs(&cfg_path).expect("write config.yaml");
+
+    let loaded = Config::read_fs(&cfg_path).expect("read config.yaml from outside subdir");
+    assert_eq!(loaded.delegatee_key, key_file.to_string_lossy());
+    assert_eq!(
+        loaded.delegator_key.as_deref(),
+        Some(subdir.join("keys/ecdsa_key").to_string_lossy().as_ref())
+    );
+    ProcessorConfig::try_from(loaded).expect("relative delegatee_key resolves to valid file");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_key_path_for_config_aligns_cli_init_relative_paths_with_read_fs() {
+    let cwd = std::env::current_dir().expect("cwd");
+    let root = cwd.join(format!("target/tmp-init-cfg-{}", uuid::Uuid::new_v4()));
+    let node_dir = root.join("node");
+    let other_dir = root.join("other");
+    fs::create_dir_all(&node_dir).expect("create node dir");
+    fs::create_dir_all(&other_dir).expect("create other dir");
+
+    let rel_node_cfg = node_dir
+        .strip_prefix(&cwd)
+        .expect("relative node dir")
+        .join("config.yaml");
+    let rel_node_key = node_dir
+        .strip_prefix(&cwd)
+        .expect("relative node dir")
+        .join("key");
+    let rel_other_key = other_dir
+        .strip_prefix(&cwd)
+        .expect("relative other dir")
+        .join("key");
+
+    fs::write(node_dir.join("key"), dumped_delegatee_key()).expect("write node/key");
+    fs::write(other_dir.join("key"), dumped_delegatee_key()).expect("write other/key");
+
+    // 1. `rings init --delegatee-key node/key --location node/config.yaml` stores `"key"` and loads `node/key`.
+    let stored_same_dir = Config::key_path_for_config(&rel_node_key, &rel_node_cfg)
+        .expect("normalize nested key path");
+    assert_eq!(stored_same_dir, "key");
+    Config::new(stored_same_dir)
+        .write_fs(&rel_node_cfg)
+        .expect("write node/config.yaml");
+    let loaded_same = Config::read_fs(&rel_node_cfg).expect("read node/config.yaml");
+    ProcessorConfig::try_from(loaded_same).expect("node/key loads cleanly via Config::read_fs");
+
+    // 2. `rings init --delegatee-key other/key --location node/config.yaml` stores absolute path and loads `other/key`.
+    let stored_sibling = Config::key_path_for_config(&rel_other_key, &rel_node_cfg)
+        .expect("normalize sibling key path");
+    Config::new(stored_sibling)
+        .write_fs(&rel_node_cfg)
+        .expect("overwrite node/config.yaml");
+    let loaded_sibling = Config::read_fs(&rel_node_cfg).expect("read node/config.yaml");
+    ProcessorConfig::try_from(loaded_sibling).expect("other/key loads cleanly via Config::read_fs");
+
+    // 3. Home-relative `~` paths remain portable.
+    assert_eq!(
+        Config::key_path_for_config("~/.rings/delegatee_key", &rel_node_cfg).unwrap(),
+        "~/.rings/delegatee_key"
+    );
+
+    // 4. Symlink + `..` traversal resolves through the symlink target rather than collapsing lexically.
+    #[cfg(unix)]
+    {
+        let real_keys = root.join("srv/keys");
+        let real_subdir = real_keys.join("subdir");
+        fs::create_dir_all(&real_subdir).expect("create srv/keys/subdir");
+        let srv_key = real_keys.join("key");
+        fs::write(&srv_key, dumped_delegatee_key()).expect("write srv/keys/key");
+        let link_path = node_dir.join("link");
+        std::os::unix::fs::symlink(&real_subdir, &link_path)
+            .expect("symlink node/link -> srv/keys/subdir");
+
+        let symlink_dotdot_key = rel_node_key.with_file_name("link").join("../key");
+        let stored_symlink = Config::key_path_for_config(&symlink_dotdot_key, &rel_node_cfg)
+            .expect("normalize symlink/../key");
+        assert_eq!(
+            fs::canonicalize(&stored_symlink).expect("canonical stored symlink key"),
+            fs::canonicalize(&srv_key).expect("canonical srv/keys/key")
+        );
+
+        // Leaf key-file symlinks (`node/key_link -> key-v1`) preserve the symlink name `"key_link"`
+        // rather than dereferencing to `"key-v1"`, keeping atomic symlink rotation intact.
+        fs::write(node_dir.join("key-v1"), dumped_delegatee_key()).expect("write node/key-v1");
+        std::os::unix::fs::symlink("key-v1", node_dir.join("key_link"))
+            .expect("symlink node/key_link -> key-v1");
+        let rel_leaf_symlink = rel_node_key.with_file_name("key_link");
+        let stored_leaf = Config::key_path_for_config(&rel_leaf_symlink, &rel_node_cfg)
+            .expect("preserve leaf symlink name");
+        assert_eq!(stored_leaf, "key_link");
+    }
+
+    let _ = fs::remove_dir_all(root);
+}

@@ -11,7 +11,6 @@ use ethereum_types::H160;
 use sha1::Digest;
 use sha1::Sha1;
 
-use crate::dht::topology;
 use crate::dht::Did;
 use crate::dht::DEFAULT_FINGER_TABLE_SIZE;
 
@@ -122,12 +121,18 @@ impl VirtualNode {
 }
 
 /// Storage-owner registry for derived virtual positions.
+///
+/// Invariant: `sorted_positions` stores the exact derived [`VirtualNode`] set of `owners` under
+/// `config`, ordered strictly ascending by `(vnode_did, owner_did, index)` so every
+/// [`Self::owner_for_key`] lookup resolves in $O(\log V)$ binary-search steps with zero hashing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageVirtualNodes {
     /// Virtual-node derivation parameters for this registry.
     config: VirtualNodeConfig,
     /// Set of physical peer DIDs currently registered as storage owners.
     owners: BTreeSet<Did>,
+    /// Precomputed virtual positions ordered ascending by `(vnode_did, owner_did, index)`.
+    sorted_positions: Vec<VirtualNode>,
 }
 
 impl StorageVirtualNodes {
@@ -136,12 +141,22 @@ impl StorageVirtualNodes {
     /// Post: with virtual nodes disabled the registry is empty, so every key
     /// falls back to plain Chord placement.
     pub fn from_owners(config: VirtualNodeConfig, owners: impl IntoIterator<Item = Did>) -> Self {
-        let owners = if config.is_enabled() {
+        let owners: BTreeSet<Did> = if config.is_enabled() {
             owners.into_iter().collect()
         } else {
             BTreeSet::new()
         };
-        Self { config, owners }
+        let sorted_positions = Self::build_sorted_positions(config, &owners);
+        Self {
+            config,
+            owners,
+            sorted_positions,
+        }
+    }
+
+    /// Return whether `owner_did` is registered in this virtual-node ring in $O(\log |\text{owners}|)$.
+    pub fn contains_owner(&self, owner_did: Did) -> bool {
+        self.owners.contains(&owner_did)
     }
 
     /// Return all virtual positions for `owner_did`.
@@ -149,48 +164,81 @@ impl StorageVirtualNodes {
         if !self.owners.contains(&owner_did) {
             return Vec::new();
         }
-        self.derive_owner_positions(owner_did)
+        Self::derive_owner_positions_with(self.config, owner_did)
     }
 
     /// Return a cloned registry additionally including `owner_did` when virtual nodes are enabled.
     pub fn with_extra_owner(&self, owner_did: Did) -> Self {
-        let mut next = self.clone();
-        if next.config.is_enabled() {
-            next.owners.insert(owner_did);
+        if !self.config.is_enabled() || self.owners.contains(&owner_did) {
+            return self.clone();
         }
-        next
+        let mut owners = self.owners.clone();
+        owners.insert(owner_did);
+        let mut sorted_positions = Vec::with_capacity(
+            self.sorted_positions
+                .len()
+                .saturating_add(usize::from(self.config.positions_per_owner())),
+        );
+        sorted_positions.extend_from_slice(&self.sorted_positions);
+        sorted_positions.extend(Self::derive_owner_positions_with(self.config, owner_did));
+        sorted_positions
+            .sort_by_key(|position| (position.vnode_did, position.owner_did, position.index));
+        Self {
+            config: self.config,
+            owners,
+            sorted_positions,
+        }
     }
 
-    /// Return all registered virtual positions.
+    /// Return all registered virtual positions ordered by `(vnode_did, owner_did, index)`.
     pub fn positions(&self) -> Vec<VirtualNode> {
-        let mut positions = Vec::new();
-        for owner in self.owners.iter().copied() {
-            positions.extend(self.derive_owner_positions(owner));
+        self.sorted_positions.clone()
+    }
+
+    /// Resolve the physical owner responsible for `key` in $O(\log V)$ binary-search time.
+    ///
+    /// Law (Clockwise Successor Equivalence):
+    /// Over $\mathbb{Z}/2^{160}\mathbb{Z}$, every position with `vnode_did >= key` has strictly
+    /// smaller clockwise distance `(vnode_did - key) mod 2^160` than every position with
+    /// `vnode_did < key`, and within each half the clockwise distance increases strictly with
+    /// `vnode_did`. Because `sorted_positions` is ordered ascending by
+    /// `(vnode_did, owner_did, index)`, the first slot with `vnode_did >= key` (wrapping to slot
+    /// `0` when all `vnode_did < key`) equals the unique minimum under
+    /// `(dist(key, vnode_did), owner_did, index)`.
+    pub fn owner_for_key(&self, key: Did) -> Option<Did> {
+        if self.sorted_positions.is_empty() {
+            return None;
+        }
+        let idx = self
+            .sorted_positions
+            .partition_point(|position| position.vnode_did < key);
+        self.sorted_positions
+            .get(idx)
+            .or_else(|| self.sorted_positions.first())
+            .map(|position| position.owner_did)
+    }
+
+    /// Build and sort all derived positions for `owners` under `config`.
+    fn build_sorted_positions(
+        config: VirtualNodeConfig,
+        owners: &BTreeSet<Did>,
+    ) -> Vec<VirtualNode> {
+        let mut positions = Vec::with_capacity(
+            owners
+                .len()
+                .saturating_mul(usize::from(config.positions_per_owner())),
+        );
+        for &owner in owners {
+            positions.extend(Self::derive_owner_positions_with(config, owner));
         }
         positions.sort_by_key(|position| (position.vnode_did, position.owner_did, position.index));
         positions
     }
 
-    /// Resolve the physical owner responsible for `key`.
-    ///
-    /// This uses Chord successor ownership: the selected virtual position is
-    /// the registered position with minimum clockwise distance from `key`.
-    pub fn owner_for_key(&self, key: Did) -> Option<Did> {
-        self.positions()
-            .into_iter()
-            .min_by(|left, right| {
-                topology::dist(key, left.vnode_did)
-                    .cmp(&topology::dist(key, right.vnode_did))
-                    .then_with(|| left.owner_did.cmp(&right.owner_did))
-                    .then_with(|| left.index.cmp(&right.index))
-            })
-            .map(|position| position.owner_did)
-    }
-
     /// Derive all configured virtual positions for a single physical `owner_did`.
-    fn derive_owner_positions(&self, owner_did: Did) -> Vec<VirtualNode> {
-        (0..self.config.positions_per_owner())
-            .map(|index| VirtualNode::derive(self.config.network_id(), owner_did, index))
+    fn derive_owner_positions_with(config: VirtualNodeConfig, owner_did: Did) -> Vec<VirtualNode> {
+        (0..config.positions_per_owner())
+            .map(|index| VirtualNode::derive(config.network_id(), owner_did, index))
             .collect()
     }
 }
@@ -269,5 +317,34 @@ mod tests {
         let key = left.vnode_did + Did::from(1u32);
         assert_eq!(registry.owner_for_key(key), Some(successor.owner_did));
         Ok(())
+    }
+
+    /// Law: binary-search `owner_for_key` matches the linear `min_by(topology::dist)` specification
+    /// across wrap-around boundaries (`0`, `MAX`), exact virtual positions, adjacent keys, and
+    /// `with_extra_owner` extensions.
+    #[test]
+    fn law_binary_search_owner_for_key_matches_clockwise_min_spec() {
+        let base_owners = [Did::from(10u32), Did::from(20u32), Did::from(30u32)];
+        let registry = StorageVirtualNodes::from_owners(VirtualNodeConfig::new(3, 8), base_owners)
+            .with_extra_owner(Did::from(40u32));
+        let positions = registry.positions();
+        let mut probe_keys = vec![Did::from(0u32), Did::from(H160::repeat_byte(0xff))];
+        for pos in &positions {
+            probe_keys.push(pos.vnode_did - Did::from(1u32));
+            probe_keys.push(pos.vnode_did);
+            probe_keys.push(pos.vnode_did + Did::from(1u32));
+        }
+        for key in probe_keys {
+            let expected = positions
+                .iter()
+                .min_by(|left, right| {
+                    crate::dht::topology::dist(key, left.vnode_did)
+                        .cmp(&crate::dht::topology::dist(key, right.vnode_did))
+                        .then_with(|| left.owner_did.cmp(&right.owner_did))
+                        .then_with(|| left.index.cmp(&right.index))
+                })
+                .map(|pos| pos.owner_did);
+            assert_eq!(registry.owner_for_key(key), expected, "mismatch at {key}");
+        }
     }
 }

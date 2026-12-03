@@ -147,7 +147,7 @@ use self::commit::Ledger;
 pub(crate) use self::custody::RelayAdmission;
 pub(crate) use self::custody::RelayDelivery;
 use self::lease::allocate;
-use self::store::restore;
+use self::store::restore_with_retired;
 use self::store::sender_record;
 pub use self::store::ReplayRecord;
 use self::store::ReplayStore;
@@ -177,9 +177,13 @@ const _: () = assert!(REORDER_WINDOW == TRANSACTION_REPLAY_WINDOW as u64);
 pub const REORDER_DEADLINE: Duration = DELIVERY_BOUND.saturating_mul(4);
 /// Maximum distance below `high` whose sequence digest is retained in [`SequenceState`].
 const TRANSACTION_REPLAY_BACKTRACK: u64 = 31;
-/// Account-to-destination pairs whose four class streams one runtime retains in full.
+/// Account-to-destination pairs whose class streams one runtime retains in full.
 const TRANSACTION_REPLAY_PAIR_CAPACITY: usize = 4096;
-/// Maximum sender streams and maximum receiver streams retained by one runtime.
+/// Persistent backing-store stream capacity preserved across the `WIRE_VERSION = 7` removal of
+/// `MessageCategory::E2e` (`4 * 4096 = 16_384` per table, `32_768` total records), so pre-existing
+/// authoritative IndexedDB/filesystem stores open without `StorageBudgetExhausted`.
+const PERSISTED_REPLAY_STREAM_CAPACITY: usize = 4 * TRANSACTION_REPLAY_PAIR_CAPACITY;
+/// Maximum sender streams and maximum receiver streams admitted by one runtime.
 ///
 /// A pair keeps one stream per traffic class (#898), so the table holds one stream per
 /// [`MessageCategory`] for each of 4096 pairs: 4096 origins that use every class, or
@@ -187,10 +191,11 @@ const TRANSACTION_REPLAY_PAIR_CAPACITY: usize = 4096;
 /// fails closed at this bound whichever class it belongs to.
 pub const TRANSACTION_REPLAY_STREAM_CAPACITY: usize =
     MessageCategory::COUNT * TRANSACTION_REPLAY_PAIR_CAPACITY;
+const _: () = assert!(TRANSACTION_REPLAY_STREAM_CAPACITY <= PERSISTED_REPLAY_STREAM_CAPACITY);
 /// Persistent DID encoding for [`StreamKey`]: always encodes as the 42-character `0x`-prefixed
 /// hex string (`ethereum_types::H160`) so authoritative `ReplayStore` records and storage keys
 /// remain invariant across wire-encoding upgrades (#1282).
-mod persisted_did {
+pub(super) mod persisted_did {
     use ethereum_types::H160;
     use serde::Deserialize;
     use serde::Deserializer;
@@ -200,15 +205,70 @@ mod persisted_did {
     use crate::dht::Did;
 
     /// Serialize a [`Did`] as its 42-character `0x`-prefixed hex [`H160`] representation.
-    pub(super) fn serialize<S>(did: &Did, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where S: Serializer {
+    pub(in crate::message::replay) fn serialize<S>(
+        did: &Did,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
         H160::from(*did).serialize(serializer)
     }
 
     /// Deserialize a [`Did`] from its 42-character `0x`-prefixed hex [`H160`] representation.
-    pub(super) fn deserialize<'de, D>(deserializer: D) -> std::result::Result<Did, D::Error>
+    pub(in crate::message::replay) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> std::result::Result<Did, D::Error>
     where D: Deserializer<'de> {
         H160::deserialize(deserializer).map(Did::from)
+    }
+}
+
+/// Persistent [`MessageCategory`] tag encoding for [`StreamKey`] (`R2-06`): pins canonical
+/// `postcard` variant tags (`DhtControl = 0`, `Storage = 1`, `Application = 3`; historical
+/// `LegacyE2e = 2` reserved and retired on scan) so removing `MessageCategory::E2e` in
+/// `WIRE_VERSION = 7` neither aliases `E2e(2)` onto `Application` nor poisons `Unrestorable`
+/// with `Application(3)`.
+pub(super) mod persisted_category {
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serialize;
+    use serde::Serializer;
+
+    use crate::message::types::MessageCategory;
+
+    /// Reserved historical tag of the retired pre-`v7` `MessageCategory::E2e` variant.
+    pub(in crate::message::replay) const LEGACY_E2E_TAG: u32 = 2;
+
+    /// Serialize `category` with its stable persistent discriminant (`0`, `1`, or `3`).
+    pub(in crate::message::replay) fn serialize<S>(
+        category: &MessageCategory,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let tag: u32 = match category {
+            MessageCategory::DhtControl => 0,
+            MessageCategory::Storage => 1,
+            MessageCategory::Application => 3,
+        };
+        tag.serialize(serializer)
+    }
+
+    /// Deserialize `MessageCategory` from its stable persistent discriminant (`0`, `1`, or `3`).
+    pub(in crate::message::replay) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> std::result::Result<MessageCategory, D::Error>
+    where D: Deserializer<'de> {
+        match u32::deserialize(deserializer)? {
+            0 => Ok(MessageCategory::DhtControl),
+            1 => Ok(MessageCategory::Storage),
+            3 => Ok(MessageCategory::Application),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown persisted replay category tag {other}"
+            ))),
+        }
     }
 }
 
@@ -231,6 +291,7 @@ pub struct StreamKey {
     #[serde(with = "persisted_did")]
     pub destination: Did,
     /// Traffic class implied by the transaction's signed data.
+    #[serde(with = "persisted_category")]
     pub class: MessageCategory,
 }
 
@@ -665,7 +726,19 @@ impl TransactionReplay {
                     source: Arc::new(source),
                 }
             })?;
-            let restored = restore(records, record_naming(storage));
+            let (restored, retired_keys) = restore_with_retired(records, record_naming(storage));
+            if !retired_keys.is_empty() {
+                storage
+                    .remove_batch(&retired_keys)
+                    .await
+                    .map_err(|source| {
+                        self.count_persistence_failure();
+                        Error::TransactionReplayPersistence {
+                            operation: "load",
+                            source: Arc::new(source),
+                        }
+                    })?;
+            }
             self.report_unrestorable(&restored.unrestorable);
             restored.tables.charge_all(&mut self.accounting.lock());
             *slot = Some(restored);

@@ -406,7 +406,10 @@ fn test_protocol_id_canonical_bijection_and_decode_tightness() -> Result<()> {
         ("udp", ProtocolId::UDP),
         ("e2e", ProtocolId::E2E),
         ("echo", ProtocolId::ECHO),
-        ("custom-js", ProtocolId::Named("custom-js".to_owned())),
+        (
+            "custom-js",
+            ProtocolId::Named(super::CustomProtocolName::new("custom-js")?),
+        ),
     ] {
         let parsed = ProtocolId::from_namespace(name)?;
         assert_eq!(parsed, expected);

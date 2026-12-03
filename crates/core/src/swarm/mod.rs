@@ -373,6 +373,21 @@ impl Swarm {
             .await
     }
 
+    /// [`Self::send_message`] signing the transaction with a caller-pinned `delegatee` session key
+    /// so multi-frame encrypted streams remain bound to a single `origin_delegatee` across
+    /// concurrent session renewals.
+    pub async fn send_message_with_delegatee(
+        &self,
+        data: ApplicationData,
+        destination: Did,
+        delegatee: &DelegateeKey,
+    ) -> Result<uuid::Uuid> {
+        self.transport
+            .application_egress_with_delegatee(delegatee)
+            .send_message(Message::from(data), destination)
+            .await
+    }
+
     /// Send application `data` directly to an already connected peer, without a Chord lookup.
     ///
     /// This preserves an application protocol's explicit next-hop selection. Callers must
@@ -408,6 +423,22 @@ impl Swarm {
     /// Synchronously admit an [`AppMessage`] send toward `destination` (routed by Chord).
     pub fn try_send_app(&self, app: AppMessage, destination: Did) -> Result<()> {
         self.try_send_message(ApplicationData::App(app), destination)
+    }
+
+    /// Synchronously admit an [`AppMessage`] send toward `destination` signed by a caller-pinned
+    /// `delegatee` session key without `.await`ing network I/O (R2-05).
+    pub fn try_send_app_with_delegatee(
+        &self,
+        app: AppMessage,
+        destination: Did,
+        delegatee: &DelegateeKey,
+    ) -> Result<()> {
+        self.transport.try_send_application_with_delegatee(
+            ApplicationData::App(app),
+            destination,
+            None,
+            Some(delegatee.clone()),
+        )
     }
 
     /// Synchronously admit an [`AppMessage`] send directly to `destination` without Chord routing.

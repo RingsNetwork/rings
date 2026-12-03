@@ -108,17 +108,20 @@ impl SigningDomain {
 
     /// The signed bytes for `data` stamped `(ts_ms, ttl_ms)` under this domain.
     ///
-    /// Law (injectivity): `transcript(d, ts, ttl, m) = transcript(d', ts', ttl', m')` implies
-    /// `(d, ts, ttl, m) = (d', ts', ttl', m')`, because every component before `m` has a fixed
-    /// width or a length prefix.
+    /// Law (injectivity & durable-proof stability): `transcript(d, ts, ttl, m) = transcript(d', ts', ttl', m')`
+    /// implies `(d, ts, ttl, m) = (d', ts', ttl', m')`, because every component before `m` has a
+    /// fixed width or a length prefix. `ts_ms` is encoded in its historical 16-byte big-endian
+    /// `u128` width (`u128::from(ts_ms).to_be_bytes()`) so persisted pre-`v7` `SignedDataMutation`
+    /// and `SignedDescriptor` proofs continue to verify seamlessly after `MessageVerification.ts_ms`
+    /// narrowed to `u64` on the wire.
     pub(crate) fn transcript(self, data: &[u8], ts_ms: u64, ttl_ms: u64) -> Vec<u8> {
         let tag = self.tag.as_bytes();
-        let mut msg = Vec::with_capacity(1 + tag.len() + 4 + 8 + 8 + data.len());
+        let mut msg = Vec::with_capacity(1 + tag.len() + 4 + 16 + 8 + data.len());
 
         msg.push(self.tag.len_byte());
         msg.extend_from_slice(tag);
         msg.extend_from_slice(&self.network_id.to_be_bytes());
-        msg.extend_from_slice(&ts_ms.to_be_bytes());
+        msg.extend_from_slice(&u128::from(ts_ms).to_be_bytes());
         msg.extend_from_slice(&ttl_ms.to_be_bytes());
         msg.extend_from_slice(data);
 
@@ -518,7 +521,7 @@ mod tests {
         let mut expected = vec![tag.len() as u8];
         expected.extend_from_slice(tag);
         expected.extend_from_slice(&NETWORK_ID.to_be_bytes());
-        expected.extend_from_slice(&3u64.to_be_bytes());
+        expected.extend_from_slice(&3u128.to_be_bytes());
         expected.extend_from_slice(&5u64.to_be_bytes());
         expected.extend_from_slice(b"data");
         assert_eq!(transcript, expected);

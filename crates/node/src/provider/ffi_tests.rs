@@ -222,7 +222,11 @@ fn test_ffi_provider_handle_create_listen_request_destroy_cycles() {
             "enabling the ffi cargo feature must not taint native OnlineNodeType defaults"
         );
 
-        let weak_node = unsafe { Arc::downgrade(&(*handle).node) };
+        let weak_node = {
+            let provider_ref =
+                unsafe { ProviderHandle::from_ptr(handle) }.expect("provider handle is non-null");
+            Arc::downgrade(&provider_ref.node)
+        };
         unsafe { rings_node_provider_destroy(handle) };
         assert!(
             weak_node.upgrade().is_none(),
@@ -403,13 +407,16 @@ fn test_ffi_new_provider_with_serialized_config_supports_tagged_network_descript
         !handle.is_null(),
         "rings_node_new_provider_with_serialized_config must accept tagged network config"
     );
+    let has_onion_client_only = {
+        let provider_ref =
+            unsafe { ProviderHandle::from_ptr(handle) }.expect("provider handle is non-null");
+        provider_ref
+            .node
+            .extensions()
+            .contains(crate::onion::circuit::ONION_CIRCUIT_NAMESPACE)
+    };
     assert!(
-        unsafe {
-            !(*handle)
-                .node
-                .extensions()
-                .contains(crate::onion::circuit::ONION_CIRCUIT_NAMESPACE)
-        },
+        !has_onion_client_only,
         "client-only FFI node must not install the onion relay namespace"
     );
     unsafe { rings_node_provider_destroy(handle) };
@@ -428,13 +435,16 @@ fn test_ffi_new_provider_with_serialized_config_supports_tagged_network_descript
         !relay_handle.is_null(),
         "relay serialized config must initialize"
     );
+    let has_onion_relay = {
+        let provider_ref = unsafe { ProviderHandle::from_ptr(relay_handle) }
+            .expect("relay provider handle is non-null");
+        provider_ref
+            .node
+            .extensions()
+            .contains(crate::onion::circuit::ONION_CIRCUIT_NAMESPACE)
+    };
     assert!(
-        unsafe {
-            (*relay_handle)
-                .node
-                .extensions()
-                .contains(crate::onion::circuit::ONION_CIRCUIT_NAMESPACE)
-        },
+        has_onion_relay,
         "relay FFI node must register ONION_CIRCUIT_NAMESPACE before claiming the app inbox"
     );
     unsafe { rings_node_provider_destroy(relay_handle) };

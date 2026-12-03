@@ -47,7 +47,7 @@ impl InnerTransportCallback {
     /// verifying `wire.len() <= sink.max_message_size()` before reserving one credit of `lane`
     /// (the one `permit` carries, or else one reserved now).
     ///
-    /// Canonical protocol frames (`tag in 0..=2`) pass through verbatim with zero allocation or
+    /// Canonical protocol frames (`tag in 0..=3`) pass through verbatim with zero allocation or
     /// copy. The credit is held until the send is decided and then settled by its outcome (see
     /// [`LaneCreditReservation`](super::link_credit::LaneCreditReservation)).
     pub(crate) async fn send_custom<S>(

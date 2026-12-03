@@ -345,8 +345,9 @@ async fn test_a_resent_probe_is_answered_after_a_replay_window_of_newer_control(
     let pass = transport
         .liveness_probe_pass(now_ms, ProbeScope::Every)?
         .ok_or_else(|| Error::InvalidMessage("no other pass runs".to_string()))?;
+    let nonce = rand::RngCore::next_u64(&mut transport.rng().lock_rng());
     let _issued = transport
-        .issue_liveness_probe(&pass, attempt, 0x1370, now_ms)?
+        .issue_liveness_probe(&pass, attempt, nonce, now_ms)?
         .ok_or_else(|| Error::InvalidMessage("the due probe is issued".to_string()))?;
     drop(pass);
 

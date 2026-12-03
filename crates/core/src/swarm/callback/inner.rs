@@ -842,7 +842,11 @@ impl BoundCallback {
 /// Whether `payload` fails verification at `now_ms` only because its origin delegation, not
 /// the hop's own, expired in flight: at most `G` ago (the expiry law of `swarm::session_link`),
 /// with the hop's proof valid now and the origin's proof valid when its delegation expired.
-fn origin_expired_in_flight(network_id: u32, payload: &MessagePayload, now_ms: u128) -> bool {
+pub(super) fn origin_expired_in_flight(
+    network_id: u32,
+    payload: &MessagePayload,
+    now_ms: u128,
+) -> bool {
     if payload.forwarder.is_none() {
         return false;
     }

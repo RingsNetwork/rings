@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import os
 from pathlib import Path
@@ -272,13 +273,19 @@ def test_two_ffi_providers_exchange_e2e_handshake_and_stream_frames(ffi_runtime,
             max_plaintext_frame_len=8,
         )
         frames = module.wait_for_e2e_stream(runtime, provider_b, stream_id)
-        sequences = sorted(frame["sequence"] for frame in frames)
+        ordered = sorted(frames, key=lambda frame: frame["sequence"])
+        sequences = [frame["sequence"] for frame in ordered]
 
         assert len(frames) > 1
         assert sequences == list(range(len(frames)))
         assert sum(1 for frame in frames if frame["is_final"]) == 1
         assert all(frame["from"] == did_a for frame in frames)
+        assert all(frame["recipient_public_key"] == response["public_key"] for frame in frames)
         assert all(frame["ciphertext_blocks"] > 0 for frame in frames)
+        assert (
+            b"".join(base64.b64decode(frame["plaintext"]) for frame in ordered)
+            == b"ffi e2e encrypted stream body"
+        )
     finally:
         module.destroy_provider(runtime, provider_a)
         module.destroy_provider(runtime, provider_b)

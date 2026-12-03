@@ -1,5 +1,5 @@
-# The Rings documentation book. Built by mdBook into the GitHub Pages site under `/docs/`
-# (see `.github/workflows/deploy-pages.yml`); `mdbook serve docs` previews it locally.
+# The Rings documentation book. Built by mdBook (`mdbook build docs` / `mdbook serve docs`
+# previews it locally).
 [book]
 title = "Rings Network"
 description = "Documentation for Rings, a peer-to-peer network in browsers and native nodes"

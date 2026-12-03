@@ -271,16 +271,6 @@ fn load_node_config_any(config_path: &str) -> anyhow::Result<(PathBuf, NodeConfi
     node_cfg
         .resolve_paths_relative_to(&expanded)
         .with_context(|| format!("resolving config-relative paths in {}", expanded.display()))?;
-    let expanded_delegatee = expand_home(Path::new(&node_cfg.delegatee_key))
-        .with_context(|| format!("expanding delegatee_key path {}", node_cfg.delegatee_key))?;
-    if expanded_delegatee.is_relative() {
-        if let Some(parent) = expanded.parent().filter(|p| !p.as_os_str().is_empty()) {
-            node_cfg.delegatee_key = parent
-                .join(expanded_delegatee)
-                .to_string_lossy()
-                .into_owned();
-        }
-    }
     Ok((expanded, node_cfg))
 }
 
@@ -443,14 +433,32 @@ async fn main() -> anyhow::Result<()> {
             delegatee_key,
             public_ip,
         } => {
-            let daemon_cfg = build_init_daemon_config(delegatee_key, public_ip);
+            let expanded_output = expand_home(&output)
+                .with_context(|| format!("expanding output path {}", output.display()))?;
+            if let Some(parent) = expanded_output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("creating config parent directory {}", parent.display())
+                })?;
+            }
+            let stored_key = NodeConfig::key_path_for_config(&delegatee_key, &expanded_output)
+                .with_context(|| {
+                    format!(
+                        "normalizing delegatee_key {} against {}",
+                        delegatee_key.display(),
+                        expanded_output.display()
+                    )
+                })?;
+            let daemon_cfg = build_init_daemon_config(PathBuf::from(stored_key), public_ip);
             let yaml = serde_saphyr::to_string(&daemon_cfg)
                 .context("serializing TurnServiceDaemonConfig to YAML")?;
-            fs::write(&output, yaml)
-                .with_context(|| format!("writing config to {}", output.display()))?;
-            load_or_create_api_token(&output, daemon_cfg.node.api_token_path.as_deref())?;
+            fs::write(&expanded_output, yaml)
+                .with_context(|| format!("writing config to {}", expanded_output.display()))?;
+            load_or_create_api_token(&expanded_output, daemon_cfg.node.api_token_path.as_deref())?;
             tracing::info!(
-                path = %output.display(),
+                path = %expanded_output.display(),
                 "wrote sample rings-turn-service configuration and initialized API token file"
             );
             Ok(())

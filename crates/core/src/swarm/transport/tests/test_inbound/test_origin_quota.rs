@@ -79,15 +79,9 @@ async fn normal_and_reassembled_messages_each_consume_one_logical_byte_cost() ->
     let local_did = local.delegator_did();
     let origin = DelegateeKey::new_with_seckey(&SecretKey::random())?;
     let message = Message::custom(&vec![41; 512])?;
-    let reassembled = local_payload(message.clone(), &origin, local_did)?;
-    let normal = local_payload(message.clone(), &origin, local_did)?;
-    let exhausted = local_payload(message, &origin, local_did)?;
-    let logical_cost = u64::try_from(reassembled.transaction.data.len())
-        .map_err(|_| Error::MessageSizeOverflow)?;
-    assert_eq!(
-        normal.transaction.data.len(),
-        reassembled.transaction.data.len()
-    );
+    let sample = local_payload(message.clone(), &origin, local_did)?;
+    let logical_cost =
+        u64::try_from(sample.transaction.data.len()).map_err(|_| Error::MessageSizeOverflow)?;
     let byte_burst = logical_cost
         .checked_mul(2)
         .ok_or(Error::MessageSizeOverflow)?;
@@ -107,6 +101,13 @@ async fn normal_and_reassembled_messages_each_consume_one_logical_byte_cost() ->
     let application = ApplicationRecorder::attach(&transport)?;
     let relay = pending_peer(&transport).await?;
     relay.activate(&transport)?;
+    let reassembled = relayed_payload(message.clone(), &origin, &relay.session, local_did, 0)?;
+    let normal = relayed_payload(message.clone(), &origin, &relay.session, local_did, 1)?;
+    let exhausted = relayed_payload(message, &origin, &relay.session, local_did, 2)?;
+    assert_eq!(
+        normal.transaction.data.len(),
+        reassembled.transaction.data.len()
+    );
 
     let (last, _chunk_count) = deliver_leading_chunks(
         &relay.callback,
