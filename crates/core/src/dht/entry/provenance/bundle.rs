@@ -12,6 +12,7 @@ use super::SignedDataMutation;
 use crate::consts::ENTRY_DATA_MAX_LEN;
 use crate::consts::ENTRY_PROOF_MAX_LEN;
 use crate::consts::MAX_MERKLE_PROOF_DEPTH;
+use crate::consts::MAX_PROOF_BUNDLE_BYTES;
 use crate::delegation::Delegation;
 use crate::delegation::DelegationDigest;
 use crate::dht::entry::ElementDigest;
@@ -290,6 +291,38 @@ pub(in crate::dht::entry) fn encoded_proof_bundle_len(
     encode_proof_bundle(proofs).map(|encoded| encoded.len())
 }
 
+/// Allocation-free strict upper bound on [`encoded_proof_bundle_len`], valid even over unverified
+/// proof items with arbitrary signature or Merkle-path lengths.
+fn proof_bundle_upper_bound_bytes(proofs: &[SignedDataMutation]) -> usize {
+    // Top-level 3 `Vec` length varints (`<= 30` bytes) plus per-item worst-case un-deduplicated
+    // overhead (`WireBatchProof` fixed fields `<= 153` B + `WireProofItem` fixed fields `<= 140` B
+    // `< 320` B).
+    proofs.iter().fold(32usize, |acc, mutation| {
+        let item_upper = 320usize
+            .saturating_add(mutation.proof.delegation.encoded_upper_bound_bytes())
+            .saturating_add(mutation.proof.sig.len())
+            .saturating_add(mutation.merkle_siblings.len().saturating_mul(32));
+        acc.saturating_add(item_upper)
+    })
+}
+
+/// Enforce that the deduplicated [`WireProofBundle`] encoding of `proofs` does not exceed
+/// [`MAX_PROOF_BUNDLE_BYTES`], short-circuiting in allocation-free `O(P)` arithmetic whenever the
+/// unverified byte upper bound already fits.
+pub(in crate::dht::entry) fn check_proof_bundle_bound(proofs: &[SignedDataMutation]) -> Result<()> {
+    if proof_bundle_upper_bound_bytes(proofs) <= MAX_PROOF_BUNDLE_BYTES {
+        return Ok(());
+    }
+    let encoded_bytes = encoded_proof_bundle_len(proofs)?;
+    if encoded_bytes > MAX_PROOF_BUNDLE_BYTES {
+        return Err(Error::EntryElementsExceedMax {
+            count: encoded_bytes,
+            bound: MAX_PROOF_BUNDLE_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// Encode the longest actor-consistent subset of `proofs` whose serialized bundle does not exceed
 /// `max_bytes`.
 pub(in crate::dht::entry) fn encode_proof_bundle_bounded(
@@ -471,6 +504,8 @@ mod tests {
             single_wire.len(),
             many_wire.len()
         );
+        assert!(single_wire.len() <= proof_bundle_upper_bound_bytes(&single));
+        assert!(many_wire.len() <= proof_bundle_upper_bound_bytes(&many));
         let decoded = decode_proof_bundle(&many_wire).expect("decode bundle");
         assert_eq!(decoded, many);
     }

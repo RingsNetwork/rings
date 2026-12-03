@@ -11,7 +11,6 @@
 
 #![deny(missing_docs)]
 
-use k256::PublicKey as K256PublicKey;
 use rand::RngCore;
 use serde::Deserialize;
 use serde::Serialize;
@@ -20,12 +19,15 @@ use zeroize::Zeroizing;
 use super::ml_dsa;
 use super::ml_dsa::MlDsa44PublicKey;
 use super::ml_dsa::MlDsa44SecretKey;
+use super::ml_dsa::MlDsa44VerifyingKey;
 use super::ml_dsa::ML_DSA_44_PUBLIC_KEY_BYTES;
 use super::ml_dsa::ML_DSA_44_SEED_BYTES;
 use super::ml_dsa::ML_DSA_44_SIGNATURE_BYTES;
 use super::secp256k1;
+use crate::ecc::group::Secp256k1;
 use crate::ecc::keccak256;
 use crate::ecc::keys::RECOVERABLE_SIGNATURE_LEN;
+use crate::ecc::prime_order::NonIdentityPoint;
 use crate::ecc::PublicKey;
 use crate::ecc::SecretKey;
 use crate::error::Error;
@@ -42,14 +44,34 @@ pub const HYBRID_SIG_PUBLIC_KEY_BYTES: usize = 33 + ML_DSA_44_PUBLIC_KEY_BYTES;
 pub const HYBRID_SIGNATURE_BYTES: usize = RECOVERABLE_SIGNATURE_LEN + ML_DSA_44_SIGNATURE_BYTES;
 
 /// Validated hybrid `secp256k1` + `ML-DSA-44` verification key (`1,345` raw bytes; heap-backed).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedHybridSigPublicKey")]
 pub struct Secp256k1MlDsa44PublicKey {
     /// Classical SEC1 compressed `secp256k1` public key (`33` bytes).
     secp256k1: PublicKey<33>,
     /// Post-quantum FIPS 204 `ML-DSA-44` public key (`1,312` bytes, heap-boxed).
     ml_dsa_44: MlDsa44PublicKey,
+    /// Pre-decoded heap-boxed `ML-DSA-44` verifying key (`Â` and `tr` expanded once).
+    #[serde(skip)]
+    parsed_vk: Box<MlDsa44VerifyingKey>,
 }
+
+impl std::fmt::Debug for Secp256k1MlDsa44PublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Secp256k1MlDsa44PublicKey")
+            .field("secp256k1", &self.secp256k1)
+            .field("ml_dsa_44", &self.ml_dsa_44)
+            .finish()
+    }
+}
+
+impl PartialEq for Secp256k1MlDsa44PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.secp256k1 == other.secp256k1 && self.ml_dsa_44 == other.ml_dsa_44
+    }
+}
+
+impl Eq for Secp256k1MlDsa44PublicKey {}
 
 /// Raw deserialization mirror validated by [`Secp256k1MlDsa44PublicKey::new`].
 #[derive(Deserialize)]
@@ -71,12 +93,14 @@ impl TryFrom<UncheckedHybridSigPublicKey> for Secp256k1MlDsa44PublicKey {
 
 impl Secp256k1MlDsa44PublicKey {
     /// Construct a validated hybrid verification key after checking that `secp256k1` decodes to a
-    /// valid SEC1 compressed `secp256k1` curve point.
+    /// non-identity SEC1 compressed `secp256k1` curve point and pre-decoding `ml_dsa_44`.
     pub fn new(secp256k1: PublicKey<33>, ml_dsa_44: MlDsa44PublicKey) -> Result<Self> {
-        let _ = K256PublicKey::try_from(secp256k1)?;
+        let _ = NonIdentityPoint::<Secp256k1>::try_from(secp256k1)?;
+        let parsed_vk = ml_dsa::decode_verifying_key(&ml_dsa_44)?;
         Ok(Self {
             secp256k1,
             ml_dsa_44,
+            parsed_vk,
         })
     }
 
@@ -121,7 +145,7 @@ impl Secp256k1MlDsa44PublicKey {
             return false;
         };
         secp256k1::verify(msg, &self.secp256k1.address(), k256_sig)
-            && ml_dsa::verify(msg, mldsa_sig, &self.ml_dsa_44)
+            && ml_dsa::verify_decoded(msg, mldsa_sig, &self.parsed_vk)
     }
 }
 

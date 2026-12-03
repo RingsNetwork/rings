@@ -105,6 +105,14 @@ impl Delegation {
         pack_delegation(&self.delegator, self.delegatee_did, self.ts_ms, self.ttl_ms).into_bytes()
     }
 
+    /// Allocation-free strict upper bound on the Postcard-encoded byte length of `self`, valid
+    /// even before `delegator_signature` length verification.
+    pub(crate) fn encoded_upper_bound_bytes(&self) -> usize {
+        // `delegatee_did` (20) + widest `Account::MlDsa44` (`1 + 2 + 1312 = 1315`) + `ttl_ms` (<= 10)
+        // + `ts_ms` (<= 10) + `delegator_signature` varint (<= 10) = 1365 <= 1400.
+        1_400usize.saturating_add(self.delegator_signature.len())
+    }
+
     /// Return the DID derived from the delegatee public signing key.
     pub fn delegatee_did(&self) -> Did {
         self.delegatee_did

@@ -44,6 +44,9 @@ pub const ML_DSA_44_SIGNATURE_BYTES: usize = 2420;
 /// Heap-allocated `ML-DSA-44` public key (`1,312` bytes).
 pub type MlDsa44PublicKey = BoxedPublicKey<ML_DSA_44_PUBLIC_KEY_BYTES>;
 
+/// Pre-decoded FIPS 204 `ML-DSA-44` verifying key with cached NTT matrix `Â` and transcript hash `tr`.
+pub(super) type MlDsa44VerifyingKey = VerifyingKey<MlDsa44>;
+
 /// Adapter bridging `rand` 0.8's [`RngCore`] (including [`SystemEntropy`] simulation overrides)
 /// to `ml-dsa`'s `rand_core` 0.10 [`TryCryptoRng`] trait without enabling `getrandom` on `ml-dsa`.
 struct Rand08TryCryptoRng<'a, R: RngCore + ?Sized>(&'a mut R);
@@ -217,6 +220,12 @@ impl<'de> serde::de::Visitor<'de> for MlDsa44SecretKeyVisitor {
     where E: serde::de::Error {
         MlDsa44SecretKey::from_seed_slice(value).map_err(E::custom)
     }
+
+    fn visit_byte_buf<E>(self, value: Vec<u8>) -> std::result::Result<Self::Value, E>
+    where E: serde::de::Error {
+        let raw = Zeroizing::new(value);
+        self.visit_bytes(&raw)
+    }
 }
 
 impl<'de> Deserialize<'de> for MlDsa44SecretKey {
@@ -230,17 +239,32 @@ impl<'de> Deserialize<'de> for MlDsa44SecretKey {
     }
 }
 
-/// Verify a `2,420`-byte `ML-DSA-44` signature over `msg` (`ctx = b""`) against `pubkey`.
-pub fn verify(msg: &[u8], sig: &[u8], pubkey: &MlDsa44PublicKey) -> bool {
+/// Decode a `1,312`-byte [`MlDsa44PublicKey`] onto the heap with pre-expanded `Â` and `tr`.
+pub(super) fn decode_verifying_key(pubkey: &MlDsa44PublicKey) -> Result<Box<MlDsa44VerifyingKey>> {
+    let enc_vk = EncodedVerifyingKey::<MlDsa44>::try_from(pubkey.as_bytes().as_slice())
+        .map_err(|_| Error::PublicKeyBadFormat)?;
+    Ok(Box::new(VerifyingKey::<MlDsa44>::decode(&enc_vk)))
+}
+
+/// Verify a `2,420`-byte `ML-DSA-44` signature over `msg` (`ctx = b""`) against a pre-decoded
+/// [`MlDsa44VerifyingKey`].
+pub(super) fn verify_decoded(msg: &[u8], sig: &[u8], vk: &MlDsa44VerifyingKey) -> bool {
     if sig.len() != ML_DSA_44_SIGNATURE_BYTES {
         return false;
     }
     let Ok(parsed_sig) = Signature::<MlDsa44>::try_from(sig) else {
         return false;
     };
-    let Ok(enc_vk) = EncodedVerifyingKey::<MlDsa44>::try_from(pubkey.as_bytes().as_slice()) else {
+    vk.verify_with_context(msg, &[], &parsed_sig)
+}
+
+/// Verify a `2,420`-byte `ML-DSA-44` signature over `msg` (`ctx = b""`) against `pubkey`.
+pub fn verify(msg: &[u8], sig: &[u8], pubkey: &MlDsa44PublicKey) -> bool {
+    if sig.len() != ML_DSA_44_SIGNATURE_BYTES {
+        return false;
+    }
+    let Ok(vk) = decode_verifying_key(pubkey) else {
         return false;
     };
-    let vk = VerifyingKey::<MlDsa44>::decode(&enc_vk);
-    vk.verify_with_context(msg, &[], &parsed_sig)
+    verify_decoded(msg, sig, &vk)
 }

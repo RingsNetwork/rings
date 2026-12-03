@@ -412,6 +412,14 @@ impl<'de> Deserialize<'de> for Seed128Codec {
                 out.copy_from_slice(value);
                 Ok(Seed128Codec(out))
             }
+
+            fn visit_byte_buf<E: serde::de::Error>(
+                self,
+                value: Vec<u8>,
+            ) -> std::result::Result<Self::Value, E> {
+                let raw = Zeroizing::new(value);
+                self.visit_bytes(&raw)
+            }
         }
         if deserializer.is_human_readable() {
             deserializer.deserialize_str(Visitor)

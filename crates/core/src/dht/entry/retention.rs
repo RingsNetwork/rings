@@ -128,7 +128,6 @@ use crate::consts::ENTRY_CO_REGISTERS_MAX_LEN;
 use crate::consts::ENTRY_PAYLOAD_MAX_BYTES;
 use crate::consts::ENTRY_PROOF_MAX_LEN;
 use crate::consts::MAX_ADMITTED_HLC_COUNTER;
-use crate::consts::MAX_PROOF_BUNDLE_BYTES;
 use crate::consts::MAX_RELAY_INBOX_TTL_MS;
 use crate::consts::MAX_TTL_MS;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
@@ -583,26 +582,8 @@ impl Entry {
                 bound: ENTRY_CO_DOTS_MAX_LEN,
             });
         }
-        // Strict upper bound (`8,600` B) on one widest `SLH-DSA-SHA2-128s` proof item at
-        // `MAX_MERKLE_PROOF_DEPTH`: carriers below `1,707` proofs pass in `O(1)`, while denser
-        // carriers measure the deduplicated `WireProofBundle` and refuse before storage mutation
-        // so `WireEntryCrdt` never silently drops actor proofs (#1401).
-        const WIDEST_SINGLE_PROOF_UPPER_BYTES: usize = 8_600;
-        if self.kind == EntryKind::Data
-            && self
-                .crdt
-                .proofs
-                .len()
-                .saturating_mul(WIDEST_SINGLE_PROOF_UPPER_BYTES)
-                > MAX_PROOF_BUNDLE_BYTES
-        {
-            let encoded_bytes = super::provenance::encoded_proof_bundle_len(&self.crdt.proofs)?;
-            if encoded_bytes > MAX_PROOF_BUNDLE_BYTES {
-                return Err(Error::EntryElementsExceedMax {
-                    count: encoded_bytes,
-                    bound: MAX_PROOF_BUNDLE_BYTES,
-                });
-            }
+        if self.kind == EntryKind::Data {
+            super::provenance::check_proof_bundle_bound(&self.crdt.proofs)?;
         }
         Ok(())
     }

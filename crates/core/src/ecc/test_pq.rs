@@ -350,3 +350,46 @@ fn hybrid_secp256k1_ml_kem_768_ietf_fips_203_kat_and_modulus_tightness() {
     assert!(Secp256k1MlKem768PublicKey::new(bad_point, pk.ml_kem_768().clone()).is_err());
     assert!(Secp256k1MlKem768Ciphertext::new(bad_point, ct.ml_kem_768().clone()).is_err());
 }
+
+#[test]
+fn boxed_public_key_sequence_deserializer_enforces_exact_length() {
+    use serde::de::value::Error as DeValueError;
+    use serde::de::value::SeqDeserializer;
+    use serde::Deserialize;
+
+    use super::BoxedPublicKey;
+
+    struct NonHumanSeq<'a>(&'a [u8]);
+
+    impl<'de> serde::Deserializer<'de> for NonHumanSeq<'_> {
+        type Error = DeValueError;
+
+        fn is_human_readable(&self) -> bool {
+            false
+        }
+
+        fn deserialize_bytes<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where V: serde::de::Visitor<'de> {
+            visitor.visit_seq(SeqDeserializer::new(self.0.iter().copied()))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+
+        fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where V: serde::de::Visitor<'de> {
+            self.deserialize_bytes(visitor)
+        }
+    }
+
+    let exact = [0x5Au8; 64];
+    let decoded = BoxedPublicKey::<64>::deserialize(NonHumanSeq(&exact)).expect("exact seq");
+    assert_eq!(decoded.as_bytes(), &exact);
+
+    assert!(BoxedPublicKey::<64>::deserialize(NonHumanSeq(&exact[..63])).is_err());
+    let oversized = [0x5Au8; 65];
+    assert!(BoxedPublicKey::<64>::deserialize(NonHumanSeq(&oversized)).is_err());
+}

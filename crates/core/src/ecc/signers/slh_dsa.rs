@@ -233,6 +233,12 @@ impl<'de> serde::de::Visitor<'de> for SlhDsa128sSecretKeyVisitor {
     where E: serde::de::Error {
         SlhDsa128sSecretKey::from_slice(value).map_err(E::custom)
     }
+
+    fn visit_byte_buf<E>(self, value: Vec<u8>) -> std::result::Result<Self::Value, E>
+    where E: serde::de::Error {
+        let raw = Zeroizing::new(value);
+        self.visit_bytes(&raw)
+    }
 }
 
 impl<'de> Deserialize<'de> for SlhDsa128sSecretKey {

@@ -290,6 +290,18 @@ fn test_floor_bounds_proof_supremum_conflicting_retract_and_restart_floor() -> R
             if count > bound && bound == MAX_PROOF_BUNDLE_BYTES
     ));
 
+    // Unverified pre-admission soundness: even a single proof item carrying an oversized
+    // `delegator_signature` (`> MAX_PROOF_BUNDLE_BYTES`) cannot slip past `check_tombstone_bound`.
+    let mut single_oversized_sig_entry = Entry::new(topic, vec![Bytes::from("x")], EntryKind::Data);
+    let mut single_oversized_item = widest_mutation.clone();
+    single_oversized_item.proof.sig = vec![0xEE; MAX_PROOF_BUNDLE_BYTES + 64];
+    single_oversized_sig_entry.crdt.proofs = vec![single_oversized_item];
+    assert!(matches!(
+        single_oversized_sig_entry.check_tombstone_bound(),
+        Err(Error::EntryElementsExceedMax { count, bound })
+            if count > bound && bound == MAX_PROOF_BUNDLE_BYTES
+    ));
+
     let d1 = EntryDot::for_index(EntryVersion::new(NOW_MS + 10, attacker, attacker), 0)?;
     let d2 = EntryDot::for_index(EntryVersion::new(NOW_MS + 20, attacker, attacker), 0)?;
     let mut conflicting_dot_tomb = Entry::new(

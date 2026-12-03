@@ -70,7 +70,7 @@ fn hybrid_delegatee_supports_all_eight_classical_and_pq_account_delegators() {
         )
         .expect("mint hybrid delegatee key");
         assert_eq!(key.delegator_did(), expected_delegator_did);
-        // Key-separation invariant (`F2`): signing and KEM `secp256k1` points MUST differ.
+        // Key-separation law: signing and KEM `secp256k1` curve points MUST differ.
         assert_ne!(
             key.signing_public_key().secp256k1(),
             key.kem_public_key().secp256k1()
@@ -172,7 +172,7 @@ fn hybrid_delegatee_compact_128_byte_seed_persistence_and_tightness_rejection() 
     );
     assert!(serde_json::from_value::<HybridDelegation>(del_json).is_err());
 
-    // Tightness (`F2` + `M2` + `M3`):
+    // Tightness laws:
     // 1. Reusing the signing `secp256k1` curve point in `delegatee_kem_pubkey` MUST fail `HybridDelegation::new`.
     let reused_kem_pk = Secp256k1MlKem768PublicKey::new(
         del.delegatee_signing_pubkey().secp256k1(),
@@ -191,7 +191,7 @@ fn hybrid_delegatee_compact_128_byte_seed_persistence_and_tightness_rejection() 
         Err(Error::InvalidPublicKey)
     ));
 
-    // 2. Wrong-length `delegator_signature` MUST fail `HybridDelegation::new` and deserialization (`M2`).
+    // 2. Wrong-length `delegator_signature` MUST fail `HybridDelegation::new` and deserialization.
     assert!(matches!(
         HybridDelegation::new(
             del.delegatee_signing_pubkey().clone(),
@@ -204,7 +204,7 @@ fn hybrid_delegatee_compact_128_byte_seed_persistence_and_tightness_rejection() 
         Err(Error::VerifySignatureFailed)
     ));
 
-    // 3. Malformed delegator strings MUST fail `unsigned_proof()` closed rather than emitting `Did::default()` (`M3`).
+    // 3. Malformed delegator strings MUST fail `unsigned_proof()` closed rather than emitting `Did::default()`.
     let bad_builder = HybridDelegationBuilder::new_with_rng(
         "not-a-valid-key".into(),
         "unknown-alg".into(),

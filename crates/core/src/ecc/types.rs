@@ -177,7 +177,7 @@ impl<'de, const SIZE: usize> Deserialize<'de> for PublicKey<SIZE> {
 /// - Binary formats (`is_human_readable() == false`): length-checked byte slice (`serialize_bytes`
 ///   / `deserialize_bytes` of exact length `SIZE`), traced as `BYTES` by `serde-reflection`.
 #[derive(PartialEq, Eq, Debug, Clone)]
-pub struct BoxedPublicKey<const SIZE: usize>(pub Box<[u8; SIZE]>);
+pub struct BoxedPublicKey<const SIZE: usize>(Box<[u8; SIZE]>);
 
 /// Serde visitor for deserializing [`BoxedPublicKey`] from Base58Check strings or byte slices.
 struct BoxedPublicKeyVisitor<const SIZE: usize>;
@@ -267,6 +267,9 @@ impl<'de, const SIZE: usize> serde::de::Visitor<'de> for BoxedPublicKeyVisitor<S
                 .next_element()?
                 .ok_or_else(|| serde::de::Error::invalid_length(index, &self))?;
             bytes.push(byte);
+        }
+        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+            return Err(serde::de::Error::invalid_length(SIZE + 1, &self));
         }
         let boxed: Box<[u8; SIZE]> = bytes
             .into_boxed_slice()
