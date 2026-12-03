@@ -1,22 +1,22 @@
-//! Standalone CLI entrypoint for the Rings signature-authenticated TURN server.
+//! Standalone CLI entrypoint for the Rings stateless AEAD ticket-authenticated TURN server (#1403).
 
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
 use rings_core::dht::Did;
-use rings_core::ecc::SecretKey;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::utils::SystemClock;
 use rings_turn::RelayAddressConfig;
 use rings_turn::RelayPeerPolicy;
 use rings_turn::TurnAdmissionPolicy;
 use rings_turn::TurnServer;
 use rings_turn::TurnServerConfig;
+use rings_turn::TurnTicketKeyring;
 use rings_turn::DEFAULT_MAX_ALLOCATIONS;
 use rings_turn::DEFAULT_MAX_NONCES;
 use rings_turn::DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION;
@@ -25,15 +25,16 @@ use rings_turn::DEFAULT_MAX_RESERVATION_TTL;
 use rings_turn::DEFAULT_PORT_RANGE_MAX_RETRIES;
 use rings_turn::DEFAULT_TURN_REALM;
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "rings-turn",
     version,
-    about = "Signature-authenticated RFC 5766 TURN server for Rings Network"
+    about = "Post-quantum KEM and stateless AEAD ticket-authenticated RFC 5766 TURN server for Rings Network"
 )]
 struct Cli {
-    /// UDP socket address to listen on for STUN/TURN requests.
+    /// UDP/TCP socket address to listen on for STUN/TURN requests.
     #[arg(long, env = "RINGS_TURN_LISTEN", default_value = "0.0.0.0:3478")]
     listen: SocketAddr,
 
@@ -41,23 +42,25 @@ struct Cli {
     #[arg(long, env = "RINGS_TURN_REALM", default_value = DEFAULT_TURN_REALM)]
     realm: String,
 
-    /// Optional hex-encoded 32-byte secp256k1 server secret key used for ECDH TURN authentication.
-    /// When omitted, an ephemeral secp256k1 keypair is generated on startup.
-    #[arg(long, env = "RINGS_TURN_SERVER_KEY")]
-    server_key: Option<String>,
+    /// Optional hex-encoded 96-byte `Secp256k1MlKem768SecretKey` seed (`k256_scalar || mlkem768_seed`).
+    /// When omitted, a fresh hybrid KEM keypair is generated on startup.
+    #[arg(long, env = "RINGS_TURN_SERVER_KEM_KEY")]
+    server_kem_key: Option<String>,
+
+    /// Optional hex-encoded 32-byte `ChaCha20-Poly1305` symmetric ticket key (`key_id = 0`).
+    /// When omitted, a fresh random symmetric ticket key is generated on startup.
+    #[arg(long, env = "RINGS_TURN_TICKET_KEY")]
+    ticket_key: Option<String>,
 
     /// Public IPv4/IPv6 address advertised in XOR-RELAYED-ADDRESS.
-    /// Defaults to the relay bind IP (or localhost of the relay bind IP's family when unspecified).
     #[arg(long, env = "RINGS_TURN_PUBLIC_IP")]
     public_ip: Option<IpAddr>,
 
-    /// Optional public IPv4/IPv6 address advertised for the TURN UDP listener URL.
-    /// Defaults to `--public-ip` when its address family matches `--listen`, or the listener IP.
+    /// Optional public IPv4/IPv6 address advertised for the TURN listener URL.
     #[arg(long, env = "RINGS_TURN_ADVERTISED_IP")]
     advertised_ip: Option<IpAddr>,
 
     /// Local IPv4/IPv6 address bound when allocating relay UDP sockets.
-    /// Defaults to the listener IP.
     #[arg(long, env = "RINGS_TURN_RELAY_BIND_IP")]
     relay_bind_ip: Option<IpAddr>,
 
@@ -122,8 +125,7 @@ struct Cli {
     )]
     channel_bind_timeout_secs: u64,
 
-    /// Optional allowlist of delegator DIDs allowed to allocate TURN relays.
-    /// When omitted, any cryptographically valid and live Rings Delegation is admitted.
+    /// Optional allowlist of principal DIDs allowed to allocate TURN relays.
     #[arg(
         long = "allow-did",
         env = "RINGS_TURN_ALLOW_DIDS",
@@ -134,17 +136,27 @@ struct Cli {
 
 impl Cli {
     fn into_config(self) -> Result<TurnServerConfig, String> {
-        let server_key = match self.server_key {
+        let server_kem_key = match self.server_kem_key {
             Some(ref raw) => {
                 let trimmed = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
-                SecretKey::from_str(trimmed)
-                    .map_err(|e| format!("invalid --server-key hex scalar: {e}"))?
+                let seed_bytes = Zeroizing::new(
+                    hex::decode(trimmed)
+                        .map_err(|e| format!("invalid --server-kem-key hex seed: {e}"))?,
+                );
+                Secp256k1MlKem768SecretKey::from_seed_slice(&seed_bytes)
+                    .map_err(|e| format!("invalid --server-kem-key 96-byte seed: {e}"))?
             }
-            None => SecretKey::random(),
+            None => Secp256k1MlKem768SecretKey::random(),
+        };
+
+        let ticket_keyring = match self.ticket_key {
+            Some(ref raw) => TurnTicketKeyring::from_hex_key(0, raw)
+                .map_err(|e| format!("invalid --ticket-key 32-byte hex key: {e}"))?,
+            None => TurnTicketKeyring::random(),
         };
 
         let bind_ip = self.relay_bind_ip.unwrap_or_else(|| self.listen.ip());
-        let relay_ip = self.public_ip.unwrap_or_else(|| match bind_ip {
+        let relay_ip = self.public_ip.unwrap_or(match bind_ip {
             ip if !ip.is_unspecified() => ip,
             IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -196,7 +208,8 @@ impl Cli {
             listen_addr: self.listen,
             advertised_ip,
             realm: self.realm,
-            server_key,
+            server_kem_key,
+            ticket_keyring,
             relay,
             peer_policy,
             max_nonces: self.max_nonces.max(1),
@@ -237,15 +250,15 @@ async fn main() {
     let ice_url = server
         .ice_server_base_url()
         .unwrap_or_else(|_| format!("turn://{}", server.advertised_addr()));
-    let server_pubkey = server
-        .server_pubkey()
-        .to_base58_string()
+    let server_kem_pubkey = server
+        .server_kem_pubkey()
+        .to_base58_check()
         .unwrap_or_default();
     tracing::info!(
         listen_addr = %server.local_addr(),
         advertised_addr = %server.advertised_addr(),
         realm = %server.realm(),
-        %server_pubkey,
+        %server_kem_pubkey,
         %ice_url,
         "rings-turn server started; waiting for Ctrl-C"
     );
@@ -267,8 +280,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_into_config_preserves_wildcard_listener_address_family() {
-        let v6_cli = Cli::parse_from(["rings-turn", "--listen", "[::]:3478"]);
+    fn cli_into_config_preserves_wildcard_listener_address_family_and_parses_pq_keys() {
+        let kem_hex = "11".repeat(96);
+        let tkt_hex = "22".repeat(32);
+        let v6_cli = Cli::parse_from([
+            "rings-turn",
+            "--listen",
+            "[::]:3478",
+            "--server-kem-key",
+            &kem_hex,
+            "--ticket-key",
+            &tkt_hex,
+        ]);
         let v6_config = v6_cli
             .into_config()
             .expect("IPv6 wildcard listener config should be valid");

@@ -480,21 +480,26 @@ mod tests {
         use rings_core::utils::ManualClock;
         use rings_transport::core::transport::SharedTransport;
         use rings_turn::format_turn_server_url;
-        use rings_turn::TurnCredentialSigner;
+        use rings_turn::StatelessTurnTicket;
+        use rings_turn::TurnTicketAuthority;
+        use rings_turn::TurnTicketMinter;
+        use rings_turn::TurnTicketSubject;
 
         use crate::processor::NodeNetworkParameters;
         use crate::processor::ProcessorBuilder;
         use crate::processor::ProcessorConfig;
         use crate::processor::SessionRotationCommit;
         use crate::processor::TransportNetworkConfig;
+        use crate::processor::TurnCredentialMode;
+        use crate::processor::WebrtcNetworkParameters;
 
-        /// Fault-injectable [`NodeNetworkParameters`] wrapper around [`TransportNetworkConfig`]
+        /// Fault-injectable [`NodeNetworkParameters`] wrapper around [`WebrtcNetworkParameters`]
         /// that counts phase-1 `prepare_session_key_rotation` calls vs phase-2 commit executions
         /// and allows injecting phase-1 preparation failures.
         #[derive(Clone, Debug)]
         struct FaultInjectableNetworkParams {
-            /// Underlying assisted-traversal transport configuration.
-            inner: TransportNetworkConfig,
+            /// Underlying assisted-traversal WebRTC configuration.
+            inner: WebrtcNetworkParameters,
             /// When `true`, `prepare_session_key_rotation` fails before mutating the transport.
             fail_rotation: Arc<AtomicBool>,
             /// Count of phase-1 preparation calls.
@@ -504,7 +509,7 @@ mod tests {
         }
 
         impl NodeNetworkParameters for FaultInjectableNetworkParams {
-            /// Delegate initial transport construction to the inner [`TransportNetworkConfig`].
+            /// Delegate initial transport construction to the inner [`WebrtcNetworkParameters`].
             fn build_transport(
                 &self,
                 delegatee_key: &DelegateeKey,
@@ -512,13 +517,13 @@ mod tests {
                 NodeNetworkParameters::build_transport(&self.inner, delegatee_key)
             }
 
-            /// Delegate endpoint hint inspection to the inner [`TransportNetworkConfig`].
+            /// Delegate endpoint hint inspection to the inner [`WebrtcNetworkParameters`].
             fn endpoint_hint(&self) -> Option<&str> {
                 NodeNetworkParameters::endpoint_hint(&self.inner)
             }
 
             /// Fail in phase 1 when `fail_rotation` is armed; otherwise prepare the inner
-            /// [`TransportNetworkConfig`] rotation without mutating `transport`.
+            /// [`WebrtcNetworkParameters`] rotation without mutating `transport`.
             fn prepare_session_key_rotation(
                 &self,
                 transport: &SharedTransport,
@@ -545,24 +550,30 @@ mod tests {
 
         let delegator = SecretKey::random();
         let other_delegator = SecretKey::random();
-        let turn_server_pubkey = SecretKey::random().pubkey();
+        let t0: u128 = 1_800_000_000_000;
+        let clock = Arc::new(ManualClock::new(t0));
+        let authority = Arc::new(TurnTicketAuthority::with_clock(clock.clone()));
         let turn_url =
-            format_turn_server_url("turn://turn.rings.rs:3478", turn_server_pubkey).unwrap();
+            format_turn_server_url("turn://turn.rings.rs:3478", authority.server_kem_pubkey())
+                .unwrap();
         let raw_ice = format!("stun://stun.l.google.com:19302;{turn_url}");
 
-        let t0: u128 = 1_800_000_000_000;
         let ttl_ms = u64::try_from(4 * SIGNING_HORIZON_LEAD_MS).unwrap_or(u64::MAX);
         let k0 = DelegateeKey::new_with_seckey_at(&delegator, ttl_ms, t0).unwrap();
-        let clock = Arc::new(ManualClock::new(t0));
         let fail_rotation = Arc::new(AtomicBool::new(false));
         let prepare_calls = Arc::new(AtomicUsize::new(0));
         let commit_calls = Arc::new(AtomicUsize::new(0));
         let persisted_disk_key = Arc::new(Mutex::new(k0.clone()));
 
-        let config = ProcessorConfig::new(1, raw_ice.clone(), k0.clone(), 15)
-            .with_clock(clock)
+        let webrtc_inner =
+            WebrtcNetworkParameters::new(TransportNetworkConfig::new(raw_ice.clone(), None, None))
+                .with_credential_mode(TurnCredentialMode::Delegatee(
+                    Arc::clone(&authority) as Arc<dyn TurnTicketMinter>
+                ));
+        let config = ProcessorConfig::new(1, String::new(), k0.clone(), 15)
+            .with_clock(clock.clone())
             .with_network_parameters(FaultInjectableNetworkParams {
-                inner: TransportNetworkConfig::new(raw_ice.clone(), None, None),
+                inner: webrtc_inner,
                 fail_rotation: Arc::clone(&fail_rotation),
                 prepare_calls: Arc::clone(&prepare_calls),
                 commit_calls: Arc::clone(&commit_calls),
@@ -579,7 +590,6 @@ mod tests {
             let k_transport = processor
                 .session_transport_credentials()
                 .expect("transport must report active session credentials");
-            let expected_credentials = expected_key.sign_ice_servers(&raw_ice).unwrap();
 
             assert_eq!(
                 k_ring.delegatee_public_key(),
@@ -596,9 +606,19 @@ mod tests {
                 expected_key.delegatee_public_key(),
                 "k_swarm diverged from k_ring"
             );
+            let parsed =
+                rings_transport::ice_server::parse_ice_servers_strict(&k_transport).unwrap();
+            assert_eq!(parsed.len(), 2);
+            let ticket = StatelessTurnTicket::from_stun_username(&parsed[1].username).unwrap();
+            let opened = authority.open_ticket(&ticket).unwrap();
             assert_eq!(
-                k_transport, expected_credentials,
-                "k_transport diverged from k_ring session credentials"
+                opened.subject,
+                TurnTicketSubject::PrincipalLease(expected_key.delegator_did())
+            );
+            assert_eq!(
+                u128::from(opened.expires_at_ms),
+                expected_key.delegation().expires_at_ms(),
+                "k_transport ticket expiry diverged from k_ring delegation expiry"
             );
         };
 
@@ -606,6 +626,7 @@ mod tests {
 
         let h0 = processor.signing_horizon().horizon_ms();
         let renew_ms = h0 - SIGNING_HORIZON_LEAD_MS;
+        clock.set(renew_ms);
         let k1 = DelegateeKey::new_with_seckey_at(&delegator, ttl_ms, renew_ms).unwrap();
 
         // 1. MintErr: failure at Stage 1 preserves (k0, k0, k0, k0).
@@ -695,6 +716,7 @@ mod tests {
 
         // 7. Subsequent TransportPrepareErr from committed state `k1` preserves (k1, k1, k1, k1).
         let renew_ms_2 = h1.horizon_ms() - SIGNING_HORIZON_LEAD_MS;
+        clock.set(renew_ms_2);
         let k2 = DelegateeKey::new_with_seckey_at(&delegator, ttl_ms, renew_ms_2).unwrap();
         fail_rotation.store(true, Ordering::SeqCst);
         let rot_err_2 = processor.renew_delegatee_key_with(
@@ -714,12 +736,26 @@ mod tests {
         //    fails at `Swarm::validate_next_delegatee_key` BEFORE `prepare_session_key_rotation`
         //    or `persist(next)` ever runs.
         {
+            let skew_authority = Arc::new(TurnTicketAuthority::with_clock(Arc::new(
+                ManualClock::new(t0),
+            )));
+            let skew_url = format_turn_server_url(
+                "turn://turn.rings.rs:3478",
+                skew_authority.server_kem_pubkey(),
+            )
+            .unwrap();
+            let skew_ice = format!("stun://stun.l.google.com:19302;{skew_url}");
             let skew_prepares = Arc::new(AtomicUsize::new(0));
             let skew_commits = Arc::new(AtomicUsize::new(0));
             let skew_disk = Arc::new(Mutex::new(k0.clone()));
-            let skew_cfg = ProcessorConfig::new(1, raw_ice.clone(), k0.clone(), 15)
+            let skew_cfg = ProcessorConfig::new(1, String::new(), k0.clone(), 15)
                 .with_network_parameters(FaultInjectableNetworkParams {
-                    inner: TransportNetworkConfig::new(raw_ice.clone(), None, None),
+                    inner: WebrtcNetworkParameters::new(TransportNetworkConfig::new(
+                        skew_ice, None, None,
+                    ))
+                    .with_credential_mode(TurnCredentialMode::Delegatee(
+                        skew_authority as Arc<dyn TurnTicketMinter>,
+                    )),
                     fail_rotation: Arc::new(AtomicBool::new(false)),
                     prepare_calls: Arc::clone(&skew_prepares),
                     commit_calls: Arc::clone(&skew_commits),
@@ -770,6 +806,7 @@ mod tests {
         {
             let renew_ms_3 =
                 DelegationHorizon::of(&k2.delegation()).horizon_ms() - SIGNING_HORIZON_LEAD_MS;
+            clock.set(renew_ms_3);
             let k3 = DelegateeKey::new_with_seckey_at(&delegator, ttl_ms, renew_ms_3).unwrap();
             let entered_b = Arc::new(std::sync::Barrier::new(2));
             let release_b = Arc::new(std::sync::Barrier::new(2));

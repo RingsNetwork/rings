@@ -1,11 +1,13 @@
 //! Wire golden vectors for `rings-turn-service` (`TurnServiceDescriptor` and `turn.ticket`
 //! fixed-width frames), pinned against [`WIRE_VERSION`] outside `rings-core` and `rings-node`.
 
+use rand::RngCore;
 use rings_core::consts::DEFAULT_DELEGATION_TTL_MS;
 use rings_core::delegation::Account;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::ecc::keccak256;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::SecretKey;
 use rings_core::ecc::VerificationPublicKey;
 use rings_core::message::MessageSigner;
@@ -14,10 +16,15 @@ use rings_node::descriptor::RegistryElement;
 use rings_node::descriptor::SignedDescriptor;
 use rings_node::descriptor::SignedDescriptorBody;
 use rings_node::onion::OnionProcessEpoch;
-use rings_turn::SignedTurnSessionTicket;
+use rings_turn::IssuedTurnTicket;
+use rings_turn::PendingTurnKemClient;
+use rings_turn::TurnTicketClaims;
+use rings_turn::TurnTicketKeyring;
+use rings_turn::TurnTicketSubject;
 use serde_reflection::Samples;
 use serde_reflection::Tracer;
 use serde_reflection::TracerConfig;
+use zeroize::Zeroizing;
 
 use crate::decode_turn_ticket_outcome;
 use crate::decode_turn_ticket_request;
@@ -34,7 +41,7 @@ use crate::TURN_TICKET_INVOKE_SHAPE;
 
 const PINNED: (u16, &str) = (
     8,
-    "fb21edd13c9d3bd2a598615cd85e832326bb369eaa0984b3870ea50e3d3a67be",
+    "bf3fce616d1eb6806ae31855a41e8228158dbdc9d01cecc0b88cd5e55abe8e90",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -113,15 +120,58 @@ impl GoldenActor {
     }
 }
 
+struct GoldenRng {
+    seed: [u8; 32],
+    counter: u64,
+}
+
+impl GoldenRng {
+    const fn new(seed: [u8; 32]) -> Self {
+        Self { seed, counter: 0 }
+    }
+}
+
+impl RngCore for GoldenRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut buf = [0u8; 4];
+        self.fill_bytes(&mut buf);
+        u32::from_le_bytes(buf)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut buf = [0u8; 8];
+        self.fill_bytes(&mut buf);
+        u64::from_le_bytes(buf)
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for chunk in dest.chunks_mut(32) {
+            let mut input = [0u8; 40];
+            input[..32].copy_from_slice(&self.seed);
+            input[32..40].copy_from_slice(&self.counter.to_be_bytes());
+            self.counter = self.counter.wrapping_add(1);
+            let block = keccak256(&input);
+            chunk.copy_from_slice(&block[..chunk.len()]);
+        }
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
 #[test]
 fn turn_service_wire_goldens_match_pinned_version() {
     let alice = GoldenActor::new(ALICE_ACCOUNT_SEED, ALICE_DELEGATEE_SEED);
-    let server_key = fixture_secret(BOB_SERVER_SEED);
-    let server_pubkey = server_key.pubkey();
+    let server_kem_key = Secp256k1MlKem768SecretKey::from_seed([BOB_SERVER_SEED; 96]).unwrap();
+    let server_kem_pubkey = server_kem_key.public_key().unwrap();
+    let server_kem_fingerprint = keccak256(&server_kem_pubkey.to_bytes());
     let ephemeral_pk = alice.delegatee_key.delegatee_public_key();
     let process_epoch = OnionProcessEpoch::new([0x33; 16]);
+    let mut rng = GoldenRng::new([0x44; 32]);
 
-    let mut tracer = Tracer::new(TracerConfig::default());
+    let mut tracer = Tracer::new(TracerConfig::default().record_samples_for_structs(true));
     let mut samples = Samples::new();
 
     let body = TurnServiceDescriptorBody {
@@ -131,7 +181,7 @@ fn turn_service_wire_goldens_match_pinned_version() {
         process_epoch,
         network_id: GOLDEN_NETWORK_ID,
         turn_url: "turn://turn.rings.rs:3478".to_string(),
-        server_pubkey,
+        server_kem_pubkey: server_kem_pubkey.clone(),
         fresh_for_ms: 90_000,
         expires_at_ms: u64::try_from(GOLDEN_EPOCH_MS + 90_000).unwrap(),
     };
@@ -154,23 +204,35 @@ fn turn_service_wire_goldens_match_pinned_version() {
     tracer.trace_value(&mut samples, &body).unwrap();
     tracer.trace_value(&mut samples, &descriptor).unwrap();
 
+    let (_pending_kem, kem_capsule) =
+        PendingTurnKemClient::encapsulate_capsule_with_rng(&server_kem_pubkey, &mut rng).unwrap();
     let ticket_req = TurnTicketRequest {
-        ephemeral_client_pubkey: ephemeral_pk,
+        kem_capsule,
         ttl_ms: 60_000,
     };
     tracer.trace_value(&mut samples, &ticket_req).unwrap();
 
-    let signed_ticket = SignedTurnSessionTicket::issue(
-        [0x77; 16],
-        ephemeral_pk,
-        u64::try_from(GOLDEN_EPOCH_MS + 60_000).unwrap(),
-        &server_key,
-    )
-    .unwrap();
-    let issued = TurnTicketOutcome::Issued {
-        ticket: signed_ticket,
-        server_pubkey,
+    let keyring = TurnTicketKeyring::from_active_key(0, [0x55; 32]);
+    let expires_at_ms = u64::try_from(GOLDEN_EPOCH_MS + 60_000).unwrap();
+    let claims = TurnTicketClaims {
+        session_id: [0x77; 16],
+        subject: TurnTicketSubject::AnonymousReservation,
+        credential_secret: Zeroizing::new([0x88; 16]),
+        expires_at_ms,
     };
+    let stateless_ticket = keyring.seal_with_rng(&claims, &mut rng).unwrap();
+    let grant = IssuedTurnTicket {
+        ticket: stateless_ticket.clone(),
+        session_id: [0x77; 16],
+        credential_seed: [0x99; 16],
+        expires_at_ms,
+    };
+    let issued = TurnTicketOutcome::Issued {
+        grant: grant.clone(),
+        server_kem_fingerprint,
+    };
+    tracer.trace_value(&mut samples, &stateless_ticket).unwrap();
+    tracer.trace_value(&mut samples, &grant).unwrap();
     tracer.trace_value(&mut samples, &issued).unwrap();
     tracer.trace_type::<TurnTicketOutcome>(&samples).unwrap();
     tracer.trace_type::<TurnTicketRejection>(&samples).unwrap();

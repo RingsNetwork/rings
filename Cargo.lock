@@ -4916,14 +4916,17 @@ version = "1.0.0-pre.14"
 dependencies = [
  "async-trait",
  "base58-monero",
+ "chacha20poly1305",
  "clap",
  "hex",
+ "hkdf 0.13.0",
  "rand 0.8.6",
  "rings-codec",
  "rings-core",
  "rings-network-policy",
  "rings-transport",
  "serde",
+ "sha2 0.11.1",
  "stun",
  "thiserror 1.0.69",
  "tokio",
@@ -4943,7 +4946,9 @@ dependencies = [
  "base64 0.13.1",
  "bytes",
  "clap",
+ "hex",
  "js-sys",
+ "rand 0.8.6",
  "rings-codec",
  "rings-core",
  "rings-network-policy",
@@ -4969,6 +4974,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "webrtc-util",
+ "zeroize",
 ]
 
 [[package]]

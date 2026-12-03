@@ -4,7 +4,7 @@ External overlay glue connecting `rings-turn` (`RFC 5766` TURN server and unlink
 
 ## Privacy Modes & Threat Model
 
-1. **Anonymous ticket issuance (`turn.ticket` over Onion `invoke`)**: any Rings node (native Rust `request_turn_ticket`, shipped `librings_node` C FFI / `rings-node` browser WASM via generic `"lookupRegistry"` + `"onionInvoke"`, or `rings-turn-service` WASM bindings) acquires a `SignedTurnSessionTicket` over a guard-closed Sphinx `invoke` loop (`invoke<64,1024,500ms>`, backend `"turn.ticket"`). The TURN node sees only the preceding relay hop and a single-use `ephemeral_client_pubkey`, learning neither the client's `Did` nor its IP address during reservation, and binds zero OS relay sockets until `Allocate`.
+1. **Anonymous ticket issuance (`turn.ticket` over Onion `invoke`)**: any Rings node (native Rust `request_turn_ticket`, shipped `librings_node` C FFI / `rings-node` browser WASM via generic `"lookupRegistry"` + `"onionInvoke"`, or `rings-turn-service` WASM bindings) encapsulates a `1,121`-byte `Secp256k1MlKem768` capsule to the advertised `server_kem_pubkey` and acquires an `IssuedTurnTicket` (`StatelessTurnTicket`) over a guard-closed Sphinx `invoke` loop (`invoke<4096,1024,500ms>`, backend `"turn.ticket"`). The TURN node sees only the preceding relay hop and `kem_capsule`, learning neither the client's `Did` nor its IP address during reservation, and binds zero OS relay sockets until `Allocate`.
 2. **Single-hop private TURN (`multi_hop_onion_udp: false`, default)**: low-latency zero-DID profile. When `RTCPeerConnection` connects to `turn://tkt-…:<pass>@host:port`, the TURN server relays UDP locally. It observes the client's source IP and the peer's IP (`XOR-PEER-ADDRESS`), **while never learning the client's Rings `Did`**.
 3. **Multi-hop split-trust TURN over `onion::udp` (`multi_hop_onion_udp: true`)**: Tor-grade endpoint-separation profile. The entry `TurnServer` bridges each allocation via `OnionUdpRelayFactory` to a dedicated 5-hop guard-closed `onion::udp` session (`Entry -> Guard -> Middle_1 -> Exit -> Middle_2 -> Guard -> Entry`):
    - **Entry (`rings-turn-service`, trusted for client↔entry linkage)**: sees `IP_client`, unlinkable `tkt-…`, `E_exit`, and `XOR-PEER-ADDRESS` control frames, **never** the client's `Did`, and never emits direct UDP packets to `IP_peer` from its own IP (`XOR-RELAYED-ADDRESS` is the exit's bound `E_exit`).
@@ -59,14 +59,14 @@ Optional overrides on `rings-turn-service run`:
 Discover live advertised TURN services or anonymously acquire a single-use `turn.ticket` via any running `rings run` or `rings-turn-service run` node (accepting either `rings` `config.yaml` or `rings-turn-service.yaml` via `-c`):
 
 ```sh
-# List live TURN descriptors (or emit a `;`-joined `?pubkey=` string with --ice-servers, or --json)
+# List live TURN descriptors (or emit a `;`-joined `?kem=` string with --ice-servers, or --json)
 rings-turn-service lookup -c ~/.rings/config.yaml
 
 # Acquire an unlinkable `turn://tkt-…:<pass>@host:port` ticket over a 5-hop Sphinx invoke loop
 rings-turn-service ticket -c ~/.rings/config.yaml --ttl-secs 60 --json
 
-# Offline helper: sign `?pubkey=` TURN URLs with a delegatee_key into RFC 5766 credentials + WebRTC JSON
-rings-turn-service sign -c ~/.rings/config.yaml "turn://203.0.113.10:3478?pubkey=<base58>" --json
+# Operator helper: mint stateless AEAD lease credentials from ticket_key into RFC 5766 URLs + WebRTC JSON
+rings-turn-service sign -c rings-turn-service.yaml --ticket-key <64-hex-chars> "turn://203.0.113.10:3478?kem=<base58>" --json
 ```
 
 ## Configuration Overview (`TurnServiceDaemonConfig`)
@@ -74,10 +74,10 @@ rings-turn-service sign -c ~/.rings/config.yaml "turn://203.0.113.10:3478?pubkey
 `rings-turn-service` reads a `TurnServiceDaemonConfig` YAML document with two top-level keys:
 
 - `node`: standard `rings-node` configuration (`advertise_onion_relay: true` is required when `turn_service.issue_tickets: true`).
-- `turn_service`: `TurnServiceConfig` settings covering `listen_addr`, `public_ip`, `advertised_ip`, `turn_url`, `relay_bind_ip`, `min_port`, `max_port`, `realm` (default `rings`), `server_key`, `allow_private_peers`, `max_nonces`, `max_allocations`, `max_reservations`, `max_reservation_ttl_secs` (`60`), `max_permissions_per_allocation`, `channel_bind_timeout_secs`, `allow_dids` (omit for any valid delegation/signature; `[]` for ticket-only mode; `[0x...]` for a delegator allowlist), `heartbeat_interval_secs` (`30`), `ttl_secs` (`90`), `issue_tickets` (`true`), `ticket_invoke_policy`, and `multi_hop_onion_udp` (`false`).
+- `turn_service`: `TurnServiceConfig` settings covering `listen_addr`, `public_ip`, `advertised_ip`, `turn_url`, `relay_bind_ip`, `min_port`, `max_port`, `realm` (default `rings`), `server_kem_key`, `ticket_key`, `allow_private_peers`, `max_nonces`, `max_allocations`, `max_reservations`, `max_reservation_ttl_secs` (`60`), `max_permissions_per_allocation`, `channel_bind_timeout_secs`, `allow_dids` (omit for any valid delegation/signature; `[]` for ticket-only mode; `[0x...]` for a delegator allowlist), `heartbeat_interval_secs` (`30`), `ttl_secs` (`90`), `issue_tickets` (`true`), `ticket_invoke_policy`, and `multi_hop_onion_udp` (`false`).
 
 ## Discovery & Client APIs
 
-- **Service descriptors**: hosts publish signed `TurnServiceDescriptor` records to the `"turn_services"` DHT topic (`TURN_SERVICES_TOPIC`, signed under `TURN_SERVICE_DESCRIPTOR_DOMAIN_TAG`) alongside the `"turn.ticket"` onion `invoke` offer (`TURN_TICKET_INVOKE_SHAPE`: `invoke<64,1024,500ms>`).
+- **Service descriptors**: hosts publish signed `TurnServiceDescriptor` records to the `"turn_services"` DHT topic (`TURN_SERVICES_TOPIC`, signed under `TURN_SERVICE_DESCRIPTOR_DOMAIN_TAG`) alongside the `"turn.ticket"` onion `invoke` offer (`TURN_TICKET_INVOKE_SHAPE`: `invoke<4096,1024,500ms>`).
 - **Native / library clients**: query descriptors via `lookup_turn_services` / `lookup_turn_services_via_provider`, acquire unlinkable tickets over a Sphinx `invoke` loop via `request_turn_ticket` / `acquire_turn_ticket` / `acquire_turn_ticket_over_route`, or expose local helpers with `install_turn_client_rpc`.
 - **Browser WebAssembly clients (`browser` feature)**: invoke `wasm_lookup_turn_services` and `wasm_request_turn_ticket`.

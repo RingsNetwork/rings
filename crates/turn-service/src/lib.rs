@@ -28,10 +28,17 @@ use async_trait::async_trait;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::domain_tag;
+use rings_core::ecc::keccak256;
+use rings_core::ecc::kem::Secp256k1MlKem768Ciphertext;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
+#[cfg(all(
+    any(feature = "native", feature = "dummy"),
+    not(target_family = "wasm")
+))]
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::prime_order::NonIdentityPoint;
 use rings_core::ecc::PublicKey;
 use rings_core::ecc::Secp256k1;
-use rings_core::ecc::SecretKey;
 use rings_core::ecc::VerificationPublicKey;
 use rings_core::message::DomainTag;
 use rings_core::message::MessageSigner;
@@ -80,9 +87,10 @@ use rings_node::registration::LeaseTerms;
 use rings_node::registration::RegistrationContext;
 use rings_node::registration::RegistrationTask;
 use rings_node::registration::TimingKeys;
-use rings_turn::extract_turn_server_pubkey;
+use rings_turn::extract_turn_server_kem_pubkey;
 use rings_turn::format_turn_server_url;
-use rings_turn::SignedTurnSessionTicket;
+use rings_turn::IssuedTurnTicket;
+use rings_turn::PendingTurnKemClient;
 use serde::Deserialize;
 use serde::Serialize;
 use url::Url;
@@ -124,9 +132,9 @@ pub const TURN_SERVICES_TOPIC: &str = "turn_services";
 /// Canonical open `invoke` backend name for anonymous TURN session-ticket issuance (#1292).
 pub const TURN_TICKET_INVOKE_BACKEND: &str = "turn.ticket";
 
-/// Closed `invoke` shape (`invoke<64,1024,500ms>`) used by [`TURN_TICKET_INVOKE_BACKEND`].
+/// Closed `invoke` shape (`invoke<4096,1024,500ms>`) used by [`TURN_TICKET_INVOKE_BACKEND`] (#1403).
 pub const TURN_TICKET_INVOKE_SHAPE: OnionInvokeShape = OnionInvokeShape::new(
-    OnionInputType::Fixed(OnionWidthClass::B64),
+    OnionInputType::Fixed(OnionWidthClass::KiB4),
     OnionWidthClass::KiB1,
     OnionLatencyClass::Ms500,
 );
@@ -169,14 +177,14 @@ pub fn turn_ticket_invoke_offer(policy: OnionInvokePolicy) -> Result<OnionInvoke
 }
 
 /// Validate and canonicalize a publicly routable `turn://` or `turns://` base URL together with
-/// its secp256k1 `server_pubkey`.
+/// its post-quantum `server_kem_pubkey`.
 ///
 /// Rejects userinfo (`@`), paths (`/`), fragments (`#`), port `0`, unsupported query parameters,
 /// and any host that is loopback, RFC 1918 private, link-local, IPv6 ULA, unspecified, CGNAT,
 /// documentation/benchmarking, multicast, or a local/single-label domain name.
 pub fn validate_turn_service_endpoint(
     turn_url: &str,
-    server_pubkey: PublicKey<33>,
+    server_kem_pubkey: &Secp256k1MlKem768PublicKey,
 ) -> Result<String> {
     let trimmed = turn_url.trim();
     let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
@@ -256,11 +264,11 @@ pub fn validate_turn_service_endpoint(
     };
     let canonical_url = format!("{scheme}://{canonical_authority}{canonical_query}");
 
-    let formatted = format_turn_server_url(&canonical_url, server_pubkey)
-        .map_err(|e| Error::InvalidConfig(format!("invalid TURN server_pubkey: {e}")))?;
-    if extract_turn_server_pubkey(&formatted) != Some(server_pubkey) {
+    let formatted = format_turn_server_url(&canonical_url, server_kem_pubkey)
+        .map_err(|e| Error::InvalidConfig(format!("invalid TURN server_kem_pubkey: {e}")))?;
+    if extract_turn_server_kem_pubkey(&formatted).as_ref() != Some(server_kem_pubkey) {
         return Err(Error::InvalidConfig(
-            "failed to round-trip TURN server_pubkey in turn_url".to_string(),
+            "failed to round-trip TURN server_kem_pubkey in turn_url".to_string(),
         ));
     }
     Ok(canonical_url)
@@ -295,8 +303,9 @@ pub struct TurnServiceDescriptorBody {
     pub network_id: u32,
     /// Connectable public TURN listener URL (`turn://host:port` or `turns://host:port`).
     pub turn_url: String,
-    /// Compressed secp256k1 public key (`PublicKey<33>`) of the TURN server for ECDH credentials.
-    pub server_pubkey: PublicKey<33>,
+    /// Post-quantum hybrid `Secp256k1MlKem768PublicKey` (`1,217` bytes) of the TURN server for
+    /// control-plane ticket encapsulation (#1403).
+    pub server_kem_pubkey: Secp256k1MlKem768PublicKey,
     /// Freshness window `T` in milliseconds.
     pub fresh_for_ms: u64,
     /// Signed lease expiration `ℓ` in Unix epoch milliseconds.
@@ -440,18 +449,18 @@ impl TurnServiceDescriptor {
         Ok(signed)
     }
 
-    /// Return `true` iff `turn_url` is a valid publicly routable TURN endpoint and `server_pubkey`
-    /// is a valid secp256k1 point.
+    /// Return `true` iff `turn_url` is a valid publicly routable TURN endpoint and
+    /// `server_kem_pubkey` round-trips cleanly.
     pub fn has_valid_endpoint(&self) -> bool {
-        validate_turn_service_endpoint(&self.body.turn_url, self.body.server_pubkey).is_ok()
+        validate_turn_service_endpoint(&self.body.turn_url, &self.body.server_kem_pubkey).is_ok()
     }
 
-    /// Format this descriptor as a `pubkey=`-annotated TURN ICE server template URL ready for
-    /// [`rings_turn::TurnCredentialSigner::sign_ice_servers`].
+    /// Format this descriptor as a `?kem=`-annotated TURN ICE server template URL ready for
+    /// [`rings_turn::TurnTicketMinter::issue_ice_servers`].
     pub fn ice_server_base_url(&self) -> Result<String> {
         let canonical =
-            validate_turn_service_endpoint(&self.body.turn_url, self.body.server_pubkey)?;
-        format_turn_server_url(&canonical, self.body.server_pubkey)
+            validate_turn_service_endpoint(&self.body.turn_url, &self.body.server_kem_pubkey)?;
+        format_turn_server_url(&canonical, &self.body.server_kem_pubkey)
             .map_err(|e| Error::InvalidConfig(e.to_string()))
     }
 
@@ -495,13 +504,13 @@ impl TurnServiceDescriptor {
     }
 }
 
-/// Validated configuration for announcing a node's TURN relay service in the DHT (#1292).
+/// Validated configuration for announcing a node's TURN relay service in the DHT (#1292, #1403).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TurnServiceOffer {
     /// Canonicalized public TURN listener URL.
     turn_url: String,
-    /// TURN server's compressed secp256k1 public key for ECDH credentials.
-    server_pubkey: PublicKey<33>,
+    /// TURN server's `Secp256k1MlKem768PublicKey` (`1,217` bytes) for control-plane encapsulation.
+    server_kem_pubkey: Secp256k1MlKem768PublicKey,
     /// Interval between DHT lease republication heartbeats.
     heartbeat_interval: Duration,
     /// Freshness window (TTL) advertised for each published descriptor.
@@ -510,10 +519,13 @@ pub struct TurnServiceOffer {
 
 impl TurnServiceOffer {
     /// Construct a [`TurnServiceOffer`] with default heartbeat (`30s`) and TTL (`90s`).
-    pub fn new(turn_url: impl AsRef<str>, server_pubkey: PublicKey<33>) -> Result<Self> {
+    pub fn new(
+        turn_url: impl AsRef<str>,
+        server_kem_pubkey: Secp256k1MlKem768PublicKey,
+    ) -> Result<Self> {
         Self::with_schedule(
             turn_url,
-            server_pubkey,
+            server_kem_pubkey,
             DEFAULT_TURN_SERVICE_HEARTBEAT_INTERVAL,
             DEFAULT_TURN_SERVICE_TTL,
         )
@@ -522,11 +534,11 @@ impl TurnServiceOffer {
     /// Construct a [`TurnServiceOffer`] with custom lease heartbeat and TTL schedule.
     pub fn with_schedule(
         turn_url: impl AsRef<str>,
-        server_pubkey: PublicKey<33>,
+        server_kem_pubkey: Secp256k1MlKem768PublicKey,
         heartbeat_interval: Duration,
         ttl: Duration,
     ) -> Result<Self> {
-        let canonical_url = validate_turn_service_endpoint(turn_url.as_ref(), server_pubkey)?;
+        let canonical_url = validate_turn_service_endpoint(turn_url.as_ref(), &server_kem_pubkey)?;
         validate_schedule(
             &TimingKeys {
                 heartbeat_interval: "turn_service.heartbeat_interval",
@@ -538,7 +550,7 @@ impl TurnServiceOffer {
         )?;
         Ok(Self {
             turn_url: canonical_url,
-            server_pubkey,
+            server_kem_pubkey,
             heartbeat_interval,
             ttl,
         })
@@ -549,9 +561,9 @@ impl TurnServiceOffer {
         &self.turn_url
     }
 
-    /// Return the TURN server's compressed secp256k1 public key.
-    pub const fn server_pubkey(&self) -> PublicKey<33> {
-        self.server_pubkey
+    /// Borrow the TURN server's `Secp256k1MlKem768PublicKey`.
+    pub const fn server_kem_pubkey(&self) -> &Secp256k1MlKem768PublicKey {
+        &self.server_kem_pubkey
     }
 
     /// Return the descriptor republication heartbeat interval.
@@ -606,7 +618,7 @@ impl TurnServiceRegistration {
             process_epoch: context.onion_process_epoch(),
             network_id: context.network_id(),
             turn_url: self.offer.turn_url.clone(),
-            server_pubkey: self.offer.server_pubkey,
+            server_kem_pubkey: self.offer.server_kem_pubkey.clone(),
             fresh_for_ms: terms.fresh_for_ms,
             expires_at_ms: terms.expires_at_ms,
         };
@@ -697,12 +709,12 @@ pub async fn lookup_turn_services_via_provider(
     decode_turn_services_from_registry_response(&raw, include_expired)
 }
 
-/// Request payload sent inside the `64`-byte carried input of [`TURN_TICKET_INVOKE_SHAPE`] to
-/// [`TURN_TICKET_INVOKE_BACKEND`] (#1292).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Request payload sent inside the `16384`-byte carried input of [`TURN_TICKET_INVOKE_SHAPE`] to
+/// [`TURN_TICKET_INVOKE_BACKEND`] (#1292, #1403).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnTicketRequest {
-    /// Fresh single-use client secp256k1 public key for ECDH password derivation and client proof.
-    pub ephemeral_client_pubkey: PublicKey<33>,
+    /// `1,121`-byte `Secp256k1MlKem768` ciphertext encapsulated to the TURN server.
+    pub kem_capsule: Secp256k1MlKem768Ciphertext,
     /// Requested unclaimed reservation TTL in milliseconds (clamped to server `max_reservation_ttl`).
     pub ttl_ms: u64,
 }
@@ -710,7 +722,7 @@ pub struct TurnTicketRequest {
 /// Closed rejection reasons returned inside [`TurnTicketOutcome::Rejected`] (#1292).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnTicketRejection {
-    /// Request was malformed, carried an invalid secp256k1 point, or had zero TTL.
+    /// Request was malformed, carried an invalid KEM capsule, or had zero TTL.
     InvalidRequest,
     /// Server reservation cap (`max_reservations`) reached.
     CapacityReached,
@@ -718,15 +730,15 @@ pub enum TurnTicketRejection {
     InternalError,
 }
 
-/// Response payload returned inside the `1024`-byte output of [`TURN_TICKET_INVOKE_SHAPE`] (#1292).
+/// Response payload returned inside the `1024`-byte output of [`TURN_TICKET_INVOKE_SHAPE`] (#1292, #1403).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnTicketOutcome {
-    /// Successfully reserved an unlinkable session slot and issued a server-signed session ticket.
+    /// Successfully reserved an unlinkable session slot and sealed a [`rings_turn::StatelessTurnTicket`].
     Issued {
-        /// Unlinkable signed session ticket (relay socket is bound lazily on `Allocate`).
-        ticket: SignedTurnSessionTicket,
-        /// Issuing TURN server's compressed secp256k1 public key.
-        server_pubkey: PublicKey<33>,
+        /// Control-plane grant carrying the `90`-byte symmetric AEAD ticket and KDF salt.
+        grant: IssuedTurnTicket,
+        /// Keccak-256 fingerprint of the issuing TURN server's `Secp256k1MlKem768PublicKey`.
+        server_kem_fingerprint: [u8; 32],
     },
     /// Reservation request was refused by the TURN server.
     Rejected(TurnTicketRejection),
@@ -792,13 +804,13 @@ fn decode_fixed_frame<T: for<'de> Deserialize<'de>>(frame: &[u8], exact_width: u
         .map_err(|e| Error::CoreError(rings_core::error::Error::CodecDeserialize(e)))
 }
 
-/// Encode a [`TurnTicketRequest`] into the canonical `64`-byte input frame of
+/// Encode a [`TurnTicketRequest`] into the canonical `16384`-byte input frame of
 /// [`TURN_TICKET_INVOKE_SHAPE`].
 pub fn encode_turn_ticket_request(request: &TurnTicketRequest) -> Result<Vec<u8>> {
     encode_fixed_frame(request, TURN_TICKET_INVOKE_SHAPE.input().bytes())
 }
 
-/// Decode a [`TurnTicketRequest`] from a canonical `64`-byte input frame.
+/// Decode a [`TurnTicketRequest`] from a canonical `16384`-byte input frame.
 pub fn decode_turn_ticket_request(bytes: &[u8]) -> Result<TurnTicketRequest> {
     decode_fixed_frame(bytes, TURN_TICKET_INVOKE_SHAPE.input().bytes())
 }
@@ -815,10 +827,10 @@ pub fn decode_turn_ticket_outcome(bytes: &[u8]) -> Result<TurnTicketOutcome> {
 }
 
 /// Ready-to-use unlinkable TURN ICE server credentials acquired anonymously over `turn.ticket`
-/// (#1292).
+/// (#1292, #1403).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcquiredTurnTicket {
-    /// Complete standard ICE server URL (`turn://tkt-…:<pass>@host:port`) ready for WebRTC.
+    /// Complete standard ICE server URL (`turn://tkt-...:<pass>@host:port`) ready for WebRTC.
     pub ice_url: String,
     /// Ticket expiration timestamp in Unix epoch milliseconds.
     pub expires_at_ms: u128,
@@ -826,8 +838,8 @@ pub struct AcquiredTurnTicket {
     pub turn_did: Did,
     /// Process epoch of the TURN service process that issued the ticket.
     pub turn_process_epoch: OnionProcessEpoch,
-    /// Compressed secp256k1 [`PublicKey<33>`] of the issuing TURN server.
-    pub server_pubkey: PublicKey<33>,
+    /// `Secp256k1MlKem768PublicKey` of the issuing TURN server.
+    pub server_kem_pubkey: Secp256k1MlKem768PublicKey,
 }
 
 impl std::fmt::Debug for AcquiredTurnTicket {
@@ -838,7 +850,7 @@ impl std::fmt::Debug for AcquiredTurnTicket {
             .field("expires_at_ms", &self.expires_at_ms)
             .field("turn_did", &self.turn_did)
             .field("turn_process_epoch", &self.turn_process_epoch)
-            .field("server_pubkey", &self.server_pubkey)
+            .field("server_kem_pubkey", &self.server_kem_pubkey)
             .finish()
     }
 }
@@ -908,16 +920,15 @@ impl std::fmt::Debug for SignedIceServersOutput {
     }
 }
 
-/// Offline helper signing every `?pubkey=<base58>` TURN template in `spec` with `delegatee_key`
+/// Exchange every `?kem=<base58check>` TURN template in `spec` via `minter` using `delegatee_key`
 /// at `now_ms`, failing closed if the delegation has reached its signing horizon or if any ICE/TURN
 /// entry is malformed.
-pub fn sign_ice_servers_with_delegatee_key(
+pub fn issue_ice_servers_with_delegatee_key(
     spec: &str,
+    minter: &dyn rings_turn::TurnTicketMinter,
     delegatee_key: &DelegateeKey,
     now_ms: u128,
 ) -> Result<SignedIceServersOutput> {
-    use rings_turn::TurnCredentialSigner as _;
-
     rings_node::processor::DelegationHorizon::of(&delegatee_key.delegation())
         .admitted_at(now_ms)?;
     let trimmed = spec.trim();
@@ -927,19 +938,52 @@ pub fn sign_ice_servers_with_delegatee_key(
             webrtc_ice_servers: Vec::new(),
         });
     }
+    let signed = minter
+        .issue_ice_servers(delegatee_key, trimmed)
+        .map_err(Error::CoreError)?;
+    let parsed = rings_transport::ice_server::parse_ice_servers_strict(&signed)
+        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+    let webrtc_ice_servers = parsed.into_iter().map(WebrtcIceServerJson::from).collect();
+    Ok(SignedIceServersOutput {
+        ice_servers: signed,
+        webrtc_ice_servers,
+    })
+}
+
+/// Operator helper minting direct [`rings_turn::StatelessTurnTicket`] credentials from a server
+/// [`rings_turn::TurnTicketKeyring`] across every bare `turn://` / `turns://` entry in `spec`.
+pub fn mint_ice_servers_with_ticket_keyring(
+    spec: &str,
+    keyring: &rings_turn::TurnTicketKeyring,
+    subject: rings_turn::TurnTicketSubject,
+    expires_at_ms: u64,
+) -> Result<SignedIceServersOutput> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(SignedIceServersOutput {
+            ice_servers: String::new(),
+            webrtc_ice_servers: Vec::new(),
+        });
+    }
     for entry in trimmed.split(';') {
         let entry = entry.trim();
-        if rings_turn::has_turn_pubkey_query_param(entry)
-            && extract_turn_server_pubkey(entry).is_none()
+        if rings_turn::has_legacy_turn_pubkey_query_param(entry) {
+            return Err(Error::InvalidConfig(format!(
+                "legacy classical ?pubkey= TURN query parameter is unsupported in '{entry}'"
+            )));
+        }
+        if rings_turn::has_turn_kem_query_param(entry)
+            && extract_turn_server_kem_pubkey(entry).is_none()
         {
             return Err(Error::InvalidConfig(format!(
-                "invalid TURN server pubkey in '{entry}'"
+                "invalid TURN server ?kem= public key in '{entry}'"
             )));
         }
     }
-    let signed = delegatee_key
-        .sign_ice_servers(trimmed)
+    let (_ticket, creds) = keyring
+        .mint_credentials(subject, expires_at_ms)
         .map_err(Error::CoreError)?;
+    let signed = creds.apply_to_ice_servers(trimmed);
     let parsed = rings_transport::ice_server::parse_ice_servers_strict(&signed)
         .map_err(|e| Error::InvalidConfig(e.to_string()))?;
     let webrtc_ice_servers = parsed.into_iter().map(WebrtcIceServerJson::from).collect();
@@ -972,39 +1016,42 @@ pub fn turn_ticket_pipeline() -> Result<rings_node::onion::OnionInvokePipeline> 
 
 /// Verify a `turn.ticket` response against `turn_descriptor` and derive ready-to-use TURN ICE credentials.
 fn verify_and_build_acquired_ticket(
-    ephemeral_client_key: &SecretKey,
+    pending_kem: &PendingTurnKemClient,
     turn_descriptor: &TurnServiceDescriptor,
     outcome: TurnTicketOutcome,
     now_ms: u128,
 ) -> Result<AcquiredTurnTicket> {
     let canonical_turn_url = validate_turn_service_endpoint(
         &turn_descriptor.body.turn_url,
-        turn_descriptor.body.server_pubkey,
+        &turn_descriptor.body.server_kem_pubkey,
     )?;
     match outcome {
         TurnTicketOutcome::Issued {
-            ticket,
-            server_pubkey,
+            grant,
+            server_kem_fingerprint,
         } => {
-            if server_pubkey != turn_descriptor.body.server_pubkey {
+            let expected_fp = keccak256(&turn_descriptor.body.server_kem_pubkey.to_bytes());
+            if server_kem_fingerprint != expected_fp {
                 return Err(Error::InvalidConfig(
-                    "turn.ticket response server_pubkey does not match signed TurnServiceDescriptor"
+                    "turn.ticket response server_kem_fingerprint does not match signed TurnServiceDescriptor"
                         .to_string(),
                 ));
             }
-            ticket
-                .verify_grant_at(server_pubkey, now_ms)
-                .map_err(Error::CoreError)?;
-            let creds = ticket
-                .to_turn_credentials(ephemeral_client_key, server_pubkey)
+            if now_ms > u128::from(grant.expires_at_ms) {
+                return Err(Error::CoreError(
+                    rings_core::error::Error::DelegationExpired,
+                ));
+            }
+            let creds = pending_kem
+                .into_turn_credentials(&grant)
                 .map_err(Error::CoreError)?;
             let ice_url = creds.apply_to_ice_server_url(&canonical_turn_url);
             Ok(AcquiredTurnTicket {
                 ice_url,
-                expires_at_ms: u128::from(ticket.ticket.expires_at_ms),
+                expires_at_ms: u128::from(grant.expires_at_ms),
                 turn_did: turn_descriptor.body.did,
                 turn_process_epoch: turn_descriptor.body.process_epoch,
-                server_pubkey,
+                server_kem_pubkey: turn_descriptor.body.server_kem_pubkey.clone(),
             })
         }
         TurnTicketOutcome::Rejected(TurnTicketRejection::CapacityReached) => Err(
@@ -1022,19 +1069,17 @@ fn verify_and_build_acquired_ticket(
 /// Client-side state for an in-flight `turn.ticket` request prepared for `rings-node`'s generic
 /// `"onionInvoke"` RPC (`librings_node` FFI or `rings-node` browser WASM).
 pub struct PendingTurnTicketAttempt {
-    /// Ephemeral client secret key used to derive ECDH TURN credentials from the issued ticket.
-    ephemeral_client_key: SecretKey,
-    /// Candidate validated TURN service descriptors keyed by `(did, process_epoch)`.
+    /// Ephemeral client KEM state retaining `ss_turn` for `HKDF-SHA256` password derivation.
+    pending_kem: PendingTurnKemClient,
+    /// Candidate validated TURN service descriptors sharing the encapsulated `server_kem_pubkey`,
+    /// keyed by `(did, process_epoch)`.
     services: BTreeMap<(Did, OnionProcessEpoch), TurnServiceDescriptor>,
 }
 
 impl std::fmt::Debug for PendingTurnTicketAttempt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingTurnTicketAttempt")
-            .field(
-                "ephemeral_client_pubkey",
-                &self.ephemeral_client_key.pubkey(),
-            )
+            .field("pending_kem", &self.pending_kem)
             .field("candidate_count", &self.services.len())
             .finish()
     }
@@ -1065,12 +1110,7 @@ impl PendingTurnTicketAttempt {
         let output_bytes = base64::decode(response.output_base64.as_str())
             .map_err(|e| Error::InvalidConfig(format!("invalid output_base64: {e}")))?;
         let outcome = decode_turn_ticket_outcome(&output_bytes)?;
-        verify_and_build_acquired_ticket(
-            &self.ephemeral_client_key,
-            turn_descriptor,
-            outcome,
-            now_ms,
-        )
+        verify_and_build_acquired_ticket(&self.pending_kem, turn_descriptor, outcome, now_ms)
     }
 }
 
@@ -1088,23 +1128,32 @@ pub fn prepare_turn_ticket_onion_invoke(
             "TURN ticket TTL must be greater than zero".to_string(),
         ));
     }
-    let service_map: BTreeMap<(Did, OnionProcessEpoch), TurnServiceDescriptor> = services
+    let all_candidates: BTreeMap<(Did, OnionProcessEpoch), TurnServiceDescriptor> = services
         .into_iter()
         .filter(|desc| exclude_did.is_none_or(|local| desc.body.did != local))
         .filter(|desc| target_did.is_none_or(|wanted| desc.body.did == wanted))
         .filter(TurnServiceDescriptor::has_valid_endpoint)
         .map(|desc| ((desc.body.did, desc.body.process_epoch), desc))
         .collect();
-    if service_map.is_empty() {
+    let Some(selected_kem_pk) = all_candidates
+        .values()
+        .max_by_key(|desc| (desc.body.expires_at_ms, desc.heartbeat_at_ms))
+        .map(|desc| desc.body.server_kem_pubkey.clone())
+    else {
         return Err(Error::OnionRouteError(OnionRouteError::NoLiveSymbol {
             shape: TURN_TICKET_INVOKE_SHAPE.to_string(),
             backend: TURN_TICKET_INVOKE_BACKEND.to_string(),
         }));
-    }
+    };
+    let service_map: BTreeMap<(Did, OnionProcessEpoch), TurnServiceDescriptor> = all_candidates
+        .into_iter()
+        .filter(|(_, desc)| desc.body.server_kem_pubkey == selected_kem_pk)
+        .collect();
 
-    let ephemeral_client_key = SecretKey::random();
+    let (pending_kem, kem_capsule) =
+        PendingTurnKemClient::encapsulate_capsule(&selected_kem_pk).map_err(Error::CoreError)?;
     let request = TurnTicketRequest {
-        ephemeral_client_pubkey: ephemeral_client_key.pubkey(),
+        kem_capsule,
         ttl_ms,
     };
     let input_bytes = encode_turn_ticket_request(&request)?;
@@ -1128,7 +1177,7 @@ pub fn prepare_turn_ticket_onion_invoke(
     };
     Ok((
         PendingTurnTicketAttempt {
-            ephemeral_client_key,
+            pending_kem,
             services: service_map,
         },
         rpc_request,
@@ -1161,7 +1210,7 @@ async fn acquire_turn_ticket_over_route_with_now(
 ) -> Result<AcquiredTurnTicket> {
     let _ = validate_turn_service_endpoint(
         &turn_descriptor.body.turn_url,
-        turn_descriptor.body.server_pubkey,
+        &turn_descriptor.body.server_kem_pubkey,
     )?;
     let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
     if ttl_ms == 0 {
@@ -1170,9 +1219,11 @@ async fn acquire_turn_ticket_over_route_with_now(
         ));
     }
 
-    let ephemeral_client_key = SecretKey::random();
+    let (pending_kem, kem_capsule) =
+        PendingTurnKemClient::encapsulate_capsule(&turn_descriptor.body.server_kem_pubkey)
+            .map_err(Error::CoreError)?;
     let request = TurnTicketRequest {
-        ephemeral_client_pubkey: ephemeral_client_key.pubkey(),
+        kem_capsule,
         ttl_ms,
     };
     let input_bytes = encode_turn_ticket_request(&request)?;
@@ -1182,12 +1233,7 @@ async fn acquire_turn_ticket_over_route_with_now(
         .await?;
     let outcome = decode_turn_ticket_outcome(&output_bytes)?;
     let arrived_at_ms = sample_now_ms();
-    verify_and_build_acquired_ticket(
-        &ephemeral_client_key,
-        turn_descriptor,
-        outcome,
-        arrived_at_ms,
-    )
+    verify_and_build_acquired_ticket(&pending_kem, turn_descriptor, outcome, arrived_at_ms)
 }
 
 /// Discover a live TURN service from the DHT (optionally pinned to `target_did`), build a
@@ -1498,15 +1544,12 @@ impl rings_node::onion::OnionInvokeBackend for TurnTicketInvokeBackend {
             Ok(req) => {
                 match self
                     .server
-                    .reserve_exit_session(
-                        req.ephemeral_client_pubkey,
-                        Duration::from_millis(req.ttl_ms),
-                    )
+                    .reserve_exit_session(&req.kem_capsule, Duration::from_millis(req.ttl_ms))
                     .await
                 {
                     Ok(res) => TurnTicketOutcome::Issued {
-                        ticket: res.ticket,
-                        server_pubkey: res.server_pubkey,
+                        grant: res.grant,
+                        server_kem_fingerprint: keccak256(&res.server_kem_pubkey.to_bytes()),
                     },
                     Err(
                         rings_turn::TurnError::InvalidReservationTtl
@@ -1579,10 +1622,14 @@ pub struct TurnServiceConfig {
     /// TURN authentication realm advertised in 401/438 challenges.
     #[serde(default = "default_turn_realm")]
     pub realm: String,
-    /// Optional hex-encoded 32-byte secp256k1 secret key for TURN ECDH credential derivation.
-    /// When omitted, a fresh random keypair is generated on startup.
+    /// Optional hex-encoded 96-byte `Secp256k1MlKem768SecretKey` seed for TURN control-plane
+    /// ticket encapsulation (#1403). When omitted, a fresh hybrid KEM keypair is generated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_key: Option<String>,
+    pub server_kem_key: Option<String>,
+    /// Optional hex-encoded 32-byte `ChaCha20-Poly1305` symmetric key for sealing
+    /// [`rings_turn::StatelessTurnTicket`]s (#1403). When omitted, a fresh random key is generated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_key: Option<String>,
     /// Allow relaying to loopback, link-local, or private peer addresses (`false` by default).
     #[serde(default)]
     pub allow_private_peers: bool,
@@ -1642,8 +1689,12 @@ impl std::fmt::Debug for TurnServiceConfig {
             .field("max_port", &self.max_port)
             .field("realm", &self.realm)
             .field(
-                "server_key",
-                &self.server_key.as_ref().map(|_| "<redacted>"),
+                "server_kem_key",
+                &self.server_kem_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "ticket_key",
+                &self.ticket_key.as_ref().map(|_| "<redacted>"),
             )
             .field("allow_private_peers", &self.allow_private_peers)
             .field("max_nonces", &self.max_nonces)
@@ -1773,7 +1824,8 @@ impl Default for TurnServiceConfig {
             min_port: None,
             max_port: None,
             realm: default_turn_realm(),
-            server_key: None,
+            server_kem_key: None,
+            ticket_key: None,
             allow_private_peers: false,
             max_nonces: default_turn_max_nonces(),
             max_allocations: default_turn_max_allocations(),
@@ -1834,14 +1886,23 @@ impl TurnServiceConfig {
         use std::net::Ipv4Addr;
         use std::net::Ipv6Addr;
 
-        let server_key = match self.server_key.as_deref() {
+        let server_kem_key = match self.server_kem_key.as_deref() {
             Some(raw) => {
                 let trimmed = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
-                SecretKey::from_str(trimmed).map_err(|e| {
-                    Error::InvalidConfig(format!("invalid turn_service.server_key: {e}"))
+                let seed_bytes = zeroize::Zeroizing::new(hex::decode(trimmed).map_err(|e| {
+                    Error::InvalidConfig(format!("invalid turn_service.server_kem_key hex: {e}"))
+                })?);
+                Secp256k1MlKem768SecretKey::from_seed_slice(&seed_bytes).map_err(|e| {
+                    Error::InvalidConfig(format!("invalid turn_service.server_kem_key seed: {e}"))
                 })?
             }
-            None => SecretKey::random(),
+            None => Secp256k1MlKem768SecretKey::random(),
+        };
+        let ticket_keyring = match self.ticket_key.as_deref() {
+            Some(raw) => rings_turn::TurnTicketKeyring::from_hex_key(0, raw).map_err(|e| {
+                Error::InvalidConfig(format!("invalid turn_service.ticket_key: {e}"))
+            })?,
+            None => rings_turn::TurnTicketKeyring::random(),
         };
 
         let bind_ip = self.relay_bind_ip.unwrap_or_else(|| self.listen_addr.ip());
@@ -1897,7 +1958,8 @@ impl TurnServiceConfig {
             listen_addr: self.listen_addr,
             advertised_ip,
             realm: self.realm.clone(),
-            server_key,
+            server_kem_key,
+            ticket_keyring,
             relay,
             peer_policy,
             max_nonces: self.max_nonces.max(1),
@@ -1920,7 +1982,7 @@ impl TurnServiceConfig {
             .unwrap_or_else(|| format!("turn://{}", server.advertised_addr()));
         TurnServiceOffer::with_schedule(
             url,
-            server.server_pubkey(),
+            server.server_kem_pubkey().clone(),
             Duration::from_secs(self.heartbeat_interval_secs),
             Duration::from_secs(self.ttl_secs),
         )
@@ -2160,6 +2222,7 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::sync::Arc;
 
+    use rings_core::ecc::SecretKey;
     use rings_core::swarm::OfferReply;
     use rings_core::utils::ManualClock;
     use rings_node::onion::OnionRole;
@@ -2167,9 +2230,12 @@ mod tests {
     use rings_test_support::with_hang_guard;
     use rings_turn::RelayAddressConfig;
     use rings_turn::TurnAdmissionPolicy;
-    use rings_turn::TurnCredentialSigner;
     use rings_turn::TurnServer;
     use rings_turn::TurnServerConfig;
+    use rings_turn::TurnTicketAuthority;
+    use rings_turn::TurnTicketKeyring;
+    use rings_turn::TurnTicketMinter;
+    use rings_turn::TurnTicketSubject;
 
     use super::*;
 
@@ -2230,7 +2296,7 @@ mod tests {
 
     #[test]
     fn validate_turn_service_endpoint_rejects_loopback_private_link_local_ula_and_unspecified() {
-        let pk = SecretKey::random().pubkey();
+        let pk = Secp256k1MlKem768SecretKey::random().public_key().unwrap();
         for rejected in [
             "turn://127.0.0.1:3478",
             "turn://127.1:3478",
@@ -2257,11 +2323,11 @@ mod tests {
             "turn://turn.rings.rs:3478/path",
         ] {
             assert!(
-                validate_turn_service_endpoint(rejected, pk).is_err(),
+                validate_turn_service_endpoint(rejected, &pk).is_err(),
                 "expected {rejected:?} to be rejected"
             );
             assert!(
-                TurnServiceOffer::new(rejected, pk).is_err(),
+                TurnServiceOffer::new(rejected, pk.clone()).is_err(),
                 "TurnServiceOffer::new must reject {rejected:?}"
             );
         }
@@ -2273,7 +2339,7 @@ mod tests {
             "turn://[2606:4700:4700::1111]:3478",
         ] {
             assert!(
-                validate_turn_service_endpoint(accepted, pk).is_ok(),
+                validate_turn_service_endpoint(accepted, &pk).is_ok(),
                 "expected {accepted:?} to be accepted"
             );
         }
@@ -2286,15 +2352,22 @@ mod tests {
         std::fs::write(key_file.path(), key.dump().unwrap()).unwrap();
         let mut node_cfg = rings_node::native::config::Config::new(key_file.path());
         node_cfg.advertise_onion_relay = false;
+        let kem_hex = "11".repeat(96);
         let secret_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let turn_cfg = TurnServiceConfig {
             public_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
-            server_key: Some(secret_hex.to_string()),
+            server_kem_key: Some(kem_hex.clone()),
+            ticket_key: Some(secret_hex.to_string()),
             ..TurnServiceConfig::default()
         };
+        let debug_repr = format!("{turn_cfg:?}");
         assert!(
-            !format!("{turn_cfg:?}").contains(secret_hex),
-            "TurnServiceConfig Debug must redact server_key"
+            !debug_repr.contains(&kem_hex),
+            "TurnServiceConfig Debug must redact server_kem_key"
+        );
+        assert!(
+            !debug_repr.contains(secret_hex),
+            "TurnServiceConfig Debug must redact ticket_key"
         );
 
         let bad = TurnServiceDaemonConfig {
@@ -2340,43 +2413,36 @@ mod tests {
             TurnAdmissionPolicy::allowlist(std::iter::empty::<Did>())
         );
 
-        let handler = rings_turn::DelegationAuthHandler::with_server_key_and_clock(
+        let handler = rings_turn::DelegationAuthHandler::with_keys_and_clock(
             server_cfg.admission,
-            server_cfg.server_key,
+            server_cfg.server_kem_key,
+            server_cfg.ticket_keyring,
             clock,
-        );
+        )
+        .unwrap();
         let account = SecretKey::random();
         let delegatee = DelegateeKey::new_with_seckey_at(&account, 60_000, now_ms).unwrap();
-        let deleg_creds =
-            rings_turn::TurnCredentials::from_delegatee_key(&delegatee, handler.server_pubkey())
-                .unwrap();
         assert!(
             matches!(
-                handler.authenticate(&deleg_creds.username, "rings", None),
+                handler.issue_lease_credentials(&delegatee, None),
                 Err(rings_turn::TurnError::DelegatorNotAdmitted(_))
             ),
-            "ticket-only allow_dids: Some([]) must reject non-ticket delegations"
+            "ticket-only allow_dids: Some([]) must reject principal lease issuance"
         );
 
-        let eph_key = SecretKey::random();
-        let signed_ticket = rings_turn::SignedTurnSessionTicket::issue(
-            [7u8; 16],
-            eph_key.pubkey(),
-            u64::try_from(now_ms + 30_000).unwrap(),
-            handler.server_key(),
+        let (pending_anon, anon_req) = PendingTurnKemClient::prepare_anonymous_reservation(
+            handler.server_kem_pubkey(),
+            30_000,
         )
         .unwrap();
-        let ticket_creds = rings_turn::TurnCredentials::from_session_ticket(
-            &signed_ticket,
-            &eph_key,
-            handler.server_pubkey(),
-        )
-        .unwrap();
+        let (issued_anon, subject) = handler.issue_ticket(&anon_req, Some(30_000)).unwrap();
+        assert_eq!(subject, TurnTicketSubject::AnonymousReservation);
+        let ticket_creds = pending_anon.into_turn_credentials(&issued_anon).unwrap();
         assert!(
             handler
                 .authenticate(&ticket_creds.username, "rings", None)
                 .is_ok(),
-            "ticket-only mode must still admit valid server-issued session tickets"
+            "ticket-only mode must still admit valid server-issued anonymous reservation tickets"
         );
     }
 
@@ -2387,9 +2453,11 @@ mod tests {
         let clock = Arc::new(ManualClock::new(t0));
         let account_key = SecretKey::random();
         let delegatee_key = DelegateeKey::new_with_seckey_at(&account_key, 600_000, t0).unwrap();
-        let turn_server_pubkey = SecretKey::random().pubkey();
+        let authority = TurnTicketAuthority::random();
+        let turn_server_kem_pubkey = authority.server_kem_pubkey().clone();
 
-        let offer = TurnServiceOffer::new("turn://turn.rings.rs:3478", turn_server_pubkey)?;
+        let offer =
+            TurnServiceOffer::new("turn://turn.rings.rs:3478", turn_server_kem_pubkey.clone())?;
         let config =
             ProcessorConfig::new(1, "".to_string(), delegatee_key.clone(), 15).with_clock(clock);
         let processor = announce_turn_service(
@@ -2407,6 +2475,7 @@ mod tests {
         let evil_account = SecretKey::random();
         let evil_delegatee = DelegateeKey::new_with_seckey_at(&evil_account, 600_000, t0).unwrap();
         let epoch_a = OnionProcessEpoch::new([0x42; 16]);
+        let evil_kem_pk = Secp256k1MlKem768SecretKey::random().public_key().unwrap();
         let older_valid = TurnServiceDescriptor::new_signed(
             TurnServiceDescriptorBody {
                 did: evil_delegatee.delegator_did(),
@@ -2418,7 +2487,7 @@ mod tests {
                 process_epoch: epoch_a,
                 network_id: 1,
                 turn_url: "turn://evil-old.rings.rs:3478".to_string(),
-                server_pubkey: SecretKey::random().pubkey(),
+                server_kem_pubkey: evil_kem_pk.clone(),
                 fresh_for_ms: 60_000,
                 expires_at_ms: u64::try_from(t0 + 60_000).unwrap(),
             },
@@ -2436,7 +2505,7 @@ mod tests {
                 process_epoch: epoch_a,
                 network_id: 1,
                 turn_url: "turn://127.0.0.1:3478".to_string(),
-                server_pubkey: SecretKey::random().pubkey(),
+                server_kem_pubkey: evil_kem_pk,
                 fresh_for_ms: 90_000,
                 expires_at_ms: u64::try_from(t0 + 90_000).unwrap(),
             },
@@ -2475,14 +2544,16 @@ mod tests {
             delegatee_key.delegatee_public_key()
         );
         assert_eq!(desc.body.turn_url, "turn://turn.rings.rs:3478");
-        assert_eq!(desc.body.server_pubkey, turn_server_pubkey);
+        assert_eq!(desc.body.server_kem_pubkey, turn_server_kem_pubkey);
 
         let base_url = desc.ice_server_base_url()?;
-        let signed_url = delegatee_key
-            .sign_ice_servers(&base_url)
+        assert!(base_url.contains("kem="));
+        let signed_url = authority
+            .issue_ice_servers(&delegatee_key, &base_url)
             .map_err(Error::CoreError)?;
-        assert!(signed_url.starts_with("turn://"));
+        assert!(signed_url.starts_with("turn://tkt-"));
         assert!(signed_url.ends_with("@turn.rings.rs:3478"));
+        assert!(!signed_url.contains("kem="));
         assert!(!signed_url.contains("pubkey="));
         processor.close().await?;
         Ok(())
@@ -2496,8 +2567,8 @@ mod tests {
         let proc2_key = DelegateeKey::new_with_seckey_at(&shared_account, 600_000, t0).unwrap();
         let epoch1 = OnionProcessEpoch::new([0x11; 16]);
         let epoch2 = OnionProcessEpoch::new([0x22; 16]);
-        let server1_pk = SecretKey::random().pubkey();
-        let server2_pk = SecretKey::random().pubkey();
+        let shared_authority = TurnTicketAuthority::random();
+        let shared_kem_pk = shared_authority.server_kem_pubkey().clone();
 
         let desc1 = TurnServiceDescriptor::new_signed(
             TurnServiceDescriptorBody {
@@ -2510,7 +2581,7 @@ mod tests {
                 process_epoch: epoch1,
                 network_id: 1,
                 turn_url: "turn://turn-a.rings.rs:3478".to_string(),
-                server_pubkey: server1_pk,
+                server_kem_pubkey: shared_kem_pk.clone(),
                 fresh_for_ms: 90_000,
                 expires_at_ms: u64::try_from(t0 + 90_000).unwrap(),
             },
@@ -2530,7 +2601,7 @@ mod tests {
                 process_epoch: epoch2,
                 network_id: 1,
                 turn_url: "turn://turn-b.rings.rs:3478".to_string(),
-                server_pubkey: server2_pk,
+                server_kem_pubkey: shared_kem_pk.clone(),
                 fresh_for_ms: 90_000,
                 expires_at_ms: u64::try_from(t0 + 90_050).unwrap(),
             },
@@ -2566,39 +2637,29 @@ mod tests {
             prepare_turn_ticket_onion_invoke(by_proc, None, Duration::from_secs(30), None).unwrap();
         assert_eq!(rpc_req.eligible_stages.as_ref().unwrap().len(), 2);
 
-        // Completing against process #1's stage response selects server1_pk (`turn-a.rings.rs`)
+        // Completing against process #1's stage response selects `turn-a.rings.rs` (`epoch1`)
         // even though process #2 had a later `expires_at_ms`!
-        let fake_server1 = SecretKey::random();
-        let desc1_matching = TurnServiceDescriptor::new_signed(
-            TurnServiceDescriptorBody {
-                server_pubkey: fake_server1.pubkey(),
-                ..desc1.body
-            },
-            MessageSigner::new(&proc1_key, 1),
-        )
-        .unwrap()
-        .heard_at(t0);
-        let (pending2, _) = prepare_turn_ticket_onion_invoke(
-            vec![desc1_matching, desc2],
-            None,
-            Duration::from_secs(30),
-            None,
-        )
-        .unwrap();
-        let eph_pk = pending2.ephemeral_client_key.pubkey();
-        let ticket = SignedTurnSessionTicket::issue(
-            [0x55; 16],
-            eph_pk,
-            u64::try_from(t0 + 30_000).unwrap(),
-            &fake_server1,
-        )
-        .unwrap();
+        let req_bytes = base64::decode(&rpc_req.input_base64).unwrap();
+        let decoded_req = decode_turn_ticket_request(&req_bytes).unwrap();
+        let (grant, _) = shared_authority
+            .issue_with_policy_at(
+                &rings_turn::TurnTicketControlRequest {
+                    kem_capsule: decoded_req.kem_capsule,
+                    intent: rings_turn::TurnTicketIntent::AnonymousReservation {
+                        ttl_ms: decoded_req.ttl_ms,
+                    },
+                },
+                |_| true,
+                Some(60_000),
+                t0,
+            )
+            .unwrap();
         let out_frame = encode_turn_ticket_outcome(&TurnTicketOutcome::Issued {
-            ticket,
-            server_pubkey: fake_server1.pubkey(),
+            grant,
+            server_kem_fingerprint: keccak256(&shared_kem_pk.to_bytes()),
         })
         .unwrap();
-        let acquired = pending2
+        let acquired = pending
             .complete(
                 &OnionInvokeRpcResponse {
                     stage_did: proc1_key.delegator_did(),
@@ -2609,9 +2670,30 @@ mod tests {
                 t0,
             )
             .unwrap();
+        assert!(acquired.ice_url.starts_with("turn://tkt-"));
         assert!(acquired.ice_url.ends_with("@turn-a.rings.rs:3478"));
         assert_eq!(acquired.turn_process_epoch, epoch1);
-        drop(pending);
+
+        // When processes advertise distinct KEM keys, `prepare_turn_ticket_onion_invoke` pins
+        // `eligible_stages` to descriptors matching the encapsulated `server_kem_pubkey`.
+        let distinct_kem_pk = Secp256k1MlKem768SecretKey::random().public_key().unwrap();
+        let desc2_distinct = TurnServiceDescriptor::new_signed(
+            TurnServiceDescriptorBody {
+                server_kem_pubkey: distinct_kem_pk,
+                ..desc2.body
+            },
+            MessageSigner::new(&proc2_key, 1),
+        )
+        .unwrap()
+        .heard_at(t0);
+        let (_pending_distinct, rpc_req_distinct) = prepare_turn_ticket_onion_invoke(
+            vec![desc1, desc2_distinct],
+            None,
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rpc_req_distinct.eligible_stages.as_ref().unwrap().len(), 1);
     }
 
     #[cfg(not(feature = "dummy"))]
@@ -2683,7 +2765,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn turn_ticket_onion_invoke_works_over_builtin_rings_node_rpc_and_relays_udp(
     ) -> Result<()> {
         #[cfg(not(feature = "dummy"))]
@@ -2713,7 +2795,10 @@ mod tests {
             max_invocations_per_minute: 64,
         };
         let advertised_turn_url = format!("turn://1.1.1.1:{}", turn_server.local_addr().port());
-        let turn_offer = TurnServiceOffer::new(&advertised_turn_url, turn_server.server_pubkey())?;
+        let turn_offer = TurnServiceOffer::new(
+            &advertised_turn_url,
+            turn_server.server_kem_pubkey().clone(),
+        )?;
 
         // Notice `install_custom_rpc = false`: `client` is a stock `rings-node` Provider with NO
         // `install_turn_client_rpc` installed, matching shipped `librings_node` FFI and `rings-node`
@@ -2964,37 +3049,76 @@ mod tests {
     }
 
     #[test]
-    fn sign_ice_servers_offline_enforces_horizon_and_pubkey_fail_closed() {
+    fn sign_ice_servers_offline_enforces_horizon_and_kem_fail_closed() {
         let account_key = SecretKey::random();
         let now_ms = 1_700_000_000_000_u128;
         let delegatee_key =
             DelegateeKey::new_with_seckey_at(&account_key, 3_600_000, now_ms).unwrap();
-        let server_pk = SecretKey::random().pubkey();
-        let template =
-            format_turn_server_url("turn://203.0.113.10:3478?transport=tcp", server_pk).unwrap();
+        let handler = rings_turn::DelegationAuthHandler::with_clock(
+            TurnAdmissionPolicy::AllowAnyDelegation,
+            Arc::new(ManualClock::new(now_ms)),
+        );
+        let template = format_turn_server_url(
+            "turn://203.0.113.10:3478?transport=tcp",
+            handler.server_kem_pubkey(),
+        )
+        .unwrap();
 
-        let signed = sign_ice_servers_with_delegatee_key(
+        let signed = issue_ice_servers_with_delegatee_key(
             &format!("stun://stun.l.google.com:19302;{template}"),
+            &handler,
             &delegatee_key,
             now_ms,
         )
-        .expect("valid template and horizon must sign");
+        .expect("valid ?kem= template and horizon must issue ticket");
         assert_eq!(signed.webrtc_ice_servers.len(), 2);
         assert!(signed.webrtc_ice_servers[0].username.is_none());
-        assert!(signed.webrtc_ice_servers[1].username.is_some());
+        assert!(signed.webrtc_ice_servers[1]
+            .username
+            .as_deref()
+            .is_some_and(|u| u.starts_with("tkt-")));
         assert!(signed.webrtc_ice_servers[1].credential.is_some());
 
-        // Malformed `?pubkey=` must fail closed rather than silently passing unsigned.
-        let bad_pubkey = sign_ice_servers_with_delegatee_key(
-            "turn://203.0.113.10:3478?pubkey=not-a-valid-pubkey",
+        // Malformed `?kem=` must fail closed rather than silently passing unsigned.
+        assert!(issue_ice_servers_with_delegatee_key(
+            "turn://203.0.113.10:3478?kem=not-a-valid-kem-pubkey",
+            &handler,
             &delegatee_key,
             now_ms,
-        );
-        assert!(bad_pubkey.is_err());
+        )
+        .is_err());
 
-        // Past the signing horizon (`e - 25s`), offline credential signing must refuse.
-        let expired =
-            sign_ice_servers_with_delegatee_key(&template, &delegatee_key, now_ms + 3_600_000);
-        assert!(expired.is_err());
+        // Legacy `?pubkey=` must also fail closed.
+        assert!(issue_ice_servers_with_delegatee_key(
+            "turn://203.0.113.10:3478?pubkey=legacy-classical",
+            &handler,
+            &delegatee_key,
+            now_ms,
+        )
+        .is_err());
+
+        // Past the signing horizon (`e - 25s`), credential issuance must refuse.
+        assert!(issue_ice_servers_with_delegatee_key(
+            &template,
+            &handler,
+            &delegatee_key,
+            now_ms + 3_600_000,
+        )
+        .is_err());
+
+        // Operator keyring minting also strips `?kem=` and rejects legacy `?pubkey=`.
+        let keyring = TurnTicketKeyring::from_active_key(0, [0x42; 32]);
+        let minted = mint_ice_servers_with_ticket_keyring(
+            &format!("stun://stun.l.google.com:19302;{template}"),
+            &keyring,
+            TurnTicketSubject::PrincipalLease(delegatee_key.delegator_did()),
+            u64::try_from(now_ms + 3_600_000).unwrap(),
+        )
+        .expect("operator keyring minting must succeed");
+        assert_eq!(minted.webrtc_ice_servers.len(), 2);
+        assert!(minted.webrtc_ice_servers[1]
+            .username
+            .as_deref()
+            .is_some_and(|u| u.starts_with("tkt-")));
     }
 }

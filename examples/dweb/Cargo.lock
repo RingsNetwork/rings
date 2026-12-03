@@ -2862,11 +2862,15 @@ name = "rings-turn"
 version = "1.0.0-pre.14"
 dependencies = [
  "base58-monero",
+ "chacha20poly1305",
  "hex",
+ "hkdf",
+ "rand",
  "rings-codec",
  "rings-core",
  "rings-network-policy",
  "serde",
+ "sha2 0.11.1",
  "zeroize",
 ]
 

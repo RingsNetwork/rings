@@ -17,8 +17,8 @@ use std::sync::PoisonError;
 
 use async_trait::async_trait;
 use rand::Rng;
-use rings_core::delegation::DelegateeKey;
-use rings_core::ecc::PublicKey;
+use rings_core::ecc::kem::Secp256k1MlKem768Ciphertext;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::utils::SharedClock;
 use rings_transport::turn_tcp_framing::encode_turn_tcp_frame;
 use rings_transport::turn_tcp_framing::is_stun_control_response;
@@ -110,8 +110,12 @@ use crate::config::RelayPeerPolicy;
 use crate::config::TurnServerConfig;
 use crate::config::DEFAULT_PORT_RANGE_MAX_RETRIES;
 use crate::credentials::format_turn_server_url;
-use crate::credentials::SignedTurnSessionTicket;
-use crate::credentials::TurnCredentialSigner;
+use crate::credentials::IssuedTurnTicket;
+use crate::credentials::TurnClientSigner;
+use crate::credentials::TurnCredentials;
+use crate::credentials::TurnTicketControlRequest;
+use crate::credentials::TurnTicketIntent;
+use crate::credentials::TurnTicketMinter;
 use crate::credentials::VerifiedTurnAuth;
 use crate::error::Result;
 use crate::relay_backend::BeginAllocateOutcome;
@@ -445,15 +449,15 @@ struct ChannelBindingTable {
 /// Shared cache of recently completed `Refresh(0)` deletion responses keyed by client 5-tuple.
 type CompletedDeletionCache = Arc<Mutex<HashMap<FiveTuple, VecDeque<CompletedDeletionEntry>>>>;
 
-/// Result of reserving a TURN relay session on a [`TurnServer`] (#1292).
+/// Result of reserving a TURN relay session on a [`TurnServer`] (#1292, #1403).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TurnSessionReservation {
-    /// Server-signed unlinkable session ticket used to derive [`crate::credentials::TurnCredentials`].
-    pub ticket: SignedTurnSessionTicket,
+    /// Control-plane grant carrying the symmetric AEAD [`crate::StatelessTurnTicket`] and KDF salt.
+    pub grant: IssuedTurnTicket,
     /// This TURN server's connectable advertised address.
     pub server_addr: SocketAddr,
-    /// This TURN server's compressed secp256k1 [`PublicKey<33>`].
-    pub server_pubkey: PublicKey<33>,
+    /// This TURN server's `Secp256k1MlKem768PublicKey` (`1,217` bytes).
+    pub server_kem_pubkey: Secp256k1MlKem768PublicKey,
 }
 
 /// Control-plane job queued onto an allocation worker to authorize peer IPs and reply.
@@ -2736,9 +2740,7 @@ async fn handle_authenticated_allocate(
     };
     let tcp_authenticated_tx = tcp_peer_ctx.map(|(_, tx)| tx);
 
-    let ticket_session_id = verified_auth
-        .session_ticket()
-        .map(|signed_ticket| signed_ticket.ticket.session_id);
+    let ticket_session_id = verified_auth.reservation_session_id();
 
     let tuple_key = TurnFiveTupleKey::from(five_tuple);
     let mut now_ms = clock.now_ms();
@@ -3741,11 +3743,12 @@ impl TurnServer {
         let advertised_addr = SocketAddr::new(advertised_ip, local_addr.port());
 
         let clock = Arc::clone(&config.clock);
-        let auth_handler = Arc::new(DelegationAuthHandler::with_server_key_and_clock(
+        let auth_handler = Arc::new(DelegationAuthHandler::with_keys_and_clock(
             config.admission,
-            config.server_key,
+            config.server_kem_key,
+            config.ticket_keyring,
             config.clock,
-        ));
+        )?);
         let relay_factory: Arc<dyn TurnDatagramRelayFactory> = match config.custom_relay_factory {
             Some(factory) => factory,
             None => Arc::new(PolicyRelayAddressGenerator::new(
@@ -4264,9 +4267,9 @@ impl TurnServer {
         &self.realm
     }
 
-    /// Return the server's compressed secp256k1 [`PublicKey<33>`].
-    pub fn server_pubkey(&self) -> PublicKey<33> {
-        self.auth_handler.server_pubkey()
+    /// Borrow the server's `Secp256k1MlKem768PublicKey` (`1,217` bytes).
+    pub fn server_kem_pubkey(&self) -> &Secp256k1MlKem768PublicKey {
+        self.auth_handler.server_kem_pubkey()
     }
 
     /// Return a reference to the server's [`DelegationAuthHandler`].
@@ -4274,31 +4277,39 @@ impl TurnServer {
         &self.auth_handler
     }
 
-    /// Return the unsigned `turn://<advertised_addr>?pubkey=<base58(server_pubkey)>` URL for this
-    /// server, suitable for passing to [`TurnCredentialSigner::sign_ice_servers`].
+    /// Return the unsigned `turn://<advertised_addr>?kem=<base58check(server_kem_pubkey)>` URL for
+    /// this server, suitable for passing to [`TurnTicketMinter::issue_ice_servers`].
     pub fn ice_server_base_url(&self) -> Result<String> {
         let base_url = format!("turn://{}", self.advertised_addr);
-        Ok(format_turn_server_url(&base_url, self.server_pubkey())?)
+        Ok(format_turn_server_url(&base_url, self.server_kem_pubkey())?)
     }
 
-    /// Return the unsigned `turn://<advertised_addr>?transport=tcp&pubkey=<base58(server_pubkey)>`
+    /// Return the unsigned `turn://<advertised_addr>?transport=tcp&kem=<base58check(server_kem_pubkey)>`
     /// URL for connecting to this server over TCP.
     pub fn tcp_ice_server_base_url(&self) -> Result<String> {
         let base_url = format!("turn://{}?transport=tcp", self.advertised_addr);
-        Ok(format_turn_server_url(&base_url, self.server_pubkey())?)
+        Ok(format_turn_server_url(&base_url, self.server_kem_pubkey())?)
     }
 
-    /// Build a complete signed `turn://<username>:<credential>@<advertised_addr>` URL for `delegatee_key`.
-    pub fn ice_server_url_for(&self, delegatee_key: &DelegateeKey) -> Result<String> {
+    /// Mint session/account lease [`TurnCredentials`] for `signer` against this server.
+    pub fn issue_lease_credentials(
+        &self,
+        signer: &dyn TurnClientSigner,
+    ) -> Result<TurnCredentials> {
+        self.auth_handler.issue_lease_credentials(signer, None)
+    }
+
+    /// Build a complete signed `turn://tkt-...:<credential>@<advertised_addr>` URL for `signer`.
+    pub fn ice_server_url_for(&self, signer: &dyn TurnClientSigner) -> Result<String> {
         let base_url = self.ice_server_base_url()?;
-        Ok(delegatee_key.sign_ice_servers(&base_url)?)
+        Ok(self.auth_handler.issue_ice_servers(signer, &base_url)?)
     }
 
-    /// Build a complete signed `turn://<username>:<credential>@<advertised_addr>?transport=tcp`
-    /// URL for `delegatee_key`.
-    pub fn tcp_ice_server_url_for(&self, delegatee_key: &DelegateeKey) -> Result<String> {
+    /// Build a complete signed `turn://tkt-...:<credential>@<advertised_addr>?transport=tcp`
+    /// URL for `signer`.
+    pub fn tcp_ice_server_url_for(&self, signer: &dyn TurnClientSigner) -> Result<String> {
         let base_url = self.tcp_ice_server_base_url()?;
-        Ok(delegatee_key.sign_ice_servers(&base_url)?)
+        Ok(self.auth_handler.issue_ice_servers(signer, &base_url)?)
     }
 
     /// Return the current number of active challenge nonces held in memory.
@@ -4377,39 +4388,37 @@ impl TurnServer {
         count
     }
 
-    /// Reserve a TURN session on this server with an unlinkable [`SignedTurnSessionTicket`] (#1292).
+    /// Reserve a TURN session on this server with an unlinkable symmetric AEAD [`crate::StatelessTurnTicket`] (#1403).
     ///
     /// Enforces `max_reservations` and clamps the unclaimed reservation window to
     /// `max_reservation_ttl` (`<= 60s` by default). No relay socket or `max_allocations` permit is
     /// bound until the client authenticates `Allocate` with the returned ticket.
     pub async fn reserve_exit_session(
         &self,
-        ephemeral_client_pubkey: PublicKey<33>,
+        kem_capsule: &Secp256k1MlKem768Ciphertext,
         ttl: Duration,
     ) -> Result<TurnSessionReservation> {
-        let _ =
-            rings_core::ecc::prime_order::NonIdentityPoint::<rings_core::ecc::Secp256k1>::try_from(
-                ephemeral_client_pubkey,
-            )?;
         if ttl.is_zero() || self.max_reservation_ttl.is_zero() {
             return Err(crate::error::TurnError::InvalidReservationTtl);
         }
-        let clamped_ttl = ttl.min(self.max_reservation_ttl);
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let max_ttl_ms = u64::try_from(self.max_reservation_ttl.as_millis()).unwrap_or(u64::MAX);
+        if max_ttl_ms == 0 {
+            return Err(crate::error::TurnError::InvalidReservationTtl);
+        }
+        let req = TurnTicketControlRequest {
+            kem_capsule: kem_capsule.clone(),
+            intent: TurnTicketIntent::AnonymousReservation { ttl_ms },
+        };
+        let (grant, _subject) = self.auth_handler.issue_ticket(&req, Some(max_ttl_ms))?;
         let now_ms = self.clock.now_ms();
-        let expires_at_ms = now_ms.saturating_add(clamped_ttl.as_millis());
-
-        let mut session_id = [0u8; 16];
-        rand::thread_rng().fill(&mut session_id);
-        let ticket = SignedTurnSessionTicket::issue(
-            session_id,
-            ephemeral_client_pubkey,
-            u64::try_from(expires_at_ms).unwrap_or(u64::MAX),
-            self.auth_handler.server_key(),
-        )?;
+        let expires_at_ms = u128::from(grant.expires_at_ms);
 
         let reserve_res = {
             let mut guard = self.book.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.core.reserve_ticket(session_id, expires_at_ms, now_ms)
+            guard
+                .core
+                .reserve_ticket(grant.session_id, expires_at_ms, now_ms)
         };
         if let Err(err) = reserve_res {
             return match err {
@@ -4424,9 +4433,9 @@ impl TurnServer {
         }
 
         Ok(TurnSessionReservation {
-            ticket,
+            grant,
             server_addr: self.advertised_addr,
-            server_pubkey: self.server_pubkey(),
+            server_kem_pubkey: self.server_kem_pubkey().clone(),
         })
     }
 

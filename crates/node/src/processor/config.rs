@@ -17,7 +17,7 @@ use rings_transport::core::transport::SharedTransport;
 pub use rings_transport::network_config::TransportNetworkConfig;
 pub use rings_transport::network_config::UdpPortRange;
 pub use rings_transport::network_config::UdpPortRangeError;
-use rings_turn::TurnCredentialSigner;
+use rings_turn::TurnTicketMinter;
 
 use super::*;
 use crate::remote_endpoint::RemoteRpcProxy;
@@ -55,57 +55,81 @@ pub struct NetworkConfigDescriptor {
     pub params: serde_json::Value,
 }
 
-/// Explicit TURN credential signing mode for WebRTC network parameters (#1291).
-#[derive(Clone, Debug)]
+/// Explicit TURN credential provisioning mode for WebRTC network parameters (#1291, #1403).
+#[derive(Clone, Debug, Default)]
 pub enum TurnCredentialMode {
-    /// Default session-scoped mode: signs `?pubkey=` TURN URLs with the active [`DelegateeKey`]
-    /// and rotates TURN credentials in lockstep whenever `renew_delegatee_key` commits.
-    Delegatee,
-    /// Static account-scoped mode: signs `?pubkey=` TURN URLs directly with a non-expiring
-    /// [`SigningSecretKey`] (`Did` / `Account`) at startup and leaves credentials unchanged across
-    /// session-key rotations.
+    /// Default pre-issued mode: uses standard `stun://...` and pre-issued
+    /// `turn://tkt-...:<credential>@host:port` URLs directly, failing closed if an unexchanged
+    /// `?kem=` template or removed classical `?pubkey=` query parameter is supplied without a
+    /// control-plane [`TurnTicketMinter`].
+    #[default]
+    PreIssued,
+    /// Session-scoped control-plane ticket mode: exchanges `?kem=` TURN URLs via `minter` using
+    /// the active [`DelegateeKey`] and rotates TURN tickets in lockstep whenever
+    /// `renew_delegatee_key` commits.
+    Delegatee(Arc<dyn TurnTicketMinter>),
+    /// Static account-scoped control-plane ticket mode: exchanges `?kem=` TURN URLs once at
+    /// startup via `minter` using a non-expiring [`SigningSecretKey`] (`Did` / `Account`) and
+    /// leaves credentials unchanged across session-key rotations.
     ///
-    /// Note: `Account`-mode [`WebrtcNetworkParameters`] intentionally return `None` from
-    /// [`NodeNetworkParameters::to_network_descriptor`] so long-lived account secret keys are never
-    /// serialized into [`ProcessorConfigSerialized`] documents.
-    Account(Arc<SigningSecretKey>),
+    /// Note: `Delegatee`- and `Account`-mode [`WebrtcNetworkParameters`] intentionally return
+    /// `None` from [`NodeNetworkParameters::to_network_descriptor`] because programmatic ticket
+    /// minters and long-lived account secret keys are not serialized into
+    /// [`ProcessorConfigSerialized`] documents.
+    Account {
+        /// Control-plane ticket minter exchanging `Secp256k1MlKem768` capsules for AEAD tickets.
+        minter: Arc<dyn TurnTicketMinter>,
+        /// Long-lived account signing key.
+        account_key: Arc<SigningSecretKey>,
+    },
 }
 
-/// Validate that every `turn://`, `turns://`, RFC 7065 `turn:`, or `turns:` entry carrying a
-/// `pubkey` query parameter encodes a valid secp256k1 server public key, rather than silently
-/// leaving a malformed `?pubkey=` template unsigned.
-fn validate_turn_pubkey_templates(spec: &str) -> Result<()> {
+/// Validate a pre-issued ICE/STUN/TURN specification when no control-plane [`TurnTicketMinter`] is
+/// attached, failing closed on malformed or unexchanged `?kem=` templates and removed `?pubkey=`
+/// query parameters.
+fn validate_preissued_ice_servers(spec: &str) -> Result<String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Ok(String::new());
     }
     for entry in trimmed.split(';') {
         let entry = entry.trim();
-        if rings_turn::has_turn_pubkey_query_param(entry)
-            && rings_turn::extract_turn_server_pubkey(entry).is_none()
+        if rings_turn::has_legacy_turn_pubkey_query_param(entry) {
+            return Err(Error::InvalidConfig(format!(
+                "legacy classical ?pubkey= TURN parameter is unsupported in '{entry}'; acquire a StatelessTurnTicket via turn.ticket or ?kem="
+            )));
+        }
+        if rings_turn::has_turn_kem_query_param(entry)
+            || rings_turn::extract_turn_server_kem_pubkey(entry).is_some()
         {
             return Err(Error::InvalidConfig(format!(
-                "invalid TURN server pubkey in '{entry}'"
+                "unexchanged TURN ?kem= template '{entry}' requires control-plane ticket issuance (turn.ticket or TurnCredentialMode::Delegatee / Account)"
             )));
         }
     }
-    Ok(())
+    Ok(trimmed.to_string())
 }
 
-/// Derive session-scoped ICE/TURN credentials from `spec` using `delegatee_key`, failing closed
-/// if any `?pubkey=` template is malformed or if credential signing fails.
-fn derive_session_ice_servers(spec: &str, delegatee_key: &DelegateeKey) -> Result<String> {
-    validate_turn_pubkey_templates(spec)?;
-    delegatee_key
-        .sign_ice_servers(spec)
+/// Exchange session-scoped `?kem=` TURN templates via `minter` using `delegatee_key`.
+fn derive_session_ice_servers(
+    spec: &str,
+    minter: &dyn TurnTicketMinter,
+    delegatee_key: &DelegateeKey,
+) -> Result<String> {
+    minter
+        .issue_ice_servers(delegatee_key, spec)
         .map_err(Error::CoreError)
 }
 
-/// Derive static account-scoped ICE/TURN credentials from `spec` using `account_key`, failing
-/// closed if any `?pubkey=` template is malformed or if credential signing fails.
-fn derive_account_ice_servers(spec: &str, account_key: &SigningSecretKey) -> Result<String> {
-    validate_turn_pubkey_templates(spec)?;
-    account_key.sign_ice_servers(spec).map_err(Error::CoreError)
+/// Exchange static account-scoped `?kem=` TURN templates via `minter` using `account_key`.
+fn derive_account_ice_servers(
+    spec: &str,
+    minter: &dyn TurnTicketMinter,
+    account_key: &SigningSecretKey,
+) -> Result<String> {
+    minter
+        .issue_ice_servers(account_key, spec)
+        .map_err(Error::CoreError)
 }
 
 /// Instantiates the platform's built-in transport (or dummy transport when enabled) using `signed_credentials`.
@@ -190,12 +214,11 @@ pub trait NodeNetworkParameters: Any + fmt::Debug + MaybeSendSync {
 
 /// Implementation of [`NodeNetworkParameters`] for the built-in [`TransportNetworkConfig`].
 impl NodeNetworkParameters for TransportNetworkConfig {
-    /// Strictly derive session-signed traversal credentials from `delegatee_key` and construct the
-    /// platform's [`SharedTransport`], failing closed if any ICE/TURN URL or server public key is
-    /// malformed.
-    fn build_transport(&self, delegatee_key: &DelegateeKey) -> Result<SharedTransport> {
-        let signed = derive_session_ice_servers(self.traversal_servers(), delegatee_key)?;
-        instantiate_builtin_transport(self, &signed)
+    /// Validate pre-issued ICE/STUN/TURN URLs and construct the platform's [`SharedTransport`],
+    /// failing closed if any URL is malformed or carries an unexchanged `?kem=` template.
+    fn build_transport(&self, _delegatee_key: &DelegateeKey) -> Result<SharedTransport> {
+        let validated = validate_preissued_ice_servers(self.traversal_servers())?;
+        instantiate_builtin_transport(self, &validated)
     }
 
     /// Return the configured external endpoint hint, if any.
@@ -203,41 +226,40 @@ impl NodeNetworkParameters for TransportNetworkConfig {
         TransportNetworkConfig::endpoint_hint(self)
     }
 
-    /// Re-sign the configured traversal server template with `next_key`, strictly parse the
-    /// resulting ICE server list in phase 1 without mutating `transport`, and return an infallible
-    /// phase-2 closure that atomically commits `(raw_credentials, parsed_ice_servers)`.
+    /// Re-validate pre-issued traversal servers on rotation and return an infallible phase-2 commit
+    /// closure.
     fn prepare_session_key_rotation(
         &self,
         transport: &SharedTransport,
-        next_key: &DelegateeKey,
+        _next_key: &DelegateeKey,
     ) -> Result<SessionRotationCommit> {
-        let signed = derive_session_ice_servers(self.traversal_servers(), next_key)?;
-        TransportNetworkConfig::prepare_ice_server_rotation(transport, signed)
+        let validated = validate_preissued_ice_servers(self.traversal_servers())?;
+        TransportNetworkConfig::prepare_ice_server_rotation(transport, validated)
             .map_err(|err| Error::InvalidConfig(err.to_string()))
     }
 }
 
 /// Built-in WebRTC network parameters pairing [`TransportNetworkConfig`] with an explicit
-/// [`TurnCredentialMode`] (`Delegatee` by default, or `Account` for non-expiring account-signed
-/// TURN credentials).
+/// [`TurnCredentialMode`] (`PreIssued` by default, `Delegatee(minter)` for rotating session
+/// tickets, or `Account { minter, account_key }` for static account tickets).
 #[derive(Clone, Debug)]
 pub struct WebrtcNetworkParameters {
     /// Underlying ICE/TURN and UDP port-range transport configuration.
     config: TransportNetworkConfig,
-    /// Signing mode used to generate TURN credentials.
+    /// Provisioning mode used for TURN credentials.
     credential_mode: TurnCredentialMode,
 }
 
 impl WebrtcNetworkParameters {
-    /// Create [`WebrtcNetworkParameters`] using default session-scoped [`TurnCredentialMode::Delegatee`].
+    /// Create [`WebrtcNetworkParameters`] using default [`TurnCredentialMode::PreIssued`].
     pub const fn new(config: TransportNetworkConfig) -> Self {
         Self {
             config,
-            credential_mode: TurnCredentialMode::Delegatee,
+            credential_mode: TurnCredentialMode::PreIssued,
         }
     }
 
-    /// Override the [`TurnCredentialMode`] used to sign `?pubkey=` TURN server URLs.
+    /// Override the [`TurnCredentialMode`] used to resolve `?kem=` TURN server URLs.
     pub fn with_credential_mode(mut self, credential_mode: TurnCredentialMode) -> Self {
         self.credential_mode = credential_mode;
         self
@@ -257,16 +279,24 @@ impl WebrtcNetworkParameters {
 impl NodeNetworkParameters for WebrtcNetworkParameters {
     fn build_transport(&self, delegatee_key: &DelegateeKey) -> Result<SharedTransport> {
         let signed = match &self.credential_mode {
-            TurnCredentialMode::Delegatee => {
-                derive_session_ice_servers(self.config.traversal_servers(), delegatee_key)?
+            TurnCredentialMode::PreIssued => {
+                validate_preissued_ice_servers(self.config.traversal_servers())?
             }
-            TurnCredentialMode::Account(account_key) => {
-                derive_account_ice_servers(self.config.traversal_servers(), account_key)?
-            }
+            TurnCredentialMode::Delegatee(minter) => derive_session_ice_servers(
+                self.config.traversal_servers(),
+                minter.as_ref(),
+                delegatee_key,
+            )?,
+            TurnCredentialMode::Account {
+                minter,
+                account_key,
+            } => derive_account_ice_servers(
+                self.config.traversal_servers(),
+                minter.as_ref(),
+                account_key,
+            )?,
         };
-        self.config
-            .try_build_shared_transport(Some(&signed))
-            .map_err(|err| Error::InvalidConfig(err.to_string()))
+        instantiate_builtin_transport(&self.config, &signed)
     }
 
     fn endpoint_hint(&self) -> Option<&str> {
@@ -279,17 +309,26 @@ impl NodeNetworkParameters for WebrtcNetworkParameters {
         next_key: &DelegateeKey,
     ) -> Result<SessionRotationCommit> {
         match &self.credential_mode {
-            TurnCredentialMode::Delegatee => self
+            TurnCredentialMode::PreIssued => self
                 .config
                 .prepare_session_key_rotation(transport, next_key),
-            TurnCredentialMode::Account(_) => Ok(Box::new(|| {})),
+            TurnCredentialMode::Delegatee(minter) => {
+                let signed = derive_session_ice_servers(
+                    self.config.traversal_servers(),
+                    minter.as_ref(),
+                    next_key,
+                )?;
+                TransportNetworkConfig::prepare_ice_server_rotation(transport, signed)
+                    .map_err(|err| Error::InvalidConfig(err.to_string()))
+            }
+            TurnCredentialMode::Account { .. } => Ok(Box::new(|| {})),
         }
     }
 
     fn to_network_descriptor(&self) -> Option<NetworkConfigDescriptor> {
         match &self.credential_mode {
-            TurnCredentialMode::Delegatee => Some(webrtc_descriptor_from_config(&self.config)),
-            TurnCredentialMode::Account(_) => None,
+            TurnCredentialMode::PreIssued => Some(webrtc_descriptor_from_config(&self.config)),
+            TurnCredentialMode::Delegatee(_) | TurnCredentialMode::Account { .. } => None,
         }
     }
 }
@@ -346,10 +385,10 @@ struct DummyNetworkParameters {
 
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 impl NodeNetworkParameters for DummyNetworkParameters {
-    fn build_transport(&self, delegatee_key: &DelegateeKey) -> Result<SharedTransport> {
-        let signed = derive_session_ice_servers(self.config.traversal_servers(), delegatee_key)?;
+    fn build_transport(&self, _delegatee_key: &DelegateeKey) -> Result<SharedTransport> {
+        let validated = validate_preissued_ice_servers(self.config.traversal_servers())?;
         self.config
-            .try_build_dummy_transport(Some(&signed))
+            .try_build_dummy_transport(Some(&validated))
             .map_err(|err| Error::InvalidConfig(err.to_string()))
     }
 
@@ -360,10 +399,10 @@ impl NodeNetworkParameters for DummyNetworkParameters {
     fn prepare_session_key_rotation(
         &self,
         transport: &SharedTransport,
-        next_key: &DelegateeKey,
+        _next_key: &DelegateeKey,
     ) -> Result<SessionRotationCommit> {
-        let signed = derive_session_ice_servers(self.config.traversal_servers(), next_key)?;
-        TransportNetworkConfig::prepare_ice_server_rotation(transport, signed)
+        let validated = validate_preissued_ice_servers(self.config.traversal_servers())?;
+        TransportNetworkConfig::prepare_ice_server_rotation(transport, validated)
             .map_err(|err| Error::InvalidConfig(err.to_string()))
     }
 
