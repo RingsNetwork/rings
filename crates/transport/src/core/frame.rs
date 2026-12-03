@@ -34,7 +34,7 @@ use crate::core::credit::LaneSignal;
 /// Bump rule: increments by at most 1 per release relative to the last shipped wire version when
 /// any wire-observable encoding, transcript, or frame rule changes; pinned against deterministic
 /// golden vectors in `rings-core`, `rings-node`, and `rings-turn-service`.
-pub const WIRE_VERSION: u16 = 7;
+pub const WIRE_VERSION: u16 = 8;
 
 /// Fixed 6-byte magic prefix opening every versioned Rings frame.
 pub const FRAME_MAGIC: &[u8; 6] = b"RINGS\0";

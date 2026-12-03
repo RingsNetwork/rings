@@ -130,8 +130,8 @@ use crate::online::ONLINE_NODES_TOPIC;
 ///
 /// Both parts are one literal so a diff shows the version and the hash moving together.
 const PINNED: (u16, &str) = (
-    7,
-    "6b95882c396f82113999433773e611e4aef55c78a32171647b150b7fa27e9d45",
+    8,
+    "a3471664a4ffbcf7933cd4858bd86b70957c095fffa0a45c1cd8a2fbca3800a8",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -299,6 +299,8 @@ fn format_goldens() -> (String, Vec<u8>) {
     tracer
         .trace_value(&mut samples, &alice.delegatee_key.delegation())
         .unwrap();
+    let mldsa_pk = rings_core::ecc::BoxedPublicKey::from_boxed(Box::new([0x44; 1312]));
+    let slhdsa_pk = rings_core::ecc::PublicKey::<32>::from_exact_u8(&[0x53; 32]).unwrap();
     trace_enum_samples(&mut tracer, &mut samples, vec![
         Account::Secp256k1(did),
         Account::Secp256r1(pk33),
@@ -306,6 +308,8 @@ fn format_goldens() -> (String, Vec<u8>) {
         Account::BIP137(did),
         Account::Ed25519(pk33),
         Account::Bls12381(pk48),
+        Account::MlDsa44(mldsa_pk.clone()),
+        Account::SlhDsaSha2_128s(slhdsa_pk),
     ]);
     trace_enum_samples(&mut tracer, &mut samples, vec![
         VerificationPublicKey::Secp256k1(pk33),
@@ -314,6 +318,8 @@ fn format_goldens() -> (String, Vec<u8>) {
         VerificationPublicKey::Secp256r1(pk33),
         VerificationPublicKey::Ed25519(pk33),
         VerificationPublicKey::Bls12381(pk48),
+        VerificationPublicKey::MlDsa44(mldsa_pk),
+        VerificationPublicKey::SlhDsaSha2_128s(slhdsa_pk),
     ]);
 
     // Sample descriptors whose fields embed `VerificationPublicKey` (which includes a 48-byte

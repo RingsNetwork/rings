@@ -53,6 +53,8 @@ mod builder;
 mod digest;
 /// Delegation payload, verification, and authorization types.
 mod model;
+/// Post-quantum hybrid session delegation (`HybridDelegation`, `HybridDelegateeKey`).
+pub mod pq;
 /// Verified delegatee signing and decryption key.
 mod signing_key;
 
@@ -61,7 +63,13 @@ pub use builder::DelegationBuilder;
 pub use digest::DelegationDigest;
 pub use model::Delegation;
 pub(crate) use model::DelegatorAuthorization;
+pub use pq::hybrid_delegatee_did;
+pub use pq::HybridDelegateeKey;
+pub use pq::HybridDelegation;
+pub use pq::HybridDelegationBuilder;
 pub use signing_key::DelegateeKey;
 
 #[cfg(test)]
 mod test_delegation;
+#[cfg(test)]
+mod test_pq;

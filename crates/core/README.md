@@ -22,7 +22,7 @@ Rings targets both native platforms (Linux, macOS, Windows) and WebAssembly (`wa
 
 #### Transport Layer
 
-Transport mechanics are decoupled into [`rings-transport`](../transport/README.md) (`TransportInterface` and `ConnectionInterface`), supporting native `webrtc.rs`, browser `web-sys` WebRTC, and in-memory `dummy` backends with TURN / TURN-over-TCP support, generic multi-step `HandshakeStep` (`0..=8` steps), `MIN_MAX_MESSAGE_SIZE = 6105`, and four-lane credit flow control.
+Transport mechanics are decoupled into [`rings-transport`](../transport/README.md) (`TransportInterface` and `ConnectionInterface`), supporting native `webrtc.rs`, browser `web-sys` WebRTC, and in-memory `dummy` backends with TURN / TURN-over-TCP support, generic multi-step `HandshakeStep` (`0..=8` steps), `MIN_MAX_MESSAGE_SIZE = 21595`, and four-lane credit flow control.
 
 In a typical 2-step ICE exchange between Peer A and Peer B:
 

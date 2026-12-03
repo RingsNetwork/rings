@@ -1,0 +1,257 @@
+//! Hybrid `secp256k1` + `ML-DSA-44` session signature scheme (`Secp256k1MlDsa44`).
+//!
+//! Basis & Security Law (Conjunctive Soundness):
+//! - Public key is `(secp256k1: PublicKey<33>, ml_dsa_44: MlDsa44PublicKey)` (`1,345` canonical
+//!   bytes), validated on construction so `secp256k1` is a valid non-identity curve point.
+//! - Signature is `sig_k256 (65 B) ‖ sig_mldsa44 (2,420 B)` (`2,485` bytes).
+//! - [`Secp256k1MlDsa44PublicKey::verify`](crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey::verify) returns `true` iff **both** the classical `secp256k1`
+//!   signature over `keccak256(msg)` AND the post-quantum FIPS 204 `ML-DSA-44` signature over
+//!   `msg` verify against their respective component public keys. Forging a session signature
+//!   therefore requires breaking **both** ECDLP and Module-SIS/LWE (#928, #1401).
+
+#![deny(missing_docs)]
+
+use k256::PublicKey as K256PublicKey;
+use rand::RngCore;
+use serde::Deserialize;
+use serde::Serialize;
+use zeroize::Zeroizing;
+
+use super::ml_dsa;
+use super::ml_dsa::MlDsa44PublicKey;
+use super::ml_dsa::MlDsa44SecretKey;
+use super::ml_dsa::ML_DSA_44_PUBLIC_KEY_BYTES;
+use super::ml_dsa::ML_DSA_44_SEED_BYTES;
+use super::ml_dsa::ML_DSA_44_SIGNATURE_BYTES;
+use super::secp256k1;
+use crate::ecc::keccak256;
+use crate::ecc::keys::RECOVERABLE_SIGNATURE_LEN;
+use crate::ecc::PublicKey;
+use crate::ecc::SecretKey;
+use crate::error::Error;
+use crate::error::Result;
+use crate::utils::SystemEntropy;
+
+/// Compact seed length in bytes (`32 B` `secp256k1` scalar + `32 B` `ML-DSA-44` seed `ξ`).
+pub const HYBRID_SIG_SEED_BYTES: usize = 32 + ML_DSA_44_SEED_BYTES;
+
+/// Canonical raw public-key byte length (`33 B` SEC1 `secp256k1` + `1,312 B` `ML-DSA-44`).
+pub const HYBRID_SIG_PUBLIC_KEY_BYTES: usize = 33 + ML_DSA_44_PUBLIC_KEY_BYTES;
+
+/// Canonical hybrid signature byte length (`65 B` `secp256k1` + `2,420 B` `ML-DSA-44`).
+pub const HYBRID_SIGNATURE_BYTES: usize = RECOVERABLE_SIGNATURE_LEN + ML_DSA_44_SIGNATURE_BYTES;
+
+/// Validated hybrid `secp256k1` + `ML-DSA-44` verification key (`1,345` raw bytes; heap-backed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "UncheckedHybridSigPublicKey")]
+pub struct Secp256k1MlDsa44PublicKey {
+    /// Classical SEC1 compressed `secp256k1` public key (`33` bytes).
+    secp256k1: PublicKey<33>,
+    /// Post-quantum FIPS 204 `ML-DSA-44` public key (`1,312` bytes, heap-boxed).
+    ml_dsa_44: MlDsa44PublicKey,
+}
+
+/// Raw deserialization mirror validated by [`Secp256k1MlDsa44PublicKey::new`].
+#[derive(Deserialize)]
+struct UncheckedHybridSigPublicKey {
+    /// Raw SEC1 `secp256k1` public key candidate.
+    secp256k1: PublicKey<33>,
+    /// Raw `ML-DSA-44` public key candidate.
+    ml_dsa_44: MlDsa44PublicKey,
+}
+
+impl TryFrom<UncheckedHybridSigPublicKey> for Secp256k1MlDsa44PublicKey {
+    type Error = Error;
+
+    fn try_from(raw: UncheckedHybridSigPublicKey) -> Result<Self> {
+        Self::new(raw.secp256k1, raw.ml_dsa_44)
+    }
+}
+
+impl Secp256k1MlDsa44PublicKey {
+    /// Construct a validated hybrid verification key after checking that `secp256k1` decodes to a
+    /// valid SEC1 compressed `secp256k1` curve point.
+    pub fn new(secp256k1: PublicKey<33>, ml_dsa_44: MlDsa44PublicKey) -> Result<Self> {
+        let _ = K256PublicKey::try_from(secp256k1)?;
+        Ok(Self {
+            secp256k1,
+            ml_dsa_44,
+        })
+    }
+
+    /// Parse a hybrid verification key from its canonical `1,345`-byte concatenation
+    /// `secp256k1 (33 B) ‖ ml_dsa_44 (1,312 B)`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let (k256_bytes, mldsa_bytes) = bytes
+            .split_at_checked(33)
+            .ok_or(Error::PublicKeyBadFormat)?;
+        let secp256k1 = PublicKey::<33>::from_exact_u8(k256_bytes)?;
+        let ml_dsa_44 = MlDsa44PublicKey::from_exact_u8(mldsa_bytes)?;
+        Self::new(secp256k1, ml_dsa_44)
+    }
+
+    /// Encode the canonical `1,345`-byte concatenation `secp256k1 (33 B) ‖ ml_dsa_44 (1,312 B)`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HYBRID_SIG_PUBLIC_KEY_BYTES);
+        out.extend_from_slice(&self.secp256k1.0);
+        out.extend_from_slice(self.ml_dsa_44.as_bytes());
+        out
+    }
+
+    /// Return the classical `secp256k1` component public key.
+    pub const fn secp256k1(&self) -> PublicKey<33> {
+        self.secp256k1
+    }
+
+    /// Borrow the post-quantum `ML-DSA-44` component public key.
+    pub const fn ml_dsa_44(&self) -> &MlDsa44PublicKey {
+        &self.ml_dsa_44
+    }
+
+    /// Verify a `2,485`-byte hybrid signature over `msg`.
+    ///
+    /// Law (Conjunctive Soundness): returns `true` iff `sig` has exact length
+    /// [`HYBRID_SIGNATURE_BYTES`] and **both** `secp256k1` and `ML-DSA-44` halves verify.
+    pub fn verify(&self, msg: &[u8], sig: &[u8]) -> bool {
+        if sig.len() != HYBRID_SIGNATURE_BYTES {
+            return false;
+        }
+        let Some((k256_sig, mldsa_sig)) = sig.split_at_checked(RECOVERABLE_SIGNATURE_LEN) else {
+            return false;
+        };
+        secp256k1::verify(msg, &self.secp256k1.address(), k256_sig)
+            && ml_dsa::verify(msg, mldsa_sig, &self.ml_dsa_44)
+    }
+}
+
+/// Heap-backed, zeroize-on-drop hybrid `secp256k1` + `ML-DSA-44` signing key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secp256k1MlDsa44SecretKey {
+    /// Classical `secp256k1` secret key.
+    secp256k1: SecretKey,
+    /// Post-quantum `ML-DSA-44` secret key.
+    ml_dsa_44: MlDsa44SecretKey,
+}
+
+impl std::fmt::Debug for Secp256k1MlDsa44SecretKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Secp256k1MlDsa44SecretKey")
+            .field(&"<redacted>")
+            .finish()
+    }
+}
+
+impl Secp256k1MlDsa44SecretKey {
+    /// Construct from component secret keys.
+    pub const fn from_parts(secp256k1: SecretKey, ml_dsa_44: MlDsa44SecretKey) -> Self {
+        Self {
+            secp256k1,
+            ml_dsa_44,
+        }
+    }
+
+    /// Construct from a compact `64`-byte seed `k256_scalar (32 B) ‖ mldsa44_seed (32 B)`.
+    pub fn from_seed(seed: [u8; HYBRID_SIG_SEED_BYTES]) -> Result<Self> {
+        let wrapped = Zeroizing::new(seed);
+        Self::from_seed_slice(&*wrapped)
+    }
+
+    /// Construct from an exact `64`-byte seed slice.
+    pub fn from_seed_slice(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != HYBRID_SIG_SEED_BYTES {
+            return Err(Error::PrivateKeyBadFormat);
+        }
+        let (k256_raw, mldsa_raw) = bytes
+            .split_at_checked(32)
+            .ok_or(Error::PrivateKeyBadFormat)?;
+        let mut k256_arr = Zeroizing::new([0u8; 32]);
+        k256_arr.copy_from_slice(k256_raw);
+        let secp256k1 = SecretKey::from_bytes(*k256_arr)?;
+        let ml_dsa_44 = MlDsa44SecretKey::from_seed_slice(mldsa_raw)?;
+        Ok(Self {
+            secp256k1,
+            ml_dsa_44,
+        })
+    }
+
+    /// Generate a fresh hybrid signing key from an explicit RNG.
+    pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
+        let secp256k1 = SecretKey::random_with_rng(rng);
+        let ml_dsa_44 = MlDsa44SecretKey::random_with_rng(rng);
+        Self {
+            secp256k1,
+            ml_dsa_44,
+        }
+    }
+
+    /// Generate a fresh hybrid signing key using [`SystemEntropy`].
+    pub fn random() -> Self {
+        Self::random_with_rng(&mut SystemEntropy)
+    }
+
+    /// Export a zeroizing `64`-byte compact seed `k256_scalar (32 B) ‖ mldsa44_seed (32 B)`.
+    pub fn to_seed(&self) -> Zeroizing<[u8; HYBRID_SIG_SEED_BYTES]> {
+        let mut out = Zeroizing::new([0u8; HYBRID_SIG_SEED_BYTES]);
+        let k256_bytes = self.secp256k1.ser();
+        let mldsa_seed = self.ml_dsa_44.to_seed();
+        if let Some(prefix) = out.get_mut(..32) {
+            prefix.copy_from_slice(&*k256_bytes);
+        }
+        if let Some(suffix) = out.get_mut(32..) {
+            suffix.copy_from_slice(&*mldsa_seed);
+        }
+        out
+    }
+
+    /// Borrow the classical `secp256k1` secret key.
+    pub const fn secp256k1(&self) -> &SecretKey {
+        &self.secp256k1
+    }
+
+    /// Borrow the post-quantum `ML-DSA-44` secret key.
+    pub const fn ml_dsa_44(&self) -> &MlDsa44SecretKey {
+        &self.ml_dsa_44
+    }
+
+    /// Derive the validated hybrid public key.
+    pub fn public_key(&self) -> Result<Secp256k1MlDsa44PublicKey> {
+        Secp256k1MlDsa44PublicKey::new(self.secp256k1.pubkey(), self.ml_dsa_44.public_key()?)
+    }
+
+    /// Sign `msg` with both `secp256k1` (RFC 6979 over `keccak256(msg)`) and hedged `ML-DSA-44`
+    /// using `rng`, returning the `2,485`-byte signature on the heap.
+    pub fn sign_with_rng(
+        &self,
+        msg: &[u8],
+        rng: &mut impl RngCore,
+    ) -> Result<Box<[u8; HYBRID_SIGNATURE_BYTES]>> {
+        let k256_sig = secp256k1::sign(&self.secp256k1, &keccak256(msg))?;
+        let mldsa_sig = self.ml_dsa_44.sign_with_rng(msg, rng)?;
+        concat_hybrid_sig(&k256_sig, &mldsa_sig)
+    }
+
+    /// Sign `msg` using [`SystemEntropy`].
+    pub fn sign(&self, msg: &[u8]) -> Result<Box<[u8; HYBRID_SIGNATURE_BYTES]>> {
+        self.sign_with_rng(msg, &mut SystemEntropy)
+    }
+
+    /// Sign `msg` deterministically with both `secp256k1` and deterministic `ML-DSA-44`.
+    pub fn sign_deterministic(&self, msg: &[u8]) -> Result<Box<[u8; HYBRID_SIGNATURE_BYTES]>> {
+        let k256_sig = secp256k1::sign(&self.secp256k1, &keccak256(msg))?;
+        let mldsa_sig = self.ml_dsa_44.sign_deterministic(msg)?;
+        concat_hybrid_sig(&k256_sig, &mldsa_sig)
+    }
+}
+
+/// Concatenate the `65`-byte `secp256k1` and `2,420`-byte `ML-DSA-44` halves onto the heap.
+fn concat_hybrid_sig(
+    k256_sig: &[u8; RECOVERABLE_SIGNATURE_LEN],
+    mldsa_sig: &[u8; ML_DSA_44_SIGNATURE_BYTES],
+) -> Result<Box<[u8; HYBRID_SIGNATURE_BYTES]>> {
+    let mut vec = Vec::with_capacity(HYBRID_SIGNATURE_BYTES);
+    vec.extend_from_slice(k256_sig);
+    vec.extend_from_slice(mldsa_sig);
+    vec.into_boxed_slice()
+        .try_into()
+        .map_err(|_| Error::VerifySignatureFailed)
+}

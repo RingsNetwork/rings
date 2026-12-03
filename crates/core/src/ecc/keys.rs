@@ -25,6 +25,13 @@ use zeroize::Zeroize;
 
 use super::keccak256;
 use super::signers;
+use super::signers::ml_dsa::MlDsa44PublicKey;
+use super::signers::ml_dsa::MlDsa44SecretKey;
+use super::signers::ml_dsa::ML_DSA_44_SIGNATURE_BYTES;
+use super::signers::slh_dsa::SlhDsa128sPublicKey;
+use super::signers::slh_dsa::SlhDsa128sSecretKey;
+use super::signers::slh_dsa::SLH_DSA_SHA2_128S_SIGNATURE_BYTES;
+use super::BoxedPublicKey;
 use super::PublicKey;
 use super::PublicKeyAddress;
 use super::SecretKey;
@@ -61,6 +68,10 @@ pub enum SignatureAlgorithm {
     Ed25519,
     /// BLS12-381 signatures with G1 public keys and G2 signatures.
     Bls12381,
+    /// NIST FIPS 204 Module-Lattice Digital Signature Standard (`ML-DSA-44`).
+    MlDsa44,
+    /// NIST FIPS 205 Stateless Hash-Based Digital Signature Standard (`SLH-DSA-SHA2-128s`).
+    SlhDsaSha2_128s,
 }
 
 /// Public key used for signature verification and account addressing.
@@ -78,6 +89,10 @@ pub enum VerificationPublicKey {
     Ed25519(PublicKey<33>),
     /// BLS12-381 G1 public key.
     Bls12381(PublicKey<48>),
+    /// NIST FIPS 204 `ML-DSA-44` public key (`1,312` bytes, heap-boxed).
+    MlDsa44(MlDsa44PublicKey),
+    /// NIST FIPS 205 `SLH-DSA-SHA2-128s` public key (`32` bytes).
+    SlhDsaSha2_128s(SlhDsa128sPublicKey),
 }
 
 /// Public verifier for an account signature.
@@ -116,6 +131,10 @@ pub enum SigningSecretKey {
     Ed25519(Ed25519SecretKey),
     /// BLS12-381 signing key.
     Bls12381(SecretKey),
+    /// NIST FIPS 204 `ML-DSA-44` signing key (heap-boxed, zeroized on drop).
+    MlDsa44(MlDsa44SecretKey),
+    /// NIST FIPS 205 `SLH-DSA-SHA2-128s` signing key (heap-boxed, zeroized on drop).
+    SlhDsaSha2_128s(SlhDsa128sSecretKey),
 }
 
 impl std::fmt::Debug for Ed25519SecretKey {
@@ -154,6 +173,8 @@ impl SignatureAlgorithm {
             Self::Secp256r1 => "secp256r1",
             Self::Ed25519 => "ed25519",
             Self::Bls12381 => "bls12-381",
+            Self::MlDsa44 => "ml-dsa-44",
+            Self::SlhDsaSha2_128s => "slh-dsa-sha2-128s",
         }
     }
 
@@ -161,12 +182,15 @@ impl SignatureAlgorithm {
     ///
     /// Law: an [`AccountVerifier`] accepts a signature of exactly this length and no other, so
     /// every delegation that verified (built or admitted) carries a signature of its
-    /// algorithm's length, at most 96 bytes, the bound the chunk envelope reserve assumes.
+    /// algorithm's length, at most `7,856` bytes (`SLH-DSA-SHA2-128s`), the bound the chunk
+    /// envelope reserve assumes.
     pub const fn signature_len(self) -> usize {
         match self {
             Self::Secp256k1 | Self::Eip191 | Self::Bip137 => RECOVERABLE_SIGNATURE_LEN,
             Self::Secp256r1 | Self::Ed25519 => 64,
             Self::Bls12381 => 96,
+            Self::MlDsa44 => ML_DSA_44_SIGNATURE_BYTES,
+            Self::SlhDsaSha2_128s => SLH_DSA_SHA2_128S_SIGNATURE_BYTES,
         }
     }
 
@@ -216,6 +240,8 @@ impl VerificationPublicKey {
             Self::Secp256r1(_) => SignatureAlgorithm::Secp256r1,
             Self::Ed25519(_) => SignatureAlgorithm::Ed25519,
             Self::Bls12381(_) => SignatureAlgorithm::Bls12381,
+            Self::MlDsa44(_) => SignatureAlgorithm::MlDsa44,
+            Self::SlhDsaSha2_128s(_) => SignatureAlgorithm::SlhDsaSha2_128s,
         }
     }
 
@@ -223,8 +249,8 @@ impl VerificationPublicKey {
     ///
     /// Post: `false` for a signature that is not its algorithm's length
     /// ([`SignatureAlgorithm::signature_len`]), each by one length gate: the recovering signers
-    /// through `SignatureAlgorithm::recoverable_signature`, Secp256r1 and Ed25519 in their
-    /// signature decoding, and BLS12-381 at its conversion here.
+    /// through `SignatureAlgorithm::recoverable_signature`, Secp256r1, Ed25519, ML-DSA-44, and
+    /// SLH-DSA-SHA2-128s in their signature decoding, and BLS12-381 at its conversion here.
     pub fn verify(&self, msg: &[u8], sig: impl AsRef<[u8]>) -> bool {
         match self {
             Self::Secp256k1(pk) => signers::secp256k1::verify(msg, &pk.address(), sig.as_ref()),
@@ -243,6 +269,8 @@ impl VerificationPublicKey {
                 signers::bls::verify(&[msg], &signers::bls::Signature(sig_data), &[*pk])
                     .unwrap_or(false)
             }
+            Self::MlDsa44(pk) => signers::ml_dsa::verify(msg, sig.as_ref(), pk),
+            Self::SlhDsaSha2_128s(pk) => signers::slh_dsa::verify(msg, sig.as_ref(), pk),
         }
     }
 
@@ -255,6 +283,8 @@ impl VerificationPublicKey {
             | Self::Secp256r1(pk)
             | Self::Ed25519(pk) => &pk.0,
             Self::Bls12381(pk) => &pk.0,
+            Self::MlDsa44(pk) => pk.as_bytes(),
+            Self::SlhDsaSha2_128s(pk) => &pk.0,
         }
     }
 
@@ -272,9 +302,11 @@ impl VerificationPublicKey {
     pub fn did(&self) -> Did {
         match self {
             Self::Secp256k1(pk) | Self::Eip191(pk) | Self::Bip137(pk) => pk.address().into(),
-            Self::Secp256r1(_) | Self::Ed25519(_) | Self::Bls12381(_) => {
-                self.domain_separated_address().into()
-            }
+            Self::Secp256r1(_)
+            | Self::Ed25519(_)
+            | Self::Bls12381(_)
+            | Self::MlDsa44(_)
+            | Self::SlhDsaSha2_128s(_) => self.domain_separated_address().into(),
         }
     }
 }
@@ -316,6 +348,18 @@ impl AccountVerifier {
                     public_key.try_into().map_err(|_| Error::InvalidPublicKey)?;
                 Ok(Self::PublicKey(VerificationPublicKey::Bls12381(public_key)))
             }
+            "ml-dsa-44" | "mldsa44" => {
+                let bytes = crate::base58_check::decode(account_entity)
+                    .map_err(|_| Error::PublicKeyBadFormat)?;
+                let public_key = BoxedPublicKey::from_exact_u8(&bytes)?;
+                Ok(Self::PublicKey(VerificationPublicKey::MlDsa44(public_key)))
+            }
+            "slh-dsa-sha2-128s" | "slhdsa128s" => {
+                let public_key = public_key_from_b58m_exact(account_entity)?;
+                Ok(Self::PublicKey(VerificationPublicKey::SlhDsaSha2_128s(
+                    public_key,
+                )))
+            }
             _ => Err(Error::UnknownAccount),
         }
     }
@@ -345,7 +389,9 @@ impl AccountVerifier {
             SignatureAlgorithm::Bip137 => signers::bip137::verify(msg, &did, sig),
             SignatureAlgorithm::Secp256r1
             | SignatureAlgorithm::Ed25519
-            | SignatureAlgorithm::Bls12381 => false,
+            | SignatureAlgorithm::Bls12381
+            | SignatureAlgorithm::MlDsa44
+            | SignatureAlgorithm::SlhDsaSha2_128s => false,
         }
     }
 
@@ -452,7 +498,31 @@ impl SigningSecretKey {
             }
             Self::Ed25519(sk) => sk.sign_raw(msg)?.to_vec(),
             Self::Bls12381(sk) => signers::bls::sign(sk, msg)?.0.to_vec(),
+            Self::MlDsa44(sk) => sk.sign(msg)?.to_vec(),
+            Self::SlhDsaSha2_128s(sk) => sk.sign(msg)?.to_vec(),
         })
+    }
+
+    /// Generate an `ML-DSA-44` signing secret key from an explicit RNG.
+    pub fn random_ml_dsa_44_with_rng(rng: &mut impl RngCore) -> Self {
+        Self::MlDsa44(MlDsa44SecretKey::random_with_rng(rng))
+    }
+
+    /// Generate an `ML-DSA-44` signing secret key using [`SystemEntropy`].
+    pub fn random_ml_dsa_44() -> Self {
+        Self::MlDsa44(MlDsa44SecretKey::random())
+    }
+
+    /// Generate an `SLH-DSA-SHA2-128s` signing secret key from an explicit cryptographic RNG.
+    pub fn random_slh_dsa_128s_with_rng(
+        rng: &mut (impl RngCore + rand::CryptoRng),
+    ) -> Result<Self> {
+        SlhDsa128sSecretKey::random_with_rng(rng).map(Self::SlhDsaSha2_128s)
+    }
+
+    /// Generate an `SLH-DSA-SHA2-128s` signing secret key using [`SystemEntropy`].
+    pub fn random_slh_dsa_128s() -> Result<Self> {
+        SlhDsa128sSecretKey::random().map(Self::SlhDsaSha2_128s)
     }
 
     /// Generate an Ed25519 signing secret key.
@@ -492,6 +562,8 @@ impl SigningSecretKey {
             Self::Secp256r1(_) => SignatureAlgorithm::Secp256r1.as_str(),
             Self::Ed25519(_) => SignatureAlgorithm::Ed25519.as_str(),
             Self::Bls12381(_) => SignatureAlgorithm::Bls12381.as_str(),
+            Self::MlDsa44(_) => SignatureAlgorithm::MlDsa44.as_str(),
+            Self::SlhDsaSha2_128s(_) => SignatureAlgorithm::SlhDsaSha2_128s.as_str(),
         }
     }
 
@@ -504,6 +576,8 @@ impl SigningSecretKey {
             Self::Secp256r1(sk) => VerificationPublicKey::Secp256r1(secp256r1_public_key(sk)?),
             Self::Ed25519(sk) => VerificationPublicKey::Ed25519(sk.public_key()?),
             Self::Bls12381(sk) => VerificationPublicKey::Bls12381(signers::bls::public_key(sk)?),
+            Self::MlDsa44(sk) => VerificationPublicKey::MlDsa44(sk.public_key()?),
+            Self::SlhDsaSha2_128s(sk) => VerificationPublicKey::SlhDsaSha2_128s(sk.public_key()),
         })
     }
 }
@@ -579,6 +653,8 @@ mod tests {
             SigningSecretKey::Secp256r1(secret),
             SigningSecretKey::random_ed25519(),
             SigningSecretKey::random_bls12381().unwrap(),
+            SigningSecretKey::random_ml_dsa_44(),
+            SigningSecretKey::random_slh_dsa_128s().unwrap(),
         ];
         let msg = b"signature length law";
         for secret in secrets {

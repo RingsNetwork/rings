@@ -85,8 +85,8 @@ use crate::simulation::SimulationRuntimeGuard;
 /// the rule of `frame` (once per release, relative to the last released version), then set
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
-    7,
-    "31b24ef2a193048fdf62fad85e152c03b8deff6b98daf24ea78064fd67de9b41",
+    8,
+    "e1ab6abf98ecf5aca229623f9c98addb69d860f873261d8f06596037ea3d3596",
 );
 
 /// The overlay every golden is signed in.
@@ -387,6 +387,8 @@ fn account_samples(session: &DelegateeKey) -> Result<Vec<Account>> {
     let did = session.delegator_did();
     let key = session.delegatee_public_key();
     let wide = PublicKey::<48>::from_exact_u8(&[0x48; 48])?;
+    let mldsa = crate::ecc::BoxedPublicKey::from_boxed(Box::new([0x44; 1312]));
+    let slhdsa = PublicKey::<32>::from_exact_u8(&[0x53; 32])?;
     Ok(vec![
         Account::Secp256k1(did),
         Account::Secp256r1(key),
@@ -394,6 +396,8 @@ fn account_samples(session: &DelegateeKey) -> Result<Vec<Account>> {
         Account::BIP137(did),
         Account::Ed25519(key),
         Account::Bls12381(wide),
+        Account::MlDsa44(mldsa),
+        Account::SlhDsaSha2_128s(slhdsa),
     ])
 }
 

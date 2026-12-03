@@ -234,7 +234,9 @@ impl Delegation {
             | VerificationPublicKey::Bip137(pk) => Ok(pk),
             VerificationPublicKey::Secp256r1(_)
             | VerificationPublicKey::Ed25519(_)
-            | VerificationPublicKey::Bls12381(_) => Err(Error::UnknownAccount),
+            | VerificationPublicKey::Bls12381(_)
+            | VerificationPublicKey::MlDsa44(_)
+            | VerificationPublicKey::SlhDsaSha2_128s(_) => Err(Error::UnknownAccount),
         }
     }
 
@@ -263,8 +265,9 @@ impl Delegation {
 
 #[cfg(test)]
 impl Delegation {
-    /// The delegation of the widest wire encoding: the widest account (a BLS12-381 key, which
-    /// also signs the longest signature) and every varint field at its maximum.
+    /// The delegation of the widest wire encoding: the widest account + signature pair
+    /// (`Account::SlhDsaSha2_128s`, `32` public-key bytes + `7,856` signature bytes) and every
+    /// varint field at its maximum.
     ///
     /// It authorizes nothing; it witnesses the envelope bounds of `consts`, which take its
     /// encoded size in both delegation slots. That it is the widest is itself witnessed by
@@ -272,10 +275,10 @@ impl Delegation {
     pub(crate) fn widest_for_test() -> Self {
         Self {
             delegatee_did: Did::from(u32::MAX),
-            delegator: Account::Bls12381(PublicKey([u8::MAX; 48])),
+            delegator: Account::SlhDsaSha2_128s(PublicKey([u8::MAX; 32])),
             ttl_ms: u64::MAX,
             ts_ms: u64::MAX,
-            delegator_signature: vec![u8::MAX; SignatureAlgorithm::Bls12381.signature_len()],
+            delegator_signature: vec![u8::MAX; SignatureAlgorithm::SlhDsaSha2_128s.signature_len()],
         }
     }
 

@@ -25,6 +25,8 @@ use crate::error::Result;
 use crate::utils::SystemEntropy;
 pub mod elgamal;
 pub mod group;
+/// Hybrid post-quantum key encapsulation (`Secp256k1MlKem768`).
+pub mod kem;
 pub mod keys;
 pub mod prime_order;
 /// Signature schemes used by DID identity and provider login.
@@ -39,6 +41,7 @@ pub use group::*;
 pub use keys::*;
 use p256::NistP256;
 use subtle::Choice;
+pub use types::BoxedPublicKey;
 pub use types::PublicKey;
 
 /// ref <https://docs.rs/web3/0.18.0/src/web3/signing.rs.html#69>
@@ -359,6 +362,8 @@ pub fn recover_hash(message_hash: &[u8; 32], sig: &[u8; 65]) -> Result<PublicKey
 
 #[cfg(test)]
 mod test_known_answers;
+#[cfg(test)]
+mod test_pq;
 #[cfg(test)]
 mod test_sec1;
 
