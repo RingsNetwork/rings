@@ -22,7 +22,11 @@ circuit-level anonymity.**
   pair through a short-lived delegated session key. Signatures are domain-separated by
   message family and bound to the overlay's `network_id`.
 - **Link-layer security.** Established WebRTC connections provide hop-by-hop confidentiality
-  and integrity over DTLS/SCTP.
+  and integrity over DTLS/SCTP. On native targets, TURNS (`turn_tcp`) binds `aws-lc-rs`
+  directly and native Rings binaries install `aws-lc-rs` as the default `rustls` provider so
+  TLS 1.3 links (RPC, TURNS, and HTTPS onion exits) negotiate hybrid post-quantum
+  `X25519MLKEM768` (#1400; embedding hosts that pre-install a custom process-wide `rustls`
+  `CryptoProvider` govern `reqwest`-backed clients).
 - **Key hygiene.** Long-lived and derived cryptographic material (including HKDF/HMAC states)
   is zeroized on drop as defence in depth.
 
@@ -42,7 +46,7 @@ circuit-level anonymity.**
 |---|---|
 | Controlled membership | Full support: operators authorize participating keys |
 | Open authenticated membership | Full support: combines slot-based admission, per-origin rate quotas, age-gated custody, and application-level authorization |
-| Adversarial position-grinding defense | Layered defense in depth: slot-isolated admission (`SlotRoster`), local peer quality ranking, age-gated relay custody, and pinned entry guards bound the influence of any positioned identity in 1.0, while epoch-randomized ring placement (`pos(did, e) = H(did, beacon(e))`, #780) and DRanking trust algebra (#748) add global topological randomization in 2.0 |
+| Adversarial position-grinding defense | Layered defense in depth: slot-isolated admission (`SlotRoster`), local peer quality ranking, age-gated relay custody, and pinned entry guards bound the influence of any positioned identity in 1.0, while epoch-randomized ring placement (`pos(did, e) = H(did, beacon(e))` using a hash-based, non-elliptic-curve `beacon(e)`, #780 / #928) and DRanking trust algebra (#748) add global topological randomization in 2.0 |
 
 ## Layer Contracts
 
