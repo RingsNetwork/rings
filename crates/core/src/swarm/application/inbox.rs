@@ -1,52 +1,27 @@
-//! The application inbox: the one queue from core to the application.
+//! The application outlet: either claimed as a single [`ApplicationInbox`] or attached directly
+//! to a protocol-keyed [`ApplicationRouter`].
 //!
 //! ```text
-//!   ApplicationOutlet (core)                     ApplicationInbox (application)
-//!     announce(event)         ──┐
-//!     deliver(message)        ──┼──▶ Queue (one order) ──next()──▶ the application
-//!     try_reserve(m) ▸ fill() ──┘        take ▸ consumed(m) fires
+//!   ApplicationOutlet (core)
+//!     ├── Mode A (standalone): SharedPeerFactQueue ──next()──▶ ApplicationInbox
+//!     └── Mode B (routed):     ApplicationRouter   ──direct──▶ per-protocol PeerFactQueues
 //! ```
 //!
-//! Laws, over the queue `(claim, items, weight)`:
-//! - **Never waits on the application.** Every operation of the outlet returns at once. A live
-//!   message that does not fit is dropped, counted (`dropped`) and logged at `warn`: application
-//!   delivery is lossy by design, as a best-effort network is, and no lane ever waits for the
-//!   application to read. A protocol that needs a reliable stream detects loss end to end
-//!   itself (#939); a drop of an admitted peer's message is also told as
-//!   [`SwarmEvent::MessageDropped`], so a protocol whose state rides that link can end it (#969).
-//! - **One order.** Messages and peer facts share one queue, in the order core produced them,
-//!   so a peer fact never overtakes an earlier message from the same peer. Facts describe
-//!   overlay membership, not a gate on messages: a message's identity is its origin, not the
-//!   link that carried it, so a verified message from a peer may follow that peer's
-//!   retirement, as relayed mail from any non-neighbour does. Only a frame whose carrier was
-//!   retired before dispatch is withheld, at the inbound gate.
-//! - **Bounded messages.** `Σ weight(messages) + reserved ≤ APPLICATION_INBOX_WEIGHT`, where a
-//!   message weighs its own size and the length of its data, except that an inbox holding no
-//!   message and no reservation admits one of any weight. A message is weighed once, when it
-//!   is admitted; its weight leaves the queue with it.
-//! - **Bounded facts.** An admission is withdrawn together with its retirement while unread
-//!   (`announce(PeerRetired p)` cancels a queued `PeerAdmitted p` and the drops of `p` after it),
-//!   and a drop is told once while one waits after `p`'s last admission or retirement, so per
-//!   peer the queue holds at most `[MessageDropped] [PeerRetired] [PeerAdmitted]
-//!   [MessageDropped]`: `|facts| ≤ 4 · |peers|` over the peers admitted when last read or now.
-//!   Facts are never dropped.
-//! - **Unclaimed.** Before the application claims the inbox, live messages are discarded (no
-//!   application can be owed them) and facts are kept, so a late claimer reads the peers already
-//!   admitted. No room is reserved then, so stored mail stays stored.
-//! - **Released.** Once the inbox is dropped, everything is discarded and it cannot be claimed
-//!   again.
-//! - **Consumption.** A message filled into a reserved room carries a consumption signal, fired
-//!   when the application takes it from the queue, so stored mail is retired only once taken; a
-//!   signal whose message is discarded is dropped unfired. Taking is where core's custody ends:
-//!   what the application does with the message afterwards is the application's.
-//! - **Relay mail at least once (#936).** Mail from the relay inbox survives a restart before it
-//!   is taken, and is delivered again by the next run. A crash after it is taken and before core
-//!   recorded the take delivers it once more: both copies carry the same
-//!   `ApplicationMessage::tx_id`, the key an application that needs exactly-once delivery
-//!   deduplicates by.
+//! Laws:
+//! - **Never waits on the application.** Every operation of [`ApplicationOutlet`] returns at once.
+//!   Core inbound lanes never block on application or protocol backpressure (`#935`).
+//! - **Single claim.** An outlet starts `Unclaimed` (discarding live messages, refusing stored
+//!   mail reservations, and retaining coalesced [`SwarmEvent`] facts) and transitions at most once
+//!   to either [`ApplicationInbox`] (`Swarm::application_inbox`) or [`ApplicationRouter`]
+//!   (`Swarm::attach_application_router`), replaying pre-claim facts in arrival order; once its
+//!   handle drops, it enters `Released` permanently.
+//! - **Consumption (`#936`).** Stored relay mail is offered only through [`ApplicationOutlet::try_reserve`];
+//!   its consumption signal fires only when the consumer dequeues the message, and is cancelled
+//!   unfired if the inbox or target protocol queue releases first.
 
-use std::collections::BTreeMap;
-use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -55,454 +30,417 @@ use std::sync::PoisonError;
 use event_listener::Event;
 use futures::channel::oneshot;
 
+use super::queue::Dequeued;
+use super::queue::MessageReservation;
+use super::queue::QueueLimits;
+use super::queue::QueueRefusal;
+use super::queue::SharedPeerFactQueue;
 use super::ApplicationDelivery;
 use super::ApplicationMessage;
 use super::SwarmEvent;
-use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
 
-/// The bytes of application data the inbox retains; a live message beyond it is dropped.
+/// The bytes of application data a standalone [`ApplicationInbox`] retains; a live message beyond
+/// it is dropped.
 pub const APPLICATION_INBOX_WEIGHT: usize = 64 * 1024 * 1024;
+
+/// Default queue limits of a standalone [`ApplicationInbox`].
+const APPLICATION_INBOX_LIMITS: QueueLimits = QueueLimits {
+    max_messages: None,
+    max_weight: APPLICATION_INBOX_WEIGHT,
+};
+
+/// Commit closure returned by [`ApplicationRouter::try_reserve`] to enqueue a reserved stored
+/// message and bind its consumption signal.
+pub type RouterReservationCommit = Box<
+    rings_runtime::maybe_send_sync!(dyn FnOnce(ApplicationMessage, oneshot::Sender<()>) + 'static),
+>;
+
+/// Outcome returned by [`ApplicationRouter::deliver`] for a live inbound message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApplicationRouteOutcome {
+    /// Accepted (or dropped within an isolated per-protocol queue that handled its own drop fact).
+    Handled,
+    /// Discarded because the router has been released.
+    Unserved,
+    /// Dropped globally across the router, asking core to emit [`SwarmEvent::MessageDropped`].
+    Dropped,
+}
+
+/// Direct protocol-keyed consumer attached to core's application outlet
+/// ([`Swarm::attach_application_router`](crate::swarm::Swarm::attach_application_router)) without an
+/// intermediate [`ApplicationInbox`] staging queue or reader pump task.
+pub trait ApplicationRouter: rings_runtime::MaybeSendSync {
+    /// Route a live inbound [`ApplicationMessage`] without blocking.
+    fn deliver(&self, message: ApplicationMessage) -> ApplicationRouteOutcome;
+
+    /// Reserve room in the target protocol queue for stored relay `message`, returning `None` when
+    /// unserved or full so stored mail stays in relay custody for a later pass.
+    fn try_reserve(&self, message: &ApplicationMessage) -> Option<RouterReservationCommit>;
+
+    /// Record a peer lifecycle or global drop fact ([`SwarmEvent`]).
+    ///
+    /// Invoked under the connection lifecycle boundary; implementations must only acquire leaf
+    /// locks and never re-enter `Swarm` lifecycle methods.
+    fn announce(&self, event: SwarmEvent);
+
+    /// Mark producer side closed when the owning swarm drops so protocol workers drain and exit.
+    fn close(&self);
+
+    /// Release all underlying protocol queues when [`ApplicationRouterGuard`] drops.
+    fn release(&self);
+}
+
+/// Type-erased [`ApplicationRouter`] matching the target's `Send + Sync` bounds.
+pub type DynApplicationRouter = rings_runtime::maybe_send_sync!(dyn ApplicationRouter);
 
 /// What [`ApplicationOutlet::deliver`] did with a live message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Delivered {
-    /// Queued for the application.
+    /// Queued (or handled by an attached [`ApplicationRouter`]).
     Queued,
-    /// Discarded: no application reads the inbox.
+    /// Discarded: no consumer claims the outlet.
     Discarded,
-    /// Dropped, counted and logged: it did not fit.
+    /// Dropped globally: the inbox was full.
     Dropped,
 }
 
-/// Who reads the queue.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Claim {
-    /// No application yet: messages are discarded, facts kept.
-    Unclaimed,
-    /// An [`ApplicationInbox`] reads the queue.
-    Claimed,
-    /// The inbox was dropped: everything is discarded.
+/// Active attachment mode of [`ApplicationOutlet`].
+enum OutletMode {
+    /// No consumer yet: live messages are discarded and peer facts accumulate in `facts`.
+    Unclaimed {
+        /// Pre-claim coalesced peer facts awaiting a claimer.
+        facts: Arc<SharedPeerFactQueue<ApplicationMessage, SwarmEvent>>,
+    },
+    /// Claimed by a standalone [`ApplicationInbox`].
+    Inbox {
+        /// Shared queue backing the [`ApplicationInbox`].
+        shared: Arc<SharedPeerFactQueue<ApplicationMessage, SwarmEvent>>,
+        /// Cumulative live messages dropped because `shared` was full.
+        dropped: Arc<AtomicU64>,
+    },
+    /// Claimed by a direct [`ApplicationRouter`].
+    Router(Arc<DynApplicationRouter>),
+    /// Consumer dropped; cannot be claimed again.
     Released,
 }
 
-/// Why the queue refuses a message's weight.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Refusal {
-    /// No application reads the queue: the message is discarded.
-    Unread,
-    /// The message does not fit: a live one is dropped and counted.
-    Full,
+/// Shared state between [`ApplicationOutlet`] and its active consumer handle.
+struct OutletInner {
+    /// Current claim mode protected by a leaf mutex.
+    mode: Mutex<OutletMode>,
+    /// Set once [`ApplicationOutlet`] drops (`Swarm` teardown).
+    outlet_closed: AtomicBool,
+    /// Notified once [`ApplicationOutlet`] drops.
+    closed_event: Event,
 }
 
-/// One queued item: the delivery, the weight it holds, and the signal its taking fires.
-struct Queued {
-    /// Queued application message or swarm event.
-    delivery: ApplicationDelivery,
-    /// The weight admitted with a message; zero for a fact.
-    weight: usize,
-    /// Optional completion signal fired when the application takes this item.
-    consumed: Option<oneshot::Sender<()>>,
-}
-
-/// The facts of one peer still queued, in order: by the bound on facts, at most two of its
-/// lifecycle facts and two of its drops (`[MessageDropped] [PeerRetired] [PeerAdmitted]
-/// [MessageDropped]`).
-#[derive(Default)]
-struct PeerFacts {
-    /// Its queued admissions (`true`) and retirements (`false`), by position.
-    lifecycle: VecDeque<(Position, bool)>,
-    /// Its queued drops, by position.
-    drops: VecDeque<Position>,
-}
-
-impl PeerFacts {
-    /// The position of its last queued admission or retirement.
-    fn last_lifecycle(&self) -> Option<Position> {
-        self.lifecycle.back().map(|(at, _)| *at)
-    }
-
-    /// Whether it queues nothing.
-    fn is_empty(&self) -> bool {
-        self.lifecycle.is_empty() && self.drops.is_empty()
+impl OutletInner {
+    /// Locks `mode`, recovering across poison because every transition preserves invariants.
+    fn lock_mode(&self) -> MutexGuard<'_, OutletMode> {
+        self.mode.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// The position of an item in the queue's one order: a number given once, in order.
-type Position = u64;
-
-/// The state both ends share under one lock.
-struct Queue {
-    /// Current claim lifecycle state of the application inbox.
-    claim: Claim,
-    /// Whether core dropped its outlet: no item will ever be added.
-    closed: bool,
-    /// The queued items in order, by position, so an unread admission is withdrawn where it
-    /// stands without moving the rest.
-    items: BTreeMap<Position, Queued>,
-    /// The position the next item gets.
-    next: Position,
-    /// The facts every peer still queues, so recording a fact reads its peer's facts, never the
-    /// queue (load-bounds paper, Obligation "Admission complexity", #938).
-    facts: BTreeMap<Did, PeerFacts>,
-    /// `Σ weight(messages)` plus the weight every live [`InboxRoom`] holds.
-    weight: usize,
-    /// Live messages dropped because they did not fit.
-    dropped: u64,
-}
-
-impl Queue {
-    /// An unclaimed, empty queue.
-    fn new() -> Self {
-        Self {
-            claim: Claim::Unclaimed,
-            closed: false,
-            items: BTreeMap::new(),
-            next: 0,
-            facts: BTreeMap::new(),
-            weight: 0,
-            dropped: 0,
-        }
-    }
-
-    /// Whether `weight` more bytes fit: always into an inbox holding none.
-    fn fits(&self, weight: usize) -> bool {
-        self.weight == 0 || self.weight.saturating_add(weight) <= APPLICATION_INBOX_WEIGHT
-    }
-
-    /// Admit `weight` bytes for one message, if an application reads the queue and it fits.
-    fn admit(&mut self, weight: usize) -> std::result::Result<(), Refusal> {
-        if self.claim != Claim::Claimed {
-            return Err(Refusal::Unread);
-        }
-        if !self.fits(weight) {
-            return Err(Refusal::Full);
-        }
-        self.weight = self.weight.saturating_add(weight);
-        Ok(())
-    }
-
-    /// Append `queued`, at the next position, which it returns.
-    fn append(&mut self, queued: Queued) -> Position {
-        let at = self.next;
-        self.next = at.saturating_add(1);
-        self.items.insert(at, queued);
-        at
-    }
-
-    /// Queue `message` under the `weight` [`Self::admit`] admitted for it. An inbox released
-    /// since then discards it, together with its signal: its weight left with the release.
-    fn push(
-        &mut self,
-        message: ApplicationMessage,
-        weight: usize,
-        consumed: Option<oneshot::Sender<()>>,
-    ) {
-        if self.claim == Claim::Claimed {
-            self.append(Queued {
-                delivery: ApplicationDelivery::Message(message),
-                weight,
-                consumed,
-            });
-        }
-    }
-
-    /// Record `event`: a retirement withdraws an unread admission it ends, with the drops after
-    /// it; a drop waiting since `peer`'s last admission or retirement absorbs a later one. Reads
-    /// and writes `peer`'s facts alone, never the queue's other items.
-    fn record(&mut self, event: SwarmEvent) {
-        if self.claim == Claim::Released {
-            return;
-        }
-        #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-        rings_transport::hot_path::record(rings_transport::hot_path::HotPath::InboxRecord, 1);
-        let peer = match event {
-            SwarmEvent::PeerAdmitted { peer }
-            | SwarmEvent::PeerRetired { peer }
-            | SwarmEvent::MessageDropped { peer } => peer,
-        };
-        let facts = self.facts.entry(peer).or_default();
-        match event {
-            SwarmEvent::PeerRetired { .. } => {
-                if let Some(&(admitted_at, true)) = facts.lifecycle.back() {
-                    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-                    rings_transport::hot_path::charge(
-                        rings_transport::hot_path::HotPath::InboxRecord,
-                        u64::try_from(facts.drops.len()).unwrap_or(u64::MAX),
-                    );
-                    facts.lifecycle.pop_back();
-                    let withdrawn = facts
-                        .drops
-                        .iter()
-                        .copied()
-                        .filter(|at| *at > admitted_at)
-                        .collect::<Vec<_>>();
-                    facts.drops.retain(|at| *at < admitted_at);
-                    if facts.is_empty() {
-                        self.facts.remove(&peer);
-                    }
-                    self.items.remove(&admitted_at);
-                    for at in withdrawn {
-                        self.items.remove(&at);
-                    }
-                    return;
-                }
-            }
-            SwarmEvent::MessageDropped { .. } => {
-                let since = facts.last_lifecycle();
-                let waiting = facts
-                    .drops
-                    .back()
-                    .is_some_and(|at| since.is_none_or(|since| *at > since));
-                if waiting {
-                    return;
-                }
-            }
-            SwarmEvent::PeerAdmitted { .. } => {}
-        }
-        let at = self.append(Queued {
-            delivery: ApplicationDelivery::Event(event),
-            weight: 0,
-            consumed: None,
-        });
-        let facts = self.facts.entry(peer).or_default();
-        match event {
-            SwarmEvent::PeerAdmitted { .. } => facts.lifecycle.push_back((at, true)),
-            SwarmEvent::PeerRetired { .. } => facts.lifecycle.push_back((at, false)),
-            SwarmEvent::MessageDropped { .. } => facts.drops.push_back(at),
-        }
-    }
-
-    /// The next item, releasing its weight, firing its consumption signal, and forgetting it
-    /// from its peer's facts.
-    fn take(&mut self) -> Option<ApplicationDelivery> {
-        let (at, queued) = self.items.pop_first()?;
-        let Queued {
-            delivery,
-            weight,
-            consumed,
-        } = queued;
-        if let ApplicationDelivery::Event(
-            SwarmEvent::PeerAdmitted { peer }
-            | SwarmEvent::PeerRetired { peer }
-            | SwarmEvent::MessageDropped { peer },
-        ) = delivery
-        {
-            if let Some(facts) = self.facts.get_mut(&peer) {
-                facts.lifecycle.retain(|(fact, _)| *fact != at);
-                facts.drops.retain(|fact| *fact != at);
-                if facts.is_empty() {
-                    self.facts.remove(&peer);
-                }
-            }
-        }
-        self.weight = self.weight.saturating_sub(weight);
-        if let Some(consumed) = consumed {
-            let _ = consumed.send(());
-        }
-        Some(delivery)
-    }
-
-    /// Discard everything and refuse every later item.
-    fn release(&mut self) {
-        self.claim = Claim::Released;
-        self.items.clear();
-        self.facts.clear();
-        self.weight = 0;
-    }
-}
-
-/// The queue and its wake-up.
-struct Shared {
-    /// Mutex-protected inbox queue state.
-    queue: Mutex<Queue>,
-    /// Notified when an item is added or the outlet closes.
-    ready: Event,
-}
-
-impl Shared {
-    /// The queue; every critical section leaves it consistent, so a poisoned lock is still valid.
-    fn lock(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Core's end of the inbox. Held by the transport; never waits on the application.
+/// Core's end of the application boundary. Held by the transport; never waits on the application.
 pub(crate) struct ApplicationOutlet {
-    /// Shared queue state and wake-up event.
-    shared: Arc<Shared>,
+    /// Shared mode state and close notification.
+    inner: Arc<OutletInner>,
 }
 
 impl ApplicationOutlet {
-    /// An unclaimed, empty inbox.
+    /// Creates an unclaimed, empty outlet.
     pub(crate) fn new() -> Self {
         Self {
-            shared: Arc::new(Shared {
-                queue: Mutex::new(Queue::new()),
-                ready: Event::new(),
+            inner: Arc::new(OutletInner {
+                mode: Mutex::new(OutletMode::Unclaimed {
+                    facts: SharedPeerFactQueue::new(APPLICATION_INBOX_LIMITS),
+                }),
+                outlet_closed: AtomicBool::new(false),
+                closed_event: Event::new(),
             }),
         }
     }
 
-    /// Hand the reading end to the application, once.
+    /// Claims the outlet as a standalone [`ApplicationInbox`], once.
     pub(crate) fn claim(&self) -> Result<ApplicationInbox> {
-        let mut queue = self.shared.lock();
-        if queue.claim != Claim::Unclaimed {
+        let mut mode = self.inner.lock_mode();
+        let OutletMode::Unclaimed { facts } = &*mode else {
             return Err(Error::ApplicationInboxClaimed);
-        }
-        queue.claim = Claim::Claimed;
+        };
+        let shared = Arc::clone(facts);
+        let dropped = Arc::new(AtomicU64::new(0));
+        *mode = OutletMode::Inbox {
+            shared: Arc::clone(&shared),
+            dropped: Arc::clone(&dropped),
+        };
         Ok(ApplicationInbox {
-            shared: self.shared.clone(),
+            inner: Arc::clone(&self.inner),
+            shared,
+            dropped,
         })
     }
 
-    /// Record a peer fact.
+    /// Attaches a direct [`ApplicationRouter`] to the outlet, replaying any pre-claim peer facts
+    /// in arrival order before later announcements can observe the router.
+    pub(crate) fn attach_router(
+        &self,
+        router: Arc<DynApplicationRouter>,
+    ) -> Result<ApplicationRouterGuard> {
+        let mut mode = self.inner.lock_mode();
+        let OutletMode::Unclaimed { facts } = &*mode else {
+            return Err(Error::ApplicationInboxClaimed);
+        };
+        while let Some(item) = facts.try_take() {
+            if let Dequeued::Fact(event) = item {
+                router.announce(event);
+            }
+        }
+        if self.inner.outlet_closed.load(Ordering::Acquire) {
+            router.close();
+        }
+        *mode = OutletMode::Router(router);
+        Ok(ApplicationRouterGuard {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Records a peer lifecycle or drop fact.
     pub(crate) fn announce(&self, event: SwarmEvent) {
-        self.shared.lock().record(event);
-        self.shared.ready.notify(1);
+        let mode = self.inner.lock_mode();
+        match &*mode {
+            OutletMode::Unclaimed { facts } => {
+                let _ = facts.record_fact(event, event);
+            }
+            OutletMode::Inbox { shared, .. } => {
+                let shared = Arc::clone(shared);
+                drop(mode);
+                let _ = shared.record_fact(event, event);
+            }
+            OutletMode::Router(router) => {
+                let router = Arc::clone(router);
+                drop(mode);
+                router.announce(event);
+            }
+            OutletMode::Released => {}
+        }
     }
 
-    /// Queue a live `message`; discard it when no application reads the inbox, or drop, count
-    /// and log it when it does not fit, as the module laws say. The caller tells a drop of an
-    /// admitted peer's message ([`SwarmEvent::MessageDropped`]) under the lifecycle boundary,
-    /// which the inbox, a leaf of the lock order, cannot take.
+    /// Delivers a live `message` without waiting.
     pub(crate) fn deliver(&self, message: ApplicationMessage) -> Delivered {
-        let weight = message.weight();
-        let mut queue = self.shared.lock();
-        match queue.admit(weight) {
-            Ok(()) => {
-                queue.push(message, weight, None);
-                drop(queue);
-                self.shared.ready.notify(1);
-                Delivered::Queued
-            }
-            Err(Refusal::Unread) => Delivered::Discarded,
-            Err(Refusal::Full) => {
-                queue.dropped = queue.dropped.saturating_add(1);
-                let dropped = queue.dropped;
-                drop(queue);
-                tracing::warn!(
-                    tx_id = %message.tx_id,
-                    from = %message.from,
-                    dropped,
-                    "application inbox full: live message dropped"
-                );
-                Delivered::Dropped
-            }
-        }
-    }
-
-    /// Room holding `message`, its weight reserved until it is filled or dropped, if an
-    /// application reads the inbox and the message fits now. Stored mail is offered only through
-    /// a reservation, so mail that finds no room, or no reader, stays where it is stored.
-    pub(crate) fn try_reserve(&self, message: ApplicationMessage) -> Option<InboxRoom> {
-        let weight = message.weight();
-        self.shared.lock().admit(weight).ok()?;
-        Some(InboxRoom {
-            held: HeldWeight {
-                shared: self.shared.clone(),
-                weight,
+        enum Target {
+            Discarded,
+            Inbox {
+                shared: Arc<SharedPeerFactQueue<ApplicationMessage, SwarmEvent>>,
+                dropped: Arc<AtomicU64>,
             },
-            message,
-        })
-    }
-}
+            Router(Arc<DynApplicationRouter>),
+        }
 
-/// Weight reserved in the inbox, returned when dropped unless a message took it over.
-struct HeldWeight {
-    /// Shared queue state from which weight was reserved.
-    shared: Arc<Shared>,
-    /// The weight still held; zero once a queued message holds it instead.
-    weight: usize,
-}
+        let target = {
+            let mode = self.inner.lock_mode();
+            match &*mode {
+                OutletMode::Unclaimed { .. } | OutletMode::Released => Target::Discarded,
+                OutletMode::Inbox { shared, dropped } => Target::Inbox {
+                    shared: Arc::clone(shared),
+                    dropped: Arc::clone(dropped),
+                },
+                OutletMode::Router(router) => Target::Router(Arc::clone(router)),
+            }
+        };
 
-impl Drop for HeldWeight {
-    fn drop(&mut self) {
-        if self.weight > 0 {
-            let mut queue = self.shared.lock();
-            queue.weight = queue.weight.saturating_sub(self.weight);
+        match target {
+            Target::Discarded => Delivered::Discarded,
+            Target::Inbox { shared, dropped } => {
+                let weight = message.weight();
+                let tx_id = message.tx_id;
+                let from = message.from;
+                match shared.push_message(message, weight) {
+                    Ok(()) => Delivered::Queued,
+                    Err(QueueRefusal::Closed) => Delivered::Discarded,
+                    Err(QueueRefusal::Full) => {
+                        let total = dropped.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+                        tracing::warn!(
+                            tx_id = %tx_id,
+                            from = %from,
+                            dropped = total,
+                            "application inbox full: live message dropped"
+                        );
+                        Delivered::Dropped
+                    }
+                }
+            }
+            Target::Router(router) => match router.deliver(message) {
+                ApplicationRouteOutcome::Handled => Delivered::Queued,
+                ApplicationRouteOutcome::Unserved => Delivered::Discarded,
+                ApplicationRouteOutcome::Dropped => Delivered::Dropped,
+            },
         }
     }
-}
 
-/// Room for one message, reserved in the inbox together with the message it holds: filling it
-/// never waits, and the weight queued is the weight reserved, by construction.
-pub(crate) struct InboxRoom {
-    /// Reserved weight guard released on drop unless transferred to the queue.
-    held: HeldWeight,
-    /// Message paired with the reserved weight.
-    message: ApplicationMessage,
-}
+    /// Reserves room for stored relay `message` if a consumer is attached and has room now.
+    pub(crate) fn try_reserve(&self, message: ApplicationMessage) -> Option<InboxRoom> {
+        enum Target {
+            Inbox(Arc<SharedPeerFactQueue<ApplicationMessage, SwarmEvent>>),
+            Router(Arc<DynApplicationRouter>),
+        }
 
-impl InboxRoom {
-    /// The message this room holds.
-    pub(crate) fn message(&self) -> &ApplicationMessage {
-        &self.message
-    }
+        let target = {
+            let mode = self.inner.lock_mode();
+            match &*mode {
+                OutletMode::Unclaimed { .. } | OutletMode::Released => return None,
+                OutletMode::Inbox { shared, .. } => Target::Inbox(Arc::clone(shared)),
+                OutletMode::Router(router) => Target::Router(Arc::clone(router)),
+            }
+        };
 
-    /// Queue the held message. The returned receiver resolves once the application takes it,
-    /// and is cancelled if the inbox discards it first, as a release since the reservation does.
-    pub(crate) fn fill(self) -> oneshot::Receiver<()> {
-        let Self { mut held, message } = self;
-        let (consumed, taken) = oneshot::channel();
-        let weight = std::mem::take(&mut held.weight);
-        held.shared.lock().push(message, weight, Some(consumed));
-        held.shared.ready.notify(1);
-        taken
+        let held = match target {
+            Target::Inbox(shared) => {
+                let reservation = shared.try_reserve(message.weight()).ok()?;
+                HeldRoom::Inbox(reservation)
+            }
+            Target::Router(router) => {
+                let commit = router.try_reserve(&message)?;
+                HeldRoom::Router(commit)
+            }
+        };
+
+        Some(InboxRoom { held, message })
     }
 }
 
 impl Drop for ApplicationOutlet {
     fn drop(&mut self) {
-        self.shared.lock().closed = true;
-        self.shared.ready.notify(usize::MAX);
+        self.inner.outlet_closed.store(true, Ordering::Release);
+        self.inner.closed_event.notify(usize::MAX);
+        let mode = self.inner.lock_mode();
+        match &*mode {
+            OutletMode::Unclaimed { facts } => facts.close_sender(),
+            OutletMode::Inbox { shared, .. } => shared.close_sender(),
+            OutletMode::Router(router) => {
+                let router = Arc::clone(router);
+                drop(mode);
+                router.close();
+            }
+            OutletMode::Released => {}
+        }
     }
 }
 
-/// The application's end of the inbox: what core hands it, in order, at the pace it reads.
-///
-/// Claimed once through `Swarm::application_inbox`. Dropping it releases the inbox: from then on
-/// core discards live application data and leaves stored mail stored.
-pub struct ApplicationInbox {
-    /// Shared queue state and wake-up event.
-    shared: Arc<Shared>,
+/// Reserved capacity backing an [`InboxRoom`].
+enum HeldRoom {
+    /// Reservation inside a standalone [`ApplicationInbox`].
+    Inbox(MessageReservation<ApplicationMessage, SwarmEvent>),
+    /// Reservation commit callback into a direct [`ApplicationRouter`].
+    Router(RouterReservationCommit),
 }
 
-impl ApplicationInbox {
-    /// The next item, waiting for one; `None` once the swarm is gone and the queue is drained.
-    /// Cancel-safe: an item is taken only when it is returned.
-    pub async fn next(&self) -> Option<ApplicationDelivery> {
+/// Room for one stored relay message, reserved in the consumer together with the message it holds.
+pub(crate) struct InboxRoom {
+    /// Backing capacity reservation.
+    held: HeldRoom,
+    /// Held message value.
+    message: ApplicationMessage,
+}
+
+impl InboxRoom {
+    /// Borrows the message this room holds.
+    pub(crate) fn message(&self) -> &ApplicationMessage {
+        &self.message
+    }
+
+    /// Enqueues the held message and returns a receiver that resolves once the consumer takes it.
+    pub(crate) fn fill(self) -> oneshot::Receiver<()> {
+        let Self { held, message } = self;
+        let (consumed, taken) = oneshot::channel();
+        match held {
+            HeldRoom::Inbox(reservation) => reservation.commit(message, Some(consumed)),
+            HeldRoom::Router(commit) => commit(message, consumed),
+        }
+        taken
+    }
+}
+
+/// Lifecycle guard for an attached [`ApplicationRouter`]; dropping it releases the outlet and all
+/// underlying protocol queues.
+pub struct ApplicationRouterGuard {
+    /// Shared outlet state.
+    inner: Arc<OutletInner>,
+}
+
+impl ApplicationRouterGuard {
+    /// Waits until the owning [`Swarm`](crate::swarm::Swarm)'s outlet drops. Cancel-safe.
+    pub async fn outlet_closed(&self) {
         loop {
-            let listener = {
-                let mut queue = self.shared.lock();
-                if let Some(item) = queue.take() {
-                    return Some(item);
-                }
-                if queue.closed {
-                    return None;
-                }
-                self.shared.ready.listen()
-            };
+            if self.inner.outlet_closed.load(Ordering::Acquire) {
+                return;
+            }
+            let listener = self.inner.closed_event.listen();
+            if self.inner.outlet_closed.load(Ordering::Acquire) {
+                return;
+            }
             listener.await;
         }
     }
+}
 
-    /// The next item if one is queued. Never waits.
-    pub fn try_next(&self) -> Option<ApplicationDelivery> {
-        self.shared.lock().take()
+impl Drop for ApplicationRouterGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::replace(&mut *self.inner.lock_mode(), OutletMode::Released);
+        if let OutletMode::Router(router) = prev {
+            router.release();
+        }
+    }
+}
+
+/// Standalone consumer end of the application boundary (`Swarm::application_inbox`).
+///
+/// Backed directly by [`SharedPeerFactQueue`]; dropping it releases the inbox so core discards
+/// subsequent live application data and leaves stored mail in storage.
+pub struct ApplicationInbox {
+    /// Shared outlet state transitioned to `Released` on drop.
+    inner: Arc<OutletInner>,
+    /// Canonical ordered message-and-fact queue.
+    shared: Arc<SharedPeerFactQueue<ApplicationMessage, SwarmEvent>>,
+    /// Counter of live messages dropped due to queue saturation.
+    dropped: Arc<AtomicU64>,
+}
+
+impl ApplicationInbox {
+    /// Waits for the next item; returns `None` once the swarm is gone and the queue is drained.
+    /// Cancel-safe.
+    pub async fn next(&self) -> Option<ApplicationDelivery> {
+        match self.shared.next().await? {
+            Dequeued::Message { message, permit } => {
+                drop(permit);
+                Some(ApplicationDelivery::Message(message))
+            }
+            Dequeued::Fact(event) => Some(ApplicationDelivery::Event(event)),
+        }
     }
 
-    /// The counter of live messages core dropped because the inbox was full: application
-    /// delivery is lossy by design, and this is how an application observes the loss.
+    /// Pops the next item if one is immediately queued. Never waits.
+    pub fn try_next(&self) -> Option<ApplicationDelivery> {
+        match self.shared.try_take()? {
+            Dequeued::Message { message, permit } => {
+                drop(permit);
+                Some(ApplicationDelivery::Message(message))
+            }
+            Dequeued::Fact(event) => Some(ApplicationDelivery::Event(event)),
+        }
+    }
+
+    /// Cumulative count of live messages dropped because this inbox was full.
     pub fn dropped(&self) -> u64 {
-        self.shared.lock().dropped
+        self.dropped.load(Ordering::Relaxed)
     }
 }
 
 impl Drop for ApplicationInbox {
     fn drop(&mut self) {
-        self.shared.lock().release();
+        *self.inner.lock_mode() = OutletMode::Released;
+        self.shared.close_receiver();
     }
 }
 

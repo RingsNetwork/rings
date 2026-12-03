@@ -6,8 +6,10 @@ use super::egress::Discipline;
 use super::egress::Egress;
 use super::egress::Protocol;
 use super::SwarmTransport;
+use crate::algebra::ReconcileItem;
 use crate::dht::entry::inbox::is_lasting_witness_failure;
 use crate::dht::entry::AdmittedEntry;
+use crate::dht::entry::Entry;
 use crate::dht::entry::PlacedEntry;
 use crate::dht::entry::SyncedEntryAck;
 use crate::dht::Did;
@@ -20,11 +22,12 @@ use crate::dht::StorageSyncPurpose;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::yield_core_actor_step;
+use crate::message::EntrySync;
+use crate::message::EntrySyncAck;
+use crate::message::EntrySyncPush;
 use crate::message::Message;
 use crate::message::PayloadSender;
 use crate::message::Principal;
-use crate::message::SyncEntriesWithSuccessor;
-use crate::message::SyncEntriesWithSuccessorReport;
 
 /// Maximum number of pending storage-sync acknowledgment capabilities retained per transport.
 const STORAGE_SYNC_ACK_CAPACITY: usize = 1024;
@@ -161,7 +164,7 @@ pub(crate) enum StorageSyncBatchStep {
     Complete(Vec<SyncedEntryAck>),
 }
 
-/// Incremental two-phase validator and persister for an inbound [`SyncEntriesWithSuccessor`] batch.
+/// Incremental two-phase validator and persister for an inbound [`EntrySyncPush`] batch.
 pub(crate) struct StorageSyncBatch<'data> {
     /// Admission time shared by validation and persistence, so a value admitted in the
     /// validate phase cannot expire between phases and fail the batch half-written.
@@ -183,6 +186,9 @@ pub(crate) struct StorageSyncBatch<'data> {
     accepted: Vec<(Did, AdmittedEntry)>,
     /// Index of the next entry in `accepted` to persist.
     persist_index: usize,
+    /// Joined entries strictly newer than the sender's copy (`stored != remote`) queued for
+    /// one-shot reverse additive repair when `sender` is directly connected (#1381, R2-02).
+    reverse_repairs: Vec<Entry>,
     /// Active phase of the batch state machine.
     phase: StorageSyncBatchPhase,
 }
@@ -190,7 +196,7 @@ pub(crate) struct StorageSyncBatch<'data> {
 impl<'data> StorageSyncBatch<'data> {
     /// Create a new batch processor starting in the validation phase.
     pub(crate) fn new(
-        msg: &'data SyncEntriesWithSuccessor,
+        msg: &'data EntrySyncPush,
         sender: Did,
         introducer: Principal,
         now_ms: u128,
@@ -205,12 +211,16 @@ impl<'data> StorageSyncBatch<'data> {
             validate_index: 0,
             accepted: Vec::with_capacity(msg.data.len()),
             persist_index: 0,
+            reverse_repairs: Vec::new(),
             phase: StorageSyncBatchPhase::Validate,
         }
     }
 
     /// Drive the batch to completion, yielding between entries when per-entry yielding is enabled.
-    async fn run(mut self, transport: &SwarmTransport) -> Result<Vec<SyncedEntryAck>> {
+    async fn run(
+        mut self,
+        transport: &SwarmTransport,
+    ) -> Result<(Vec<SyncedEntryAck>, Vec<Entry>)> {
         let mut persistence_steps_without_yield = 0usize;
         #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
         let mut progress_probe_epoch = None;
@@ -265,7 +275,9 @@ impl<'data> StorageSyncBatch<'data> {
                         persistence_steps_without_yield = 0;
                     }
                 }
-                StorageSyncBatchStep::Complete(acks) => return Ok(acks),
+                StorageSyncBatchStep::Complete(acks) => {
+                    return Ok((acks, mem::take(&mut self.reverse_repairs)));
+                }
             }
         }
     }
@@ -359,23 +371,47 @@ impl<'data> StorageSyncBatch<'data> {
             return Ok(self.complete());
         };
         let (key, admitted) = (*key, admitted.clone());
+        let remote_digest = if self.sender != transport.dht.did {
+            Some(ReconcileItem::of_entry(key, admitted.as_entry())?.digest)
+        } else {
+            None
+        };
 
         match transport
             .dht
             .join_admitted_storage_entry(self.now_ms, key, admitted, self.introducer)
             .await
         {
-            Ok(_) => {
+            Ok(stored) => {
+                if let Some(remote_digest) = remote_digest {
+                    let stored_digest = ReconcileItem::of_entry(key, &stored)?.digest;
+                    if stored_digest != remote_digest {
+                        transport.dht.record_dominated_reconcile_digest(
+                            self.sender,
+                            key,
+                            remote_digest,
+                            stored_digest,
+                        )?;
+                        if !self.purpose.permits_source_cleanup()
+                            && transport.get_connection(self.sender).is_some()
+                        {
+                            self.reverse_repairs.push(stored);
+                        }
+                    }
+                }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
                 crate::simulation::record_storage_persisted(transport.dht.did);
                 self.persist_index += 1;
             }
             // The join would hold more removes than the carrier's bound (#921), or than the
-            // sender's share or the removal store's total (#920): it changed nothing and is not
-            // acknowledged, so the sender keeps the entry and offers it again once removes here
-            // are collected; the rest of the batch persists.
+            // sender's share or the removal store's total (#920), or targets an affine slot
+            // already occupied by a distinct coset-colliding carrier (`EntryDidNotEqual`, #1381):
+            // it changed nothing and is not acknowledged, so the sender keeps its copy while the
+            // rest of the batch persists uninterrupted.
             Err(
-                error @ (Error::EntryTombstonesExceedMax { .. }
+                error @ (Error::EntryDidNotEqual
+                | Error::EntryElementsExceedMax { .. }
+                | Error::EntryTombstonesExceedMax { .. }
                 | Error::RemovalCapacityExhausted { .. }
                 | Error::DataEntryWriteUnauthorized),
             ) => {
@@ -494,10 +530,24 @@ impl SwarmTransport {
     /// `introducer` the principal that delivered it.
     pub(crate) async fn persist_storage_sync_entries(
         &self,
-        msg: &SyncEntriesWithSuccessor,
+        msg: &EntrySyncPush,
         sender: Did,
         introducer: Principal,
     ) -> Result<Vec<SyncedEntryAck>> {
+        let (acks, _) = self
+            .persist_storage_sync_entries_with_repairs(msg, sender, introducer)
+            .await?;
+        Ok(acks)
+    }
+
+    /// Validate and persist a storage-sync batch, returning both the source-cleanup acks and any
+    /// strictly newer joined entries that should be pushed back to `sender` in one shot.
+    pub(crate) async fn persist_storage_sync_entries_with_repairs(
+        &self,
+        msg: &EntrySyncPush,
+        sender: Did,
+        introducer: Principal,
+    ) -> Result<(Vec<SyncedEntryAck>, Vec<Entry>)> {
         let custody =
             msg.purpose.permits_source_cleanup() && self.dht.names_previous_owner(sender)?;
         let introducer = match custody {
@@ -509,10 +559,38 @@ impl SwarmTransport {
             .await
     }
 
+    /// Send one-shot reverse `AdditiveRepair` deliveries back to `sender` when local join
+    /// produced strictly newer carriers than `sender`'s pushed entries.
+    pub(crate) async fn send_reverse_reconcile_repairs(
+        &self,
+        sender: Did,
+        reverse_repairs: &[Entry],
+    ) -> Result<()> {
+        if reverse_repairs.is_empty() || self.get_connection(sender).is_none() {
+            return Ok(());
+        }
+        let redundancy = self.storage_redundancy();
+        let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
+        for joined in reverse_repairs {
+            reverse_actions.push(
+                self.dht
+                    .reverse_repair_action_for_peer(sender, joined, redundancy)?,
+            );
+        }
+        let egress = self.protocol_egress();
+        for delivery in PeerRingAction::from(reverse_actions).coalesced_storage_sync_deliveries()? {
+            let push = EntrySyncPush::from_delivery(delivery);
+            let _ = self
+                .send_storage_sync_or_defer(push, &egress, "reverse_reconcile_repair")
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Record the exact ack capability created by an outbound storage-sync payload.
     ///
     /// Pre: `tx_id` is the transaction id of the payload whose message data is
-    /// `SyncEntriesWithSuccessor { purpose, destination, data }`.
+    /// `EntrySyncPush { purpose, destination, data }`.
     /// Pre: `purpose.permits_source_cleanup()`.
     /// Pre: `route_next_hop` is the `PeerRing::next_hop_for_storage_sync`
     /// result used as that payload's relay next-hop.
@@ -566,7 +644,7 @@ impl SwarmTransport {
         &self,
         tx_id: uuid::Uuid,
         signer: Did,
-        report: &SyncEntriesWithSuccessorReport,
+        report: &EntrySyncAck,
     ) -> Result<Vec<SyncedEntryAck>> {
         if signer != report.receiver {
             return Err(Error::InvalidMessage(
@@ -614,7 +692,7 @@ impl SwarmTransport {
     /// capability before returning `Deferred`, so maintenance can safely recompute the route.
     async fn send_storage_sync_as<D: Discipline>(
         &self,
-        msg: SyncEntriesWithSuccessor,
+        msg: EntrySyncPush,
         send: StorageSyncSend<'_, '_, D>,
     ) -> Result<StorageSyncOutcome> {
         let destination = msg.destination.did();
@@ -632,7 +710,7 @@ impl SwarmTransport {
                 let payload = self
                     .protocol_egress()
                     .originate(
-                        Message::SyncEntriesWithSuccessor(msg.clone()),
+                        Message::EntrySync(EntrySync::Push(msg.clone())),
                         destination,
                         Some(next_hop),
                     )
@@ -680,7 +758,7 @@ impl SwarmTransport {
     /// Send storage repair and wait until every frame has completed or cancelled.
     pub(crate) async fn send_storage_sync_tracked(
         &self,
-        msg: SyncEntriesWithSuccessor,
+        msg: EntrySyncPush,
     ) -> Result<StorageSyncOutcome> {
         self.send_storage_sync_as(msg, StorageSyncSend::<Protocol>::Tracked)
             .await
@@ -703,7 +781,7 @@ impl SwarmTransport {
     /// `AdditiveRepair`.
     pub(crate) async fn send_storage_sync_or_defer<D: Discipline>(
         &self,
-        msg: SyncEntriesWithSuccessor,
+        msg: EntrySyncPush,
         egress: &Egress<'_, D>,
         context: &'static str,
     ) -> Result<StorageSyncOutcome> {

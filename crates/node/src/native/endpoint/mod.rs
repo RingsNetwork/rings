@@ -41,25 +41,25 @@ use self::http_error::HttpError;
 use crate::native::api_auth::ApiListener;
 use crate::native::api_auth::ApiSecurity;
 use crate::native::api_auth::NODE_VERSION_HEADER;
+use crate::node::Node;
 use crate::observability::OperatorSnapshot;
-use crate::processor::Processor;
 
-/// JSON-RPC state
+/// JSON-RPC state parameterized by middleware `M` over a shared `Arc<Node>`.
 #[derive(Clone)]
 pub struct JsonRpcState<M>
-where M: jsonrpc_core::Middleware<Arc<Processor>>
+where M: jsonrpc_core::Middleware<Arc<Node>>
 {
-    /// Node processor passed as metadata to JSON-RPC handlers.
-    processor: Arc<Processor>,
+    /// Shared canonical node kernel serving RPC calls.
+    node: Arc<Node>,
     /// Configured `jsonrpc_core` dispatcher and middleware stack.
-    io_handler: MetaIoHandler<Arc<Processor>, M>,
+    io_handler: MetaIoHandler<Arc<Node>, M>,
 }
 
-/// Status state
+/// Status endpoint state.
 #[derive(Clone)]
 pub struct StatusState {
-    /// Node processor queried for node info and operator snapshots.
-    processor: Arc<Processor>,
+    /// Node kernel queried for node info and operator snapshots.
+    node: Arc<Node>,
 }
 
 /// Supported projections of the authenticated status route.
@@ -107,13 +107,6 @@ struct ListenerSecurity {
 }
 
 /// A JSON-RPC body decoded exactly once by the security layer.
-///
-/// The layer attaches it as a request extension and forwards an empty body, so the route
-/// handler dispatches the decoded request instead of parsing again. A body that failed to
-/// decode carries the JSON-RPC parse error the handler must answer with. Invariant: every
-/// request reaching the JSON-RPC route carries this extension, because `secure_router` is the
-/// only constructor of a served router. Test-only decode-boundary checks drive this exact
-/// decoder, not a re-implementation of it.
 #[derive(Clone)]
 pub(crate) struct DecodedJsonRpc(Result<jsonrpc_core::Request, jsonrpc_core::Error>);
 
@@ -137,37 +130,50 @@ struct ExternalRpcMiddleware;
 /// JSON-RPC middleware dispatching internal operator control methods.
 struct InternalRpcMiddleware;
 
-/// Run the local JSON-RPC server with an optional foreground-gateway status endpoint.
+/// Run the local JSON-RPC server over `node` (serving all standard
+/// [`rings_rpc::protos::rings_node_handler::InternalRpcHandler`] methods, built-in
+/// [`Node::request_internal`] methods such as `lookupRegistry` and `onionInvoke`, and
+/// hook-installed [`crate::node::LocalRpcMethod`] extensions) with an optional foreground-gateway
+/// status endpoint.
 pub async fn run_internal_api_with_gateway(
     port: u16,
-    processor: Arc<Processor>,
+    node: Arc<Node>,
     gateway: Option<GatewayStatusHandle>,
     security: Arc<ApiSecurity>,
 ) -> anyhow::Result<()> {
     let gateway_configured = gateway.is_some();
     let binding_addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let axum_make_service = internal_router(processor, gateway, security)
-        .into_make_service_with_connect_info::<SocketAddr>();
-
     println!("JSON-RPC endpoint: http://{binding_addr}");
     if gateway_configured {
         println!("Gateway status endpoint: http://{binding_addr}/gateway/status");
     }
     let listener = TcpListener::bind(binding_addr).await?;
+    serve_internal_api_on_listener(listener, node, gateway, security).await
+}
+
+/// Serve the authenticated internal JSON-RPC and status router on a pre-bound `listener`.
+pub async fn serve_internal_api_on_listener(
+    listener: TcpListener,
+    node: Arc<Node>,
+    gateway: Option<GatewayStatusHandle>,
+    security: Arc<ApiSecurity>,
+) -> anyhow::Result<()> {
+    let axum_make_service = internal_router(node, gateway, security)
+        .into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, axum_make_service).await?;
     Ok(())
 }
 
-/// Run a web server to handle jsonrpc request from external
+/// Run a web server to handle peer-facing external JSON-RPC requests.
 pub async fn run_external_api(
     addr: String,
-    processor: Arc<Processor>,
+    node: Arc<Node>,
     security: Arc<ApiSecurity>,
 ) -> anyhow::Result<()> {
     let binding_addr: SocketAddr = addr.parse()?;
     security.validate_external_listener(binding_addr)?;
     let axum_make_service =
-        external_router(processor, security).into_make_service_with_connect_info::<SocketAddr>();
+        external_router(node, security).into_make_service_with_connect_info::<SocketAddr>();
 
     println!("JSON-RPC endpoint: http://{addr}");
     let listener = TcpListener::bind(binding_addr).await?;
@@ -175,17 +181,18 @@ pub async fn run_external_api(
     Ok(())
 }
 
-/// Build the operator's control router: JSON-RPC, status, and optional gateway status.
-fn internal_router(
-    processor: Arc<Processor>,
+/// Build the operator's control router: JSON-RPC (backed by [`Node::request_internal`]), status,
+/// and optional gateway status.
+pub(crate) fn internal_router(
+    node: Arc<Node>,
     gateway: Option<GatewayStatusHandle>,
     security: Arc<ApiSecurity>,
 ) -> Router {
     let jsonrpc_state = Arc::new(JsonRpcState {
-        processor: processor.clone(),
+        node: node.clone(),
         io_handler: MetaIoHandler::with_middleware(InternalRpcMiddleware),
     });
-    let status_state = Arc::new(StatusState { processor });
+    let status_state = Arc::new(StatusState { node });
 
     let mut router = Router::new()
         .route("/", post(jsonrpc_io_handler).with_state(jsonrpc_state))
@@ -200,12 +207,12 @@ fn internal_router(
 }
 
 /// Build the peer-facing router: the external JSON-RPC allowlist and the status read.
-fn external_router(processor: Arc<Processor>, security: Arc<ApiSecurity>) -> Router {
+fn external_router(node: Arc<Node>, security: Arc<ApiSecurity>) -> Router {
     let jsonrpc_state = Arc::new(JsonRpcState {
-        processor: processor.clone(),
+        node: node.clone(),
         io_handler: MetaIoHandler::with_middleware(ExternalRpcMiddleware),
     });
-    let status_state = Arc::new(StatusState { processor });
+    let status_state = Arc::new(StatusState { node });
 
     let router = Router::new()
         .route("/", post(jsonrpc_io_handler).with_state(jsonrpc_state))
@@ -239,14 +246,6 @@ async fn stamp_node_version(mut response: Response) -> Response {
 }
 
 /// Apply the listener's authorization policy to one request.
-///
-/// Routes other than the JSON-RPC root are status and control reads, so their floor is `⊤` on
-/// both listeners; the JSON-RPC root takes the listener's floor. The requirement of a JSON-RPC
-/// request is `floor ⊔ class(body)`, and since `⊤` absorbs under `⊔` a floor of `⊤` settles an
-/// unauthenticated request before its body is read; only a public floor needs the body decoded
-/// to reach a verdict. The body is read through the `Bytes` extractor so axum's default size
-/// limit and its rejections apply as they did when the route handler extracted the body, and the
-/// decoded request is forwarded as [`DecodedJsonRpc`] so the handler never parses it again.
 async fn enforce_api_security(
     State(security): State<ListenerSecurity>,
     mut req: Request,
@@ -315,7 +314,7 @@ async fn jsonrpc_io_handler<M>(
     Extension(DecodedJsonRpc(request)): Extension<DecodedJsonRpc>,
 ) -> Result<JsonResponse, HttpError>
 where
-    M: jsonrpc_core::Middleware<Arc<Processor>>,
+    M: jsonrpc_core::Middleware<Arc<Node>>,
 {
     let response = match request {
         Ok(request) => {
@@ -326,7 +325,7 @@ where
             }
             state
                 .io_handler
-                .handle_rpc_request(request, state.processor.clone())
+                .handle_rpc_request(request, state.node.clone())
                 .await
         }
         // The handlers are built with the default compatibility, whose version is V2.
@@ -345,7 +344,7 @@ async fn status_handler(
     match query.view {
         StatusView::Full => {
             let response = state
-                .processor
+                .node
                 .get_node_info()
                 .await
                 .map_err(|_| HttpError::Internal)?;
@@ -353,7 +352,7 @@ async fn status_handler(
         }
         StatusView::Observability => {
             let observability = state
-                .processor
+                .node
                 .operator_snapshot()
                 .await
                 .map_err(|_| HttpError::Internal)?;
@@ -387,38 +386,39 @@ impl IntoResponse for JsonResponse {
 mod jsonrpc_middleware_impl {
     use std::future::Future;
 
-    use jsonrpc_core::futures_util::future;
     use jsonrpc_core::futures_util::future::Either;
-    use jsonrpc_core::futures_util::FutureExt;
     use jsonrpc_core::middleware::NoopCallFuture;
     use jsonrpc_core::middleware::NoopFuture;
     use jsonrpc_core::*;
     use rings_rpc::protos::rings_node_handler::ExternalRpcHandler;
-    use rings_rpc::protos::rings_node_handler::InternalRpcHandler;
 
     use super::*;
 
-    impl Middleware<Arc<Processor>> for InternalRpcMiddleware {
+    impl Middleware<Arc<Node>> for InternalRpcMiddleware {
         type Future = NoopFuture;
         type CallFuture = NoopCallFuture;
 
-        fn on_call<F, X>(
-            &self,
-            call: Call,
-            meta: Arc<Processor>,
-            next: F,
-        ) -> Either<Self::CallFuture, X>
+        fn on_call<F, X>(&self, call: Call, meta: Arc<Node>, next: F) -> Either<Self::CallFuture, X>
         where
-            F: Fn(Call, Arc<Processor>) -> X + Send + Sync,
+            F: Fn(Call, Arc<Node>) -> X + Send + Sync,
             X: Future<Output = Option<Output>> + Send + 'static,
         {
             match call {
                 Call::MethodCall(req) => {
-                    let fut = InternalRpcHandler
-                        .handle_request(meta, req.method, req.params.into())
-                        .then(move |res| {
-                            future::ready(Some(Output::from(res, req.id, req.jsonrpc)))
-                        });
+                    let params: serde_json::Value = req.params.into();
+                    let method = req.method;
+                    let id = req.id;
+                    let jsonrpc = req.jsonrpc;
+                    let fut = async move {
+                        let res =
+                            meta.request_internal(method, params)
+                                .await
+                                .map_err(|err| match err {
+                                    crate::error::Error::InternalRpcError(rpc_err) => rpc_err,
+                                    other => jsonrpc_core::Error::from(other),
+                                });
+                        Some(Output::from(res, id, jsonrpc))
+                    };
                     Either::Left(Box::pin(fut))
                 }
                 _ => Either::Left(Box::pin(next(call, meta))),
@@ -426,27 +426,27 @@ mod jsonrpc_middleware_impl {
         }
     }
 
-    impl Middleware<Arc<Processor>> for ExternalRpcMiddleware {
+    impl Middleware<Arc<Node>> for ExternalRpcMiddleware {
         type Future = NoopFuture;
         type CallFuture = NoopCallFuture;
 
-        fn on_call<F, X>(
-            &self,
-            call: Call,
-            meta: Arc<Processor>,
-            next: F,
-        ) -> Either<Self::CallFuture, X>
+        fn on_call<F, X>(&self, call: Call, meta: Arc<Node>, next: F) -> Either<Self::CallFuture, X>
         where
-            F: Fn(Call, Arc<Processor>) -> X + Send + Sync,
+            F: Fn(Call, Arc<Node>) -> X + Send + Sync,
             X: Future<Output = Option<Output>> + Send + 'static,
         {
             match call {
                 Call::MethodCall(req) => {
-                    let fut = ExternalRpcHandler
-                        .handle_request(meta, req.method, req.params.into())
-                        .then(move |res| {
-                            future::ready(Some(Output::from(res, req.id, req.jsonrpc)))
-                        });
+                    let params: serde_json::Value = req.params.into();
+                    let method = req.method;
+                    let id = req.id;
+                    let jsonrpc = req.jsonrpc;
+                    let fut = async move {
+                        let res = ExternalRpcHandler
+                            .handle_request(meta.as_ref(), method, params)
+                            .await;
+                        Some(Output::from(res, id, jsonrpc))
+                    };
                     Either::Left(Box::pin(fut))
                 }
                 _ => Either::Left(Box::pin(next(call, meta))),
@@ -456,479 +456,4 @@ mod jsonrpc_middleware_impl {
 }
 
 #[cfg(test)]
-mod security_tests {
-    use axum::body::Body;
-    use axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN;
-    use axum::http::header::AUTHORIZATION;
-    use axum::http::header::ORIGIN;
-    use tower::ServiceExt;
-
-    use super::*;
-    use crate::tests::native::prepare_processor;
-
-    macro_rules! token {
-        () => {
-            "0123456789abcdef0123456789abcdef"
-        };
-    }
-
-    const TOKEN: &str = token!();
-    const ORIGIN_ALLOWED: &str = "https://app.example.com";
-
-    #[test]
-    fn jsonrpc_content_type_rejects_simple_cross_origin_posts() {
-        let plain = Request::builder()
-            .method(Method::POST)
-            .uri("/")
-            .header(CONTENT_TYPE, "text/plain")
-            .body(Body::empty());
-        let json = Request::builder()
-            .method(Method::POST)
-            .uri("/")
-            .header(CONTENT_TYPE, "application/json; charset=utf-8")
-            .body(Body::empty());
-        assert!(matches!(plain, Ok(request) if !has_json_content_type(&request)));
-        assert!(matches!(json, Ok(request) if has_json_content_type(&request)));
-    }
-
-    fn security() -> Option<Arc<ApiSecurity>> {
-        let origins = [ORIGIN_ALLOWED.to_string()];
-        ApiSecurity::new(TOKEN.to_string(), &origins, false)
-            .ok()
-            .map(Arc::new)
-    }
-
-    /// A router whose JSON-RPC route accepts whatever the security layer lets through.
-    fn stub_router(listener: ApiListener) -> Router {
-        let Some(security) = security() else {
-            return Router::new();
-        };
-        let router = Router::new()
-            .route("/", post(|| async { "accepted" }))
-            .route("/status", get(|| async { "status" }))
-            .route("/gateway/status", get(|| async { "gateway status" }));
-        secure_router(router, security, listener)
-    }
-
-    fn call(method: &str) -> String {
-        format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{}}}}"#)
-    }
-
-    fn batch(methods: &[&str]) -> String {
-        let calls = methods.iter().copied().map(call).collect::<Vec<_>>();
-        format!("[{}]", calls.join(","))
-    }
-
-    fn jsonrpc_request(body: String) -> std::result::Result<Request, axum::http::Error> {
-        Request::builder()
-            .method(Method::POST)
-            .uri("/")
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(body))
-    }
-
-    fn bearer(
-        request: std::result::Result<Request, axum::http::Error>,
-    ) -> std::result::Result<Request, axum::http::Error> {
-        request.map(|mut request| {
-            request.headers_mut().insert(
-                AUTHORIZATION,
-                HeaderValue::from_static(concat!("Bearer ", token!())),
-            );
-            request
-        })
-    }
-
-    fn authorized_request(content_type: &str) -> std::result::Result<Request, axum::http::Error> {
-        bearer(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/")
-                .header(CONTENT_TYPE, content_type)
-                .body(Body::from(call("nodeInfo"))),
-        )
-    }
-
-    async fn status_of(
-        router: Router,
-        request: std::result::Result<Request, axum::http::Error>,
-    ) -> Option<StatusCode> {
-        let request = request.ok()?;
-        router
-            .oneshot(request)
-            .await
-            .ok()
-            .map(|response| response.status())
-    }
-
-    #[tokio::test]
-    async fn every_listener_requires_auth_before_every_control_route() {
-        for listener in [ApiListener::Internal, ApiListener::External] {
-            for (method, path) in [
-                (Method::POST, "/"),
-                (Method::GET, "/status"),
-                (Method::GET, "/gateway/status"),
-            ] {
-                let request = Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(call("nodeInfo")));
-                assert_eq!(
-                    status_of(stub_router(listener), request).await,
-                    Some(StatusCode::UNAUTHORIZED),
-                    "{listener:?} route {path} was not protected"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn external_listener_serves_the_handshake_without_a_token() {
-        for method in ["nodeDid", "answerOffer", "acceptAnswer"] {
-            assert_eq!(
-                status_of(
-                    stub_router(ApiListener::External),
-                    jsonrpc_request(call(method))
-                )
-                .await,
-                Some(StatusCode::OK),
-                "{method} must be public on the external listener"
-            );
-        }
-        let handshake = batch(&["nodeDid", "answerOffer", "acceptAnswer"]);
-        assert_eq!(
-            status_of(
-                stub_router(ApiListener::External),
-                jsonrpc_request(handshake)
-            )
-            .await,
-            Some(StatusCode::OK)
-        );
-        let oversized_public: Vec<&str> = (0..=rings_rpc::method::MAX_PUBLIC_BATCH_CALLS)
-            .map(|_| "nodeDid")
-            .collect();
-        assert_eq!(
-            status_of(
-                stub_router(ApiListener::External),
-                jsonrpc_request(batch(&oversized_public))
-            )
-            .await,
-            Some(StatusCode::UNAUTHORIZED),
-            "unauthenticated batch exceeding MAX_PUBLIC_BATCH_CALLS must be gated"
-        );
-    }
-
-    #[tokio::test]
-    async fn external_listener_gates_status_and_registry_reads() {
-        for method in [
-            "nodeInfo",
-            "lookupOnlineNodes",
-            "lookupOnionExits",
-            "listPeers",
-        ] {
-            assert_eq!(
-                status_of(
-                    stub_router(ApiListener::External),
-                    jsonrpc_request(call(method))
-                )
-                .await,
-                Some(StatusCode::UNAUTHORIZED),
-                "{method} must be gated on the external listener"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn internal_listener_gates_every_method_including_the_handshake() {
-        for method in ["nodeDid", "answerOffer", "acceptAnswer", "nodeInfo"] {
-            assert_eq!(
-                status_of(
-                    stub_router(ApiListener::Internal),
-                    jsonrpc_request(call(method))
-                )
-                .await,
-                Some(StatusCode::UNAUTHORIZED),
-                "{method} must be gated on the internal listener"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_batch_is_gated_by_its_strictest_member() {
-        let mixed = batch(&["nodeDid", "nodeInfo"]);
-        assert_eq!(
-            status_of(
-                stub_router(ApiListener::External),
-                jsonrpc_request(mixed.clone())
-            )
-            .await,
-            Some(StatusCode::UNAUTHORIZED)
-        );
-        assert_eq!(
-            status_of(
-                stub_router(ApiListener::External),
-                bearer(jsonrpc_request(mixed))
-            )
-            .await,
-            Some(StatusCode::OK)
-        );
-    }
-
-    #[tokio::test]
-    async fn undecodable_and_unknown_bodies_are_gated() {
-        for body in ["{}", "not json", "[]{", &call("notAMethod")] {
-            assert_eq!(
-                status_of(
-                    stub_router(ApiListener::External),
-                    jsonrpc_request(body.to_string())
-                )
-                .await,
-                Some(StatusCode::UNAUTHORIZED),
-                "body {body:?} must not be served without a token"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_public_call_still_requires_json_content_type() {
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/")
-            .header(CONTENT_TYPE, "text/plain")
-            .body(Body::from(call("nodeDid")));
-        assert_eq!(
-            status_of(stub_router(ApiListener::External), request).await,
-            Some(StatusCode::UNSUPPORTED_MEDIA_TYPE)
-        );
-    }
-
-    #[tokio::test]
-    async fn router_rejects_simple_content_type_and_accepts_authenticated_json() {
-        for listener in [ApiListener::Internal, ApiListener::External] {
-            assert_eq!(
-                status_of(stub_router(listener), authorized_request("text/plain")).await,
-                Some(StatusCode::UNSUPPORTED_MEDIA_TYPE)
-            );
-            assert_eq!(
-                status_of(
-                    stub_router(listener),
-                    authorized_request("application/json")
-                )
-                .await,
-                Some(StatusCode::OK)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn router_emits_cors_only_for_the_configured_exact_origin() {
-        let with_origin = |origin: &'static str| {
-            authorized_request("application/json").map(|mut request| {
-                request
-                    .headers_mut()
-                    .insert(ORIGIN, HeaderValue::from_static(origin));
-                request
-            })
-        };
-        let allowed = stub_router(ApiListener::Internal)
-            .oneshot(with_origin(ORIGIN_ALLOWED).expect("test request must build"))
-            .await;
-        let denied = stub_router(ApiListener::Internal)
-            .oneshot(with_origin("https://attacker.example").expect("test request must build"))
-            .await;
-        assert!(matches!(
-            allowed,
-            Ok(response)
-                if response.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN)
-                    == Some(&HeaderValue::from_static(ORIGIN_ALLOWED))
-        ));
-        assert!(matches!(
-            denied,
-            Ok(response) if response.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none()
-        ));
-
-        let preflight = Request::builder()
-            .method(Method::OPTIONS)
-            .uri("/")
-            .header(ORIGIN, "https://dapp.example")
-            .header("access-control-request-method", "POST")
-            .header("access-control-request-headers", "content-type")
-            .body(Body::empty())
-            .expect("preflight request must build");
-        let external_preflight = stub_router(ApiListener::External)
-            .oneshot(preflight)
-            .await
-            .expect("external preflight response");
-        assert!(external_preflight.status().is_success());
-        assert_eq!(
-            external_preflight
-                .headers()
-                .get(ACCESS_CONTROL_ALLOW_ORIGIN),
-            Some(&HeaderValue::from_static("*"))
-        );
-    }
-
-    async fn json_reply(
-        router: Router,
-        request: std::result::Result<Request, axum::http::Error>,
-    ) -> Option<(StatusCode, serde_json::Value)> {
-        let response = router.oneshot(request.ok()?).await.ok()?;
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .ok()?;
-        let reply = serde_json::from_slice(bytes.as_ref()).ok()?;
-        Some((status, reply))
-    }
-
-    /// The decoded body reaches the real dispatcher: an unauthenticated `nodeDid` on the
-    /// external router answers with the node's DID, and a parse failure answers with the
-    /// JSON-RPC parse error rather than an HTTP error.
-    #[tokio::test]
-    async fn external_router_dispatches_the_decoded_public_call() {
-        let Some(security) = security() else {
-            return;
-        };
-        let processor = Arc::new(prepare_processor().await);
-        let did = processor.did().to_string();
-        let router = external_router(processor, security);
-
-        let served = json_reply(router.clone(), jsonrpc_request(call("nodeDid"))).await;
-        assert_eq!(
-            served
-                .as_ref()
-                .map(|(status, reply)| (*status, reply.pointer("/result/did"))),
-            Some((StatusCode::OK, Some(&serde_json::Value::String(did))))
-        );
-
-        let malformed = json_reply(router, bearer(jsonrpc_request("not json".to_string()))).await;
-        assert_eq!(
-            malformed
-                .as_ref()
-                .map(|(status, reply)| (*status, reply.pointer("/error/code"))),
-            Some((StatusCode::OK, Some(&serde_json::Value::from(-32700))))
-        );
-    }
-
-    /// A joining client learns both versions from the public `nodeDid` call alone (#1104): the
-    /// wire version in the reply, and the crate version in the `x-node-version` header, which a
-    /// refusal carries as well.
-    #[tokio::test]
-    async fn test_the_public_node_did_call_names_the_wire_and_crate_versions() {
-        let Some(security) = security() else {
-            return;
-        };
-        let router = external_router(Arc::new(prepare_processor().await), security);
-        let crate_version = HeaderValue::from_static(env!("CARGO_PKG_VERSION"));
-
-        let served = router
-            .clone()
-            .oneshot(jsonrpc_request(call("nodeDid")).expect("test request must build"))
-            .await;
-        assert!(matches!(
-            served,
-            Ok(response) if response.headers().get(NODE_VERSION_HEADER) == Some(&crate_version)
-        ));
-        let reply = json_reply(router.clone(), jsonrpc_request(call("nodeDid"))).await;
-        assert_eq!(
-            reply
-                .as_ref()
-                .and_then(|(_, reply)| reply.pointer("/result/wire_version")),
-            Some(&serde_json::Value::from(rings_core::message::WIRE_VERSION))
-        );
-
-        let refused = router
-            .oneshot(jsonrpc_request(call("nodeInfo")).expect("test request must build"))
-            .await;
-        assert!(matches!(
-            refused,
-            Ok(response) if response.status() == StatusCode::UNAUTHORIZED
-                && response.headers().get(NODE_VERSION_HEADER) == Some(&crate_version)
-        ));
-    }
-
-    #[tokio::test]
-    async fn status_preserves_full_response_and_offers_compact_observability() {
-        let Some(security) = security() else {
-            return;
-        };
-        let processor = Arc::new(prepare_processor().await);
-        let routers = [
-            internal_router(processor.clone(), None, security.clone()),
-            external_router(processor, security),
-        ];
-        for router in &routers {
-            let response = json_reply(
-                router.clone(),
-                bearer(
-                    Request::builder()
-                        .method(Method::GET)
-                        .uri("/status")
-                        .body(Body::empty()),
-                ),
-            )
-            .await;
-            assert_eq!(
-                response.as_ref().map(|(status, _)| *status),
-                Some(StatusCode::OK)
-            );
-            assert!(response
-                .as_ref()
-                .and_then(|(_, body)| body.pointer("/version"))
-                .is_some());
-            assert!(response
-                .as_ref()
-                .and_then(|(_, body)| body.pointer("/swarm"))
-                .is_some());
-            assert!(response
-                .as_ref()
-                .and_then(|(_, body)| body.pointer("/observability"))
-                .is_none());
-        }
-
-        for router in routers {
-            let response = json_reply(
-                router,
-                bearer(
-                    Request::builder()
-                        .method(Method::GET)
-                        .uri("/status?view=observability")
-                        .body(Body::empty()),
-                ),
-            )
-            .await;
-            assert_eq!(
-                response.as_ref().map(|(status, _)| *status),
-                Some(StatusCode::OK)
-            );
-            assert!(matches!(
-                response
-                    .as_ref()
-                    .and_then(|(_, body)| body.pointer("/observability/schema_version")),
-                Some(serde_json::Value::Number(version)) if version.as_u64() == Some(1)
-            ));
-            assert!(response
-                .as_ref()
-                .and_then(|(_, body)| body.pointer("/version"))
-                .is_some());
-            assert!(response
-                .as_ref()
-                .and_then(|(_, body)| body.pointer("/swarm"))
-                .is_none());
-        }
-
-        for path in ["/operator/v1/observability", "/operator/v1/metrics"] {
-            let removed = bearer(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(path)
-                    .body(Body::empty()),
-            );
-            assert_eq!(
-                status_of(stub_router(ApiListener::Internal), removed).await,
-                Some(StatusCode::NOT_FOUND)
-            );
-        }
-    }
-}
+mod tests;

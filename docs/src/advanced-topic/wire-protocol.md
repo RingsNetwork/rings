@@ -19,30 +19,40 @@ registry descriptors, and storage payloads) encode with `rings-codec` (Postcard)
 Every frame transmitted over a Rings connection begins with an exact 9-byte header:
 
 ```text
-frame        = MAGIC ‖ wire_version ‖ kind ‖ body
+frame        = MAGIC ‖ wire_version ‖ tag ‖ body
 MAGIC        = "RINGS\0"          (6 bytes, fixed forever)
-wire_version = u16 big-endian     (WIRE_VERSION = 6 in Rings 1.0)
-kind         = u8                 (0 = Payload, 1 = LinkControl, 2 = CompressedPayload)
+wire_version = u16 big-endian     (WIRE_VERSION = 7 in Rings 1.0)
+tag          = u8                 (0 = Payload, 1 = LinkControl, 2 = CompressedPayload,
+                                   3 = Fragment, 4 = CreditSignal, 5 = RawCustom)
 ```
 
-| `kind` byte | Variant | Meaning |
+| `tag` byte | Variant | Meaning |
 |---|---|---|
 | `0` | `FrameKind::Payload` | Uncompressed postcard-encoded `WirePayload` (or self-contained `MessagePayload`) |
-| `1` | `FrameKind::LinkControl` | Unsigned link-local delegation lease control (`Known`, `Unknown`) |
+| `1` | `FrameKind::LinkControl` | Unsigned link-local control (`Known`, `Unknown`, `Ping`, `Pong`) |
 | `2` | `FrameKind::CompressedPayload` | LZ4-compressed `WirePayload` (`DhtControl` / `Storage` only) |
+| `3` | `FrameKind::Fragment` | Sub-signature link fragment (`Chunk` with `[u32; 2]` indices) reassembled prior to verification |
+| `4` | `CreditSignal` | Transport-private per-lane credit/shrink/return signal |
+| `5` | `RawCustom` | Standalone custom transport payload without a protocol header |
 
-### Compact `WirePayload` encoding
+Canonical protocol frames (`tag` in `0..=3`) pass directly through `rings-transport` with zero
+extra wrapper bytes and zero buffer copies.
 
-`WirePayload` elides fields that are redundant on initial or direct hops:
+### Compact `WirePayload`, `PacketRoute`, & sub-signature fragmentation
 
-- **`WireHopVerification`**: elides the duplicate delegation slot and identical `(ttl_ms, ts_ms)` stamps whenever the hop proof shares the origin's `DelegationRef` (`SameDelegationAndStamps` on every locally originated initial-hop frame, `SameDelegation` when only stamps differ, or `Distinct` on multi-hop relays).
-- **`WireRelay`**: elides `destination` when it equals `transaction.destination` (`redirected_destination: None`, saving 20 bytes) and elides `next_hop` when it equals `relay.destination` (`intermediate_next_hop: None`, saving another 20 bytes on direct or final-hop frames).
-- **Reduced chunk framing reserve (`MAX_CHUNK_ENVELOPE_OVERHEAD = 480`)**: fixed 65-byte secp256k1/EIP-191/BIP-137 signatures together with diagonal `WireHopVerification` and `WireRelay` elision cut the worst-case per-chunk envelope reserve from `742` bytes down to `480` bytes (`-35.3%`, `#1315`), leaving more channel capacity for payload data in every chunk.
+`WirePayload` factors routing and forwarding-hop proofs into `PacketRoute`, and link fragmentation runs below signatures:
+
+- **`PacketRoute`**:
+  - `Direct`: 1-hop direct packet emitted by `origin` directly to `transaction.destination` (`next_hop == destination == transaction.destination`, `hop_budget == HopBudget::MAX`, `stage == RouteStage::TOWARD`, `path == None`, `forwarder == None`), encoded as a single tag byte (`0` carrier fields and `0` hop-signature bytes).
+  - `OriginRouted(WireRelay)`: locally originated Hop 0 multi-hop or path-bearing packet (`forwarder == None`, non-default carrier), carrying `WireRelay` with `0` hop-signature bytes; decoding rejects `OriginRouted` when its carrier matches `Direct`.
+  - `Forwarded { relay, forwarder }`: multi-hop relayed packet re-signed by a distinct intermediate hop (`forwarder.delegation != origin.delegation`) under `PAYLOAD_DOMAIN_TAG`; decoding and verification reject self-relay frames repeating the origin delegation.
+- **`WireRelay`**: elides `destination` when it equals `transaction.destination` (`redirected_destination: None`, saving 20 bytes) and elides `next_hop` when it equals `relay.destination` (`intermediate_next_hop: None`, saving another 20 bytes on final-hop frames).
+- **Sub-signature link fragmentation (`MAX_CHUNK_ENVELOPE_OVERHEAD = 55`)**: oversized payloads are signed once and streamed as `FrameKind::Fragment` link frames (`[u32; 2]` position/total + `ChunkMeta`), reassembled inline before signature verification with zero per-chunk signatures and only a `55`-byte worst-case per-fragment overhead.
 
 ### Version-cutover contract
 
 - **Zero multi-version negotiation**: a node admits a frame or out-of-band handshake payload **only**
-  when `wire_version == WIRE_VERSION` (`6`).
+  when `wire_version == WIRE_VERSION` (`7`).
 - **Pre-versioning rejection**: legacy pre-versioning frames opening with `RINGS-PAYLOAD` or
   `RINGS-LINK` (which differ at byte 6: `'-'` instead of `'\0'`) are explicitly rejected before
   deserialization as `IncompatibleWireVersion { theirs: BeforeVersioning }` (JSON-RPC error `210`).
@@ -57,8 +67,8 @@ traffic to compression-oracle or length-leak risks:
 
 1. **Strict category boundary (`permits_wire_compression`)**: ONLY `MessageCategory::DhtControl`
    and `MessageCategory::Storage` frames may emit `FrameKind::CompressedPayload`.
-   `MessageCategory::E2e` and `MessageCategory::Application` (including fixed-width Sphinx/AEZ
-   onion cells) **never compress on the wire**.
+   `MessageCategory::Application` (including `AppMessage` session-keyed E2E streams and
+   fixed-width Sphinx/AEZ onion cells) **never compresses on the wire**.
 2. **Static protocol dictionary (`WIRE_COMPRESSION_DICT`)**: `lz4_flex::block::compress_with_dict`
    uses an in-crate compile-time dictionary (`<= 64 KiB`) seeded with WebRTC SDP/ICE attributes,
    delegation tags, and URI boilerplate. Compression is emitted **only** when the compressed body
@@ -72,9 +82,10 @@ traffic to compression-oracle or length-leak risks:
 ## Large-message chunking
 
 Logical messages larger than a connection's negotiated `max_message_size` (up to
-`TRANSPORT_MAX_SIZE = 60_000_000` bytes / 60 MB) are segmented into `MessagePayload` chunks,
-reassembled by bounded `ReassemblyLimits` (`production` or `constrained` profile), and charged to
-inbound lane credit and origin quotas once per logical message.
+`TRANSPORT_MAX_SIZE = 60_000_000` bytes / 60 MB) are segmented into `FrameKind::Fragment` link
+frames, reassembled prior to signature verification by bounded `ReassemblyLimits` (`production` or
+`constrained` profile), and charged to inbound lane credit and origin quotas once per reassembled
+message.
 
 ## Related chapters
 

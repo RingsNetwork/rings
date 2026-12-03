@@ -15,9 +15,11 @@ use super::*;
 #[cfg(not(target_family = "wasm"))]
 use crate::core::callback::AdmittedInboundMessage;
 use crate::core::callback::TransportCallback;
+use crate::core::credit::LaneSignal;
 use crate::core::credit::LANE_CREDIT_WINDOW;
+use crate::core::frame::encode_credit_frame;
+use crate::core::frame::encode_custom_frame;
 use crate::core::pool::ChannelLane;
-use crate::core::transport::TransportMessage;
 use crate::notifier::Notifier;
 
 /// A transport callback that ignores every event, for tests that never dispatch.
@@ -27,9 +29,14 @@ struct IgnoredCallback;
 #[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
 impl TransportCallback for IgnoredCallback {}
 
-/// The wire form of `message`.
-fn wire(message: &TransportMessage) -> Bytes {
-    Bytes::from(rings_codec::serialize(message).expect("transport frame must serialize"))
+/// Encode a custom payload into its transport wire frame.
+fn wire_custom(payload: Bytes) -> Bytes {
+    encode_custom_frame(payload).expect("custom frame must serialize")
+}
+
+/// Encode a credit signal into its transport wire frame.
+fn wire_signal(signal: &LaneSignal) -> Bytes {
+    encode_credit_frame(signal).expect("credit frame must serialize")
 }
 
 /// An [`IgnoredCallback`] for `peer` with the production credit windows, its data lanes lent
@@ -97,7 +104,7 @@ const fn credit(limit: u64) -> crate::core::credit::LaneSignal {
 fn reserve_window(
     callback: &InnerTransportCallback,
     lane: ChannelLane,
-) -> Vec<crate::callback::link_credit::CreditReservation> {
+) -> Vec<crate::callback::link_credit::LaneCreditReservation> {
     use futures::FutureExt;
 
     let view = callback.send_credit_view(lane);

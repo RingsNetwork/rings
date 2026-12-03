@@ -8,7 +8,8 @@ use crate::types::GatewayResponse;
 use crate::url::GatewayPrefix;
 
 /// Return the bundled gateway Content-Security-Policy header value.
-fn gateway_content_security_policy() -> &'static str {
+#[must_use]
+pub fn gateway_content_security_policy() -> &'static str {
     include_str!("../gateway-content-security-policy.txt").trim_end()
 }
 

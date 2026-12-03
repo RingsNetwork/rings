@@ -124,7 +124,7 @@ async fn test_a_reassembled_message_orders_its_own_category_only() -> Result<()>
         b"holds-the-application-lane".to_vec()
     );
 
-    let (final_delivery, chunks) = deliver_chunked(
+    let (final_delivery, _chunks) = deliver_chunked(
         &peer.callback,
         (&cid, carrier(MessageCategory::Application)),
         &peer.session,
@@ -132,22 +132,16 @@ async fn test_a_reassembled_message_orders_its_own_category_only() -> Result<()>
         Message::custom(b"reassembled-first")?,
     )
     .await?;
-    for _ in 0..chunks {
-        assert!(matches!(
-            application.next_tapped().await?,
-            Message::Chunk(_)
-        ));
-    }
 
     let after = peer.custom_message_wire(&transport, b"after-the-reassembled")?;
     let after_delivery = carried(after, MessageCategory::Application);
     let storage = local_wire(
-        Message::FoundEntry(FoundEntry {
-            data: Vec::new(),
+        Message::EntryQueryReport(crate::message::EntryQueryReport::Affine(FoundEntry {
+            data: None,
             misses: Vec::new(),
             resource: Did::from(91_u32),
             redundancy: 1,
-        }),
+        })),
         &peer.session,
         local,
     )?;
@@ -166,7 +160,7 @@ async fn test_a_reassembled_message_orders_its_own_category_only() -> Result<()>
     // later application frame did not.
     assert!(matches!(
         application.next_tapped().await?,
-        Message::FoundEntry(_)
+        Message::EntryQueryReport(_)
     ));
     assert!(matches!(
         application.next_tapped().await?,
@@ -217,12 +211,12 @@ async fn test_transport_preparation_authenticates_every_reserved_lane() -> Resul
         transport.dht.did,
     )?;
     let storage = local_wire(
-        Message::FoundEntry(FoundEntry {
-            data: Vec::new(),
+        Message::EntryQueryReport(crate::message::EntryQueryReport::Affine(FoundEntry {
+            data: None,
             misses: Vec::new(),
             resource: Did::from(7_u32),
             redundancy: 1,
-        }),
+        })),
         &peer_session,
         transport.dht.did,
     )?;
@@ -231,7 +225,7 @@ async fn test_transport_preparation_authenticates_every_reserved_lane() -> Resul
         .into_iter()
         .next()
         .ok_or(Error::InboundActorInvariantViolation)?;
-    let reassembly = local_wire(Message::Chunk(chunk), &peer_session, transport.dht.did)?;
+    let fragment = chunk.to_wire()?;
 
     let control_lane =
         crate::swarm::callback::prepare_transport_frame_lane_for_test(TEST_NETWORK_ID, &control)?;
@@ -248,7 +242,6 @@ async fn test_transport_preparation_authenticates_every_reserved_lane() -> Resul
         ("control", &control),
         ("application", &application),
         ("storage", &storage),
-        ("reassembly", &reassembly),
     ] {
         let mut damaged = frame.to_vec();
         let final_byte = damaged
@@ -275,12 +268,10 @@ async fn test_transport_preparation_authenticates_every_reserved_lane() -> Resul
         crate::swarm::callback::prepare_transport_frame_lane_for_test(TEST_NETWORK_ID, &storage)?,
         InboundLane::Storage
     );
-    assert_eq!(
-        crate::swarm::callback::prepare_transport_frame_lane_for_test(
-            TEST_NETWORK_ID,
-            &reassembly
-        )?,
-        InboundLane::Reassembly
+    assert!(
+        crate::swarm::callback::prepare_transport_frame_lane_for_test(TEST_NETWORK_ID, &fragment)
+            .is_err(),
+        "raw fragment frame must not decode as a signed MessagePayload"
     );
     assert!(
         crate::swarm::callback::prepare_transport_frame_lane_for_test(TEST_NETWORK_ID, &[0xff])
@@ -301,14 +292,17 @@ async fn test_reassembled_control_shape_is_verified_before_lane_transition() -> 
         &peer.session,
         transport.dht.did,
     )?;
-    tampered.transaction.data.push(0);
+    let mut tampered_data = tampered.transaction.data.to_vec();
+    tampered_data.push(0);
+    tampered.transaction.data = bytes::Bytes::from(tampered_data);
     assert_eq!(
         crate::message::MessageKind::from_wire(&tampered.transaction.data)?.class(),
         crate::message::MessageCategory::DhtControl
     );
+    let control_carrier = Some(MessageCategory::DhtControl.channel_lane());
     let (final_frame, _chunks) = deliver_leading_chunks(
         &peer.callback,
-        (&peer.peer.to_string(), None),
+        (&peer.peer.to_string(), control_carrier),
         &peer.session,
         transport.dht.did,
         tampered.to_wire()?,
@@ -316,7 +310,7 @@ async fn test_reassembled_control_shape_is_verified_before_lane_transition() -> 
     .await?;
     let error = peer
         .callback
-        .on_admitted_message_for_test(&peer.peer.to_string(), &final_frame)
+        .on_carried_message_for_test(&peer.peer.to_string(), &final_frame, control_carrier)
         .await
         .expect_err("tampered reassembled control frame must fail verification");
     assert!(matches!(

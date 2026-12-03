@@ -51,6 +51,7 @@ pub mod types;
 /// Chord-style virtual positions for storage ownership.
 pub mod virtual_node;
 
+pub(crate) use chord::build_initial_reconcile_sketch;
 pub use chord::ChargedRegister;
 pub use chord::ChargedRemove;
 pub use chord::EntryStorage;
@@ -72,6 +73,7 @@ pub use did::Did;
 pub use finger::FingerFixRequest;
 pub use finger::FingerTable;
 pub use finger::DEFAULT_FINGER_TABLE_SIZE;
+pub use relay_holder::PreviousHolder;
 pub use relay_holder::RelayCustody;
 pub use relay_holder::RelayReplication;
 /// Test helper exposing the scheduler deadline for an in-flight finger lookup.
@@ -100,6 +102,8 @@ pub(crate) use storage::StorageSyncDeliveryCursor;
 pub use storage::StorageSyncDestination;
 pub use storage::StorageSyncPurpose;
 pub use storage::StorageSyncRoute;
+#[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+pub(crate) use storage::StorageSyncTarget;
 pub use types::Chord;
 pub use types::ChordStorageCache;
 pub use types::ChordStorageRepair;

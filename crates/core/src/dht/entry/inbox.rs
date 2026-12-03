@@ -162,13 +162,13 @@ impl HeldMessage {
 
     /// The instant the holder received the payload.
     pub(crate) const fn held_at_ms(&self) -> u128 {
-        self.holder.ts_ms
+        self.holder.ts_ms as u128
     }
 
     /// The element witness (see the module documentation).
     ///
     /// Pre: `now_ms` is the receiver's clock and `network_id` its overlay.
-    /// Post: `Ok(())` implies the payload is a `CustomMessage` whose transaction and relay are
+    /// Post: `Ok(())` implies the payload is a [`Message::App`] whose transaction and relay are
     /// both addressed to `destination` (so its recipient has nothing to forward), the
     /// hold instant is at most `now_ms + TS_OFFSET_TOLERANCE_MS`, the holder signature verifies
     /// inside `network_id` as of the hold instant, and the payload's transaction and hop
@@ -184,10 +184,7 @@ impl HeldMessage {
         {
             return Err(Error::RelayMessageNotAddressedToInbox);
         }
-        if !matches!(
-            self.payload.transaction.data::<Message>()?,
-            Message::CustomMessage(_)
-        ) {
+        if !matches!(self.payload.transaction.data::<Message>()?, Message::App(_)) {
             return Err(Error::RelayMessageNotCustom);
         }
         let held_at_ms = self.held_at_ms();
@@ -197,8 +194,9 @@ impl HeldMessage {
         if !self.verify_at(network_id, held_at_ms) {
             return Err(Error::RelayMessageUnverifiable);
         }
-        if !(self.payload.transaction.verify_at(network_id, held_at_ms)
-            && self.payload.verify_hop_at(network_id, held_at_ms))
+        if !self
+            .payload
+            .verify_transaction_and_payload_at(network_id, held_at_ms)
         {
             return Err(Error::RelayMessageHeldOutsideSenderProof);
         }

@@ -21,7 +21,7 @@ use crate::dht::Did;
 use crate::error::Result;
 use crate::message::MessageHandler;
 use crate::message::MessagePayload;
-use crate::message::RelayHoldDigest;
+use crate::message::OperationDigest;
 use crate::swarm::transport::Attempts;
 use crate::swarm::transport::SwarmTransport;
 
@@ -69,7 +69,7 @@ pub(crate) async fn send_relay_hold(
     transport: &Arc<SwarmTransport>,
     hold: EntryOperation,
 ) -> Result<()> {
-    let digest = RelayHoldDigest::of(&hold)?;
+    let digest = OperationDigest::of(&hold)?;
     let local = transport.dht.did;
     let target = match transport.dht.relay_holder(hold.entry().did)? {
         RelayHolder::Holder(holder) => Some(holder),

@@ -58,9 +58,11 @@ Chord routing, and authenticated encryption for E2E streams.
   signed origin DID, destination DID, payload size, and whether the route has crossed its
   target. Routes remain history-free, using a direct-link return path only during initial
   WebRTC connect signaling (#947) so the SDP answer can retrace the signaling hops.
-- **End-to-end confidentiality:** applications establish E2E ElGamal encrypted streams after
-  verifying the remote peer's DID key, protecting payloads across forwarding hops and storage
-  nodes.
+- **End-to-end confidentiality:** applications establish session-keyed secp256k1 ECIES
+  (`ECDH` + `HKDF-SHA256` + `ChaCha20-Poly1305`) encrypted streams bound to each peer's
+  verified `Delegation` session key across all supported `Account` signature curves,
+  protecting payloads across forwarding hops and storage nodes with session-rotation forward
+  secrecy.
 
 ### Privacy layer
 
@@ -159,3 +161,12 @@ Chord routing, and authenticated encryption for E2E streams.
 - **Zeroized cryptographic wrappers (#852, #1122):** HKDF, HMAC, and ElGamal key-derivation
   wrappers zeroize their key states on drop, while transient register words inside the inner
   SHA-256 block schedule are overwritten by subsequent invocations.
+
+## Acknowledgements
+
+We thank the following security researchers for responsibly disclosing vulnerabilities under our
+security policy:
+
+- **[tcp-raw](https://github.com/tcp-raw)** — reported the `EntryKind::Data` DHT write-provenance,
+  carrier structural-bounds, and proof-verification vulnerabilities remediated in `v1.0.0-pre.14`
+  ([#1397](https://github.com/RingsNetwork/rings/pull/1397)).

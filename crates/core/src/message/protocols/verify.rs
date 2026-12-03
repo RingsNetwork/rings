@@ -108,17 +108,20 @@ impl SigningDomain {
 
     /// The signed bytes for `data` stamped `(ts_ms, ttl_ms)` under this domain.
     ///
-    /// Law (injectivity): `transcript(d, ts, ttl, m) = transcript(d', ts', ttl', m')` implies
-    /// `(d, ts, ttl, m) = (d', ts', ttl', m')`, because every component before `m` has a fixed
-    /// width or a length prefix.
-    pub(crate) fn transcript(self, data: &[u8], ts_ms: u128, ttl_ms: u64) -> Vec<u8> {
+    /// Law (injectivity & durable-proof stability): `transcript(d, ts, ttl, m) = transcript(d', ts', ttl', m')`
+    /// implies `(d, ts, ttl, m) = (d', ts', ttl', m')`, because every component before `m` has a
+    /// fixed width or a length prefix. `ts_ms` is encoded in its historical 16-byte big-endian
+    /// `u128` width (`u128::from(ts_ms).to_be_bytes()`) so persisted pre-`v7` `SignedDataMutation`
+    /// and `SignedDescriptor` proofs continue to verify seamlessly after `MessageVerification.ts_ms`
+    /// narrowed to `u64` on the wire.
+    pub(crate) fn transcript(self, data: &[u8], ts_ms: u64, ttl_ms: u64) -> Vec<u8> {
         let tag = self.tag.as_bytes();
         let mut msg = Vec::with_capacity(1 + tag.len() + 4 + 16 + 8 + data.len());
 
         msg.push(self.tag.len_byte());
         msg.extend_from_slice(tag);
         msg.extend_from_slice(&self.network_id.to_be_bytes());
-        msg.extend_from_slice(&ts_ms.to_be_bytes());
+        msg.extend_from_slice(&u128::from(ts_ms).to_be_bytes());
         msg.extend_from_slice(&ttl_ms.to_be_bytes());
         msg.extend_from_slice(data);
 
@@ -203,12 +206,13 @@ where S: Borrow<DelegateeKey>
     pub fn sign_at(&self, tag: DomainTag, data: &[u8], ts_ms: u128) -> Result<MessageVerification> {
         let domain = SigningDomain::new(tag, self.network_id);
         let ttl_ms = DEFAULT_TTL_MS;
-        let msg = domain.transcript(data, ts_ms, ttl_ms);
+        let ts_u64 = u64::try_from(ts_ms).unwrap_or(u64::MAX);
+        let msg = domain.transcript(data, ts_u64, ttl_ms);
         Ok(MessageVerification {
             delegation: self.delegatee_key().delegation(),
             sig: self.delegatee_key().sign(&msg)?,
             ttl_ms,
-            ts_ms,
+            ts_ms: ts_u64,
         })
     }
 }
@@ -221,8 +225,8 @@ pub struct MessageVerification {
     pub delegation: Delegation,
     /// The time to live of the message in milliseconds.
     pub ttl_ms: u64,
-    /// The timestamp of the message in milliseconds.
-    pub ts_ms: u128,
+    /// The timestamp of the message in Unix epoch milliseconds.
+    pub ts_ms: u64,
     /// The signature of the message. Signed by [DelegateeKey]. Can be verified by [Delegation].
     pub sig: Vec<u8>,
 }
@@ -304,8 +308,8 @@ impl MessageVerification {
     /// skew, and `now_ms` has not passed `ts_ms + ttl_ms`.
     pub fn is_live_at(&self, now_ms: u128) -> bool {
         self.ttl_ms <= MAX_TTL_MS
-            && self.ts_ms.saturating_sub(TS_OFFSET_TOLERANCE_MS) <= now_ms
-            && now_ms <= self.ts_ms.saturating_add(u128::from(self.ttl_ms))
+            && u128::from(self.ts_ms).saturating_sub(TS_OFFSET_TOLERANCE_MS) <= now_ms
+            && now_ms <= u128::from(self.ts_ms).saturating_add(u128::from(self.ttl_ms))
     }
 
     /// Return whether both the proof liveness window and the attached delegation's validity
@@ -456,11 +460,12 @@ mod tests {
         ts_ms: u128,
         ttl_ms: u64,
     ) -> Result<MessageVerification> {
-        let msg = fixture_domain().transcript(data, ts_ms, ttl_ms);
+        let ts_u64 = u64::try_from(ts_ms).unwrap_or(u64::MAX);
+        let msg = fixture_domain().transcript(data, ts_u64, ttl_ms);
         Ok(MessageVerification {
             delegation: delegatee_key.delegation(),
             ttl_ms,
-            ts_ms,
+            ts_ms: ts_u64,
             sig: delegatee_key.sign(&msg)?,
         })
     }

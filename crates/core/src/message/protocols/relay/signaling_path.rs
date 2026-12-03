@@ -2,11 +2,12 @@
 
 //! The recorded path of connect signaling (#947).
 //!
-//! Every carrier is pathless (#736) except connect signaling: the offer `ConnectNodeSend`, its
-//! answer `ConnectNodeReport`, and the counter-offer a tie-break winner sends back. The privacy of
-//! that one family is already spent, since the two ends exchange addresses in their SDP and the
-//! carrier names both DIDs. Its carrier therefore keeps the relays it crossed, and a reply retraces
-//! them instead of being routed afresh over a topology that may have just dead-ended.
+//! Every carrier is pathless (#736) except connect signaling (`Message::Connect`): an initiator
+//! offer/continuation, its responder answer/continuation, and the counter-offer a tie-break winner
+//! sends back. The privacy of that one family is already spent, since the two ends exchange
+//! addresses in their SDP and the carrier names both DIDs. Its carrier therefore keeps the relays
+//! it crossed, and a reply retraces them instead of being routed afresh over a topology that may
+//! have just dead-ended.
 //!
 //! A path is outbound or a return. Both record the relays they cross in `crossed`, read as a
 //! stack with its top last; a return also holds `ahead`, the relays it must still take:

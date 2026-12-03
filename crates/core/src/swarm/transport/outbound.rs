@@ -33,7 +33,6 @@ use queue::CLASSES;
 use rings_transport::delivery::DeliveryFuture;
 
 use super::delivery::await_delivery_or_cancel;
-use super::delivery::frame_chunk;
 use super::delivery::send_data_with_timeout;
 use super::delivery::ChunkSendCancelReason;
 use super::delivery::ChunkSendPermit;
@@ -124,6 +123,7 @@ use spawn::spawn_worker;
 pub(super) use transfer::ChunkFrames;
 pub(super) use transfer::ChunkedFrameSource;
 use transfer::FinalTransferResult;
+use transfer::OutboundFrame;
 pub(super) use transfer::OutboundTransfer;
 pub(super) use transfer::OutboundTransferRoute;
 use transfer::ShutdownBatch;
@@ -868,15 +868,20 @@ impl OutboundWorker {
         let generation = transfer.admitted.attempt().generation();
         let lessee = &self.lessee;
         let now_ms = self.clock.now_ms();
-        let encoded = transfer.next_frame().and_then(|frame| {
-            frame
-                .map(|(payload, context)| {
-                    lessee
-                        .encode(generation, payload.as_ref(), now_ms)
-                        .map(|bytes| (bytes, context))
-                })
-                .transpose()
-        });
+        let encoded = match transfer.next_frame() {
+            Some((OutboundFrame::Payload(payload), context)) => lessee
+                .encode(generation, payload.as_ref(), now_ms)
+                .map(|bytes| Some((bytes, context))),
+            Some((OutboundFrame::Fragment(chunk), context)) => {
+                #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+                test_trace::record_emitted_fragment(self.peer, &chunk);
+                chunk.to_wire().map(|bytes| Some((bytes, context)))
+            }
+            Some((OutboundFrame::Control(control), context)) => {
+                control.to_wire().map(|bytes| Some((bytes, context)))
+            }
+            None => Ok(None),
+        };
         Some(match encoded {
             Ok(Some((bytes, context))) => ActiveFrameStep::Send {
                 class,
@@ -907,14 +912,18 @@ impl OutboundWorker {
             }
             ActiveFrameStep::Complete => {
                 if let Some(runnable) = self.active.take() {
-                    let useful_bytes = runnable.item().scheduled.transfer.useful_bytes();
+                    let transfer = &runnable.item().scheduled.transfer;
+                    let useful_bytes = transfer.useful_bytes();
+                    let records_sent = transfer.records_sent_measurement();
                     self.terminate_transfer(
                         runnable,
                         Ok(SendCompletionOutcome::Succeeded),
                         TerminationFairness::AlreadyAdvanced,
                     );
-                    self.measurements
-                        .record(OutboundMeasurement::Sent { useful_bytes });
+                    if records_sent {
+                        self.measurements
+                            .record(OutboundMeasurement::Sent { useful_bytes });
+                    }
                 }
             }
             ActiveFrameStep::Failed(error) => {

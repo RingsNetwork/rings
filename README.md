@@ -7,7 +7,7 @@
 
 [![rings-node](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml/badge.svg)](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml)
 [![cargo](https://img.shields.io/crates/v/rings-node.svg)](https://crates.io/crates/rings-node)
-[![docs](https://docs.rs/rings-node/badge.svg?version=1.0.0-pre.13)](https://docs.rs/rings-node/1.0.0-pre.13/rings_node/)
+[![docs](https://docs.rs/rings-node/badge.svg?version=1.0.0-pre.14)](https://docs.rs/rings-node/1.0.0-pre.14/rings_node/)
 ![GitHub](https://img.shields.io/github/license/RingsNetwork/rings)
 [![Sponsor](https://img.shields.io/badge/Sponsor-RingsNetwork-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/RingsNetwork)
 
@@ -44,8 +44,8 @@ communicate over direct WebRTC datachannels with no application server in the da
 ## Status
 
 Active public overlay at the seed `node.rings.rs`, with deterministic wire-versioned framing
-(`"RINGS\0" ‖ wire_version`, `WIRE_VERSION = 6`) across every frame and handshake. 1.0 stabilizes
-`WIRE_VERSION = 6` and the public runtime contracts across `1.0.x`, while 2.0 extends the overlay
+(`"RINGS\0" ‖ wire_version`, `WIRE_VERSION = 7`) across every frame and handshake. 1.0 stabilizes
+`WIRE_VERSION = 7` and the public runtime contracts across `1.0.x`, while 2.0 extends the overlay
 with epoch-randomized ring placement ([#780](https://github.com/RingsNetwork/rings/issues/780)) and
 decentralized trust ranking (DRanking). See [UPGRADING.md](./UPGRADING.md),
 [ROADMAP.md](./ROADMAP.md), and [SECURITY.md](./SECURITY.md).
@@ -100,7 +100,7 @@ metadata protection, separate from payload encryption.
 │  encryption)    E2E ElGamal streams, group-committed replay windows  │
 ├──────────────────────────────────────────────────────────────────────┤
 │  Transport      decoupled `TransportInterface`, 0–8 step handshakes, │  crates/transport
-│                 WebRTC (native/browser), UDP/TCP TURN, LZ4 wire v6   │  crates/codec
+│                 WebRTC (native/browser), UDP/TCP TURN, LZ4 wire v7   │  crates/codec
 ├──────────────────────────────────────────────────────────────────────┤
 │  Identity       DID + secp256k1 / EIP-191 / BIP-137 / secp256r1 /    │  crates/core::ecc
 │                 Ed25519 / BLS12-381, delegated sessions, TURN auth   │
@@ -113,7 +113,7 @@ encryption, while the privacy layer provides guard-closed Sphinx/AEZ v5 onion ci
 `tcp`, `https`, and `udp` exits as well as composable Kleisli `invoke` pipelines
 ([layer contracts](./SECURITY.md#layer-contracts)). Connections run over a decoupled
 `TransportInterface` (`crates/transport`, default WebRTC with 0–8 step binary handshakes and LZ4
-wire compression at `WIRE_VERSION = 6`) with signature-authenticated TURN traversal over both UDP
+wire compression at `WIRE_VERSION = 7`) with signature-authenticated TURN traversal over both UDP
 and TCP (`crates/turn` / `rings-turn`), plus DHT-discovered TURN service advertisements and
 multi-hop `onion::udp` TURN circuits (`crates/turn-service` / `rings-turn-service`). Supporting
 workspace crates: `tui` (interactive 6-tab terminal dashboard `rings-tui`), `rpc` (JSON-RPC 2.0),
@@ -143,7 +143,7 @@ envelopes, and the protocol's shell runs the prover.
 
 | Example | Shows |
 |---|---|
-| [`frontend`](./examples/frontend) | Browser node console, landing & article site (`rings.rs`), Onion WebView, and Chrome MV3 extension |
+| [`rings-frontend`](https://github.com/RingsNetwork/rings-frontend) | Standalone repository for the browser node console, landing & article site (`rings.rs`), Onion WebView, and Chrome MV3 extension |
 | [`native`](./examples/native) | A native node with a custom protocol |
 | [`relay`](./examples/relay) | TCP and UDP tunnels to a peer's service |
 | [`mailbox`](./examples/mailbox) | SMTP/IMAP mailbox and mail gateway over Rings |
@@ -160,7 +160,7 @@ The installer detects macOS (`aarch64`, `x86_64`) or Linux (`x86_64` static musl
 gnu), downloads the matching [release](https://github.com/RingsNetwork/rings/releases)
 archive, verifies its SHA-256 checksum, and installs `rings` to `/usr/local/bin` (when
 writable) or `~/.local/bin`. Re-run the same command to upgrade in place, or pass
-`--version vX.Y.Z` (`curl -fsSL https://rings.rs/install.sh | sh -s -- --version v1.0.0-pre.13`)
+`--version vX.Y.Z` (`curl -fsSL https://rings.rs/install.sh | sh -s -- --version v1.0.0-pre.14`)
 to pin a release.
 
 - **Cargo:** build with the toolchain pinned in [`rust-toolchain.toml`](./rust-toolchain.toml):
@@ -189,7 +189,7 @@ live under [`contrib/`](./contrib/README.md).
 | [SECURITY.md](./SECURITY.md) | Security architecture, layer contracts, and vulnerability reporting |
 | [ROADMAP.md](./ROADMAP.md) | Milestones and tracks |
 | [llms.txt](./llms.txt) | Project map for AI agents |
-| [`examples/frontend`](./examples/frontend) | Source of rings.rs (including `article/`) and the browser extension |
+| [`RingsNetwork/rings-frontend`](https://github.com/RingsNetwork/rings-frontend) | Source of rings.rs (including `article/`) and the browser extension |
 | [@RingsNetworkio](https://x.com/RingsNetworkio) | Announcements |
 
 ## Whitepaper
@@ -199,8 +199,7 @@ live under [`contrib/`](./contrib/README.md).
   stabilization, CRDT removal stability, durable local stores and chain-replicated relay custody,
   fair slot-isolated admission and load bounds, and Sphinx onion Kleisli pipelines.
 - [DRanking](https://rings.rs/papers/dranking/) ([PDF](https://rings.rs/papers/dranking.pdf), [LaTeX](./papers/dranking.tex)):
-  decentralized trust and ranking protocol for Rings 2.0, backed by signed
-  [service-receipt evidence](./docs/src/advanced-topic/dranking-service-receipts.md).
+  decentralized trust and ranking protocol for Rings 2.0.
 
 To cite Rings:
 

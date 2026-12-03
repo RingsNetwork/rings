@@ -17,6 +17,7 @@ use super::pre_admission::Arrival;
 use super::processor::prepare_resolved_frame;
 use super::BoundCallback;
 use super::FrameProvenance;
+use super::HeldInboundBody;
 use super::HeldInboundFrame;
 use super::InboundFrameLease;
 use super::InboundGate;
@@ -29,7 +30,7 @@ use crate::dht::Did;
 use crate::error::Error;
 use crate::message::MessagePayload;
 use crate::message::MessageVerificationExt;
-use crate::message::PerSlot;
+use crate::message::PacketSlots;
 use crate::swarm::detached::run_detached_or_inline;
 use crate::swarm::session_link::expired_within_grace;
 use crate::swarm::transport::PendingConnectionAttempt;
@@ -399,7 +400,7 @@ impl BoundCallback {
         peer: Option<Did>,
         payload: MessagePayload,
         wire_len: usize,
-        authorization: PerSlot<DelegatorAuthorization>,
+        authorization: PacketSlots<DelegatorAuthorization>,
     ) -> Result<Option<PreparedInboundFrame>, TransportCallbackError> {
         let network_id = self.processor.logical.transport.network_id;
         let now_ms = self.processor.now_ms();
@@ -457,9 +458,106 @@ impl BoundCallback {
         };
         let frame = HeldInboundFrame {
             peer,
-            prepared,
+            body: HeldInboundBody::Prepared(Box::new(prepared)),
             lease,
         };
+        self.arrive_or_hold_frame(frame, admitted).await
+    }
+
+    /// Pass one sub-signature [`crate::chunk::Chunk`] fragment through the pending-connection gate
+    /// and pre-admission hold (#1368).
+    pub(super) async fn gate_fragment(
+        &self,
+        peer: Option<Did>,
+        chunk: crate::chunk::Chunk,
+        lease: InboundFrameLease,
+    ) -> Result<(), TransportCallbackError> {
+        let authentication = self.processor.authentication_of(peer);
+        let admitted = match self.processor.pending_connection_gate(peer).await? {
+            InboundGate::Admitted => true,
+            InboundGate::Unadmitted => false,
+            InboundGate::Superseded => {
+                tracing::debug!(
+                    peer = ?peer,
+                    "dropping fragment; its connection generation is no longer the peer's"
+                );
+                return Ok(());
+            }
+            InboundGate::Refused => return Ok(()),
+        };
+        let Some(peer) = peer else {
+            return self
+                .inbound
+                .submit_fragment(
+                    &self.processor,
+                    (None, authentication),
+                    chunk,
+                    lease,
+                    FrameProvenance::Arrived,
+                )
+                .await
+                .map_err(Into::into);
+        };
+        let frame = HeldInboundFrame {
+            peer,
+            body: HeldInboundBody::Fragment(chunk),
+            lease,
+        };
+        self.arrive_or_hold_frame(frame, admitted).await
+    }
+
+    /// Pass an unsigned `LinkControl::Ping` / `Pong` liveness frame through the pending-connection
+    /// gate and pre-admission hold onto [`super::InboundLane::DhtControl`] (#1370).
+    pub(super) async fn gate_liveness_control(
+        &self,
+        peer: Option<Did>,
+        control: super::LivenessControl,
+        lease: InboundFrameLease,
+    ) -> Result<(), TransportCallbackError> {
+        if !super::InboundLane::DhtControl.admits_carrier(lease.carrier) {
+            self.processor.record_receive_failure_now(peer).await;
+            return Err(Error::InboundLaneMismatch.into());
+        }
+        let Some(attempt) = peer.and_then(|did| {
+            self.pending_attempt()
+                .filter(|attempt| attempt.is_with(did))
+        }) else {
+            tracing::debug!(peer = ?peer, "ignoring liveness control outside a bound connection");
+            return Ok(());
+        };
+        let peer_did = attempt.peer();
+        let admitted = match self
+            .processor
+            .pending_connection_gate(Some(peer_did))
+            .await?
+        {
+            InboundGate::Admitted => true,
+            InboundGate::Unadmitted => false,
+            InboundGate::Superseded => {
+                tracing::debug!(
+                    peer = %peer_did,
+                    "dropping liveness control; its connection generation is no longer the peer's"
+                );
+                return Ok(());
+            }
+            InboundGate::Refused => return Ok(()),
+        };
+        let frame = HeldInboundFrame {
+            peer: peer_did,
+            body: HeldInboundBody::Liveness { attempt, control },
+            lease,
+        };
+        self.arrive_or_hold_frame(frame, admitted).await
+    }
+
+    /// Submit `frame` immediately when `admitted` and nothing is held ahead of it, or retain it in
+    /// the pre-admission hold.
+    async fn arrive_or_hold_frame(
+        &self,
+        frame: HeldInboundFrame,
+        admitted: bool,
+    ) -> Result<(), TransportCallbackError> {
+        let peer = frame.peer;
         let arrival = self.processor.pre_admission().arrive(frame, admitted);
         match arrival {
             Arrival::Pass(frame) => self
@@ -493,22 +591,39 @@ impl BoundCallback {
         frame: HeldInboundFrame,
         provenance: FrameProvenance,
     ) -> crate::error::Result<()> {
-        let HeldInboundFrame {
-            peer,
-            prepared,
-            lease,
-        } = frame;
+        let HeldInboundFrame { peer, body, lease } = frame;
         let authentication = self.processor.authentication_of(Some(peer));
-        let submission = InboundSubmission::new(Some(peer), authentication, lease, prepared);
-        match provenance {
-            FrameProvenance::Arrived => {
+        match body {
+            HeldInboundBody::Prepared(prepared) => {
+                let submission =
+                    InboundSubmission::new(Some(peer), authentication, lease, *prepared);
+                match provenance {
+                    FrameProvenance::Arrived => {
+                        self.inbound
+                            .submit_prepared(&self.processor, submission)
+                            .await
+                    }
+                    FrameProvenance::Released => {
+                        self.inbound
+                            .submit_prepared_detached(&self.processor, peer, submission)
+                            .await
+                    }
+                }
+            }
+            HeldInboundBody::Fragment(chunk) => {
                 self.inbound
-                    .submit_prepared(&self.processor, submission)
+                    .submit_fragment(
+                        &self.processor,
+                        (Some(peer), authentication),
+                        chunk,
+                        lease,
+                        provenance,
+                    )
                     .await
             }
-            FrameProvenance::Released => {
+            HeldInboundBody::Liveness { attempt, control } => {
                 self.inbound
-                    .submit_prepared_detached(&self.processor, peer, submission)
+                    .submit_liveness_control(&self.processor, attempt, control, lease, provenance)
                     .await
             }
         }
@@ -727,11 +842,16 @@ impl BoundCallback {
 /// Whether `payload` fails verification at `now_ms` only because its origin delegation, not
 /// the hop's own, expired in flight: at most `G` ago (the expiry law of `swarm::session_link`),
 /// with the hop's proof valid now and the origin's proof valid when its delegation expired.
-fn origin_expired_in_flight(network_id: u32, payload: &MessagePayload, now_ms: u128) -> bool {
-    let delegations = payload.delegations();
-    let expires_at_ms = delegations.origin.expires_at_ms();
-    !delegations.is_diagonal()
-        && expired_within_grace(expires_at_ms, now_ms)
+pub(super) fn origin_expired_in_flight(
+    network_id: u32,
+    payload: &MessagePayload,
+    now_ms: u128,
+) -> bool {
+    if payload.forwarder.is_none() {
+        return false;
+    }
+    let expires_at_ms = payload.transaction.verification.delegation.expires_at_ms();
+    expired_within_grace(expires_at_ms, now_ms)
         && payload.verify_hop_at(network_id, now_ms)
         && payload.transaction.verify_at(network_id, expires_at_ms)
 }

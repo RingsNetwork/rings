@@ -120,7 +120,7 @@ fn test_a_descriptor_seals_mail_to_the_key_that_signed_it() {
         public_key: key.delegation().delegator_verification_pubkey().unwrap(),
         network_id: NETWORK,
         fresh_for_ms: 90_000,
-        expires_at_ms: now_ms + 90_000,
+        expires_at_ms: u64::try_from(now_ms + 90_000).unwrap(),
     };
     let descriptor = MailDescriptor::new_signed(body, MessageSigner::new(&key, NETWORK))
         .unwrap()

@@ -14,13 +14,13 @@ use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::ecc::SecretKey;
 use rings_core::lifecycle::StopSource;
+use rings_core::message::AppMessage;
+use rings_core::message::ProtocolId;
 use rings_core::swarm::OfferReply;
 use rings_core::utils::ManualClock;
 use rings_node::error::Error;
 use rings_node::error::Result;
-use rings_node::extension::ext::Envelope;
 use rings_node::extension::BackendObserver;
-use rings_node::onion::circuit::ONION_CIRCUIT_NAMESPACE;
 use rings_node::onion::OnionExitOffer;
 use rings_node::onion::OnionExitPolicy;
 use rings_node::onion::OnionInvokePolicy;
@@ -101,14 +101,12 @@ impl RelayEnvelopeTap {
 }
 
 impl BackendObserver for RelayEnvelopeTap {
-    fn custom_envelope(&self, _from: Did, bytes: &[u8]) {
+    fn app_message(&self, _from: Did, app: &AppMessage) {
         if !*self.recording.lock().unwrap() {
             return;
         }
-        if let Ok(env) = Envelope::decode(bytes) {
-            if env.namespace == ONION_CIRCUIT_NAMESPACE {
-                self.onion_cells.lock().unwrap().push(env.payload.to_vec());
-            }
+        if app.proto == ProtocolId::ONION_CIRCUIT {
+            self.onion_cells.lock().unwrap().push(app.payload.to_vec());
         }
     }
 }

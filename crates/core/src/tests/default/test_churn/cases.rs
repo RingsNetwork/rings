@@ -47,7 +47,6 @@ fn assert_churn_safety_and_liveness(outcome: &ChurnScenarioOutcome) {
         SimTransferClass::Control,
         SimTransferClass::Storage,
         SimTransferClass::Reassembly,
-        SimTransferClass::E2e,
         SimTransferClass::Application,
     ] {
         assert_eq!(

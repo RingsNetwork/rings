@@ -18,7 +18,7 @@
 //!   runs at most one turn per target; exits on the run's stop token.
 //! - `evidence::ReachabilityEvidence` (crate-private) — what the swarm reports about the
 //!   targets: admissions the dial waits for and retirements the supervisor reads as losses;
-//!   written by the [`Backend`] through [`BackendObserver`], which the supervisor hands out as
+//!   written through [`BackendObserver`], which the supervisor hands out as
 //!   [`BootstrapSupervisor::observer`].
 //!
 //! ```text
@@ -42,7 +42,6 @@
 //! the core already reserved expires under the core's own pending timeout. Transient failures
 //! stay inside the loop; only configuration is validated up front and fails fast.
 //!
-//! [`Backend`]: crate::extension::Backend
 //! [`BackendObserver`]: crate::extension::BackendObserver
 
 use std::collections::BTreeMap;
@@ -160,15 +159,20 @@ enum Wake {
 }
 
 impl BootstrapSupervisor {
-    /// Supervision of `targets` over a live processor, or `None` when there is nothing to
-    /// supervise, in which case no observer is needed either.
-    pub fn over_processor(targets: BootstrapTargets, processor: Arc<Processor>) -> Option<Self> {
+    /// Supervision of `targets` over a live [`Node`](crate::node::Node), or `None` when there is
+    /// nothing to supervise, in which case no observer is needed either.
+    pub fn over_node(targets: BootstrapTargets, node: Arc<crate::node::Node>) -> Option<Self> {
         if targets.is_empty() {
             return None;
         }
         let evidence = Arc::new(ReachabilityEvidence::default());
-        let port = Arc::new(ProcessorPort::new(processor, evidence.clone()));
+        let port = Arc::new(ProcessorPort::new(node, evidence.clone()));
         Some(Self::new(targets, port, evidence, rand::random()))
+    }
+
+    /// Compatibility alias for [`Self::over_node`].
+    pub fn over_processor(targets: BootstrapTargets, processor: Arc<Processor>) -> Option<Self> {
+        Self::over_node(targets, processor)
     }
 
     /// Supervisor over `port` reading `evidence`, with every target due immediately and jitter

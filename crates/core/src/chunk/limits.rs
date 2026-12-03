@@ -116,6 +116,7 @@ impl ReassemblyLimits {
     pub(crate) fn admits_first_chunk_shape(self, chunk: &super::Chunk) -> bool {
         let limits = self.normalized();
         let [position, total] = chunk.chunk;
+        let total = usize::try_from(total).unwrap_or(usize::MAX);
         position == 0
             && total > 0
             && total <= limits.max_chunks_per_message

@@ -7,7 +7,7 @@
 
 [![rings-node](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml/badge.svg)](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml)
 [![cargo](https://img.shields.io/crates/v/rings-transport.svg)](https://crates.io/crates/rings-transport)
-[![docs](https://docs.rs/rings-transport/badge.svg?version=1.0.0-pre.13)](https://docs.rs/rings-transport/1.0.0-pre.13/rings_transport/)
+[![docs](https://docs.rs/rings-transport/badge.svg?version=1.0.0-pre.14)](https://docs.rs/rings-transport/1.0.0-pre.14/rings_transport/)
 ![GitHub](https://img.shields.io/github/license/RingsNetwork/rings)
 
 This crate implements the transport layer for the Rings Network across native, browser WebAssembly, and simulation targets. It provides three Rust-based implementations behind [`TransportInterface`](crate::core::transport::TransportInterface) and [`ConnectionInterface`](crate::core::transport::ConnectionInterface):
@@ -41,7 +41,7 @@ This crate implements the transport layer for the Rings Network across native, b
 ## Transport Contract & Capabilities
 
 - **Generic multi-step handshake (`HandshakeStep`)**: supports zero- to eight-step handshakes (`MAX_HANDSHAKE_STEPS = 8`, `DEFAULT_MAX_HANDSHAKE_STEP_BYTES = 4096`), covering pre-provisioned (`Done`), 1-step announce (`SendFinal`), 2-step offer/answer (`Send` + `SendFinal`), and 3-step challenge protocols.
-- **Four-lane credit flow control & framing**: every connection multiplexes four ordered `ChannelLane` streams governed by cumulative receiver-advertised credit windows (`credit`) and enforces `max_message_size() >= MIN_MAX_MESSAGE_SIZE` (`6145` bytes) up to `MAX_CHANNEL_MESSAGE_SIZE` (`65536` bytes) so unchunked control frames fit whole without fragmentation.
+- **Four-lane credit flow control & framing**: every connection multiplexes four ordered `ChannelLane` streams governed by cumulative receiver-advertised credit windows (`credit`) and enforces `max_message_size() >= MIN_MAX_MESSAGE_SIZE` (`6105` bytes) up to `MAX_CHANNEL_MESSAGE_SIZE` (`65536` bytes) so unchunked control frames fit whole without fragmentation.
 - **ICE gathering & TURN-over-TCP/TLS**: `IceCandidateTier` models `Host < Reflexive < Relay` gathering settle rules, and native connections bridge `?transport=tcp` / `turns://` relay URLs to the WebRTC stack.
 
 ## Tests

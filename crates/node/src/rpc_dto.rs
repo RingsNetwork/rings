@@ -104,10 +104,10 @@ pub(crate) fn online_node_descriptor_info(
             holds_relay_mail: descriptor.capabilities.relay_custody.holds(),
         },
         endpoint_hint: descriptor.endpoint_hint,
-        started_at_ms: descriptor_timestamp_ms(descriptor.started_at_ms)?,
+        started_at_ms: descriptor.started_at_ms,
         heartbeat_at_ms: descriptor_timestamp_ms(descriptor.heartbeat_at_ms)?,
         fresh_for_ms: descriptor.fresh_for_ms,
-        expires_at_ms: descriptor_timestamp_ms(descriptor.expires_at_ms)?,
+        expires_at_ms: descriptor.expires_at_ms,
         version: descriptor.version,
         signature: json_value(descriptor.signature)?,
     })
@@ -173,10 +173,10 @@ pub(crate) fn onion_exit_descriptor_info(
         network_id: descriptor.network_id,
         service: descriptor.service.into(),
         policy: onion_exit_policy_info(descriptor.policy),
-        started_at_ms: descriptor_timestamp_ms(descriptor.started_at_ms)?,
+        started_at_ms: descriptor.started_at_ms,
         heartbeat_at_ms: descriptor_timestamp_ms(descriptor.heartbeat_at_ms)?,
         fresh_for_ms: descriptor.fresh_for_ms,
-        expires_at_ms: descriptor_timestamp_ms(descriptor.expires_at_ms)?,
+        expires_at_ms: descriptor.expires_at_ms,
         version: descriptor.version,
         signature: json_value(descriptor.signature)?,
     })
@@ -214,10 +214,10 @@ pub(crate) fn online_node_descriptor_from_info(
             relay_custody: RelayCustody::of(descriptor.capabilities.holds_relay_mail),
         },
         endpoint_hint: descriptor.endpoint_hint,
-        started_at_ms: u128::from(descriptor.started_at_ms),
+        started_at_ms: descriptor.started_at_ms,
         heartbeat_at_ms: u128::from(descriptor.heartbeat_at_ms),
         fresh_for_ms: descriptor.fresh_for_ms,
-        expires_at_ms: u128::from(descriptor.expires_at_ms),
+        expires_at_ms: descriptor.expires_at_ms,
         version: descriptor.version,
         signature: from_json_value::<MessageVerification>(descriptor.signature)?,
     })
@@ -261,10 +261,10 @@ pub(crate) fn onion_exit_descriptor_from_info(
         network_id: descriptor.network_id,
         service,
         policy,
-        started_at_ms: u128::from(descriptor.started_at_ms),
+        started_at_ms: descriptor.started_at_ms,
         heartbeat_at_ms: u128::from(descriptor.heartbeat_at_ms),
         fresh_for_ms: descriptor.fresh_for_ms,
-        expires_at_ms: u128::from(descriptor.expires_at_ms),
+        expires_at_ms: descriptor.expires_at_ms,
         version: descriptor.version,
         signature,
     })
@@ -297,7 +297,7 @@ fn peer_measurement_counters_info(evidence: PeerQualityEvidence) -> PeerMeasurem
 }
 
 /// Converts a [`PeerMeasurement`] into its RPC DTO [`PeerMeasurementInfo`].
-pub(crate) fn peer_measurement_info(measurement: PeerMeasurement) -> Result<PeerMeasurementInfo> {
+pub(crate) fn peer_measurement_info(measurement: PeerMeasurement) -> PeerMeasurementInfo {
     // RPC message fields retain protobuf presence; each retained peer has credit.
     let credit = measurement.credit;
     let credit = Some(PeerCreditInfo {
@@ -311,25 +311,25 @@ pub(crate) fn peer_measurement_info(measurement: PeerMeasurement) -> Result<Peer
         rings_core::measure::PeerQuality::Unknown => PeerReliabilityInfo::Unknown,
         rings_core::measure::PeerQuality::Degraded => PeerReliabilityInfo::Degraded,
     };
-    Ok(PeerMeasurementInfo {
+    PeerMeasurementInfo {
         did: measurement.did.to_string(),
         counters: peer_measurement_counters_info(measurement.evidence),
         credit,
         reliability,
-    })
+    }
 }
 
 /// Converts an optional [`PeerMeasurement`] into an optional RPC DTO.
 pub(crate) fn optional_peer_measurement_info(
     measurement: Option<PeerMeasurement>,
-) -> Result<Option<PeerMeasurementInfo>> {
-    measurement.map(peer_measurement_info).transpose()
+) -> Option<PeerMeasurementInfo> {
+    measurement.map(peer_measurement_info)
 }
 
 /// Converts a sequence of [`PeerMeasurement`] values into RPC DTOs.
 pub(crate) fn peer_measurement_infos(
     measurements: impl IntoIterator<Item = PeerMeasurement>,
-) -> Result<Vec<PeerMeasurementInfo>> {
+) -> Vec<PeerMeasurementInfo> {
     measurements
         .into_iter()
         .map(peer_measurement_info)

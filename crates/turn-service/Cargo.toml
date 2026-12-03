@@ -19,18 +19,22 @@ workspace = true
 default = ["native", "cli"]
 native = [
     "dep:anyhow",
+    "dep:rings-rpc",
     "dep:serde-saphyr",
     "dep:tokio",
     "rings-core/default",
     "rings-node/node",
+    "rings-rpc/std",
     "rings-turn/default",
 ]
 dummy = [
     "dep:anyhow",
+    "dep:rings-rpc",
     "dep:serde-saphyr",
     "dep:tokio",
     "rings-core/dummy",
     "rings-node/dummy",
+    "rings-rpc/std",
     "rings-turn/default",
 ]
 browser = [
@@ -53,6 +57,8 @@ rings-codec = { workspace = true }
 rings-core = { workspace = true }
 rings-network-policy = { workspace = true }
 rings-node = { workspace = true }
+rings-rpc = { workspace = true, optional = true }
+rings-transport = { workspace = true }
 rings-turn = { workspace = true, features = ["credentials"] }
 serde = { version = "1.0.136", features = ["derive"] }
 serde-saphyr = { version = "1.3.0", optional = true }
@@ -70,7 +76,6 @@ tracing-subscriber = { version = "0.3.15", features = ["ansi", "env-filter"], op
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 rings-test-support = { workspace = true }
-rings-transport = { workspace = true }
 serde-reflection = "0.6.0"
 sha2 = "0.11.1"
 stateright = "0.31.0"

@@ -16,6 +16,8 @@ rings [--log-level <LEVEL>] [--runtime <FLAVOR>] <command> [options]
   peer          Manages peers on the network.
   send          Sends a message to another peer.
   service       Registers or looks up a service on the network.
+  registry      Reads raw normalized elements of a DHT registry topic.
+  onion         Inspects onion exit descriptors or invokes 1-stage Kleisli onion loops.
   pubsub        Provides chat room-like functionality on the Rings Network.
   inspect       Show information of swarm: transport table, successors, predecessor, finger table.
 ```
@@ -172,8 +174,27 @@ rings service lookup <name>
 `register` performs a low-level 10-minute topic write advertising this node as a provider of
 `name` in the DHT (`lookup` returns the listed DIDs); production daemons automate continuous,
 zero-tombstone lease renewal via the declarative `services:` section in `config.yaml` or
-`ProcessorBuilder::register_task`. [Decentralized services](features/decentralized-services.md)
+`NodeBuilder::register_task`. [Decentralized services](features/decentralized-services.md)
 describes the model.
+
+## Registries and onion circuits
+
+```bash
+rings registry lookup <topic> [--json]
+rings onion exits [--service <tcp|https|udp>] [--include-expired] [--json]
+rings onion invoke --shape <SHAPE> --backend <BACKEND> [--input-base64 <B64>] [--constants-base64 <B64>] [--did <DID>...] [--timeout-ms <MS>] [--json]
+```
+
+`registry lookup` reads the raw normalized elements and CRDT dot timestamps of any DHT registry
+topic (such as `online_nodes`, `onion_exits`, `onion_invokes`, or external service topics like
+`turn_services`). `onion exits` lists verified onion-exit descriptors, optionally filtered by
+`tcp`, `https`, or `udp`. `onion invoke` evaluates a 1-stage Kleisli `invoke<In,Out,L>` loop over
+a guard-closed Sphinx circuit, printing the base64 output frame on `stdout` (with the selected
+stage DID and process epoch on `stderr`) or the full response object under `--json`.
+
+For higher-level TURN discovery, anonymous `turn.ticket` acquisition, and offline `?pubkey=`
+credential signing, use the companion [`rings-turn-service` CLI](turn-server.md#client-discovery--ticket-acquisition)
+(`rings-turn-service lookup`, `rings-turn-service ticket`, `rings-turn-service sign`).
 
 ## Inspect
 

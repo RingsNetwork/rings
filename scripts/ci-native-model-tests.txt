@@ -1,7 +1,6 @@
 # These backend-independent searches run once in the default native CI suite.
 # The dummy suite retains conformance, cheap model laws, and transport tests.
 # Both owners validate this exact list, so a rename or ignored case fails CI.
-message::service_receipt::model::model_checks_all_bounded_time_and_network_schedules
 swarm::transport::test_rejoin_model::test_laws_hold_from_a_chain_bootstrap
 swarm::transport::test_rejoin_model::test_laws_hold_when_a_peer_restarts_under_a_newer_generation
 swarm::transport::test_rejoin_model::test_laws_hold_when_head_replacement_truncates

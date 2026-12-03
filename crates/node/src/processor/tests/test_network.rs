@@ -426,19 +426,29 @@ async fn test_processor_handshake_msg() {
     p1.send_message(did2, test_text1.as_bytes()).await.unwrap();
     p2.send_message(did1, test_text2.as_bytes()).await.unwrap();
 
-    let got_msg2 = wait_for_application_data(
-        &recorder2,
-        |msg| matches!(msg, ApplicationData::Custom(custom) if custom.0 == test_text1.as_bytes()),
-    )
+    let got_msg2 = wait_for_application_data(&recorder2, |msg| {
+        matches!(
+            msg,
+            ApplicationData::App(AppMessage {
+                proto: ProtocolId::Raw,
+                payload,
+            }) if payload.as_ref() == test_text1.as_bytes()
+        )
+    })
     .await;
-    assert!(matches!(got_msg2, ApplicationData::Custom(_)));
+    assert!(matches!(got_msg2, ApplicationData::App(_)));
 
-    let got_msg1 = wait_for_application_data(
-        &recorder1,
-        |msg| matches!(msg, ApplicationData::Custom(custom) if custom.0 == test_text2.as_bytes()),
-    )
+    let got_msg1 = wait_for_application_data(&recorder1, |msg| {
+        matches!(
+            msg,
+            ApplicationData::App(AppMessage {
+                proto: ProtocolId::Raw,
+                payload,
+            }) if payload.as_ref() == test_text2.as_bytes()
+        )
+    })
     .await;
-    assert!(matches!(got_msg1, ApplicationData::Custom(_)));
+    assert!(matches!(got_msg1, ApplicationData::App(_)));
 }
 
 #[cfg(feature = "dummy")]
@@ -456,12 +466,17 @@ async fn test_processor_direct_message_reaches_connected_peer() {
         .await
         .unwrap();
 
-    let received = wait_for_application_data(
-        &recorder2,
-        |data| matches!(data, ApplicationData::Custom(custom) if custom.0 == b"direct-message"),
-    )
+    let received = wait_for_application_data(&recorder2, |data| {
+        matches!(
+            data,
+            ApplicationData::App(AppMessage {
+                proto: ProtocolId::Raw,
+                payload,
+            }) if payload.as_ref() == b"direct-message"
+        )
+    })
     .await;
-    assert!(matches!(received, ApplicationData::Custom(_)));
+    assert!(matches!(received, ApplicationData::App(_)));
 }
 
 #[tokio::test]
@@ -494,12 +509,17 @@ async fn test_provider_exposes_sent_and_received_peer_measurements() {
         .send_direct_message(ApplicationData::custom(b"measure-provider"), p2.did())
         .await
         .unwrap();
-    let got_msg2 = wait_for_application_data(
-        &recorder2,
-        |msg| matches!(msg, ApplicationData::Custom(custom) if custom.0 == b"measure-provider"),
-    )
+    let got_msg2 = wait_for_application_data(&recorder2, |msg| {
+        matches!(
+            msg,
+            ApplicationData::App(AppMessage {
+                proto: ProtocolId::Raw,
+                payload,
+            }) if payload.as_ref() == b"measure-provider"
+        )
+    })
     .await;
-    assert!(matches!(got_msg2, ApplicationData::Custom(_)));
+    assert!(matches!(got_msg2, ApplicationData::App(_)));
 
     let sent = wait_for_peer_measurement(&p1, p2.did(), |measurement| {
         measurement.credit.bytes_sent_to_peer() > sent_bytes_before
@@ -572,50 +592,126 @@ async fn test_provider_exposes_sent_and_received_peer_measurements() {
 async fn test_processor_e2e_handshake_exchanges_verified_public_keys() {
     let _network_guard = network_test_guard().await;
 
-    let p1 = prepare_processor().await;
-    let p2 = prepare_processor().await;
-
-    let recorder1 = ApplicationRecorder::attach(&p1);
-    let recorder2 = ApplicationRecorder::attach(&p2);
+    let k1 = SecretKey::random();
+    let k2 = SecretKey::random();
+    let p1 = Arc::new(
+        prepare_processor_with_identity_key_network_and_virtual_nodes(k1.clone(), 1, 0).await,
+    );
+    let p2 = Arc::new(
+        prepare_processor_with_identity_key_network_and_virtual_nodes(k2.clone(), 1, 0).await,
+    );
+    let provider1 = Provider::from_processor(Arc::clone(&p1));
+    let provider2 = Provider::from_processor(Arc::clone(&p2));
+    provider1.set_backend().unwrap();
+    provider2.set_backend().unwrap();
 
     connect_processors(&p1, &p2).await;
 
     let did1 = p1.did();
     let did2 = p2.did();
-    let requester_public_key = p1.swarm.delegator_pubkey().unwrap();
-    let responder_public_key = p2.swarm.delegator_pubkey().unwrap();
+    let requester_public_key = p1.delegatee_key().delegatee_public_key();
+    let responder_public_key = p2.delegatee_key().delegatee_public_key();
 
     p1.send_e2e_handshake(did2).await.unwrap();
 
-    let request = wait_for_application_data(&recorder2, |msg| {
-        matches!(msg, ApplicationData::E2eHandshakeRequest(_))
-    })
-    .await;
-    match request {
-        ApplicationData::E2eHandshakeRequest(request) => {
-            assert_eq!(request.requester_public_key, requester_public_key);
-            assert_eq!(
-                p2.verify_e2e_handshake_request(did1, &request).unwrap(),
-                requester_public_key
-            );
+    let request_event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let drained = provider2.take_e2e_events().unwrap();
+            if let Some(ev) = drained
+                .events
+                .into_iter()
+                .find(|ev| ev.kind == "handshakeRequest")
+            {
+                return ev;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        data => panic!("expected E2eHandshakeRequest, got {data:?}"),
-    }
+    })
+    .await
+    .expect("provider2 must record handshakeRequest");
+    assert_eq!(request_event.from, did1.to_string());
+    assert_eq!(
+        request_event.public_key.as_deref(),
+        Some(
+            serde_json::to_value(requester_public_key)
+                .unwrap()
+                .as_str()
+                .unwrap()
+        )
+    );
 
-    let response = wait_for_application_data(&recorder1, |msg| {
-        matches!(msg, ApplicationData::E2eHandshakeResponse(_))
-    })
-    .await;
-    match response {
-        ApplicationData::E2eHandshakeResponse(response) => {
-            assert_eq!(response.responder_public_key, responder_public_key);
-            assert_eq!(
-                p1.verify_e2e_handshake_response(did2, &response).unwrap(),
-                responder_public_key
-            );
+    let response_event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let drained = provider1.take_e2e_events().unwrap();
+            if let Some(ev) = drained
+                .events
+                .into_iter()
+                .find(|ev| ev.kind == "handshakeResponse")
+            {
+                return ev;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        data => panic!("expected E2eHandshakeResponse, got {data:?}"),
-    }
+    })
+    .await
+    .expect("provider1 must receive auto-replied handshakeResponse");
+    assert_eq!(response_event.from, did2.to_string());
+    assert_eq!(
+        response_event.public_key.as_deref(),
+        Some(
+            serde_json::to_value(responder_public_key)
+                .unwrap()
+                .as_str()
+                .unwrap()
+        )
+    );
+
+    // F-04 & F-06 end-to-end witness: rotate p2's session key (so responder_public_key becomes a
+    // retained previous session key) AND rotate p1's session key concurrently with multi-frame
+    // stream emission; every frame still verifies `sender_public_key == origin_delegatee` and
+    // arrives in `take_e2e_events()` with authenticated Base64 `plaintext`.
+    let now_ms = rings_core::utils::get_epoch_ms();
+    p2.renew_delegatee_key(
+        rings_core::delegation::DelegateeKey::new_with_seckey(&k2).unwrap(),
+        now_ms,
+    )
+    .unwrap();
+    let expected_body = b"multi-frame e2e body across sender and receiver session rotation";
+    let (send_res, _) = tokio::join!(
+        p1.send_e2e_message_with_frame_len(did2, responder_public_key, expected_body, 8),
+        async {
+            p1.renew_delegatee_key(
+                rings_core::delegation::DelegateeKey::new_with_seckey(&k1).unwrap(),
+                now_ms,
+            )
+            .unwrap();
+        }
+    );
+    let stream_id = send_res.unwrap().to_string();
+    let mut frames = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            for ev in provider2.take_e2e_events().unwrap().events {
+                if ev.kind == "streamFrame" && ev.stream_id.as_deref() == Some(stream_id.as_str()) {
+                    frames.push(ev);
+                }
+            }
+            if frames.iter().any(|ev| ev.is_final == Some(true))
+                && frames.len() == expected_body.len().div_ceil(8)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("provider2 must decrypt all E2E stream frames across session rotation");
+    frames.sort_by_key(|ev| ev.sequence);
+    let decrypted: Vec<u8> = frames
+        .iter()
+        .flat_map(|ev| base64::decode(ev.plaintext.as_ref().expect("decrypted plaintext")).unwrap())
+        .collect();
+    assert_eq!(decrypted, expected_body);
 }
 
 /// Secret of the sender key on [`e2e_test_frame`]; any fixed key serves, since only sequence
@@ -630,6 +726,7 @@ fn e2e_test_frame(sequence: u64, is_final: bool) -> E2eStreamFrame {
     E2eStreamFrame {
         stream_id: uuid::Uuid::nil(),
         sender_public_key: public_key,
+        recipient_public_key: public_key,
         ephemeral_public_key: public_key,
         sequence,
         is_final,
@@ -739,9 +836,9 @@ async fn test_processor_e2e_message_streams_and_decrypts_with_receiver_identity_
 
     connect_processors(&p1, &p2).await;
 
-    let did1 = p1.did();
     let did2 = p2.did();
-    let responder_public_key = p2.swarm.delegator_pubkey().unwrap();
+    let sender_delegatee_did = p1.delegatee_key().delegation().delegatee_did();
+    let responder_public_key = p2.delegatee_key().delegatee_public_key();
     network_guard.network.pause();
     let stream_id = p1
         .send_e2e_message_with_frame_len(
@@ -783,7 +880,13 @@ async fn test_processor_e2e_message_streams_and_decrypts_with_receiver_identity_
         "newest-first delivery must reorder the stream"
     );
 
-    let mut decryptor = p2.e2e_stream_decryptor(did1, stream_id, identity2).unwrap();
+    // Rotate p2's session key before decrypting: in-flight frames encrypted to the retained
+    // previous session key still decrypt seamlessly (#1153).
+    let rotated = DelegateeKey::new_with_seckey(&identity2).unwrap();
+    p2.renew_delegatee_key(rotated, p2.clock().now_ms())
+        .unwrap();
+
+    let mut decryptor = p2.e2e_stream_decryptor(sender_delegatee_did, stream_id);
     let mut plaintext = Vec::new();
     for frame in &frames {
         plaintext.extend_from_slice(&p2.decrypt_e2e_stream_frame(&mut decryptor, frame).unwrap());
@@ -791,10 +894,14 @@ async fn test_processor_e2e_message_streams_and_decrypts_with_receiver_identity_
     decryptor.finish().unwrap();
     assert_eq!(plaintext, b"homomorphic-ready streaming body");
 
+    let mut mismatched = e2e::E2eStreamDecryptor::new(
+        stream_id,
+        sender_delegatee_did,
+        SecretKey::random(),
+        p2.clock().now_ms(),
+    );
     assert!(matches!(
-        p2.e2e_stream_decryptor(did1, stream_id, SecretKey::random()),
-        Err(Error::CoreError(
-            rings_core::error::Error::E2ePublicKeyDidMismatch { .. }
-        ))
+        p2.decrypt_e2e_stream_frame(&mut mismatched, &frames[0]),
+        Err(Error::E2e(e2e::E2eError::RecipientKeyUnavailable { .. }))
     ));
 }

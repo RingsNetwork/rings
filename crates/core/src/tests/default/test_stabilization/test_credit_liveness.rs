@@ -14,10 +14,10 @@ use tokio::time::timeout;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
+use crate::message::FindSuccessorReport;
+use crate::message::FindSuccessorReportHandler;
 use crate::message::Message;
 use crate::message::PayloadSender;
-use crate::message::ProbeRequest;
-use crate::message::ProvisionalEpoch;
 use crate::message::TRANSACTION_REPLAY_WINDOW;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::transport::ProbeScope;
@@ -34,7 +34,7 @@ use crate::utils::get_epoch_ms_i64;
 /// The control lane, which every probe rides.
 const CONTROL_LANE: ChannelLane = ChannelLane::new(0);
 /// The application data lane.
-const APPLICATION_LANE: ChannelLane = ChannelLane::new(3);
+const APPLICATION_LANE: ChannelLane = ChannelLane::new(2);
 
 /// A peer that stopped granting credit and starved its application lane is still probed on
 /// its period, answers on its control lane's window, and is kept: a data-lane stall is
@@ -103,7 +103,7 @@ async fn test_a_withholding_peers_own_traffic_leaves_its_probe_outstanding() -> 
         .await?;
     timeout(TEST_HANG_GUARD, async {
         while let Some(payload) = node1.listen_once().await {
-            if matches!(payload.transaction.data(), Ok(Message::CustomMessage(_))) {
+            if matches!(payload.transaction.data(), Ok(Message::App(_))) {
                 return;
             }
         }
@@ -235,18 +235,47 @@ async fn test_an_application_send_waits_for_its_first_frame_while_the_peer_withh
 }
 
 /// No idle credit: once a link is quiet, the sending end's outbound worker holds none of the
-/// control lane's credit, so the whole window is free, and a peer that stops granting credit
-/// stops this end's control traffic outright.
+/// control lane's credit, so every credit the peer advertised and has not received
+/// (`peer_unused`, bounded in `(W / 2)..=W` by half-window batching) is free at the sender
+/// (`reserved == 0`), and a peer that stops granting credit stops this end's control traffic
+/// outright.
 #[tokio::test]
 async fn test_a_quiet_link_holds_no_credit_at_its_sender() -> Result<()> {
     let (node1, node2) = connected_nodes().await?;
+    let window = rings_transport::core::credit::LANE_CREDIT_WINDOW;
+    let sender_view = node1
+        .swarm
+        .transport
+        .get_connection(node2.did())
+        .ok_or_else(|| Error::SwarmMissDidInTable(node2.did()))?
+        .send_credit_view(CONTROL_LANE);
+    let receiver_view = node2
+        .swarm
+        .transport
+        .get_connection(node1.did())
+        .ok_or_else(|| Error::SwarmMissDidInTable(node1.did()))?
+        .send_credit_view(CONTROL_LANE);
+    let peer_unused = receiver_view
+        .peer_unused()
+        .ok_or_else(|| Error::InvalidMessage("active control lane".to_string()))?;
+    assert!(
+        (window / 2) < peer_unused && peer_unused <= window,
+        "quiet control lane must advertise within one half-window batch of W: {peer_unused}"
+    );
+    timeout(TEST_HANG_GUARD, async {
+        while sender_view.free() != Some(peer_unused) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| Error::InvalidMessage("sender held idle credit or missed grant".to_string()))?;
     let free = node1
         .swarm
         .transport
         .hold_lane_credit_for_test(node2.did(), CONTROL_LANE)?;
     assert_eq!(
         u64::try_from(free.len()).map_err(|_| Error::InvalidMessage("window".to_string()))?,
-        rings_transport::core::credit::LANE_CREDIT_WINDOW
+        peer_unused
     );
     Ok(())
 }
@@ -298,9 +327,9 @@ async fn test_a_peer_withholding_credit_from_a_relay_never_costs_the_relay_its_o
     Ok(())
 }
 
-/// A probe that did not reach the queue is resent signed anew. Once its peer has admitted more
-/// than a replay window of newer control transactions from this end, the original payload is
-/// rejected as stale, so a resend of it could never be answered; the pass's resend is.
+/// An unsent `LinkControl::Ping` probe remains uncoupled from control transaction replay windows
+/// and is resent by the next liveness pass: even after more than `TRANSACTION_REPLAY_WINDOW` newer
+/// control transactions reach the peer, the resent `Ping` is answered cleanly.
 #[tokio::test]
 async fn test_a_resent_probe_is_answered_after_a_replay_window_of_newer_control() -> Result<()> {
     let (node1, node2) = connected_nodes().await?;
@@ -310,49 +339,40 @@ async fn test_a_resent_probe_is_answered_after_a_replay_window_of_newer_control(
 
     // Issue a probe whose transfer is cut short before the queue: outstanding and unsent.
     let now_ms = get_epoch_ms_i64();
-    let epoch = ProvisionalEpoch::from_unix_seconds(u64::try_from(now_ms).unwrap_or(0) / 1_000);
-    let request = ProbeRequest::random_for_epoch(epoch);
     let attempt = transport
         .active_attempt(peer)?
         .ok_or(Error::SwarmMissDidInTable(peer))?;
     let pass = transport
         .liveness_probe_pass(now_ms, ProbeScope::Every)?
         .ok_or_else(|| Error::InvalidMessage("no other pass runs".to_string()))?;
-    let original = transport
-        .protocol_egress()
-        .originate(Message::ProbeRequest(request), peer, Some(peer))
-        .await?;
-    let issued = transport
-        .issue_liveness_probe(&pass, attempt, original, request, now_ms)?
+    let nonce = rand::RngCore::next_u64(&mut transport.rng().lock_rng());
+    let _issued = transport
+        .issue_liveness_probe(&pass, attempt, nonce, now_ms)?
         .ok_or_else(|| Error::InvalidMessage("the due probe is issued".to_string()))?;
     drop(pass);
 
-    // More than a window of newer transactions of the same control stream reach the peer, each
+    // More than a window of newer transactions of the control stream reach the peer, each
     // admitted before the next is sent, so the lane's credit never runs out.
     for _ in 0..=TRANSACTION_REPLAY_WINDOW {
-        let unrelated = ProbeRequest::random_for_epoch(epoch);
         node1
             .swarm
-            .send_direct_core_message_for_test(Message::ProbeRequest(unrelated), peer)
+            .send_direct_core_message_for_test(
+                Message::FindSuccessorReport(FindSuccessorReport {
+                    did: peer,
+                    handler: FindSuccessorReportHandler::None,
+                }),
+                peer,
+            )
             .await?;
         wait_for_msgs([&node1, &node2]).await;
     }
 
-    // The original payload is stale at the peer now.
-    let stale_before = node2.swarm.transaction_replay_counters().stale;
-    transport.protocol_egress().send_probe(issued).await?;
-    wait_for_msgs([&node1, &node2]).await;
-    assert_eq!(
-        node2.swarm.transaction_replay_counters().stale,
-        stale_before + 1,
-        "the original payload is rejected as stale"
-    );
     assert!(
         !transport.peer_liveness_probe_queued_for_test(peer)?,
         "the probe is still outstanding and unsent"
     );
 
-    // The pass resends it signed anew, and the peer answers it.
+    // The pass resends `LinkControl::Ping(nonce)`, and the peer answers it with `Pong(nonce)`.
     node1
         .swarm
         .stabilizer()

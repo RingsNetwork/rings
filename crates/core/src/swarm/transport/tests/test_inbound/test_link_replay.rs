@@ -15,12 +15,12 @@ use std::sync::Arc;
 use super::super::pending_peer_with_key;
 use super::super::relayed_payload;
 use super::super::PendingPeer;
-use super::local_wire;
 use crate::chunk::Chunk;
 use crate::delegation::DelegateeKey;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::Message;
+use crate::message::ProtocolId;
 use crate::message::ReplayRecord;
 use crate::message::ReplayWindow;
 use crate::storage::KvStorageInterface;
@@ -31,10 +31,12 @@ use crate::swarm::SwarmBuilder;
 use crate::tests::fixed_secret_keys;
 use crate::tests::TEST_NETWORK_ID;
 
-/// Payload prefix of the namespace the test application declares delegated replay for.
-const LINK_PREFIX: &[u8] = b"linked/";
+/// Protocol the test application declares delegated replay for.
+const LINK_NAMESPACE: &str = "linked";
+/// Protocol that keeps durable replay.
+const OTHER_NAMESPACE: &str = "other";
 
-/// A local swarm whose application delegated the replay of [`LINK_PREFIX`], over a durable
+/// A local swarm whose application delegated the replay of [`LINK_NAMESPACE`], over a durable
 /// replay store the test reads.
 struct Harness {
     /// The local swarm.
@@ -58,7 +60,10 @@ impl Harness {
         )
         .replay_storage(Box::new(Arc::clone(&replay)))
         .build();
-        swarm.set_replay_delegation(LINK_PREFIX.to_vec(), ReplayWindow::Link);
+        swarm.set_replay_delegation(
+            ProtocolId::from_namespace(LINK_NAMESPACE)?,
+            ReplayWindow::Link,
+        );
         let transport = Arc::clone(&swarm.transport);
         Ok(Self {
             swarm,
@@ -100,13 +105,18 @@ impl Harness {
 /// A frame of a custom message of `payload` for `local`, whose transaction `origin` signed at
 /// `sequence` and whose hop `carrier` signed.
 fn wire(
+    namespace: &str,
     payload: &[u8],
     origin: &DelegateeKey,
     carrier: &DelegateeKey,
     local: crate::dht::Did,
     sequence: u64,
 ) -> Result<bytes::Bytes> {
-    relayed_payload(Message::custom(payload)?, origin, carrier, local, sequence)?.to_wire()
+    let message = Message::app(
+        ProtocolId::from_namespace(namespace)?,
+        bytes::Bytes::copy_from_slice(payload),
+    );
+    relayed_payload(message, origin, carrier, local, sequence)?.to_wire()
 }
 
 /// Link-local: no durable record is written, and the same transaction delivered again on the
@@ -117,7 +127,8 @@ async fn test_a_link_local_transaction_is_admitted_on_its_link_alone() -> Result
     let harness = Harness::new(&local)?;
     let neighbour = harness.link(&neighbour).await?;
     let frame = wire(
-        b"linked/cell",
+        LINK_NAMESPACE,
+        b"cell",
         &neighbour.session,
         &neighbour.session,
         harness.swarm.did(),
@@ -145,7 +156,8 @@ async fn test_a_new_link_generation_opens_an_empty_window() -> Result<()> {
     let harness = Harness::new(&local)?;
     let first = harness.link(&neighbour).await?;
     let frame = wire(
-        b"linked/cell",
+        LINK_NAMESPACE,
+        b"cell",
         &first.session,
         &first.session,
         harness.swarm.did(),
@@ -170,7 +182,8 @@ async fn test_a_relayed_copy_meets_the_durable_window() -> Result<()> {
     let carrier = harness.link(&carrier).await?;
     let origin = DelegateeKey::new_with_seckey(&origin)?;
     let frame = wire(
-        b"linked/cell",
+        LINK_NAMESPACE,
+        b"cell",
         &origin,
         &carrier.session,
         harness.swarm.did(),
@@ -195,7 +208,8 @@ async fn test_another_namespace_keeps_the_durable_window() -> Result<()> {
     let harness = Harness::new(&local)?;
     let neighbour = harness.link(&neighbour).await?;
     let frame = wire(
-        b"other/message",
+        OTHER_NAMESPACE,
+        b"message",
         &neighbour.session,
         &neighbour.session,
         harness.swarm.did(),
@@ -213,13 +227,15 @@ async fn test_a_reassembled_link_local_transaction_writes_nothing() -> Result<()
     let [local, neighbour] = fixed_secret_keys::<2>()?;
     let harness = Harness::new(&local)?;
     let neighbour = harness.link(&neighbour).await?;
-    let local = harness.swarm.did();
-    let original =
-        neighbour.custom_payload(&harness.transport, &[LINK_PREFIX, &[7; 512]].concat())?;
+    let original = neighbour.app_payload(
+        &harness.transport,
+        ProtocolId::from_namespace(LINK_NAMESPACE)?,
+        &[7; 512],
+    )?;
     let chunks: Vec<Chunk> = Chunk::stream(original.to_wire()?, 64).collect();
     assert!(chunks.len() > 1);
     for chunk in chunks {
-        let frame = local_wire(Message::Chunk(chunk), &neighbour.session, local)?;
+        let frame = chunk.to_wire()?;
         harness.deliver(&neighbour, &frame).await?;
     }
     assert_eq!(harness.records().await?, 0);

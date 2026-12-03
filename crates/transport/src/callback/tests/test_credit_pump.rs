@@ -14,18 +14,20 @@ use super::admit_window;
 use super::callback;
 use super::credit_pump::pump_lane_credits;
 use super::link_send::FrameSink;
-use super::wire;
+use super::wire_custom;
 use crate::connection_ref::ConnectionRef;
 use crate::core::credit::credit_index;
 use crate::core::credit::LaneSignal;
 use crate::core::credit::LANE_CREDIT_WINDOW;
+use crate::core::frame::decode_transport_frame;
+use crate::core::frame::DecodedTransportFrame;
 use crate::core::pool::ChannelLane;
 use crate::core::transport::ConnectionInterface;
 use crate::core::transport::ConnectionStateSnapshot;
 use crate::core::transport::LaneCreditView;
+use crate::core::transport::OutboundWireFrame;
 use crate::core::transport::SendPermit;
 use crate::core::transport::TransportConnectionState;
-use crate::core::transport::TransportMessage;
 use crate::delivery::DeliveryFuture;
 use crate::delivery::SendCreditWait;
 use crate::error::Error;
@@ -46,12 +48,17 @@ struct FlakyCreditConnection {
 impl FrameSink for FlakyCreditConnection {
     async fn send_frame(
         &self,
-        frame: TransportMessage,
+        frame: OutboundWireFrame,
         _: ChannelLane,
         _: SendPermit,
     ) -> Result<DeliveryFuture> {
-        let TransportMessage::Signal(LaneSignal::Credit { limit: credit, .. }) = frame else {
+        let OutboundWireFrame::Signal(wire) = frame else {
             return Err(Error::ChannelOpen("only credit frames are sent".into()));
+        };
+        let Ok(DecodedTransportFrame::Credit(LaneSignal::Credit { limit: credit, .. })) =
+            decode_transport_frame(wire)
+        else {
+            return Err(Error::ChannelOpen("only credit signals are sent".into()));
         };
         let failed = self
             .failures
@@ -131,7 +138,7 @@ impl ConnectionInterface for FlakyCreditConnection {
 async fn test_the_pump_resends_a_credit_whose_send_failed() {
     let callback = callback("peer");
     let lane = ChannelLane::new(2);
-    let custom = wire(&TransportMessage::Custom(Bytes::from_static(b"data")));
+    let custom = wire_custom(Bytes::from_static(b"data"));
     drop(admit_window(&callback, &custom, lane));
     let connection = Arc::new(FlakyCreditConnection {
         failures: AtomicUsize::new(1),

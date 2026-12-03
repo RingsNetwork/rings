@@ -318,11 +318,10 @@ async fn test_counter_exhaustion_fails_closed() -> Result<()> {
     Ok(())
 }
 
-/// The four classes of a class-keyed stream, in lane order.
+/// The three classes of a class-keyed stream, in lane order.
 const CLASSES: [MessageCategory; MessageCategory::COUNT] = [
     MessageCategory::DhtControl,
     MessageCategory::Storage,
-    MessageCategory::E2e,
     MessageCategory::Application,
 ];
 

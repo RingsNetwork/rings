@@ -7,14 +7,12 @@ use crate::dht::TopoInfo;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::effects::CoreEffect;
-use crate::message::types::ConnectNodeReport;
-use crate::message::types::ConnectNodeSend;
+use crate::message::types::ConnectNode;
 use crate::message::types::FindSuccessorReport;
 use crate::message::types::FindSuccessorSend;
 use crate::message::types::Message;
 use crate::message::types::QueryForTopoInfoSend;
 use crate::message::FindSuccessorReportHandler;
-use crate::message::FindSuccessorThen;
 use crate::message::HandleMsg;
 use crate::message::MessageHandler;
 
@@ -82,39 +80,41 @@ impl HandleMsg<QueryForTopoInfoSend> for MessageHandler {
 
 #[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
 #[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
-impl HandleMsg<ConnectNodeSend> for MessageHandler {
-    async fn handle(&self, context: &HandlerContext<'_>, msg: &ConnectNodeSend) -> Result<()> {
+impl HandleMsg<ConnectNode> for MessageHandler {
+    async fn handle(&self, context: &HandlerContext<'_>, msg: &ConnectNode) -> Result<()> {
         let ctx = context.payload();
-        if !self.transport.accepts_connection_offer(msg) {
-            tracing::warn!(
-                local = %self.dht.did,
-                tx_id = %ctx.transaction.tx_id,
-                origin = %ctx.transaction.origin(),
-                relay_destination = %ctx.relay.destination,
-                transaction_destination = %ctx.transaction.destination,
-                mode = ?msg.dht_protocol_mode,
-                "CONNECT_NODE offer rejected by DHT protocol mismatch"
-            );
-            return Ok(());
-        }
+        if msg.step.is_initiator_step() {
+            if !self.transport.accepts_connection_node(msg) {
+                tracing::warn!(
+                    local = %self.dht.did,
+                    tx_id = %ctx.transaction.tx_id,
+                    origin = %ctx.transaction.origin(),
+                    relay_destination = %ctx.relay.destination,
+                    transaction_destination = %ctx.transaction.destination,
+                    mode = ?msg.dht_protocol_mode,
+                    "CONNECT_NODE offer rejected by DHT protocol mismatch"
+                );
+                return Ok(());
+            }
 
-        if ctx.should_forward_from(self.dht.did) {
-            tracing::trace!(
-                local = %self.dht.did,
-                tx_id = %ctx.transaction.tx_id,
-                origin = %ctx.transaction.origin(),
-                next_hop = %ctx.relay.next_hop,
-                relay_destination = %ctx.relay.destination,
-                transaction_destination = %ctx.transaction.destination,
-                handshake_bytes = msg.handshake.len(),
-                "CONNECT_NODE offer forward"
-            );
-            drop_unlinked_return(
-                self.run_effects([CoreEffect::forward_payload(ctx, None)])
-                    .await,
-                "CONNECT_NODE forward",
-            )
-        } else {
+            if ctx.should_forward_from(self.dht.did) {
+                tracing::trace!(
+                    local = %self.dht.did,
+                    tx_id = %ctx.transaction.tx_id,
+                    origin = %ctx.transaction.origin(),
+                    next_hop = %ctx.relay.next_hop,
+                    relay_destination = %ctx.relay.destination,
+                    transaction_destination = %ctx.transaction.destination,
+                    handshake_bytes = msg.handshake.len(),
+                    "CONNECT_NODE offer forward"
+                );
+                return drop_unlinked_return(
+                    self.run_effects([CoreEffect::forward_payload(ctx, None)])
+                        .await,
+                    "CONNECT_NODE forward",
+                );
+            }
+
             let peer = ctx.transaction.origin();
             tracing::trace!(
                 local = %self.dht.did,
@@ -154,16 +154,7 @@ impl HandleMsg<ConnectNodeSend> for MessageHandler {
                     Err(error)
                 }
             }
-        }
-    }
-}
-
-#[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
-impl HandleMsg<ConnectNodeReport> for MessageHandler {
-    async fn handle(&self, context: &HandlerContext<'_>, msg: &ConnectNodeReport) -> Result<()> {
-        let ctx = context.payload();
-        if ctx.should_forward_from(self.dht.did) {
+        } else if ctx.should_forward_from(self.dht.did) {
             tracing::trace!(
                 local = %self.dht.did,
                 tx_id = %ctx.transaction.tx_id,
@@ -229,7 +220,7 @@ impl MessageHandler {
     /// Resolve `msg` against the local Chord topology, consulting passive 1-hop
     /// bridge hints (`TopologyState::bridged`) only for query-level resolution:
     /// - `Connect` and `FixFingerTable` reports require a directly connected
-    ///   topology peer (`head`) so bootstrap `ConnectNodeSend` and finger table
+    ///   topology peer (`head`) so bootstrap `Message::Connect` and finger table
     ///   updates do not target an unreachable bridged peer.
     /// - Application lookups (`FindSuccessorReportHandler::None`) report the
     ///   closest bridged peer in `[msg.did, head)` when `msg` accepts a local
@@ -292,8 +283,7 @@ impl MessageHandler {
         let Some((bridged_peer, _via)) = bridged else {
             return Ok(PeerRingAction::Some(head));
         };
-        let FindSuccessorThen::Report(handler) = &msg.then;
-        match handler {
+        match &msg.then {
             FindSuccessorReportHandler::None => Ok(PeerRingAction::Some(bridged_peer)),
             FindSuccessorReportHandler::Connect { .. }
             | FindSuccessorReportHandler::FixFingerTable { .. } => {
@@ -315,39 +305,34 @@ impl HandleMsg<FindSuccessorSend> for MessageHandler {
         match self.find_successor_for_query(msg)? {
             PeerRingAction::Some(did) => {
                 if msg.accepts_local_successor(self.dht.did) {
-                    match &msg.then {
-                        FindSuccessorThen::Report(handler) => {
-                            let did = match handler {
-                                FindSuccessorReportHandler::Connect { .. } => {
-                                    connect_successor_hint(
-                                        self.dht.as_ref(),
-                                        ctx.transaction.origin(),
-                                        did,
-                                    )?
-                                }
-                                FindSuccessorReportHandler::FixFingerTable { .. }
-                                    if did != self.dht.did
-                                        && self.transport.get_connection(did).is_none() =>
-                                {
-                                    self.dht
-                                        .successors()
-                                        .list()?
-                                        .into_iter()
-                                        .find(|succ| self.transport.get_connection(*succ).is_some())
-                                        .unwrap_or(did)
-                                }
-                                _ => did,
-                            };
-                            self.run_effects([CoreEffect::send_report_message(
-                                ctx,
-                                Message::FindSuccessorReport(FindSuccessorReport {
-                                    did,
-                                    handler: handler.clone(),
-                                }),
-                            )])
-                            .await
+                    let handler = &msg.then;
+                    let did = match handler {
+                        FindSuccessorReportHandler::Connect { .. } => connect_successor_hint(
+                            self.dht.as_ref(),
+                            ctx.transaction.origin(),
+                            did,
+                        )?,
+                        FindSuccessorReportHandler::FixFingerTable { .. }
+                            if did != self.dht.did
+                                && self.transport.get_connection(did).is_none() =>
+                        {
+                            self.dht
+                                .successors()
+                                .list()?
+                                .into_iter()
+                                .find(|succ| self.transport.get_connection(*succ).is_some())
+                                .unwrap_or(did)
                         }
-                    }
+                        _ => did,
+                    };
+                    self.run_effects([CoreEffect::send_report_message(
+                        ctx,
+                        Message::FindSuccessorReport(FindSuccessorReport {
+                            did,
+                            handler: handler.clone(),
+                        }),
+                    )])
+                    .await
                 } else {
                     self.run_effects([CoreEffect::reset_destination(ctx, did)])
                         .await

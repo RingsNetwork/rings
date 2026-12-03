@@ -414,7 +414,7 @@ fn test_expired_single_chunk_is_not_delivered() {
         data: Bytes::from_static(b"x"),
         meta: ChunkMeta {
             id: Uuid::new_v4(),
-            ts_ms: now.saturating_sub(1000),
+            ts_ms: u64::try_from(now.saturating_sub(1000)).unwrap(),
             ttl_ms: 100, // expired 900ms ago
         },
     };
@@ -492,7 +492,10 @@ fn test_the_first_chunk_charge_is_held_and_handed_on_with_its_message() {
     let expiring = chunks_of(&"helloworld".repeat(8).into(), 32);
     r.handle_charged_at(expiring[0].clone(), charge(), (now, |_| 0), true, None);
     assert_eq!(dropped(), 3);
-    assert_eq!(r.remove_expired_at(expiring[0].meta.ts_ms + ttl_ms), 1);
+    assert_eq!(
+        r.remove_expired_at(u128::from(expiring[0].meta.ts_ms) + ttl_ms),
+        1
+    );
     assert_eq!(dropped(), 4, "an expired message drops its charge");
 }
 
@@ -512,13 +515,14 @@ fn test_the_message_bound_is_judged_at_the_first_chunk() {
     // The largest honest message, `max_message_bytes`, needs `⌈max / d₀⌉` chunks.
     let honest = limits.max_message_bytes.div_ceil(d0);
     assert!((honest - 1) * d0 < limits.max_message_bytes);
+    let honest_u32 = u32::try_from(honest).expect("honest chunk count fits u32");
     let mut r = MessageReassembler::with_limits(limits);
     assert!(matches!(
-        r.handle_retained_outcome_at(first(honest), now),
+        r.handle_retained_outcome_at(first(honest_u32), now),
         ReassemblyOutcome::Incomplete
     ));
     assert!(matches!(
-        r.handle_retained_outcome_at(first(honest + 1), now),
+        r.handle_retained_outcome_at(first(honest_u32 + 1), now),
         ReassemblyOutcome::Rejected(ReassemblyRejection::Invalid)
     ));
     assert_eq!(r.pending_count(), 1);
@@ -532,7 +536,7 @@ fn test_future_timestamp_is_dropped() {
         data: Bytes::from_static(b"x"),
         meta: ChunkMeta {
             id: Uuid::new_v4(),
-            ts_ms: get_epoch_ms() + 10 * TS_OFFSET_TOLERANCE_MS,
+            ts_ms: u64::try_from(get_epoch_ms() + 10 * TS_OFFSET_TOLERANCE_MS).unwrap(),
             ttl_ms: DEFAULT_TTL_MS,
         },
     });
@@ -548,7 +552,7 @@ fn test_a_chunk_that_changes_lanes_is_refused_and_the_message_keeps_its_carrier(
 
     let mut reassembler = MessageReassembler::new();
     let now = get_epoch_ms();
-    let (data, other) = (ChannelLane::new(3), ChannelLane::PRIORITY);
+    let (data, other) = (ChannelLane::new(2), ChannelLane::PRIORITY);
     let meta = ChunkMeta::default();
     let chunk = |position, bytes: &'static [u8]| Chunk {
         chunk: [position, 2],

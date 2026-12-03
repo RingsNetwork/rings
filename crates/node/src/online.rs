@@ -90,12 +90,12 @@ pub struct OnlineNodeDescriptorBody {
     /// Optional endpoint hint, controlled by node policy/configuration.
     pub endpoint_hint: Option<String>,
     /// Process start timestamp in milliseconds since Unix epoch.
-    pub started_at_ms: u128,
+    pub started_at_ms: u64,
     /// Freshness window `T` in milliseconds: a reader holds the descriptor live only while it
     /// heard it within `T` (see the lease law of `descriptor`).
     pub fresh_for_ms: u64,
     /// Lease end `ℓ` in milliseconds since Unix epoch.
-    pub expires_at_ms: u128,
+    pub expires_at_ms: u64,
     /// Node software version.
     pub version: String,
 }
@@ -190,11 +190,11 @@ struct OnlineNodeDescriptorBodyRef<'a> {
     /// Optional endpoint hint.
     endpoint_hint: &'a Option<String>,
     /// Process start timestamp in milliseconds since Unix epoch.
-    started_at_ms: u128,
+    started_at_ms: u64,
     /// Freshness window in milliseconds.
     fresh_for_ms: u64,
     /// Lease expiry timestamp in milliseconds since Unix epoch.
-    expires_at_ms: u128,
+    expires_at_ms: u64,
     /// Node software version string.
     version: &'a str,
 }
@@ -228,7 +228,7 @@ pub struct OnlineNodeDescriptor {
     /// Optional endpoint hint, controlled by node policy/configuration.
     pub endpoint_hint: Option<String>,
     /// Process start timestamp in milliseconds since Unix epoch.
-    pub started_at_ms: u128,
+    pub started_at_ms: u64,
     /// When the reader last heard this descriptor, in milliseconds since Unix epoch: the dot of
     /// its element in the fetched registry carrier. Not signed and not encoded (see the lease
     /// law of `descriptor`); `0` until heard.
@@ -237,7 +237,7 @@ pub struct OnlineNodeDescriptor {
     /// Freshness window `T` in milliseconds.
     pub fresh_for_ms: u64,
     /// Lease end `ℓ` in milliseconds since Unix epoch.
-    pub expires_at_ms: u128,
+    pub expires_at_ms: u64,
     /// Node software version.
     pub version: String,
     /// Signature covering every descriptor field above except `heartbeat_at_ms`.
@@ -371,7 +371,7 @@ impl SignedDescriptor for OnlineNodeDescriptor {
         self.heartbeat_at_ms
     }
 
-    fn descriptor_expires_at_ms(&self) -> u128 {
+    fn descriptor_expires_at_ms(&self) -> u64 {
         self.expires_at_ms
     }
 
@@ -445,7 +445,7 @@ mod tests {
                 endpoint_hint: None,
                 started_at_ms: 10,
                 fresh_for_ms,
-                expires_at_ms,
+                expires_at_ms: u64::try_from(expires_at_ms).unwrap_or(u64::MAX),
                 version: version.to_string(),
             },
             MessageSigner::new(delegatee_key, TEST_NETWORK_ID),

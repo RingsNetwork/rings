@@ -468,13 +468,74 @@ impl Config {
             .ok_or_else(|| Error::PathUtf8Error(path.display().to_string()))
     }
 
-    /// Normalize relative file paths in this configuration (such as `delegator_key`) against the
-    /// parent directory of `config_path`.
+    /// Express a CLI-supplied `key_path` (`--delegatee-key`) for persistence inside a config file
+    /// at `config_path`: preserves `~`-prefixed and absolute paths verbatim, canonicalizes existing
+    /// parent directories before stripping `config_path`'s parent (preserving symlink + `..` OS
+    /// resolution), and falls back to `cwd.join(expanded_key)` without lexical `..` collapsing.
+    pub fn key_path_for_config<K, C>(key_path: K, config_path: C) -> Result<String>
+    where
+        K: AsRef<std::path::Path>,
+        C: AsRef<std::path::Path>,
+    {
+        let raw_key = key_path.as_ref();
+        if let Some(raw_str) = raw_key.to_str() {
+            if raw_str == "~" || raw_str.starts_with("~/") || raw_str.starts_with("~\\") {
+                return Ok(raw_str.to_owned());
+            }
+        }
+        let expanded_key = expand_home(raw_key)?;
+        if expanded_key.is_absolute() {
+            return Ok(expanded_key.to_string_lossy().into_owned());
+        }
+        let cwd = std::env::current_dir().map_err(|e| Error::OpenFileError(e.to_string()))?;
+        let raw_abs_key = cwd.join(&expanded_key);
+        let canonicalize_parent_preserving_leaf =
+            |target: &std::path::Path| -> Option<std::path::PathBuf> {
+                match target.components().next_back()? {
+                    std::path::Component::Normal(name) => {
+                        let parent = target.parent()?;
+                        let dir = if parent.as_os_str().is_empty() {
+                            std::path::Path::new(".")
+                        } else {
+                            parent
+                        };
+                        Some(fs::canonicalize(dir).ok()?.join(name))
+                    }
+                    _ => fs::canonicalize(target).ok(),
+                }
+            };
+        let expanded_cfg = expand_home(config_path.as_ref())?;
+        let raw_abs_cfg = if expanded_cfg.is_absolute() {
+            expanded_cfg
+        } else {
+            cwd.join(&expanded_cfg)
+        };
+        let canon_cfg_dir = match raw_abs_cfg.components().next_back() {
+            Some(std::path::Component::Normal(_)) => {
+                raw_abs_cfg.parent().and_then(|p| fs::canonicalize(p).ok())
+            }
+            _ => None,
+        };
+        if let Some(real_key) = canonicalize_parent_preserving_leaf(&raw_abs_key) {
+            if let Some(ref cfg_dir) = canon_cfg_dir {
+                if let Ok(rel) = real_key.strip_prefix(cfg_dir) {
+                    if !rel.as_os_str().is_empty() {
+                        return Ok(rel.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            return Ok(real_key.to_string_lossy().into_owned());
+        }
+        Ok(raw_abs_key.to_string_lossy().into_owned())
+    }
+
+    /// Normalize relative file paths in this configuration (`delegatee_key` and `delegator_key`)
+    /// against the parent directory of `config_path`.
     pub fn resolve_paths_relative_to<P>(&mut self, config_path: P) -> Result<()>
     where P: AsRef<std::path::Path> {
         let path = expand_home(config_path)?;
-        if let Some(delegator_key) = self.delegator_key.as_deref() {
-            let expanded = expand_home(delegator_key)?;
+        let resolve_against_config = |raw: &str| -> Result<String> {
+            let expanded = expand_home(raw)?;
             let resolved = if expanded.is_relative() {
                 match path.parent() {
                     Some(parent) if !parent.as_os_str().is_empty() => parent.join(expanded),
@@ -483,7 +544,13 @@ impl Config {
             } else {
                 expanded
             };
-            self.delegator_key = Some(resolved.to_string_lossy().into_owned());
+            Ok(resolved.to_string_lossy().into_owned())
+        };
+        if !self.delegatee_key.is_empty() {
+            self.delegatee_key = resolve_against_config(&self.delegatee_key)?;
+        }
+        if let Some(delegator_key) = self.delegator_key.as_deref() {
+            self.delegator_key = Some(resolve_against_config(delegator_key)?);
         }
         Ok(())
     }

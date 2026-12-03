@@ -56,10 +56,10 @@ pub use self::frame::WIRE_VERSION;
 pub(crate) use self::wire::DelegationRef;
 pub(crate) use self::wire::LinkControl;
 pub(crate) use self::wire::LinkFrame;
-pub(crate) use self::wire::PerSlot;
-pub(crate) use self::wire::SlotEncoding;
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-pub(crate) use self::wire::WireHopVerification;
+pub(crate) use self::wire::PacketRoute;
+pub(crate) use self::wire::PacketSlots;
+pub(crate) use self::wire::SlotEncoding;
 pub(crate) use self::wire::WirePayload;
 pub(crate) use self::wire::MAX_COMPRESSED_FRAME_WIRE_BYTES;
 #[cfg(test)]
@@ -156,8 +156,9 @@ pub struct Transaction {
     /// notifies it; `None` otherwise. Signed with the rest of the transaction, so only the
     /// origin chooses it.
     pub reply_via: Option<Did>,
-    /// data
-    pub data: Vec<u8>,
+    /// Serialized message body (`rings_codec::serialize` bytes, $O(1)$ refcount-cloned across
+    /// relay hops).
+    pub data: Bytes,
     /// This field holds a signature from a node,
     /// which is used to prove that the transaction was created by that node.
     pub verification: MessageVerification,
@@ -183,9 +184,10 @@ pub struct MessagePayload {
     pub transaction: Transaction,
     /// The relay carrier: the next hop, the destination, and the forwards left.
     pub relay: MessageRelay,
-    /// This field holds a signature from a node,
-    /// which is used to prove that payload was created by that node.
-    pub verification: MessageVerification,
+    /// Optional forwarding-hop proof (`None` when emitted by the transaction origin;
+    /// `Some` when re-signed by a distinct intermediate forwarding relay under
+    /// `PAYLOAD_DOMAIN_TAG`, #1369).
+    pub forwarder: Option<MessageVerification>,
 }
 
 impl fmt::Debug for MessagePayload {
@@ -237,7 +239,28 @@ impl Transaction {
     where
         T: Serialize,
     {
-        let data = rings_codec::serialize(&data).map_err(Error::CodecSerialize)?;
+        let bytes = Bytes::from(rings_codec::serialize(&data).map_err(Error::CodecSerialize)?);
+        Self::from_serialized_at(
+            destination,
+            tx_id,
+            sequence,
+            reply_via,
+            bytes,
+            signer,
+            ts_ms,
+        )
+    }
+
+    /// Sign pre-serialized `data` bytes with `signer` stamped at `ts_ms`.
+    fn from_serialized_at(
+        destination: Did,
+        tx_id: uuid::Uuid,
+        sequence: u64,
+        reply_via: Option<Did>,
+        data: Bytes,
+        signer: MessageSigner<impl Borrow<DelegateeKey>>,
+        ts_ms: u128,
+    ) -> Result<Self> {
         let msg_hash = hash_transaction(
             signer.delegator_did(),
             destination,
@@ -311,25 +334,25 @@ impl Transaction {
 impl MessagePayload {
     /// Create new `MessagePayload`.
     /// Need [Transaction], [MessageSigner] and [MessageRelay].
+    ///
+    /// When `signer`'s delegation equals the origin `transaction.verification.delegation` (every
+    /// locally originated 1-hop or Hop 0 send), no second signature is computed (`forwarder` is
+    /// `None`); only intermediate forwarding hops (`signer != origin`) sign `PAYLOAD_DOMAIN_TAG`.
     pub fn new(
         transaction: Transaction,
         signer: MessageSigner<impl Borrow<DelegateeKey>>,
         relay: MessageRelay,
     ) -> Result<Self> {
-        let signed_hash = transaction.signed_hash();
-        let verification = if signer.delegation() == transaction.verification.delegation {
-            signer.sign_at(
-                PAYLOAD_DOMAIN_TAG,
-                &signed_hash,
-                transaction.verification.ts_ms,
-            )?
+        let forwarder = if signer.delegation() == transaction.verification.delegation {
+            None
         } else {
-            signer.sign(PAYLOAD_DOMAIN_TAG, &signed_hash)?
+            let signed_hash = transaction.signed_hash();
+            Some(signer.sign(PAYLOAD_DOMAIN_TAG, &signed_hash)?)
         };
         Ok(Self {
             transaction,
             relay,
-            verification,
+            forwarder,
         })
     }
 
@@ -356,7 +379,11 @@ impl MessagePayload {
             signer.by_ref(),
         )?;
         let relay = MessageRelay::new(hop, transaction.destination, HopBudget::MAX);
-        Self::new(transaction, signer, relay)
+        Ok(Self {
+            transaction,
+            relay,
+            forwarder: None,
+        })
     }
 
     #[cfg(test)]
@@ -371,31 +398,58 @@ impl MessagePayload {
     {
         // Tests also sign data that is not a `Message`; it implies no class, and its sequence
         // comes from the Application stream.
-        let class = rings_codec::serialize(&data)
-            .ok()
-            .and_then(|bytes| MessageKind::from_wire(&bytes).ok())
-            .map_or(MessageCategory::Application, MessageKind::class);
+        let bytes = Bytes::from(rings_codec::serialize(&data).map_err(Error::CodecSerialize)?);
+        let class =
+            MessageKind::from_wire(&bytes).map_or(MessageCategory::Application, MessageKind::class);
         let sequence = next_test_transaction_sequence(StreamKey::new(
             signer.network_id(),
             signer.delegator_did(),
             destination,
             class,
         ))?;
-        Self::new_send_with_sequence(
-            data,
-            signer,
-            NextHop::toward(next_hop),
+        let tx_id = crate::utils::new_uuid();
+        let transaction = Transaction::from_serialized_at(
             destination,
+            tx_id,
             sequence,
             None,
-        )
+            bytes,
+            signer.by_ref(),
+            crate::utils::get_epoch_ms(),
+        )?;
+        let relay = MessageRelay::new(
+            NextHop::toward(next_hop),
+            transaction.destination,
+            HopBudget::MAX,
+        );
+        Ok(Self {
+            transaction,
+            relay,
+            forwarder: None,
+        })
     }
 
-    /// The sessions in the two slots of this payload: the origin's and the current hop's.
-    pub(crate) const fn delegations(&self) -> PerSlot<&Delegation> {
-        PerSlot {
-            origin: &self.transaction.verification.delegation,
-            hop: &self.verification.delegation,
+    /// The active delegation slot(s) of this payload: `OriginOnly` when `forwarder` is `None`, or
+    /// `Forwarded { origin, hop }` when re-signed by an intermediate relay.
+    pub(crate) const fn delegations(&self) -> PacketSlots<&Delegation> {
+        let origin = &self.transaction.verification.delegation;
+        match &self.forwarder {
+            None => PacketSlots::OriginOnly(origin),
+            Some(forwarder) => PacketSlots::Forwarded {
+                origin,
+                hop: &forwarder.delegation,
+            },
+        }
+    }
+
+    /// Full [`DelegatorAuthorization::Verify`] across every active slot of this payload.
+    pub(crate) const fn full_verification_slots(&self) -> PacketSlots<DelegatorAuthorization> {
+        match &self.forwarder {
+            None => PacketSlots::OriginOnly(DelegatorAuthorization::Verify),
+            Some(_) => PacketSlots::Forwarded {
+                origin: DelegatorAuthorization::Verify,
+                hop: DelegatorAuthorization::Verify,
+            },
         }
     }
 
@@ -424,6 +478,7 @@ impl MessagePayload {
                 Ok((frame.into_self_contained()?, uncompressed_len))
             }
             (LinkFrame::Control(_), _) => Err(Error::LinkControlOutsideLink),
+            (LinkFrame::Fragment(_), _) => Err(Error::InvalidChunkMessage),
         }
     }
 
@@ -470,12 +525,12 @@ impl MessagePayload {
         self.verify_transaction_and_payload_at(network_id, get_epoch_ms())
     }
 
-    /// Verify both the immutable origin transaction and the current payload carrier at `now_ms`.
+    /// Verify both the immutable origin transaction and any forwarding carrier at `now_ms`.
     pub(crate) fn verify_transaction_and_payload_at(&self, network_id: u32, now_ms: u128) -> bool {
         self.verify_transaction_and_payload_under_at(
             network_id,
             now_ms,
-            PerSlot::full_verification(),
+            self.full_verification_slots(),
         )
     }
 
@@ -485,50 +540,86 @@ impl MessagePayload {
         self.transaction.origin()
     }
 
+    /// The proof authenticating the current hop (`forwarder` when relayed, or
+    /// `transaction.verification` when emitted directly by the origin).
+    pub fn hop_verification(&self) -> &MessageVerification {
+        self.forwarder
+            .as_ref()
+            .unwrap_or(&self.transaction.verification)
+    }
+
     /// The peer that signed the carrier envelope for the current hop (not necessarily the
     /// transaction's [`Self::origin`]).
     pub fn last_hop_signer(&self) -> Did {
-        self.verification.delegation.delegator_did()
+        self.hop_verification().delegation.delegator_did()
     }
 
-    /// Verify the current hop's carrier signature under `PAYLOAD_DOMAIN_TAG` at `at_ms`.
+    /// Verify the current hop's proof (`PAYLOAD_DOMAIN_TAG` when `forwarder` is present, or the
+    /// origin's `TRANSACTION_DOMAIN_TAG` proof when `forwarder` is `None`) at `at_ms`.
     pub fn verify_hop_at(&self, network_id: u32, at_ms: u128) -> bool {
         self.verify_hop_under_at(network_id, at_ms, DelegatorAuthorization::Verify)
     }
 
-    /// Verify the current hop's carrier signature under `PAYLOAD_DOMAIN_TAG` as of now.
+    /// Verify the current hop's proof as of now.
     #[cfg(test)]
     pub(crate) fn verify_hop(&self, network_id: u32) -> bool {
         self.verify_hop_at(network_id, get_epoch_ms())
     }
 
-    /// Verify the current hop's carrier signature under `PAYLOAD_DOMAIN_TAG` at `at_ms` using `authorization`.
+    /// Verify the current hop's proof at `at_ms` using `authorization`.
     pub(crate) fn verify_hop_under_at(
         &self,
         network_id: u32,
         at_ms: u128,
         authorization: DelegatorAuthorization,
     ) -> bool {
-        self.verification.verify_live_under(
-            SigningDomain::new(PAYLOAD_DOMAIN_TAG, network_id),
-            &self.transaction.signed_hash(),
-            at_ms,
-            authorization,
-        )
+        match &self.forwarder {
+            None => verify_message_under(&self.transaction, network_id, at_ms, authorization),
+            Some(forwarder) => {
+                forwarder.delegation != self.transaction.verification.delegation
+                    && forwarder.verify_live_under(
+                        SigningDomain::new(PAYLOAD_DOMAIN_TAG, network_id),
+                        &self.transaction.signed_hash(),
+                        at_ms,
+                        authorization,
+                    )
+            }
+        }
     }
 
-    /// [`Self::verify_transaction_and_payload_at`] with each slot's delegator authorization treated
-    /// as `authorization` says: the origin slot's for the transaction, the hop slot's for the
-    /// carrier.
+    /// [`Self::verify_transaction_and_payload_at`] with each active slot's delegator authorization
+    /// treated as `authorization` says: when `forwarder` is `None`, only the origin transaction
+    /// signature is verified; when `forwarder` is `Some`, both the origin transaction and the
+    /// distinct forwarding hop signature are verified.
     pub(crate) fn verify_transaction_and_payload_under_at(
         &self,
         network_id: u32,
         now_ms: u128,
-        authorization: PerSlot<DelegatorAuthorization>,
+        authorization: PacketSlots<DelegatorAuthorization>,
     ) -> bool {
-        verify_message_under(&self.transaction, network_id, now_ms, authorization.origin)
-            && self.verify_hop_under_at(network_id, now_ms, authorization.hop)
-            && self.relay_destination_matches_transaction()
+        let proofs_valid = match (&self.forwarder, authorization) {
+            (None, PacketSlots::OriginOnly(origin_auth)) => {
+                verify_message_under(&self.transaction, network_id, now_ms, origin_auth)
+            }
+            (
+                Some(forwarder),
+                PacketSlots::Forwarded {
+                    origin: origin_auth,
+                    hop: hop_auth,
+                },
+            ) => {
+                forwarder.delegation != self.transaction.verification.delegation
+                    && verify_message_under(&self.transaction, network_id, now_ms, origin_auth)
+                    && forwarder.verify_live_under(
+                        SigningDomain::new(PAYLOAD_DOMAIN_TAG, network_id),
+                        &self.transaction.signed_hash(),
+                        now_ms,
+                        hop_auth,
+                    )
+            }
+            (None, PacketSlots::Forwarded { .. }) | (Some(_), PacketSlots::OriginOnly(_)) => false,
+        };
+        proofs_valid && self.relay_destination_matches_transaction()
     }
 }
 

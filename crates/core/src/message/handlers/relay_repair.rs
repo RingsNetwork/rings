@@ -1,112 +1,153 @@
-//! Chain repair of relay carriers (#777, `Law (Chain repair)`, `Law (Event-driven repair)`;
-//! durable-records, Section X): each repair pass, periodic or brought forward by the loss of a
-//! chain neighbour, offers one digest set to each chain neighbour; a neighbour asks for the
-//! carriers it lacks or holds otherwise, and they are copied to it as additive repair.
+//! Unified Rateless IBLT (`RIBLT`) anti-entropy message handlers (#777, #1381).
+//!
+//! Dispatches round-0 [`EntryReconcileSketch`] offers, ingests multi-round symbol windows or
+//! cursor-paged fallback slices, and answers [`EntryReconcileRequest`]s with additive entry
+//! copies plus optional continuation sketches across [`ReconcileScope::RelayChain`] and
+//! [`ReconcileScope::AffineStorage`].
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-
 use super::storage::run_storage_repair_transport_effects;
-use crate::dht::entry::PlacedEntry;
+use crate::algebra::ReconcileItem;
+use crate::dht::build_initial_reconcile_sketch;
+use crate::dht::Did;
 use crate::dht::PeerRingAction;
+use crate::dht::StorageRepairOutcome;
 use crate::dht::StorageSyncDestination;
 use crate::error::Result;
 use crate::message::effects::CoreEffect;
 use crate::message::handlers::HandlerContext;
+use crate::message::types::EntryReconcileRequest;
+use crate::message::types::EntryReconcileSketch;
+use crate::message::types::EntrySync;
+use crate::message::types::EntrySyncReport;
 use crate::message::types::Message;
-use crate::message::types::RelayCarrierDigests;
-use crate::message::types::RelayCarriersWanted;
-use crate::message::HandleMsg;
+use crate::message::types::ReconcileScope;
 use crate::message::MessageHandler;
 use crate::message::PayloadSender;
 use crate::swarm::transport::SwarmTransport;
 
-/// Send this pass's repair offers: one digest set to each chain neighbour (`Law (Chain
-/// repair)`), best effort, as the next pass offers again.
-pub(crate) async fn offer_relay_repair(transport: &Arc<SwarmTransport>) -> Result<()> {
-    for (neighbour, carriers) in transport
-        .dht
-        .relay_repair_offers(transport.now_ms())
-        .await?
-    {
-        let offer = Message::RelayCarrierDigests(RelayCarrierDigests { carriers });
-        if let Err(error) = transport
-            .protocol_egress()
-            .send_message(offer, neighbour)
-            .await
-        {
+/// Send round-0 [`EntryReconcileSketch`] offers to each target peer in `offers`, returning
+/// [`StorageRepairOutcome::Deferred`] if any send could not be queued immediately.
+pub(crate) async fn send_reconcile_sketches(
+    transport: &Arc<SwarmTransport>,
+    scope: ReconcileScope,
+    offers: BTreeMap<Did, Vec<ReconcileItem>>,
+) -> Result<StorageRepairOutcome> {
+    let mut outcome = StorageRepairOutcome::Complete;
+    for (peer, items) in offers {
+        let Some(sketch) = build_initial_reconcile_sketch(scope, items) else {
+            continue;
+        };
+        let msg = Message::EntrySync(EntrySync::ReconcileSketch(sketch));
+        let send_res = if transport.get_connection(peer).is_some() {
+            transport
+                .protocol_egress()
+                .send_direct_message(msg, peer)
+                .await
+        } else {
+            transport.protocol_egress().send_message(msg, peer).await
+        };
+        if let Err(error) = send_res {
+            outcome = StorageRepairOutcome::Deferred;
             tracing::debug!(
                 local = %transport.dht.did,
-                %neighbour,
+                %peer,
+                ?scope,
                 ?error,
-                "relay repair offer not queued; offered again next pass"
+                "RIBLT reconcile sketch not queued; retried on next repair pass"
             );
         }
     }
+    Ok(outcome)
+}
+
+/// Send this pass's relay-chain repair offers: one round-0 RIBLT sketch to each chain neighbour
+/// (`Law (Chain repair)`, #777, #1381), best effort.
+pub(crate) async fn offer_relay_repair(transport: &Arc<SwarmTransport>) -> Result<()> {
+    let offers = transport
+        .dht
+        .relay_repair_offers(transport.now_ms())
+        .await?;
+    let _ = send_reconcile_sketches(transport, ReconcileScope::RelayChain, offers).await?;
     Ok(())
 }
 
-#[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
-impl HandleMsg<RelayCarrierDigests> for MessageHandler {
-    /// Ask the authenticated origin, a chain neighbour, for the offered carriers this node lacks
-    /// or holds otherwise, of the keys whose chain makes the origin its neighbour.
-    async fn handle(&self, context: &HandlerContext<'_>, msg: &RelayCarrierDigests) -> Result<()> {
-        let ctx = context.payload();
-        if ctx.should_forward_from(self.dht.did) {
-            return self
-                .run_effects([CoreEffect::forward_payload(ctx, None)])
-                .await;
-        }
-        let keys = self
-            .dht
-            .wanted_relay_carriers(ctx.transaction.origin(), &msg.carriers, context.now_ms())
-            .await?;
-        if keys.is_empty() {
-            return Ok(());
-        }
-        self.run_effects([CoreEffect::send_report_message(
-            ctx,
-            Message::RelayCarriersWanted(RelayCarriersWanted { keys }),
-        )])
-        .await
-    }
+/// Ingest an inbound [`EntryReconcileSketch`] from the authenticated origin and emit an
+/// [`EntryReconcileRequest`] when missing/divergent keys or further symbols are needed.
+pub(super) async fn handle_reconcile_sketch(
+    handler: &MessageHandler,
+    context: &HandlerContext<'_>,
+    sketch: &EntryReconcileSketch,
+) -> Result<()> {
+    let ctx = context.payload();
+    let origin = ctx.transaction.origin();
+    let peer_connected =
+        ctx.forwarder.is_none() && handler.transport.get_connection(origin).is_some();
+    let Some(request) = handler
+        .dht
+        .ingest_reconcile_sketch_with_connection(
+            origin,
+            sketch,
+            handler.transport.storage_redundancy(),
+            peer_connected,
+            context.now_ms(),
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request));
+    let effect = if peer_connected {
+        CoreEffect::send_direct_message(reply, origin)
+    } else {
+        CoreEffect::send_report_message(ctx, reply)
+    };
+    handler.run_effects([effect]).await
 }
 
-#[cfg_attr(all(feature = "wasm", target_family = "wasm"), async_trait(?Send))]
-#[cfg_attr(not(all(feature = "wasm", target_family = "wasm")), async_trait)]
-impl HandleMsg<RelayCarriersWanted> for MessageHandler {
-    /// Copy to the authenticated origin, a chain neighbour, the carriers it asked for after this
-    /// node's offer, as additive repair: the origin admits each as a copy from its neighbour, and
-    /// no copy removes anything here.
-    async fn handle(&self, context: &HandlerContext<'_>, msg: &RelayCarriersWanted) -> Result<()> {
-        let ctx = context.payload();
-        if ctx.should_forward_from(self.dht.did) {
-            return self
-                .run_effects([CoreEffect::forward_payload(ctx, None)])
-                .await;
-        }
-        let requester = ctx.transaction.origin();
-        let carriers = self
-            .dht
-            .relay_carriers_wanted_by(requester, &msg.keys, context.now_ms())
-            .await?;
-        if carriers.is_empty() {
-            return Ok(());
-        }
+/// Answer an inbound [`EntryReconcileRequest`] from the authenticated origin by copying any
+/// requested entries as additive repair and sending the next sketch window if requested.
+pub(super) async fn handle_reconcile_request(
+    handler: &MessageHandler,
+    context: &HandlerContext<'_>,
+    request: &EntryReconcileRequest,
+) -> Result<()> {
+    let ctx = context.payload();
+    let requester = ctx.transaction.origin();
+    let peer_connected =
+        ctx.forwarder.is_none() && handler.transport.get_connection(requester).is_some();
+    let (copies, next_sketch) = handler
+        .dht
+        .answer_reconcile_request_with_connection(
+            requester,
+            request,
+            handler.transport.storage_redundancy(),
+            peer_connected,
+            context.now_ms(),
+        )
+        .await?;
+    if !copies.is_empty() {
         let copy = PeerRingAction::sync_entries_for_repair(
             StorageSyncDestination::PhysicalOwner(requester),
-            carriers
-                .into_iter()
-                .map(|(key, carrier)| PlacedEntry::new(key, carrier))
-                .collect(),
+            copies,
         );
         run_storage_repair_transport_effects(
-            &self.transport,
-            &self.transport.protocol_egress(),
+            &handler.transport,
+            &handler.transport.protocol_egress(),
             copy,
         )
-        .await
+        .await?;
     }
+    if let Some(sketch) = next_sketch {
+        let msg = Message::EntrySync(EntrySync::ReconcileSketch(sketch));
+        let effect = if peer_connected {
+            CoreEffect::send_direct_message(msg, requester)
+        } else {
+            CoreEffect::send_report_message(ctx, msg)
+        };
+        handler.run_effects([effect]).await?;
+    }
+    Ok(())
 }

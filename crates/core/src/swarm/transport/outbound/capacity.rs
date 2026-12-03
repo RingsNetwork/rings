@@ -39,7 +39,6 @@ const OUTBOUND_TRANSFER_RESERVATIONS: [usize; TransferClass::COUNT] = [
     OUTBOUND_CONTROL_RESERVED_TRANSFERS,
     OUTBOUND_DATA_RESERVED_TRANSFERS,
     OUTBOUND_DATA_RESERVED_TRANSFERS,
-    OUTBOUND_DATA_RESERVED_TRANSFERS,
 ];
 #[cfg(test)]
 pub(crate) const OUTBOUND_DATA_TRANSFER_CAPACITY: usize = limit(
@@ -64,7 +63,6 @@ const OUTBOUND_PEER_BYTE_RESERVATIONS: [usize; TransferClass::COUNT] = [
     retained_wire_bytes(OUTBOUND_PEER_CONTROL_RESERVED_BYTES),
     OUTBOUND_PEER_DATA_RESERVED_BYTES,
     OUTBOUND_PEER_DATA_RESERVED_BYTES,
-    OUTBOUND_PEER_DATA_RESERVED_BYTES,
 ];
 
 /// Native-wide retained outbound bytes across all peers.
@@ -82,7 +80,6 @@ const OUTBOUND_PENDING_TRANSFER_CAPACITY: usize = OUTBOUND_TRANSFER_QUEUE_CAPACI
 /// Global byte reservations indexed by transfer class.
 const OUTBOUND_GLOBAL_BYTE_RESERVATIONS: [usize; TransferClass::COUNT] = [
     OUTBOUND_GLOBAL_CONTROL_RESERVED_BYTES,
-    OUTBOUND_GLOBAL_DATA_RESERVED_BYTES,
     OUTBOUND_GLOBAL_DATA_RESERVED_BYTES,
     OUTBOUND_GLOBAL_DATA_RESERVED_BYTES,
 ];
@@ -790,7 +787,6 @@ const _: () = {
     let maximum_payload_reservation = retained_wire_bytes(crate::consts::TRANSPORT_MAX_SIZE);
     assert_production_capacity(TransferClass::DhtControl, maximum_payload_reservation);
     assert_production_capacity(TransferClass::Storage, maximum_payload_reservation);
-    assert_production_capacity(TransferClass::E2e, maximum_payload_reservation);
     assert_production_capacity(TransferClass::Application, maximum_payload_reservation);
 };
 

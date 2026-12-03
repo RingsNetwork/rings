@@ -53,7 +53,7 @@ mod test_stamp_order;
 mod test_tombstone_bound;
 
 fn data_entry(did: Did) -> Entry {
-    live_entry(did, vec![], EntryKind::Data)
+    live_entry(did, vec![Bytes::from_static(b"fixture")], EntryKind::Data)
 }
 
 fn data_entry_with_data(did: Did, data: &str) -> Entry {
@@ -340,7 +340,8 @@ async fn test_virtual_storage_owner_routes_interval_key_to_successor_position() 
 
 #[tokio::test]
 async fn test_virtual_storage_owner_stores_local_position_locally() -> Result<()> {
-    let local = Did::from(1u32);
+    let local_key = crate::tests::test_data_key(1);
+    let local = local_key.delegator_did();
     let node = PeerRing::new_with_storage_finger_table_size_and_virtual_nodes(
         local,
         3,
@@ -349,10 +350,21 @@ async fn test_virtual_storage_owner_stores_local_position_locally() -> Result<()
         VirtualNodeConfig::new(7, 2),
     );
     let placement = first_virtual_position(&node, local)?;
+    let now_ms = node.epoch_ms();
+    let op = node
+        .stamp_operation(
+            EntryOperation::Overwrite(data_entry(placement)),
+            now_ms,
+            None,
+        )
+        .await?
+        .with_author_proofs(
+            local,
+            crate::message::MessageSigner::new(&local_key, 7),
+            now_ms,
+        )?;
 
-    let act = node
-        .entry_operate(EntryOperation::Overwrite(data_entry(placement)), 1)
-        .await?;
+    let act = node.entry_operate(op, 1).await?;
 
     assert_eq!(act, PeerRingAction::None);
     assert!(node.storage.get(&placement.to_string()).await?.is_some());
@@ -661,8 +673,12 @@ async fn test_data_topic_at_the_inbox_position_does_not_block_the_hold() -> Resu
     let position = inbox_key(destination);
     let now_ms = get_epoch_ms();
 
-    let park = EntryOperation::Overwrite(data_entry_with_data(position, "parked"))
-        .stamped(now_ms, node.did)?;
+    let park = crate::tests::sign_data_operation(
+        EntryOperation::Overwrite(data_entry_with_data(position, "parked"))
+            .stamped(now_ms, node.did)?,
+        &holder,
+        now_ms,
+    )?;
     node.operate_storage_entry(now_ms, position, park, node.did, Principal::Local)
         .await?;
     let hold =
@@ -800,12 +816,16 @@ async fn test_removal_against_nothing_held_stores_nothing() -> Result<()> {
     let now_ms = get_epoch_ms();
 
     let topic = Did::from(100u32);
-    let removal = EntryOperation::Tombstone(Entry::new(
-        topic,
-        vec![Bytes::from("gone")],
-        EntryKind::Data,
-    ))
-    .stamped(now_ms, node.did)?;
+    let removal = crate::tests::sign_data_operation(
+        EntryOperation::Tombstone(Entry::new(
+            topic,
+            vec![Bytes::from("gone")],
+            EntryKind::Data,
+        ))
+        .stamped(now_ms, node.did)?,
+        &holder,
+        now_ms,
+    )?;
     node.operate_storage_entry(now_ms, topic, removal, node.did, Principal::Local)
         .await?;
     assert_eq!(node.storage.count().await?, 0);
@@ -920,31 +940,41 @@ async fn test_join_storage_entry_keeps_the_later_retention_bound() -> Result<()>
 async fn test_operate_storage_entry_rejects_cross_origin_data_overwrite() -> Result<()> {
     let owner = PeerRing::new_with_storage(Did::from(1u32), 3, Box::new(MemStorage::new()));
     let topic = Did::from(100u32);
-    let honest = Did::from(10u32);
-    let attacker = Did::from(99u32);
+    let honest_key = crate::tests::test_data_key(10);
+    let attacker_key = crate::tests::test_data_key(99);
+    let honest = honest_key.delegator_did();
+    let attacker = attacker_key.delegator_did();
     let now_ms = get_epoch_ms();
 
-    let honest_op = owner
-        .stamp_operation_by(
-            EntryOperation::Extend(data_entry_with_data(topic, "honest-record")),
-            now_ms,
-            honest,
-            Some(topic),
-        )
-        .await?;
+    let honest_op = crate::tests::sign_data_operation(
+        owner
+            .stamp_operation_by(
+                EntryOperation::Extend(data_entry_with_data(topic, "honest-record")),
+                now_ms,
+                honest,
+                Some(topic),
+            )
+            .await?,
+        &honest_key,
+        now_ms,
+    )?;
     owner
         .operate_storage_entry(now_ms, topic, honest_op, honest, Principal::Unbound)
         .await?;
 
-    // 1. Remote empty Overwrite (`vec![]`) is rejected.
-    let empty_wipe = owner
-        .stamp_operation_by(
-            EntryOperation::Overwrite(live_entry(topic, vec![], EntryKind::Data)),
-            now_ms + 1,
-            attacker,
-            Some(topic),
-        )
-        .await?;
+    // 1. Remote empty Overwrite (`vec![]`) is rejected even with a valid signature.
+    let empty_wipe = crate::tests::sign_data_operation(
+        owner
+            .stamp_operation_by(
+                EntryOperation::Overwrite(live_entry(topic, vec![], EntryKind::Data)),
+                now_ms + 1,
+                attacker,
+                Some(topic),
+            )
+            .await?,
+        &attacker_key,
+        now_ms + 1,
+    )?;
     assert!(matches!(
         owner
             .operate_storage_entry(now_ms + 1, topic, empty_wipe, attacker, Principal::Unbound)
@@ -953,14 +983,18 @@ async fn test_operate_storage_entry_rejects_cross_origin_data_overwrite() -> Res
     ));
 
     // 2. Single-item Overwrite from another peer against honest writer's live entry is rejected.
-    let hijack_overwrite = owner
-        .stamp_operation_by(
-            EntryOperation::Overwrite(data_entry_with_data(topic, "attacker-record")),
-            now_ms + 2,
-            attacker,
-            Some(topic),
-        )
-        .await?;
+    let hijack_overwrite = crate::tests::sign_data_operation(
+        owner
+            .stamp_operation_by(
+                EntryOperation::Overwrite(data_entry_with_data(topic, "attacker-record")),
+                now_ms + 2,
+                attacker,
+                Some(topic),
+            )
+            .await?,
+        &attacker_key,
+        now_ms + 2,
+    )?;
     assert!(matches!(
         owner
             .operate_storage_entry(
@@ -977,16 +1011,20 @@ async fn test_operate_storage_entry_rejects_cross_origin_data_overwrite() -> Res
     // 3. Synced entry forging a synthetic floor claiming `actor = honest` is rejected (#1220),
     //    while a legitimate cross-actor overwrite floor on another replica merges commutatively
     //    without wiping `honest-record`.
-    let mut forged_sync = owner
-        .stamp_operation_by(
-            EntryOperation::Overwrite(data_entry_with_data(topic, "attacker-sync")),
-            now_ms + 3,
-            attacker,
-            Some(topic),
-        )
-        .await?
-        .entry()
-        .clone();
+    let mut forged_sync = crate::tests::sign_data_operation(
+        owner
+            .stamp_operation_by(
+                EntryOperation::Overwrite(data_entry_with_data(topic, "attacker-sync")),
+                now_ms + 3,
+                attacker,
+                Some(topic),
+            )
+            .await?,
+        &attacker_key,
+        now_ms + 3,
+    )?
+    .entry()
+    .clone();
     let forged_floor = crate::dht::entry::EntryVersion::new(now_ms + 3, honest, Did::from(9999u32));
     forged_sync.crdt.register = Some(forged_floor);
     forged_sync.crdt.dots[0].version = forged_floor;
@@ -1004,14 +1042,18 @@ async fn test_operate_storage_entry_rejects_cross_origin_data_overwrite() -> Res
     assert_eq!(stored.data, vec![Bytes::from("honest-record")]);
 
     // 4. The original single writer can still overwrite its own entry.
-    let self_overwrite = owner
-        .stamp_operation_by(
-            EntryOperation::Overwrite(data_entry_with_data(topic, "honest-updated")),
-            now_ms + 5,
-            honest,
-            Some(topic),
-        )
-        .await?;
+    let self_overwrite = crate::tests::sign_data_operation(
+        owner
+            .stamp_operation_by(
+                EntryOperation::Overwrite(data_entry_with_data(topic, "honest-updated")),
+                now_ms + 5,
+                honest,
+                Some(topic),
+            )
+            .await?,
+        &honest_key,
+        now_ms + 5,
+    )?;
     owner
         .operate_storage_entry(
             now_ms + 5,
@@ -1036,18 +1078,24 @@ async fn test_operate_storage_entry_rejects_cross_origin_data_overwrite() -> Res
 async fn test_operate_storage_entry_rejects_cross_origin_data_tombstone() -> Result<()> {
     let owner = PeerRing::new_with_storage(Did::from(1u32), 3, Box::new(MemStorage::new()));
     let topic = Did::from(100u32);
-    let honest = Did::from(10u32);
-    let attacker = Did::from(99u32);
+    let honest_key = crate::tests::test_data_key(10);
+    let attacker_key = crate::tests::test_data_key(99);
+    let honest = honest_key.delegator_did();
+    let attacker = attacker_key.delegator_did();
     let now_ms = get_epoch_ms();
 
-    let honest_op = owner
-        .stamp_operation_by(
-            EntryOperation::Extend(data_entry_with_data(topic, "honest-record")),
-            now_ms,
-            honest,
-            Some(topic),
-        )
-        .await?;
+    let honest_op = crate::tests::sign_data_operation(
+        owner
+            .stamp_operation_by(
+                EntryOperation::Extend(data_entry_with_data(topic, "honest-record")),
+                now_ms,
+                honest,
+                Some(topic),
+            )
+            .await?,
+        &honest_key,
+        now_ms,
+    )?;
     owner
         .operate_storage_entry(now_ms, topic, honest_op, honest, Principal::Unbound)
         .await?;
@@ -1057,15 +1105,23 @@ async fn test_operate_storage_entry_rejects_cross_origin_data_tombstone() -> Res
         .ok_or_else(|| Error::InvalidMessage("honest topic missing".to_string()))?;
     let honest_dot = stored.crdt.dots[0];
 
-    // 1. Cross-origin Tombstone by value witness is rejected.
-    let value_tombstone = owner
-        .stamp_operation_by(
-            EntryOperation::Tombstone(data_entry_with_data(topic, "honest-record")),
-            now_ms + 1,
-            attacker,
-            Some(topic),
-        )
-        .await?;
+    // 1. Cross-origin Tombstone by value witness is rejected even when signed by `attacker`.
+    let value_tombstone = crate::tests::sign_data_operation(
+        owner
+            .stamp_operation_by(
+                EntryOperation::Tombstone(Entry::new(
+                    topic,
+                    vec![Bytes::from("honest-record")],
+                    EntryKind::Data,
+                )),
+                now_ms + 1,
+                attacker,
+                Some(topic),
+            )
+            .await?,
+        &attacker_key,
+        now_ms + 1,
+    )?;
     assert!(matches!(
         owner
             .operate_storage_entry(
@@ -1080,10 +1136,14 @@ async fn test_operate_storage_entry_rejects_cross_origin_data_tombstone() -> Res
     ));
 
     // 2. Cross-origin Tombstone by dot witness is rejected.
-    let mut dot_removal = Entry::new(topic, vec![], EntryKind::Data);
+    let mut dot_removal = Entry::new(topic, vec![Bytes::from("honest-item")], EntryKind::Data);
     dot_removal.crdt.dots = vec![honest_dot];
     dot_removal.expires_at_ms = stored.expires_at_ms;
-    let dot_tombstone = EntryOperation::Tombstone(dot_removal);
+    let dot_tombstone = crate::tests::sign_data_operation(
+        EntryOperation::Tombstone(dot_removal),
+        &attacker_key,
+        now_ms + 2,
+    )?;
     assert!(matches!(
         owner
             .operate_storage_entry(
@@ -1099,16 +1159,20 @@ async fn test_operate_storage_entry_rejects_cross_origin_data_tombstone() -> Res
 
     // 3. Synced tombstone impersonating `actor = honest` with an unauthenticated version is
     //    rejected (#1220).
-    let mut forged_sync = owner
-        .stamp_operation_by(
-            EntryOperation::Extend(data_entry_with_data(topic, "attacker-item")),
-            now_ms + 3,
-            attacker,
-            Some(topic),
-        )
-        .await?
-        .entry()
-        .clone();
+    let mut forged_sync = crate::tests::sign_data_operation(
+        owner
+            .stamp_operation_by(
+                EntryOperation::Extend(data_entry_with_data(topic, "attacker-item")),
+                now_ms + 3,
+                attacker,
+                Some(topic),
+            )
+            .await?,
+        &attacker_key,
+        now_ms + 3,
+    )?
+    .entry()
+    .clone();
     let forged_honest_dot = crate::dht::entry::EntryDot {
         version: EntryVersion::new(now_ms + 3, honest, Did::from(9999u32)),
         index: 0,
@@ -1134,14 +1198,22 @@ async fn test_operate_storage_entry_rejects_cross_origin_data_tombstone() -> Res
     assert_eq!(still_live.data, vec![Bytes::from("honest-record")]);
 
     // 4. The original writer can tombstone its own entry.
-    let self_tombstone = owner
-        .stamp_operation_by(
-            EntryOperation::Tombstone(data_entry_with_data(topic, "honest-record")),
-            now_ms + 5,
-            honest,
-            Some(topic),
-        )
-        .await?;
+    let self_tombstone = crate::tests::sign_data_operation(
+        owner
+            .stamp_operation_by(
+                EntryOperation::Tombstone(Entry::new(
+                    topic,
+                    vec![Bytes::from("honest-record")],
+                    EntryKind::Data,
+                )),
+                now_ms + 5,
+                honest,
+                Some(topic),
+            )
+            .await?,
+        &honest_key,
+        now_ms + 5,
+    )?;
     owner
         .operate_storage_entry(
             now_ms + 5,
@@ -1157,34 +1229,34 @@ async fn test_operate_storage_entry_rejects_cross_origin_data_tombstone() -> Res
         .ok_or_else(|| Error::InvalidMessage("carrier vanished".to_string()))?;
     assert!(after_self_tombstone.data.is_empty());
 
-    // 5. Out-of-order pre-planted tombstone on an empty topic (`local == None`) cannot cover a
-    //    subsequent honest write or sync with an earlier logical timestamp.
+    // 5. Out-of-order pre-planted tombstone authored by `attacker` on an empty topic (`local == None`)
+    //    cannot cover a subsequent honest write or sync with an earlier logical timestamp.
     let fresh_topic = Did::from(101u32);
-    let mut preplanted_sync = owner
-        .stamp_operation_by(
-            EntryOperation::Extend(data_entry_with_data(fresh_topic, "attacker-seed")),
-            now_ms + 100,
-            attacker,
-            Some(fresh_topic),
-        )
-        .await?
-        .entry()
-        .clone();
-    let preplanted_dot = preplanted_sync.crdt.dots[0];
-    preplanted_sync
-        .crdt
-        .tombstones
-        .push(crate::dht::entry::EntryTombstone::of(
-            &Bytes::from("honest-late-write"),
-            preplanted_dot,
-        ));
-    preplanted_sync
-        .crdt
-        .tombstones
-        .push(crate::dht::entry::EntryTombstone::of(
-            &Bytes::from("honest-late-sync"),
-            preplanted_dot,
-        ));
+    let attacker_seed = crate::tests::sign_data_operation(
+        EntryOperation::Extend(crate::tests::with_retention(
+            Entry::new(
+                fresh_topic,
+                vec![
+                    Bytes::from("attacker-seed"),
+                    Bytes::from("honest-late-write"),
+                    Bytes::from("honest-late-sync"),
+                ],
+                EntryKind::Data,
+            ),
+            now_ms + 60_000,
+        ))
+        .stamped(now_ms + 100, attacker)?,
+        &attacker_key,
+        now_ms + 100,
+    )?
+    .entry()
+    .clone();
+    let preplanted_sync = crate::tests::signed_tombstone_on(
+        &attacker_seed,
+        &["honest-late-write", "honest-late-sync"],
+        now_ms + 100,
+        99,
+    )?;
     owner
         .join_storage_entry(
             now_ms + 100,
@@ -1194,26 +1266,30 @@ async fn test_operate_storage_entry_rejects_cross_origin_data_tombstone() -> Res
         )
         .await?;
 
-    let mut honest_earlier_write = data_entry_with_data(fresh_topic, "honest-late-write");
-    honest_earlier_write.crdt.dots = vec![crate::dht::entry::EntryDot {
-        version: EntryVersion::new(now_ms + 50, honest, honest),
-        index: 0,
-    }];
+    let honest_earlier_write = crate::tests::sign_data_operation(
+        EntryOperation::Extend(data_entry_with_data(fresh_topic, "honest-late-write"))
+            .stamped(now_ms + 50, honest)?,
+        &honest_key,
+        now_ms + 50,
+    )?;
     owner
         .operate_storage_entry(
             now_ms + 101,
             fresh_topic,
-            EntryOperation::Extend(honest_earlier_write),
+            honest_earlier_write,
             honest,
             Principal::Unbound,
         )
         .await?;
 
-    let mut honest_earlier_sync = data_entry_with_data(fresh_topic, "honest-late-sync");
-    honest_earlier_sync.crdt.dots = vec![crate::dht::entry::EntryDot {
-        version: EntryVersion::new(now_ms + 50, honest, honest),
-        index: 0,
-    }];
+    let honest_earlier_sync = crate::tests::sign_data_operation(
+        EntryOperation::Extend(data_entry_with_data(fresh_topic, "honest-late-sync"))
+            .stamped(now_ms + 50, honest)?,
+        &honest_key,
+        now_ms + 50,
+    )?
+    .entry()
+    .clone();
     owner
         .join_storage_entry(
             now_ms + 102,
@@ -1247,25 +1323,36 @@ async fn test_operate_storage_entry_bounded_per_origin_extend_preserves_other_wr
 {
     let owner = PeerRing::new_with_storage(Did::from(1u32), 3, Box::new(MemStorage::new()));
     let topic = Did::from(100u32);
-    let honest_a = Did::from(10u32);
-    let honest_b = Did::from(20u32);
-    let flooder = Did::from(99u32);
+    let key_a = crate::tests::test_data_key(10);
+    let key_b = crate::tests::test_data_key(20);
+    let flood_key = crate::tests::test_data_key(99);
+    let honest_a = key_a.delegator_did();
+    let honest_b = key_b.delegator_did();
+    let flooder = flood_key.delegator_did();
     let now_ms = get_epoch_ms();
 
-    for (idx, (writer, label)) in [(honest_a, "honest-a"), (honest_b, "honest-b")]
-        .into_iter()
-        .enumerate()
+    for (idx, (writer, key, label)) in [
+        (honest_a, &key_a, "honest-a"),
+        (honest_b, &key_b, "honest-b"),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let op = owner
-            .stamp_operation_by(
-                EntryOperation::Extend(data_entry_with_data(topic, label)),
-                now_ms + idx as u128,
-                writer,
-                Some(topic),
-            )
-            .await?;
+        let ts = now_ms + idx as u128;
+        let op = crate::tests::sign_data_operation(
+            owner
+                .stamp_operation_by(
+                    EntryOperation::Extend(data_entry_with_data(topic, label)),
+                    ts,
+                    writer,
+                    Some(topic),
+                )
+                .await?,
+            key,
+            ts,
+        )?;
         owner
-            .operate_storage_entry(now_ms + idx as u128, topic, op, writer, Principal::Unbound)
+            .operate_storage_entry(ts, topic, op, writer, Principal::Unbound)
             .await?;
     }
 
@@ -1273,14 +1360,18 @@ async fn test_operate_storage_entry_bounded_per_origin_extend_preserves_other_wr
         .map(|i| Bytes::from(format!("flood-{i}")))
         .collect::<Vec<_>>();
     let flood_entry = live_entry(topic, flood_items, EntryKind::Data);
-    let flood_op = owner
-        .stamp_operation_by(
-            EntryOperation::Extend(flood_entry),
-            now_ms + 10,
-            flooder,
-            Some(topic),
-        )
-        .await?;
+    let flood_op = crate::tests::sign_data_operation(
+        owner
+            .stamp_operation_by(
+                EntryOperation::Extend(flood_entry),
+                now_ms + 10,
+                flooder,
+                Some(topic),
+            )
+            .await?,
+        &flood_key,
+        now_ms + 10,
+    )?;
     owner
         .operate_storage_entry(now_ms + 10, topic, flood_op, flooder, Principal::Unbound)
         .await?;
@@ -1310,21 +1401,28 @@ async fn test_issue_1220_actor_scoped_floors_and_tombstones_commute_and_survive_
     let owner_1 = PeerRing::new_with_storage(Did::from(1u32), 3, Box::new(MemStorage::new()));
     let owner_2 = PeerRing::new_with_storage(Did::from(2u32), 3, Box::new(MemStorage::new()));
     let topic = Did::from(1220u32);
-    let actor_a = Did::from(10u32);
-    let actor_b = Did::from(20u32);
-    let actor_c = Did::from(30u32);
+    let key_a = crate::tests::test_data_key(10);
+    let key_b = crate::tests::test_data_key(20);
+    let key_c = crate::tests::test_data_key(30);
+    let actor_a = key_a.delegator_did();
+    let actor_b = key_b.delegator_did();
+    let actor_c = key_c.delegator_did();
     let now_ms = get_epoch_ms();
 
     // owner_1: actor_a overwrites "a-v1" at t+10 then "a-v2" at t+200 (floor_a = t+200).
     for (offset, val) in [(10u128, "a-v1"), (200u128, "a-v2")] {
-        let op = owner_1
-            .stamp_operation_by(
-                EntryOperation::Overwrite(data_entry_with_data(topic, val)),
-                now_ms + offset,
-                actor_a,
-                Some(topic),
-            )
-            .await?;
+        let op = crate::tests::sign_data_operation(
+            owner_1
+                .stamp_operation_by(
+                    EntryOperation::Overwrite(data_entry_with_data(topic, val)),
+                    now_ms + offset,
+                    actor_a,
+                    Some(topic),
+                )
+                .await?,
+            &key_a,
+            now_ms + offset,
+        )?;
         owner_1
             .operate_storage_entry(now_ms + offset, topic, op, actor_a, Principal::Unbound)
             .await?;
@@ -1332,23 +1430,29 @@ async fn test_issue_1220_actor_scoped_floors_and_tombstones_commute_and_survive_
 
     // owner_2: actor_c overwrites "c-v1" at t+180 (floor_c = t+180), then actor_b extends "b-v1"
     // at t+150 (an older timestamp from a different actor!).
-    let op_c = owner_2
-        .stamp_operation_by(
-            EntryOperation::Overwrite(data_entry_with_data(topic, "c-v1")),
-            now_ms + 180,
-            actor_c,
-            Some(topic),
-        )
-        .await?;
+    let op_c = crate::tests::sign_data_operation(
+        owner_2
+            .stamp_operation_by(
+                EntryOperation::Overwrite(data_entry_with_data(topic, "c-v1")),
+                now_ms + 180,
+                actor_c,
+                Some(topic),
+            )
+            .await?,
+        &key_c,
+        now_ms + 180,
+    )?;
     owner_2
         .operate_storage_entry(now_ms + 180, topic, op_c, actor_c, Principal::Unbound)
         .await?;
 
-    let mut b_delta = data_entry_with_data(topic, "b-v1");
-    b_delta.crdt.dots = vec![crate::dht::entry::EntryDot {
-        version: EntryVersion::new(now_ms + 150, actor_b, actor_b),
-        index: 0,
-    }];
+    let b_delta = crate::tests::stamped_delta(
+        EntryOperation::Extend,
+        topic,
+        &["b-v1"],
+        now_ms + 150,
+        actor_b,
+    )?;
     owner_2
         .join_storage_entry(now_ms + 181, topic, b_delta, Principal::Unbound)
         .await?;
@@ -1518,9 +1622,9 @@ async fn test_issue_1220_signed_data_mutation_authenticates_swarm_sync_and_local
     ));
 
     // 2. Cross-element dot-retraction replay: victim legitimately retracts `other_dot` ("v-other")
-    //    by dot witness on `replica`, and attacker transplants that signature onto `keep_dot`
-    //    ("v-keep"). Must be rejected!
-    let mut dot_removal = Entry::new(topic, vec![], EntryKind::Data);
+    //    by dot witness on `replica`, and attacker transplants that signature onto "v-keep" (both
+    //    with `keep_dot` and with `other_dot` itself). Both must be rejected!
+    let mut dot_removal = Entry::new(topic, vec![Bytes::from("v-other")], EntryKind::Data);
     dot_removal.crdt.dots = vec![other_dot];
     let legit_other_tomb = EntryOperation::Tombstone(dot_removal)
         .stamped(now_ms + 6, victim)?
@@ -1539,25 +1643,27 @@ async fn test_issue_1220_signed_data_mutation_authenticates_swarm_sync_and_local
         .await?
         .ok_or_else(|| Error::InvalidMessage("replica missing".to_string()))?;
 
-    let mut replayed_proof_attack = replica_after_other_tomb.clone();
-    replayed_proof_attack.data.clear();
-    replayed_proof_attack.crdt.dots.clear();
-    replayed_proof_attack.crdt.tombstones = vec![crate::dht::entry::EntryTombstone::of(
-        &Bytes::from("v-keep"),
-        keep_dot,
-    )];
-    if let Some(proof) = replayed_proof_attack.crdt.proofs.first_mut() {
-        proof.key = crate::dht::entry::DataProofKey::Remove(
-            crate::dht::entry::ElementDigest::of(&Bytes::from("v-keep")),
-            victim,
-        );
+    for candidate_dot in [keep_dot, other_dot] {
+        let mut replayed_proof_attack = replica_after_other_tomb.clone();
+        replayed_proof_attack.data.clear();
+        replayed_proof_attack.crdt.dots.clear();
+        replayed_proof_attack.crdt.tombstones = vec![crate::dht::entry::EntryTombstone::of(
+            &Bytes::from("v-keep"),
+            candidate_dot,
+        )];
+        if let Some(proof) = replayed_proof_attack.crdt.proofs.first_mut() {
+            proof.key = crate::dht::entry::DataProofKey::Remove(
+                crate::dht::entry::ElementDigest::of(&Bytes::from("v-keep")),
+                victim,
+            );
+        }
+        assert!(matches!(
+            owner
+                .join_storage_entry(now_ms + 7, topic, replayed_proof_attack, Principal::Unbound)
+                .await,
+            Err(Error::DataEntryWriteUnauthorized)
+        ));
     }
-    assert!(matches!(
-        owner
-            .join_storage_entry(now_ms + 7, topic, replayed_proof_attack, Principal::Unbound)
-            .await,
-        Err(Error::DataEntryWriteUnauthorized)
-    ));
 
     // 3. Legitimate sync of `replica_after_other_tomb` succeeds on both `owner` and `reader` cache!
     owner
@@ -1673,10 +1779,10 @@ async fn test_issue_1220_signed_data_mutation_authenticates_swarm_sync_and_local
         .entry()
         .clone();
     if let Some(reg) = &mut preplanted.crdt.register {
-        reg.counter = u32::MAX - 10;
+        reg.counter = crate::consts::MAX_ADMITTED_HLC_COUNTER;
     }
     if let Some(dot) = preplanted.crdt.dots.first_mut() {
-        dot.version.counter = u32::MAX - 10;
+        dot.version.counter = crate::consts::MAX_ADMITTED_HLC_COUNTER;
     }
     let preplanted_dot = preplanted.crdt.dots[0];
     preplanted.data.clear();
@@ -1688,9 +1794,30 @@ async fn test_issue_1220_signed_data_mutation_authenticates_swarm_sync_and_local
             &Bytes::from("v-target"),
             preplanted_dot,
         ));
-    fresh_replica
-        .join_storage_entry(now_ms + 15, fresh_topic, preplanted, Principal::Unbound)
-        .await?;
+    // 7. Pre-planted unsigned future floor/tombstone on an empty replica is rejected outright with
+    //    `DataEntryWriteUnauthorized` (and near-sentinel counters with `EntryVersionAheadOfClock`),
+    //    and `RemovalRecord` preserves `Register`/`Remove` proofs even when `elements` evicts.
+    let mut near_sentinel_preplanted = preplanted.clone();
+    if let Some(reg) = &mut near_sentinel_preplanted.crdt.register {
+        reg.counter = u32::MAX;
+    }
+    assert!(matches!(
+        fresh_replica
+            .join_storage_entry(
+                now_ms + 15,
+                fresh_topic,
+                near_sentinel_preplanted,
+                Principal::Unbound,
+            )
+            .await,
+        Err(Error::EntryVersionAheadOfClock)
+    ));
+    assert!(matches!(
+        fresh_replica
+            .join_storage_entry(now_ms + 15, fresh_topic, preplanted, Principal::Unbound)
+            .await,
+        Err(Error::DataEntryWriteUnauthorized)
+    ));
 
     let honest_signed_extend = fresh_replica
         .stamp_operation_by(

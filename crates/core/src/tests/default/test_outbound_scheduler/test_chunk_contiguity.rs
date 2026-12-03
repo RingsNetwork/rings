@@ -7,63 +7,23 @@ use tokio::time::Duration;
 use super::await_send;
 use super::connected_nodes;
 use super::invalid_test_state;
-use super::message_chunk;
 use super::wait_until;
-use crate::chunk::Chunk;
 use crate::error::Result;
 use crate::message::Message;
 use crate::swarm::application::ApplicationData;
+use crate::swarm::transport::emitted_fragments_len_for_test;
+use crate::swarm::transport::emitted_fragments_since_for_test;
 use crate::swarm::transport::outbound_submit_count_for_test;
 use crate::swarm::transport::reset_outbound_submit_count_for_test;
 use crate::tests::default::dummy_hooks::MaxMessageSizeGuard;
 use crate::tests::default::dummy_hooks::PausedDeliveryGuard;
-use crate::tests::default::Node;
 
-async fn collect_two_chunk_transfers(node: &Node, first: Chunk) -> Result<Vec<Chunk>> {
-    timeout(Duration::from_secs(5), async move {
-        let first_id = first.meta.id;
-        let first_total = first.chunk[1];
-        let mut second = None;
-        let mut trace = vec![first];
-
-        loop {
-            if let Some((_, second_total)) = second {
-                if trace.len() == first_total.saturating_add(second_total) {
-                    return Ok(trace);
-                }
-            }
-
-            let payload = node
-                .listen_once()
-                .await
-                .ok_or_else(|| invalid_test_state("message stream closed while tracing chunks"))?;
-            let Some(chunk) = message_chunk(payload.transaction.data::<Message>()?) else {
-                continue;
-            };
-            if chunk.meta.id != first_id {
-                match second {
-                    None => second = Some((chunk.meta.id, chunk.chunk[1])),
-                    Some((second_id, _)) if second_id == chunk.meta.id => {}
-                    Some(_) => {
-                        return Err(invalid_test_state(
-                            "a third chunk transfer appeared in the FIFO trace",
-                        ));
-                    }
-                }
-            }
-            trace.push(chunk);
-        }
-    })
-    .await
-    .map_err(|_| invalid_test_state("timed out collecting complete chunk transfers"))?
-}
-
-fn assert_transfer_positions(chunks: &[&Chunk]) {
-    let total = chunks.len();
-    assert!(chunks
-        .iter()
-        .enumerate()
-        .all(|(position, chunk)| chunk.chunk == [position, total]));
+fn assert_transfer_positions(chunks: &[[u32; 2]]) {
+    let total = u32::try_from(chunks.len()).expect("chunk count fits u32");
+    assert!(chunks.iter().enumerate().all(|(position, pair)| {
+        let position = u32::try_from(position).expect("position fits u32");
+        *pair == [position, total]
+    }));
 }
 
 #[tokio::test]
@@ -72,6 +32,7 @@ async fn test_same_class_chunked_transfers_are_contiguous_on_the_wire() -> Resul
     let peer = node2.did();
     let _max_size = MaxMessageSizeGuard::new(8192);
     let _paused_delivery = PausedDeliveryGuard::new();
+    let trace_before = emitted_fragments_len_for_test();
 
     node1
         .swarm
@@ -81,13 +42,12 @@ async fn test_same_class_chunked_transfers_are_contiguous_on_the_wire() -> Resul
         dummy_controlled::delivery_future_waiting()
     })
     .await?;
-    let first_payload = node2
-        .listen_once()
-        .await
-        .ok_or_else(|| invalid_test_state("expected the first chunk"))?;
-    let first = message_chunk(first_payload.transaction.data::<Message>()?)
-        .ok_or_else(|| invalid_test_state("the first wire message was not a chunk"))?;
-    assert_eq!(first.chunk[0], 0);
+    let initial = emitted_fragments_since_for_test(trace_before)
+        .into_iter()
+        .filter(|(target, _, _)| *target == peer)
+        .collect::<Vec<_>>();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].2[0], 0);
 
     reset_outbound_submit_count_for_test();
     let second_swarm = node1.swarm.clone();
@@ -102,24 +62,47 @@ async fn test_same_class_chunked_transfers_are_contiguous_on_the_wire() -> Resul
     .await?;
     dummy_controlled::release_delivery_future_gate();
 
-    let trace = collect_two_chunk_transfers(&node2, first).await?;
+    let mut bodies = Vec::new();
+    timeout(Duration::from_secs(5), async {
+        while bodies.len() < 2 {
+            let payload = node2
+                .listen_once()
+                .await
+                .ok_or_else(|| invalid_test_state("message stream closed while receiving"))?;
+            if let Message::App(custom) = payload.transaction.data::<Message>()? {
+                bodies.push(custom.payload.to_vec());
+            }
+        }
+        Ok::<_, crate::error::Error>(())
+    })
+    .await
+    .map_err(|_| invalid_test_state("timed out receiving complete chunk transfers"))??;
     await_send(second_send, "second application transfer").await?;
+    assert_eq!(bodies, vec![vec![0x11; 50_000], vec![0x22; 40_000]]);
+
+    let trace = emitted_fragments_since_for_test(trace_before)
+        .into_iter()
+        .filter(|(target, _, _)| *target == peer)
+        .map(|(_, id, pair)| (id, pair))
+        .collect::<Vec<_>>();
     let first_id = trace
         .first()
-        .map(|chunk| chunk.meta.id)
+        .map(|(id, _)| *id)
         .ok_or_else(|| invalid_test_state("chunk trace was empty"))?;
     let second_id = trace
         .iter()
-        .find(|chunk| chunk.meta.id != first_id)
-        .map(|chunk| chunk.meta.id)
+        .find(|(id, _)| *id != first_id)
+        .map(|(id, _)| *id)
         .ok_or_else(|| invalid_test_state("second chunk transfer was not observed"))?;
     let first_chunks: Vec<_> = trace
         .iter()
-        .filter(|chunk| chunk.meta.id == first_id)
+        .filter(|(id, _)| *id == first_id)
+        .map(|(_, pair)| *pair)
         .collect();
     let second_chunks: Vec<_> = trace
         .iter()
-        .filter(|chunk| chunk.meta.id == second_id)
+        .filter(|(id, _)| *id == second_id)
+        .map(|(_, pair)| *pair)
         .collect();
 
     assert_transfer_positions(&first_chunks);
@@ -127,10 +110,10 @@ async fn test_same_class_chunked_transfers_are_contiguous_on_the_wire() -> Resul
     assert!(trace
         .iter()
         .take(first_chunks.len())
-        .all(|chunk| chunk.meta.id == first_id));
+        .all(|(id, _)| *id == first_id));
     assert!(trace
         .iter()
         .skip(first_chunks.len())
-        .all(|chunk| chunk.meta.id == second_id));
+        .all(|(id, _)| *id == second_id));
     Ok(())
 }

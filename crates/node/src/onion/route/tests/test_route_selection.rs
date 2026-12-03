@@ -106,7 +106,7 @@ fn online_descriptor(
             started_at_ms: 1,
             fresh_for_ms: u64::try_from(expires_at_ms.saturating_sub(HEARTBEAT_MS))
                 .unwrap_or(u64::MAX),
-            expires_at_ms,
+            expires_at_ms: u64::try_from(expires_at_ms).unwrap_or(u64::MAX),
             version: "test".to_string(),
         },
         MessageSigner::new(key, network_id),
@@ -904,7 +904,7 @@ fn test_pipeline_route_selection_places_multi_stage_invoke_symbols() -> Result<(
                 policy: OnionInvokePolicy::default(),
                 started_at_ms: 1,
                 fresh_for_ms: 90,
-                expires_at_ms: EXPIRES_MS,
+                expires_at_ms: u64::try_from(EXPIRES_MS).unwrap_or(u64::MAX),
                 version: "test".to_string(),
             },
             MessageSigner::new(key, TEST_NETWORK_ID),

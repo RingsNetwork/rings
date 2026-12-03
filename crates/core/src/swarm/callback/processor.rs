@@ -21,7 +21,7 @@ use crate::message::LinkWindows;
 use crate::message::Message;
 use crate::message::MessageKind;
 use crate::message::MessagePayload;
-use crate::message::PerSlot;
+use crate::message::PacketSlots;
 use crate::message::ReplayWindow;
 use crate::swarm::session_link::DelegationLessor;
 use crate::swarm::transport::PendingConnectionAttempt;
@@ -99,9 +99,7 @@ impl InboundProcessor {
         lane: InboundLane,
         arrival: Arrival,
     ) -> crate::error::Result<bool> {
-        let class = lane
-            .class()
-            .ok_or(crate::error::Error::InboundActorInvariantViolation)?;
+        let class = lane.class();
         let edge = arrival.edge_relation(payload);
         match ReplayWindow::select(class, edge, || self.logical.delegates_replay(message)) {
             ReplayWindow::Durable => {
@@ -279,10 +277,24 @@ impl InboundProcessor {
                     return Err(e);
                 }
             };
+        if let Some(bound_peer) =
+            peer.filter(|&did| self.pending_attempt().is_some_and(|a| a.is_with(did)))
+        {
+            if payload.last_hop_signer() != bound_peer {
+                self.record_receive_failure(peer, authentication).await;
+                return Err(crate::error::Error::InvalidMessage(format!(
+                    "inbound link hop signer {} does not match bound peer {bound_peer}",
+                    payload.last_hop_signer()
+                )));
+            }
+        }
         let network_id = self.logical.transport.network_id;
-        if !payload.verify_transaction_and_payload_at(network_id, self.now_ms()) {
+        let now_ms = self.now_ms();
+        if !payload.verify_transaction_and_payload_at(network_id, now_ms) {
             log_inbound_verification_failure(peer, &payload, uncompressed_bytes);
-            self.record_receive_failure(peer, authentication).await;
+            if !super::inner::origin_expired_in_flight(network_id, &payload, now_ms) {
+                self.record_receive_failure(peer, authentication).await;
+            }
             return Err(crate::error::Error::InvalidMessage(
                 "message verification failed or message expired".to_string(),
             ));
@@ -298,8 +310,11 @@ impl InboundProcessor {
         payload: &MessagePayload,
     ) -> crate::error::Result<()> {
         let now_ms = self.now_ms();
-        if !payload.verification.is_live_at(now_ms)
-            || !payload.transaction.verification.is_live_at(now_ms)
+        if !payload.transaction.verification.is_live_at(now_ms)
+            || payload
+                .forwarder
+                .as_ref()
+                .is_some_and(|forwarder| !forwarder.is_live_at(now_ms))
         {
             self.record_receive_failure(peer, authentication).await;
             return Err(crate::error::Error::InvalidMessage(
@@ -343,7 +358,7 @@ pub(super) fn prepare_resolved_frame(
     peer: Option<Did>,
     payload: MessagePayload,
     wire_bytes: usize,
-    authorization: PerSlot<DelegatorAuthorization>,
+    authorization: PacketSlots<DelegatorAuthorization>,
 ) -> crate::error::Result<PreparedInboundFrame> {
     if !payload.verify_transaction_and_payload_under_at(network_id, now_ms, authorization) {
         log_inbound_verification_failure(peer, &payload, wire_bytes);
@@ -362,7 +377,6 @@ pub(super) fn prepare_resolved_frame(
     Ok(PreparedInboundFrame {
         payload,
         message,
-        kind,
         lane,
     })
 }
@@ -373,13 +387,14 @@ pub(crate) fn prepare_transport_frame_lane_for_test(
     bytes: &[u8],
 ) -> crate::error::Result<InboundLane> {
     let (payload, uncompressed_bytes) = MessagePayload::from_wire_with_uncompressed_len(bytes)?;
+    let authorization = payload.full_verification_slots();
     prepare_resolved_frame(
         network_id,
         crate::utils::get_epoch_ms(),
         None,
         payload,
         uncompressed_bytes,
-        PerSlot::full_verification(),
+        authorization,
     )
     .map(|prepared| prepared.lane)
 }

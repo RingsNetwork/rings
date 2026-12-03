@@ -15,13 +15,14 @@ use bytes::Bytes;
 
 use super::link_credit::CreditPermit;
 use crate::core::credit::LANE_CREDIT_WINDOW;
+use crate::core::frame::InboundFrameError;
 #[cfg(any(test, rings_transport_webrtc))]
 use crate::core::pool::ChannelLane;
 use crate::core::pool::CHANNEL_POOL_SIZE;
 
 /// Raw frames one peer may have admitted at this end and not yet taken over by the protocol
-/// callback: one credit window per lane, 64 frames of at most `MAX_CHANNEL_MESSAGE_SIZE`
-/// bytes each, 4 MiB in all.
+/// callback: one credit window per lane, 48 frames of at most `MAX_CHANNEL_MESSAGE_SIZE`
+/// bytes each, 3 MiB in all.
 pub const INBOUND_PEER_FRAME_CAPACITY: usize =
     CHANNEL_POOL_SIZE as usize * LANE_CREDIT_WINDOW as usize;
 
@@ -62,8 +63,8 @@ pub enum InboundFrameAdmission {
     Admitted(AdmittedInboundFrame),
     /// A credit frame decoded and was applied to this end's sends; nothing is dispatched.
     Credit,
-    /// The transport envelope could not be decoded exactly.
-    Malformed(rings_codec::Error),
+    /// The transport frame header, wire version, or credit payload was invalid.
+    Malformed(InboundFrameError),
     /// The frame exceeds the data-channel protocol ceiling.
     Oversized {
         /// Received wire bytes.

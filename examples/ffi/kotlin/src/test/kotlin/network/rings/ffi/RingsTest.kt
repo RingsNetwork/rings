@@ -71,14 +71,24 @@ class RingsTest {
                         "fixture-body".encodeToByteArray(),
                     )
                     assertEquals("fixture-stream", stream)
-                    assertEquals(
-                        1,
-                        second.waitForE2eStream(
-                            stream,
-                            timeoutMillis = 250,
-                            pollMillis = 10,
-                        ).size,
+                    val frames = second.waitForE2eStream(
+                        stream,
+                        timeoutMillis = 250,
+                        pollMillis = 10,
                     )
+                    assertEquals(1, frames.size)
+                    assertEquals(
+                        "Zml4dHVyZS1ib2R5",
+                        frames.single().string("plaintext"),
+                    )
+                    val handshake = second.waitForE2eEvent(timeoutMillis = 250, pollMillis = 10) {
+                        it.stringOrNull("kind") == "handshakeRequest"
+                    }
+                    assertEquals(null, handshake.stringOrNull("plaintext"))
+                    assertEquals(null, handshake.stringOrNull("stream_id"))
+                    assertFailsWith<RingsFfiException> {
+                        handshake.string("plaintext")
+                    }
                 }
             }
     }

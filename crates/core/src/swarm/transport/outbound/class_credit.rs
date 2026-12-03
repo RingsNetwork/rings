@@ -114,10 +114,20 @@ impl OutboundWorker {
             if !matches!(slot, ClassCredit::Idle) {
                 continue;
             }
+            let channel_lane = class.channel_lane();
+            match admitted.connection().try_reserve_send_credit(channel_lane) {
+                Ok(Some(credit)) => {
+                    self.hold_credit(class, attempt, Ok(credit));
+                    continue;
+                }
+                Err(error) => {
+                    self.hold_credit(class, attempt, Err(error));
+                    continue;
+                }
+                Ok(None) => {}
+            }
             // The wait owns the lane's credit state only, so a long wait pins no connection.
-            let credit = admitted
-                .connection()
-                .reserve_send_credit(class.channel_lane());
+            let credit = admitted.connection().reserve_send_credit(channel_lane);
             let mut wait: CreditWaitFuture =
                 Box::pin(async move { (class, attempt, credit.await) });
             match (&mut wait).now_or_never() {

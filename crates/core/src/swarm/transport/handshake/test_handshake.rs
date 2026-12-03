@@ -7,7 +7,8 @@ use crate::dht::Did;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::ConnectNodeSend;
+use crate::message::ConnectNode;
+use crate::message::ConnectStep;
 use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::message::MessageVerificationExt;
@@ -77,14 +78,13 @@ fn handshake_of(node: &Node, peer: Did) -> Result<Option<Handshake>> {
         .and_then(|attempt| lifecycles.handshake(attempt).cloned()))
 }
 
-/// The hops that delivered to `node` a `ConnectNodeSend` signed by `origin`, draining its inbox.
+/// The hops that delivered to `node` an initiator `Message::Connect` signed by `origin`, draining its inbox.
 async fn offer_hops(node: &Node, origin: Did) -> Vec<Did> {
     let mut hops = Vec::new();
     while let Some(payload) = node.try_listen_once().await {
-        let is_offer = payload
-            .transaction
-            .data::<Message>()
-            .is_ok_and(|message| matches!(message, Message::ConnectNodeSend(_)));
+        let is_offer = payload.transaction.data::<Message>().is_ok_and(
+            |message| matches!(message, Message::Connect(msg) if msg.step.is_initiator_step()),
+        );
         if is_offer && payload.transaction.signer() == origin {
             hops.push(payload.last_hop_signer());
         }
@@ -347,12 +347,14 @@ async fn test_answered_and_answering_generations_refuse_a_delayed_offer() -> Res
         .transport
         .protocol_egress()
         .originate(
-            Message::ConnectNodeSend(ConnectNodeSend::initial_offer(
+            Message::Connect(ConnectNode::initial_offer(
                 offer
                     .transaction
                     .data::<Message>()
                     .and_then(|message| match message {
-                        Message::ConnectNodeSend(offer) => Ok(offer.handshake),
+                        Message::Connect(offer) if offer.step.is_initiator_step() => {
+                            Ok(offer.handshake)
+                        }
                         _ => Err(Error::InvalidMessage("not an offer".to_string())),
                     })?,
                 first.swarm.dht_protocol_mode(),
@@ -385,7 +387,7 @@ async fn test_unretraceable_offer_reserves_nothing_and_a_retry_succeeds() -> Res
         SignalingPath::outbound().forwarded(stranger)?,
     )
     .await?;
-    let Message::ConnectNodeSend(offer) = broken.transaction.data::<Message>()? else {
+    let Message::Connect(offer) = broken.transaction.data::<Message>()? else {
         return Err(Error::InvalidMessage("not an offer".to_string()));
     };
     assert!(matches!(
@@ -419,7 +421,7 @@ async fn test_unretraceable_offer_reserves_nothing_and_a_retry_succeeds() -> Res
         SignalingPath::outbound().forwarded(node2.did())?,
     )
     .await?;
-    let Message::ConnectNodeSend(offer) = retry.transaction.data::<Message>()? else {
+    let Message::Connect(offer) = retry.transaction.data::<Message>()? else {
         return Err(Error::InvalidMessage("not an offer".to_string()));
     };
     node1
@@ -699,8 +701,7 @@ async fn test_handshake_refuses_sdp_below_min_max_message_size() -> Result<()> {
         )
         .await?;
     let (attempt1, offer_payload) = node1.swarm.offer_connection(node2.did()).await?;
-    let Message::ConnectNodeSend(mut small_offer) = offer_payload.transaction.data::<Message>()?
-    else {
+    let Message::Connect(mut small_offer) = offer_payload.transaction.data::<Message>()? else {
         return Err(Error::InvalidMessage("not an offer".to_string()));
     };
     small_offer.handshake = handshake_with_limit(&small_offer.handshake, MIN_MAX_MESSAGE_SIZE - 1)?;
@@ -741,7 +742,7 @@ async fn test_handshake_refuses_sdp_below_min_max_message_size() -> Result<()> {
     );
 
     // 2. An answer below MIN_MAX_MESSAGE_SIZE is refused and abandons the pending offer.
-    let Message::ConnectNodeSend(valid_offer) = offer_payload.transaction.data::<Message>()? else {
+    let Message::Connect(valid_offer) = offer_payload.transaction.data::<Message>()? else {
         return Err(Error::InvalidMessage("not an offer".to_string()));
     };
     let OfferReply::Answer(Some(mut created_answer)) = node2
@@ -790,9 +791,7 @@ async fn test_handshake_refuses_sdp_below_min_max_message_size() -> Result<()> {
 
     // 3. At exactly MIN_MAX_MESSAGE_SIZE, both offer and answer succeed and record the floor.
     let (attempt_ok, offer_ok_payload) = node1.swarm.offer_connection(node2.did()).await?;
-    let Message::ConnectNodeSend(mut floor_offer) =
-        offer_ok_payload.transaction.data::<Message>()?
-    else {
+    let Message::Connect(mut floor_offer) = offer_ok_payload.transaction.data::<Message>()? else {
         return Err(Error::InvalidMessage("not an offer".to_string()));
     };
     floor_offer.handshake = handshake_with_limit(&floor_offer.handshake, MIN_MAX_MESSAGE_SIZE)?;
@@ -936,7 +935,7 @@ async fn test_rejected_offer_is_pure_no_op_across_all_pre_reconciliation_rejecti
         )
         .await?;
     let (_attempt1, offer_payload) = node1.swarm.offer_connection(node2.did()).await?;
-    let Message::ConnectNodeSend(valid_offer) = offer_payload.transaction.data::<Message>()? else {
+    let Message::Connect(valid_offer) = offer_payload.transaction.data::<Message>()? else {
         return Err(Error::InvalidMessage("not an offer".to_string()));
     };
     let original_conn = node2
@@ -1617,15 +1616,15 @@ async fn test_zero_step_and_three_step_custom_transports_establish_admitted_dht_
         };
         // `a3_resp` is currently in `Handshake::Answering`: feeding a forged report to `a3_resp`
         // with `expected = None` (`accept_answer_step`) must be rejected without touching its slot!
-        let Message::ConnectNodeReport(ans1_msg) = ans1.transaction.data::<Message>()? else {
-            panic!("expected ConnectNodeReport");
+        let Message::Connect(ans1_msg) = ans1.transaction.data::<Message>()? else {
+            panic!("expected Connect answer");
         };
         let forged_to_responder = a3_init
             .swarm
             .transport
             .application_egress()
             .originate(
-                Message::ConnectNodeReport(ans1_msg.clone()),
+                Message::Connect(ans1_msg.clone()),
                 a3_resp.did(),
                 Some(a3_init.did()),
             )
@@ -1636,7 +1635,7 @@ async fn test_zero_step_and_three_step_custom_transports_establish_admitted_dht_
                 .accept_answer_step(forged_to_responder)
                 .await
                 .is_err(),
-            "Answering generation must reject inbound ConnectNodeReport"
+            "Answering generation must reject inbound responder Connect"
         );
         // First step-1 report succeeds on `a3_init`; a second distinct signed step-1 report for the
         // same generation is rejected before touching the backend!
@@ -1648,7 +1647,7 @@ async fn test_zero_step_and_three_step_custom_transports_establish_admitted_dht_
             .transport
             .application_egress()
             .originate(
-                Message::ConnectNodeReport(ans1_msg),
+                Message::Connect(ans1_msg),
                 a3_init.did(),
                 Some(a3_resp.did()),
             )
@@ -1831,33 +1830,35 @@ async fn test_zero_step_and_three_step_custom_transports_establish_admitted_dht_
         let (g_attempt, Some(_offer0)) = g1.swarm.offer_connection_step(g2.did()).await? else {
             panic!("expected step-0 offer");
         };
-        let forged_step7 = g2
+        assert!(
+            ConnectStep::continuation(7, false, [0x77; 16]).is_err(),
+            "non-final step 7 must be unrepresentable in ConnectStep"
+        );
+        let forged_step3 = g2
             .swarm
             .transport
             .application_egress()
             .originate(
-                Message::ConnectNodeReport(crate::message::ConnectNodeReport {
-                    step_index: 7,
-                    final_step: false,
-                    session_id: Some([0x77; 16]),
-                    handshake: Bytes::from_static(&[0xff, 0x01, 0x02]),
-                    dht_protocol_mode: g2.swarm.transport.dht_protocol_mode(),
-                    relay_custody: g2.swarm.transport.dht.relay_custody(),
-                }),
+                Message::Connect(ConnectNode::new(
+                    ConnectStep::continuation(3, false, [0x77; 16])?,
+                    Bytes::from_static(&[0xff, 0x01, 0x02]),
+                    g2.swarm.transport.dht_protocol_mode(),
+                    g2.swarm.transport.dht.relay_custody(),
+                )),
                 g1.did(),
                 Some(g2.did()),
             )
             .await?;
         assert!(matches!(
             g1.swarm
-                .accept_answer_step_for(g_attempt, forged_step7)
+                .accept_answer_step_for(g_attempt, forged_step3)
                 .await,
             Err(Error::InvalidMessage(_))
         ));
         assert_eq!(
             g1.swarm.transport.pending_connection_count()?,
             1,
-            "pre-claim MAX_HANDSHAKE_STEPS violation must not abandon live Sent(0) slot"
+            "pre-claim step mismatch must not abandon live Sent(0) slot"
         );
         g1.swarm.abandon_connection_attempt(g_attempt).await;
         assert_eq!(g1.swarm.transport.pending_connection_count()?, 0);
@@ -1907,8 +1908,8 @@ async fn test_zero_step_and_three_step_custom_transports_establish_admitted_dht_
             panic!("expected step-2 continuation offer");
         };
 
-        let Message::ConnectNodeSend(mut step2_msg) = offer2.transaction.data::<Message>()? else {
-            panic!("expected ConnectNodeSend");
+        let Message::Connect(mut step2_msg) = offer2.transaction.data::<Message>()? else {
+            panic!("expected Connect continuation");
         };
         let flipped_custody = if step2_msg.relay_custody.holds() {
             crate::dht::RelayCustody::HoldsNone

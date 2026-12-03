@@ -12,7 +12,7 @@
 //!
 //! What is production and what is a replica:
 //! - **Production, run unchanged in state transitions:** [`ProbeClock`] (period 3 ticks, deadline
-//!   9 ticks from issue) keyed by [`ProbeRequest`], and `rings_transport`'s per-lane credit
+//!   9 ticks from issue) keyed by `u64` probe nonce, and `rings_transport`'s per-lane credit
 //!   state machines ([`CreditWindow`], [`SendCredit`], [`ReceiveWindow`], [`CreditIndex`]) for
 //!   both control lane 0 and the pooled data lane.
 //! - **Production, differentially refined across reachable steps:** [`SenderBounded`]
@@ -84,8 +84,6 @@ use super::PEER_LIVENESS_TIMEOUT_MS;
 use crate::dht::Did;
 use crate::fair_admission::AdmissionLedger;
 use crate::fair_admission::ReservedCapacity;
-use crate::message::ProbeRequest;
-use crate::message::ProvisionalEpoch;
 use crate::swarm::callback::InboundCapacity;
 use crate::swarm::callback::InboundLane;
 use crate::swarm::callback::InboundRequest;
@@ -297,17 +295,14 @@ struct LivenessModel {
     discipline: Discipline,
 }
 
-/// The production challenge of probe `n`.
-fn challenge(n: u8) -> ProbeRequest {
-    ProbeRequest {
-        epoch: ProvisionalEpoch::from_unix_seconds(0),
-        nonce: [n; 32],
-    }
+/// The production nonce of probe `n`.
+const fn challenge(n: u8) -> u64 {
+    n as u64
 }
 
-/// The probe number of `request`, the inverse of [`challenge`].
-fn probe_number(request: ProbeRequest) -> u8 {
-    request.nonce[0]
+/// The probe number of `nonce`, the inverse of [`challenge`].
+const fn probe_number(nonce: u64) -> u8 {
+    nonce as u8
 }
 
 /// Milliseconds at tick `now`.
@@ -593,7 +588,7 @@ impl LivenessModel {
             Discipline::ReissueOverOutstanding => {
                 let first = state.clock.outstanding_since_ms().unwrap_or(now);
                 state.clock.outstanding = Some(Outstanding {
-                    request: challenge(n),
+                    nonce: challenge(n),
                     issued_ms: first,
                     queued: false,
                 });
@@ -703,7 +698,7 @@ impl LivenessModel {
             }
             Frame::Chatter if self.discipline == Discipline::InboundClears => {
                 if let Some(outstanding) = state.clock.outstanding {
-                    state.clock.answer(outstanding.request);
+                    state.clock.answer(outstanding.nonce);
                 }
             }
             Frame::Request | Frame::Probe(_) | Frame::Chunk(_) | Frame::Chatter => {}

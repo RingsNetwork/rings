@@ -31,10 +31,10 @@ use crate::core::transport::ConnectionInterface;
 use crate::core::transport::ConnectionStateSnapshot;
 use crate::core::transport::HandshakeStep;
 use crate::core::transport::IrrevocableSendGuard;
+use crate::core::transport::OutboundWireFrame;
 use crate::core::transport::SendPermit;
 use crate::core::transport::TransportConnectionState;
 use crate::core::transport::TransportInterface;
-use crate::core::transport::TransportMessage;
 use crate::delivery::DeliveryFuture;
 use crate::error::Error;
 use crate::error::Result;
@@ -376,6 +376,10 @@ impl DummyConnection {
                     if WITHHELD_CREDIT.with(|withheld| withheld.borrow().contains(&conn.rand_id)) {
                         continue;
                     }
+                    if self::state::hold_signal_if_partitioned(&conn.rand_id, index.lane(), signal)
+                    {
+                        continue;
+                    }
                     if let Some(remote) = conn.remote_conn() {
                         remote.callback.link_credit().apply(index.lane(), signal);
                     }
@@ -415,6 +419,9 @@ impl DummyConnection {
                 } else {
                     self.callback.on_channel_close().await;
                 }
+            }
+            Event::RemotePeerClose => {
+                self.apply_remote_peer_close_inline().await;
             }
             Event::Message(frame, lane) => {
                 if CONTROLLED.with(|c| c.get()) {
@@ -696,7 +703,7 @@ impl FrameSink for DummyConnection {
     /// purpose), so the lane needs no channel of its own here.
     async fn send_frame(
         &self,
-        frame: TransportMessage,
+        frame: OutboundWireFrame,
         lane: ChannelLane,
         permit: SendPermit,
     ) -> Result<DeliveryFuture> {
@@ -716,11 +723,11 @@ impl FrameSink for DummyConnection {
             send_gate.notified().await;
             set_parked(&SEND_MESSAGE_GATE_PARKED, false);
         }
-        let count = match frame {
-            TransportMessage::Custom(_) => FrameCount::Payload(Arc::clone(&self.dispatched)),
-            TransportMessage::Signal(_) => FrameCount::Credit,
+        let count = match &frame {
+            OutboundWireFrame::Custom(_) => FrameCount::Payload(Arc::clone(&self.dispatched)),
+            OutboundWireFrame::Signal(_) => FrameCount::Credit,
         };
-        let data = rings_codec::serialize(&frame).map(Bytes::from)?;
+        let data = frame.into_wire_bytes();
         if !permit.allows() {
             return Err(Error::SendPermitRevoked);
         }
@@ -733,13 +740,25 @@ impl FrameSink for DummyConnection {
         if !permit.allows() {
             return Err(Error::SendPermitRevoked);
         }
-        let target = if DROP_MESSAGES.with(|drop| drop.get()) {
+        let target = if DROP_MESSAGES.with(std::cell::Cell::get)
+            || self::state::is_silently_killed_remote(&self.remote_rand_id)
+        {
             DummySendTarget::Drop
         } else {
-            DummySendTarget::Deliver(
-                self.remote_conn()
-                    .ok_or(Error::DummyRemoteConnectionUnavailable)?,
-            )
+            match self.remote_conn() {
+                Some(remote) => DummySendTarget::Deliver(remote),
+                // In controlled simulations, if this link was paired (`remote_rand_id.is_some()`)
+                // and the remote closed on the other side of a partition while our `RemotePeerClose`
+                // was dropped or has not yet arrived, local sends succeed and vanish on the wire
+                // rather than leaking cross-partition close state via `DummyRemoteConnectionUnavailable`.
+                None if CONTROLLED.with(std::cell::Cell::get)
+                    && self::state::FAULT_WIRE_MODE.with(std::cell::Cell::get)
+                    && self.remote_rand_id().is_some() =>
+                {
+                    DummySendTarget::Drop
+                }
+                None => return Err(Error::DummyRemoteConnectionUnavailable),
+            }
         };
         let retirement_fence = self.retirement_fence();
         let mut permit_retirement =

@@ -27,10 +27,10 @@ use crate::dht::PeerRingAction;
 use crate::dht::TopoInfo;
 use crate::error::Error;
 use crate::error::Result;
+use crate::message::EntrySyncPush;
 use crate::message::Leave;
 use crate::message::Message;
 use crate::message::PayloadSender;
-use crate::message::SyncEntriesWithSuccessor;
 use crate::utils::sleep;
 
 /// Maximum wait for the data channel to open after the peer connection is usable.
@@ -390,7 +390,7 @@ impl SwarmTransport {
             .and_then(|action| action.coalesced_storage_sync_deliveries())
         {
             join_all(deliveries.into_iter().map(|delivery| async move {
-                let msg = SyncEntriesWithSuccessor::from_delivery(delivery);
+                let msg = EntrySyncPush::from_delivery(delivery);
                 let _ = self.send_storage_sync_tracked(msg).await;
             }))
             .await;
@@ -494,6 +494,8 @@ impl SwarmTransport {
                 self.is_routable_active_candidate(peer, &active)
             });
             observe_confirmation();
+            self.dht
+                .observe_relay_custody(reporter, reported.relay_custody)?;
             let action = self
                 .dht
                 .stabilize_reported_by(reporter, request_id, confirmed)?;
@@ -502,8 +504,8 @@ impl SwarmTransport {
         })
     }
 
-    /// Record passive 1-hop bridge reachability hints from a correlated topology report while
-    /// `reporter` remains a routable active connection.
+    /// Record passive 1-hop bridge reachability hints and relay custody from a correlated
+    /// topology report while `reporter` remains a routable active connection.
     pub(crate) fn sync_routable_topology_bridges(
         &self,
         reporter: Did,
@@ -514,6 +516,8 @@ impl SwarmTransport {
             if !self.is_routable_active_candidate(reporter, &active) {
                 return Ok(());
             }
+            self.dht
+                .observe_relay_custody(reporter, reported.relay_custody)?;
             let capacity = self.dht.successors().capacity();
             let unconfirmed = reported.unconfirmed_peers(self.dht.did, capacity, |peer| {
                 self.is_routable_active_candidate(peer, &active)
@@ -592,6 +596,7 @@ impl SwarmTransport {
     /// Every peer is disconnected even if another's disconnect fails; the first failure is
     /// returned.
     pub(crate) async fn close(&self) -> Result<()> {
+        self.app_originator.clear();
         let mut peers = self.with_connection_lifecycle(|| Ok(self.peer_lifecycles()?.close()))?;
         peers.extend(
             self.transport

@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 use crate::swarm::transport::PEER_LIVENESS_PERIOD_MS;
 
 mod delivery;
+pub(crate) mod fault;
 pub(crate) mod model;
 mod observations;
 mod service;
@@ -29,14 +30,19 @@ mod spawn;
 use delivery::inspect_message;
 use delivery::refresh_delivery_cache;
 use delivery::remove_cached_delivery;
+pub(crate) use delivery::DeliveryOrigin;
 pub(crate) use delivery::DeliveryStrategy;
 pub(crate) use delivery::ScheduledDelivery;
 pub(crate) use delivery::ScheduledDeliveryClass;
+pub(crate) use fault::DropRatePpm;
+pub(crate) use fault::FaultRng;
+pub(crate) use fault::FaultVerdict;
+pub(crate) use fault::NetworkFaultPolicy;
+pub(crate) use fault::TimeWindow;
 pub(crate) use observations::observe_inbound_capacity;
 pub(crate) use observations::observe_outbound_global_capacity;
 pub(crate) use observations::observe_outbound_peer_capacity;
 pub(crate) use observations::observe_reassembly_pending;
-pub(crate) use observations::record_control_waited_for_reassembly;
 pub(crate) use observations::record_outbound_submission;
 pub(crate) use observations::record_protection_violation;
 pub(crate) use observations::record_reassembly_advance;
@@ -307,10 +313,6 @@ impl ProtectionObservations {
 
     fn record(&mut self, layer: ProtectionLayer) {
         self.violations.insert(layer);
-    }
-
-    fn record_control_waited_for_reassembly(&mut self) {
-        self.control_waited_for_reassembly = true;
     }
 
     fn record_storage_progress_between_entries(&mut self) {
@@ -749,11 +751,12 @@ mod tests {
     use crate::dht::StorageSyncDestination;
     use crate::dht::StorageSyncPurpose;
     use crate::ecc::SecretKey;
-    use crate::message::test_probe_request;
+    use crate::message::EntrySync;
+    use crate::message::EntrySyncPush;
     use crate::message::Message;
     use crate::message::MessagePayload;
     use crate::message::MessageSigner;
-    use crate::message::SyncEntriesWithSuccessor;
+    use crate::message::NotifyPredecessorSend;
 
     #[tokio::test(start_paused = true)]
     async fn same_seed_replays_clock_uuid_and_delivery_choices() {
@@ -771,31 +774,22 @@ mod tests {
         let did = session.delegator_did();
         let fixtures = [
             (
-                Message::ProbeRequest(test_probe_request(1)),
+                Message::NotifyPredecessorSend(NotifyPredecessorSend { did }),
                 ScheduledDeliveryClass::Control,
             ),
             (
-                Message::SyncEntriesWithSuccessor(SyncEntriesWithSuccessor {
+                Message::EntrySync(EntrySync::Push(EntrySyncPush {
                     purpose: StorageSyncPurpose::AdditiveRepair,
                     destination: StorageSyncDestination::PhysicalOwner(did),
                     data: Vec::new(),
-                }),
+                })),
                 ScheduledDeliveryClass::Storage,
-            ),
-            (
-                Message::Chunk(Chunk {
-                    chunk: [0, 1],
-                    data: Bytes::from_static(b"chunk"),
-                    meta: ChunkMeta::default(),
-                }),
-                ScheduledDeliveryClass::Reassembly,
             ),
             (
                 Message::custom(b"application").expect("custom message must encode"),
                 ScheduledDeliveryClass::Application,
             ),
         ];
-        let fixtures_len = fixtures.len() as u64;
         for (sequence, (message, expected)) in fixtures.into_iter().enumerate() {
             let wire = MessagePayload::new_send(
                 message,
@@ -812,6 +806,19 @@ mod tests {
                 expected
             );
         }
+        let fragment = Chunk {
+            chunk: [0, 1],
+            data: Bytes::from_static(b"chunk"),
+            meta: ChunkMeta::default(),
+        }
+        .to_wire()
+        .expect("fragment frame must encode");
+        assert_eq!(
+            inspect_message(99, &fragment)
+                .expect("fragment must classify")
+                .0,
+            ScheduledDeliveryClass::Reassembly
+        );
         // A link-control frame is the link's own: its class carries no deadline and it names no
         // transaction.
         let digest = session.delegation().digest().expect("session must digest");
@@ -819,7 +826,7 @@ mod tests {
             .to_wire()
             .expect("control frame must encode");
         assert_eq!(
-            inspect_message(fixtures_len, &control).expect("control frame must classify"),
+            inspect_message(100, &control).expect("control frame must classify"),
             (ScheduledDeliveryClass::LinkControl, None)
         );
         for strategy in [
@@ -872,10 +879,12 @@ mod tests {
             connection_generation: "retired-generation".to_owned(),
             transaction_id: None,
             class: ScheduledDeliveryClass::Lifecycle,
+            origin: super::DeliveryOrigin::Local,
             bytes: 0,
             enqueued_virtual_ms: 0,
             deadline_virtual_ms: None,
             lane: None,
+            content_digest: [0_u8; 32],
         };
 
         assert!(matches!(

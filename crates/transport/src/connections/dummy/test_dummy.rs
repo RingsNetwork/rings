@@ -23,12 +23,12 @@ use crate::callback::InnerTransportCallback;
 use crate::callback::NodeFramePool;
 use crate::core::callback::TransportCallback;
 use crate::core::credit::LANE_CREDIT_WINDOW;
+use crate::core::frame::encode_custom_frame;
 use crate::core::pool::ChannelLane;
 use crate::core::transport::ConnectionInterface;
 use crate::core::transport::IrrevocableSendGuard;
 use crate::core::transport::SendPermit;
 use crate::core::transport::TransportConnectionState;
-use crate::core::transport::TransportMessage;
 use crate::core::transport::MAX_CHANNEL_MESSAGE_SIZE;
 use crate::error::Error;
 use crate::notifier::Notifier;
@@ -130,8 +130,7 @@ impl ConnectedReceiver {
             Notifier::default(),
             NodeFramePool::new(),
         );
-        let data = rings_codec::serialize(&TransportMessage::Custom(Bytes::from_static(&[1])))
-            .map(Bytes::from)
+        let data = encode_custom_frame(Bytes::from_static(&[1]))
             .expect("dummy transport frame must serialize");
         Self {
             remote: Arc::new(DummyConnection::new(callback, Arc::default())),
@@ -281,10 +280,10 @@ async fn test_queued_dummy_message_holds_its_place_in_the_receiver_window() {
     )
     .expect("first dummy frame must enter the controlled queue");
     assert_eq!(controlled::pending(), 1);
-    assert_eq!(remote.callback.link_credit().occupancy(), [1, 0, 0, 0]);
+    assert_eq!(remote.callback.link_credit().occupancy(), [1, 0, 0]);
 
     controlled::enable(false);
-    assert_eq!(remote.callback.link_credit().occupancy(), [0, 0, 0, 0]);
+    assert_eq!(remote.callback.link_credit().occupancy(), [0, 0, 0]);
 }
 
 /// A frame beyond the receiver's credit is refused by the receiver, and the refusal does not

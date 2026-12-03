@@ -83,11 +83,11 @@ pub struct OnionInvokeDescriptorBody {
     /// Signed per-`(node, shape, backend)` quota policy.
     pub policy: OnionInvokePolicy,
     /// Process start timestamp in milliseconds since Unix epoch.
-    pub started_at_ms: u128,
+    pub started_at_ms: u64,
     /// Freshness window `T` in milliseconds.
     pub fresh_for_ms: u64,
     /// Lease end `ℓ` in milliseconds since Unix epoch.
-    pub expires_at_ms: u128,
+    pub expires_at_ms: u64,
     /// Node software version.
     pub version: String,
 }
@@ -182,11 +182,11 @@ struct OnionInvokeDescriptorBodyRef<'a> {
     /// Signed per-`(node, shape, backend)` quota policy.
     policy: &'a OnionInvokePolicy,
     /// Process start timestamp in milliseconds since Unix epoch.
-    started_at_ms: u128,
+    started_at_ms: u64,
     /// Freshness window `T` in milliseconds.
     fresh_for_ms: u64,
     /// Lease end `ℓ` in milliseconds since Unix epoch.
-    expires_at_ms: u128,
+    expires_at_ms: u64,
     /// Node software version.
     version: &'a str,
 }
@@ -220,14 +220,14 @@ pub struct OnionInvokeDescriptor {
     /// Signed per-`(node, shape, backend)` quota policy.
     pub policy: OnionInvokePolicy,
     /// Process start timestamp in milliseconds since Unix epoch.
-    pub started_at_ms: u128,
+    pub started_at_ms: u64,
     /// When the reader last heard this descriptor, in milliseconds since Unix epoch (`0` until heard).
     #[serde(skip)]
     pub heartbeat_at_ms: u128,
     /// Freshness window `T` in milliseconds.
     pub fresh_for_ms: u64,
     /// Lease end `ℓ` in milliseconds since Unix epoch.
-    pub expires_at_ms: u128,
+    pub expires_at_ms: u64,
     /// Node software version.
     pub version: String,
     /// Signature covering every field above except `heartbeat_at_ms`.
@@ -333,7 +333,7 @@ impl SignedDescriptor for OnionInvokeDescriptor {
         self.heartbeat_at_ms
     }
 
-    fn descriptor_expires_at_ms(&self) -> u128 {
+    fn descriptor_expires_at_ms(&self) -> u64 {
         self.expires_at_ms
     }
 
@@ -381,7 +381,7 @@ pub(crate) struct OnionInvokeRegistration {
     /// Shared cell holding the current process epoch `e_n`.
     process_epoch: OnionProcessEpochCell,
     /// Process start timestamp in milliseconds since Unix epoch.
-    started_at_ms: u128,
+    started_at_ms: u64,
     /// Offered `(shape, backend)` pairs and their policies.
     offer: OnionInvokeOffer,
     /// Injected clock used for descriptor timestamps.
@@ -400,7 +400,7 @@ impl OnionInvokeRegistration {
         process_epoch: OnionProcessEpochCell,
         clock: SharedClock,
     ) -> Self {
-        let started_at_ms = clock.now_ms();
+        let started_at_ms = u64::try_from(clock.now_ms()).unwrap_or(u64::MAX);
         Self {
             heartbeat_interval,
             node_type,

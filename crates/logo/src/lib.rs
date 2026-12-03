@@ -103,15 +103,11 @@ pub fn generate_assets() -> Result<Vec<GeneratedAsset>, LogoError> {
             contents: specification,
         },
         GeneratedAsset {
-            path: "examples/frontend/assets/icons/rings.svg",
-            contents: dark_svg.clone(),
-        },
-        GeneratedAsset {
-            path: "examples/frontend/assets/icons/favicon.svg",
+            path: "assets/logo/rings-adaptive.svg",
             contents: adaptive_svg.clone(),
         },
         GeneratedAsset {
-            path: "examples/frontend/assets/social/card.svg",
+            path: "assets/logo/rings-social-card.svg",
             contents: social_card,
         },
         GeneratedAsset {

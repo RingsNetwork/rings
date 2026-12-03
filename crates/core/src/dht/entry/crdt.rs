@@ -12,37 +12,27 @@
 //!   visible(v, d)  ≜  values[v] = d ∧ (register = ⊥ ∨ register ≤ d.version) ∧ ¬covered(v, d)
 //! ```
 //!
-//! A remove covers a payload's dots up to its own, not one exact dot, because `values` keeps
-//! only the greatest dot per payload: a dot superseded by a later dot of the same payload is
-//! forgotten, so a remove naming only the surviving dot would let a stale replica that still
-//! holds the superseded one resurrect the payload (#874). Under the covering remove the
-//! forgotten dot needs no storage at all, and the carrier is an LWW element set: a remove at
-//! `r` wins over every add of the payload at or below `r`, an add above `r` wins over it.
-//! "At or below" is the dot order, which leads with the hybrid logical time: a re-add issued
-//! after the remove in real time by a writer whose clock runs behind (by at most `σ`) can lie
-//! below `r` and stays removed. A value-witness remove carries no dot, so each owner covers the
-//! dot it holds when the remove arrives; delivered after the same client's re-add, it covers
-//! that re-add too. A remove that must not outrun its issuer's view names the issuer's dots
-//! (the dot-witness path of `Entry::tombstone`).
-//!
 //! Semilattice laws:
-//! - `DataTopicBuffer` join is the product of three join-semilattices, `register` under `max`
-//!   and `values`, `removes` under pointwise `max`, followed by the normalization
-//!   `DataTopicBuffer::new`. The normalization is a closure operator whose dropped elements stay
-//!   dropped under every further join (a floor and a covering remove only grow), so the join is
-//!   idempotent, commutative, and associative over normalized carriers. A data topic and a relay
-//!   inbox are the same carrier; their per-kind authority, tombstone cap, and element horizon
-//!   are enforced by the entry, not by a second set type.
-//!
-//! Constructor postconditions:
-//! - `DataTopicBuffer::new` preserves only values and removes whose dot is at or after the reset
-//!   floor when a reset floor exists, and only values no remove covers.
+//! - `DataTopicBuffer` join is the product of join-semilattices (`register`/`co_registers`,
+//!   `values`/`co_values`, `removes`/`co_removes`, and `proofs`) under pointwise `max`, followed
+//!   by the closure operator `DataTopicBuffer::normalize`. Whenever cryptographic `proofs` are
+//!   present (`!proofs.is_empty()`), `normalize` projects strictly onto the cryptographically
+//!   proven sub-lattice so no unproven synthetic actor can inject or shadow signed state.
+
+mod wire;
 
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use serde::Deserialize;
 use serde::Serialize;
+use wire::WireEntryCrdt;
+pub(in crate::dht::entry) use wire::PROOF_CHUNK_SENTINEL_COUNTER;
+
+const _: () = assert!(
+    crate::consts::MAX_ADMITTED_HLC_COUNTER == PROOF_CHUNK_SENTINEL_COUNTER - 1,
+    "MAX_ADMITTED_HLC_COUNTER must match EntryVersion::after's exact ceiling"
+);
 
 use crate::algebra::JoinSemilattice;
 use crate::dht::Did;
@@ -86,18 +76,12 @@ impl EntryVersion {
         }
     }
 
-    /// The HLC issue step: `max(self, (l_f, c_f + 1, actor, operation))`. When `self`, the
-    /// version at the issuer's clock `(now, 0, …)`, already exceeds `floor`, it is returned, so
-    /// the millisecond follows the clock and the counter restarts at 0; only when `now ≤ l_f`
-    /// does the counter step at `floor`'s millisecond.
-    ///
-    /// Laws: `v.after(f) > f`; `v.after(f).logical_time_ms = max(v.logical_time_ms, l_f)`, so
-    /// strict ascent never advances the millisecond past the greater of the two; and
-    /// `counter < 2³²` per millisecond, totally: at `c_f = u32::MAX` the step is refused with
-    /// `EntryVersionAheadOfClock`, since the only way past it would advance the millisecond
-    /// beyond the floor, which the caller's cap forbids; the writer is refused, never made to
-    /// wait. The bound needs `2³²` versions issued after floors at one millisecond, more than
-    /// `4·10¹²` writes a second, so no writer reaches it.
+    /// Whether this version carries an attributed non-default write witness.
+    pub(super) fn has_write_witness(&self) -> bool {
+        !self.actor.is_default() && (!self.operation.is_default() || self.counter != 0)
+    }
+
+    /// The HLC issue step: `max(self, (l_f, c_f + 1, actor, operation))`.
     pub(super) fn after(self, floor: Option<Self>) -> Result<Self> {
         if self.counter >= PROOF_CHUNK_SENTINEL_COUNTER {
             return Err(Error::EntryVersionAheadOfClock);
@@ -143,9 +127,6 @@ impl EntryDot {
 
 /// Content address of one element: the Keccak-256 digest of its bytes.
 ///
-/// A remove names the payload it removes by this digest rather than by its bytes, so a
-/// tombstone costs a constant number of bytes whatever the payload size.
-///
 /// Law: `ElementDigest::of(u) = ElementDigest::of(v) ⟺ u = v`, up to Keccak-256 collision
 /// resistance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -180,7 +161,7 @@ impl ElementDigest {
 }
 
 /// Remove witness for one payload: it covers every add of the payload whose digest is `element`
-/// at or below `dot` (see the module documentation).
+/// at or below `dot`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EntryTombstone {
     /// Digest of the removed payload.
@@ -197,116 +178,6 @@ impl EntryTombstone {
             dot,
         }
     }
-}
-
-/// Sentinel logical timestamp marking packed wire metadata dots.
-const SENTINEL_TIME_MS: u128 = u64::MAX as u128;
-/// Sentinel counter identifying a packed co-author add-dot marker.
-const CO_DOT_SENTINEL_COUNTER: u32 = u32::MAX;
-/// Sentinel counter identifying a packed co-author reset-floor marker.
-const CO_REGISTER_SENTINEL_COUNTER: u32 = u32::MAX - 1;
-/// Sentinel counter identifying the start of a packed author-proof bundle.
-pub(super) const PROOF_CHUNK_SENTINEL_COUNTER: u32 = u32::MAX - 2;
-
-/// Return whether `version` is a reserved wire sentinel with counter `sentinel_counter`.
-fn is_sentinel_version(version: EntryVersion, sentinel_counter: u32) -> bool {
-    (version.logical_time_ms == SENTINEL_TIME_MS || version.logical_time_ms == u128::MAX)
-        && version.counter == sentinel_counter
-        && version.actor.is_default()
-        && version.operation.is_default()
-}
-
-/// Construct the wire sentinel version preceding a packed co-author dot.
-fn co_dot_sentinel_version() -> EntryVersion {
-    EntryVersion {
-        logical_time_ms: SENTINEL_TIME_MS,
-        counter: CO_DOT_SENTINEL_COUNTER,
-        actor: Did::default(),
-        operation: Did::default(),
-    }
-}
-
-/// Construct the wire sentinel version preceding a packed co-author reset floor.
-fn co_register_sentinel_version() -> EntryVersion {
-    EntryVersion {
-        logical_time_ms: SENTINEL_TIME_MS,
-        counter: CO_REGISTER_SENTINEL_COUNTER,
-        actor: Did::default(),
-        operation: Did::default(),
-    }
-}
-
-/// Construct the wire sentinel version introducing a packed author-proof bundle.
-fn data_proof_sentinel_version() -> EntryVersion {
-    EntryVersion {
-        logical_time_ms: SENTINEL_TIME_MS,
-        counter: PROOF_CHUNK_SENTINEL_COUNTER,
-        actor: Did::default(),
-        operation: Did::default(),
-    }
-}
-
-/// Number of raw proof-bundle bytes packed into one [`EntryDot`] chunk.
-const DOT_CHUNK_BYTES: usize = 52;
-/// Maximum serialized byte size allowed for a packed proof bundle.
-const MAX_PROOF_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
-
-/// Pack up to [`DOT_CHUNK_BYTES`] of a serialized proof bundle into an [`EntryDot`] at `chunk_index`.
-fn pack_proof_chunk(chunk: &[u8], chunk_index: usize) -> EntryDot {
-    let mut buf = [0u8; DOT_CHUNK_BYTES];
-    if let Some(prefix) = buf.get_mut(..chunk.len()) {
-        prefix.copy_from_slice(chunk);
-    }
-    let logical_time_ms = u128::from(u64::from_be_bytes(
-        buf.get(0..8)
-            .and_then(|s| s.try_into().ok())
-            .unwrap_or_default(),
-    ));
-    let counter = u32::from_be_bytes(
-        buf.get(8..12)
-            .and_then(|s| s.try_into().ok())
-            .unwrap_or_default(),
-    );
-    let actor_bytes: [u8; 20] = buf
-        .get(12..32)
-        .and_then(|s| s.try_into().ok())
-        .unwrap_or_default();
-    let op_bytes: [u8; 20] = buf
-        .get(32..52)
-        .and_then(|s| s.try_into().ok())
-        .unwrap_or_default();
-    EntryDot {
-        version: EntryVersion {
-            logical_time_ms,
-            counter,
-            actor: ethereum_types::H160::from(actor_bytes).into(),
-            operation: ethereum_types::H160::from(op_bytes).into(),
-        },
-        index: u32::try_from(chunk_index).unwrap_or(u32::MAX),
-    }
-}
-
-/// Unpack a [`DOT_CHUNK_BYTES`] proof-bundle slice from `dot`, verifying its expected `expected_chunk_idx`.
-fn unpack_proof_chunk(dot: EntryDot, expected_chunk_idx: usize) -> Result<[u8; DOT_CHUNK_BYTES]> {
-    if u32::try_from(expected_chunk_idx).ok() != Some(dot.index) {
-        return Err(Error::DataEntryWriteUnauthorized);
-    }
-    let low_time = u64::try_from(dot.version.logical_time_ms)
-        .map_err(|_| Error::DataEntryWriteUnauthorized)?;
-    let mut buf = [0u8; DOT_CHUNK_BYTES];
-    if let Some(slice) = buf.get_mut(0..8) {
-        slice.copy_from_slice(&low_time.to_be_bytes());
-    }
-    if let Some(slice) = buf.get_mut(8..12) {
-        slice.copy_from_slice(&dot.version.counter.to_be_bytes());
-    }
-    if let Some(slice) = buf.get_mut(12..32) {
-        slice.copy_from_slice(dot.version.actor.as_bytes());
-    }
-    if let Some(slice) = buf.get_mut(32..52) {
-        slice.copy_from_slice(dot.version.operation.as_bytes());
-    }
-    Ok(buf)
 }
 
 /// CRDT metadata carried beside the entry payload.
@@ -337,179 +208,21 @@ pub struct EntryCrdt {
     pub proofs: Vec<super::provenance::SignedDataMutation>,
 }
 
-/// Backward-compatible 3-field wire/disk representation of [`EntryCrdt`].
-#[derive(Serialize, Deserialize)]
-#[serde(rename = "EntryCrdt")]
-struct WireEntryCrdt {
-    /// Greatest LWW reset floor for the entry payload.
-    register: Option<EntryVersion>,
-    /// Element dots interleaved with sentinel-framed co-dots, co-registers, and proof chunks.
-    dots: Vec<EntryDot>,
-    /// Covering remove tombstones.
-    tombstones: Vec<EntryTombstone>,
-}
-
-impl From<EntryCrdt> for WireEntryCrdt {
-    fn from(crdt: EntryCrdt) -> Self {
-        let co_dot_sentinel = co_dot_sentinel_version();
-        let co_reg_sentinel = co_register_sentinel_version();
-        let proof_sentinel = data_proof_sentinel_version();
-        let mut dots = Vec::with_capacity(
-            crdt.dots
-                .len()
-                .saturating_add(crdt.co_dots.len().saturating_mul(2))
-                .saturating_add(crdt.co_registers.len().saturating_mul(2)),
-        );
-        dots.extend(crdt.dots);
-        dots.extend(crdt.co_dots.into_iter().flat_map(|(elem_idx, dot)| {
-            [
-                EntryDot {
-                    version: co_dot_sentinel,
-                    index: elem_idx,
-                },
-                dot,
-            ]
-        }));
-        dots.extend(crdt.co_registers.into_iter().flat_map(|version| {
-            [
-                EntryDot {
-                    version: co_reg_sentinel,
-                    index: 0,
-                },
-                EntryDot { version, index: 0 },
-            ]
-        }));
-        if !crdt.proofs.is_empty() {
-            if let Some(encoded) =
-                super::provenance::encode_proof_bundle_bounded(&crdt.proofs, MAX_PROOF_BUNDLE_BYTES)
-            {
-                if let Ok(byte_len) = u32::try_from(encoded.len()) {
-                    dots.push(EntryDot {
-                        version: proof_sentinel,
-                        index: byte_len,
-                    });
-                    for (chunk_idx, chunk) in encoded.chunks(DOT_CHUNK_BYTES).enumerate() {
-                        dots.push(pack_proof_chunk(chunk, chunk_idx));
-                    }
-                }
-            }
-        }
-        Self {
-            register: crdt.register,
-            dots,
-            tombstones: crdt.tombstones,
-        }
-    }
-}
-
-impl TryFrom<WireEntryCrdt> for EntryCrdt {
-    type Error = Error;
-
-    fn try_from(wire: WireEntryCrdt) -> Result<Self> {
-        let mut dots = Vec::with_capacity(wire.dots.len());
-        let mut co_dots = Vec::new();
-        let mut co_registers = Vec::new();
-        let mut proofs = Vec::new();
-        let mut saw_proof_sentinel = false;
-        let mut iter = wire.dots.into_iter();
-        while let Some(dot) = iter.next() {
-            if is_sentinel_version(dot.version, CO_DOT_SENTINEL_COUNTER) {
-                let co_dot = iter.next().ok_or(Error::DataEntryWriteUnauthorized)?;
-                co_dots.push((dot.index, co_dot));
-            } else if is_sentinel_version(dot.version, CO_REGISTER_SENTINEL_COUNTER) {
-                let reg_dot = iter.next().ok_or(Error::DataEntryWriteUnauthorized)?;
-                co_registers.push(reg_dot.version);
-            } else if is_sentinel_version(dot.version, PROOF_CHUNK_SENTINEL_COUNTER) {
-                if saw_proof_sentinel {
-                    return Err(Error::DataEntryWriteUnauthorized);
-                }
-                saw_proof_sentinel = true;
-                let byte_len = dot.index as usize;
-                if byte_len == 0 || byte_len > MAX_PROOF_BUNDLE_BYTES {
-                    return Err(Error::DataEntryWriteUnauthorized);
-                }
-                let chunk_count = byte_len.div_ceil(DOT_CHUNK_BYTES);
-                if chunk_count > iter.len() {
-                    return Err(Error::DataEntryWriteUnauthorized);
-                }
-                let mut raw = Vec::with_capacity(chunk_count.saturating_mul(DOT_CHUNK_BYTES));
-                for chunk_idx in 0..chunk_count {
-                    let chunk_dot = iter.next().ok_or(Error::DataEntryWriteUnauthorized)?;
-                    raw.extend_from_slice(&unpack_proof_chunk(chunk_dot, chunk_idx)?);
-                }
-                if raw
-                    .get(byte_len..)
-                    .is_none_or(|padding| padding.iter().any(|&b| b != 0))
-                {
-                    return Err(Error::DataEntryWriteUnauthorized);
-                }
-                raw.truncate(byte_len);
-                proofs = super::provenance::decode_proof_bundle(&raw)?;
-            } else {
-                dots.push(dot);
-            }
-        }
-        Ok(Self {
-            register: wire.register,
-            dots,
-            tombstones: wire.tombstones,
-            co_dots,
-            co_registers,
-            proofs,
-        })
-    }
-}
-
 impl EntryCrdt {
-    /// Encode `proofs` as a sentinel-framed sequence of packed [`EntryDot`] chunks.
-    pub(crate) fn encode_proof_dots(
-        proofs: &[super::provenance::SignedDataMutation],
-    ) -> Vec<EntryDot> {
-        let mut dots = Vec::new();
-        if let Some(encoded) =
-            super::provenance::encode_proof_bundle_bounded(proofs, MAX_PROOF_BUNDLE_BYTES)
-        {
-            if let Ok(byte_len) = u32::try_from(encoded.len()) {
-                dots.push(EntryDot {
-                    version: data_proof_sentinel_version(),
-                    index: byte_len,
-                });
-                for (chunk_idx, chunk) in encoded.chunks(DOT_CHUNK_BYTES).enumerate() {
-                    dots.push(pack_proof_chunk(chunk, chunk_idx));
-                }
-            }
-        }
-        dots
-    }
-
-    /// Decode packed [`EntryDot`] proof chunks back into [`super::provenance::SignedDataMutation`] records.
-    pub(crate) fn decode_proof_dots(
-        dots: Vec<EntryDot>,
-    ) -> Vec<super::provenance::SignedDataMutation> {
-        if dots.is_empty() {
-            return Vec::new();
-        }
-        Self::try_from(WireEntryCrdt {
-            register: None,
-            dots,
-            tombstones: Vec::new(),
-        })
-        .map(|crdt| crdt.proofs)
-        .unwrap_or_default()
-    }
-
     /// Return whether any register or dot carries an attributed non-default write witness.
     pub(super) fn has_write_witness(&self) -> bool {
-        let witnessed = |version: &EntryVersion| {
-            !version.actor.is_default() && (!version.operation.is_default() || version.counter != 0)
-        };
-        self.register.as_ref().is_some_and(witnessed)
-            || self.co_registers.iter().any(witnessed)
+        self.register
+            .as_ref()
+            .is_some_and(EntryVersion::has_write_witness)
+            || self
+                .co_registers
+                .iter()
+                .any(EntryVersion::has_write_witness)
             || self
                 .dots
                 .iter()
                 .chain(self.co_dots.iter().map(|(_, dot)| dot))
-                .any(|dot| witnessed(&dot.version))
+                .any(|dot| dot.version.has_write_witness())
     }
 
     /// Return the bottom floor used only to lift legacy payloads without dots.
@@ -724,12 +437,139 @@ impl DataTopicBuffer {
         )
     }
 
-    /// Normalize full per-actor state:
-    /// - An attributed floor `co_registers[actor]` drops versions of that same `actor` below it
-    ///   (and unattributed versions below it); an unattributed floor drops all versions below it.
-    /// - An attributed remove `co_removes[digest][actor]` covers dots of that same `actor` at or
-    ///   below it (and unattributed dots at or below it); an unattributed remove covers all dots
-    ///   at or below it.
+    /// Merge attributed primary values/removes into `co_values`/`co_removes` and strip unproven
+    /// items whenever `proofs` is non-empty.
+    fn merge_and_filter_proven(
+        values: &BTreeMap<Bytes, EntryDot>,
+        co_values: &mut BTreeMap<Bytes, BTreeMap<Did, EntryDot>>,
+        removes: &BTreeMap<ElementDigest, EntryDot>,
+        co_removes: &mut BTreeMap<ElementDigest, BTreeMap<Did, EntryDot>>,
+        co_registers: &mut BTreeMap<Did, EntryVersion>,
+        proofs: &BTreeMap<super::provenance::DataProofKey, super::provenance::SignedDataMutation>,
+        value_digests: &BTreeMap<Bytes, ElementDigest>,
+    ) {
+        for (value, dot) in values {
+            if !dot.version.actor.is_default() {
+                let actor = dot.version.actor;
+                let actors = co_values.entry(value.clone()).or_default();
+                let replace = match value_digests.get(value).copied() {
+                    Some(digest) => {
+                        let cand_signed = has_add_proof(proofs, digest, actor, *dot);
+                        actors.get(&actor).is_none_or(|&curr| {
+                            let curr_signed = has_add_proof(proofs, digest, actor, curr);
+                            (cand_signed, *dot) > (curr_signed, curr)
+                        })
+                    }
+                    None => actors.get(&actor).is_none_or(|&curr| *dot > curr),
+                };
+                if replace {
+                    actors.insert(actor, *dot);
+                }
+            }
+        }
+        for (&element, &dot) in removes {
+            Self::insert_remove_with_proofs(&mut BTreeMap::new(), co_removes, proofs, element, dot);
+        }
+        if !proofs.is_empty() {
+            co_registers.retain(|&actor, &mut floor| has_register_proof(proofs, actor, floor));
+            for (value, actors) in co_values {
+                let digest = value_digests
+                    .get(value)
+                    .copied()
+                    .unwrap_or_else(|| ElementDigest(keccak256(value.as_ref())));
+                actors.retain(|&actor, &mut dot| has_add_proof(proofs, digest, actor, dot));
+            }
+            for (&digest, actors) in co_removes {
+                actors.retain(|&actor, &mut dot| has_remove_proof(proofs, digest, actor, dot));
+            }
+        }
+    }
+
+    /// Prune per-actor and unattributed adds covered by removes and promote the greatest surviving
+    /// dot into `values`.
+    fn retain_uncovered_values(
+        values: &mut BTreeMap<Bytes, EntryDot>,
+        co_values: &mut BTreeMap<Bytes, BTreeMap<Did, EntryDot>>,
+        co_removes: &BTreeMap<ElementDigest, BTreeMap<Did, EntryDot>>,
+        require_proofs: bool,
+        kept_by_floors: impl Fn(EntryVersion) -> bool,
+    ) {
+        values.retain(|value, primary_dot| {
+            let actor_removes = (!co_removes.is_empty())
+                .then(|| co_removes.get(&ElementDigest::of(value)))
+                .flatten();
+            let unattributed_remove =
+                actor_removes.and_then(|map| map.get(&Did::default()).copied());
+            let max_any_remove = actor_removes.and_then(|map| map.values().copied().max());
+            if let Some(actors) = co_values.get_mut(value) {
+                actors.retain(|actor, actor_dot| {
+                    unattributed_remove.is_none_or(|rem| *actor_dot > rem)
+                        && actor_removes
+                            .and_then(|map| map.get(actor))
+                            .is_none_or(|rem| *actor_dot > *rem)
+                });
+            }
+            let unattributed_survives = !require_proofs
+                && primary_dot.version.actor.is_default()
+                && kept_by_floors(primary_dot.version)
+                && max_any_remove.is_none_or(|rem| *primary_dot > rem);
+            let best_attributed = co_values
+                .get(value)
+                .and_then(|actors| actors.values().copied().max());
+            match (unattributed_survives, best_attributed) {
+                (true, Some(attr)) => *primary_dot = (*primary_dot).max(attr),
+                (true, None) => {}
+                (false, Some(attr)) => *primary_dot = attr,
+                (false, None) => return false,
+            }
+            true
+        });
+        co_values.retain(|value, actors| values.contains_key(value) && !actors.is_empty());
+    }
+
+    /// Prune `proofs` down to claims matching the surviving normalized floors, adds, and removes.
+    fn prune_buffer_proofs(
+        co_registers: &BTreeMap<Did, EntryVersion>,
+        co_values: &BTreeMap<Bytes, BTreeMap<Did, EntryDot>>,
+        co_removes: &BTreeMap<ElementDigest, BTreeMap<Did, EntryDot>>,
+        value_digests: &BTreeMap<Bytes, ElementDigest>,
+        proofs: &mut BTreeMap<
+            super::provenance::DataProofKey,
+            super::provenance::SignedDataMutation,
+        >,
+    ) {
+        let live_adds = co_values
+            .iter()
+            .flat_map(|(value, actors)| {
+                let digest = value_digests
+                    .get(value)
+                    .copied()
+                    .unwrap_or_else(|| ElementDigest(keccak256(value.as_ref())));
+                actors
+                    .iter()
+                    .map(move |(&actor, &dot)| ((digest, actor), dot))
+            })
+            .collect::<BTreeMap<_, _>>();
+        proofs.retain(|key, mutation| match *key {
+            super::provenance::DataProofKey::Register(actor) => co_registers
+                .get(&actor)
+                .is_some_and(|floor| mutation.matches_register(*floor)),
+            super::provenance::DataProofKey::Add(digest, actor) => live_adds
+                .get(&(digest, actor))
+                .is_some_and(|dot| mutation.matches_add(digest, *dot)),
+            super::provenance::DataProofKey::Remove(digest, actor) => co_removes
+                .get(&digest)
+                .and_then(|actors| actors.get(&actor))
+                .is_some_and(|dot| mutation.matches_remove(digest, *dot)),
+        });
+    }
+
+    /// Normalize the components of a buffer into its canonical semilattice representative:
+    /// - Every attributed `register` / `values` / `removes` entry is folded into its per-actor
+    ///   counterpart (`co_registers` / `co_values` / `co_removes`), and whenever `proofs` is
+    ///   non-empty, any unproven floor, add, or remove is stripped.
+    /// - Every per-actor add or remove below its actor's reset floor (or below an unattributed
+    ///   floor) is pruned, and every add covered by a matching remove (`remove >= add`) is pruned.
     pub(super) fn normalize(
         register: Option<EntryVersion>,
         mut co_registers: BTreeMap<Did, EntryVersion>,
@@ -743,89 +583,36 @@ impl DataTopicBuffer {
         >,
     ) -> Self {
         let mut scratch_register = register;
-        if let Some(floor) = register {
-            if !floor.actor.is_default() {
-                Self::insert_register_with_proofs(
-                    &mut scratch_register,
-                    &mut co_registers,
-                    &proofs,
-                    floor,
-                );
-            }
-        }
-        let unattributed_floor = register.filter(|floor| floor.actor.is_default());
-
-        for (value, dot) in &values {
-            if !dot.version.actor.is_default() {
-                let actor = dot.version.actor;
-                let actors = co_values.entry(value.clone()).or_default();
-                let replace = if proofs.is_empty() {
-                    actors.get(&actor).is_none_or(|&curr| *dot > curr)
-                } else {
-                    let digest = ElementDigest(keccak256(value.as_ref()));
-                    let cand_signed = has_add_proof(&proofs, digest, actor, *dot);
-                    actors.get(&actor).is_none_or(|&curr| {
-                        let curr_signed = has_add_proof(&proofs, digest, actor, curr);
-                        (cand_signed, *dot) > (curr_signed, curr)
-                    })
-                };
-                if replace {
-                    actors.insert(actor, *dot);
-                }
-            }
-        }
-        for (&element, &dot) in &removes {
-            Self::insert_remove_with_proofs(
-                &mut BTreeMap::new(),
-                &mut co_removes,
+        if let Some(floor) = register.filter(|f| !f.actor.is_default()) {
+            Self::insert_register_with_proofs(
+                &mut scratch_register,
+                &mut co_registers,
                 &proofs,
-                element,
-                dot,
+                floor,
             );
         }
-
-        if !proofs.is_empty() {
-            let mut signed_actors = std::collections::BTreeSet::new();
-            for (&actor, &floor) in &co_registers {
-                if has_register_proof(&proofs, actor, floor) {
-                    signed_actors.insert(actor);
-                }
-            }
-            for (value, actors) in &co_values {
-                let digest = ElementDigest(keccak256(value.as_ref()));
-                for (&actor, &dot) in actors {
-                    if has_add_proof(&proofs, digest, actor, dot) {
-                        signed_actors.insert(actor);
-                    }
-                }
-            }
-            for (&digest, actors) in &co_removes {
-                for (&actor, &dot) in actors {
-                    if has_remove_proof(&proofs, digest, actor, dot) {
-                        signed_actors.insert(actor);
-                    }
-                }
-            }
-            if !signed_actors.is_empty() {
-                co_registers.retain(|&actor, &mut floor| {
-                    !signed_actors.contains(&actor) || has_register_proof(&proofs, actor, floor)
-                });
-                for (value, actors) in &mut co_values {
-                    let digest = ElementDigest(keccak256(value.as_ref()));
-                    actors.retain(|&actor, &mut dot| {
-                        !signed_actors.contains(&actor)
-                            || has_add_proof(&proofs, digest, actor, dot)
-                    });
-                }
-                for (&digest, actors) in &mut co_removes {
-                    actors.retain(|&actor, &mut dot| {
-                        !signed_actors.contains(&actor)
-                            || has_remove_proof(&proofs, digest, actor, dot)
-                    });
+        let require_proofs = !proofs.is_empty();
+        let unattributed_floor = (!require_proofs)
+            .then_some(register)
+            .flatten()
+            .filter(|floor| floor.actor.is_default());
+        let mut value_digests = BTreeMap::<Bytes, ElementDigest>::new();
+        if require_proofs {
+            for value in values.keys().chain(co_values.keys()) {
+                if !value_digests.contains_key(value) {
+                    value_digests.insert(value.clone(), ElementDigest(keccak256(value.as_ref())));
                 }
             }
         }
-
+        Self::merge_and_filter_proven(
+            &values,
+            &mut co_values,
+            &removes,
+            &mut co_removes,
+            &mut co_registers,
+            &proofs,
+            &value_digests,
+        );
         if let Some(u_floor) = unattributed_floor {
             co_registers.retain(|_, floor| *floor >= u_floor);
         }
@@ -833,99 +620,45 @@ impl DataTopicBuffer {
             .into_iter()
             .chain(co_registers.values().copied())
             .max();
-
         let kept_by_floors = |version: EntryVersion| -> bool {
-            if unattributed_floor.is_some_and(|floor| version < floor) {
-                return false;
-            }
-            if version.actor.is_default() {
-                max_floor.is_none_or(|floor| version >= floor)
-            } else {
-                co_registers
-                    .get(&version.actor)
-                    .is_none_or(|floor| version >= *floor)
-            }
+            unattributed_floor.is_none_or(|floor| version >= floor)
+                && if version.actor.is_default() {
+                    max_floor.is_none_or(|floor| version >= floor)
+                } else {
+                    co_registers
+                        .get(&version.actor)
+                        .is_none_or(|floor| version >= *floor)
+                }
         };
-
         if max_floor.is_some() {
-            co_values.values_mut().for_each(|actors| {
-                actors.retain(|_, dot| kept_by_floors(dot.version));
-            });
-            co_removes.values_mut().for_each(|actors| {
-                actors.retain(|_, dot| kept_by_floors(dot.version));
-            });
+            co_values
+                .values_mut()
+                .for_each(|actors| actors.retain(|_, dot| kept_by_floors(dot.version)));
+            co_removes
+                .values_mut()
+                .for_each(|actors| actors.retain(|_, dot| kept_by_floors(dot.version)));
         }
         co_removes.retain(|_, actors| !actors.is_empty());
-        removes.clear();
-        for (&element, actors) in &co_removes {
-            if let Some(max_dot) = actors.values().copied().max() {
-                removes.insert(element, max_dot);
-            }
+        removes = co_removes
+            .iter()
+            .filter_map(|(&el, actors)| actors.values().copied().max().map(|d| (el, d)))
+            .collect();
+        Self::retain_uncovered_values(
+            &mut values,
+            &mut co_values,
+            &co_removes,
+            require_proofs,
+            kept_by_floors,
+        );
+        if require_proofs {
+            Self::prune_buffer_proofs(
+                &co_registers,
+                &co_values,
+                &co_removes,
+                &value_digests,
+                &mut proofs,
+            );
         }
-
-        values.retain(|value, primary_dot| {
-            let actor_removes = (!co_removes.is_empty())
-                .then(|| co_removes.get(&ElementDigest::of(value)))
-                .flatten();
-            let unattributed_remove =
-                actor_removes.and_then(|map| map.get(&Did::default()).copied());
-            let max_any_remove = actor_removes.and_then(|map| map.values().copied().max());
-
-            if let Some(actors) = co_values.get_mut(value) {
-                actors.retain(|actor, actor_dot| {
-                    unattributed_remove.is_none_or(|rem| *actor_dot > rem)
-                        && actor_removes
-                            .and_then(|map| map.get(actor))
-                            .is_none_or(|rem| *actor_dot > *rem)
-                });
-            }
-
-            let unattributed_survives = primary_dot.version.actor.is_default()
-                && kept_by_floors(primary_dot.version)
-                && max_any_remove.is_none_or(|rem| *primary_dot > rem);
-
-            let best_attributed = co_values
-                .get(value)
-                .and_then(|actors| actors.values().copied().max());
-            let surviving = match (unattributed_survives, best_attributed) {
-                (true, Some(attr)) => Some((*primary_dot).max(attr)),
-                (true, None) => Some(*primary_dot),
-                (false, attr) => attr,
-            };
-            match surviving {
-                Some(best) => {
-                    *primary_dot = best;
-                    true
-                }
-                None => false,
-            }
-        });
-        co_values.retain(|value, actors| values.contains_key(value) && !actors.is_empty());
-
-        if !proofs.is_empty() {
-            let live_adds = co_values
-                .iter()
-                .flat_map(|(value, actors)| {
-                    let digest = ElementDigest(keccak256(value.as_ref()));
-                    actors
-                        .iter()
-                        .map(move |(&actor, &dot)| ((digest, actor), dot))
-                })
-                .collect::<BTreeMap<_, _>>();
-            proofs.retain(|key, mutation| match *key {
-                super::provenance::DataProofKey::Register(actor) => co_registers
-                    .get(&actor)
-                    .is_some_and(|floor| mutation.matches_register(*floor)),
-                super::provenance::DataProofKey::Add(digest, actor) => live_adds
-                    .get(&(digest, actor))
-                    .is_some_and(|dot| mutation.matches_add(digest, *dot)),
-                super::provenance::DataProofKey::Remove(digest, actor) => co_removes
-                    .get(&digest)
-                    .and_then(|actors| actors.get(&actor))
-                    .is_some_and(|dot| mutation.matches_remove(digest, *dot)),
-            });
-        }
-
         Self {
             register: max_floor,
             co_registers,
@@ -935,6 +668,88 @@ impl DataTopicBuffer {
             co_removes,
             proofs,
         }
+    }
+
+    /// Apply durable local floors and tombstones from `remove_side` onto an already-normalized
+    /// element buffer without stripping unproven pre-cutover durable removals, suppressing only
+    /// covered adds while preserving uncovered live elements and their proofs.
+    pub(super) fn apply_trusted_local_removals(mut self, remove_side: &super::Entry) -> Self {
+        let elem_had_proofs = !self.proofs.is_empty();
+        let mut unattributed_floor = self.register.filter(|floor| floor.actor.is_default());
+        for floor in remove_side.register_floors() {
+            if floor.actor.is_default() {
+                unattributed_floor = unattributed_floor.max(Some(floor));
+            } else {
+                insert_max(&mut self.co_registers, floor.actor, floor);
+            }
+        }
+        if let Some(u_floor) = unattributed_floor {
+            self.co_registers.retain(|_, floor| *floor >= u_floor);
+        }
+        for tombstone in &remove_side.crdt.tombstones {
+            Self::insert_remove(
+                &mut self.removes,
+                &mut self.co_removes,
+                tombstone.element,
+                tombstone.dot,
+            );
+        }
+        for proof in &remove_side.crdt.proofs {
+            insert_max(&mut self.proofs, proof.key, proof.clone());
+        }
+        let max_floor = unattributed_floor
+            .into_iter()
+            .chain(self.co_registers.values().copied())
+            .max();
+        let co_registers_ref = &self.co_registers;
+        let kept_by_floors = |version: EntryVersion| -> bool {
+            unattributed_floor.is_none_or(|floor| version >= floor)
+                && if version.actor.is_default() {
+                    max_floor.is_none_or(|floor| version >= floor)
+                } else {
+                    co_registers_ref
+                        .get(&version.actor)
+                        .is_none_or(|floor| version >= *floor)
+                }
+        };
+        if max_floor.is_some() {
+            self.co_values
+                .values_mut()
+                .for_each(|actors| actors.retain(|_, dot| kept_by_floors(dot.version)));
+            self.co_removes
+                .values_mut()
+                .for_each(|actors| actors.retain(|_, dot| kept_by_floors(dot.version)));
+        }
+        self.co_removes.retain(|_, actors| !actors.is_empty());
+        self.removes = self
+            .co_removes
+            .iter()
+            .filter_map(|(&el, actors)| actors.values().copied().max().map(|d| (el, d)))
+            .collect();
+        Self::retain_uncovered_values(
+            &mut self.values,
+            &mut self.co_values,
+            &self.co_removes,
+            elem_had_proofs,
+            kept_by_floors,
+        );
+        if !self.proofs.is_empty() {
+            let value_digests = self
+                .values
+                .keys()
+                .chain(self.co_values.keys())
+                .map(|v| (v.clone(), ElementDigest(keccak256(v.as_ref()))))
+                .collect::<BTreeMap<_, _>>();
+            Self::prune_buffer_proofs(
+                &self.co_registers,
+                &self.co_values,
+                &self.co_removes,
+                &value_digests,
+                &mut self.proofs,
+            );
+        }
+        self.register = max_floor;
+        self
     }
 
     /// Iterate over all surviving add dots held for `value` (`values` and `co_values`).
@@ -999,10 +814,11 @@ impl DataTopicBuffer {
                     self.values.remove(value);
                 }
             }
-        } else if self
-            .values
-            .get(value)
-            .is_some_and(|dot| dot.version.actor.is_default())
+        } else if self.proofs.is_empty()
+            && self
+                .values
+                .get(value)
+                .is_some_and(|dot| dot.version.actor.is_default())
         {
             self.remove(value);
         }

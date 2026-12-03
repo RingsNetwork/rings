@@ -14,15 +14,19 @@ pub use interface::custom_frame_wire;
     feature = "web-sys-webrtc"
 ))]
 pub(crate) use interface::stored_max_message_size;
-pub(crate) use interface::BorrowedTransportMessage;
 pub use interface::BoxedTransport;
 pub use interface::ConnectionInterface;
 pub use interface::DynConnection;
 pub use interface::DynTransportInterface;
 pub use interface::HandshakeStep;
+#[cfg(any(
+    feature = "dummy",
+    feature = "native-webrtc",
+    feature = "web-sys-webrtc"
+))]
+pub(crate) use interface::OutboundWireFrame;
 pub use interface::SharedTransport;
 pub use interface::TransportInterface;
-pub(crate) use interface::TransportMessage;
 pub use interface::DEFAULT_MAX_HANDSHAKE_STEP_BYTES;
 pub use interface::MAX_CHANNEL_MESSAGE_SIZE;
 pub use interface::MAX_HANDSHAKE_STEPS;

@@ -67,19 +67,19 @@ Errors follow JSON-RPC 2.0:
   `9xx` files, `10xx` serialization, `11xx` core, `12xx` external signer / FFI, `15xx` extensions
   and runtime, `16xx` onion.
 * `210` is a handshake with a node of another wire version (see [Wire version](#wire-version)).
-  Its `data` names both: `{"ours": 6, "theirs": 5}`, with `theirs` null for a node from before
+  Its `data` names both: `{"ours": 7, "theirs": 6}`, with `theirs` null for a node from before
   wire versioning. A client matches the code and the data, never the message.
 
 ### Wire version
 
 Every frame a node sends, and so every offer and answer of a handshake, opens with the fixed
-header `"RINGS\0" ‖ wire_version` (`u16` big-endian; `WIRE_VERSION = 6` in 1.0). The wire version
+header `"RINGS\0" ‖ wire_version` (`u16` big-endian; `WIRE_VERSION = 7` in 1.0). The wire version
 goes up by one per release, relative to the last released wire version, when a release changes
 anything on the wire that a node of that version would reject or misread; it is independent of
 the crate version. There is no multi-version negotiation: a node accepts only its own
 `WIRE_VERSION`, so two nodes of different wire versions never connect and each refuses the
 other's offer or answer before decoding its body (error `210` over JSON-RPC). The `1.0.x` release
-line freezes `WIRE_VERSION = 6`; any future wire-version bump is an explicit coordinated network
+line freezes `WIRE_VERSION = 7`; any future wire-version bump is an explicit coordinated network
 cutover. A client learns a node's wire version before joining it from the `wire_version` of its
 public `nodeDid`, and its crate version from the `x-node-version` header of every API response.
 
@@ -204,7 +204,7 @@ Answer an encoded offer. Public on the external listener.
 * Result: `answer`, the encoded answer. Any compatible offer handed to `answerOffer` prevails
   over this node's own pending overlay offer to the offering peer, which is released. On a
   simultaneous manual/out-of-band DID tie-break where this node's pending external offer prevails,
-  it returns a counter-offer (`ConnectNodeSend` payload): answer it with `answerOffer` on the
+  it returns a counter-offer (`ConnectStep::InitialOffer` payload): answer it with `answerOffer` on the
   other node and return that answer via `acceptAnswer`.
 
 ### acceptAnswer
@@ -334,18 +334,20 @@ One page of this node's peer measurements, in DID order.
 
 ## Provider-local RPC methods
 
-In addition to the 21 HTTP JSON-RPC methods above, embedded hosts using
-[`rings_node_request`](ffi.md) (C FFI) or `provider.request(method, params)` (Browser WASM) can
-invoke six built-in local methods handled by `Provider::request_internal`:
+In addition to the 21 `rings_rpc::method::Method` endpoints above, both the native daemon's
+Bearer-authenticated internal HTTP JSON-RPC listener (`internal_api_port`, default `50000`) and
+embedded hosts using [`rings_node_request`](ffi.md) (C FFI) or `provider.request(method, params)`
+(Browser WASM) expose six built-in local methods handled by `Node::request_internal` (never
+exposed on the peer-facing external listener):
 
 | Method | Params | Result | Purpose |
 |---|---|---|---|
-| `takeE2eEvents` | `{}` | `{ events, dropped }` | Drain up to 4096 buffered E2E handshake and decrypted stream-frame events (`dropped` counts overflow) |
-| `dispatchDropCounters` | `{}` | drop counters by reason | Inspect `Backend` envelope drop counts per reason |
+| `takeE2eEvents` | `{}` | `{ events, dropped }` | Drain buffered E2E handshake and decrypted stream-frame events (`4096`-event / `16 MiB` inbox cap; `dropped` counts overflow) |
+| `dispatchDropCounters` | `{}` | drop counters by reason | Inspect `ApplicationRouter` drop counts per reason |
 | `signingHorizon` | `{}` | `{ expires_at_ms, horizon_ms, remaining_ms, signs_now }` | Inspect active delegation signing horizon (`25 s` before expiry) |
 | `renewDelegateeKey` | `{ delegatee_key }` | same as `signingHorizon` | Hot-swap a newly minted `DelegateeKey` in process without restarting |
 | `lookupRegistry` | `{ topic }` | `{ topic, network_id, now_ms, elements: [{ data_base64, heartbeat_at_ms }] }` | Read raw normalized registry elements with CRDT dots (used by `turn_services`, `onion_invokes`, etc.) |
 | `onionInvoke` | `{ shape, backend, constants_base64?, input_base64, eligible_dids?, eligible_stages?, timeout_ms? }` | `{ stage_did, stage_process_epoch, stage_delegatee_public_key, output_base64 }` | Evaluate a 1-stage Kleisli `invoke` loop over a guard-closed Sphinx circuit |
 
-Crates embedding `Provider` can also attach domain methods via `Provider::register_local_rpc_method`
+Crates embedding `Node` (or `Provider`) can also attach domain methods via `Node::register_local_rpc_method`
 (for example `lookupTurnServices` and `requestTurnTicket` installed by `rings-turn-service`).

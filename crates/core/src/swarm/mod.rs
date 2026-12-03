@@ -35,7 +35,6 @@ use crate::dht::Did;
 use crate::dht::PeerRing;
 use crate::dht::PeerRingAction;
 use crate::dht::Stabilizer;
-use crate::ecc::PublicKey;
 use crate::ecc::VerificationPublicKey;
 use crate::error::Error;
 use crate::error::Result;
@@ -44,10 +43,11 @@ use crate::inspect::MailboxStorageInspect;
 use crate::inspect::SwarmInspect;
 use crate::measure::PeerMeasurement;
 use crate::measure::PeerMeasurementPage;
+use crate::message::AppMessage;
+use crate::message::ConnectStep;
 use crate::message::DhtProtocolMode;
 use crate::message::FindSuccessorReportHandler;
 use crate::message::FindSuccessorSend;
-use crate::message::FindSuccessorThen;
 use crate::message::Message;
 use crate::message::MessageCategory;
 use crate::message::MessageLimit;
@@ -56,10 +56,13 @@ use crate::message::MessageVerificationExt;
 use crate::message::OriginQuotaCounters;
 use crate::message::PayloadSender;
 use crate::message::Principal;
+use crate::message::ProtocolId;
 use crate::message::ReplayCounters;
 use crate::message::ReplayWindow;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::application::ApplicationInbox;
+use crate::swarm::application::ApplicationRouterGuard;
+use crate::swarm::application::DynApplicationRouter;
 use crate::swarm::application::SuccessorReport;
 use crate::swarm::edges::EdgesChanged;
 use crate::swarm::inbox::SwarmInboxDelivery;
@@ -116,11 +119,6 @@ impl Swarm {
     /// Get did of self.
     pub fn did(&self) -> Did {
         self.dht.did
-    }
-
-    /// Get the local account public key used for E2E public-key negotiation.
-    pub fn delegator_pubkey(&self) -> Result<PublicKey<33>> {
-        self.transport.delegation().delegator_pubkey()
     }
 
     /// Get the typed account verification public key.
@@ -251,51 +249,62 @@ impl Swarm {
         self.transport.application().outlet.claim()
     }
 
-    /// Record the message limit of application payloads starting with `namespace_prefix`:
-    /// [`MessageLimit::Delegated`] to the namespace, or [`MessageLimit::Enforced`] by core.
+    /// Attach a direct protocol-keyed [`ApplicationRouter`](crate::swarm::application::ApplicationRouter)
+    /// to core's application outlet without an intermediate [`ApplicationInbox`] staging queue or
+    /// reader pump task.
     ///
-    /// The application registers its namespaces in advance and core matches the prefix on its
-    /// admission path, without calling the application. The match is exact when the
-    /// application's namespace encoding is prefix-free. Delegation is trusted local
-    /// configuration: a delegating namespace must enforce its own per-neighbour admission.
-    pub fn set_admission_delegation(&self, namespace_prefix: Vec<u8>, limit: MessageLimit) {
+    /// Mutually exclusive with [`Self::application_inbox`]; a second claim fails with
+    /// `ApplicationInboxClaimed`. Pre-claim peer facts are replayed into `router` in order before
+    /// subsequent events or messages arrive; dropping the returned [`ApplicationRouterGuard`]
+    /// releases the outlet and underlying protocol queues.
+    pub fn attach_application_router(
+        &self,
+        router: Arc<DynApplicationRouter>,
+    ) -> Result<ApplicationRouterGuard> {
+        self.transport.application().outlet.attach_router(router)
+    }
+
+    /// Record the message limit of application payloads tagged with `proto`:
+    /// [`MessageLimit::Delegated`] to the protocol, or [`MessageLimit::Enforced`] by core.
+    ///
+    /// The application registers its protocols in advance and core matches `proto` on its
+    /// admission path, without calling the application. Delegation is trusted local
+    /// configuration: a delegating protocol must enforce its own per-neighbour admission.
+    pub fn set_admission_delegation(&self, proto: ProtocolId, limit: MessageLimit) {
         self.transport
             .application()
             .delegations
-            .set(namespace_prefix, limit == MessageLimit::Delegated);
+            .set(proto, limit == MessageLimit::Delegated);
     }
 
-    /// Record the replay window of application payloads starting with `namespace_prefix`, from
+    /// Record the replay window of application payloads tagged with `proto`, from
     /// the authenticated neighbour that originated them: [`ReplayWindow::Link`], a volatile
     /// window of the link they arrived on, or [`ReplayWindow::Durable`] (#1081).
     ///
     /// Registered in advance and matched by core on its admission path, as
     /// [`Self::set_admission_delegation`] is. Delegated replay is trusted local configuration: a
-    /// declaring namespace must act on each of its payloads at most once by its own replay key
+    /// declaring protocol must act on each of its payloads at most once by its own replay key
     /// (Obligation R of durable-records).
-    pub fn set_replay_delegation(&self, namespace_prefix: Vec<u8>, window: ReplayWindow) {
+    pub fn set_replay_delegation(&self, proto: ProtocolId, window: ReplayWindow) {
         self.transport
             .application()
             .replay_delegations
-            .set(namespace_prefix, window == ReplayWindow::Link);
+            .set(proto, window == ReplayWindow::Link);
     }
 
-    /// Whether an application payload belongs to a namespace registered as delegating through
+    /// Whether an application protocol is registered as delegating through
     /// [`Swarm::set_admission_delegation`].
-    pub fn delegates_admission(&self, application_payload: &[u8]) -> bool {
-        self.transport
-            .application()
-            .delegations
-            .delegates(application_payload)
+    pub fn delegates_admission(&self, proto: &ProtocolId) -> bool {
+        self.transport.application().delegations.delegates(proto)
     }
 
-    /// Whether an application payload belongs to a namespace registered as delegating its
-    /// replay through [`Swarm::set_replay_delegation`].
-    pub fn delegates_replay(&self, application_payload: &[u8]) -> bool {
+    /// Whether an application protocol is registered as delegating its replay through
+    /// [`Swarm::set_replay_delegation`].
+    pub fn delegates_replay(&self, proto: &ProtocolId) -> bool {
         self.transport
             .application()
             .replay_delegations
-            .delegates(application_payload)
+            .delegates(proto)
     }
 
     /// Create [Stabilizer] for swarm; its inbox-delivery intent is interpreted here, toward
@@ -364,6 +373,21 @@ impl Swarm {
             .await
     }
 
+    /// [`Self::send_message`] signing the transaction with a caller-pinned `delegatee` session key
+    /// so multi-frame encrypted streams remain bound to a single `origin_delegatee` across
+    /// concurrent session renewals.
+    pub async fn send_message_with_delegatee(
+        &self,
+        data: ApplicationData,
+        destination: Did,
+        delegatee: &DelegateeKey,
+    ) -> Result<uuid::Uuid> {
+        self.transport
+            .application_egress_with_delegatee(delegatee)
+            .send_message(Message::from(data), destination)
+            .await
+    }
+
     /// Send application `data` directly to an already connected peer, without a Chord lookup.
     ///
     /// This preserves an application protocol's explicit next-hop selection. Callers must
@@ -377,6 +401,49 @@ impl Swarm {
             .application_egress()
             .send_direct_message(Message::from(data), destination)
             .await
+    }
+
+    /// Synchronously admit an application `data` send toward `destination` (routed by Chord)
+    /// without `.await`ing network I/O (`#1231`, `#1375`).
+    ///
+    /// Reserves capacity directly in the resolved next hop's outbound scheduler (`reserve_now`)
+    /// and schedules FIFO durable sequence assignment off-gate. Fails immediately on missing
+    /// route, unready connection, missing runtime, or per-peer/global outbound backpressure.
+    pub fn try_send_message(&self, data: ApplicationData, destination: Did) -> Result<()> {
+        self.transport.try_send_application(data, destination, None)
+    }
+
+    /// Synchronously admit an application `data` send directly to an already-connected peer
+    /// `destination` without a Chord lookup (`#1231`, `#1375`).
+    pub fn try_send_direct_message(&self, data: ApplicationData, destination: Did) -> Result<()> {
+        self.transport
+            .try_send_application(data, destination, Some(destination))
+    }
+
+    /// Synchronously admit an [`AppMessage`] send toward `destination` (routed by Chord).
+    pub fn try_send_app(&self, app: AppMessage, destination: Did) -> Result<()> {
+        self.try_send_message(ApplicationData::App(app), destination)
+    }
+
+    /// Synchronously admit an [`AppMessage`] send toward `destination` signed by a caller-pinned
+    /// `delegatee` session key without `.await`ing network I/O (R2-05).
+    pub fn try_send_app_with_delegatee(
+        &self,
+        app: AppMessage,
+        destination: Did,
+        delegatee: &DelegateeKey,
+    ) -> Result<()> {
+        self.transport.try_send_application_with_delegatee(
+            ApplicationData::App(app),
+            destination,
+            None,
+            Some(delegatee.clone()),
+        )
+    }
+
+    /// Synchronously admit an [`AppMessage`] send directly to `destination` without Chord routing.
+    pub fn try_send_direct_app(&self, app: AppMessage, destination: Did) -> Result<()> {
+        self.try_send_direct_message(ApplicationData::App(app), destination)
     }
 
     /// Test builds: send core's own `message` under the application discipline, routed by
@@ -544,7 +611,7 @@ impl Swarm {
         let request = Message::FindSuccessorSend(FindSuccessorSend {
             did: key,
             strict: false,
-            then: FindSuccessorThen::Report(FindSuccessorReportHandler::None),
+            then: FindSuccessorReportHandler::None,
         });
         let egress = self.transport.application_egress();
         let payload = egress.originate(request, key, Some(next)).await?;
@@ -609,7 +676,7 @@ impl Swarm {
     /// Reserve an out-of-band connection generation for `peer` and execute step `0` of its
     /// handshake, returning `(attempt, None)` when a 0-step transport completes locally without
     /// emitting any signaling message, or `(attempt, Some(payload))` when an outbound step `0`
-    /// `ConnectNodeSend` payload is produced (#1291).
+    /// `Message::Connect` payload is produced (#1291).
     pub async fn offer_connection_step(
         &self,
         peer: Did,
@@ -637,7 +704,7 @@ impl Swarm {
                 attempt,
                 "wrapping connection offer",
                 self.transport.application_egress().originate(
-                    Message::ConnectNodeSend(offer_msg.clone()),
+                    Message::Connect(offer_msg.clone()),
                     peer,
                     Some(self.did()),
                 ),
@@ -676,7 +743,7 @@ impl Swarm {
             )
             .await?;
         let offer_msg = match initial_step {
-            transport::InitialOfferStep::Send(offer_msg) if !offer_msg.final_step => offer_msg,
+            transport::InitialOfferStep::Send(offer_msg) if !offer_msg.step.is_final() => offer_msg,
             transport::InitialOfferStep::Completed | transport::InitialOfferStep::Send(_) => {
                 let err = Error::Transport(rings_transport::error::Error::UnsupportedOperation(
                     "out-of-band offer_connection requires a non-final initial offer; use offer_connection_step or Swarm::connect"
@@ -697,7 +764,7 @@ impl Swarm {
                 attempt,
                 "wrapping connection offer",
                 self.transport.application_egress().originate(
-                    Message::ConnectNodeSend(offer_msg.clone()),
+                    Message::Connect(offer_msg.clone()),
                     peer,
                     Some(self.did()),
                 ),
@@ -716,10 +783,11 @@ impl Swarm {
         Ok((ConnectionAttempt(attempt), payload))
     }
 
-    /// Verify and apply an out-of-band `ConnectNodeSend` handshake step, returning
+    /// Verify and apply an out-of-band initiator `Message::Connect` handshake step, returning
     /// `OfferReply::Answer(None)` when a final inbound step completes the handshake without an
-    /// outbound reply, `OfferReply::Answer(Some(payload))` when a reply `ConnectNodeReport` is
-    /// produced, or `OfferReply::CounterOffer(payload)` when this node's prevailing offer wins.
+    /// outbound reply, `OfferReply::Answer(Some(payload))` when a responder `Message::Connect`
+    /// reply is produced, or `OfferReply::CounterOffer(payload)` when this node's prevailing offer
+    /// wins.
     pub async fn answer_offer_step(
         &self,
         offer_payload: MessagePayload,
@@ -730,14 +798,17 @@ impl Swarm {
             return Err(Error::VerifySignatureFailed);
         }
 
-        let Message::ConnectNodeSend(msg) = offer_payload.transaction.data()? else {
-            return Err(Error::InvalidMessage(
-                "Should be ConnectNodeSend".to_string(),
-            ));
+        let Message::Connect(msg) = offer_payload.transaction.data()? else {
+            return Err(Error::InvalidMessage("Should be Connect".to_string()));
         };
+        if !msg.step.is_initiator_step() {
+            return Err(Error::InvalidMessage(
+                "Connect step must be an initiator offer or continuation".to_string(),
+            ));
+        }
         if offer_payload.transaction.destination != self.did() {
             return Err(Error::InvalidMessage(
-                "ConnectNodeSend destination does not match this node".to_string(),
+                "Connect destination does not match this node".to_string(),
             ));
         }
         self.transport
@@ -760,7 +831,7 @@ impl Swarm {
                     attempt,
                     "wrapping connection answer",
                     self.transport.application_egress().originate(
-                        Message::ConnectNodeReport(report),
+                        Message::Connect(report),
                         peer,
                         Some(self.did()),
                     ),
@@ -771,7 +842,7 @@ impl Swarm {
             OfferReply::CounterOffer(CounterOffer { offer, .. }) => self
                 .transport
                 .application_egress()
-                .originate(Message::ConnectNodeSend(offer), peer, Some(self.did()))
+                .originate(Message::Connect(offer), peer, Some(self.did()))
                 .await
                 .map(OfferReply::CounterOffer),
         }
@@ -782,14 +853,10 @@ impl Swarm {
     ///
     /// The offer is carried out of band, so it prevails over this node's own sent overlay offer
     /// to the same peer, which is released (`Law (Tie-break)`), and the reply is
-    /// [`OfferReply::Answer`], a final `ConnectNodeReport` for the peer's `accept_answer`: a
-    /// counter-offer would leave the peer to deliver its answer through this node's
-    /// `accept_answer`, which a node's public HTTP API does not serve. Nodes of 0.34.2 and
-    /// earlier reply with [`OfferReply::CounterOffer`] when their sent overlay offer prevails on
-    /// the DID tie-break (#947): that offer, a `ConnectNodeSend`, which the caller hands to the
-    /// peer's `answer_offer`; the peer abandons its own offer and answers this one, and that
-    /// answer goes to the replying node's `accept_answer`. Crossing no edge, the offer opens a
-    /// replay stream on this node's local share.
+    /// [`OfferReply::Answer`], a final responder `Message::Connect` for the peer's
+    /// `accept_answer`: a counter-offer would leave the peer to deliver its answer through this
+    /// node's `accept_answer`, which a node's public HTTP API does not serve. Crossing no edge,
+    /// the offer opens a replay stream on this node's local share.
     pub async fn answer_offer(
         &self,
         offer_payload: MessagePayload,
@@ -800,20 +867,23 @@ impl Swarm {
             return Err(Error::VerifySignatureFailed);
         }
 
-        let Message::ConnectNodeSend(msg) = offer_payload.transaction.data()? else {
-            return Err(Error::InvalidMessage(
-                "Should be ConnectNodeSend".to_string(),
-            ));
+        let Message::Connect(msg) = offer_payload.transaction.data()? else {
+            return Err(Error::InvalidMessage("Should be Connect".to_string()));
         };
-        if offer_payload.transaction.destination != self.did() {
+        if !msg.step.is_initiator_step() {
             return Err(Error::InvalidMessage(
-                "ConnectNodeSend destination does not match this node".to_string(),
+                "Connect step must be an initiator offer".to_string(),
             ));
         }
-        if msg.step_index != 0 || msg.final_step {
+        if offer_payload.transaction.destination != self.did() {
+            return Err(Error::InvalidMessage(
+                "Connect destination does not match this node".to_string(),
+            ));
+        }
+        if msg.step != ConnectStep::InitialOffer {
             return Err(Error::Transport(
                 rings_transport::error::Error::UnsupportedOperation(
-                    "out-of-band answer_offer requires a non-final step-0 ConnectNodeSend; use answer_offer_step"
+                    "out-of-band answer_offer requires ConnectStep::InitialOffer; use answer_offer_step"
                         .to_string(),
                 ),
             ));
@@ -833,13 +903,15 @@ impl Swarm {
             .answer_remote_connection(peer, self.transport_callback(), &msg)
             .await?
         {
-            OfferReply::Answer(Some(CreatedAnswer { attempt, report })) if report.final_step => {
+            OfferReply::Answer(Some(CreatedAnswer { attempt, report }))
+                if report.step.is_final() =>
+            {
                 self.transport
                     .settle_handshake_step(
                         attempt,
                         "wrapping connection answer",
                         self.transport.application_egress().originate(
-                            Message::ConnectNodeReport(report),
+                            Message::Connect(report),
                             peer,
                             Some(self.did()),
                         ),
@@ -873,16 +945,16 @@ impl Swarm {
             OfferReply::CounterOffer(CounterOffer { offer, .. }) => self
                 .transport
                 .application_egress()
-                .originate(Message::ConnectNodeSend(offer), peer, Some(self.did()))
+                .originate(Message::Connect(offer), peer, Some(self.did()))
                 .await
                 .map(OfferReply::CounterOffer),
         }
     }
 
-    /// Verify a remote `ConnectNodeReport` handshake step and apply it to the pending initiator
-    /// handshake (#1291), returning `Ok(None)` when a final report completes the handshake or
-    /// `Ok(Some(payload))` containing the next signed even `ConnectNodeSend` continuation step for
-    /// `>= 3`-step out-of-band handshakes.
+    /// Verify a remote responder `Message::Connect` handshake step and apply it to the pending
+    /// initiator handshake (#1291), returning `Ok(None)` when a final report completes the
+    /// handshake or `Ok(Some(payload))` containing the next signed even `Message::Connect`
+    /// continuation step for `>= 3`-step out-of-band handshakes.
     pub async fn accept_answer_step(
         &self,
         answer_payload: MessagePayload,
@@ -890,10 +962,10 @@ impl Swarm {
         self.accept_answer_step_with(None, answer_payload).await
     }
 
-    /// Verify a remote `ConnectNodeReport` handshake step and apply it to the exact initiator
-    /// generation `attempt` reserved by [`Swarm::offer_connection_step`] (#1291), returning
-    /// `Ok(None)` when a final report completes the handshake or `Ok(Some(payload))` containing
-    /// the next signed even `ConnectNodeSend` continuation step.
+    /// Verify a remote responder `Message::Connect` handshake step and apply it to the exact
+    /// initiator generation `attempt` reserved by [`Swarm::offer_connection_step`] (#1291),
+    /// returning `Ok(None)` when a final report completes the handshake or `Ok(Some(payload))`
+    /// containing the next signed even `Message::Connect` continuation step.
     pub async fn accept_answer_step_for(
         &self,
         attempt: ConnectionAttempt,
@@ -903,8 +975,9 @@ impl Swarm {
             .await
     }
 
-    /// Verify a remote `ConnectNodeReport` handshake step and apply it to the pending generation,
-    /// or to `expected` only, returning the next signed continuation offer if the handshake continues.
+    /// Verify a remote responder `Message::Connect` handshake step and apply it to the pending
+    /// generation, or to `expected` only, returning the next signed continuation offer if the
+    /// handshake continues.
     async fn accept_answer_step_with(
         &self,
         expected: Option<PendingConnectionAttempt>,
@@ -916,14 +989,17 @@ impl Swarm {
             return Err(Error::VerifySignatureFailed);
         }
 
-        let Message::ConnectNodeReport(ref msg) = answer_payload.transaction.data()? else {
-            return Err(Error::InvalidMessage(
-                "Should be ConnectNodeReport".to_string(),
-            ));
+        let Message::Connect(ref msg) = answer_payload.transaction.data()? else {
+            return Err(Error::InvalidMessage("Should be Connect".to_string()));
         };
+        if !msg.step.is_responder_step() {
+            return Err(Error::InvalidMessage(
+                "Connect step must be a responder answer".to_string(),
+            ));
+        }
         if answer_payload.transaction.destination != self.did() {
             return Err(Error::InvalidMessage(
-                "ConnectNodeReport destination does not match this node".to_string(),
+                "Connect destination does not match this node".to_string(),
             ));
         }
         self.transport
@@ -951,7 +1027,7 @@ impl Swarm {
                         attempt,
                         "wrapping continuation connection offer",
                         self.transport.application_egress().originate(
-                            Message::ConnectNodeSend(next_offer.clone()),
+                            Message::Connect(next_offer.clone()),
                             peer,
                             Some(self.did()),
                         ),
@@ -1007,19 +1083,22 @@ impl Swarm {
             return Err(Error::VerifySignatureFailed);
         }
 
-        let Message::ConnectNodeReport(ref msg) = answer_payload.transaction.data()? else {
-            return Err(Error::InvalidMessage(
-                "Should be ConnectNodeReport".to_string(),
-            ));
+        let Message::Connect(ref msg) = answer_payload.transaction.data()? else {
+            return Err(Error::InvalidMessage("Should be Connect".to_string()));
         };
-        if answer_payload.transaction.destination != self.did() {
+        if !msg.step.is_responder_step() {
             return Err(Error::InvalidMessage(
-                "ConnectNodeReport destination does not match this node".to_string(),
+                "Connect step must be a responder answer".to_string(),
             ));
         }
-        if !msg.final_step {
+        if answer_payload.transaction.destination != self.did() {
             return Err(Error::InvalidMessage(
-                "out-of-band accept_answer requires a final ConnectNodeReport; use accept_answer_step"
+                "Connect destination does not match this node".to_string(),
+            ));
+        }
+        if !msg.step.is_final() {
+            return Err(Error::InvalidMessage(
+                "out-of-band accept_answer requires a final Connect answer; use accept_answer_step"
                     .to_string(),
             ));
         }
@@ -1039,7 +1118,7 @@ impl Swarm {
         {
             InitiatorReplyOutcome::Completed => Ok(()),
             InitiatorReplyOutcome::Continue { .. } => Err(Error::InvalidMessage(
-                "out-of-band accept_answer received non-final multi-step ConnectNodeReport"
+                "out-of-band accept_answer received non-final multi-step Connect answer"
                     .to_string(),
             )),
         }

@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use futures::FutureExt;
 
 use super::ApplicationOutlet;
@@ -6,7 +7,7 @@ use super::APPLICATION_INBOX_WEIGHT;
 use crate::dht::Did;
 use crate::ecc::SecretKey;
 use crate::error::Error;
-use crate::message::CustomMessage;
+use crate::message::AppMessage;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::application::ApplicationDelivery;
 use crate::swarm::application::ApplicationMessage;
@@ -19,10 +20,12 @@ fn peer() -> Did {
 
 /// A custom message of `len` bytes.
 fn message(len: usize) -> ApplicationMessage {
+    let from = peer();
     ApplicationMessage {
         tx_id: uuid::Uuid::new_v4(),
-        from: peer(),
-        data: ApplicationData::Custom(CustomMessage(vec![0; len])),
+        from,
+        origin_delegatee: from,
+        data: ApplicationData::App(AppMessage::raw(Bytes::from(vec![0; len]))),
     }
 }
 
@@ -154,7 +157,7 @@ fn test_a_message_weighs_the_length_of_its_data_not_its_capacity() {
     let mut spare = Vec::with_capacity(APPLICATION_INBOX_WEIGHT);
     spare.push(0);
     let roomy = ApplicationMessage {
-        data: ApplicationData::Custom(CustomMessage(spare)),
+        data: ApplicationData::App(AppMessage::raw(Bytes::from(spare))),
         ..message(0)
     };
     assert_eq!(roomy.weight(), message(1).weight());
@@ -287,26 +290,50 @@ fn test_a_drop_is_told_once_per_generation_while_it_waits() {
     );
 }
 
-/// Law (#969): a retirement that withdraws an unread admission withdraws the drops after it, so
-/// the application never reads a drop of an admission it did not read; other peers' facts and
-/// messages stay.
+/// Law (#969, #1214): a retirement that withdraws an unread admission (with no message queued
+/// after that admission) withdraws the drops after it, while preserving earlier messages and
+/// other peers' facts.
 #[test]
 fn test_a_withdrawn_admission_takes_its_drops_with_it() {
     let outlet = ApplicationOutlet::new();
     let inbox = outlet.claim().unwrap();
     let (kept, withdrawn) = (peer(), peer());
     let earlier = message(1);
+    outlet.deliver(earlier.clone());
     outlet.announce(SwarmEvent::PeerAdmitted { peer: withdrawn });
     outlet.announce(SwarmEvent::MessageDropped { peer: withdrawn });
     outlet.announce(SwarmEvent::PeerAdmitted { peer: kept });
-    outlet.deliver(earlier.clone());
     outlet.announce(SwarmEvent::MessageDropped { peer: kept });
     outlet.announce(SwarmEvent::PeerRetired { peer: withdrawn });
     let read: Vec<_> = std::iter::from_fn(|| inbox.try_next()).collect();
     assert_eq!(read, [
-        ApplicationDelivery::Event(SwarmEvent::PeerAdmitted { peer: kept }),
         ApplicationDelivery::Message(earlier),
+        ApplicationDelivery::Event(SwarmEvent::PeerAdmitted { peer: kept }),
         ApplicationDelivery::Event(SwarmEvent::MessageDropped { peer: kept }),
+    ]);
+}
+
+/// Law (#1214): a message queued after an unread admission pins both that admission and its
+/// subsequent retirement around the message, while unobserved churn after the message coalesces.
+#[test]
+fn test_a_queued_message_pins_prior_admission_and_coalesces_later_churn() {
+    let outlet = ApplicationOutlet::new();
+    let inbox = outlet.claim().unwrap();
+    let peer = peer();
+    let pinned = message(4);
+    outlet.announce(SwarmEvent::PeerAdmitted { peer });
+    outlet.deliver(pinned.clone());
+    outlet.announce(SwarmEvent::PeerRetired { peer });
+    for _ in 0..32 {
+        outlet.announce(SwarmEvent::PeerAdmitted { peer });
+        outlet.announce(SwarmEvent::MessageDropped { peer });
+        outlet.announce(SwarmEvent::PeerRetired { peer });
+    }
+    let read: Vec<_> = std::iter::from_fn(|| inbox.try_next()).collect();
+    assert_eq!(read, [
+        ApplicationDelivery::Event(SwarmEvent::PeerAdmitted { peer }),
+        ApplicationDelivery::Message(pinned),
+        ApplicationDelivery::Event(SwarmEvent::PeerRetired { peer }),
     ]);
 }
 
@@ -351,28 +378,38 @@ impl ScannedFacts {
         })
     }
 
-    /// Record `event` by scanning the queue.
+    /// Record `event` by scanning the queue under the canonical idempotent `#1214` law.
     fn record(&mut self, event: SwarmEvent) {
         match event {
-            SwarmEvent::PeerRetired { peer } => {
-                let unread = self
+            SwarmEvent::PeerAdmitted { peer } => {
+                let already_admitted = self
                     .last_lifecycle(peer)
-                    .filter(|at| matches!(self.0[*at], SwarmEvent::PeerAdmitted { .. }));
-                if let Some(at) = unread {
-                    let dropped = SwarmEvent::MessageDropped { peer };
-                    let after = self.0.split_off(at);
-                    self.0
-                        .extend(after.into_iter().skip(1).filter(|fact| *fact != dropped));
+                    .is_some_and(|at| matches!(self.0[at], SwarmEvent::PeerAdmitted { .. }));
+                if already_admitted {
+                    return;
+                }
+            }
+            SwarmEvent::PeerRetired { peer } => {
+                if let Some(at) = self.last_lifecycle(peer) {
+                    if matches!(self.0[at], SwarmEvent::PeerAdmitted { .. }) {
+                        let dropped = SwarmEvent::MessageDropped { peer };
+                        let after = self.0.split_off(at);
+                        self.0
+                            .extend(after.into_iter().skip(1).filter(|fact| *fact != dropped));
+                    }
                     return;
                 }
             }
             SwarmEvent::MessageDropped { peer } => {
-                let since = self.last_lifecycle(peer).map_or(0, |at| at + 1);
+                let last = self.last_lifecycle(peer);
+                if last.is_some_and(|at| matches!(self.0[at], SwarmEvent::PeerRetired { .. })) {
+                    return;
+                }
+                let since = last.map_or(0, |at| at + 1);
                 if self.0.iter().skip(since).any(|fact| *fact == event) {
                     return;
                 }
             }
-            SwarmEvent::PeerAdmitted { .. } => {}
         }
         self.0.push_back(event);
     }

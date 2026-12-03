@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -292,10 +293,10 @@ private val JSON = Json {
     ignoreUnknownKeys = true
 }
 
-private fun JsonObject.string(field: String): String = this[field]?.jsonPrimitive?.content
+internal fun JsonObject.string(field: String): String = this[field]?.jsonPrimitive?.contentOrNull
     ?: throw RingsFfiException("response does not contain string field $field")
 
-private fun JsonObject.stringOrNull(field: String): String? = this[field]?.jsonPrimitive?.content
+internal fun JsonObject.stringOrNull(field: String): String? = this[field]?.jsonPrimitive?.contentOrNull
 
 private fun JsonObject.array(field: String): JsonArray = this[field]?.jsonArray
     ?: throw RingsFfiException("response does not contain array field $field")

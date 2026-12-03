@@ -27,8 +27,6 @@ use crate::dht::Did;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 use crate::error::Error;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
-use crate::message::CustomMessage;
-#[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 use crate::message::Message;
 #[cfg(feature = "dummy")]
 use crate::message::MessagePayload;
@@ -96,8 +94,10 @@ impl ApplicationRecorder {
         match delivery {
             ApplicationDelivery::Message(message) => {
                 readings.inbounds += 1;
-                if let ApplicationData::Custom(custom) = message.data {
-                    readings.inbound_custom_data.push(custom.0);
+                match message.data {
+                    ApplicationData::App(app) => {
+                        readings.inbound_custom_data.push(app.payload.to_vec());
+                    }
                 }
             }
             ApplicationDelivery::Event(event) => readings.events.push(event),
@@ -156,9 +156,9 @@ impl ApplicationRecorder {
     #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
     pub(super) async fn next_tapped_custom(&self) -> crate::error::Result<Vec<u8>> {
         match self.next_tapped().await? {
-            Message::CustomMessage(CustomMessage(body)) => Ok(body),
+            Message::App(app) => Ok(app.payload.to_vec()),
             other => Err(Error::InvalidMessage(format!(
-                "expected a custom message, found {other:?}"
+                "expected an app message, found {other:?}"
             ))),
         }
     }

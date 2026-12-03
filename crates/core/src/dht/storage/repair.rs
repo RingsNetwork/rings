@@ -75,6 +75,7 @@ use async_trait::async_trait;
 use super::coalesce_by_key;
 use super::StorageSyncDestination;
 use super::StorageSyncTarget;
+use crate::dht::chord::is_skippable_local_republish_error;
 use crate::dht::chord::PeerRing;
 use crate::dht::chord::PeerRingAction;
 use crate::dht::entry::AdmittedEntry;
@@ -121,14 +122,21 @@ impl PeerRing {
             StorageSyncTarget::Local => {
                 // A republished value was read from this node's own storage: admitted by
                 // construction, so it is not judged again (its derived versions may run
-                // ahead of the clock).
-                self.join_admitted_storage_entry(
-                    now_ms,
-                    placement_key,
-                    AdmittedEntry::stored(entry.clone()),
-                    Principal::Local,
-                )
-                .await?;
+                // ahead of the clock). Isolate per-slot capacity or coset conflicts so one
+                // saturated topic never aborts the remaining keys of the republication pass.
+                match self
+                    .join_admitted_storage_entry(
+                        now_ms,
+                        placement_key,
+                        AdmittedEntry::stored(entry.clone()),
+                        Principal::Local,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(err) if is_skippable_local_republish_error(&err) => {}
+                    Err(err) => return Err(err),
+                }
                 Ok(PeerRingAction::None)
             }
             StorageSyncTarget::Remote(destination) => {

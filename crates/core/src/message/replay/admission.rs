@@ -14,19 +14,19 @@ use crate::message::OriginQuotaInstant;
 use crate::utils::Instant;
 use crate::utils::SharedClock;
 
-/// The shares of the receiver table (load-bounds paper, Law 2): `f = 32` new streams per slot,
-/// a pool of 3328, a local share of 1024 for this node's own signaling and an inbox share of
-/// 768 for deliveries out of its relay inbox, so `B(s) = R(s)·32 + 5120`: 15 616 at `s = 3`.
+/// The shares of the receiver table (load-bounds paper, Law 2): `f = 24` new streams per slot,
+/// a pool of 2496, a local share of 768 for this node's own signaling and an inbox share of
+/// 576 for deliveries out of its relay inbox, so `B(s) = R(s)·24 + 3840`: 11 712 at `s = 3`.
 ///
 /// Law: `B(s)` stays within the table's hard bound
-/// ([`TRANSACTION_REPLAY_STREAM_CAPACITY`](super::TRANSACTION_REPLAY_STREAM_CAPACITY), 16 384)
+/// ([`TRANSACTION_REPLAY_STREAM_CAPACITY`](super::TRANSACTION_REPLAY_STREAM_CAPACITY), 12 288)
 /// iff `s ≤ 15`, so up to 15 successors the floors bind before the hard bound does (Theorem
 /// 1(1)); past it, the hard bound refuses first.
 pub(crate) const RECEIVER_STREAM_SHARES: Shares = Shares {
-    floor: 32,
-    pool: 3328,
-    local: 1024,
-    inbox: 768,
+    floor: 24,
+    pool: 2496,
+    local: 768,
+    inbox: 576,
     custody: 0,
 };
 
@@ -52,7 +52,7 @@ const fn delivery_horizon_ms(class: MessageCategory) -> u128 {
         MessageCategory::Application => {
             (MAX_RELAY_INBOX_TTL_MS as u128).saturating_add(TS_OFFSET_TOLERANCE_MS)
         }
-        MessageCategory::DhtControl | MessageCategory::Storage | MessageCategory::E2e => 0,
+        MessageCategory::DhtControl | MessageCategory::Storage => 0,
     }
 }
 
@@ -62,8 +62,8 @@ const fn delivery_horizon_ms(class: MessageCategory) -> u128 {
 /// Law (eviction is sound, Lemma 2): at any `t ≥ spent_at`, by a clock up to `σ` behind, the
 /// transaction can no longer be delivered, live or out of a relay inbox, so forgetting the
 /// stream reopens no replay of it.
-pub(crate) fn spent_at(class: MessageCategory, ts_ms: u128, ttl_ms: u64) -> u128 {
-    ts_ms
+pub(crate) fn spent_at(class: MessageCategory, ts_ms: u64, ttl_ms: u64) -> u128 {
+    u128::from(ts_ms)
         .saturating_add(u128::from(ttl_ms))
         .saturating_add(delivery_horizon_ms(class))
         .saturating_add(TS_OFFSET_TOLERANCE_MS)
@@ -144,7 +144,11 @@ impl Admission {
             charge: MessageCategory::Application.into(),
             byte_cost: 0,
             introducer: Principal::Local,
-            spent_at_ms: spent_at(key.class, now_ms, crate::consts::DEFAULT_TTL_MS),
+            spent_at_ms: spent_at(
+                key.class,
+                u64::try_from(now_ms).unwrap_or(u64::MAX),
+                crate::consts::DEFAULT_TTL_MS,
+            ),
         }
     }
 }

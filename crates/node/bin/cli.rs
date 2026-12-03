@@ -12,9 +12,12 @@ use rings_node::native::api_auth::load_api_token;
 use rings_node::native::cli::Client;
 use rings_node::native::config;
 use rings_node::native::horizon::write_delegatee_key_atomically;
+use rings_node::onion::OnionBackendName;
+use rings_node::onion::OnionInvokeShape;
 use rings_node::onion::OnionServiceName;
 use rings_node::prelude::rings_core::chunk::ReassemblyLimits;
 use rings_node::prelude::rings_core::delegation::DelegateeKey;
+use rings_node::prelude::rings_core::dht::Did;
 use rings_node::prelude::rings_core::ecc::SecretKey;
 use rings_node::prelude::rings_core::utils::get_epoch_ms;
 
@@ -71,9 +74,19 @@ impl ReassemblyProfile {
     }
 }
 
-/// Parse a singular onion-exit service name from the run command.
+/// Parse a singular onion-exit service name from the CLI.
 fn parse_onion_exit_service(raw: &str) -> Result<OnionServiceName, String> {
     OnionServiceName::parse(raw).map_err(|error| error.to_string())
+}
+
+/// Parse an `invoke<In,Out,L>` shape symbol from the CLI.
+fn parse_onion_invoke_shape(raw: &str) -> Result<OnionInvokeShape, String> {
+    OnionInvokeShape::parse(raw).map_err(|error| error.to_string())
+}
+
+/// Parse a canonical open `invoke` backend name from the CLI.
+fn parse_onion_backend_name(raw: &str) -> Result<OnionBackendName, String> {
+    OnionBackendName::parse(raw).map_err(|error| error.to_string())
 }
 
 /// Resolves a handshake payload argument that may be `-`, meaning "read it from stdin".
@@ -110,6 +123,16 @@ pub(crate) enum Command {
     Send(SendCommand),
     #[command(about = "Registers or looks up a service on the network.", subcommand)]
     Service(ServiceCommand),
+    #[command(
+        about = "Reads raw normalized elements of a DHT registry topic.",
+        subcommand
+    )]
+    Registry(RegistryCommand),
+    #[command(
+        about = "Inspects onion exit descriptors or invokes 1-stage Kleisli onion loops.",
+        subcommand
+    )]
+    Onion(OnionCommand),
     #[command(
         about = "Show information of swarm. Include transport table, successors, predecessor, and finger table."
     )]
@@ -287,7 +310,7 @@ pub(crate) struct RunCommand {
     #[arg(
         long,
         value_parser = parse_onion_exit_service,
-        help = "Onion exit service to serve: tcp or https. May be repeated.",
+        help = "Onion exit service to serve: tcp, https, or udp. May be repeated.",
         env
     )]
     pub onion_exit_service: Vec<OnionServiceName>,
@@ -466,10 +489,10 @@ pub(crate) enum ConnectCommand {
         long_about = "Answers a peer's offer in the three-step manual handshake (`connect offer` -> \
                       `connect answer` -> `connect accept`) and prints the encoded reply payload to stdout \
                       with a status notice on stderr.\n\n\
-                      Normally the reply is an answer (`ConnectNodeReport`), which the offerer completes \
-                      with `rings connect accept <answer>`.\n\n\
+                      Normally the reply is a responder answer (`ConnectStep::FinalAnswer`), which \
+                      the offerer completes with `rings connect accept <answer>`.\n\n\
                       When both sides offer simultaneously and this node's pending offer prevails on the \
-                      DID tie-break (glare), the printed payload is a counter-offer (`ConnectNodeSend`) \
+                      DID tie-break (glare), the printed payload is a counter-offer (`ConnectStep::InitialOffer`) \
                       instead of an answer: pass it to the peer so the peer runs \
                       `rings connect answer <counter-offer>`, then finish on this node with \
                       `rings connect accept <answer>`."
@@ -477,9 +500,9 @@ pub(crate) enum ConnectCommand {
     Answer(ConnectAnswerCommand),
     #[command(
         about = "Accepts a peer's answer, completing the manual handshake (if given a counter-offer, run `connect answer` instead).",
-        long_about = "Accepts a peer's answer (`ConnectNodeReport`), completing the three-step manual \
-                      handshake (`connect offer` -> `connect answer` -> `connect accept`).\n\n\
-                      If `connect answer` on the peer returned a counter-offer (`ConnectNodeSend`) \
+        long_about = "Accepts a peer's responder answer (`ConnectStep::FinalAnswer`), completing the \
+                      three-step manual handshake (`connect offer` -> `connect answer` -> `connect accept`).\n\n\
+                      If `connect answer` on the peer returned a counter-offer (`ConnectStep::InitialOffer`) \
                       because both nodes offered simultaneously and the peer won the DID tie-break, \
                       do not pass it to `connect accept`: run `rings connect answer <counter-offer>` \
                       on this node and return that answer to the peer's `rings connect accept`."
@@ -618,4 +641,117 @@ pub(crate) struct ServiceLookupCommand {
 pub(crate) struct InspectCommand {
     #[command(flatten)]
     pub(crate) client_args: ClientArgs,
+}
+
+#[derive(Subcommand, Debug)]
+#[command(rename_all = "kebab-case")]
+pub(crate) enum RegistryCommand {
+    #[command(about = "Reads raw normalized elements of a DHT registry topic (`lookupRegistry`).")]
+    Lookup(RegistryLookupCommand),
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct RegistryLookupCommand {
+    #[command(flatten)]
+    pub(crate) client_args: ClientArgs,
+
+    /// DHT registry topic name (for example `online_nodes`, `onion_exits`, `onion_invokes`).
+    pub(crate) topic: String,
+
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "Format the registry snapshot as pretty-printed JSON"
+    )]
+    pub(crate) json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+#[command(rename_all = "kebab-case")]
+pub(crate) enum OnionCommand {
+    #[command(
+        about = "Lists signed onion-exit descriptors advertised on the overlay (`lookupOnionExits`)."
+    )]
+    Exits(OnionExitsCommand),
+    #[command(
+        about = "Evaluates a 1-stage Kleisli `invoke` loop over a guard-closed Sphinx circuit (`onionInvoke`)."
+    )]
+    Invoke(OnionInvokeCommand),
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct OnionExitsCommand {
+    #[command(flatten)]
+    pub(crate) client_args: ClientArgs,
+
+    #[arg(
+        long,
+        value_parser = parse_onion_exit_service,
+        help = "Optional world-facing exit service filter: tcp, https, or udp"
+    )]
+    pub(crate) service: Option<OnionServiceName>,
+
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "Include expired descriptors still held in local storage"
+    )]
+    pub(crate) include_expired: bool,
+
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "Format the exit descriptor list as pretty-printed JSON"
+    )]
+    pub(crate) json: bool,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct OnionInvokeCommand {
+    #[command(flatten)]
+    pub(crate) client_args: ClientArgs,
+
+    #[arg(
+        long,
+        value_parser = parse_onion_invoke_shape,
+        help = "Closed invoke shape symbol, e.g. `invoke<64,1024,500ms>`"
+    )]
+    pub(crate) shape: OnionInvokeShape,
+
+    #[arg(
+        long,
+        value_parser = parse_onion_backend_name,
+        help = "Canonical open backend name, e.g. `echo.test`"
+    )]
+    pub(crate) backend: OnionBackendName,
+
+    #[arg(
+        long,
+        default_value = "",
+        help = "Base64-encoded fixed-width input frame (empty for `0`-byte Unit input)"
+    )]
+    pub(crate) input_base64: String,
+
+    #[arg(
+        long,
+        help = "Optional base64-encoded inline constants (at most 61 bytes)"
+    )]
+    pub(crate) constants_base64: Option<String>,
+
+    #[arg(
+        long = "did",
+        action = ArgAction::Append,
+        help = "Optional eligible stage host DID allowlist; may be repeated"
+    )]
+    pub(crate) eligible_dids: Vec<Did>,
+
+    #[arg(long, help = "Optional caller timeout in milliseconds")]
+    pub(crate) timeout_ms: Option<u64>,
+
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "Format the full `OnionInvokeRpcResponse` as pretty-printed JSON instead of raw base64 output"
+    )]
+    pub(crate) json: bool,
 }

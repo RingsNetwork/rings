@@ -21,7 +21,7 @@ use crate::message::LinkFrame;
 use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::message::MessageSigner;
-use crate::message::PerSlot;
+use crate::message::PacketSlots;
 use crate::message::SlotEncoding;
 use crate::message::WirePayload;
 use crate::swarm::session_link::DelegationLessor;
@@ -130,9 +130,14 @@ fn test_generated_link_frame_decode_boundary_inputs_keep_the_receiver_bounded() 
                     }
                 }
             }
-            // The receiving end acts on no control frame: leases and disclaimers are the
-            // sending end's.
-            Ok(LinkFrame::Control(LinkControl::Known { .. } | LinkControl::Unknown(_)))
+            // The receiving end acts on no lease/ping control frame in the lessor table.
+            Ok(LinkFrame::Control(
+                LinkControl::Known { .. }
+                | LinkControl::Unknown(_)
+                | LinkControl::Ping(_)
+                | LinkControl::Pong(_),
+            ))
+            | Ok(LinkFrame::Fragment(_))
             | Err(_) => {}
         }
         assert!(receiver.leased_len() <= LESSOR_TABLE_CAPACITY);
@@ -148,13 +153,13 @@ fn generated_link_frame(
     let wire = match generator.usize(4) {
         0 => {
             let payload = generated_payload(generator)?;
-            LinkControl::Unknown(payload.delegations().origin.digest().ok()?).to_wire()
+            LinkControl::Unknown(payload.delegations().origin().digest().ok()?).to_wire()
         }
         1 => {
             let payload = generated_payload(generator)?;
             LinkControl::Known {
-                digest: payload.delegations().origin.digest().ok()?,
-                remaining_ms: LEASE_MS,
+                digest: payload.delegations().origin().digest().ok()?,
+                remaining_ms: u64::try_from(LEASE_MS).unwrap_or(u64::MAX),
             }
             .to_wire()
         }
@@ -172,7 +177,7 @@ fn generated_link_frame(
                 Some(payload) => payload.clone(),
                 None => generated_payload(generator)?,
             };
-            let encoding = PerSlot {
+            let encoding = PacketSlots::Forwarded {
                 origin: generator.slot_encoding(),
                 hop: generator.slot_encoding(),
             };
@@ -213,16 +218,12 @@ fn generated_payload(generator: &mut DecodeBoundaryGenerator) -> Option<MessageP
     let session = DelegateeKey::new_with_seckey(&generator.secret_key()).ok()?;
     let peer: Did = generator.secret_key().address().into();
     let message = match generator.usize(3) {
-        0 => Message::ConnectNodeSend(crate::message::ConnectNodeSend::initial_offer(
+        0 => Message::Connect(crate::message::ConnectNode::initial_offer(
             bytes::Bytes::from(generator.bytes(256)),
             crate::message::DhtProtocolMode::new(TEST_NETWORK_ID, 3, 4),
             crate::dht::RelayCustody::Holds,
         )),
-        1 => Message::SearchEntry(crate::message::SearchEntry {
-            placement: peer,
-            resource: peer,
-            redundancy: 1,
-        }),
+        1 => Message::EntryQuery(crate::message::EntryQuery::affine(peer, peer, 1)),
         _ => Message::custom(&generator.bytes(256)).ok()?,
     };
     MessagePayload::new_send(
@@ -359,25 +360,30 @@ impl DecodeBoundaryGenerator {
             data: Bytes::from(self.bytes(256)),
             meta: ChunkMeta {
                 id: Uuid::from_bytes(self.array_16()),
-                ts_ms: self.timestamp(now),
+                ts_ms: u64::try_from(self.timestamp(now)).unwrap_or(u64::MAX),
                 ttl_ms: self.ttl_ms(),
             },
         }
     }
 
-    fn total(&mut self) -> usize {
+    fn total(&mut self) -> u32 {
         match self.usize(5) {
             0 => 0,
-            1 => usize::MAX,
-            _ => self.usize(32).saturating_add(1),
+            1 => u32::MAX,
+            _ => u32::try_from(self.usize(32).saturating_add(1)).unwrap_or(u32::MAX),
         }
     }
 
-    fn position(&mut self, total: usize) -> usize {
+    fn position(&mut self, total: u32) -> u32 {
         match self.usize(4) {
             0 => total,
-            1 => usize::MAX,
-            _ => self.usize(total.saturating_add(4)),
+            1 => u32::MAX,
+            _ => {
+                let bound = usize::try_from(total)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(4);
+                u32::try_from(self.usize(bound)).unwrap_or(u32::MAX)
+            }
         }
     }
 

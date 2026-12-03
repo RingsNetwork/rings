@@ -25,7 +25,7 @@ one per line. The topic is an ordinary [data topic](../advanced-topic/chord.md#d
 the one `publishMessageToTopic` and `fetchTopicMessages` also address, so a lookup returns every
 text element written to it. A CLI `register` call writes a 10-minute topic entry (renewed by
 re-running `register`), whereas long-lived daemons use the declarative `services:` section in
-`config.yaml` or `SignedDescriptor` lease heartbeats (`ProcessorBuilder::register_task`) for
+`config.yaml` or `SignedDescriptor` lease heartbeats (`NodeBuilder::register_task`) for
 automatic, zero-tombstone renewal.
 
 The same calls over JSON-RPC ([API](../jsonrpc.md#registerservice)):
@@ -71,8 +71,9 @@ and `Interpret` (an async interpreter executing effects over a namespace-scoped 
 - Optional admission hooks (`delegates_admission`, `delegates_replay`) publish per-namespace
   policies into `rings-core` when `provider.register_protocol(protocol, shell)` installs the
   handler.
-- `Interpret::interpret(&self, scope: &Scope, effect: Effect)` performs network sends
-  (`scope.send(did, payload)`) or bounded self-injections confined strictly to that namespace.
+- `Interpret::run(&self, scope: &EffectScope, effect: Effect)` performs network sends
+  (`scope.send(did, payload)` / `scope.try_send(did, payload)`) or returns bounded synchronous
+  feedback confined strictly to that namespace.
 
 In Browser JavaScript/WASM, register the identical model with
 `provider.on(namespace, initialState, (ctx, event) => ({ state, effects }))`, and inspect an
@@ -80,12 +81,13 @@ example implementation in `examples/native` and `examples/dweb`.
 
 ### End-to-end (E2E) encrypted streams
 
-After a peer handshake completes, applications can establish end-to-end ECC ElGamal encrypted
-streams between DIDs without revealing plaintext to intermediate Chord relays:
+After a peer handshake completes, applications can establish session-keyed ECIES
+(secp256k1 ECDH + HKDF-SHA256 + ChaCha20-Poly1305) encrypted streams between DIDs via the built-in
+`"e2e"` extension without revealing plaintext to intermediate Chord relays:
 
-1. Request the recipient's E2E public key via JSON-RPC `sendE2eHandshake` (returns `tx_id`).
-2. Poll local events via `takeE2eEvents` (FFI / local RPC / `provider.take_e2e_events()`) to obtain
-   the peer's public key and receive incoming decrypted stream chunks.
+1. Request the recipient's active session public key via JSON-RPC `sendE2eHandshake` (returns `tx_id`).
+2. Poll local events via `takeE2eEvents` (FFI / local RPC / `node.take_e2e_events()`) to obtain
+   the peer's session public key and receive incoming decrypted stream chunks.
 3. Send encrypted data via `sendE2eMessage` (`destination_did`, `recipient_public_key`, base64
    `data`), which frames and delivers ciphertext chunks to the destination's bounded E2E inbox.
 
@@ -100,13 +102,13 @@ ports declaratively via the `services:` section in
 `RelayHandle`:
 
 ```rust
-// Provider node: expose a local socket under a relay service name, and advertise it.
-let relay = RelayHandle::install(&provider.extensions())?;
+// Server node: expose a local socket under a relay service name, and advertise it.
+let relay = RelayHandle::install(&node.extensions())?;
 relay.register_tcp_service("echo".into(), "127.0.0.1:7000".parse()?).await?;
-processor.register_service("echo").await?;
+node.register_service("echo").await?;
 
 // Client node: find a provider, then tunnel a local listener to its relay service.
-let relay = RelayHandle::install(&provider.extensions())?;
+let relay = RelayHandle::install(&node.extensions())?;
 let request = LookupServiceRequest { name: "echo".into() };
 let dids = rpc_client.lookup_service(&request).await?.dids;
 let peer: Did = dids[0].parse()?;

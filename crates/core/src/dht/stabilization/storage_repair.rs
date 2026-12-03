@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use futures::future::select;
 use futures::future::Either;
 
@@ -6,7 +8,6 @@ use super::STABILIZATION_STOP_POLL_INTERVAL;
 use super::STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP;
 use crate::dht::topology;
 use crate::dht::types::Chord;
-use crate::dht::types::ChordStorageRepair;
 use crate::dht::ChordStorageSync;
 use crate::dht::Did;
 use crate::dht::PeerRingAction;
@@ -15,14 +16,13 @@ use crate::error::Result;
 use crate::lifecycle::StopToken;
 use crate::message::handlers::inbox::send_relay_hold;
 use crate::message::handlers::relay_repair::offer_relay_repair;
+use crate::message::handlers::relay_repair::send_reconcile_sketches;
 use crate::message::handlers::relay_replica::resume_relay_replications;
-use crate::message::AnnounceRelayHolder;
-use crate::message::DeclareRelayCustody;
-use crate::message::FindRelayHolder;
+use crate::message::EntrySyncPush;
 use crate::message::Message;
 use crate::message::PayloadSender;
-use crate::message::PreviousRelayHolder;
-use crate::message::SyncEntriesWithSuccessor;
+use crate::message::ReconcileScope;
+use crate::message::RelayCustodyRoute;
 use crate::swarm::transport::StorageSyncOutcome;
 use crate::swarm::transport::TransportReadiness;
 use crate::swarm::transport::CHAIN_NEIGHBOUR_LIVENESS_PERIOD_MS;
@@ -175,7 +175,7 @@ impl Stabilizer {
         now_ms: i64,
     ) -> Result<RepairDeliveryResult> {
         let cursor = delivery.cursor_key();
-        let msg = SyncEntriesWithSuccessor::from_delivery(delivery);
+        let msg = EntrySyncPush::from_delivery(delivery);
         let purpose = msg.purpose;
         let destination = msg.destination;
         let entries = msg.data.len();
@@ -353,15 +353,7 @@ impl Stabilizer {
         let Some((head, previous)) = self.dht.previous_relay_holder_to_pass()? else {
             return Ok(());
         };
-        let record = Message::AnnounceRelayHolder(AnnounceRelayHolder {
-            previous: previous
-                .iter()
-                .map(|link| PreviousRelayHolder {
-                    holder: link.holder,
-                    run_start: link.run_start,
-                })
-                .collect(),
-        });
+        let record = Message::RelayCustodyRoute(RelayCustodyRoute::AnnouncePrevious(previous));
         if let Err(error) = self
             .transport
             .protocol_egress()
@@ -451,7 +443,7 @@ impl Stabilizer {
         let connected = self.transport.get_connection_ids();
         let egress = self.transport.protocol_egress();
         for peer in self.dht.undeclared_relay_custody_peers(connected)? {
-            let declaration = Message::DeclareRelayCustody(DeclareRelayCustody { custody });
+            let declaration = Message::RelayCustodyRoute(RelayCustodyRoute::Declare(custody));
             let payload = egress.originate(declaration, peer, None).await?;
             let tx_id = payload.transaction.tx_id;
             self.dht.record_relay_custody_declaration(peer, tx_id)?;
@@ -520,7 +512,7 @@ impl Stabilizer {
                 continue;
             };
             let (query_key, request_id) = self.dht.ask_relay_holder_query(carrier_key)?;
-            let query = Message::FindRelayHolder(FindRelayHolder {
+            let query = Message::RelayCustodyRoute(RelayCustodyRoute::FindHolder {
                 key: query_key,
                 request_id,
                 excluded: excluded.clone(),
@@ -569,13 +561,31 @@ impl Stabilizer {
             Some(head) => self.dht.sync_entries_with_successor(head).await?,
             None => PeerRingAction::None,
         };
-        let republish = self
+        let connected: BTreeSet<Did> = self.transport.get_connection_ids().into_iter().collect();
+        let (republish, affine_sketches) = self
             .dht
-            .republish_local_entries(self.transport.storage_redundancy())
+            .plan_storage_republish(
+                self.transport.storage_redundancy(),
+                &connected,
+                self.transport.now_ms(),
+            )
             .await?;
         let action = PeerRingAction::MultiActions(vec![handoff, republish]);
-        let outcome = self.handle_storage_repair_action(action).await?;
+        let action_outcome = self.handle_storage_repair_action(action).await?;
+        let sketch_outcome = send_reconcile_sketches(
+            &self.transport,
+            ReconcileScope::AffineStorage,
+            affine_sketches,
+        )
+        .await?;
         self.maintain_relay_custody().await?;
+        let outcome = if matches!(action_outcome, StorageRepairOutcome::Deferred)
+            || matches!(sketch_outcome, StorageRepairOutcome::Deferred)
+        {
+            StorageRepairOutcome::Deferred
+        } else {
+            StorageRepairOutcome::Complete
+        };
         tracing::debug!(
             target: "rings_core::dht::stabilization",
             local = %self.dht.did,

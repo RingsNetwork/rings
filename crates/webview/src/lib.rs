@@ -66,6 +66,7 @@ pub use error::GatewayFailureCode;
 pub use error::Result;
 pub use error::TransportFailure;
 pub use error::WebviewError;
+pub use header::gateway_content_security_policy;
 pub use header::HeaderPolicy;
 pub use rewrite::RewriteContext;
 pub use route::GatewayRoute;

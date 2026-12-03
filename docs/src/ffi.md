@@ -23,7 +23,7 @@ The library lands in `target/debug/` as `librings_node.dylib` (macOS), `librings
 |---|---|
 | `rings_node_init_logging(level)` | Installs the logger once; `level` is `Debug`, `Info`, `Warn`, `Error`, or `Trace`. |
 | `rings_node_new_provider_with_callback(network_id, ice_server, stabilize_interval, account, account_type, storage_path, signer)` | Creates a provider keeping its stores under `storage_path`, and returns its handle, or `NULL` when creation fails. |
-| `rings_node_new_provider_with_serialized_config(serialized_config, storage_path)` | Creates a provider from a YAML or JSON `ProcessorConfig` (including `network: { kind, params }`) and opens its stores under `storage_path`, returning `NULL` on failure. |
+| `rings_node_new_provider_with_serialized_config(serialized_config, storage_path)` | Creates a provider handle from a YAML or JSON `NodeConfig` (including `network: { kind, params }`) and opens its stores under `storage_path`, returning `NULL` on failure. |
 | `rings_node_listen(provider)` | Starts message listening and Chord stabilization. |
 | `rings_node_request(provider, method, params)` | Calls any method of the [JSON-RPC API](jsonrpc.md) or [provider-local RPC extensions](jsonrpc.md#provider-local-rpc-methods) (`takeE2eEvents`, `dispatchDropCounters`, `signingHorizon`, `renewDelegateeKey`, `lookupRegistry`, `onionInvoke`) with a JSON `params` string; returns the reply as a string, or `NULL` when validation or execution fails. |
 | `rings_node_string_free(value)` | Releases a string returned by `rings_node_request`. |

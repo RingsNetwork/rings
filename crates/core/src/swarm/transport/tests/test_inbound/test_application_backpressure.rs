@@ -24,7 +24,7 @@ use crate::dht::Did;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::CustomMessage;
+use crate::message::AppMessage;
 use crate::message::Message;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::application::ApplicationDelivery;
@@ -52,7 +52,11 @@ fn fill_inbox(transport: &SwarmTransport) {
     transport.application().outlet.deliver(ApplicationMessage {
         tx_id: FILLER_TX,
         from: transport.dht.did,
-        data: ApplicationData::Custom(CustomMessage(vec![0; APPLICATION_INBOX_WEIGHT])),
+        origin_delegatee: transport.dht.did,
+        data: ApplicationData::App(AppMessage::raw(bytes::Bytes::from(vec![
+            0;
+            APPLICATION_INBOX_WEIGHT
+        ]))),
     });
 }
 
@@ -63,9 +67,9 @@ async fn next_custom_data(inbox: &ApplicationInbox) -> Result<Vec<u8>> {
         match inbox.next().await {
             Some(ApplicationDelivery::Event(_)) => continue,
             Some(ApplicationDelivery::Message(ApplicationMessage {
-                data: ApplicationData::Custom(CustomMessage(body)),
+                data: ApplicationData::App(app),
                 ..
-            })) => return Ok(body),
+            })) => return Ok(app.payload.to_vec()),
             other => {
                 return Err(Error::InvalidMessage(format!(
                     "expected a custom message, found {other:?}"
@@ -125,7 +129,7 @@ async fn test_full_inbox_drops_application_frames_beyond_the_peer_budget() -> Re
     assert_eq!(
         tapped
             .iter()
-            .filter(|message| matches!(message, Message::CustomMessage(_)))
+            .filter(|message| matches!(message, Message::App(_)))
             .count(),
         sent - 1
     );
@@ -150,7 +154,7 @@ async fn test_full_inbox_drops_a_reassembled_message_without_stalling_storage() 
 
     // The final chunk completes the message, whose hand-off to the Application lane is in
     // flight while the storage frame arrives behind it.
-    let (final_delivery, chunk_count) = deliver_chunked(
+    let (final_delivery, _chunk_count) = deliver_chunked(
         callback,
         (&cid, None),
         &peer.session,
@@ -166,20 +170,24 @@ async fn test_full_inbox_drops_a_reassembled_message_without_stalling_storage() 
     peer.receive(&storage).await?;
     await_deliveries(vec![final_delivery]).await?;
 
-    for _ in 0..chunk_count {
-        assert!(matches!(
-            application.next_tapped().await?,
-            Message::Chunk(_)
-        ));
+    let mut saw_custom = false;
+    let mut saw_storage = false;
+    for _ in 0..2 {
+        match application.next_tapped().await? {
+            Message::App(custom) if custom.payload.as_ref() == b"reassembled-and-dropped" => {
+                saw_custom = true;
+            }
+            Message::EntrySync(_) => {
+                saw_storage = true;
+            }
+            other => {
+                return Err(Error::InvalidMessage(format!(
+                    "unexpected tapped message: {other:?}"
+                )));
+            }
+        }
     }
-    assert_eq!(
-        application.next_tapped_custom().await?,
-        b"reassembled-and-dropped".to_vec()
-    );
-    assert!(matches!(
-        application.next_tapped().await?,
-        Message::SyncEntriesWithSuccessor(_)
-    ));
+    assert!(saw_custom && saw_storage);
     for position in STORED_POSITIONS {
         assert!(transport
             .dht

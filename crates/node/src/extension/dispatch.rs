@@ -1,103 +1,85 @@
-//! Per-namespace dispatch of inbound envelopes.
+//! Direct per-namespace dispatch router attached to core's [`ApplicationOutlet`].
 //!
 //! ```text
-//!   inbox reader ──submit(from, bytes)──▶ queue[namespace] ──worker──▶ Route::dispatch
-//!                  (never waits; a refused       (one task per namespace, until stop)
-//!                   envelope is dropped, counted)        └──────────▶ Route::observe_link
-//!              ──PeerAdmitted(p)────────▶ Admitted(p), every queue (coalesced on unread churn)
-//!              ──PeerRetired(p)─────────▶ Retired(p), every queue  (withdraws unread Admitted(p)
-//!                                         when no queued envelope follows it)
-//!              ──MessageDropped(p)──────▶ Dropped(p), every queue, once per generation while unread
-//!              ──refused from admitted p─▶ Dropped(p), its queue, once per generation while unread
+//!   ApplicationOutlet (core) ──NamespaceRouter──▶ SharedPeerFactQueue[namespace] ──worker──▶ Route::dispatch
+//!                             (zero staging queue,   (bounded by 256 items & 16 MiB,           └─▶ Route::observe_link
+//!                              never blocks)          O(1) per-peer FactTransition)
 //! ```
 //!
 //! Laws:
-//! - Each registered namespace's envelopes are dispatched in arrival order, one at a time.
-//! - Namespaces are independent: a protocol that waits holds back only its own queue.
-//! - Registration is checked once, here: an envelope enters a queue only with the [`Route`] its
-//!   namespace resolved to, so only registered namespaces get a queue and the number of tasks
-//!   is bounded by the registry.
-//! - Each queue bounds envelopes twice: by [`NAMESPACE_QUEUE_CAPACITY`] envelopes, and by
-//!   [`NAMESPACE_QUEUE_WEIGHT`] encoded bytes queued or in dispatch. A queue holding no bytes
-//!   admits any envelope, so a namespace holds at most `max(NAMESPACE_QUEUE_WEIGHT, one
-//!   envelope)`, and the largest envelope the transport carries still gets through.
-//! - Control facts ([`LinkFact`]) share the namespace's arrival order and are coalesced per peer
-//!   (`#1214`, [`FactTransition`]) so sustained peer churn while a protocol callback is pending
-//!   cannot accumulate an unbounded history:
-//!   - `Retired(p)` withdraws a matching unread `Admitted(p)` (together with any `Dropped(p)`
-//!     queued after that `Admitted(p)`) whenever no queued envelope follows that `Admitted(p)`
-//!     ([`FactTransition::WithdrewAdmission`]). When a queued envelope *does* follow `Admitted(p)`,
-//!     both `Admitted(p)` (before the envelope) and `Retired(p)` (after it) are retained so
-//!     queued envelopes always observe their link lifetime and protocol state is invalidated on
-//!     retirement.
-//!   - Within one link state, `Dropped(p)` is queued at most once while `p` is not already
-//!     waiting on `Retired(p)`, and consecutive duplicate `Admitted(p)` or `Retired(p)` facts are
-//!     coalesced ([`FactTransition::Coalesced`]).
-//!   - Consequently, an envelope-free queue retains at most [`NAMESPACE_RUN_FACT_BOUND_PER_PEER`]
-//!     (`4`) facts per peer (`[Dropped] [Retired] [Admitted] [Dropped]`). Across `k ≤
-//!     NAMESPACE_QUEUE_CAPACITY` queued envelopes, one peer retains at most
-//!     `3 · k + 4 ≤ NAMESPACE_PEER_FACT_BOUND` facts.
-//!   - An envelope refused by a full queue from an admitted peer records `Dropped(p)` for that
-//!     namespace (#966); a drop by the core's own inbox (`SwarmEvent::MessageDropped`, #969)
-//!     names no namespace and goes to every registered namespace. A refusal from a peer not
-//!     admitted makes none, since no link state rides a link that is not up. The fact names the
-//!     envelope's verified signer, which is the adjacent hop for a direct send; an overlay-routed
-//!     envelope from an admitted origin names that origin's link though another carried it, so the
-//!     fact may end link state that lost nothing, never miss state that did.
-//! - Every envelope that is not dispatched is counted by its [`DispatchDrop`] reason, and logged
-//!   at `warn`.
-//! - The workers end once the stop of the [`Backend::serve`](super::Backend::serve) that started
-//!   them is requested, abandoning what they still hold.
+//! - Inbound [`AppMessage`] frames and [`SwarmEvent`] peer facts route directly into per-namespace
+//!   [`SharedPeerFactQueue`] instances (`rings_core::swarm::application`), without an intermediate
+//!   64 MiB staging inbox or reader pump task.
+//! - Each registered namespace's messages are dispatched in arrival order, one at a time; a slow
+//!   protocol holds back only its own namespace queue while holding its [`MessagePermit`] across
+//!   `Route::dispatch`.
+//! - Stored relay mail reserves capacity directly inside its target namespace's queue via
+//!   [`ApplicationRouter::try_reserve`]: a full namespace defers only stored delivery (`None`),
+//!   and the consumption signal fires once that namespace's worker dequeues the message (`#936`).
+//! - Per-peer control facts share the canonical [`FactTransition`] state machine in `rings-core`
+//!   (`#966`, `#969`, `#1214`).
+//!
+//! [`ApplicationOutlet`]: rings_core::swarm::Swarm::attach_application_router
+//! [`MessagePermit`]: rings_core::swarm::application::MessagePermit
 
-use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
-use std::task::Poll;
-use std::task::Waker;
 
 use bytes::Bytes;
-use futures::future::poll_fn;
 use futures::FutureExt;
 use rings_core::dht::Did;
 use rings_core::lifecycle::StopToken;
+use rings_core::message::AppMessage;
+use rings_core::swarm::application::ApplicationMessage;
+use rings_core::swarm::application::ApplicationRouteOutcome;
+use rings_core::swarm::application::ApplicationRouter;
+use rings_core::swarm::application::Dequeued;
+use rings_core::swarm::application::FactTransition;
+use rings_core::swarm::application::MessageReservation;
+use rings_core::swarm::application::QueueLimits;
+use rings_core::swarm::application::QueueRefusal;
+use rings_core::swarm::application::RouterReservationCommit;
+use rings_core::swarm::application::SharedPeerFactQueue;
+use rings_core::swarm::application::SwarmEvent;
 use rings_core::swarm::application::APPLICATION_INBOX_WEIGHT;
+#[cfg(all(test, rings_native))]
+use rings_core::swarm::application::PEER_RUN_FACT_BOUND;
 use serde::Serialize;
 
 use crate::extension::ext::Core;
-use crate::extension::ext::Envelope;
 use crate::extension::ext::LinkFact;
 use crate::extension::ext::Route;
+use crate::extension::BackendObserver;
 use crate::tasks::NodeTasks;
 
 /// Envelopes one namespace may hold, queued or in dispatch, before further ones are dropped.
 const NAMESPACE_QUEUE_CAPACITY: usize = 256;
 
 /// Encoded bytes one namespace may hold, queued or in dispatch, before further envelopes are
-/// dropped: a quarter of the core inbox's [`APPLICATION_INBOX_WEIGHT`], so the few built-in
-/// namespaces together park about what the inbox itself retains.
+/// dropped: a quarter of [`APPLICATION_INBOX_WEIGHT`].
 const NAMESPACE_QUEUE_WEIGHT: usize = APPLICATION_INBOX_WEIGHT / 4;
 
-/// Maximum control facts one peer may retain when no envelope waits in the namespace queue:
-/// `[Dropped] [Retired] [Admitted] [Dropped]`.
-const NAMESPACE_RUN_FACT_BOUND_PER_PEER: usize = 4;
+/// Canonical [`QueueLimits`] of one namespace's [`SharedPeerFactQueue`].
+const NAMESPACE_QUEUE_LIMITS: QueueLimits = QueueLimits {
+    max_messages: Some(NAMESPACE_QUEUE_CAPACITY),
+    max_weight: NAMESPACE_QUEUE_WEIGHT,
+};
 
 /// Maximum control facts one peer may retain across an entire namespace queue holding at most
 /// [`NAMESPACE_QUEUE_CAPACITY`] envelopes (`3 * k + 4` for `k <= NAMESPACE_QUEUE_CAPACITY`).
-const NAMESPACE_PEER_FACT_BOUND: usize =
-    3 * NAMESPACE_QUEUE_CAPACITY + NAMESPACE_RUN_FACT_BOUND_PER_PEER;
+#[cfg(all(test, rings_native))]
+const NAMESPACE_PEER_FACT_BOUND: usize = 3 * NAMESPACE_QUEUE_CAPACITY + PEER_RUN_FACT_BOUND;
 
-/// Why the router dropped an envelope instead of dispatching it.
+/// Why the router dropped a namespaced [`AppMessage`] instead of dispatching it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DispatchDrop {
-    /// The custom message did not decode as an [`Envelope`].
-    Undecodable,
-    /// No protocol is registered under the envelope's namespace.
+    /// No protocol is registered under the message's namespace.
     Unregistered,
     /// The namespace's queue was full, by count or by bytes.
     QueueFull,
@@ -105,32 +87,27 @@ pub(crate) enum DispatchDrop {
     Unserved,
 }
 
-/// The envelopes the router dropped, by [`DispatchDrop`] reason. Shared by a
-/// [`Provider`](crate::provider::Provider), which reads it, and the backends serving it.
+/// The namespaced messages the router dropped, by [`DispatchDrop`] reason.
 #[derive(Debug, Default)]
 pub(crate) struct DispatchDrops {
-    /// Number of custom messages that failed envelope decoding.
-    undecodable: AtomicU64,
-    /// Number of envelopes targeting an unregistered namespace.
+    /// Number of messages targeting an unregistered namespace.
     unregistered: AtomicU64,
-    /// Number of envelopes refused because the namespace queue was full.
+    /// Number of messages refused because the namespace queue was full.
     queue_full: AtomicU64,
-    /// Number of envelopes refused because no worker served the namespace queue.
+    /// Number of messages refused because no worker served the namespace queue.
     unserved: AtomicU64,
 }
 
-/// A reading of the envelopes the router dropped, by reason; each count is cumulative since the
-/// provider was created.
+/// A reading of the namespaced messages the router dropped, by reason; each count is cumulative
+/// since the provider was created.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchDropCounters {
-    /// Custom messages that did not decode as an envelope.
-    pub undecodable: u64,
-    /// Envelopes of a namespace no protocol is registered under.
+    /// Messages of a namespace no protocol is registered under.
     pub unregistered: u64,
-    /// Envelopes refused by their namespace's full queue.
+    /// Messages refused by their namespace's full queue.
     pub queue_full: u64,
-    /// Envelopes of a namespace no worker could be started for.
+    /// Messages of a namespace no worker could be started for.
     pub unserved: u64,
 }
 
@@ -138,21 +115,19 @@ impl DispatchDrops {
     /// The counter of `reason`.
     fn counter(&self, reason: DispatchDrop) -> &AtomicU64 {
         match reason {
-            DispatchDrop::Undecodable => &self.undecodable,
             DispatchDrop::Unregistered => &self.unregistered,
             DispatchDrop::QueueFull => &self.queue_full,
             DispatchDrop::Unserved => &self.unserved,
         }
     }
 
-    /// Count one envelope from `from` (in `namespace`, if decoded) dropped for `reason`,
-    /// rate-limiting WARN log lines to power-of-two milestones.
-    fn record(&self, reason: DispatchDrop, from: Did, namespace: Option<&str>) {
+    /// Count one message from `from` in `namespace` dropped for `reason`, rate-limiting WARN log
+    /// lines to power-of-two milestones.
+    fn record(&self, reason: DispatchDrop, from: Did, namespace: &str) {
         let dropped = self
             .counter(reason)
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        let namespace = namespace.unwrap_or("<undecodable>");
         if dropped.is_power_of_two() {
             tracing::warn!(
                 ?reason,
@@ -175,7 +150,6 @@ impl DispatchDrops {
     /// The counts so far.
     pub(crate) fn counters(&self) -> DispatchDropCounters {
         DispatchDropCounters {
-            undecodable: self.undecodable.load(Ordering::Relaxed),
             unregistered: self.unregistered.load(Ordering::Relaxed),
             queue_full: self.queue_full.load(Ordering::Relaxed),
             unserved: self.unserved.load(Ordering::Relaxed),
@@ -183,517 +157,114 @@ impl DispatchDrops {
     }
 }
 
-/// One item waiting for its namespace's worker.
-enum Queued {
-    /// An envelope from `from`, holding `weight` encoded bytes until its dispatch ends.
-    Envelope {
-        /// Resolved protocol route for the envelope's namespace.
-        route: Route,
-        /// Verified sender DID of the envelope.
-        from: Did,
-        /// Decoded payload slice to dispatch.
-        payload: Bytes,
-        /// Encoded byte weight reserved in the queue until dispatch finishes.
-        weight: usize,
-    },
-    /// A fact about the link to one peer.
-    Fact {
-        /// Resolved protocol route that will observe the link fact.
-        route: Route,
-        /// Link lifecycle or drop fact to deliver.
-        fact: LinkFact,
-    },
+/// Verified namespaced envelope queued for one protocol worker.
+struct QueuedEnvelope {
+    /// Resolved protocol route for the message's namespace.
+    route: Route,
+    /// Verified sender account DID of the message.
+    from: Did,
+    /// Verified session-key DID delegated by `from`.
+    origin_delegatee: Did,
+    /// Payload bytes to dispatch.
+    payload: Bytes,
 }
 
-/// Monotonic position of an item in one [`NamespaceQueue`].
-type Position = u64;
+/// Fact item paired with its resolved [`Route`] inside a namespace queue.
+type QueuedFact = (Route, LinkFact);
 
-/// Named coalescing transition when recording a [`LinkFact`] (#1214).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FactTransition {
-    /// The fact was appended to the queue in arrival order.
-    Queued,
-    /// `Retired(peer)` withdrew its matching unread `Admitted(peer)` (and any `Dropped(peer)`
-    /// after it) because no queued envelope depended on that unobserved link generation.
-    WithdrewAdmission,
-    /// A duplicate `Dropped`, `Admitted`, or `Retired` within the current link state was coalesced
-    /// into the fact already waiting.
-    Coalesced,
-    /// No worker serves this namespace queue.
-    Unserved,
-}
-
-/// Indexed positions of one peer's queued control facts, in ascending order.
-#[derive(Default)]
-struct PeerFacts {
-    /// Queued admissions (`true`) and retirements (`false`), by position.
-    lifecycle: VecDeque<(Position, bool)>,
-    /// Queued `Dropped` facts, by position.
-    drops: VecDeque<Position>,
-}
-
-impl PeerFacts {
-    /// Returns the position of the most recent queued admission or retirement fact.
-    fn last_lifecycle(&self) -> Option<Position> {
-        self.lifecycle.back().map(|(at, _)| *at)
-    }
-
-    /// Returns the total number of queued control facts for this peer.
-    fn len(&self) -> usize {
-        self.lifecycle.len() + self.drops.len()
-    }
-
-    /// Returns `true` when no control facts are queued for this peer.
-    fn is_empty(&self) -> bool {
-        self.lifecycle.is_empty() && self.drops.is_empty()
-    }
-}
-
-/// Whether a queue holding `held` bytes admits an envelope of `weight` more: always when it
-/// holds none.
-fn admits(held: usize, weight: usize) -> bool {
-    held == 0 || held.saturating_add(weight) <= NAMESPACE_QUEUE_WEIGHT
-}
-
-/// Shared state of one namespace's ordered queue.
-#[derive(Default)]
-struct Queue {
-    /// Producer dropped: worker drains remaining items and exits.
-    closed: bool,
-    /// Receiver dropped (no runtime or worker stopped): refuse envelopes as `Unserved`.
-    unserved: bool,
-    /// Queued items in arrival order, keyed by monotonic position so withdrawn admissions are
-    /// removed in place without shifting other items.
-    items: BTreeMap<Position, Queued>,
-    /// Next position to assign.
-    next: Position,
-    /// Position of the latest `Queued::Envelope` still waiting in `items`, if any.
-    last_envelope: Option<Position>,
-    /// Per-peer positions of queued control facts.
-    facts: BTreeMap<Did, PeerFacts>,
-    /// Envelopes currently waiting in `items` or executing `Route::dispatch`.
-    envelopes: usize,
-    /// Encoded envelope bytes currently waiting in `items` or executing `Route::dispatch`.
-    weight: usize,
-    /// Worker task waker when parked on an empty queue.
-    waker: Option<Waker>,
-}
-
-impl Queue {
-    /// Whether this queue admits one more envelope of `weight` bytes.
-    fn admits_envelope(&self, weight: usize) -> bool {
-        self.envelopes < NAMESPACE_QUEUE_CAPACITY && admits(self.weight, weight)
-    }
-
-    /// Appends `queued` at the next monotonic position and returns that position.
-    fn append(&mut self, queued: Queued) -> Position {
-        let at = self.next;
-        self.next = at.saturating_add(1);
-        self.items.insert(at, queued);
-        at
-    }
-
-    /// Enqueues an envelope if the queue is served and within capacity, returning any parked waker.
-    fn push_envelope(
-        &mut self,
-        route: Route,
-        from: Did,
-        payload: Bytes,
-        weight: usize,
-    ) -> Result<Option<Waker>, DispatchDrop> {
-        if self.unserved {
-            return Err(DispatchDrop::Unserved);
-        }
-        if !self.admits_envelope(weight) {
-            return Err(DispatchDrop::QueueFull);
-        }
-        self.envelopes = self.envelopes.saturating_add(1);
-        self.weight = self.weight.saturating_add(weight);
-        let at = self.append(Queued::Envelope {
-            route,
-            from,
-            payload,
-            weight,
-        });
-        self.last_envelope = Some(at);
-        Ok(self.waker.take())
-    }
-
-    /// Releases one completed or cancelled envelope's count and byte weight from the queue.
-    fn release_envelope(&mut self, weight: usize) {
-        if !self.unserved {
-            self.envelopes = self.envelopes.saturating_sub(1);
-            self.weight = self.weight.saturating_sub(weight);
-        }
-    }
-
-    /// Records a peer link fact with per-peer coalescing, returning the transition and any waker.
-    fn record_fact(&mut self, route: Route, fact: LinkFact) -> (FactTransition, Option<Waker>) {
-        if self.unserved {
-            return (FactTransition::Unserved, None);
-        }
-        let peer = fact.peer();
-        let result = match fact {
-            LinkFact::Admitted(_) => {
-                if self
-                    .facts
-                    .get(&peer)
-                    .and_then(|facts| facts.lifecycle.back())
-                    .is_some_and(|&(_, admitted)| admitted)
-                {
-                    (FactTransition::Coalesced, None)
-                } else {
-                    let at = self.append(Queued::Fact { route, fact });
-                    self.facts
-                        .entry(peer)
-                        .or_default()
-                        .lifecycle
-                        .push_back((at, true));
-                    (FactTransition::Queued, self.waker.take())
-                }
-            }
-            LinkFact::Retired(_) => {
-                let withdraw_at = self
-                    .facts
-                    .get(&peer)
-                    .and_then(|facts| facts.lifecycle.back())
-                    .and_then(|&(at, admitted)| {
-                        (admitted && self.last_envelope.is_none_or(|env_at| at > env_at))
-                            .then_some(at)
-                    });
-                if let Some(admitted_at) = withdraw_at {
-                    let mut remove_peer = false;
-                    let mut withdrawn_drops = Vec::new();
-                    if let Some(facts) = self.facts.get_mut(&peer) {
-                        facts.lifecycle.pop_back();
-                        while facts.drops.back().is_some_and(|&at| at > admitted_at) {
-                            if let Some(drop_at) = facts.drops.pop_back() {
-                                withdrawn_drops.push(drop_at);
-                            }
-                        }
-                        remove_peer = facts.is_empty();
-                    }
-                    if remove_peer {
-                        self.facts.remove(&peer);
-                    }
-                    self.items.remove(&admitted_at);
-                    for drop_at in withdrawn_drops {
-                        self.items.remove(&drop_at);
-                    }
-                    (FactTransition::WithdrewAdmission, None)
-                } else if self
-                    .facts
-                    .get(&peer)
-                    .and_then(|facts| facts.lifecycle.back())
-                    .is_some_and(|&(_, admitted)| !admitted)
-                {
-                    (FactTransition::Coalesced, None)
-                } else {
-                    let at = self.append(Queued::Fact { route, fact });
-                    self.facts
-                        .entry(peer)
-                        .or_default()
-                        .lifecycle
-                        .push_back((at, false));
-                    (FactTransition::Queued, self.waker.take())
-                }
-            }
-            LinkFact::Dropped(_) => {
-                let coalesced = self.facts.get(&peer).is_some_and(|facts| {
-                    let retired = facts
-                        .lifecycle
-                        .back()
-                        .is_some_and(|&(_, admitted)| !admitted);
-                    let since = facts.last_lifecycle();
-                    let drop_waiting = facts
-                        .drops
-                        .back()
-                        .is_some_and(|&at| since.is_none_or(|since| at > since));
-                    retired || drop_waiting
-                });
-                if coalesced {
-                    (FactTransition::Coalesced, None)
-                } else {
-                    let at = self.append(Queued::Fact { route, fact });
-                    self.facts.entry(peer).or_default().drops.push_back(at);
-                    (FactTransition::Queued, self.waker.take())
-                }
-            }
-        };
-        debug_assert!(self.facts.get(&peer).is_none_or(|facts| {
-            let bound = if self.last_envelope.is_none() {
-                NAMESPACE_RUN_FACT_BOUND_PER_PEER
-            } else {
-                NAMESPACE_PEER_FACT_BOUND
-            };
-            facts.len() <= bound
-        }));
-        result
-    }
-
-    /// Pops the earliest queued item and updates the envelope and per-peer fact indices.
-    fn take(&mut self) -> Option<Queued> {
-        let (at, queued) = self.items.pop_first()?;
-        match &queued {
-            Queued::Envelope { .. } => {
-                if self.last_envelope == Some(at) {
-                    self.last_envelope = None;
-                }
-            }
-            Queued::Fact { fact, .. } => {
-                let peer = fact.peer();
-                let mut remove_peer = false;
-                if let Some(facts) = self.facts.get_mut(&peer) {
-                    match fact {
-                        LinkFact::Admitted(_) | LinkFact::Retired(_) => {
-                            if facts.lifecycle.front().is_some_and(|&(pos, _)| pos == at) {
-                                facts.lifecycle.pop_front();
-                            } else {
-                                facts.lifecycle.retain(|&(pos, _)| pos != at);
-                            }
-                        }
-                        LinkFact::Dropped(_) => {
-                            if facts.drops.front() == Some(&at) {
-                                facts.drops.pop_front();
-                            } else {
-                                facts.drops.retain(|&pos| pos != at);
-                            }
-                        }
-                    }
-                    remove_peer = facts.is_empty();
-                }
-                if remove_peer {
-                    self.facts.remove(&peer);
-                }
-            }
-        }
-        Some(queued)
-    }
-
-    /// Marks the producer side closed and returns any parked worker waker.
-    fn close_sender(&mut self) -> Option<Waker> {
-        self.closed = true;
-        self.waker.take()
-    }
-
-    /// Marks the receiver side unserved and clears all queued state.
-    fn close_receiver(&mut self) {
-        self.unserved = true;
-        self.items.clear();
-        self.facts.clear();
-        self.last_envelope = None;
-        self.envelopes = 0;
-        self.weight = 0;
-        self.waker = None;
-    }
-}
-
-/// Synchronized wrapper around a namespace's [`Queue`].
-#[derive(Default)]
-struct Shared {
-    /// Mutex-protected queue state shared between producer and worker.
-    queue: Mutex<Queue>,
-}
-
-impl Shared {
-    /// Every critical section leaves [`Queue`] consistent, so a poisoned lock remains valid.
-    fn lock(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Producer handle for one namespace's queue.
+/// Producer handle for one namespace's [`SharedPeerFactQueue`].
+#[derive(Clone)]
 struct NamespaceQueue {
-    /// Shared queue state synchronized with the namespace worker.
-    shared: Arc<Shared>,
-}
-
-/// Worker handle for one namespace's queue.
-struct NamespaceReceiver {
-    /// Shared queue state synchronized with the producer.
-    shared: Arc<Shared>,
-}
-
-/// Releases an envelope's count and byte weight once `Route::dispatch` finishes or is cancelled.
-struct EnvelopePermit {
-    /// Shared queue state whose accounting is updated on drop.
-    shared: Arc<Shared>,
-    /// Encoded byte weight reserved for the in-flight envelope.
-    weight: usize,
-}
-
-impl Drop for EnvelopePermit {
-    fn drop(&mut self) {
-        self.shared.lock().release_envelope(self.weight);
-    }
-}
-
-impl Drop for NamespaceQueue {
-    fn drop(&mut self) {
-        let waker = self.shared.lock().close_sender();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
-impl Drop for NamespaceReceiver {
-    fn drop(&mut self) {
-        self.shared.lock().close_receiver();
-    }
-}
-
-/// Creates a paired producer and worker handle for a single namespace queue.
-fn channel() -> (NamespaceQueue, NamespaceReceiver) {
-    let shared = Arc::new(Shared::default());
-    (
-        NamespaceQueue {
-            shared: Arc::clone(&shared),
-        },
-        NamespaceReceiver { shared },
-    )
-}
-
-impl NamespaceReceiver {
-    /// Waits for and returns the next queued item, or `None` once closed and drained.
-    async fn next(&self) -> Option<Queued> {
-        poll_fn(|cx| {
-            let mut queue = self.shared.lock();
-            if let Some(queued) = queue.take() {
-                return Poll::Ready(Some(queued));
-            }
-            if queue.closed {
-                return Poll::Ready(None);
-            }
-            queue.waker = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
-    }
-}
-
-/// The dispatch queue of every namespace that has received an envelope or link fact.
-pub(super) struct NamespaceQueues {
-    /// Shared extension registry core used to resolve routes and spawn workers.
-    core: Core,
-    /// Active per-namespace producer queues keyed by namespace name.
-    queues: HashMap<String, NamespaceQueue>,
-    /// Cumulative drop counters shared with the provider.
-    drops: Arc<DispatchDrops>,
-    /// Stop token that terminates all spawned namespace workers.
-    stop: StopToken,
-}
-
-impl NamespaceQueues {
-    /// No queue yet, over the registry of `core`, counting drops in `drops`; the workers end
-    /// once `stop` is requested.
-    pub(super) fn new(core: Core, drops: Arc<DispatchDrops>, stop: StopToken) -> Self {
-        Self {
-            core,
-            queues: HashMap::new(),
-            drops,
-            stop,
-        }
-    }
-
-    /// Queue the encoded envelope `bytes` from `from` for its namespace's worker, starting the
-    /// worker on first use; drop it, counted, when it is refused, telling the namespace of a drop
-    /// from an admitted peer ([`LinkFact::Dropped`]). Never waits.
-    ///
-    /// The envelope is read in place: its payload is a slice of `bytes`, and its namespace is
-    /// copied only when the namespace's queue is first made.
-    pub(super) fn submit(&mut self, from: Did, bytes: &Bytes) {
-        let Ok(envelope) = Envelope::view(bytes) else {
-            self.drops.record(DispatchDrop::Undecodable, from, None);
-            return;
-        };
-        let Some(route) = self.core.route(envelope.namespace) else {
-            self.drops
-                .record(DispatchDrop::Unregistered, from, Some(envelope.namespace));
-            return;
-        };
-        let queue = queue_of(
-            &mut self.queues,
-            self.core.tasks(),
-            &self.stop,
-            envelope.namespace,
-        );
-        let weight = bytes.len();
-        let payload = bytes.slice_ref(envelope.payload);
-        match queue.submit_envelope(route.clone(), from, payload, weight) {
-            Ok(()) => {}
-            Err(DispatchDrop::QueueFull) => {
-                self.drops
-                    .record(DispatchDrop::QueueFull, from, Some(envelope.namespace));
-                if self.core.peer_admitted(from) {
-                    queue.tell(route, LinkFact::Dropped(from));
-                }
-            }
-            Err(reason) => self.drops.record(reason, from, Some(envelope.namespace)),
-        }
-    }
-
-    /// Queue `fact` for every registered namespace, behind the envelopes already queued: an
-    /// admission, a retirement, or a drop by the core's inbox, which names no namespace. Never
-    /// waits; coalesces per-peer churn according to [`FactTransition`].
-    pub(super) fn submit_link_fact(&mut self, fact: LinkFact) {
-        for (namespace, route) in self.core.routes() {
-            let queue = queue_of(&mut self.queues, self.core.tasks(), &self.stop, &namespace);
-            queue.tell(route, fact);
-        }
-    }
+    /// Canonical shared queue backing this namespace.
+    shared: Arc<SharedPeerFactQueue<QueuedEnvelope, QueuedFact>>,
 }
 
 impl NamespaceQueue {
-    /// Enqueues an envelope onto this namespace queue and wakes the worker if parked.
+    /// Reserves capacity for one envelope of `weight` bytes.
+    fn try_reserve(
+        &self,
+        weight: usize,
+    ) -> Result<MessageReservation<QueuedEnvelope, QueuedFact>, DispatchDrop> {
+        self.shared
+            .try_reserve(weight)
+            .map_err(|refusal| match refusal {
+                QueueRefusal::Closed => DispatchDrop::Unserved,
+                QueueRefusal::Full => DispatchDrop::QueueFull,
+            })
+    }
+
+    /// Enqueues an envelope onto this namespace queue without waiting.
     fn submit_envelope(
         &self,
         route: Route,
         from: Did,
+        origin_delegatee: Did,
         payload: Bytes,
         weight: usize,
     ) -> Result<(), DispatchDrop> {
-        let waker = self
-            .shared
-            .lock()
-            .push_envelope(route, from, payload, weight)?;
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        let reservation = self.try_reserve(weight)?;
+        reservation.commit(
+            QueuedEnvelope {
+                route,
+                from,
+                origin_delegatee,
+                payload,
+            },
+            None,
+        );
         Ok(())
     }
 
-    /// Record `fact` for `route` under the queue's coalescing policy.
+    /// Records `fact` for `route` under the canonical [`FactTransition`] coalescing policy.
     fn tell(&self, route: Route, fact: LinkFact) -> FactTransition {
-        let (transition, waker) = self.shared.lock().record_fact(route, fact);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        if transition == FactTransition::Unserved {
+        let transition = self
+            .shared
+            .record_fact(fact.into_swarm_event(), (route, fact));
+        if transition == FactTransition::Closed {
             tracing::error!(?fact, "no worker to deliver a link fact");
         }
         transition
     }
 }
 
-/// The queue of `namespace` in `queues`, starting its worker as a node task of `tasks`, which
-/// ends once `stop` is requested or the node stops, on first use.
-fn queue_of<'queues>(
-    queues: &'queues mut HashMap<String, NamespaceQueue>,
-    tasks: &NodeTasks,
-    stop: &StopToken,
-    namespace: &str,
-) -> &'queues NamespaceQueue {
-    if !queues.contains_key(namespace) {
-        queues.insert(namespace.to_owned(), spawn_worker(tasks, stop.clone()));
-    }
-    &queues[namespace]
+/// Closes the producer side when the router drops its [`NamespaceQueue`] entry.
+struct QueueProducerGuard {
+    /// Queue whose sender side closes on drop.
+    queue: NamespaceQueue,
 }
 
-/// Start the worker of one namespace as a node task of `tasks`: it dispatches its envelopes in
-/// order until its queue is dropped, `stop` is requested, or the node stops. Without a runtime
-/// to run it, the receiver is dropped immediately, so every envelope is dropped and counted.
-fn spawn_worker(tasks: &NodeTasks, stop: StopToken) -> NamespaceQueue {
+impl Drop for QueueProducerGuard {
+    fn drop(&mut self) {
+        self.queue.shared.close_sender();
+    }
+}
+
+/// Worker-side guard that closes the consumer side when the worker exits or fails to spawn.
+struct WorkerReceiverGuard {
+    /// Queue whose receiver side closes on drop.
+    shared: Arc<SharedPeerFactQueue<QueuedEnvelope, QueuedFact>>,
+}
+
+impl Drop for WorkerReceiverGuard {
+    fn drop(&mut self) {
+        self.shared.close_receiver();
+    }
+}
+
+/// Creates a paired producer and worker guard over one canonical [`SharedPeerFactQueue`].
+fn channel() -> (NamespaceQueue, WorkerReceiverGuard) {
+    let shared = SharedPeerFactQueue::new(NAMESPACE_QUEUE_LIMITS);
+    (
+        NamespaceQueue {
+            shared: Arc::clone(&shared),
+        },
+        WorkerReceiverGuard { shared },
+    )
+}
+
+/// Starts the worker of one namespace as a node task of `tasks`, ending once `stop` is requested
+/// or its producer closes and drains.
+fn spawn_worker(tasks: &NodeTasks, stop: StopToken) -> QueueProducerGuard {
     let (queue, receiver) = channel();
     let drain = drain(receiver);
     let worker = async move {
@@ -708,27 +279,29 @@ fn spawn_worker(tasks: &NodeTasks, stop: StopToken) -> NamespaceQueue {
     if tasks.spawn(worker).is_err() {
         tracing::error!("no runtime to run a namespace dispatch worker");
     }
-    queue
+    QueueProducerGuard { queue }
 }
 
-/// Dispatch every item of `receiver` in order, releasing each envelope's held capacity once its
-/// dispatch ends.
-async fn drain(receiver: NamespaceReceiver) {
-    while let Some(queued) = receiver.next().await {
-        let dispatched = match queued {
-            Queued::Envelope {
-                route,
-                from,
-                payload,
-                weight,
+/// Dispatches every item of `receiver` in arrival order, holding each envelope's
+/// [`MessagePermit`](rings_core::swarm::application::MessagePermit) until `Route::dispatch`
+/// completes or cancels.
+async fn drain(receiver: WorkerReceiverGuard) {
+    while let Some(item) = receiver.shared.next().await {
+        let dispatched = match item {
+            Dequeued::Message {
+                message:
+                    QueuedEnvelope {
+                        route,
+                        from,
+                        origin_delegatee,
+                        payload,
+                    },
+                permit,
             } => {
-                let _permit = EnvelopePermit {
-                    shared: Arc::clone(&receiver.shared),
-                    weight,
-                };
-                route.dispatch(from, payload).await
+                let _permit = permit;
+                route.dispatch(from, origin_delegatee, payload).await
             }
-            Queued::Fact { route, fact } => route.observe_link(fact).await,
+            Dequeued::Fact((route, fact)) => route.observe_link(fact).await,
         };
         if let Err(error) = dispatched {
             tracing::warn!(error = ?error, "protocol dispatch failed");
@@ -736,14 +309,189 @@ async fn drain(receiver: NamespaceReceiver) {
     }
 }
 
+/// Direct [`ApplicationRouter`] routing core's inbound application frames and peer facts straight
+/// into per-namespace [`SharedPeerFactQueue`] workers.
+pub(crate) struct NamespaceRouter {
+    /// Shared extension registry core holding weak `Processor` access and protocol routes.
+    core: Core,
+    /// Lazily spawned per-namespace queues protected by a leaf mutex.
+    queues: Mutex<HashMap<String, QueueProducerGuard>>,
+    /// Cumulative drop counters shared with [`Provider`](crate::provider::Provider).
+    drops: Arc<DispatchDrops>,
+    /// Optional observer notified of link facts and inbound [`AppMessage`] frames.
+    observer: Option<Arc<dyn BackendObserver>>,
+    /// Stop token bounding all spawned namespace workers.
+    stop: StopToken,
+    /// Set once [`ApplicationRouter::release`] has been invoked.
+    released: AtomicBool,
+}
+
+impl NamespaceRouter {
+    /// Creates a new router over `core`, recording drops in `drops` and notifying `observer`.
+    pub(crate) fn new(
+        core: Core,
+        drops: Arc<DispatchDrops>,
+        observer: Option<Arc<dyn BackendObserver>>,
+        stop: StopToken,
+    ) -> Self {
+        Self {
+            core,
+            queues: Mutex::new(HashMap::new()),
+            drops,
+            observer,
+            stop,
+            released: AtomicBool::new(false),
+        }
+    }
+
+    /// Locks the per-namespace queue map, recovering safely on poison.
+    fn lock_queues(&self) -> MutexGuard<'_, HashMap<String, QueueProducerGuard>> {
+        self.queues.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Resolves or lazily spawns the [`NamespaceQueue`] for `namespace`.
+    fn queue_for(&self, namespace: &str) -> NamespaceQueue {
+        let mut queues = self.lock_queues();
+        if let Some(existing) = queues.get(namespace) {
+            return existing.queue.clone();
+        }
+        let spawned = spawn_worker(self.core.tasks(), self.stop.clone());
+        let handle = spawned.queue.clone();
+        queues.insert(namespace.to_owned(), spawned);
+        handle
+    }
+
+    /// Routes a live namespaced or raw [`AppMessage`] from `from` (signed by `origin_delegatee`).
+    pub(crate) fn submit(&self, from: Did, origin_delegatee: Did, app: AppMessage) {
+        let Some(namespace) = app.proto.namespace() else {
+            return;
+        };
+        let Some(route) = self.core.route(namespace) else {
+            self.drops
+                .record(DispatchDrop::Unregistered, from, namespace);
+            return;
+        };
+        let queue = self.queue_for(namespace);
+        let weight = app.payload.len().saturating_add(namespace.len());
+        match queue.submit_envelope(route.clone(), from, origin_delegatee, app.payload, weight) {
+            Ok(()) => {}
+            Err(DispatchDrop::QueueFull) => {
+                self.drops.record(DispatchDrop::QueueFull, from, namespace);
+                if self.core.peer_admitted(from) {
+                    queue.tell(route, LinkFact::Dropped(from));
+                }
+            }
+            Err(reason) => self.drops.record(reason, from, namespace),
+        }
+    }
+
+    /// Broadcasts `fact` to every registered namespace's queue under [`FactTransition`] coalescing.
+    pub(crate) fn submit_link_fact(&self, fact: LinkFact) {
+        for (namespace, route) in self.core.routes() {
+            let queue = self.queue_for(&namespace);
+            queue.tell(route, fact);
+        }
+    }
+}
+
+impl ApplicationRouter for NamespaceRouter {
+    fn deliver(&self, message: ApplicationMessage) -> ApplicationRouteOutcome {
+        if self.released.load(Ordering::Acquire) || self.stop.should_stop() {
+            return ApplicationRouteOutcome::Unserved;
+        }
+        let from = message.from;
+        let origin_delegatee = message.origin_delegatee;
+        let app = message.data.into_app();
+        if let Some(observer) = self.observer.as_deref() {
+            observer.app_message(from, &app);
+        }
+        self.submit(from, origin_delegatee, app);
+        ApplicationRouteOutcome::Handled
+    }
+
+    fn try_reserve(&self, message: &ApplicationMessage) -> Option<RouterReservationCommit> {
+        if self.released.load(Ordering::Acquire) || self.stop.should_stop() {
+            return None;
+        }
+        let app = message.data.as_app();
+        let observer = self.observer.clone();
+        let Some(namespace) = app.proto.namespace() else {
+            return Some(Box::new(move |msg, consumed| {
+                let app = msg.data.into_app();
+                if let Some(obs) = observer.as_deref() {
+                    obs.app_message(msg.from, &app);
+                }
+                let _ = consumed.send(());
+            }));
+        };
+        let Some(route) = self.core.route(namespace) else {
+            let drops = Arc::clone(&self.drops);
+            let ns = namespace.to_owned();
+            return Some(Box::new(move |msg, consumed| {
+                let app = msg.data.into_app();
+                if let Some(obs) = observer.as_deref() {
+                    obs.app_message(msg.from, &app);
+                }
+                drops.record(DispatchDrop::Unregistered, msg.from, &ns);
+                let _ = consumed.send(());
+            }));
+        };
+
+        let queue = self.queue_for(namespace);
+        let weight = app.payload.len().saturating_add(namespace.len());
+        let reservation = queue.try_reserve(weight).ok()?;
+        Some(Box::new(move |msg, consumed| {
+            let from = msg.from;
+            let origin_delegatee = msg.origin_delegatee;
+            let app = msg.data.into_app();
+            if let Some(obs) = observer.as_deref() {
+                obs.app_message(from, &app);
+            }
+            reservation.commit(
+                QueuedEnvelope {
+                    route,
+                    from,
+                    origin_delegatee,
+                    payload: app.payload,
+                },
+                Some(consumed),
+            );
+        }))
+    }
+
+    fn announce(&self, event: SwarmEvent) {
+        if self.released.load(Ordering::Acquire) || self.stop.should_stop() {
+            return;
+        }
+        if let Some(fact) = LinkFact::of(&event) {
+            self.submit_link_fact(fact);
+            if let Some(observer) = self.observer.as_deref() {
+                observer.link_fact(fact);
+            }
+        }
+    }
+
+    fn close(&self) {
+        for guard in self.lock_queues().values() {
+            guard.queue.shared.close_sender();
+        }
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+        for (_, guard) in self.lock_queues().drain() {
+            guard.queue.shared.close_receiver();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::admits;
     use super::DispatchDrop;
     use super::DispatchDropCounters;
     use super::DispatchDrops;
-    use super::Queue;
     use super::NAMESPACE_QUEUE_CAPACITY;
+    use super::NAMESPACE_QUEUE_LIMITS;
     use super::NAMESPACE_QUEUE_WEIGHT;
 
     #[test]
@@ -752,41 +500,41 @@ mod tests {
 
         let peer = Did::from(1_u32);
         let drops = DispatchDrops::default();
-        drops.record(DispatchDrop::Undecodable, peer, None);
-        drops.record(DispatchDrop::QueueFull, peer, Some("ns"));
-        drops.record(DispatchDrop::QueueFull, peer, Some("ns"));
+        drops.record(DispatchDrop::Unregistered, peer, "unknown");
+        drops.record(DispatchDrop::QueueFull, peer, "ns");
+        drops.record(DispatchDrop::QueueFull, peer, "ns");
         assert_eq!(drops.counters(), DispatchDropCounters {
-            undecodable: 1,
-            unregistered: 0,
+            unregistered: 1,
             queue_full: 2,
             unserved: 0,
         });
     }
 
     /// Law: a queue admits an envelope iff it holds fewer than `NAMESPACE_QUEUE_CAPACITY`
-    /// envelopes within its weight; a release makes room again.
+    /// envelopes within its weight; dropping a permit makes room again.
     #[test]
     fn test_a_queue_admits_envelopes_up_to_its_capacity() {
-        let mut queue = Queue::default();
+        use rings_core::swarm::application::SharedPeerFactQueue;
+
+        let queue = SharedPeerFactQueue::<(), ()>::new(NAMESPACE_QUEUE_LIMITS);
+        let mut reservations = Vec::with_capacity(NAMESPACE_QUEUE_CAPACITY);
         for _ in 0..NAMESPACE_QUEUE_CAPACITY {
-            assert!(queue.admits_envelope(1));
-            queue.envelopes += 1;
-            queue.weight += 1;
+            reservations.push(queue.try_reserve(1).expect("within capacity"));
         }
-        assert!(!queue.admits_envelope(1));
-        queue.release_envelope(1);
-        assert!(queue.admits_envelope(1));
+        assert!(queue.try_reserve(1).is_err());
+        reservations.pop();
+        assert!(queue.try_reserve(1).is_ok());
     }
 
     #[test]
     fn test_an_empty_queue_admits_any_envelope() {
-        assert!(admits(0, NAMESPACE_QUEUE_WEIGHT.saturating_mul(4)));
+        assert!(NAMESPACE_QUEUE_LIMITS.admits_weight(0, NAMESPACE_QUEUE_WEIGHT.saturating_mul(4)));
     }
 
     #[test]
     fn test_a_holding_queue_admits_up_to_its_weight_only() {
-        assert!(admits(1, NAMESPACE_QUEUE_WEIGHT - 1));
-        assert!(!admits(1, NAMESPACE_QUEUE_WEIGHT));
+        assert!(NAMESPACE_QUEUE_LIMITS.admits_weight(1, NAMESPACE_QUEUE_WEIGHT - 1));
+        assert!(!NAMESPACE_QUEUE_LIMITS.admits_weight(1, NAMESPACE_QUEUE_WEIGHT));
     }
 
     #[cfg(rings_native)]
@@ -801,17 +549,22 @@ mod tests {
         use rings_core::dht::Did;
         use rings_core::ecc::SecretKey;
         use rings_core::lifecycle::StopSource;
+        use rings_core::message::AppMessage;
+        use rings_core::message::ProtocolId;
+        use rings_core::swarm::application::ApplicationData;
+        use rings_core::swarm::application::ApplicationMessage;
+        use rings_core::swarm::application::ApplicationRouter;
+        use rings_core::swarm::application::Dequeued;
+        use rings_core::swarm::application::FactTransition;
+        use rings_core::swarm::application::PEER_RUN_FACT_BOUND;
 
         use super::super::channel;
         use super::super::DispatchDrops;
-        use super::super::FactTransition;
-        use super::super::NamespaceQueues;
-        use super::super::Queued;
+        use super::super::NamespaceRouter;
         use super::super::NAMESPACE_PEER_FACT_BOUND;
-        use super::super::NAMESPACE_RUN_FACT_BOUND_PER_PEER;
+        use super::super::NAMESPACE_QUEUE_CAPACITY;
         use crate::extension::ext::Ctx;
         use crate::extension::ext::EffectScope;
-        use crate::extension::ext::Envelope;
         use crate::extension::ext::Extensions;
         use crate::extension::ext::Interpret;
         use crate::extension::ext::LinkFact;
@@ -921,13 +674,10 @@ mod tests {
                 FactTransition::Queued
             );
 
-            let taken = sender.shared.lock().take();
+            let taken = sender.shared.try_take();
             assert!(matches!(
                 taken,
-                Some(Queued::Fact {
-                    fact: LinkFact::Dropped(actual),
-                    ..
-                }) if actual == peer
+                Some(Dequeued::Fact((_, LinkFact::Dropped(actual)))) if actual == peer
             ));
             assert_eq!(
                 sender.tell(route, LinkFact::Dropped(peer)),
@@ -944,8 +694,6 @@ mod tests {
             let (sender, _receiver) = channel();
             let peer = Did::from(42_u32);
 
-            // Case 1: peer was not previously admitted; 10,000 unobserved admit+retire pairs
-            // collapse to zero retained items.
             for _ in 0..10_000 {
                 assert_eq!(
                     sender.tell(route.clone(), LinkFact::Admitted(peer)),
@@ -960,17 +708,11 @@ mod tests {
                     FactTransition::WithdrewAdmission
                 );
             }
-            {
-                let guard = sender.shared.lock();
-                assert_eq!(guard.items.len(), 0);
-                assert!(guard.facts.is_empty());
-                assert_eq!(guard.envelopes, 0);
-                assert_eq!(guard.weight, 0);
-            }
+            assert!(sender.shared.is_empty());
+            assert!(!sender.shared.has_peer_facts());
+            assert_eq!(sender.shared.message_count(), 0);
+            assert_eq!(sender.shared.weight(), 0);
 
-            // Case 2: peer WAS admitted before the worker stalled (worker already consumed
-            // Admitted). Subsequent churn must retain the initial `Retired(peer)` to invalidate
-            // old link state, while drops arriving while retired coalesce into `Retired(peer)`.
             assert_eq!(
                 sender.tell(route.clone(), LinkFact::Dropped(peer)),
                 FactTransition::Queued
@@ -1002,13 +744,13 @@ mod tests {
                 FactTransition::Queued
             );
 
-            let drained: Vec<LinkFact> = std::iter::from_fn(|| sender.shared.lock().take())
+            let drained: Vec<LinkFact> = std::iter::from_fn(|| sender.shared.try_take())
                 .map(|item| match item {
-                    Queued::Fact { fact, .. } => fact,
-                    Queued::Envelope { .. } => panic!("expected only link facts"),
+                    Dequeued::Fact((_, fact)) => fact,
+                    Dequeued::Message { .. } => panic!("expected only link facts"),
                 })
                 .collect();
-            assert!(drained.len() <= NAMESPACE_RUN_FACT_BOUND_PER_PEER);
+            assert!(drained.len() <= PEER_RUN_FACT_BOUND);
             assert_eq!(drained, vec![
                 LinkFact::Dropped(peer),
                 LinkFact::Retired(peer),
@@ -1026,16 +768,14 @@ mod tests {
             let (sender, _receiver) = channel();
             let peer = Did::from(77_u32);
 
-            // Pre-envelope churn coalesces completely.
             for _ in 0..100 {
                 sender.tell(route.clone(), LinkFact::Admitted(peer));
                 sender.tell(route.clone(), LinkFact::Retired(peer));
             }
 
-            // Generation 1 carries envelope `e1` and a drop, then retires.
             sender.tell(route.clone(), LinkFact::Admitted(peer));
             sender
-                .submit_envelope(route.clone(), peer, Bytes::from_static(b"e1"), 2)
+                .submit_envelope(route.clone(), peer, peer, Bytes::from_static(b"e1"), 2)
                 .expect("admit e1");
             sender.tell(route.clone(), LinkFact::Dropped(peer));
             sender.tell(route.clone(), LinkFact::Dropped(peer));
@@ -1045,7 +785,6 @@ mod tests {
                 "retirement after a queued envelope must be preserved"
             );
 
-            // 500 unobserved churn cycles between `e1` and `e2` collapse to zero items.
             for _ in 0..500 {
                 sender.tell(route.clone(), LinkFact::Admitted(peer));
                 sender.tell(route.clone(), LinkFact::Dropped(peer));
@@ -1055,11 +794,9 @@ mod tests {
                 );
             }
 
-            // Generation 2 carries envelope `e2` and a fresh drop (not suppressed by gen 1's
-            // drop!).
             sender.tell(route.clone(), LinkFact::Admitted(peer));
             sender
-                .submit_envelope(route.clone(), peer, Bytes::from_static(b"e2"), 2)
+                .submit_envelope(route.clone(), peer, peer, Bytes::from_static(b"e2"), 2)
                 .expect("admit e2");
             assert_eq!(
                 sender.tell(route.clone(), LinkFact::Dropped(peer)),
@@ -1070,12 +807,14 @@ mod tests {
                 FactTransition::Queued
             );
 
-            assert!(sender.shared.lock().items.len() <= NAMESPACE_PEER_FACT_BOUND);
+            assert!(sender.shared.len() <= NAMESPACE_PEER_FACT_BOUND);
 
-            let drained: Vec<ObservedItem> = std::iter::from_fn(|| sender.shared.lock().take())
+            let drained: Vec<ObservedItem> = std::iter::from_fn(|| sender.shared.try_take())
                 .map(|item| match item {
-                    Queued::Envelope { from, payload, .. } => ObservedItem::Payload(from, payload),
-                    Queued::Fact { fact, .. } => ObservedItem::Fact(fact),
+                    Dequeued::Message { message, .. } => {
+                        ObservedItem::Payload(message.from, message.payload)
+                    }
+                    Dequeued::Fact((_, fact)) => ObservedItem::Fact(fact),
                 })
                 .collect();
             assert_eq!(drained, vec![
@@ -1138,8 +877,8 @@ mod tests {
 
             let stalled_entered = Arc::new(tokio::sync::Notify::new());
             let stalled_release = Arc::new(tokio::sync::Notify::new());
-            let stalled_observed = Arc::new(Mutex::new(Vec::new()));
-            let fast_observed = Arc::new(Mutex::new(Vec::new()));
+            let stalled_observed = Arc::<Mutex<Vec<ObservedItem>>>::default();
+            let fast_observed = Arc::<Mutex<Vec<ObservedItem>>>::default();
 
             extensions
                 .register(
@@ -1162,37 +901,32 @@ mod tests {
 
             let drops = Arc::new(DispatchDrops::default());
             let stop = StopSource::new();
-            let mut queues =
-                NamespaceQueues::new(extensions.core(), Arc::clone(&drops), stop.token());
+            let router =
+                NamespaceRouter::new(extensions.core(), Arc::clone(&drops), None, stop.token());
             let peer = Did::from(55_u32);
 
-            let encode_env = |ns: &str, body: &'static [u8]| -> Bytes {
-                Bytes::from(
-                    Envelope::new(ns, Bytes::from_static(body))
-                        .encode()
-                        .expect("encode envelope"),
+            let make_app = |ns: &str, body: &'static [u8]| -> AppMessage {
+                AppMessage::new(
+                    ProtocolId::from_namespace(ns).expect("valid ns"),
+                    Bytes::from_static(body),
                 )
             };
 
-            // Stall `stalled` on its first `Admitted(peer)` callback.
-            queues.submit_link_fact(LinkFact::Admitted(peer));
+            router.submit_link_fact(LinkFact::Admitted(peer));
             tokio::time::timeout(Duration::from_secs(2), stalled_entered.notified())
                 .await
                 .expect("stalled worker entered callback");
 
-            // Interleave an envelope on the open generation, retire it, then churn 2,000 times
-            // while also submitting work to `fast`.
-            queues.submit(peer, &encode_env("stalled", b"gen1-msg"));
-            queues.submit(peer, &encode_env("fast", b"fast-1"));
-            queues.submit_link_fact(LinkFact::Retired(peer));
+            router.submit(peer, peer, make_app("stalled", b"gen1-msg"));
+            router.submit(peer, peer, make_app("fast", b"fast-1"));
+            router.submit_link_fact(LinkFact::Retired(peer));
             for _ in 0..2_000 {
-                queues.submit_link_fact(LinkFact::Admitted(peer));
-                queues.submit_link_fact(LinkFact::Retired(peer));
+                router.submit_link_fact(LinkFact::Admitted(peer));
+                router.submit_link_fact(LinkFact::Retired(peer));
             }
-            queues.submit_link_fact(LinkFact::Admitted(peer));
-            queues.submit(peer, &encode_env("fast", b"fast-2"));
+            router.submit_link_fact(LinkFact::Admitted(peer));
+            router.submit(peer, peer, make_app("fast", b"fast-2"));
 
-            // `fast` must progress to completion without waiting on `stalled`!
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     let len = fast_observed.lock().expect("fast_observed").len();
@@ -1208,18 +942,16 @@ mod tests {
             .await
             .expect("fast namespace progressed independently");
 
-            // Meanwhile `stalled` is still blocked on item 0 and its queued tail must be tiny!
             {
-                let stalled_queue = queues.queues.get("stalled").expect("stalled queue");
-                let guard = stalled_queue.shared.lock();
+                let queues = router.lock_queues();
+                let stalled_queue = queues.get("stalled").expect("stalled queue");
                 assert_eq!(
-                    guard.items.len(),
+                    stalled_queue.queue.shared.len(),
                     3,
                     "only [Envelope(gen1-msg), Retired(peer), Admitted(peer)] should remain queued"
                 );
             }
 
-            // Release `stalled` and verify exact preserved causal sequence!
             stalled_release.notify_waiters();
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
@@ -1238,6 +970,75 @@ mod tests {
                 ObservedItem::Fact(LinkFact::Retired(peer)),
                 ObservedItem::Fact(LinkFact::Admitted(peer)),
             ]);
+            stop.request_stop();
+        }
+
+        /// Stored relay reservations check per-namespace capacity directly (`#936`): a full
+        /// namespace defers stored mail (`None`), and a filled reservation fires its consumption
+        /// signal when the namespace worker dequeues the message.
+        #[tokio::test]
+        async fn test_direct_router_try_reserve_bounds_per_namespace_and_fires_on_dequeue() {
+            let key = DelegateeKey::new_with_seckey(&SecretKey::random()).expect("delegatee key");
+            let config = ProcessorConfig::new(1, String::new(), key, 1);
+            let processor = ProcessorBuilder::from_config(&config)
+                .expect("builder")
+                .advertise_presence(false)
+                .build()
+                .expect("processor");
+            let extensions = Extensions::new(Arc::new(processor));
+
+            let stalled_entered = Arc::new(tokio::sync::Notify::new());
+            let stalled_release = Arc::new(tokio::sync::Notify::new());
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            extensions
+                .register(TestProtocol { namespace: "mail" }, BlockingInterpreter {
+                    entered: Arc::clone(&stalled_entered),
+                    release: Arc::clone(&stalled_release),
+                    block_first: Mutex::new(true),
+                    observed: Arc::clone(&observed),
+                })
+                .expect("register mail");
+
+            let drops = Arc::new(DispatchDrops::default());
+            let stop = StopSource::new();
+            let router = NamespaceRouter::new(extensions.core(), drops, None, stop.token());
+            let peer = Did::from(91_u32);
+
+            let make_msg = |body: &'static [u8]| ApplicationMessage {
+                tx_id: uuid::Uuid::new_v4(),
+                from: peer,
+                origin_delegatee: peer,
+                data: ApplicationData::App(AppMessage::new(
+                    ProtocolId::from_namespace("mail").expect("ns"),
+                    Bytes::from_static(body),
+                )),
+            };
+
+            // Stall worker on item 1 (holds 1 in-flight MessagePermit).
+            let commit_first = router.try_reserve(&make_msg(b"first")).expect("room 1");
+            let (tx1, mut rx1) = futures::channel::oneshot::channel();
+            commit_first(make_msg(b"first"), tx1);
+            tokio::time::timeout(Duration::from_secs(2), stalled_entered.notified())
+                .await
+                .expect("entered first");
+            assert_eq!(rx1.try_recv(), Ok(Some(())));
+
+            // Reserve remaining NAMESPACE_QUEUE_CAPACITY - 1 slots; the next must return None!
+            let mut held_commits = Vec::new();
+            for _ in 1..NAMESPACE_QUEUE_CAPACITY {
+                held_commits.push(router.try_reserve(&make_msg(b"queued")).expect("room"));
+            }
+            assert!(
+                router.try_reserve(&make_msg(b"overflow")).is_none(),
+                "full namespace queue must defer stored mail instead of dropping it"
+            );
+
+            // Dropping one uncommitted reservation restores room immediately.
+            held_commits.pop();
+            assert!(router.try_reserve(&make_msg(b"fits-again")).is_some());
+
+            drop(held_commits);
+            stalled_release.notify_waiters();
             stop.request_stop();
         }
     }

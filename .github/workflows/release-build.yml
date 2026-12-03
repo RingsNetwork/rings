@@ -73,9 +73,12 @@ jobs:
 
       - name: Package
         if: ${{ inputs.publish_artifacts }}
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          TARGET_TRIPLE: ${{ steps.target.outputs.target }}
         run: |
-          archive="rings-${{ inputs.version }}-${{ steps.target.outputs.target }}.zip"
-          zip -j "$archive" ./target/${{ steps.target.outputs.target }}/release/rings
+          archive="rings-${RELEASE_VERSION}-${TARGET_TRIPLE}.zip"
+          zip -j "$archive" "./target/${TARGET_TRIPLE}/release/rings"
           shasum -a 256 "$archive" > "${archive}.sha256"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -148,9 +151,12 @@ jobs:
 
       - name: Package
         if: ${{ inputs.publish_artifacts }}
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          TARGET_TRIPLE: ${{ steps.target.outputs.target }}
         run: |
-          archive="rings-${{ inputs.version }}-${{ steps.target.outputs.target }}.zip"
-          zip -j "$archive" ./target/${{ steps.target.outputs.target }}/release/rings
+          archive="rings-${RELEASE_VERSION}-${TARGET_TRIPLE}.zip"
+          zip -j "$archive" "./target/${TARGET_TRIPLE}/release/rings"
           shasum -a 256 "$archive" > "${archive}.sha256"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -220,8 +226,11 @@ jobs:
 
       - name: Package
         if: ${{ inputs.publish_artifacts }}
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          TARGET_TRIPLE: ${{ steps.target.outputs.target }}
         run: |
-          archive="rings-${{ inputs.version }}-${{ steps.target.outputs.target }}.tgz"
+          archive="rings-${RELEASE_VERSION}-${TARGET_TRIPLE}.tgz"
           mv ringsnetwork-rings-node-*.tgz "$archive"
           shasum -a 256 "$archive" > "${archive}.sha256"
 

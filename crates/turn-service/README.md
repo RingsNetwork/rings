@@ -56,6 +56,19 @@ Optional overrides on `rings-turn-service run`:
 - `--bootstrap-seed <FILE_OR_URL>`
 - `--api-token-path <PATH>`, repeatable `--api-allowed-origin <ORIGIN>`, and `--allow-remote-external-api`
 
+Discover live advertised TURN services or anonymously acquire a single-use `turn.ticket` via any running `rings run` or `rings-turn-service run` node (accepting either `rings` `config.yaml` or `rings-turn-service.yaml` via `-c`):
+
+```sh
+# List live TURN descriptors (or emit a `;`-joined `?pubkey=` string with --ice-servers, or --json)
+rings-turn-service lookup -c ~/.rings/config.yaml
+
+# Acquire an unlinkable `turn://tkt-…:<pass>@host:port` ticket over a 5-hop Sphinx invoke loop
+rings-turn-service ticket -c ~/.rings/config.yaml --ttl-secs 60 --json
+
+# Offline helper: sign `?pubkey=` TURN URLs with a delegatee_key into RFC 5766 credentials + WebRTC JSON
+rings-turn-service sign -c ~/.rings/config.yaml "turn://203.0.113.10:3478?pubkey=<base58>" --json
+```
+
 ## Configuration Overview (`TurnServiceDaemonConfig`)
 
 `rings-turn-service` reads a `TurnServiceDaemonConfig` YAML document with two top-level keys:

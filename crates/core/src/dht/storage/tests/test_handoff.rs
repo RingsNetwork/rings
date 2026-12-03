@@ -7,7 +7,6 @@ use super::super::sync::sync_entries_batch_wire_cost;
 use super::super::sync::sync_entries_batches;
 use super::super::sync::SYNC_BATCH_MAX_BYTES;
 use crate::consts::MAX_PAYLOAD_ENVELOPE_OVERHEAD;
-use crate::consts::TRANSPORT_CUSTOM_OVERHEAD;
 use crate::dht::entry::PlacedEntry;
 use crate::dht::entry::SyncedEntryAck;
 use crate::dht::storage::tests::collect_sync_batches;
@@ -21,8 +20,9 @@ use crate::dht::StorageSyncDestination;
 use crate::dht::StorageSyncPurpose;
 use crate::error::Error;
 use crate::error::Result;
+use crate::message::types::EntrySync;
+use crate::message::types::EntrySyncPush;
 use crate::message::types::Message;
-use crate::message::types::SyncEntriesWithSuccessor;
 use crate::storage::MemStorage;
 #[tokio::test]
 async fn test_sync_without_ack_retains_entry_for_next_handoff() -> Result<()> {
@@ -263,16 +263,16 @@ fn test_sync_entries_batch_wire_cost_matches_serialized_message_cost() -> Result
             data_entry_with_data(Did::from(20u32), "second"),
         ),
     ];
-    let message = Message::SyncEntriesWithSuccessor(SyncEntriesWithSuccessor {
+    let message = Message::EntrySync(EntrySync::Push(EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(Did::from(50u32)),
         data: entries.clone(),
-    });
+    }));
     let serialized_bytes = rings_codec::serialized_size(&message).map_err(Error::CodecSerialize)?;
     let message_bytes =
         usize::try_from(serialized_bytes).map_err(|_| Error::MessageSizeOverflow)?;
     let expected = message_bytes
-        .checked_add(MAX_PAYLOAD_ENVELOPE_OVERHEAD + TRANSPORT_CUSTOM_OVERHEAD)
+        .checked_add(MAX_PAYLOAD_ENVELOPE_OVERHEAD)
         .ok_or(Error::MessageSizeOverflow)?;
 
     assert_eq!(sync_entries_batch_wire_cost(&entries)?, expected);

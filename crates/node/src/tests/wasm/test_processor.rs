@@ -2,7 +2,8 @@ use futures::channel::mpsc;
 use futures::lock::Mutex;
 use futures::StreamExt;
 use rings_core::dht::Did;
-use rings_core::message::CustomMessage;
+use rings_core::message::AppMessage;
+use rings_core::message::ProtocolId;
 use rings_core::swarm::application::ApplicationData;
 use rings_core::swarm::application::ApplicationDelivery;
 use rings_core::swarm::application::ApplicationInbox;
@@ -47,10 +48,14 @@ async fn record_inbox(
     while let Some(delivery) = inbox.next().await {
         match delivery {
             ApplicationDelivery::Message(ApplicationMessage {
-                data: ApplicationData::Custom(CustomMessage(bytes)),
+                data:
+                    ApplicationData::App(AppMessage {
+                        proto: ProtocolId::Raw,
+                        payload,
+                    }),
                 ..
             }) => {
-                let text = String::from_utf8(bytes.to_vec()).unwrap();
+                let text = String::from_utf8(payload.to_vec()).unwrap();
                 console_log!("msg received: {}", text);
                 texts.unbounded_send(text).unwrap();
             }

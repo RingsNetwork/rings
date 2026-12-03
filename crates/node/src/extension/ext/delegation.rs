@@ -5,37 +5,16 @@
 //! [`Protocol::delegates_admission`](super::Protocol::delegates_admission), and one that guards
 //! its own replay through [`Protocol::delegates_replay`](super::Protocol::delegates_replay). The
 //! registry publishes both declarations into core when the protocol is installed, under the same
-//! write lock that installs its handler, as the encoded prefix that names the namespace in every
-//! [`Envelope`]. Core matches the prefix on its own admission path; no node code runs there
-//! (#935):
-//!
-//! ```text
-//!   publish   : (namespace, 𝔹_admission, 𝔹_replay)
-//!                 → Swarm::set_admission_delegation(prefix(namespace), limit(𝔹_admission))
-//!                 ; Swarm::set_replay_delegation(prefix(namespace), window(𝔹_replay))
-//!   limit     : true ↦ MessageLimit::Delegated, false ↦ MessageLimit::Enforced
-//!   window    : true ↦ ReplayWindow::Link,      false ↦ ReplayWindow::Durable
-//!   prefix    : namespace → encoded namespace   -- a prefix of every envelope of it
-//! ```
-//!
-//! The encoding is length-prefixed, so it is prefix-free: an envelope starts with the prefix of
-//! exactly its own namespace, and core's match is exact.
-//!
-//! Core decides whether delegation applies at all (Application traffic from the authenticated
-//! neighbour that originated it); the published set only names the namespaces, never the
-//! eligibility.
-//!
-//! The verdict is taken at admission and not carried with the frame. A frame admitted as
-//! delegated that is still queued when its namespace's protocol is replaced by one that does not
-//! delegate reaches the replacement having skipped the message limit, and the reverse holds too.
-//! The exposure is bounded by the inbound mailbox depth, and every delegated frame was charged
-//! at least `DELEGATED_MIN_CHARGE` bytes.
+//! write lock that installs its handler, keyed directly by canonical
+//! [`ProtocolId`](rings_core::message::ProtocolId). Core matches `AppMessage::proto` on its own
+//! admission path; no node code runs there (#935).
 
 use rings_core::message::MessageLimit;
+use rings_core::message::ProtocolId;
 use rings_core::message::ReplayWindow;
 use rings_core::swarm::Swarm;
 
-use super::Envelope;
+use crate::error::Error;
 use crate::error::Result;
 
 /// What a protocol delegates, read once at its registration.
@@ -67,7 +46,8 @@ pub(crate) fn publish<'a>(
     declarations: impl IntoIterator<Item = (&'a str, Delegation)>,
 ) -> Result<()> {
     for (namespace, delegation) in declarations {
-        let prefix = Envelope::namespace_prefix(namespace)?;
+        let proto = ProtocolId::from_namespace(namespace)
+            .map_err(|err| Error::ExtensionError(err.to_string()))?;
         let limit = match delegation.admission {
             true => MessageLimit::Delegated,
             false => MessageLimit::Enforced,
@@ -76,32 +56,27 @@ pub(crate) fn publish<'a>(
             true => ReplayWindow::Link,
             false => ReplayWindow::Durable,
         };
-        swarm.set_admission_delegation(prefix.clone(), limit);
-        swarm.set_replay_delegation(prefix, window);
+        swarm.set_admission_delegation(proto.clone(), limit);
+        swarm.set_replay_delegation(proto, window);
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-
-    use super::Envelope;
-    use crate::error::Result;
-
-    /// Encode an envelope of `namespace`.
-    fn envelope(namespace: &str) -> Vec<u8> {
-        Envelope::new(namespace, Bytes::from_static(b"payload"))
-            .encode()
-            .expect("envelope encodes")
-    }
+    use rings_core::message::ProtocolId;
 
     #[test]
-    fn test_an_envelope_starts_with_exactly_its_own_namespace_prefix() -> Result<()> {
-        let prefix = Envelope::namespace_prefix("delegating")?;
-        assert!(envelope("delegating").starts_with(&prefix));
-        assert!(!envelope("delegating-not").starts_with(&prefix));
-        assert!(!envelope("delegate").starts_with(&prefix));
-        Ok(())
+    fn test_protocol_id_from_namespace_is_canonical_and_exact() {
+        let delegating = ProtocolId::from_namespace("delegating").expect("valid");
+        let other = ProtocolId::from_namespace("delegating-not").expect("valid");
+        let shorter = ProtocolId::from_namespace("delegate").expect("valid");
+        assert_ne!(delegating, other);
+        assert_ne!(delegating, shorter);
+        assert_eq!(
+            ProtocolId::from_namespace("e2e").expect("builtin e2e"),
+            ProtocolId::E2E
+        );
+        assert!(ProtocolId::from_namespace("").is_err());
     }
 }

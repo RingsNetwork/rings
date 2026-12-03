@@ -269,7 +269,7 @@ fn test_processor_construction_preserves_explicit_origin_quota() {
     let key = SecretKey::random();
     let delegatee_key = DelegateeKey::new_with_seckey(&key).unwrap();
     let lane = OriginQuotaLaneConfig::new(2, 3, 5, 7, 11).unwrap();
-    let quota = OriginQuotaConfig::new(lane, lane, lane, lane);
+    let quota = OriginQuotaConfig::new(lane, lane, lane);
     let config = ProcessorConfig::new(
         0,
         "stun://stun.l.google.com:19302".to_string(),

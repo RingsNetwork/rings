@@ -3,14 +3,12 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use rings_core::delegation::DelegateeKey;
 use rings_core::ecc::SecretKey;
+use rings_core::message::ProtocolId;
 
 use crate::error::Result;
-use crate::extension::ext::Envelope;
 use crate::extension::ext::Extensions;
-use crate::onion::circuit::ONION_CIRCUIT_NAMESPACE;
 use crate::onion::runtime::OnionRuntime;
 use crate::processor::ProcessorBuilder;
 use crate::processor::ProcessorConfig;
@@ -32,8 +30,8 @@ fn extensions() -> Result<Extensions> {
 #[tokio::test]
 async fn test_the_onion_runtime_delegates_only_its_namespace() -> Result<()> {
     let extensions = extensions()?;
-    let cell = Envelope::new(ONION_CIRCUIT_NAMESPACE, Bytes::from_static(b"cell")).encode()?;
-    let other = Envelope::new("echo", Bytes::from_static(b"x")).encode()?;
+    let cell = ProtocolId::ONION_CIRCUIT;
+    let other = ProtocolId::ECHO;
     assert!(!extensions.delegates_admission(&cell));
     assert!(!extensions.delegates_replay(&cell));
 

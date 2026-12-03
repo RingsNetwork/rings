@@ -7,11 +7,9 @@ use crate::onion::OnionProxyTargetError;
 use crate::onion::OnionRouteError;
 use crate::prelude::rings_core;
 
-/// Bounded onion/relay queue whose admission failed.
+/// Bounded onion queue whose admission failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OnionQueueKind {
-    /// Terminal relay-control sends.
-    RelayControl,
     /// Onion data-plane sends.
     CircuitData,
 }
@@ -76,15 +74,9 @@ pub enum Error {
     /// The requested connection does not exist in the local swarm.
     #[error("Connection not found.")]
     ConnectionNotFound = 203,
-    /// Opening a new connection through the core swarm failed.
-    #[error("Create connection error: {0}.")]
-    NewConnectionError(rings_core::error::Error) = 204,
     /// Closing an existing connection through the core swarm failed.
     #[error("Close connection error: {0}.")]
     CloseConnectionError(rings_core::error::Error) = 205,
-    /// The supplied connection identifier is malformed or unknown.
-    #[error("Invalid connection id.")]
-    InvalidConnectionId = 206,
     /// Creating WebRTC offer data failed.
     #[error("Create offer info failed: {0}.")]
     CreateOffer(rings_core::error::Error) = 207,
@@ -104,27 +96,6 @@ pub enum Error {
     /// Encoding structured data failed.
     #[error("Encode error.")]
     EncodeError = 301,
-    /// Compiling a WASM artifact failed.
-    #[error("WASM compile error: {0}")]
-    WasmCompileError(String) = 400,
-    /// Acquiring the WASM backend-message lock failed.
-    #[error("BackendMessage RwLock Error")]
-    WasmBackendMessageRwLockError = 401,
-    /// Instantiating a WASM module failed.
-    #[error("WASM instantiation error.")]
-    WasmInstantiationError = 402,
-    /// Resolving a required WASM export failed.
-    #[error("WASM export error.")]
-    WasmExportError = 403,
-    /// Executing WASM code returned a runtime error.
-    #[error("WASM runtime error: {0}")]
-    WasmRuntimeError(String) = 404,
-    /// Acquiring the WASM global memory lock failed.
-    #[error("WASM global memory mutex error.")]
-    WasmGlobalMemoryLockError = 405,
-    /// Loading a WASM input file failed.
-    #[error("WASM failed to load file.")]
-    WasmFailedToLoadFile = 406,
     /// Parsing or validating a DID failed.
     #[error("Invalid did: {0}")]
     InvalidDid(String) = 500,
@@ -161,18 +132,9 @@ pub enum Error {
     /// Input data failed semantic validation.
     #[error("Invalid data")]
     InvalidData = 802,
-    /// A service name or service descriptor is invalid.
-    #[error("Invalid service")]
-    InvalidService = 803,
-    /// A network address is invalid.
-    #[error("Invalid address")]
-    InvalidAddress = 804,
     /// Authentication payload data is invalid.
     #[error("Invalid auth data")]
     InvalidAuthData = 805,
-    /// Request headers are missing required values or contain invalid values.
-    #[error("invalid headers")]
-    InvalidHeaders = 806,
     /// Persistent or cache storage returned an error.
     #[error("Storage Error: {0}")]
     Storage(rings_core::error::Error) = 807,
@@ -318,9 +280,6 @@ pub enum Error {
     /// A rings-core operation returned an error.
     #[error("Core error: {0}")]
     CoreError(#[from] rings_core::error::Error) = 1102,
-    /// An external signer returned an error.
-    #[error("External singer error: {0}")]
-    ExternalError(String) = 1202,
     /// An FFI string contained an interior nul byte.
     #[error("An error indicating that an interior nul byte was found: {0}")]
     FFINulError(#[from] std::ffi::NulError) = 1203,
@@ -333,9 +292,6 @@ pub enum Error {
     /// Converting owned FFI bytes to UTF-8 failed.
     #[error("Failed to convert bytes to String: {0}")]
     FFIFromUtf8Error(#[from] std::string::FromUtf8Error) = 1206,
-    /// A protocol backend returned an error.
-    #[error("Extend Backend Error {0}")]
-    BackendError(String) = 1501,
     /// An extension runtime returned an error.
     #[error("Extension error: {0}")]
     ExtensionError(String) = 1502,
@@ -358,6 +314,9 @@ pub enum Error {
         /// Resolves once every store of the node is released.
         released: crate::release::StoresReleased,
     } = 1506,
+    /// Session-keyed E2E protocol handshake, framing, or AEAD failure.
+    #[error("E2E error: {0}")]
+    E2e(#[from] crate::extension::protocols::e2e::E2eError) = 1507,
     /// Onion route construction or validation failed.
     #[error("Onion route error: {0}")]
     OnionRouteError(OnionRouteError) = 1601,
@@ -501,9 +460,6 @@ impl From<rings_rpc::error::Error> for Error {
     fn from(e: rings_rpc::error::Error) -> Self {
         match e {
             rings_rpc::error::Error::InvalidMethod => Error::InvalidMethod,
-            rings_rpc::error::Error::RpcError(v) => Error::RemoteRpcError(v.to_string()),
-            rings_rpc::error::Error::InvalidSignature => Error::InvalidData,
-            rings_rpc::error::Error::InvalidHeaders => Error::InvalidHeaders,
             _ => Error::UnknownRpcError,
         }
     }

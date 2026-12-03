@@ -8,7 +8,6 @@
 
 use futures::channel::oneshot;
 
-use super::frame_chunk;
 use super::AdmittedConnection;
 use super::ChunkSendPermit;
 use super::DetachedAdmission;
@@ -18,12 +17,11 @@ use super::SendCompletionOutcome;
 use super::TransferClass;
 use super::TransferStop;
 use crate::chunk::Chunk;
-use crate::delegation::DelegateeKey;
 use crate::dht::Did;
 use crate::error::Result;
 use crate::lifecycle::StopToken;
+use crate::message::LinkControl;
 use crate::message::MessagePayload;
-use crate::message::MessageSigner;
 
 /// Oneshot sender delivering the terminal outcome of an outbound transfer.
 type TransferResultSender = oneshot::Sender<Result<SendCompletionOutcome>>;
@@ -35,37 +33,39 @@ pub(in crate::swarm::transport) type ChunkFrames = Box<dyn Iterator<Item = Chunk
 #[cfg(all(feature = "wasm", target_family = "wasm"))]
 pub(in crate::swarm::transport) type ChunkFrames = Box<dyn Iterator<Item = Chunk>>;
 
+/// One frame unit produced by an [`OutboundTransfer`] before wire encoding.
+pub(super) enum OutboundFrame {
+    /// A whole signed message payload encoded against the link's delegation lessee table.
+    Payload(Box<MessagePayload>),
+    /// An unsigned sub-signature link fragment of an already-signed payload.
+    Fragment(Chunk),
+    /// An unsigned link-control liveness frame (`Ping` / `Pong`, #1370).
+    Control(LinkControl),
+}
+
 /// Payload producer backing an [`OutboundTransfer`].
 enum FrameSource {
     /// A single-frame payload consumed on the first emission.
     Whole(Option<Box<MessagePayload>>),
-    /// A multi-chunk payload framed and signed one chunk at a time.
+    /// A multi-chunk payload streamed one link fragment at a time.
     Chunked(ChunkedFrameSource),
+    /// A single unsigned link-control frame (`Ping` / `Pong`).
+    Control(Option<LinkControl>),
 }
 
-/// Chunked payload source holding the signer, chunk iterator, and sequence metadata.
+/// Chunked payload source holding the fragment iterator and completion flag.
 pub(in crate::swarm::transport) struct ChunkedFrameSource {
-    /// Signing authority used to sign each emitted chunk envelope.
-    signer: MessageSigner<DelegateeKey>,
-    /// Remaining chunks to wrap and send.
+    /// Remaining fragments to emit on the link.
     chunks: ChunkFrames,
-    /// Logical message sequence number shared across all chunks of this transfer.
-    logical_sequence: u64,
     /// Whether the chunk marked last of its transfer (`position + 1 = total`) was emitted.
     emitted_last: bool,
 }
 
 impl ChunkedFrameSource {
-    /// Create a chunked frame source from its signer, chunk iterator, and logical sequence.
-    pub(in crate::swarm::transport) fn new(
-        signer: MessageSigner<DelegateeKey>,
-        chunks: ChunkFrames,
-        logical_sequence: u64,
-    ) -> Self {
+    /// Create a chunked frame source from its fragment iterator.
+    pub(in crate::swarm::transport) fn new(chunks: ChunkFrames) -> Self {
         Self {
-            signer,
             chunks,
-            logical_sequence,
             emitted_last: false,
         }
     }
@@ -78,6 +78,7 @@ impl FrameSource {
         let more = match self {
             Self::Whole(frame) => frame.is_some(),
             Self::Chunked(source) => !source.emitted_last,
+            Self::Control(frame) => frame.is_some(),
         };
         if more {
             FrameRemainder::More
@@ -86,20 +87,18 @@ impl FrameSource {
         }
     }
 
-    /// The next payload of this source; the worker encodes it for the link just before sending,
-    /// so its delegation slots follow the order frames are accepted in.
-    fn next_frame(&mut self, did: Did) -> Result<Option<(Box<MessagePayload>, &'static str)>> {
+    /// The next frame of this source; whole payloads are encoded for the link just before sending,
+    /// while chunked transfers emit sub-signature [`Chunk`] fragments directly.
+    fn next_frame(&mut self) -> Option<(OutboundFrame, &'static str)> {
         match self {
-            Self::Whole(frame) => Ok(frame.take().map(|payload| (payload, "whole_message"))),
+            Self::Whole(frame) => frame
+                .take()
+                .map(|payload| (OutboundFrame::Payload(payload), "whole_message")),
             Self::Chunked(ChunkedFrameSource {
-                signer,
                 chunks,
-                logical_sequence,
                 emitted_last,
             }) => {
-                let Some(chunk) = chunks.next() else {
-                    return Ok(None);
-                };
+                let chunk = chunks.next()?;
                 let [position, total] = chunk.chunk;
                 *emitted_last = position.saturating_add(1) >= total;
                 let context = if position == 0 {
@@ -107,9 +106,11 @@ impl FrameSource {
                 } else {
                     "chunked_tail"
                 };
-                frame_chunk(signer.by_ref(), did, chunk, *logical_sequence)
-                    .map(|payload| Some((Box::new(payload), context)))
+                Some((OutboundFrame::Fragment(chunk), context))
             }
+            Self::Control(frame) => frame
+                .take()
+                .map(|control| (OutboundFrame::Control(control), "liveness_control")),
         }
     }
 }
@@ -278,6 +279,24 @@ impl OutboundTransfer {
         )
     }
 
+    /// An unsigned link-control liveness transfer (`Ping` / `Pong`, #1370).
+    pub(in crate::swarm::transport) fn control(
+        route: OutboundTransferRoute,
+        control: LinkControl,
+        completion: OutboundCompletion,
+        stop: StopToken,
+        detached_admission: Option<DetachedAdmission>,
+    ) -> (Self, oneshot::Receiver<Result<SendCompletionOutcome>>) {
+        Self::new(
+            route,
+            FrameSource::Control(Some(control)),
+            0,
+            completion,
+            stop,
+            detached_admission,
+        )
+    }
+
     /// Construct an outbound transfer and its completion receiver from a route and frame source.
     fn new(
         route: OutboundTransferRoute,
@@ -319,9 +338,14 @@ impl OutboundTransfer {
         self.useful_bytes
     }
 
-    /// Produce the next message payload frame and its logging context label.
-    pub(super) fn next_frame(&mut self) -> Result<Option<(Box<MessagePayload>, &'static str)>> {
-        self.source.next_frame(self.did)
+    /// Whether completion of this transfer records a logical payload send measurement.
+    pub(super) const fn records_sent_measurement(&self) -> bool {
+        !matches!(self.source, FrameSource::Control(_))
+    }
+
+    /// Produce the next outbound frame and its logging context label.
+    pub(super) fn next_frame(&mut self) -> Option<(OutboundFrame, &'static str)> {
+        self.source.next_frame()
     }
 
     /// Whether frames remain after those this transfer already emitted.

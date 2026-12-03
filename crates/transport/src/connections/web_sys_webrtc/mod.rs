@@ -60,10 +60,10 @@ use crate::core::transport::ConnectionInterface;
 use crate::core::transport::ConnectionStateCell;
 use crate::core::transport::ConnectionStateSnapshot;
 use crate::core::transport::HandshakeStep;
+use crate::core::transport::OutboundWireFrame;
 use crate::core::transport::SendPermit;
 use crate::core::transport::TransportConnectionState;
 use crate::core::transport::TransportInterface;
-use crate::core::transport::TransportMessage;
 use crate::core::transport::MAX_CHANNEL_MESSAGE_SIZE;
 use crate::delivery::tracker::BufferedChannel;
 use crate::delivery::tracker::DeliveryTracker;
@@ -736,15 +736,15 @@ impl WebSysWebrtcTransport {
 
 #[async_trait(?Send)]
 impl FrameSink for WebSysWebrtcConnection {
-    /// Encode and account one browser send using the shared checked queue owner.
+    /// Account and transmit one browser frame using the shared checked queue owner (zero copy).
     async fn send_frame(
         &self,
-        frame: TransportMessage,
+        frame: OutboundWireFrame,
         lane: ChannelLane,
         permit: SendPermit,
     ) -> Result<DeliveryFuture> {
         let (channel, delivery) = self.webrtc_data_channel.select(lane)?;
-        let data = rings_codec::serialize(&frame)?;
+        let data = frame.into_wire_bytes();
         let bytes = u64::try_from(data.len()).map_err(|_| Error::SendByteCountOverflow)?;
         // The primitive runs only after shared queue admission; failures do not advance offsets.
         let end_offset = self
@@ -1458,7 +1458,7 @@ mod tests {
 
         let result = backend
             .send_frame(
-                TransportMessage::Custom(Bytes::from_static(&[1, 2, 3])),
+                OutboundWireFrame::Custom(Bytes::from_static(&[1, 2, 3])),
                 ChannelLane::default(),
                 SendPermit::new(|| false),
             )

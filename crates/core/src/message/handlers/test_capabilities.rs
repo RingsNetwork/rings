@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use crate::consts::MAX_RELAY_INBOX_TTL_MS;
 use crate::delegation::DelegateeKey;
 use crate::dht::entry::Entry;
@@ -12,14 +14,14 @@ use crate::dht::entry::PlacedEntryOperation;
 use crate::dht::Chord;
 use crate::dht::PeerRing;
 use crate::dht::StorageKey;
+use crate::ecc::elgamal::impls::secp256k1;
 use crate::ecc::keys::Ed25519SecretKey;
 use crate::ecc::keys::SigningSecretKey;
 use crate::ecc::SecretKey;
-use crate::error::Error;
 use crate::error::Result;
-use crate::message::e2e::encrypt_stream_frames_with_rng;
-use crate::message::types::CustomMessage;
-use crate::message::types::FetchRelayInbox;
+use crate::message::types::AppMessage;
+use crate::message::types::EntryMutate;
+use crate::message::types::EntryQuery;
 use crate::message::HandleMsg;
 use crate::message::HandlerCtx;
 use crate::message::Message;
@@ -27,10 +29,6 @@ use crate::message::MessageHandler;
 use crate::message::MessagePayload;
 use crate::message::MessageSigner;
 use crate::message::Principal;
-use crate::message::ProbeRequest;
-use crate::message::ProvisionalEpoch;
-use crate::message::ServiceReceiptError;
-use crate::message::PROVISIONAL_RECEIPT_EPOCH_SECS;
 use crate::storage::MemStorage;
 use crate::swarm::SwarmBuilder;
 use crate::tests::TEST_NETWORK_ID;
@@ -41,7 +39,7 @@ use crate::utils::SharedRng;
 const INITIAL_MS: u128 = 1_700_000_000_000;
 
 #[test]
-fn test_seeded_rng_and_clock_replay_identical_e2e_keys_and_dht_tokens() -> Result<()> {
+fn test_seeded_rng_and_clock_replay_identical_elgamal_keys_and_dht_tokens() -> Result<()> {
     let run_trace = |seed: u64| -> Result<_> {
         let clock = Arc::new(ManualClock::new(INITIAL_MS));
         let rng = SharedRng::seed_from_u64(seed);
@@ -54,15 +52,11 @@ fn test_seeded_rng_and_clock_replay_identical_e2e_keys_and_dht_tokens() -> Resul
             .did();
 
         let stream_id = rng.next_uuid();
-        let frames = encrypt_stream_frames_with_rng(
-            b"deterministic e2e payload across frames",
-            stream_id,
-            sender.pubkey(),
+        let ciphertext = secp256k1::encrypt_bytes_with_rng(
+            b"deterministic payload across blocks",
             recipient.pubkey(),
-            16,
-            rng.clone(),
-        )?
-        .collect::<Result<Vec<_>>>()?;
+            &mut rng.lock_rng(),
+        )?;
 
         let ring =
             PeerRing::new_with_storage(sender.address().into(), 3, Box::new(MemStorage::new()))
@@ -80,7 +74,7 @@ fn test_seeded_rng_and_clock_replay_identical_e2e_keys_and_dht_tokens() -> Resul
             ed_key,
             bls_pk,
             stream_id,
-            frames,
+            ciphertext,
             jitter,
             stab,
             fix,
@@ -97,8 +91,7 @@ fn test_seeded_rng_and_clock_replay_identical_e2e_keys_and_dht_tokens() -> Resul
 }
 
 #[tokio::test]
-async fn test_handler_ctx_clock_drives_probe_tolerance_and_storage_hold_expiry_without_sleeps(
-) -> Result<()> {
+async fn test_handler_ctx_clock_drives_storage_hold_expiry_without_sleeps() -> Result<()> {
     let base_ms = crate::utils::get_epoch_ms();
     let clock = ManualClock::new(base_ms);
     let shared_clock = Arc::new(clock.clone());
@@ -126,41 +119,12 @@ async fn test_handler_ctx_clock_drives_probe_tolerance_and_storage_hold_expiry_w
 
     let offline_sk = SecretKey::random_with_rng(&mut rng.lock_rng());
 
-    // 1. Service-receipt probe epoch tolerance driven purely by HandlerCtx's injected ManualClock.
-    let epoch_secs = u64::try_from(base_ms / 1_000).expect("fits u64");
-    let probe_req = ProbeRequest::from_rng(
-        ProvisionalEpoch::from_unix_seconds(epoch_secs),
-        &mut rng.lock_rng(),
-    );
-    let probe_payload = MessagePayload::new_send(
-        Message::ProbeRequest(probe_req),
-        MessageSigner::new(&sender_del, TEST_NETWORK_ID),
-        swarm.did(),
-        swarm.did(),
-    )?;
-
-    // Advance the manual clock well past the provisional receipt epoch tolerance (no sleep!).
-    let expired_probe_ms = base_ms + u128::from(PROVISIONAL_RECEIPT_EPOCH_SECS) * 1_000 * 5;
-    clock.set(expired_probe_ms);
-    let expired_ctx = HandlerCtx::new_with_clock(&probe_payload, Principal::Local, &clock);
-    let probe_err = handler
-        .handle(&expired_ctx, &probe_req)
-        .await
-        .expect_err("probe outside tolerance must be rejected at expired ManualClock");
-    assert!(
-        matches!(
-            probe_err,
-            Error::ServiceReceipt(ServiceReceiptError::EpochOutsideTolerance { .. })
-        ),
-        "unexpected error: {probe_err:?}"
-    );
-
-    // 2. Offline relay inbox hold + storage expiry driven purely by ManualClock without sleeps.
+    // Offline relay inbox hold + storage expiry driven purely by ManualClock without sleeps.
     clock.set(base_ms);
     let offline_did = offline_sk.address().into();
-    let custom = CustomMessage(b"offline-held".to_vec());
+    let custom = AppMessage::raw(Bytes::from_static(b"offline-held"));
     let offline_payload = MessagePayload::new_send(
-        Message::CustomMessage(custom.clone()),
+        Message::App(custom.clone()),
         MessageSigner::new(&sender_del, TEST_NETWORK_ID),
         swarm.did(),
         offline_did,
@@ -195,31 +159,44 @@ async fn test_handler_ctx_clock_drives_probe_tolerance_and_storage_hold_expiry_w
 
     let offline_del = DelegateeKey::new_with_seckey(&offline_sk)?;
     let fetch_payload = MessagePayload::new_send(
-        Message::FetchRelayInbox(FetchRelayInbox),
+        Message::EntryQuery(EntryQuery::RelayInbox),
         MessageSigner::new(&offline_del, TEST_NETWORK_ID),
         swarm.did(),
         swarm.did(),
     )?;
     let fetch_ctx = HandlerCtx::new_with_clock(&fetch_payload, Principal::Local, &clock);
-    let _ = handler.handle(&fetch_ctx, &FetchRelayInbox).await;
+    let _ = handler.handle(&fetch_ctx, &EntryQuery::RelayInbox).await;
 
     // 3. Direct PlacedEntryOperation stamping uses HandlerCtx's ManualClock.
-    clock.set(base_ms + 2_000);
+    let now_ms = base_ms + 2_000;
+    clock.set(now_ms);
     let resource_did = swarm.did();
-    let entry = Entry::new(resource_did, Vec::new(), EntryKind::Data);
+    let entry = crate::tests::with_retention(
+        Entry::new(resource_did, Vec::new(), EntryKind::Data),
+        now_ms + 60_000,
+    );
+    let op = EntryOperation::Overwrite(entry)
+        .stamped(now_ms, swarm.did())?
+        .with_author_proofs(
+            swarm.did(),
+            MessageSigner::new(&local_del, TEST_NETWORK_ID),
+            now_ms,
+        )?;
     let placed = PlacedEntryOperation {
         placement: resource_did,
-        op: EntryOperation::Overwrite(entry),
+        op,
         report: false,
     };
     let op_payload = MessagePayload::new_send(
-        Message::OperateEntry(placed.clone()),
+        Message::EntryMutate(EntryMutate::Placed(placed.clone())),
         MessageSigner::new(&local_del, TEST_NETWORK_ID),
         swarm.did(),
         swarm.did(),
     )?;
     let op_ctx = HandlerCtx::new_with_clock(&op_payload, Principal::Local, &clock);
-    handler.handle(&op_ctx, &placed).await?;
+    handler
+        .handle(&op_ctx, &EntryMutate::Placed(placed))
+        .await?;
 
     Ok(())
 }

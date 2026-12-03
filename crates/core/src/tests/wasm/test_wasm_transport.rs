@@ -24,10 +24,10 @@ use crate::dht::StorageSyncDestination;
 use crate::dht::StorageSyncPurpose;
 use crate::ecc::SecretKey;
 use crate::lifecycle::StopSource;
+use crate::message::EntrySyncPush;
 use crate::message::Message;
 use crate::message::MessageCategory;
 use crate::message::NotifyPredecessorSend;
-use crate::message::SyncEntriesWithSuccessor;
 use crate::swarm::Swarm;
 use crate::tests::activity::probe_on_activity;
 use crate::tests::activity::swarms_quiescent;
@@ -233,7 +233,7 @@ async fn exercise_contended_browser_storage(node1: &Swarm, node2: &Swarm) {
     node1
         .transport
         .start_outbound_frame_trace_for_test(node2.did());
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node2.did()),
         data: multi_frame_storage_sync_entries().unwrap(),

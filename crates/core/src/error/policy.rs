@@ -59,7 +59,6 @@ impl Error {
                     | Self::ConnectionAttemptCancelled { .. }
                     | Self::ConnectionAttemptSuperseded { .. }
                     | Self::OutboundTransferCancelled { .. }
-                    | Self::NonDirectProbeTranscript
             )
     }
 
@@ -116,11 +115,6 @@ impl Error {
             | Self::InvalidRecoverId(_) | Self::NonCanonicalSignature | Self::VerifySignatureFailed
             | Self::UnknownAccount | Self::InvalidAffineScalar | Self::IdentityElement
             | Self::ZeroScalar | Self::InvalidSignatureLength { .. }
-            // end-to-end frames
-            | Self::E2eStreamIdMismatch { .. } | Self::E2eFrameSequenceMismatch { .. }
-            | Self::E2eFrameReorderWindowExceeded { .. } | Self::E2eFrameSequenceOverflow
-            | Self::E2eFrameAfterFinal | Self::E2eMissingFinalFrame
-            | Self::E2ePublicKeyDidMismatch { .. } | Self::E2eStreamStalled { .. }
             // transaction streams
             | Self::TransactionSequenceExhausted { .. } | Self::TransactionReplay { .. }
             | Self::TransactionSequenceFork { .. } | Self::TransactionSequenceStale { .. }
@@ -129,7 +123,7 @@ impl Error {
             | Self::TransactionReplayStreamUnavailable { .. }
             | Self::TransactionReplayUnscheduled(_)
             // accounting and delegation
-            | Self::OriginQuota(_) | Self::ServiceReceipt(_) | Self::ProvisionalEvidence(_)
+            | Self::OriginQuota(_)
             | Self::UnmarkedFrame | Self::IncompatibleWireVersion(_)
             | Self::DelegationReferenceUnresolved(_)
             | Self::DelegationNotYetValid | Self::DelegationExpired
@@ -142,7 +136,9 @@ impl Error {
             | Self::DataEntryWriteUnauthorized
             | Self::EntryDotIndexOutOfBounds { .. } | Self::EntryNotLive
             | Self::EntryLifetimeExceedsMax | Self::EntryVersionAheadOfClock
-            | Self::EntryPayloadExceedsMax | Self::EntryTombstonesExceedMax { .. }
+            | Self::EntryPayloadExceedsMax
+            | Self::EntryElementsExceedMax { .. }
+            | Self::EntryTombstonesExceedMax { .. }
             | Self::RemovalCapacityExhausted { .. }
             | Self::RelayMessageNotAddressedToInbox
             | Self::RelayMessageNotCustom | Self::RelayMessageUnverifiable
@@ -166,8 +162,8 @@ impl Error {
             | Self::CodecDeserialize(_) | Self::BadHexInCache(_) | Self::BadCHexInCache
             | Self::BadArrayInCache(_) | Self::MessageEncryptionFailed(_)
             | Self::MessageDecryptionFailed(_) | Self::AeadWrappedKeyBlockCount { .. }
-            | Self::InvalidMessage(_) | Self::NonDirectProbeTranscript
-            | Self::NestedChunkMessage | Self::InvalidChunkMessage
+            | Self::InvalidMessage(_)
+            | Self::InvalidChunkMessage
             | Self::MessageTooLarge(_) | Self::MessageSizeOverflow
             // connection lifecycle
             | Self::AlreadyConnected
@@ -271,7 +267,6 @@ mod tests {
             Error::SwarmStopped,
             Error::SwarmClosed,
             Error::LockPoisoned,
-            Error::NonDirectProbeTranscript,
         ];
         for error in non_peer_faults {
             assert!(
@@ -279,7 +274,6 @@ mod tests {
                 "expected {error:?} not to record peer send failure"
             );
         }
-        assert!(Error::NonDirectProbeTranscript.is_transient_inbound_rejection());
         assert!(
             !Error::InvalidMessage("arbitrary invalid message".to_string())
                 .is_transient_inbound_rejection()

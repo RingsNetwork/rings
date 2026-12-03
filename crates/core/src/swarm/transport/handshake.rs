@@ -42,8 +42,8 @@ use crate::consts::MAX_HANDSHAKE_BYTES;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::ConnectNodeReport;
-use crate::message::ConnectNodeSend;
+use crate::message::ConnectNode;
+use crate::message::ConnectStep;
 use crate::swarm::callback::SwarmTransportCallback;
 
 /// The DHT signaling of the handshake: offers and replies over recorded paths (#947).
@@ -86,7 +86,7 @@ pub(crate) enum InitialOfferStep {
     /// signaling message.
     Completed,
     /// 1+-step transport (`HandshakeStep::Send` or `SendFinal`): outbound step `0` to send.
-    Send(ConnectNodeSend),
+    Send(ConnectNode),
 }
 
 /// Result of driving a responder step (`handshake_step(Some(inbound))`).
@@ -94,7 +94,7 @@ pub(crate) enum InitialOfferStep {
 pub(crate) enum ResponderStepOutcome {
     /// Responder completed (`1`-step or final even continuation step) with no outbound reply.
     Completed,
-    /// Responder produced an outbound `ConnectNodeReport` (`Send` or `SendFinal`).
+    /// Responder produced an outbound `ConnectNode` reply (`Send` or `SendFinal`).
     Reply(CreatedAnswer),
 }
 
@@ -103,13 +103,13 @@ pub(crate) enum ResponderStepOutcome {
 pub(crate) enum InitiatorReplyOutcome {
     /// Initiator completed (`HandshakeStep::Done`).
     Completed,
-    /// Initiator produced an even continuation step (`ConnectNodeSend` with `step_index >= 2`)
+    /// Initiator produced an even continuation step (`ConnectNode` with `step_index >= 2`)
     /// for the claimed `PendingConnectionAttempt`.
     Continue {
         /// Initiator generation owning this multi-step handshake.
         attempt: PendingConnectionAttempt,
-        /// Next even outbound `ConnectNodeSend` step.
-        offer: ConnectNodeSend,
+        /// Next even outbound `ConnectNode` step.
+        offer: ConnectNode,
     },
 }
 
@@ -119,14 +119,14 @@ pub(crate) struct CreatedAnswer {
     /// The answering generation.
     pub(crate) attempt: PendingConnectionAttempt,
     /// The answer.
-    pub(crate) report: ConnectNodeReport,
+    pub(crate) report: ConnectNode,
 }
 
 /// This node's own sent offer, sent back to a peer whose crossing offer it prevails over.
 #[derive(Clone, Debug)]
 pub(crate) struct CounterOffer {
     /// The offer as first sent.
-    pub(crate) offer: ConnectNodeSend,
+    pub(crate) offer: ConnectNode,
     /// The transaction the offer first left under; the answer to the counter-offer echoes it.
     pub(crate) tx_id: uuid::Uuid,
 }
@@ -140,8 +140,6 @@ pub(super) struct ClaimedContinuation {
     pub(super) attempt: PendingConnectionAttempt,
     /// Existing raw transport connection for the peer, if one was already installed.
     pub(super) connection: Option<SwarmConnection>,
-    /// Handshake session identifier bound to the claimed answering attempt.
-    pub(super) session_id: [u8; 16],
 }
 
 /// The admitted record an incoming offer meets.
@@ -303,20 +301,20 @@ impl SwarmTransport {
     pub(in crate::swarm) fn mark_offer_sent(
         &self,
         attempt: PendingConnectionAttempt,
-        offer: &ConnectNodeSend,
+        offer: &ConnectNode,
         tx_id: uuid::Uuid,
     ) -> Result<()> {
         let marked = self.with_connection_lifecycle(|| {
             if self.peer_lifecycles()?.pending_attempt(attempt.peer) == Some(attempt) {
                 Ok(self.peer_lifecycles()?.mark_offer_sent(
                     attempt,
-                    offer.step_index,
-                    offer.final_step,
+                    offer.step.step_index(),
+                    offer.step.is_final(),
                     offer.handshake.clone(),
                     tx_id,
-                    offer.session_id,
+                    offer.step.session_id(),
                 ))
-            } else if offer.final_step {
+            } else if offer.step.is_final() {
                 self.is_current_connection_attempt(attempt)
             } else {
                 Ok(false)
@@ -340,7 +338,7 @@ impl SwarmTransport {
         &self,
         peer: Did,
         callback: SwarmTransportCallback,
-    ) -> Result<(PendingConnectionAttempt, ConnectNodeSend)> {
+    ) -> Result<(PendingConnectionAttempt, ConnectNode)> {
         let (attempt, step) = self
             .prepare_connection_offer_owned_by(peer, callback, OfferOwner::Overlay)
             .await?;
@@ -348,7 +346,7 @@ impl SwarmTransport {
             InitialOfferStep::Send(offer) => Ok((attempt, offer)),
             InitialOfferStep::Completed => {
                 let err = Error::Transport(rings_transport::error::Error::UnsupportedOperation(
-                    "0-step transport produces no initial ConnectNodeSend".to_string(),
+                    "0-step transport produces no initial ConnectNode".to_string(),
                 ));
                 Err(self
                     .classify_step_failure(attempt, err, "preparing initial connection offer")
@@ -358,7 +356,7 @@ impl SwarmTransport {
     }
 
     /// Reserve a connection generation for `peer`, driven by `owner`, and produce its initial
-    /// step (`Completed` for a 0-step transport, or `Send(ConnectNodeSend)` for 1+-step
+    /// step (`Completed` for a 0-step transport, or `Send(ConnectNode)` for 1+-step
     /// transports). For `Send`, the attempt stays `Creating` until its owner marks the offer sent.
     pub(in crate::swarm) async fn prepare_connection_offer_owned_by(
         &self,
@@ -442,14 +440,11 @@ impl SwarmTransport {
                     "completing 1-step handshake",
                 )
                 .await?;
-                Ok(InitialOfferStep::Send(ConnectNodeSend {
-                    step_index: 0,
-                    final_step: true,
-                    session_id: None,
-                    handshake: bytes,
-                    dht_protocol_mode: self.dht_protocol_mode(),
-                    relay_custody: self.dht.relay_custody(),
-                }))
+                Ok(InitialOfferStep::Send(ConnectNode::one_step_offer(
+                    bytes,
+                    self.dht_protocol_mode(),
+                    self.dht.relay_custody(),
+                )))
             }
             HandshakeStep::Send(bytes) => {
                 if bytes.len() > self.max_handshake_step_bytes() {
@@ -461,14 +456,11 @@ impl SwarmTransport {
                         )
                         .await?);
                 }
-                Ok(InitialOfferStep::Send(ConnectNodeSend {
-                    step_index: 0,
-                    final_step: false,
-                    session_id: None,
-                    handshake: bytes,
-                    dht_protocol_mode: self.dht_protocol_mode(),
-                    relay_custody: self.dht.relay_custody(),
-                }))
+                Ok(InitialOfferStep::Send(ConnectNode::initial_offer(
+                    bytes,
+                    self.dht_protocol_mode(),
+                    self.dht.relay_custody(),
+                )))
             }
         }
     }
@@ -478,15 +470,13 @@ impl SwarmTransport {
         &self,
         attempt: PendingConnectionAttempt,
         conn: &SwarmConnection,
-        inbound_step: u8,
-        inbound_final: bool,
-        inbound_session_id: Option<[u8; 16]>,
+        inbound_step: ConnectStep,
         inbound: Bytes,
     ) -> Result<ResponderStepOutcome> {
         let step = self
             .run_handshake_step(attempt, conn, Some(inbound), "answer")
             .await?;
-        if inbound_final {
+        if inbound_step.is_final() {
             match step {
                 HandshakeStep::Done => {
                     self.ensure_negotiated_max_message_size_or_abandon(
@@ -510,7 +500,7 @@ impl SwarmTransport {
             }
         }
 
-        let outbound_step = inbound_step.saturating_add(1);
+        let outbound_step = inbound_step.step_index().saturating_add(1);
         match step {
             HandshakeStep::SendFinal(bytes) => {
                 if bytes.len() > self.max_handshake_step_bytes() {
@@ -522,6 +512,17 @@ impl SwarmTransport {
                         )
                         .await?);
                 }
+                let reply_step = match ConnectStep::responder_final(
+                    inbound_step.step_index(),
+                    inbound_step.session_id(),
+                ) {
+                    Ok(reply_step) => reply_step,
+                    Err(err) => {
+                        return Err(self
+                            .classify_step_failure(attempt, err, "building responder final step")
+                            .await?);
+                    }
+                };
                 self.ensure_negotiated_max_message_size_or_abandon(
                     attempt,
                     conn,
@@ -530,28 +531,32 @@ impl SwarmTransport {
                 .await?;
                 Ok(ResponderStepOutcome::Reply(CreatedAnswer {
                     attempt,
-                    report: ConnectNodeReport {
-                        step_index: outbound_step,
-                        final_step: true,
-                        session_id: inbound_session_id,
-                        handshake: bytes,
-                        dht_protocol_mode: self.dht_protocol_mode(),
-                        relay_custody: self.dht.relay_custody(),
-                    },
+                    report: ConnectNode::new(
+                        reply_step,
+                        bytes,
+                        self.dht_protocol_mode(),
+                        self.dht.relay_custody(),
+                    ),
                 }))
             }
             HandshakeStep::Send(bytes) => {
                 let next_even_step = outbound_step.saturating_add(1);
-                if next_even_step >= MAX_HANDSHAKE_STEPS {
-                    let err = Error::Transport(
-                        rings_transport::error::Error::LocalHandshakeGenerationError(format!(
-                            "handshake exceeded MAX_HANDSHAKE_STEPS ({MAX_HANDSHAKE_STEPS})"
-                        )),
-                    );
-                    return Err(self
-                        .classify_step_failure(attempt, err, "advancing multi-step responder")
-                        .await?);
-                }
+                let sid = inbound_step
+                    .session_id()
+                    .unwrap_or_else(|| *self.rng.next_uuid().as_bytes());
+                let reply_step = match ConnectStep::continuation(outbound_step, false, sid) {
+                    Ok(reply_step) => reply_step,
+                    Err(_) => {
+                        let err = Error::Transport(
+                            rings_transport::error::Error::LocalHandshakeGenerationError(format!(
+                                "handshake exceeded MAX_HANDSHAKE_STEPS ({MAX_HANDSHAKE_STEPS})"
+                            )),
+                        );
+                        return Err(self
+                            .classify_step_failure(attempt, err, "advancing multi-step responder")
+                            .await?);
+                    }
+                };
                 if bytes.len() > self.max_handshake_step_bytes() {
                     return Err(self
                         .classify_step_failure(
@@ -561,7 +566,6 @@ impl SwarmTransport {
                         )
                         .await?);
                 }
-                let sid = inbound_session_id.unwrap_or_else(|| *self.rng.next_uuid().as_bytes());
                 let recorded = self.with_connection_lifecycle(|| {
                     Ok(self.peer_lifecycles()?.set_answering_awaiting_step(
                         attempt,
@@ -574,14 +578,12 @@ impl SwarmTransport {
                 }
                 Ok(ResponderStepOutcome::Reply(CreatedAnswer {
                     attempt,
-                    report: ConnectNodeReport {
-                        step_index: outbound_step,
-                        final_step: false,
-                        session_id: Some(sid),
-                        handshake: bytes,
-                        dht_protocol_mode: self.dht_protocol_mode(),
-                        relay_custody: self.dht.relay_custody(),
-                    },
+                    report: ConnectNode::new(
+                        reply_step,
+                        bytes,
+                        self.dht_protocol_mode(),
+                        self.dht.relay_custody(),
+                    ),
                 }))
             }
             HandshakeStep::Done => {
@@ -680,18 +682,15 @@ impl SwarmTransport {
                 CrossingOfferVerdict::CounterOffer {
                     final_step,
                     handshake,
-                    session_id,
                     tx_id,
                 } => {
                     return Ok(IncomingOfferSlot::CounterOffer(CounterOffer {
-                        offer: ConnectNodeSend {
-                            step_index: 0,
-                            final_step,
-                            session_id,
+                        offer: ConnectNode::new(
+                            ConnectStep::initial(final_step),
                             handshake,
-                            dht_protocol_mode: self.dht_protocol_mode(),
-                            relay_custody: self.dht.relay_custody(),
-                        },
+                            self.dht_protocol_mode(),
+                            self.dht.relay_custody(),
+                        ),
                         tx_id,
                     }));
                 }
@@ -750,15 +749,15 @@ impl SwarmTransport {
         peer: Did,
         carrier: OfferOwner,
         callback: SwarmTransportCallback,
-        offer_msg: &ConnectNodeSend,
+        offer_msg: &ConnectNode,
     ) -> Result<OfferReply<(PendingTransportConnection, Bytes), CounterOffer>> {
-        if offer_msg.step_index != 0 {
+        if !offer_msg.step.is_initial_offer() {
             return Err(Error::InvalidMessage(format!(
                 "initial connection offer expected step_index 0, got {}",
-                offer_msg.step_index
+                offer_msg.step.step_index()
             )));
         }
-        if !self.accepts_connection_offer(offer_msg) {
+        if !self.accepts_connection_node(offer_msg) {
             return Err(Error::InvalidMessage(
                 "connection offer DHT protocol mismatch".to_string(),
             ));
@@ -793,36 +792,34 @@ impl SwarmTransport {
     pub(super) fn claim_continuation_step(
         &self,
         peer: Did,
-        offer: &ConnectNodeSend,
+        offer: &ConnectNode,
     ) -> Result<Option<ClaimedContinuation>> {
-        if !self.accepts_connection_offer(offer) {
+        if !self.accepts_connection_node(offer) {
             return Err(Error::InvalidMessage(
                 "connection continuation DHT protocol mismatch".to_string(),
             ));
         }
-        if !offer.step_index.is_multiple_of(2) {
+        let step_index = offer.step.step_index();
+        if !offer.step.is_initiator_step() || step_index == 0 {
             return Err(Error::InvalidMessage(format!(
-                "ConnectNodeSend continuation step_index must be even, got {}",
-                offer.step_index
+                "ConnectNode continuation step_index must be positive even, got {step_index}"
             )));
         }
-        let Some(session_id) = offer.session_id else {
+        let Some(session_id) = offer.step.session_id() else {
             return Err(Error::InvalidMessage(
-                "ConnectNodeSend continuation missing session_id".to_string(),
+                "ConnectNode continuation missing session_id".to_string(),
             ));
         };
         self.with_connection_lifecycle(|| {
-            let Some(attempt) = self.peer_lifecycles()?.claim_answering_continuation(
-                peer,
-                offer.step_index,
-                session_id,
-            ) else {
+            let Some(attempt) = self
+                .peer_lifecycles()?
+                .claim_answering_continuation(peer, step_index, session_id)
+            else {
                 return Ok(None);
             };
             Ok(Some(ClaimedContinuation {
                 attempt,
                 connection: self.get_raw_connection(peer),
-                session_id,
             }))
         })
     }
@@ -832,13 +829,13 @@ impl SwarmTransport {
         &self,
         peer: Did,
         callback: SwarmTransportCallback,
-        offer_msg: &ConnectNodeSend,
+        offer_msg: &ConnectNode,
     ) -> Result<OfferOutcome> {
-        if offer_msg.step_index > 0 {
+        if !offer_msg.step.is_initial_offer() {
             let Some(ClaimedContinuation {
                 attempt,
                 connection: maybe_conn,
-                session_id: sid,
+                ..
             }) = self.claim_continuation_step(peer, offer_msg)?
             else {
                 return Err(Error::SwarmMissTransport(peer));
@@ -848,8 +845,8 @@ impl SwarmTransport {
                     .await;
                 return Err(Error::SwarmMissTransport(peer));
             };
-            if let Err(err) =
-                self.validate_inbound_handshake_step(offer_msg.step_index, &offer_msg.handshake)
+            if let Err(err) = self
+                .validate_inbound_handshake_step(offer_msg.step.step_index(), &offer_msg.handshake)
             {
                 return Err(self
                     .classify_step_failure(attempt, err, "validating continuation offer")
@@ -864,14 +861,7 @@ impl SwarmTransport {
                     .await?);
             }
             return match self
-                .advance_responder_step(
-                    attempt,
-                    &conn,
-                    offer_msg.step_index,
-                    offer_msg.final_step,
-                    Some(sid),
-                    offer_msg.handshake.clone(),
-                )
+                .advance_responder_step(attempt, &conn, offer_msg.step, offer_msg.handshake.clone())
                 .await?
             {
                 ResponderStepOutcome::Completed => Ok(OfferReply::Answer(None)),
@@ -888,9 +878,7 @@ impl SwarmTransport {
                     .advance_responder_step(
                         pending.attempt(),
                         pending.connection(),
-                        0,
-                        offer_msg.final_step,
-                        offer_msg.session_id,
+                        offer_msg.step,
                         offer_bytes,
                     )
                     .await?
@@ -903,41 +891,30 @@ impl SwarmTransport {
         }
     }
 
-    /// Advance an initiator connection on an inbound `ConnectNodeReport` (`step_index == 1` or odd
-    /// continuation reply).
+    /// Advance an initiator connection on an inbound responder `ConnectNode` (`step_index == 1` or
+    /// odd continuation reply).
     ///
-    /// Returns [`InitiatorReplyOutcome::Completed`] when `answer_msg.final_step` is `true`, or
-    /// [`InitiatorReplyOutcome::Continue`] with the next even `ConnectNodeSend` when the responder
-    /// requested another round (`answer_msg.final_step == false`).
+    /// Returns [`InitiatorReplyOutcome::Completed`] when `answer_msg.step.is_final()`, or
+    /// [`InitiatorReplyOutcome::Continue`] with the next even `ConnectNode` when the responder
+    /// requested another round (`!answer_msg.step.is_final()`).
     pub(crate) async fn accept_remote_connection(
         &self,
         peer: Did,
-        answer_msg: &ConnectNodeReport,
+        answer_msg: &ConnectNode,
         expected: Option<PendingConnectionAttempt>,
         tx_id: Option<uuid::Uuid>,
     ) -> Result<InitiatorReplyOutcome> {
-        if !self.accepts_connection_answer(answer_msg) {
+        if !self.accepts_connection_node(answer_msg) {
             return Err(Error::InvalidMessage(
                 "connection answer DHT protocol mismatch".to_string(),
             ));
         }
-        if answer_msg.step_index % 2 != 1 {
+        let step_index = answer_msg.step.step_index();
+        let final_step = answer_msg.step.is_final();
+        let session_id = answer_msg.step.session_id();
+        if !answer_msg.step.is_responder_step() {
             return Err(Error::InvalidMessage(format!(
-                "ConnectNodeReport step_index must be odd, got {}",
-                answer_msg.step_index
-            )));
-        }
-
-        if !answer_msg.final_step && answer_msg.session_id.is_none() {
-            return Err(Error::InvalidMessage(
-                "non-final ConnectNodeReport missing session_id".to_string(),
-            ));
-        }
-        if !answer_msg.final_step && answer_msg.step_index.saturating_add(1) >= MAX_HANDSHAKE_STEPS
-        {
-            return Err(Error::InvalidMessage(format!(
-                "handshake step {} exceeds MAX_HANDSHAKE_STEPS ({MAX_HANDSHAKE_STEPS})",
-                answer_msg.step_index.saturating_add(1)
+                "ConnectNode responder step_index must be odd, got {step_index}"
             )));
         }
 
@@ -957,17 +934,11 @@ impl SwarmTransport {
         };
 
         // Atomically claim the inbound reply under the lifecycle lock before running any backend
-        // step, verifying that `attempt` is an `Offering` generation awaiting `answer_msg.step_index`
+        // step, verifying that `attempt` is an `Offering` generation awaiting `step_index`
         // under matching `tx_id` / `session_id` (rejecting `Answering` slots and duplicate reports).
         self.with_connection_lifecycle(|| {
             let mut lifecycles = self.peer_lifecycles()?;
-            if lifecycles.claim_offer_reply(
-                attempt,
-                tx_id,
-                answer_msg.step_index,
-                answer_msg.final_step,
-                answer_msg.session_id,
-            ) {
+            if lifecycles.claim_offer_reply(attempt, tx_id, step_index, final_step, session_id) {
                 return Ok(());
             }
             match lifecycles.handshake(attempt) {
@@ -981,12 +952,9 @@ impl SwarmTransport {
                             ..
                         },
                     ..
-                }) if tx_id.is_none_or(|t| t == *sent_tx) => {
-                    Err(Error::InvalidMessage(format!(
-                        "ConnectNodeReport (step {}, session {:?}) does not match pending offer (step {sent_step}, session {sent_sid:?})",
-                        answer_msg.step_index, answer_msg.session_id
-                    )))
-                }
+                }) if tx_id.is_none_or(|t| t == *sent_tx) => Err(Error::InvalidMessage(format!(
+                    "ConnectNode answer (step {step_index}, session {session_id:?}) does not match pending offer (step {sent_step}, session {sent_sid:?})"
+                ))),
                 _ => Err(Error::ConnectionAttemptSuperseded {
                     peer,
                     generation: attempt.generation,
@@ -994,19 +962,23 @@ impl SwarmTransport {
             }
         })?;
 
-        if let Err(err) =
-            self.validate_inbound_handshake_step(answer_msg.step_index, &answer_msg.handshake)
-        {
+        if let Err(err) = self.validate_inbound_handshake_step(step_index, &answer_msg.handshake) {
             return Err(self
                 .classify_step_failure(attempt, err, "validating connection answer")
                 .await?);
         }
 
-        if !answer_msg.final_step {
-            let sid = answer_msg.session_id.unwrap_or_default();
-            return self
-                .advance_claimed_initiator_continuation(attempt, &conn, answer_msg, sid)
-                .await;
+        if let ConnectStep::Continuation(cont) = answer_msg.step {
+            if !cont.is_final() {
+                return self
+                    .advance_claimed_initiator_continuation(
+                        attempt,
+                        &conn,
+                        answer_msg,
+                        cont.session_id(),
+                    )
+                    .await;
+            }
         }
 
         tracing::trace!(
@@ -1061,17 +1033,17 @@ impl SwarmTransport {
         Ok(InitiatorReplyOutcome::Completed)
     }
 
-    /// Execute the backend step for an initiator generation whose non-final `ConnectNodeReport`
+    /// Execute the backend step for an initiator generation whose non-final responder `ConnectNode`
     /// has already been atomically claimed into `OfferPhase::ClaimedReply`.
     pub(super) async fn advance_claimed_initiator_continuation(
         &self,
         attempt: PendingConnectionAttempt,
         conn: &SwarmConnection,
-        answer_msg: &ConnectNodeReport,
+        answer_msg: &ConnectNode,
         sid: [u8; 16],
     ) -> Result<InitiatorReplyOutcome> {
         let peer = attempt.peer;
-        let next_even_step = answer_msg.step_index.saturating_add(1);
+        let next_even_step = answer_msg.step.step_index().saturating_add(1);
         let step = self
             .run_handshake_step(
                 attempt,
@@ -1091,6 +1063,18 @@ impl SwarmTransport {
                         )
                         .await?);
                 }
+                let next_step = match ConnectStep::continuation(next_even_step, true, sid) {
+                    Ok(next_step) => next_step,
+                    Err(err) => {
+                        return Err(self
+                            .classify_step_failure(
+                                attempt,
+                                err,
+                                "building initiator final continuation",
+                            )
+                            .await?);
+                    }
+                };
                 self.ensure_negotiated_max_message_size_or_abandon(
                     attempt,
                     conn,
@@ -1101,27 +1085,32 @@ impl SwarmTransport {
                     .observe_relay_custody(peer, answer_msg.relay_custody)?;
                 Ok(InitiatorReplyOutcome::Continue {
                     attempt,
-                    offer: ConnectNodeSend {
-                        step_index: next_even_step,
-                        final_step: true,
-                        session_id: Some(sid),
-                        handshake: bytes,
-                        dht_protocol_mode: self.dht_protocol_mode(),
-                        relay_custody: self.dht.relay_custody(),
-                    },
+                    offer: ConnectNode::new(
+                        next_step,
+                        bytes,
+                        self.dht_protocol_mode(),
+                        self.dht.relay_custody(),
+                    ),
                 })
             }
             HandshakeStep::Send(bytes) => {
-                if next_even_step.saturating_add(1) >= MAX_HANDSHAKE_STEPS {
-                    let err = Error::Transport(
-                        rings_transport::error::Error::LocalHandshakeGenerationError(format!(
-                            "handshake exceeded MAX_HANDSHAKE_STEPS ({MAX_HANDSHAKE_STEPS})"
-                        )),
-                    );
-                    return Err(self
-                        .classify_step_failure(attempt, err, "checking multi-step initiator bound")
-                        .await?);
-                }
+                let next_step = match ConnectStep::continuation(next_even_step, false, sid) {
+                    Ok(next_step) => next_step,
+                    Err(_) => {
+                        let err = Error::Transport(
+                            rings_transport::error::Error::LocalHandshakeGenerationError(format!(
+                                "handshake exceeded MAX_HANDSHAKE_STEPS ({MAX_HANDSHAKE_STEPS})"
+                            )),
+                        );
+                        return Err(self
+                            .classify_step_failure(
+                                attempt,
+                                err,
+                                "checking multi-step initiator bound",
+                            )
+                            .await?);
+                    }
+                };
                 if bytes.len() > self.max_handshake_step_bytes() {
                     return Err(self
                         .classify_step_failure(
@@ -1135,14 +1124,12 @@ impl SwarmTransport {
                     .observe_relay_custody(peer, answer_msg.relay_custody)?;
                 Ok(InitiatorReplyOutcome::Continue {
                     attempt,
-                    offer: ConnectNodeSend {
-                        step_index: next_even_step,
-                        final_step: false,
-                        session_id: Some(sid),
-                        handshake: bytes,
-                        dht_protocol_mode: self.dht_protocol_mode(),
-                        relay_custody: self.dht.relay_custody(),
-                    },
+                    offer: ConnectNode::new(
+                        next_step,
+                        bytes,
+                        self.dht_protocol_mode(),
+                        self.dht.relay_custody(),
+                    ),
                 })
             }
             HandshakeStep::Done => {

@@ -150,7 +150,7 @@ fn long_idle_refill_saturates_without_wrapping() {
 #[test]
 fn two_origins_and_two_lanes_have_independent_allowances() {
     let lane = config(1, 1, 1, 1, 4);
-    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane, lane));
+    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane));
     let now = OriginQuotaInstant::ZERO;
 
     table
@@ -197,7 +197,7 @@ fn two_origins_and_two_lanes_have_independent_allowances() {
 #[test]
 fn table_reuses_only_a_fully_replenished_oldest_record() {
     let lane = config(1, 1, 1, 1, 2);
-    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane, lane));
+    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane));
     table
         .reserve(
             key(2, MessageCategory::Application),
@@ -423,7 +423,7 @@ fn multiple_origins_on_same_slot_are_isolated_within_slot_accounting_bound() {
     assert_eq!(honest_slot, Principal::Slot(1));
 
     let lane = config(1, 1, 100, 100, DEFAULT_ORIGIN_QUOTA_RECORDS_PER_LANE);
-    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane, lane));
+    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane));
     let now = OriginQuotaInstant::ZERO;
     let max_slot_records = ORIGIN_QUOTA_SHARES.floor + ORIGIN_QUOTA_SHARES.pool;
 
@@ -482,7 +482,7 @@ fn rotating_over_1024_origins_on_one_slot_occupies_one_record_and_never_evicts_h
     let honest_slot = roster.principal_of(Some(honest_edge));
 
     let lane = config(1, 1, 1, 1, DEFAULT_ORIGIN_QUOTA_RECORDS_PER_LANE);
-    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane, lane));
+    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane));
     let honest_key = key(9_999, MessageCategory::DhtControl);
 
     table
@@ -518,13 +518,13 @@ fn rotating_over_1024_origins_on_one_slot_occupies_one_record_and_never_evicts_h
 }
 
 /// Simultaneous unreplenished rotation of >1024 `origin_account`s on a single connection slot
-/// across all four lanes (`DhtControl`, `Storage`, `E2e`, `Application`) is bounded by
+/// across all three lanes (`DhtControl`, `Storage`, `Application`) is bounded by
 /// [`ORIGIN_QUOTA_SHARES`] and cannot cause `Capacity` exhaustion for any other connection slot
 /// within its floor, [`Principal::Local`], or [`Principal::Inbox`] (#1178).
 #[test]
 fn unreplenished_sybil_rotation_on_one_slot_preserves_other_slots_local_and_inbox() {
     let lane = config(1, 8_192, 1, 8_192, DEFAULT_ORIGIN_QUOTA_RECORDS_PER_LANE);
-    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane, lane));
+    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane));
     let now = OriginQuotaInstant::ZERO;
     let attacker_slot = Principal::Slot(0);
     let honest_slot = Principal::Slot(1);
@@ -535,7 +535,6 @@ fn unreplenished_sybil_rotation_on_one_slot_preserves_other_slots_local_and_inbo
     for category in [
         MessageCategory::DhtControl,
         MessageCategory::Storage,
-        MessageCategory::E2e,
         MessageCategory::Application,
     ] {
         let honest_existing = key(50_000, category);
@@ -599,7 +598,7 @@ fn unreplenished_sybil_rotation_on_one_slot_preserves_other_slots_local_and_inbo
 #[test]
 fn reservation_rollback_restores_record_and_principal_accounting() {
     let lane = config(1, 1, 10, 10, DEFAULT_ORIGIN_QUOTA_RECORDS_PER_LANE);
-    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane, lane));
+    let mut table = OriginQuotaTable::new(OriginQuotaConfig::new(lane, lane, lane));
     let slot = Principal::Slot(0);
     let first_key = key(1, MessageCategory::Application);
 

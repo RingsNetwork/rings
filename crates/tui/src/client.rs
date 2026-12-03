@@ -950,9 +950,9 @@ impl NodeClient for DemoNodeClient {
             .map(|idx| {
                 let seq = step.saturating_mul(2).saturating_add(idx);
                 let (action, category, class) = match seq % 4 {
-                    0 => ("sent", "application", "CustomBackendMessage"),
+                    0 => ("sent", "application", "App"),
                     1 => ("received", "dht_control", "FindSuccessorReport"),
-                    2 => ("forwarded", "e2e", "OnionCircuitFrame"),
+                    2 => ("forwarded", "application", "App"),
                     _ => ("stored", "storage", "VNodeStoreAppend"),
                 };
                 RecentMessageEventDto {
@@ -979,7 +979,7 @@ impl NodeClient for DemoNodeClient {
         Ok(NodeSnapshot {
             did: Some(local_did.clone()),
             wire_version: Some(4),
-            version: Some("1.0.0-pre.13".to_string()),
+            version: Some("1.0.0-pre.14".to_string()),
             swarm: Some(SwarmInfo {
                 peers: peers.clone(),
                 dht: Some(DhtInfo {
@@ -1144,7 +1144,7 @@ impl NodeClient for DemoNodeClient {
                     heartbeat_at_ms: u64::try_from(now_ms).unwrap_or(0),
                     fresh_for_ms: 60_000,
                     expires_at_ms: u64::try_from(now_ms + 300_000).unwrap_or(0),
-                    version: "1.0.0-pre.13".to_string(),
+                    version: "1.0.0-pre.14".to_string(),
                     signature: serde_json::Value::Null,
                 },
                 OnlineNodeDescriptorInfo {
@@ -1164,7 +1164,7 @@ impl NodeClient for DemoNodeClient {
                     heartbeat_at_ms: u64::try_from(now_ms).unwrap_or(0),
                     fresh_for_ms: 60_000,
                     expires_at_ms: u64::try_from(now_ms + 300_000).unwrap_or(0),
-                    version: "1.0.0-pre.13".to_string(),
+                    version: "1.0.0-pre.14".to_string(),
                     signature: serde_json::Value::Null,
                 },
             ],
@@ -1186,7 +1186,7 @@ impl NodeClient for DemoNodeClient {
                 heartbeat_at_ms: u64::try_from(now_ms).unwrap_or(0),
                 fresh_for_ms: 60_000,
                 expires_at_ms: u64::try_from(now_ms + 300_000).unwrap_or(0),
-                version: "1.0.0-pre.13".to_string(),
+                version: "1.0.0-pre.14".to_string(),
                 signature: serde_json::Value::Null,
             }],
             online_nodes_error: None,

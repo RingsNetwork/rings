@@ -253,9 +253,9 @@ pub(super) fn online_relay_descriptor_for_processor(
             dht_virtual_nodes: processor.swarm.dht_virtual_nodes(),
             capabilities,
             endpoint_hint: None,
-            started_at_ms: now_ms,
+            started_at_ms: u64::try_from(now_ms).unwrap(),
             fresh_for_ms: 90_000,
-            expires_at_ms: now_ms + 90_000,
+            expires_at_ms: u64::try_from(now_ms + 90_000).unwrap(),
             version: crate::util::build_version(),
         },
         MessageSigner::new(&delegatee_key, processor.swarm.network_id()),
@@ -508,9 +508,15 @@ pub(super) fn received_e2e_stream_frames(
         .unwrap()
         .iter()
         .filter_map(|data| match data {
-            ApplicationData::E2eStreamFrame(frame) if frame.stream_id == stream_id => {
-                Some(frame.clone())
-            }
+            ApplicationData::App(AppMessage {
+                proto: ProtocolId::Builtin(rings_core::message::BuiltinProtocol::E2e),
+                payload,
+            }) => match e2e::E2ePacket::decode(payload) {
+                Ok(e2e::E2ePacket::StreamFrame(frame)) if frame.stream_id == stream_id => {
+                    Some(frame)
+                }
+                _ => None,
+            },
             _ => None,
         })
         .collect()

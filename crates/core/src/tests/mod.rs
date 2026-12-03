@@ -5,14 +5,12 @@ use bytes::Bytes;
 ))]
 use num_bigint::BigUint;
 
-#[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 use crate::delegation::DelegateeKey;
 #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 use crate::dht::entry::inbox::HeldMessage;
 use crate::dht::entry::Entry;
 use crate::dht::entry::EntryDot;
 use crate::dht::entry::EntryKind;
-#[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 use crate::dht::entry::EntryOperation;
 use crate::dht::entry::EntryVersion;
 use crate::dht::entry::PlacedEntry;
@@ -26,6 +24,7 @@ use crate::dht::entry::PlacedEntry;
 ))]
 use crate::dht::topology;
 use crate::dht::Did;
+use crate::ecc::keccak256;
 use crate::ecc::SecretKey;
 use crate::error::Result;
 #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
@@ -33,7 +32,6 @@ use crate::message::Message;
 use crate::message::MessageCategory;
 #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 use crate::message::MessagePayload;
-#[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 use crate::message::MessageSigner;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 use crate::swarm::transport::SwarmTransport;
@@ -86,6 +84,123 @@ pub(crate) fn splitmix64(mut state: u64) -> u64 {
 /// Retention bound far enough ahead that a fixture stays live for a whole test.
 const FIXTURE_RETENTION_MS: u128 = 60 * 60 * 1_000;
 
+/// Registry of deterministic delegated signing keys used by DHT data-entry test fixtures.
+struct TestDataSigners {
+    /// Cached keys indexed by small integer seed.
+    by_seed: std::collections::BTreeMap<u32, DelegateeKey>,
+    /// Cached keys indexed by their derived delegator DID.
+    by_did: std::collections::BTreeMap<Did, DelegateeKey>,
+}
+
+/// Global mutex-guarded cache of deterministic test data signers.
+fn test_data_signers() -> &'static std::sync::Mutex<TestDataSigners> {
+    static SIGNERS: std::sync::OnceLock<std::sync::Mutex<TestDataSigners>> =
+        std::sync::OnceLock::new();
+    SIGNERS.get_or_init(|| {
+        std::sync::Mutex::new(TestDataSigners {
+            by_seed: std::collections::BTreeMap::new(),
+            by_did: std::collections::BTreeMap::new(),
+        })
+    })
+}
+
+/// Deterministic delegated test key for `seed`, cached across calls so signing fixtures is fast.
+pub(crate) fn test_data_key(seed: u32) -> DelegateeKey {
+    let mut guard = test_data_signers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.by_seed.get(&seed) {
+        return existing.clone();
+    }
+    let mut material = [0u8; 36];
+    material[..20].copy_from_slice(b"rings-test-data-key:");
+    material[20..24].copy_from_slice(&seed.to_be_bytes());
+    let digest = keccak256(&material);
+    let sk = SecretKey::from_bytes(digest).expect("keccak256 seed yields valid secp256k1 key");
+    material[24..28].copy_from_slice(&1u32.to_be_bytes());
+    let delegatee_sk = SecretKey::from_bytes(keccak256(&material))
+        .expect("keccak256 delegatee seed yields valid secp256k1 key");
+    let key = DelegateeKey::from_test_keys(&sk, delegatee_sk, 0, u64::MAX / 2)
+        .expect("deterministic test delegation");
+    guard.by_did.insert(key.delegator_did(), key.clone());
+    guard.by_seed.insert(seed, key.clone());
+    key
+}
+
+/// Deterministic delegator DID of [`test_data_key`]`(seed)`.
+#[allow(dead_code)]
+pub(crate) fn test_data_did(seed: u32) -> Did {
+    test_data_key(seed).delegator_did()
+}
+
+/// Look up a cached [`DelegateeKey`] for `writer`, or map a small synthetic test DID (`< 65536`)
+/// if registered.
+pub(crate) fn lookup_test_data_key(writer: Did) -> Option<DelegateeKey> {
+    let guard = test_data_signers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.by_did.get(&writer).cloned()
+}
+
+/// Resolve any test `writer` DID (either a registered [`test_data_did`] or a synthetic small
+/// integer `Did::from(seed)`) to a deterministic [`DelegateeKey`].
+pub(crate) fn resolve_test_data_key(writer: Did) -> Option<DelegateeKey> {
+    if let Some(key) = lookup_test_data_key(writer) {
+        return Some(key);
+    }
+    let bytes = writer.as_bytes();
+    if bytes.get(..16) == Some(&[0u8; 16]) {
+        let tail: [u8; 4] = bytes.get(16..20)?.try_into().ok()?;
+        let seed = u32::from_be_bytes(tail);
+        if seed != 0 {
+            return Some(test_data_key(seed));
+        }
+    }
+    None
+}
+
+/// Attach cryptographic [`SignedDataMutation`](crate::dht::entry::SignedDataMutation) proofs to a
+/// stamped test `EntryOperation` using `key` at `now_ms`.
+pub(crate) fn sign_data_operation(
+    op: EntryOperation,
+    key: &DelegateeKey,
+    now_ms: u128,
+) -> Result<EntryOperation> {
+    op.with_author_proofs(
+        key.delegator_did(),
+        MessageSigner::new(key, TEST_NETWORK_ID),
+        now_ms,
+    )
+}
+
+/// Apply a signed `Tombstone` retraction of `values` by the author of `live`'s first element (or
+/// `fallback_seed` when empty) at `now_ms`, returning the resulting carrier with `Remove` proofs.
+pub(crate) fn signed_tombstone_on(
+    live: &Entry,
+    values: &[&str],
+    now_ms: u128,
+    fallback_seed: u32,
+) -> Result<Entry> {
+    let key = live
+        .crdt
+        .dots
+        .first()
+        .and_then(|d| resolve_test_data_key(d.version.actor))
+        .unwrap_or_else(|| test_data_key(fallback_seed));
+    let actor = key.delegator_did();
+    let raw = data_carrier(live.did, values, now_ms);
+    let retract_version = raw.issue_version_after(now_ms, actor, live.hlc_versions().max())?;
+    let tomb = EntryOperation::Tombstone(raw)
+        .stamped(now_ms, actor)?
+        .with_author_proofs_versioned(
+            actor,
+            MessageSigner::new(&key, TEST_NETWORK_ID),
+            now_ms,
+            Some(retract_version),
+        )?;
+    live.operate(now_ms, tomb, actor)
+}
+
 /// An entry with a retention bound one hour ahead, inside the admission maximum, so a fixture
 /// that is written to storage or carried in a sync message passes storage admission.
 pub(crate) fn live_entry(did: Did, data: Vec<Bytes>, kind: EntryKind) -> Entry {
@@ -93,23 +208,34 @@ pub(crate) fn live_entry(did: Did, data: Vec<Bytes>, kind: EntryKind) -> Entry {
 }
 
 /// Stamp an existing fixture with a live retention bound, and give an undotted data fixture
-/// element dots issued now, so its elements lie inside the element horizon.
+/// element dots and cryptographic proofs issued now (with `operation = Did::default()` so
+/// `has_write_witness()` stays `false` when re-stamped by an operation).
 pub(crate) fn live(entry: Entry) -> Entry {
     with_retention(dotted_now(entry), get_epoch_ms() + FIXTURE_RETENTION_MS)
 }
 
-/// Give an undotted data fixture one dot per element, issued now in payload order; a fixture
-/// that already carries dots, and every relay inbox, is returned unchanged. An undotted element
-/// has only the synthesized dot at the epoch, which is past the element horizon of any clock.
+/// Give an undotted data fixture one dot and proof per element with `operation = Did::default()`
+/// and `counter = 0`; a fixture that already carries dots, and every relay inbox, is unchanged.
 fn dotted_now(mut entry: Entry) -> Entry {
-    if entry.kind == EntryKind::Data && entry.crdt.dots.is_empty() {
-        let version = EntryVersion::new(get_epoch_ms(), Did::from(1u32), Did::default());
+    if entry.kind == EntryKind::Data
+        && !entry.data.is_empty()
+        && entry.crdt.dots.is_empty()
+        && entry.crdt.register.is_none()
+        && entry.crdt.tombstones.is_empty()
+    {
+        let now_ms = get_epoch_ms();
+        let key = test_data_key(1);
+        let version = EntryVersion::new(now_ms, key.delegator_did(), Did::default());
         entry.crdt.dots = (0..entry.data.len())
             .map(|index| EntryDot {
                 version,
                 index: u32::try_from(index).unwrap_or(u32::MAX),
             })
             .collect();
+        if let Ok(signed) = sign_data_operation(EntryOperation::Extend(entry.clone()), &key, now_ms)
+        {
+            return signed.entry().clone();
+        }
     }
     entry
 }
@@ -128,7 +254,6 @@ pub(crate) fn expired(entry: Entry) -> Entry {
 
 /// An undotted data carrier of `values` under `did`, live for an hour from `now_ms`: what a
 /// writer issues an operation on before stamping it.
-#[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 pub(crate) fn data_carrier(did: Did, values: &[&str], now_ms: u128) -> Entry {
     let data = values
         .iter()
@@ -140,8 +265,8 @@ pub(crate) fn data_carrier(did: Did, values: &[&str], now_ms: u128) -> Entry {
     )
 }
 
-/// `operation` of [`data_carrier`]`(did, values, now_ms)`, stamped by `writer` at `now_ms`, as
-/// the storage API sends it: the stamp issues the carrier's dots and register under `writer`.
+/// `operation` of [`data_carrier`]`(did, values, now_ms)`, stamped and cryptographically signed by
+/// `writer` (resolved via [`resolve_test_data_key`]) at `now_ms`.
 #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 pub(crate) fn stamped_operation(
     operation: fn(Entry) -> EntryOperation,
@@ -150,7 +275,14 @@ pub(crate) fn stamped_operation(
     now_ms: u128,
     writer: Did,
 ) -> Result<EntryOperation> {
-    operation(data_carrier(did, values, now_ms)).stamped(now_ms, writer)
+    match resolve_test_data_key(writer) {
+        Some(key) => {
+            let stamped = operation(data_carrier(did, values, now_ms))
+                .stamped(now_ms, key.delegator_did())?;
+            sign_data_operation(stamped, &key, now_ms)
+        }
+        None => operation(data_carrier(did, values, now_ms)).stamped(now_ms, writer),
+    }
 }
 
 /// The delta [`stamped_operation`] carries: the shape a replica holds after that write.
@@ -168,7 +300,7 @@ pub(crate) fn stamped_delta(
 }
 
 /// A removes-only data carrier of `count` removes of distinct values tagged `item_prefix`, issued
-/// at `issued_at_ms`, live for an hour from now.
+/// at `issued_at_ms`, live for an hour from now and signed with a Merkle retraction proof batch.
 #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 pub(crate) fn removes_only_carrier(
     did: Did,
@@ -176,19 +308,34 @@ pub(crate) fn removes_only_carrier(
     issued_at_ms: u128,
     item_prefix: &str,
 ) -> Result<Entry> {
-    let version = EntryVersion::new(issued_at_ms, Did::from(1u32), Did::from(2u32));
-    let mut entry = live_entry(did, Vec::new(), EntryKind::Data);
-    entry.crdt.tombstones = (0..count)
-        .map(|index| {
-            let index =
-                u32::try_from(index).map_err(|_| crate::error::Error::MessageSizeOverflow)?;
-            let value = Bytes::from(format!("{item_prefix}-{index}"));
-            Ok(crate::dht::entry::EntryTombstone::of(&value, EntryDot {
-                version,
-                index,
-            }))
-        })
-        .collect::<Result<_>>()?;
+    let key = test_data_key(1);
+    let actor = key.delegator_did();
+    let version = EntryVersion::new(issued_at_ms, actor, Did::from(2u32));
+    let mut values = Vec::with_capacity(count);
+    let mut dots = Vec::with_capacity(count);
+    let mut tombstones = Vec::with_capacity(count);
+    for index in 0..count {
+        let idx_u32 = u32::try_from(index).map_err(|_| crate::error::Error::MessageSizeOverflow)?;
+        let value = Bytes::from(format!("{item_prefix}-{index}"));
+        let dot = EntryDot {
+            version,
+            index: idx_u32,
+        };
+        tombstones.push(crate::dht::entry::EntryTombstone::of(&value, dot));
+        values.push(value);
+        dots.push(dot);
+    }
+    let mut raw_retract = Entry::new(did, values, EntryKind::Data);
+    raw_retract.crdt.dots = dots;
+    let signed_retract =
+        sign_data_operation(EntryOperation::Tombstone(raw_retract), &key, issued_at_ms)?;
+    let proofs = signed_retract.entry().crdt.proofs.clone();
+    let mut entry = with_retention(
+        Entry::new(did, Vec::new(), EntryKind::Data),
+        get_epoch_ms() + FIXTURE_RETENTION_MS,
+    );
+    entry.crdt.tombstones = tombstones;
+    entry.crdt.proofs = proofs;
     Ok(entry)
 }
 

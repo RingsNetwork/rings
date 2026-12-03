@@ -77,7 +77,7 @@ pub struct RecentMessageEventDto {
     pub observed_at_ms: u128,
     /// Activity: `sent`, `received`, `forwarded`, or `stored`.
     pub action: String,
-    /// Traffic scheduling category (`dht_control`, `storage`, `e2e`, `application`).
+    /// Traffic scheduling category (`dht_control`, `storage`, `application`).
     pub category: String,
     /// Protocol variant class name.
     pub message_class: String,

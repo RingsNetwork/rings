@@ -1,6 +1,6 @@
 //! Foreground native node lifecycle shared by `rings run` and external daemon binaries.
 //!
-//! Opens authoritative persistent [`NodeStores`], builds a [`Processor`], installs optional
+//! Opens authoritative persistent [`NodeStores`], builds a [`Node`], installs optional
 //! [`NativeDaemonHooks`] (DHT registrations, protocol/Kleisli backends, cooperative shutdown),
 //! starts the application service, delegation signing-horizon task, internal/external JSON-RPC
 //! HTTP endpoints, [`BootstrapSupervisor`], optional DNS relay, optional TUN gateway, and
@@ -26,7 +26,6 @@ use crate::dns_relay;
 use crate::dns_relay::ServiceOffer;
 use crate::dns_relay::ServicesConfig;
 use crate::extension::protocols::relay::RelayHandle;
-use crate::measure::EvidenceCollectorIdentity;
 use crate::measure::PeriodicMeasure;
 use crate::native::api_auth::load_or_create_api_token;
 use crate::native::api_auth::ApiSecurity;
@@ -39,17 +38,16 @@ use crate::native::gateway::NativeGatewayRunner;
 use crate::native::horizon::run_signing_horizon;
 use crate::native::horizon::DelegationRenewalPaths;
 use crate::native::stores::NodeStores;
+use crate::node::Node;
+use crate::node::NodeBuilder;
+use crate::node::NodeConfig;
 use crate::onion::proxy::http::run_onion_http_proxy;
 use crate::onion::proxy::http::OnionHttpProxyOptions;
 use crate::prelude::StopSource;
 use crate::prelude::StopToken;
-use crate::processor::Processor;
-use crate::processor::ProcessorBuilder;
-use crate::processor::ProcessorConfig;
-use crate::provider::Provider;
 
-/// Maximum wall-clock bound allotted to each foreground shutdown step (`gateway`, `processor`
-/// listener drain, and [`Processor::close`]).
+/// Maximum wall-clock bound allotted to each foreground shutdown step (`gateway`, `node`
+/// listener drain, and [`Node::close_owned`]).
 pub const FOREGROUND_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Desired soft file-descriptor limit (`RLIMIT_NOFILE`) for a native Rings daemon (#1317).
@@ -137,7 +135,7 @@ pub struct NativeNodeRunOptions {
     pub storage_path: Option<String>,
     /// Optional capacity override applied when `storage_path` is set.
     pub storage_capacity: Option<u32>,
-    /// Inbound chunk reassembly bounds for the underlying [`Processor`].
+    /// Inbound chunk reassembly bounds for the underlying [`Node`].
     pub reassembly_limits: ReassemblyLimits,
     /// Optional override for `config.api_token_path`.
     pub api_token_path_override: Option<String>,
@@ -164,23 +162,23 @@ impl NativeNodeRunOptions {
 }
 
 /// Extension hooks allowing external service binaries to attach custom DHT registrations,
-/// [`Provider`] protocols or onion Kleisli backends, and cooperative shutdown steps onto the
-/// standard native node daemon lifecycle.
+/// [`Node`] protocols or onion Kleisli backends, and cooperative shutdown steps onto the standard
+/// native node daemon lifecycle.
 #[async_trait]
 pub trait NativeDaemonHooks: Send + 'static {
-    /// Customize [`ProcessorBuilder`] (e.g. via [`ProcessorBuilder::register_task`]) before the
-    /// [`Processor`] is constructed.
-    fn configure_builder(&mut self, builder: ProcessorBuilder) -> anyhow::Result<ProcessorBuilder> {
+    /// Customize [`NodeBuilder`] (e.g. via [`NodeBuilder::register_task`]) before the [`Node`] is
+    /// constructed.
+    fn configure_builder(&mut self, builder: NodeBuilder) -> anyhow::Result<NodeBuilder> {
         Ok(builder)
     }
 
-    /// Install protocols, custom local RPC methods, or onion Kleisli backends on `provider`
-    /// before its application inbox is claimed and the listener starts.
-    async fn configure_provider(&mut self, _provider: &Arc<Provider>) -> anyhow::Result<()> {
+    /// Install protocols, custom local RPC methods, or onion Kleisli backends on `node` before its
+    /// application outlet is claimed and the listener starts.
+    async fn configure_node(&mut self, _node: &Arc<Node>) -> anyhow::Result<()> {
         Ok(())
     }
 
-    /// Run service-specific cleanup after the foreground node listener and [`Processor::close`]
+    /// Run service-specific cleanup after the foreground node listener and [`Node::close_owned`]
     /// have completed.
     async fn shutdown(&mut self) -> anyhow::Result<()> {
         Ok(())
@@ -196,7 +194,7 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
 ) -> anyhow::Result<()> {
     let _ = raise_nofile_soft_limit();
     let mut c = options.config;
-    let pc = ProcessorConfig::try_from(c.clone())?;
+    let pc = NodeConfig::try_from(c.clone())?;
     let api_security = configure_api_security(
         &options.config_path,
         &mut c,
@@ -208,7 +206,7 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
     let (data_storage, measure_storage) =
         run_storage_configs(options.storage_path, options.storage_capacity, &c);
     let service_offer = c.services.as_ref().map(ServicesConfig::offer).transpose()?;
-    let processor = build_processor(
+    let node = build_node(
         &pc,
         data_storage,
         measure_storage,
@@ -217,23 +215,22 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
         &mut hooks,
     )
     .await?;
-    println!("Did: {}", processor.swarm.did());
-    let provider = Arc::new(Provider::from_processor(processor.clone()));
-    hooks.configure_provider(&provider).await?;
+    println!("Did: {}", node.swarm.did());
+    hooks.configure_node(&node).await?;
     // The relay is an opt-in extension owning its own engine: it serves TCP/UDP tunnels, the
     // ports this node serves through DNS relays, and the ingress of a DNS relay it runs.
-    let relay = RelayHandle::install(&provider.extensions())?;
+    let relay = RelayHandle::install(&node.extensions())?;
     let (services, relaying) = (c.services.as_ref(), c.dns_relay.as_ref());
-    let dns_relay = dns_relay::open(services, relaying, &processor, &relay).await?;
-    let needs_onion_runtime = processor.onion_role().registers_relay()
+    let dns_relay = dns_relay::open(services, relaying, &node, &relay).await?;
+    let needs_onion_runtime = node.onion_role().registers_relay()
         || c.enabled_gateway().is_some()
         || onion_http_proxy.is_some();
     let onion = needs_onion_runtime
-        .then(|| provider.onion_circuit())
+        .then(|| node.onion_circuit())
         .transpose()?;
     let gateway_runner = match (c.enabled_gateway().cloned(), onion.as_ref()) {
         (Some(config), Some(onion)) => Some(NativeGatewayRunner::new(
-            processor.clone(),
+            node.clone(),
             onion.clone(),
             config,
         )?),
@@ -245,13 +242,12 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
     // Managed bootstrap targets fail fast on invalid configuration; their supervisor is spawned
     // with the other run-owned tasks below and its evidence is the backend's observer.
     let renewal = DelegationRenewalPaths::from_config(&c)?;
-    let bootstrap_targets = BootstrapTargets::from_config(c.bootstrap, processor.did())?;
-    let bootstrap = BootstrapSupervisor::over_processor(bootstrap_targets, processor.clone());
+    let bootstrap_targets = BootstrapTargets::from_config(c.bootstrap, node.did())?;
+    let bootstrap = BootstrapSupervisor::over_node(bootstrap_targets, node.clone());
     let stop = StopSource::new();
-    // The Backend decodes inbound custom messages as namespaced envelopes and routes them to
-    // the protocol registry. Its inbox is claimed here, before the processor listens, so no
+    // Claim the application router onto `Swarm` before the listener starts, so no inbound
     // application data is discarded unclaimed.
-    let application = provider.application_service(
+    let application = node.application_service(
         bootstrap.as_ref().map(BootstrapSupervisor::observer),
         stop.token(),
     )?;
@@ -262,20 +258,18 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
     tasks.spawn(serve_application(application, stop.token()));
     // Renew the delegation in process before its signing horizon when `delegator_key` is
     // configured (#1153), and end at the horizon otherwise (#1063).
-    let horizon_processor = processor.clone();
+    let horizon_node = node.clone();
     tasks.spawn(async move {
-        Err(
-            run_signing_horizon(horizon_processor, renewal, get_epoch_ms)
-                .await
-                .into(),
-        )
+        Err(run_signing_horizon(horizon_node, renewal, get_epoch_ms)
+            .await
+            .into())
     });
-    let processor_task = spawn_processor(processor.clone(), stop.token());
+    let processor_task = spawn_processor(node.clone(), stop.token());
     spawn_apis(
         &mut tasks,
         c.internal_api_port,
         c.external_api_addr,
-        processor.clone(),
+        node.clone(),
         gateway_status,
         api_security,
     );
@@ -298,23 +292,22 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
     }
     match (onion_http_proxy, onion) {
         (Some(proxy_options), Some(onion)) => {
-            let proxy_processor = processor.clone();
+            let proxy_node = node.clone();
             tasks.spawn(async move {
-                run_onion_http_proxy(proxy_options, proxy_processor, onion)
+                run_onion_http_proxy(proxy_options, proxy_node, onion)
                     .await
                     .context("Onion HTTP proxy stopped")
             });
         }
         (_, onion) => drop(onion),
     }
-    drop((relay, processor));
-    let provider = Arc::unwrap_or_clone(provider);
+    drop(relay);
     await_foreground_exit(
         stop,
         tasks,
         gateway_task,
         processor_task,
-        provider,
+        node,
         gateway_configured,
         &mut hooks,
     )
@@ -354,28 +347,21 @@ fn run_storage_configs(
     )
 }
 
-/// Open the run's stores and build its processor over them, announcing `service_offer` through
+/// Open the run's stores and build its [`Node`] over them, announcing `service_offer` through
 /// DNS relays when there is one and applying `hooks`.
-async fn build_processor<H: NativeDaemonHooks>(
-    pc: &ProcessorConfig,
+async fn build_node<H: NativeDaemonHooks>(
+    pc: &NodeConfig,
     data_storage: config::StorageConfig,
     measure_storage: config::StorageConfig,
     reassembly_limits: ReassemblyLimits,
     service_offer: Option<ServiceOffer>,
     hooks: &mut H,
-) -> anyhow::Result<Arc<Processor>> {
+) -> anyhow::Result<Arc<Node>> {
     let stores = NodeStores::open(&data_storage, &measure_storage).await?;
-    let collector =
-        EvidenceCollectorIdentity::new(pc.network_id(), pc.delegatee_key().delegator_did());
-    let measure = PeriodicMeasure::new_with_evidence_storage_and_clock(
-        stores.measure,
-        stores.evidence,
-        collector,
-        pc.clock().clone(),
-    )
-    .await?;
+    let measure =
+        PeriodicMeasure::new_with_shared_clock(stores.measure, pc.clock().clone()).await?;
 
-    let builder = ProcessorBuilder::from_config(pc)?
+    let builder = NodeBuilder::from_config(pc)?
         .storage(stores.data)
         .relay_storage(stores.relay)
         .removal_storage(stores.removals)
@@ -458,37 +444,29 @@ fn spawn_apis(
     tasks: &mut JoinSet<anyhow::Result<()>>,
     internal: u16,
     external: String,
-    processor: Arc<Processor>,
+    node: Arc<Node>,
     gateway_status: Option<GatewayStatusHandle>,
     api_security: Arc<ApiSecurity>,
 ) {
-    let internal_processor = processor.clone();
+    let internal_node = node.clone();
     let internal_security = api_security.clone();
     tasks.spawn(async move {
-        run_internal_api_with_gateway(
-            internal,
-            internal_processor,
-            gateway_status,
-            internal_security,
-        )
-        .await
-        .context("internal API stopped")
+        run_internal_api_with_gateway(internal, internal_node, gateway_status, internal_security)
+            .await
+            .context("internal API stopped")
     });
     tasks.spawn(async move {
-        run_external_api(external, processor, api_security)
+        run_external_api(external, node, api_security)
             .await
             .context("external API stopped")
     });
 }
 
-/// Run the processor's listener until `stop`; stopping before it is an error.
+/// Run the node's listener until `stop`; stopping before it is an error.
 #[doc(hidden)]
-pub fn spawn_processor(
-    processor: Arc<Processor>,
-    stop: StopToken,
-) -> OwnedTask<anyhow::Result<()>> {
+pub fn spawn_processor(node: Arc<Node>, stop: StopToken) -> OwnedTask<anyhow::Result<()>> {
     OwnedTask::spawn(async move {
-        processor.listen_with(stop.clone()).await;
+        node.listen_with(stop.clone()).await;
         if stop.should_stop() {
             Ok(())
         } else {
@@ -498,14 +476,14 @@ pub fn spawn_processor(
 }
 
 /// Wait for a signal or the first service to exit, then stop everything: the services at once,
-/// the gateway, the processor listener, `Provider::close` (`leave`, `swarm.close`, measurement
-/// flush, and store release), and finally [`NativeDaemonHooks::shutdown`].
+/// the gateway, the node listener, `Node::close_owned` (`leave`, `swarm.close`, measurement flush,
+/// and store release), and finally [`NativeDaemonHooks::shutdown`].
 async fn await_foreground_exit<H: NativeDaemonHooks>(
     stop: StopSource,
     tasks: JoinSet<anyhow::Result<()>>,
     gateway_task: OwnedTask<anyhow::Result<()>>,
     processor_task: OwnedTask<anyhow::Result<()>>,
-    provider: Provider,
+    node: Arc<Node>,
     gateway_configured: bool,
     hooks: &mut H,
 ) -> anyhow::Result<()> {
@@ -515,7 +493,7 @@ async fn await_foreground_exit<H: NativeDaemonHooks>(
         tasks,
         gateway_task,
         processor_task,
-        provider,
+        node,
         gateway_configured,
         hooks,
     )
@@ -531,7 +509,7 @@ pub async fn await_foreground_exit_with_signal<H: NativeDaemonHooks>(
     mut tasks: JoinSet<anyhow::Result<()>>,
     mut gateway_task: OwnedTask<anyhow::Result<()>>,
     mut processor_task: OwnedTask<anyhow::Result<()>>,
-    provider: Provider,
+    node: Arc<Node>,
     gateway_configured: bool,
     hooks: &mut H,
 ) -> anyhow::Result<()> {
@@ -576,10 +554,10 @@ pub async fn await_foreground_exit_with_signal<H: NativeDaemonHooks>(
     };
     drop((gateway_task, processor_task));
     let hooks_cleanup = hooks.shutdown().await;
-    let processor_close = provider
-        .close_with_drain_timeout(FOREGROUND_CLEANUP_TIMEOUT)
+    let processor_close = node
+        .close_owned_with_drain_timeout(FOREGROUND_CLEANUP_TIMEOUT)
         .await
-        .context("node provider close failed");
+        .context("node close failed");
     combine_foreground_results(
         primary,
         gateway_cleanup,

@@ -191,7 +191,6 @@ mod tests {
         let classes = [
             MessageCategory::DhtControl,
             MessageCategory::Storage,
-            MessageCategory::E2e,
             MessageCategory::Application,
         ];
         for lane in classes {
@@ -227,7 +226,6 @@ mod tests {
         let classes = [
             MessageCategory::DhtControl,
             MessageCategory::Storage,
-            MessageCategory::E2e,
             MessageCategory::Application,
         ];
         for lane in classes {

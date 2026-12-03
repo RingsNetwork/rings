@@ -7,15 +7,11 @@ use super::model::TransferClass;
 /// 80% of frame admissions under sustained mixed load.
 pub(crate) const OUTBOUND_CONTROL_BURST: usize = 4;
 /// The classes below control, in their round-robin order.
-const LOWER_CLASSES: [TransferClass; 3] = [
-    TransferClass::Storage,
-    TransferClass::E2e,
-    TransferClass::Application,
-];
+const LOWER_CLASSES: [TransferClass; 2] = [TransferClass::Storage, TransferClass::Application];
 /// Every class, control first: `[DhtControl] ++ LOWER_CLASSES`.
 pub(super) const CLASSES: [TransferClass; TransferClass::COUNT] = {
-    let [storage, e2e, application] = LOWER_CLASSES;
-    [TransferClass::DhtControl, storage, e2e, application]
+    let [storage, application] = LOWER_CLASSES;
+    [TransferClass::DhtControl, storage, application]
 };
 
 /// Transfers of one class lane that may be in flight at once (#899).

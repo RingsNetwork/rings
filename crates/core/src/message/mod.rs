@@ -5,8 +5,6 @@ pub use encoder::Decoder;
 pub use encoder::Encoded;
 pub use encoder::Encoder;
 
-pub mod e2e;
-
 mod effects;
 #[cfg(all(test, feature = "wasm", target_family = "wasm"))]
 pub(crate) use effects::browser_task_yield_guard_counts_for_test;
@@ -25,9 +23,9 @@ pub(crate) use payload::DelegationRef;
 pub(crate) use payload::LinkControl;
 pub(crate) use payload::LinkFrame;
 pub use payload::MessagePayload;
+pub(crate) use payload::PacketSlots;
 pub use payload::PayloadSender;
 pub use payload::PeerWireVersion;
-pub(crate) use payload::PerSlot;
 pub(crate) use payload::SlotEncoding;
 pub use payload::Transaction;
 pub(crate) use payload::WirePayload;
@@ -92,21 +90,6 @@ pub use crate::fair_admission::Principal;
 pub use crate::fair_admission::ShareRefusal;
 pub use crate::fair_admission::SlotFloorUse;
 pub use crate::fair_admission::SlotRoster;
-
-mod service_receipt;
-#[cfg(test)]
-pub(crate) use service_receipt::test_probe_request;
-pub use service_receipt::ProbeAcknowledgement;
-pub use service_receipt::ProbeCompletion;
-pub use service_receipt::ProbeOffer;
-pub use service_receipt::ProbeRequest;
-pub use service_receipt::ProvisionalEpoch;
-pub use service_receipt::ProvisionalServiceClaim;
-pub use service_receipt::ProvisionalServiceReceipt;
-pub use service_receipt::ServiceKind;
-pub use service_receipt::ServiceReceiptDigest;
-pub use service_receipt::ServiceReceiptError;
-pub use service_receipt::PROVISIONAL_RECEIPT_EPOCH_SECS;
 
 pub mod types;
 pub use types::*;

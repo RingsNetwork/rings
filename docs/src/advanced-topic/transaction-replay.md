@@ -47,7 +47,7 @@ sending task.
 
 The per-class streams are stored one record per stream under `rings-core:transaction-replay` (see
 [Persistence and bounds](#persistence-and-bounds)). Nodes synchronize sequences strictly under
-the active `WIRE_VERSION` (`6`), so upgrades that introduce wire-format changes are coordinated
+the active `WIRE_VERSION` (`7`), so upgrades that introduce wire-format changes are coordinated
 across an overlay.
 
 Every transaction carries a mandatory `u64` sequence. The transaction signature transcript
@@ -209,10 +209,10 @@ The benchmark admits through the production path (`admit_with_quota`), so each f
 detached task every transition runs on. Sender reservations write once per lease of 64 sequences,
 so a node's replay writes are about one per admission, and they share the same batches.
 
-Each table retains at most `TRANSACTION_REPLAY_STREAM_CAPACITY` = 4 x 4096 streams: every class
+Each table retains at most `TRANSACTION_REPLAY_STREAM_CAPACITY` = 3 x 4096 streams: every class
 stream of 4096 account-destination pairs, or more pairs that use fewer classes. Each receiver stream
 has exactly 32 hot digest slots. A full store is at most `TRANSACTION_REPLAY_STORE_MAX_RECORDS`
-(32,768) records and `TRANSACTION_REPLAY_STORE_MAX_BYTES` (28,692,288 bytes, counting the relay
+(24,576) records and `TRANSACTION_REPLAY_STORE_MAX_BYTES` (21,520,192 bytes, counting the relay
 custody once for the whole store, since it holds at most 64 deliveries). The sender table holds
 this node's own streams, and a new one fails closed at the bound. The receiver table is shared by
 edge, as the next section describes. There is no LRU eviction or sender-controlled reset. The
@@ -225,7 +225,7 @@ canonical wire byte cap (`TRANSACTION_REPLAY_STORAGE_CAPACITY`), which evicts no
 record beyond either bound fails with `StorageBudgetExhausted`, and so does an open under a lowered
 capacity. Both are sized
 never to reach their limits, so the refusal is a bound, not an expected path. A custom
-`SwarmBuilder` or `ProcessorBuilder` must supply an authoritative `ReplayStorage`. Without one,
+`SwarmBuilder` or `NodeBuilder` must supply an authoritative `ReplayStorage`. Without one,
 the node refuses every reservation and admission with `TransactionReplayStorageUnavailable`, so
 it neither sends nor accepts a transaction: an in-memory store would lose every stream's
 window at each restart, reopening replay on the receiver and re-signing used sequences on the
@@ -239,7 +239,7 @@ failures, unrestorable records and the calls refused on their streams.
 ## Receiver streams by connection slot
 
 An origin is a key pair, free to mint, so a bound per origin bounds nothing: bounding per origin
-alone would let an adversary fill the receiver table with one transaction from each of 16,384
+alone would let an adversary fill the receiver table with one transaction from each of 12,288
 fresh origins and refuse every new origin for good. The receiver table is accounted by connection
 slot ([Rings whitepaper](https://rings.rs/papers/rings/),
 Fair Admission & Load Bounds, Law 2). A node has `R = 2(160 + s + 1)` slots, `330` at the default
@@ -250,12 +250,12 @@ least of their floor) and frees it when it is retired. A new stream is charged t
 - the inbox, for mail out of this node's own relay inbox;
 - this node itself, for out-of-band connection signaling.
 
-Each slot has a floor of 32 new streams. Slots past their floors share a pool of 3328, each up to
-its fair claim `⌈3328 / n⌉`, where `n` counts the over-floor slots. The inbox has a share of 768
-and this node a share of 1024, so a flood of mail never refuses the node's own signaling. At the
-default four successors the table holds at most `330 × 32 + 3328 + 1024 + 768 = 15,680`
-streams, and 64 more per extra successor: the shares stay within the table's hard capacity of
-16,384 up to 14 successors (or 15 with clamping), and past that the hard capacity refuses first. A new stream past its introducer's share fails with
+Each slot has a floor of 24 new streams. Slots past their floors share a pool of 2,496, each up to
+its fair claim `⌈2,496 / n⌉`, where `n` counts the over-floor slots. The inbox has a share of 576
+and this node a share of 768, so a flood of mail never refuses the node's own signaling. At the
+default four successors the table holds at most `330 × 24 + 2,496 + 768 + 576 = 11,760`
+streams, and 48 more per extra successor: the shares stay within the table's hard capacity of
+12,288 up to 15 successors, and past that the hard capacity refuses first. A new stream past its introducer's share fails with
 `TransactionReplayStreamCapacityExceeded`, naming the introducer and the bound. A party with many
 origins and `k` slots can be refused only on those `k` slots.
 
@@ -375,7 +375,7 @@ This resets that stream's replay window alone, and no other stream's state chang
 Rings 1.0 uses explicit, domain-separated signing transcripts and versioned wire framing across all
 connections: the transaction signing domain is `rings-core:message-verification:transaction`,
 session delegations bind under canonical delegation signing domains (`rings-delegation-v1` /
-EIP-712 and account-specific verifiers), frames open with `"RINGS\0" ‖ u16_be(WIRE_VERSION = 6) ‖ FrameKind (0 | 1 | 2)`
+EIP-712 and account-specific verifiers), frames open with `"RINGS\0" ‖ u16_be(WIRE_VERSION = 7) ‖ FrameKind (0 | 1 | 2)`
 (rejecting unversioned legacy `RINGS-PAYLOAD` / `RINGS-LINK` headers before decoding; see
 [Wire Protocol & LZ4 Compression](wire-protocol.md) and
 [Delegation References](delegation-references.md)), and per-class replay streams persist under

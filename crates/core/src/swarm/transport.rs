@@ -33,8 +33,7 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::measure::MeasureImpl;
 use crate::measure::MeasurementEvent;
-use crate::message::ConnectNodeReport;
-use crate::message::ConnectNodeSend;
+use crate::message::ConnectNode;
 use crate::message::DhtProtocolMode;
 use crate::message::TransactionReplay;
 use crate::swarm::application::ApplicationPort;
@@ -118,6 +117,10 @@ pub(crate) use self::outbound::test_trace::dispatched_link_control_for_test;
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 pub(crate) use self::outbound::test_trace::dispatched_link_control_since;
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+pub(crate) use self::outbound::test_trace::emitted_fragments_len_for_test;
+#[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+pub(crate) use self::outbound::test_trace::emitted_fragments_since_for_test;
+#[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 pub(crate) use self::outbound::test_trace::outbound_submit_count_for_test;
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 pub(crate) use self::outbound::test_trace::referenced_slots_for_test;
@@ -125,6 +128,8 @@ pub(crate) use self::outbound::test_trace::referenced_slots_for_test;
 pub(crate) use self::outbound::test_trace::reset_outbound_submit_count_for_test;
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 pub(crate) use self::outbound::test_trace::LinkDirection;
+#[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+pub(crate) use self::outbound::test_trace::RecordedSlotDigests;
 use self::outbound::OutboundSchedulers;
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 pub(crate) use self::outbound::LINK_CONTROL_IN_FLIGHT_CAPACITY;
@@ -250,6 +255,8 @@ pub struct SwarmTransport {
     outbound_schedulers: OutboundSchedulers,
     /// The node's watcher of every detached send's first-frame admission.
     admission_watcher: payload_send::AdmissionWatcher,
+    /// Per-destination FIFO originator for synchronous `try_send_*` application sends.
+    app_originator: payload_send::AppOriginator,
     /// Per-peer recorded disconnect timestamps for measurement and eviction.
     measured_disconnects: Mutex<MeasuredDisconnectMap>,
     /// Exponential dial backoff state for failed candidate peers.
@@ -409,6 +416,7 @@ impl SwarmTransport {
             storage_repair_cooldowns: Mutex::new(StorageRepairCooldowns::default()),
             outbound_schedulers: OutboundSchedulers::new_with_clock(measure.clone(), clock.clone()),
             admission_watcher: payload_send::AdmissionWatcher::default(),
+            app_originator: payload_send::AppOriginator::default(),
             measured_disconnects: Mutex::new(BTreeMap::new()),
             candidate_dial_backoff: Mutex::new(BTreeMap::new()),
             measure,
@@ -747,14 +755,9 @@ impl SwarmTransport {
         )
     }
 
-    /// Return whether an inbound connection offer matches this DHT protocol mode.
-    pub(crate) fn accepts_connection_offer(&self, offer: &ConnectNodeSend) -> bool {
-        offer.dht_protocol_mode.matches(self.dht_protocol_mode())
-    }
-
-    /// Return whether an inbound connection answer matches this DHT protocol mode.
-    pub(crate) fn accepts_connection_answer(&self, answer: &ConnectNodeReport) -> bool {
-        answer.dht_protocol_mode.matches(self.dht_protocol_mode())
+    /// Return whether an inbound connect-signaling step matches this DHT protocol mode.
+    pub(crate) fn accepts_connection_node(&self, msg: &ConnectNode) -> bool {
+        msg.dht_protocol_mode.matches(self.dht_protocol_mode())
     }
 
     /// Chunk reassembly limits enforced by inbound callbacks.
@@ -933,6 +936,14 @@ impl SwarmConnection {
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(crate) fn dummy_generation_id(&self) -> Result<String> {
         rings_transport::connections::dummy_generation_id(&self.connection).map_err(Into::into)
+    }
+
+    /// Try to reserve one credit to send a frame on `lane` synchronously without boxing a wait
+    /// future.
+    fn try_reserve_send_credit(&self, lane: ChannelLane) -> Result<Option<LaneCreditReservation>> {
+        self.connection
+            .try_reserve_send_credit(lane)
+            .map_err(Into::into)
     }
 
     /// Wait for one credit to send a frame on `lane`: the receiver's backpressure, untimed (see

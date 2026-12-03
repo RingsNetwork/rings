@@ -32,30 +32,43 @@
 mod delegation;
 mod inbox;
 mod lookup;
+mod queue;
 mod relay;
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use delegation::DelegatedNamespaces;
 use futures::lock::Mutex as FuturesMutex;
 pub use inbox::ApplicationInbox;
 use inbox::ApplicationOutlet;
+pub use inbox::ApplicationRouteOutcome;
+pub use inbox::ApplicationRouter;
+pub use inbox::ApplicationRouterGuard;
 pub(crate) use inbox::Delivered;
+pub use inbox::DynApplicationRouter;
+pub use inbox::RouterReservationCommit;
 pub use inbox::APPLICATION_INBOX_WEIGHT;
 use lookup::ApplicationLookups;
 pub use lookup::SuccessorReport;
+pub use queue::Dequeued;
+pub use queue::FactTransition;
+pub use queue::MessagePermit;
+pub use queue::MessageReservation;
+pub use queue::QueueLimits;
+pub use queue::QueueRefusal;
+pub use queue::SharedPeerFactQueue;
+pub use queue::PEER_RUN_FACT_BOUND;
 pub(crate) use relay::RelayConsumption;
 use relay::RelayInFlight;
 pub(crate) use relay::RelayTransactionId;
 
 use crate::dht::Did;
-use crate::message::e2e::E2eHandshakeRequest;
-use crate::message::e2e::E2eHandshakeResponse;
-use crate::message::e2e::E2eStreamFrame;
-use crate::message::CustomMessage;
+use crate::message::AppMessage;
 use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::message::MessageVerificationExt;
+use crate::message::ProtocolId;
 
 /// Core's side of the boundary, held by the transport: everything core hands the application,
 /// and the one piece of application configuration core reads.
@@ -89,69 +102,64 @@ impl ApplicationPort {
     }
 }
 
-/// The body of a message core hands to the application: the message classes that carry
+/// The body of a message core hands to the application: the message class that carries
 /// application data. Every other class is core's own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplicationData {
-    /// An application message (`CustomMessage`).
-    Custom(CustomMessage),
-    /// A request to negotiate E2E encryption.
-    E2eHandshakeRequest(E2eHandshakeRequest),
-    /// An acceptance of E2E encryption.
-    E2eHandshakeResponse(E2eHandshakeResponse),
-    /// One encrypted E2E stream frame.
-    E2eStreamFrame(E2eStreamFrame),
+    /// An application-plane message ([`AppMessage`]).
+    App(AppMessage),
 }
 
 impl ApplicationData {
     /// The application data `message` carries, if it carries any.
     ///
     /// Laws (with [`From`] as the injection into [`Message`]):
-    /// - total and exhaustive over [`Message`]: `project(m) = Some(_)` exactly for the
-    ///   `Application` and `E2e` classes other than a chunk, which core reassembles first;
+    /// - total and exhaustive over [`Message`]: `project(m) = Some(_)` exactly for
+    ///   [`Message::App`];
     /// - `project(Message::from(d)) = Some(d)`.
     pub(crate) fn project(message: Message) -> Option<Self> {
         match message {
-            Message::CustomMessage(message) => Some(Self::Custom(message)),
-            Message::E2eHandshakeRequest(request) => Some(Self::E2eHandshakeRequest(request)),
-            Message::E2eHandshakeResponse(response) => Some(Self::E2eHandshakeResponse(response)),
-            Message::E2eStreamFrame(frame) => Some(Self::E2eStreamFrame(frame)),
-            Message::ConnectNodeSend(_)
-            | Message::ConnectNodeReport(_)
+            Message::App(message) => Some(Self::App(message)),
+            Message::Connect(_)
             | Message::FindSuccessorSend(_)
             | Message::FindSuccessorReport(_)
             | Message::NotifyPredecessorSend(_)
-            | Message::ProbeRequest(_)
-            | Message::ProbeOffer(_)
-            | Message::SearchEntry(_)
-            | Message::FoundEntry(_)
-            | Message::OperateEntry(_)
-            | Message::SyncEntriesWithSuccessor(_)
-            | Message::SyncEntriesWithSuccessorReport(_)
+            | Message::EntryQuery(_)
+            | Message::EntryQueryReport(_)
+            | Message::EntryMutate(_)
+            | Message::EntryMutateReport(_)
+            | Message::EntrySync(_)
+            | Message::EntrySyncReport(_)
+            | Message::RelayCustodyRoute(_)
             | Message::QueryForTopoInfoSend(_)
             | Message::QueryForTopoInfoReport(_)
-            | Message::Chunk(_)
-            | Message::ProbeAcknowledgement(_)
-            | Message::AnnounceRelayHolder(_)
-            | Message::FetchRelayInbox(_)
-            | Message::RelayInboxReport(_)
-            | Message::RelayCarrierRefused(_)
-            | Message::RelayCarrierHeld(_)
-            | Message::FindRelayHolder(_)
-            | Message::RelayHolderFound(_)
-            | Message::ReplicateRelayHold(_)
-            | Message::DeclareRelayCustody(_)
-            | Message::RelayCarrierDigests(_)
-            | Message::RelayCarriersWanted(_)
-            | Message::EntryStoreReport(_)
             | Message::Leave(_) => None,
         }
     }
 
-    /// An application message carrying `bytes`, as an application sends one.
+    /// An un-namespaced raw application message carrying `bytes` ([`ProtocolId::Raw`]).
     pub fn custom(bytes: &[u8]) -> Self {
-        Self::Custom(CustomMessage(bytes.to_vec()))
+        Self::App(AppMessage::raw(Bytes::copy_from_slice(bytes)))
+    }
+
+    /// A protocol-tagged application message carrying `proto` and `payload`.
+    pub fn app(proto: ProtocolId, payload: impl Into<Bytes>) -> Self {
+        Self::App(AppMessage::new(proto, payload))
+    }
+
+    /// Borrow the underlying [`AppMessage`].
+    pub const fn as_app(&self) -> &AppMessage {
+        match self {
+            Self::App(app) => app,
+        }
+    }
+
+    /// Consume this wrapper into its [`AppMessage`].
+    pub fn into_app(self) -> AppMessage {
+        match self {
+            Self::App(app) => app,
+        }
     }
 
     /// The bytes of data this body carries beyond its own size, part of the measure of
@@ -159,9 +167,7 @@ impl ApplicationData {
     /// not its allocation, so a message weighs the same however it was built.
     fn data_len(&self) -> usize {
         match self {
-            Self::Custom(CustomMessage(bytes)) => bytes.len(),
-            Self::E2eHandshakeRequest(_) | Self::E2eHandshakeResponse(_) => 0,
-            Self::E2eStreamFrame(frame) => frame.ciphertext.len(),
+            Self::App(app) => app.proto.extra_weight().saturating_add(app.payload.len()),
         }
     }
 }
@@ -171,12 +177,7 @@ impl ApplicationData {
 impl From<ApplicationData> for Message {
     fn from(data: ApplicationData) -> Self {
         match data {
-            ApplicationData::Custom(message) => Message::CustomMessage(message),
-            ApplicationData::E2eHandshakeRequest(request) => Message::E2eHandshakeRequest(request),
-            ApplicationData::E2eHandshakeResponse(response) => {
-                Message::E2eHandshakeResponse(response)
-            }
-            ApplicationData::E2eStreamFrame(frame) => Message::E2eStreamFrame(frame),
+            ApplicationData::App(message) => Message::App(message),
         }
     }
 }
@@ -186,8 +187,11 @@ impl From<ApplicationData> for Message {
 pub struct ApplicationMessage {
     /// The transaction the message arrived under.
     pub tx_id: uuid::Uuid,
-    /// The authenticated signer of the message.
+    /// The authenticated delegator account DID of the message.
     pub from: Did,
+    /// The verified session delegatee DID (`delegation.delegatee_did()`) that signed the
+    /// transaction on `from`'s behalf.
+    pub origin_delegatee: Did,
     /// The application data.
     pub data: ApplicationData,
 }
@@ -199,6 +203,7 @@ impl ApplicationMessage {
         ApplicationData::project(message).map(|data| Self {
             tx_id: payload.transaction.tx_id,
             from: payload.transaction.signer(),
+            origin_delegatee: payload.transaction.verification.delegation.delegatee_did(),
             data,
         })
     }
@@ -263,22 +268,22 @@ pub enum ApplicationDelivery {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::ApplicationData;
     use crate::dht::Did;
     use crate::ecc::SecretKey;
-    use crate::message::e2e::E2eHandshakeRequest;
     use crate::message::FindSuccessorReportHandler;
     use crate::message::FindSuccessorSend;
-    use crate::message::FindSuccessorThen;
     use crate::message::Message;
+    use crate::message::ProtocolId;
 
     /// The injection is a section of the projection: `project(Message::from(d)) = Some(d)`.
     #[test]
     fn test_projecting_injected_application_data_gives_it_back() {
-        let key = SecretKey::random();
         for data in [
             ApplicationData::custom(b"application"),
-            ApplicationData::E2eHandshakeRequest(E2eHandshakeRequest::new(key.pubkey())),
+            ApplicationData::app(ProtocolId::E2E, Bytes::from_static(b"e2e")),
         ] {
             assert_eq!(
                 ApplicationData::project(Message::from(data.clone())),
@@ -294,7 +299,7 @@ mod tests {
         let core = Message::FindSuccessorSend(FindSuccessorSend {
             did,
             strict: false,
-            then: FindSuccessorThen::Report(FindSuccessorReportHandler::None),
+            then: FindSuccessorReportHandler::None,
         });
         assert_eq!(ApplicationData::project(core), None);
     }

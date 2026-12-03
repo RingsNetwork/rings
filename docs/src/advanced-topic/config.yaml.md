@@ -64,12 +64,6 @@ origin_quota:
     byte_rate_per_second: 4194304
     byte_burst: 67108864
     max_records: 4096
-  e2e:
-    message_rate_per_second: 64
-    message_burst: 128
-    byte_rate_per_second: 4194304
-    byte_burst: 67108864
-    max_records: 4096
   application:
     message_rate_per_second: 64
     message_burst: 128
@@ -118,7 +112,7 @@ exclusive).
 * `dht_virtual_nodes`: virtual DHT positions this node owns for storage placement; `0` disables
   virtual positions.
 * `origin_quota`: runtime-local final-destination rate limits. Each of `dht_control`, `storage`,
-  `e2e`, and `application` sets message rate/burst, byte rate/burst, and the maximum retained
+  and `application` sets message rate/burst, byte rate/burst, and the maximum retained
   origin records for that lane. Every value must be non-zero. The key uses the verified origin
   account and final destination, not the delegation or immediate relay. Token balances are
   deliberately reset on restart; durable replay state is separate. A protocol may declare

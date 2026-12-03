@@ -30,23 +30,34 @@ jobs:
       - name: Bump version
         id: generated-tag
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        env:
+          INPUT_TAGS: ${{ github.event.inputs.tags }}
         with:
           script: |
+            const validTagPattern = /^(prerelease|v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$/;
             if (context.ref.startsWith("refs/tags/")) {
-              let tag = context.ref.replace("refs/tags/", "");
+              const tag = context.ref.replace("refs/tags/", "");
+              if (!validTagPattern.test(tag)) {
+                core.setFailed(`Invalid pushed tag format: ${tag}`);
+                return;
+              }
               core.setOutput('tag', tag);
-              console.log(`This event pushed a tag ${tag}, return directly.`)
-              return
+              console.log(`This event pushed a tag ${tag}, return directly.`);
+              return;
             }
 
-            if ("${{ github.event.inputs.tags }}") {
-              let tag = "${{ github.event.inputs.tags }}";
-              core.setOutput('tag', tag);
-              console.log(`This event triggered by workflow_dispatch with a tag ${tag}, return directly.`)
-              return
+            const inputTag = (process.env.INPUT_TAGS || "").trim();
+            if (inputTag) {
+              if (!validTagPattern.test(inputTag)) {
+                core.setFailed(`Invalid workflow_dispatch tag format: ${inputTag}`);
+                return;
+              }
+              core.setOutput('tag', inputTag);
+              console.log(`This event triggered by workflow_dispatch with a tag ${inputTag}, return directly.`);
+              return;
             }
 
-            console.log('Use default tag "prerelease".')
+            console.log('Use default tag "prerelease".');
             core.setOutput('tag', 'prerelease');
 
   # The build matrix lives in a reusable workflow so PR CI (QACI) runs the exact same steps.
@@ -75,7 +86,7 @@ jobs:
         id: git-cliff
         with:
           config: cliff.toml
-          args: "-vv --strip header ${{ needs.gen_version.outputs.version == 'prerelease' && '--unreleased' || '--latest' }}"
+          args: ${{ needs.gen_version.outputs.version == 'prerelease' && '-vv --strip header --unreleased' || '-vv --strip header --latest' }}
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       - name: Display fetched artifacts
@@ -101,3 +112,22 @@ jobs:
             rings-${{ needs.gen_version.outputs.version }}-aarch64-apple-darwin/*.sha256
             rings-${{ needs.gen_version.outputs.version }}-wasm32-unknown-unknown/*.tgz
             rings-${{ needs.gen_version.outputs.version }}-wasm32-unknown-unknown/*.sha256
+
+      - name: Notify rings-frontend on versioned release
+        if: startsWith(needs.gen_version.outputs.version, 'v')
+        continue-on-error: true
+        env:
+          FRONTEND_DISPATCH_TOKEN: ${{ secrets.FRONTEND_DISPATCH_TOKEN }}
+          RELEASE_TAG: ${{ needs.gen_version.outputs.version }}
+        run: |
+          if [ -z "$FRONTEND_DISPATCH_TOKEN" ]; then
+            echo "FRONTEND_DISPATCH_TOKEN not configured; skipping rings-frontend dispatch."
+            exit 0
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          GH_TOKEN="$FRONTEND_DISPATCH_TOKEN" gh api repos/RingsNetwork/rings-frontend/dispatches \
+            -f event_type=rings_released \
+            -f "client_payload[tag]=$RELEASE_TAG"

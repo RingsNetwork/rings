@@ -28,7 +28,6 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::message;
 use crate::message::FindSuccessorReportHandler;
-use crate::message::FindSuccessorThen;
 use crate::message::Message;
 #[cfg(feature = "dummy")]
 use crate::message::MessageHandler;
@@ -394,19 +393,19 @@ async fn test_handle_connect_node() -> Result<()> {
     deliver_to_quiescence(&[&node1, &node2, &node3]).await?;
     assert!(p1()?, "P1 is stable once the controlled run is quiescent");
 
-    let is_send = |message: &Message| matches!(message, Message::ConnectNodeSend(_));
-    let is_report = |message: &Message| matches!(message, Message::ConnectNodeReport(_));
+    let is_send = |message: &Message| matches!(message, Message::Connect(msg) if msg.step.is_initiator_step());
+    let is_report = |message: &Message| matches!(message, Message::Connect(msg) if msg.step.is_responder_step());
     assert!(
         received_hops(&node3, node1.did(), is_send)
             .await
             .contains(&node2.did()),
-        "n3 received n1's ConnectNodeSend relayed by n2"
+        "n3 received n1's Connect offer relayed by n2"
     );
     assert!(
         received_hops(&node1, node3.did(), is_report)
             .await
             .contains(&node2.did()),
-        "n1 received n3's ConnectNodeReport relayed by n2"
+        "n1 received n3's Connect answer relayed by n2"
     );
     Ok(())
 }
@@ -471,9 +470,9 @@ async fn test_handle_find_successor_increase() -> Result<()> {
         .send_core_message_for_test(
             Message::FindSuccessorSend(message::FindSuccessorSend {
                 did: node2.did(),
-                then: FindSuccessorThen::Report(FindSuccessorReportHandler::Connect {
+                then: FindSuccessorReportHandler::Connect {
                     request_id: connect_token,
-                }),
+                },
                 strict: true,
             }),
             node1.did(),
@@ -524,9 +523,9 @@ async fn test_handle_find_successor_decrease() -> Result<()> {
         .send_core_message_for_test(
             Message::FindSuccessorSend(message::FindSuccessorSend {
                 did: node2.did(),
-                then: FindSuccessorThen::Report(FindSuccessorReportHandler::Connect {
+                then: FindSuccessorReportHandler::Connect {
                     request_id: connect_token,
-                }),
+                },
                 strict: true,
             }),
             node1.did(),
@@ -588,14 +587,20 @@ async fn test_handle_storage() -> Result<()> {
     let message = String::from("this is a test string");
     // the entry_key is hash of string
     let entry: Entry = (message.clone(), message.clone()).try_into().unwrap();
+    let now_ms = node1.swarm.transport.now_ms();
+    let op = node1
+        .dht()
+        .stamp_operation(EntryOperation::Overwrite(entry.clone()), now_ms, None)
+        .await?
+        .with_author_proofs(node1.did(), node1.swarm.transport.message_signer(), now_ms)?;
     node1
         .swarm
         .send_core_message_for_test(
-            Message::OperateEntry(PlacedEntryOperation {
+            Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
                 placement: entry.did,
-                op: EntryOperation::Overwrite(entry.clone()),
+                op,
                 report: false,
-            }),
+            })),
             node2.did(),
         )
         .await
@@ -616,7 +621,17 @@ async fn test_an_owner_reports_a_reported_operation_once_and_an_unreported_one_n
     let (node1, node2) = connected_storage_pair().await?;
     let unreported: Entry = ("unreported".to_string(), "a".to_string()).try_into()?;
     let reported: Entry = ("reported".to_string(), "b".to_string()).try_into()?;
-    let reported_op = EntryOperation::Overwrite(reported.clone());
+    let now_ms = node1.swarm.transport.now_ms();
+    let unreported_op = node1
+        .dht()
+        .stamp_operation(EntryOperation::Overwrite(unreported.clone()), now_ms, None)
+        .await?
+        .with_author_proofs(node1.did(), node1.swarm.transport.message_signer(), now_ms)?;
+    let reported_op = node1
+        .dht()
+        .stamp_operation(EntryOperation::Overwrite(reported.clone()), now_ms, None)
+        .await?
+        .with_author_proofs(node1.did(), node1.swarm.transport.message_signer(), now_ms)?;
     let digest = OperationDigest::of(&reported_op)?;
     let receipt = node1.swarm.transport.store_reports.expect(
         digest,
@@ -625,21 +640,17 @@ async fn test_an_owner_reports_a_reported_operation_once_and_an_unreported_one_n
     );
 
     for (placement, op, report) in [
-        (
-            unreported.did,
-            EntryOperation::Overwrite(unreported.clone()),
-            false,
-        ),
+        (unreported.did, unreported_op, false),
         (reported.did, reported_op, true),
     ] {
         node1
             .swarm
             .send_core_message_for_test(
-                Message::OperateEntry(PlacedEntryOperation {
+                Message::EntryMutate(crate::message::EntryMutate::Placed(PlacedEntryOperation {
                     placement,
                     op,
                     report,
-                }),
+                })),
                 node2.did(),
             )
             .await?;
@@ -651,8 +662,13 @@ async fn test_an_owner_reports_a_reported_operation_once_and_an_unreported_one_n
     assert_eq!(stored, Ok(()));
     let mut reports = Vec::new();
     while let Some(payload) = node1.try_listen_once().await {
-        if let Ok(Message::EntryStoreReport(report)) = payload.transaction.data::<Message>() {
-            reports.push(report);
+        if let Ok(Message::EntryMutateReport(crate::message::EntryMutateReport::Affine {
+            operation,
+            placement,
+            outcome,
+        })) = payload.transaction.data::<Message>()
+        {
+            reports.push((operation, placement, outcome));
         }
     }
     assert_eq!(
@@ -660,8 +676,8 @@ async fn test_an_owner_reports_a_reported_operation_once_and_an_unreported_one_n
         1,
         "one report, for the reported operation only"
     );
-    assert!(reports.iter().all(|report| report.operation == digest
-        && report.placement == reported.did
-        && report.outcome == StoreOutcome::Stored));
+    assert!(reports.iter().all(|(operation, placement, outcome)| {
+        *operation == digest && *placement == reported.did && *outcome == StoreOutcome::Stored
+    }));
     Ok(())
 }

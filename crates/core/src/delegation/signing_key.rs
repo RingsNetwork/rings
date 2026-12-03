@@ -117,14 +117,15 @@ impl DelegateeKey {
         ts_ms: u128,
         ttl_ms: u64,
     ) -> Result<Self> {
+        let ts_u64 = u64::try_from(ts_ms).unwrap_or(u64::MAX);
         let delegatee_did = Did::from(delegatee_key.address());
         let delegator = super::Account::Secp256k1(account_key.address().into());
-        let proof = super::model::pack_delegation(&delegator, delegatee_did, ts_ms, ttl_ms);
+        let proof = super::model::pack_delegation(&delegator, delegatee_did, ts_u64, ttl_ms);
         let delegation = Delegation {
             delegatee_did,
             delegator,
             ttl_ms,
-            ts_ms,
+            ts_ms: ts_u64,
             delegator_signature: account_key.sign(&proof)?.to_vec(),
         };
         delegation.verify_delegator_authorization_at(ts_ms)?;

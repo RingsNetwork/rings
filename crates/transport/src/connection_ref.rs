@@ -131,6 +131,13 @@ where C: ConnectionInterface<Error = Error> + MaybeSendSync + ?Sized + 'static
             .await
     }
 
+    fn try_reserve_send_credit(
+        &self,
+        lane: ChannelLane,
+    ) -> Result<Option<crate::core::transport::LaneCreditReservation>> {
+        self.upgrade()?.try_reserve_send_credit(lane)
+    }
+
     /// The wait is taken from the connection and the connection let go at once: a long wait
     /// keeps the connection alive no longer than this call.
     fn reserve_send_credit(&self, lane: ChannelLane) -> SendCreditWait<Error> {

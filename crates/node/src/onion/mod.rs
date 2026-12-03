@@ -497,12 +497,12 @@ pub struct OnionExitDescriptorBody {
     /// Signed exit policy.
     pub policy: OnionExitPolicy,
     /// Process start timestamp in milliseconds since Unix epoch.
-    pub started_at_ms: u128,
+    pub started_at_ms: u64,
     /// Freshness window `T` in milliseconds: a reader holds the descriptor live only while it
     /// heard it within `T` (see the lease law of `descriptor`).
     pub fresh_for_ms: u64,
     /// Lease end `ℓ` in milliseconds since Unix epoch.
-    pub expires_at_ms: u128,
+    pub expires_at_ms: u64,
     /// Node software version.
     pub version: String,
 }
@@ -593,11 +593,11 @@ struct OnionExitDescriptorBodyRef<'a> {
     /// Signed exit policy.
     policy: &'a OnionExitPolicy,
     /// Process start timestamp in milliseconds since Unix epoch.
-    started_at_ms: u128,
+    started_at_ms: u64,
     /// Freshness window `T` in milliseconds.
     fresh_for_ms: u64,
     /// Lease end `ℓ` in milliseconds since Unix epoch.
-    expires_at_ms: u128,
+    expires_at_ms: u64,
     /// Node software version.
     version: &'a str,
 }
@@ -629,7 +629,7 @@ pub struct OnionExitDescriptor {
     /// Signed exit policy.
     pub policy: OnionExitPolicy,
     /// Process start timestamp in milliseconds since Unix epoch.
-    pub started_at_ms: u128,
+    pub started_at_ms: u64,
     /// When the reader last heard this descriptor, in milliseconds since Unix epoch: the dot of
     /// its element in the fetched registry carrier. Not signed and not encoded (see the lease
     /// law of `descriptor`); `0` until heard.
@@ -638,7 +638,7 @@ pub struct OnionExitDescriptor {
     /// Freshness window `T` in milliseconds.
     pub fresh_for_ms: u64,
     /// Lease end `ℓ` in milliseconds since Unix epoch.
-    pub expires_at_ms: u128,
+    pub expires_at_ms: u64,
     /// Node software version.
     pub version: String,
     /// Signature covering every descriptor field above except `heartbeat_at_ms`.
@@ -773,7 +773,7 @@ impl SignedDescriptor for OnionExitDescriptor {
         self.heartbeat_at_ms
     }
 
-    fn descriptor_expires_at_ms(&self) -> u128 {
+    fn descriptor_expires_at_ms(&self) -> u64 {
         self.expires_at_ms
     }
 
@@ -823,7 +823,7 @@ pub(crate) struct OnionExitRegistration {
     /// Injected clock used for descriptor timestamps.
     clock: SharedClock,
     /// Process start timestamp in milliseconds since Unix epoch.
-    started_at_ms: u128,
+    started_at_ms: u64,
     /// Offered exit services and their shared exit policy.
     offer: OnionExitOffer,
     /// Underlying DHT heartbeat publisher for exit descriptors.
@@ -858,7 +858,7 @@ impl OnionExitRegistration {
         process_epoch: OnionProcessEpochCell,
         clock: SharedClock,
     ) -> Self {
-        let started_at_ms = clock.now_ms();
+        let started_at_ms = u64::try_from(clock.now_ms()).unwrap_or(u64::MAX);
         Self {
             heartbeat_interval,
             node_type,

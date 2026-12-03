@@ -1,4 +1,3 @@
-use std::borrow::Borrow;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,9 +23,8 @@ use super::AdmittedConnection;
 use super::PendingConnectionAttempt;
 use super::TransportReadiness;
 use super::TRANSPORT_TIMEOUT_PROFILE;
+#[cfg(test)]
 use crate::chunk::Chunk;
-use crate::delegation::DelegateeKey;
-use crate::dht::delivery::NextHop;
 use crate::dht::Did;
 use crate::dht::PeerRing;
 use crate::dht::StorageSyncDestination;
@@ -36,12 +34,7 @@ use crate::lifecycle::StopToken;
 use crate::measure::Authentication;
 use crate::measure::MeasureImpl;
 use crate::measure::MeasurementEvent;
-use crate::message::HopBudget;
 use crate::message::Message;
-use crate::message::MessagePayload;
-use crate::message::MessageRelay;
-use crate::message::MessageSigner;
-use crate::message::Transaction;
 use crate::utils::sleep;
 use crate::utils::Instant;
 
@@ -437,46 +430,48 @@ fn build_transport_send_permit(
     stop: &TransferStop,
     detached_admission: Option<&DetachedAdmission>,
 ) -> SendPermit {
-    let admission = admitted.clone();
-    let route = permit.clone();
-    let transfer_stop = stop.clone();
-    let send_permit = SendPermit::new(move || {
-        admission
-            .with_current_connection(|connection| {
-                route.admits(|| {
-                    !transfer_stop.should_stop() && connection.readiness().can_make_progress()
+    struct FrameSendContext {
+        admission: AdmittedConnection,
+        route: ChunkSendPermit,
+        stop: TransferStop,
+    }
+    impl FrameSendContext {
+        fn admits_with(&self, f: impl FnOnce() -> bool) -> bool {
+            self.admission
+                .with_current_connection(|connection| {
+                    self.route.admits(|| {
+                        if self.stop.should_stop() || !connection.readiness().can_make_progress() {
+                            return false;
+                        }
+                        f()
+                    })
                 })
-            })
-            .ok()
-            .flatten()
-            .unwrap_or(false)
+                .ok()
+                .flatten()
+                .unwrap_or(false)
+        }
+    }
+
+    let ctx = Arc::new(FrameSendContext {
+        admission: admitted.clone(),
+        route: permit.clone(),
+        stop: stop.clone(),
     });
-    let final_admission = admitted.clone();
-    let final_route = permit.clone();
-    let final_stop = stop.clone();
+    let guard_ctx = Arc::clone(&ctx);
     let final_detached_admission = detached_admission.cloned();
-    send_permit.with_irrevocable_guard(move |claim| {
+    SendPermit::new(move || ctx.admits_with(|| true)).with_irrevocable_guard(move |claim| {
         let mut claimed = false;
         let mut newly_detached = false;
-        let _permitted = final_admission
-            .with_current_connection(|connection| {
-                final_route.admits(|| {
-                    if final_stop.should_stop() || !connection.readiness().can_make_progress() {
-                        return false;
-                    }
-                    if let Some(admission) = &final_detached_admission {
-                        let Some(detached_claim) = admission.try_mark_irrevocable() else {
-                            return false;
-                        };
-                        newly_detached = detached_claim == DetachedAdmissionClaim::New;
-                    }
-                    claimed = claim.try_claim();
-                    claimed
-                })
-            })
-            .ok()
-            .flatten()
-            .unwrap_or(false);
+        let _permitted = guard_ctx.admits_with(|| {
+            if let Some(admission) = &final_detached_admission {
+                let Some(detached_claim) = admission.try_mark_irrevocable() else {
+                    return false;
+                };
+                newly_detached = detached_claim == DetachedAdmissionClaim::New;
+            }
+            claimed = claim.try_claim();
+            claimed
+        });
         if !claimed && newly_detached {
             if let Some(admission) = &final_detached_admission {
                 admission.rollback_irrevocable_send();
@@ -542,33 +537,6 @@ pub(super) async fn record_measurement(
             tracing::error!(peer = %did, ?authentication, ?event, %error, "failed to apply peer measurement");
         }
     }
-}
-
-/// Frame one chunk into the payload a data-channel send carries: wrap it in a `MessagePayload`
-/// addressed to `did`. The outbound worker encodes it for the link. Pure (the only failure is
-/// signing).
-///
-/// A chunk crosses exactly the edge it is sent on and is reassembled by `did`, so its carrier
-/// holds no forwards.
-pub(super) fn frame_chunk(
-    signer: MessageSigner<impl Borrow<DelegateeKey>>,
-    did: Did,
-    chunk: Chunk,
-    sequence: u64,
-) -> Result<MessagePayload> {
-    let transaction = Transaction::new(
-        did,
-        crate::utils::new_uuid(),
-        sequence,
-        None,
-        Message::Chunk(chunk),
-        signer.by_ref(),
-    )?;
-    let relay = MessageRelay::new(NextHop::toward(did), did, HopBudget::EXHAUSTED);
-    let payload = MessagePayload::new(transaction, signer.by_ref(), relay)?;
-    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-    crate::simulation::record_outbound_submission(payload.transaction.tx_id);
-    Ok(payload)
 }
 
 /// Check stop token, admission liveness, transport readiness, and route permit for cancellation.
@@ -791,18 +759,13 @@ mod tests {
         assert!(closed.load(std::sync::atomic::Ordering::Acquire));
     }
 
-    /// Witness of the chunk reserves of `consts`, with equality: the widest frame
-    /// [`frame_chunk`] can emit, with every field it leaves free at its widest (the signer's
-    /// delegation in both slots, [`Delegation::widest_for_test`]; the sequence, timestamps and
-    /// lifetimes at their types' maxima; the chunk header at the most chunks one message is cut
-    /// into; `MAX_CHANNEL_MESSAGE_SIZE` data bytes), encodes to exactly its chunk data plus
-    /// [`MAX_CHUNK_ENVELOPE_OVERHEAD`], and the transport wrapper adds exactly
-    /// [`TRANSPORT_CUSTOM_OVERHEAD`]. The fields `frame_chunk` fixes (no `reply_via`, the
-    /// relay aim toward the receiver, an exhausted hop budget) are taken as it fixes them.
+    /// Witness of the chunk reserves of `consts`, with equality: the widest [`Chunk`] fragment
+    /// frame [`Chunk::to_wire`] can emit (timestamps and lifetimes at `u64::MAX`, the chunk
+    /// header at the most chunks one message is cut into, `MAX_CHANNEL_MESSAGE_SIZE` data bytes)
+    /// encodes to exactly its chunk data plus [`MAX_CHUNK_ENVELOPE_OVERHEAD`], and passes through
+    /// `custom_frame_wire` with zero outer wrapper bytes.
     ///
-    /// [`Delegation::widest_for_test`]: crate::delegation::Delegation::widest_for_test
     /// [`MAX_CHUNK_ENVELOPE_OVERHEAD`]: crate::consts::MAX_CHUNK_ENVELOPE_OVERHEAD
-    /// [`TRANSPORT_CUSTOM_OVERHEAD`]: crate::consts::TRANSPORT_CUSTOM_OVERHEAD
     #[test]
     fn test_chunk_envelope_reserves_are_the_widest_framed_chunk() -> Result<()> {
         use rings_transport::core::transport::custom_frame_wire;
@@ -811,50 +774,27 @@ mod tests {
         use crate::chunk::ChunkMeta;
         use crate::consts::MAX_CHUNK_ENVELOPE_OVERHEAD;
         use crate::consts::MIN_CHUNK_DATA;
-        use crate::consts::TRANSPORT_CUSTOM_OVERHEAD;
         use crate::consts::TRANSPORT_MAX_SIZE;
-        use crate::delegation::Delegation;
 
-        let key = Delegation::widest_key_for_test();
-        let most_chunks = TRANSPORT_MAX_SIZE.div_ceil(MIN_CHUNK_DATA);
+        let most_chunks =
+            u32::try_from(TRANSPORT_MAX_SIZE.div_ceil(MIN_CHUNK_DATA)).unwrap_or(u32::MAX);
         let chunk = Chunk {
             chunk: [most_chunks, most_chunks],
             data: bytes::Bytes::from(vec![u8::MAX; MAX_CHANNEL_MESSAGE_SIZE]),
             meta: ChunkMeta {
                 id: uuid::Uuid::from_u128(u128::MAX),
-                ts_ms: u128::MAX,
+                ts_ms: u64::MAX,
                 ttl_ms: u64::MAX,
             },
         };
-        let mut payload = frame_chunk(
-            MessageSigner::new(&key, u32::MAX),
-            Did::from(u32::MAX),
-            chunk,
-            u64::MAX,
-        )?;
-        assert_eq!(
-            payload.transaction.verification.ts_ms,
-            payload.verification.ts_ms
-        );
-        assert_eq!(
-            payload.transaction.verification.ttl_ms,
-            payload.verification.ttl_ms
-        );
-        for verification in [
-            &mut payload.transaction.verification,
-            &mut payload.verification,
-        ] {
-            verification.ttl_ms = u64::MAX;
-            verification.ts_ms = u128::MAX;
-        }
-
-        let frame = payload.to_wire()?;
-        let wire = custom_frame_wire(frame.clone()).map_err(Error::CodecSerialize)?;
+        let frame = chunk.to_wire()?;
+        let wire = custom_frame_wire(frame.clone())
+            .map_err(|err| Error::InvalidMessage(err.to_string()))?;
         assert_eq!(
             frame.len(),
             MAX_CHANNEL_MESSAGE_SIZE + MAX_CHUNK_ENVELOPE_OVERHEAD
         );
-        assert_eq!(wire.len(), frame.len() + TRANSPORT_CUSTOM_OVERHEAD);
+        assert_eq!(wire.len(), frame.len());
         Ok(())
     }
 

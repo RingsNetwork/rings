@@ -18,9 +18,10 @@ use super::link_send::FrameSink;
 use crate::connection_ref::ConnectionRef;
 use crate::core::credit::CreditIndex;
 use crate::core::credit::LaneSignal;
+use crate::core::frame::encode_credit_frame;
 use crate::core::pool::ChannelLane;
+use crate::core::transport::OutboundWireFrame;
 use crate::core::transport::SendPermit;
-use crate::core::transport::TransportMessage;
 use crate::delivery::DeliveryFuture;
 use crate::error::Error;
 use crate::error::Result;
@@ -37,13 +38,14 @@ where
 {
     let connection = connection.upgrade()?;
     connection.wait_for_channel_open().await?;
+    let wire = encode_credit_frame(&signal)?;
     connection
-        .send_frame(TransportMessage::Signal(signal), lane, SendPermit::always())
+        .send_frame(OutboundWireFrame::Signal(wire), lane, SendPermit::always())
         .await
 }
 
-/// Run the pump of the lane of `index`: send every signal `link` queues on the lane as a
-/// [`TransportMessage::Signal`] frame, until the connection is gone.
+/// Run the pump of the lane of `index`: send every signal `link` queues on the lane as an
+/// [`OutboundWireFrame::Signal`] frame, until the connection is gone.
 ///
 /// A credit is cumulative, so losing one can leave the peer's sender waiting for good, and a
 /// lost shrink or return leaves the lane's pooled share unreturned: a signal whose send fails is

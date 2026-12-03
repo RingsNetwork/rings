@@ -1,32 +1,7 @@
 //! Utilities for configuration and build.
 
-use serde::Deserialize;
-use serde::Deserializer;
-use serde::Serialize;
-use serde::Serializer;
-
 #[cfg(feature = "node")]
 use crate::error::Error;
-
-#[allow(dead_code)]
-/// Serialize a value through Serde without an intermediate wrapper.
-pub fn serialize_forward<T, S>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
-where
-    T: Serialize,
-    S: Serializer,
-{
-    value.serialize(serializer)
-}
-
-#[allow(dead_code)]
-/// Deserialize a value through Serde without an intermediate wrapper.
-pub fn deserialize_forward<'de, T, D>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    T::deserialize(deserializer)
-}
 
 /// build_version of program
 pub fn build_version() -> String {

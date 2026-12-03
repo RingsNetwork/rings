@@ -15,19 +15,13 @@ cargo test -p rings-relay-example
 
 `rings-mailbox-example` is the DNS relay's mailbox, `me@<did>.<zone>`: SMTP in, IMAP out,
 tested behind the relay's DNS and ingress; it also receives at `<did>@<domain>` through mail
-gateways, and holds the mail gateway, tested over a stand-in DHT. `rings-native-example` includes the example extension protocol and a direct
-ElGamal E2E stream round trip. `rings-relay-example` includes deterministic
+gateways, and holds the mail gateway, tested over a stand-in DHT. `rings-native-example` includes the example extension protocol and a session-keyed
+ECIES E2E stream round trip. `rings-relay-example` includes deterministic
 local TCP/UDP echo tests in addition to overlay relay tests.
 
-Run the browser frontend example (`examples/frontend`, which serves the landing page,
-engineering articles under `article/`, browser node console, Onion WebView, and Chrome MV3
-extension package from its own Cargo workspace):
-
-```bash
-cd examples/frontend && cargo check --target wasm32-unknown-unknown
-cd examples/frontend && cargo test --release --target wasm32-unknown-unknown
-cd examples/frontend && trunk serve --release true
-```
+The browser node console, landing & article site (`rings.rs`), Onion WebView, and Chrome MV3
+extension live in the standalone
+[`RingsNetwork/rings-frontend`](https://github.com/RingsNetwork/rings-frontend) repository.
 
 Run the standalone dweb wasm/Yew demo from its own workspace:
 

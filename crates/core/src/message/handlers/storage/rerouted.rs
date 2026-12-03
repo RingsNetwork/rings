@@ -26,9 +26,10 @@ use crate::dht::OperateRoute;
 use crate::dht::PeerRing;
 use crate::dht::PlacementLookup;
 use crate::error::Result;
+use crate::message::types::EntryMutate;
+use crate::message::types::EntryQuery;
 use crate::message::types::Message;
 use crate::message::types::OperationDigest;
-use crate::message::types::SearchEntry;
 use crate::message::types::StoreOutcome;
 use crate::message::Principal;
 use crate::swarm::transport::Placement;
@@ -44,13 +45,13 @@ pub(super) struct LookupPlacement {
 }
 
 impl LookupPlacement {
-    /// The `SearchEntry` that interrogates `query` for this lookup round.
+    /// The `EntryQuery::Affine` message that interrogates `query` for this lookup round.
     pub(super) fn message(&self, query: EntryLookupKey) -> Box<Message> {
-        Box::new(Message::SearchEntry(SearchEntry {
-            resource: query.resource,
-            placement: query.placement,
-            redundancy: self.redundancy,
-        }))
+        Box::new(Message::EntryQuery(EntryQuery::affine(
+            query.resource,
+            query.placement,
+            self.redundancy,
+        )))
     }
 }
 
@@ -103,9 +104,9 @@ impl Placement for LookupPlacement {
 pub(super) struct OperatePlacement(pub(super) PlacedEntryOperation);
 
 impl OperatePlacement {
-    /// The `OperateEntry` that carries this placement's operation.
+    /// The `EntryMutate::Placed` message that carries this placement's operation.
     pub(super) fn message(&self) -> Box<Message> {
-        Box::new(Message::OperateEntry(self.0.clone()))
+        Box::new(Message::EntryMutate(EntryMutate::Placed(self.0.clone())))
     }
 }
 

@@ -20,11 +20,11 @@ use crate::dht::ReplicationStep;
 use crate::error::Result;
 use crate::message::effects::CoreEffect;
 use crate::message::effects::CoreEffectInterpreter;
-use crate::message::FindRelayHolder;
+use crate::message::EntryMutate;
 use crate::message::Message;
+use crate::message::OperationDigest;
 use crate::message::PayloadSender;
-use crate::message::RelayHoldDigest;
-use crate::message::ReplicateRelayHold;
+use crate::message::RelayCustodyRoute;
 use crate::swarm::transport::SwarmTransport;
 
 /// Run one replication step for `hold`, which this node took from `upstream` as the holder or a
@@ -36,7 +36,7 @@ pub(crate) async fn replicate_taken_hold(
     hold: &EntryOperation,
     upstream: Did,
 ) -> Result<bool> {
-    let digest = RelayHoldDigest::of(hold)?;
+    let digest = OperationDigest::of(hold)?;
     match transport
         .dht
         .replicate_relay_hold(digest, hold.clone(), upstream)?
@@ -101,11 +101,11 @@ pub(crate) async fn resume_relay_replications(transport: &Arc<SwarmTransport>) -
 /// fails is retried by the writer's resend or by chain repair.
 pub(crate) async fn forward(
     transport: &Arc<SwarmTransport>,
-    digest: RelayHoldDigest,
+    digest: OperationDigest,
     hold: Option<EntryOperation>,
     member: Did,
 ) {
-    let message = Message::ReplicateRelayHold(ReplicateRelayHold { digest, hold });
+    let message = Message::EntryMutate(EntryMutate::RelayReplica { digest, hold });
     if let Err(error) = transport
         .protocol_egress()
         .send_message(message, member)
@@ -121,8 +121,8 @@ pub(crate) async fn forward(
 }
 
 /// Ask the owner of `key` for its holder, the first holder past this node's successor list
-/// (`FindRelayHolder`, routed toward the owner as a lookup is), best effort: an unanswered query
-/// is asked again on the next pass.
+/// (`RelayCustodyRoute::FindHolder`, routed toward the owner as a lookup is), best effort: an
+/// unanswered query is asked again on the next pass.
 pub(crate) async fn ask_owner(
     transport: &Arc<SwarmTransport>,
     key: Did,
@@ -132,7 +132,7 @@ pub(crate) async fn ask_owner(
         return Ok(());
     };
     let excluded = transport.dht.relay_excluded_holders()?;
-    let query = Message::FindRelayHolder(FindRelayHolder {
+    let query = Message::RelayCustodyRoute(RelayCustodyRoute::FindHolder {
         key,
         request_id,
         excluded,

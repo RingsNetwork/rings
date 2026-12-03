@@ -63,7 +63,12 @@ char *rings_node_request(const struct ProviderHandle *provider,
   } else if (strcmp(method, "takeE2eEvents") == 0) {
     length = snprintf(
         response, sizeof(response),
-        "{\"events\":[{\"kind\":\"streamFrame\",\"stream_id\":\"fixture-stream\",\"is_final\":true}]}");
+        "{\"events\":["
+        "{\"kind\":\"handshakeRequest\",\"stream_id\":null,\"plaintext\":null},"
+        "{\"kind\":\"streamFrame\",\"stream_id\":\"fixture-stream\","
+        "\"recipient_public_key\":\"fixture-public-key\","
+        "\"plaintext\":\"Zml4dHVyZS1ib2R5\",\"is_final\":true}"
+        "]}");
   } else if (strcmp(method, "signerByte") == 0) {
     char signature[96];
     size_t written = provider->signer("rings ffi fixture", signature, sizeof(signature));

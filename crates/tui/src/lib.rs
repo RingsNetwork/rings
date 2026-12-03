@@ -463,7 +463,7 @@ mod tests {
             Ok(NodeSnapshot {
                 did: Some("0x1111222233334444555566667777888899990000".to_string()),
                 wire_version: Some(1),
-                version: Some("1.0.0-pre.13".to_string()),
+                version: Some("1.0.0-pre.14".to_string()),
                 swarm: Some(SwarmInfo {
                     peers: vec![PeerInfo {
                         did: "0xaaaa000000000000000000000000000000000001".to_string(),
@@ -521,7 +521,7 @@ mod tests {
                         observed_at_ms: 1_700_000_059_500,
                         action: "sent".to_string(),
                         category: "application".to_string(),
-                        message_class: "CustomMessage".to_string(),
+                        message_class: "App".to_string(),
                         outcome: "succeeded".to_string(),
                     }],
                     session_key: SessionKeySnapshotDto {

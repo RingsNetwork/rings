@@ -12,9 +12,9 @@ use crate::url::GatewayPrefix;
 pub const BOOTSTRAP_MARKER: &str = "__ringsWebviewGateway";
 
 /// Bundled browser runtime shim injected into controlled pages.
-const BROWSER_RUNTIME: &str = include_str!("../browser_runtime.mjs");
+pub const BROWSER_RUNTIME: &str = include_str!("../browser_runtime.mjs");
 /// Bundled URL and attribute transform helpers shared with the browser runtime.
-const BROWSER_TRANSFORMS: &str = include_str!("../browser_runtime_transforms.mjs");
+pub const BROWSER_TRANSFORMS: &str = include_str!("../browser_runtime_transforms.mjs");
 
 /// Typed configuration consumed by the browser runtime asset.
 #[derive(Serialize)]

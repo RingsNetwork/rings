@@ -16,7 +16,7 @@
 //! exhaustive by construction:
 //!
 //! - The formats are traced by serde reflection from the frames' roots (the payload frame, the
-//!   link-control frame, the message and the probe completion its transaction data carries):
+//!   link-control frame, the fragment frame, and the message):
 //!   every type they reach, every variant of every enum, every field, as `rings_codec` encodes
 //!   it, an enum by its variant's index. So inserting a variant, or changing a field of a
 //!   variant no sample takes, moves the `format/registry` golden.
@@ -65,7 +65,8 @@ use crate::ecc::PublicKey;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::ConnectNodeSend;
+use crate::message::ConnectNode;
+use crate::message::ContinuationStep;
 use crate::message::DhtProtocolMode;
 use crate::message::DomainTag;
 use crate::message::Encoder;
@@ -73,7 +74,6 @@ use crate::message::HopBudget;
 use crate::message::Message;
 use crate::message::MessageRelay;
 use crate::message::MessageSigner;
-use crate::message::ProbeCompletion;
 use crate::message::SignalingPath;
 use crate::message::SigningDomain;
 use crate::simulation::ProtectionProfile;
@@ -85,8 +85,8 @@ use crate::simulation::SimulationRuntimeGuard;
 /// the rule of `frame` (once per release, relative to the last released version), then set
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
-    6,
-    "ce45b0445bde2a09ade517c2e07026ccb6127be038a5662bea3eea3494f299a3",
+    7,
+    "31b24ef2a193048fdf62fad85e152c03b8deff6b98daf24ea78064fd67de9b41",
 );
 
 /// The overlay every golden is signed in.
@@ -100,7 +100,7 @@ const GOLDEN_SEQUENCE: u64 = 1;
 /// The data every transcript golden signs.
 const TRANSCRIPT_DATA: &[u8] = b"rings wire golden";
 /// The lease left in the `Known` link-control golden.
-const GOLDEN_LEASE_MS: u128 = 60_000;
+const GOLDEN_LEASE_MS: u64 = 60_000;
 /// The prefix of the labels only tests sign under, which no peer ever sees.
 const TEST_LABEL_PREFIX: &str = "rings-core:test:";
 
@@ -152,23 +152,21 @@ fn message_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
 
 /// A connect offer with no signaling.
 fn connect_offer() -> Message {
-    Message::ConnectNodeSend(ConnectNodeSend {
-        step_index: 0,
-        final_step: false,
-        session_id: None,
-        handshake: bytes::Bytes::from_static(b"v=0"),
-        dht_protocol_mode: DhtProtocolMode::new(1, 1, 1),
-        relay_custody: crate::dht::RelayCustody::Holds,
-    })
+    Message::Connect(ConnectNode::initial_offer(
+        bytes::Bytes::from_static(b"v=0"),
+        DhtProtocolMode::new(1, 1, 1),
+        crate::dht::RelayCustody::Holds,
+    ))
 }
 
-/// The signaling path, recorded outbound through two hops and retraced on the reply.
+/// The signaling path, recorded outbound through two hops and retraced on the reply, plus a
+/// multi-hop forwarded packet (`PacketRoute::Forwarded`) signed by a distinct relay session.
 fn signaling_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
     let crossed = SignalingPath::outbound()
         .forwarded(key(0x31)?.address().into())?
         .forwarded(key(0x32)?.address().into())?;
     let reply = SignalingPath::Return(crossed.reply());
-    [("signaling/outbound", crossed), ("signaling/return", reply)]
+    let mut vectors = [("signaling/outbound", crossed), ("signaling/return", reply)]
         .into_iter()
         .map(|(name, path)| {
             let framed = payload(session, connect_offer(), |relay| {
@@ -176,7 +174,29 @@ fn signaling_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
             })?;
             Ok((name.to_owned(), framed.to_wire()?.to_vec()))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+
+    let relay_session =
+        DelegateeKey::from_test_keys(&key(0x41)?, key(0x42)?, GOLDEN_EPOCH_MS, 86_400_000)?;
+    let relay_did = relay_session.delegator_did();
+    let destination: Did = key(0x21)?.address().into();
+    let initial = payload(session, Message::custom(b"forwarded golden")?, |carrier| {
+        Ok(MessageRelay::new(
+            NextHop::toward(relay_did),
+            destination,
+            carrier.hop_budget,
+        ))
+    })?;
+    let forwarded_carrier = initial
+        .relay
+        .forward(relay_did, NextHop::toward(destination))?;
+    let forwarded = MessagePayload::new(
+        initial.transaction,
+        MessageSigner::new(&relay_session, NETWORK_ID),
+        forwarded_carrier,
+    )?;
+    vectors.push(("route/forwarded".to_owned(), forwarded.to_wire()?.to_vec()));
+    Ok(vectors)
 }
 
 /// One frame per [`LinkControl`] variant, checked against the variants serde declares.
@@ -188,6 +208,8 @@ fn link_control_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
             remaining_ms: GOLDEN_LEASE_MS,
         },
         LinkControl::Unknown(digest),
+        LinkControl::Ping(0x1370),
+        LinkControl::Pong(0x1370),
     ];
     let named = controls
         .iter()
@@ -208,6 +230,24 @@ fn link_control_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
         .collect())
 }
 
+/// One [`crate::chunk::Chunk`] fragment frame (`FrameKind::Fragment`), pinning the sub-signature
+/// link fragmentation layout.
+fn fragment_goldens() -> Result<Vec<Golden>> {
+    let chunk = crate::chunk::Chunk {
+        chunk: [0, 2],
+        data: bytes::Bytes::from_static(b"rings fragment golden"),
+        meta: crate::chunk::ChunkMeta {
+            id: uuid::Uuid::from_u128(0x1368),
+            ts_ms: u64::try_from(GOLDEN_EPOCH_MS).unwrap_or(u64::MAX),
+            ttl_ms: 60_000,
+        },
+    };
+    Ok(vec![(
+        "fragment/chunk".to_owned(),
+        chunk.to_wire()?.to_vec(),
+    )])
+}
+
 /// The transcript of every signing domain tag the workspace declares.
 fn transcript_goldens() -> Result<Vec<Golden>> {
     let mut labels = domain_tag_labels()?;
@@ -222,7 +262,7 @@ fn transcript_goldens() -> Result<Vec<Golden>> {
             let tag = DomainTag::new(Box::leak(label.into_boxed_str()));
             let transcript = SigningDomain::new(tag, NETWORK_ID).transcript(
                 TRANSCRIPT_DATA,
-                GOLDEN_EPOCH_MS,
+                u64::try_from(GOLDEN_EPOCH_MS).unwrap_or(u64::MAX),
                 86_400_000,
             );
             (name, transcript)
@@ -255,6 +295,7 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
     let config = TracerConfig::default()
         .default_borrowed_bytes_value(&[0; 16])
         .default_byte_buf_value(vec![0; 16])
+        .default_u8_value(1)
         .default_u64_value(1)
         .default_string_value(public_key.clone())
         .default_borrowed_str_value(Box::leak(public_key.into_boxed_str()));
@@ -273,6 +314,9 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
     };
     tracer
         .trace_value(&mut samples, &version)
+        .map_err(reflect)?;
+    tracer
+        .trace_value(&mut samples, &ContinuationStep::new(1, false, [0; 16])?)
         .map_err(reflect)?;
     // An account's keys differ in width, so no one invented string reads as all of them: the
     // delegation that holds the account is replayed from a sample, and the account is traced
@@ -304,17 +348,29 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
     trace!(
         WirePayload<'_>,
         LinkControl,
+        crate::chunk::Chunk,
         Message,
-        ProbeCompletion,
+        crate::message::BuiltinProtocol,
+        crate::message::ProtocolId,
         super::DelegationRef<'_>,
-        super::WireHopVerification<'_>,
+        super::PacketRoute<'_>,
         crate::dht::entry::EntryKind,
         crate::dht::entry::EntryOperation,
+        crate::message::ConnectStep,
+        crate::message::EntryMutate,
+        crate::message::EntryMutateReport,
+        crate::message::EntryQuery,
+        crate::message::EntryQueryReport,
+        crate::message::EntrySync,
+        crate::message::EntrySyncReport,
+        crate::message::FallbackPage,
         crate::message::FindSuccessorReportHandler,
-        crate::message::FindSuccessorThen,
         crate::message::QueryFor,
+        crate::message::ReconcileContinuation,
+        crate::message::ReconcilePayload,
+        crate::message::ReconcileScope,
         crate::dht::RelayCustody,
-        crate::message::ServiceKind,
+        crate::message::RelayCustodyRoute,
         SignalingPath,
         crate::dht::StorageSyncDestination,
         crate::dht::StorageSyncPurpose,
@@ -349,6 +405,7 @@ fn goldens() -> Result<Vec<Golden>> {
         message_goldens(&session)?,
         signaling_goldens(&session)?,
         link_control_goldens(&session)?,
+        fragment_goldens()?,
         transcript_goldens()?,
         handshake_goldens(&session)?,
     ]

@@ -26,10 +26,8 @@ use crate::utils::SYSTEM_CLOCK;
 
 /// Operator and Handler for Connection
 pub mod connection;
-/// Operator and Handler for CustomMessage
+/// Operator and Handler for AppMessage
 pub mod custom;
-/// Operator and Handler for E2E encrypted messages
-pub mod e2e;
 /// Relay inbox: holding messages for offline peers and draining one's own inbox.
 pub(crate) mod inbox;
 /// Handlers of relay custody: holder announcements and inbox fetches.
@@ -38,7 +36,6 @@ mod relay_holder;
 pub(crate) mod relay_repair;
 /// Chain replication of relay holds: each member forwarding a hold to its next member.
 pub(crate) mod relay_replica;
-mod service_receipt;
 /// Operator and handler for DHT stabilization
 pub mod stabilization;
 /// Operator and Handler for Storage
@@ -172,6 +169,17 @@ impl MessageHandler {
         CoreEffectInterpreter::new(&self.transport)
             .run_all(effects)
             .await
+    }
+
+    /// Forward `ctx` one hop toward its relay destination when this node is not its terminal hop,
+    /// returning `true` when forwarded and `false` when `ctx` terminates at this node.
+    pub(super) async fn forward_if_not_terminal(&self, ctx: &MessagePayload) -> Result<bool> {
+        if ctx.should_forward_from(self.dht.did) {
+            self.run_effects([CoreEffect::forward_payload(ctx, None)])
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Idempotently establish a DHT-driven transport connection.

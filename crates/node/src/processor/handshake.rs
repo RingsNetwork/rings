@@ -78,14 +78,14 @@ impl RemoteHandshake for rings_rpc::jsonrpc::Client {
     }
 }
 
-/// Whether the payload returned by `answerOffer` is an answer (`ConnectNodeReport`) or a
-/// counter-offer (`ConnectNodeSend`).
+/// Whether the payload returned by `answerOffer` is a responder answer or an initiator
+/// counter-offer (`Message::Connect`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OfferReplyKind {
-    /// A `ConnectNodeReport` answer for the offerer's `acceptAnswer`.
+    /// A responder `ConnectNode` answer (`step.is_responder_step()`) for the offerer's `acceptAnswer`.
     Answer,
-    /// A `ConnectNodeSend` counter-offer: the peer's own offer prevailed on the DID tie-break
-    /// (#947).
+    /// An initiator `ConnectNode` counter-offer (`step.is_initiator_step()`): the peer's own offer
+    /// prevailed on the DID tie-break (#947).
     CounterOffer,
 }
 
@@ -97,8 +97,8 @@ impl OfferReplyKind {
             .data::<Message>()
             .map_err(|_| Error::DecodeError)?
         {
-            Message::ConnectNodeReport(_) => Ok(Self::Answer),
-            Message::ConnectNodeSend(_) => Ok(Self::CounterOffer),
+            Message::Connect(msg) if msg.step.is_responder_step() => Ok(Self::Answer),
+            Message::Connect(_) => Ok(Self::CounterOffer),
             _ => Err(Error::DecodeError),
         }
     }
@@ -211,8 +211,8 @@ impl Processor {
     /// unadmitted handshake to it, and before any offer if the endpoint answers as another
     /// node; then create, exchange and accept the offer. Returns the generation the offer
     /// reserved once the answer is accepted; admission of the resulting transport completes
-    /// asynchronously and reaches the [`Backend`](crate::extension::Backend) as an item of the
-    /// core's `ApplicationInbox`. The answer is pinned to that
+    /// asynchronously and is announced on the swarm's application outlet. The answer is pinned to
+    /// that
     /// generation, so it is never applied to a handshake the peer started meanwhile; a failure
     /// after the offer was created cancels the generation iff it is still pending.
     ///
@@ -306,7 +306,7 @@ impl Processor {
             .transaction
             .data::<Message>()
             .ok()
-            .is_some_and(|m| matches!(m, Message::ConnectNodeSend(ref s) if s.final_step))
+            .is_some_and(|m| matches!(m, Message::Connect(ref s) if s.step.is_final()))
         {
             self.swarm.abandon_connection_attempt(attempt).await;
             return Err(HandshakeFailure::from_stage(

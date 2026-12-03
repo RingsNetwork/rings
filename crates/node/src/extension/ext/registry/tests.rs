@@ -11,7 +11,6 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use super::super::Ctx;
-use super::super::Envelope;
 use super::super::Interpret;
 use super::super::LinkFact;
 use super::super::Protocol;
@@ -24,8 +23,8 @@ use crate::error::Result;
 use crate::extension::ext::registry::DynHandler;
 use crate::extension::ext::registry::Runner;
 use crate::extension::ext::EffectScope;
+use crate::extension::ext::Extensions;
 use crate::extension::ext::Scope;
-use crate::extension::protocols::relay::ControlSendTestHook;
 use crate::extension::protocols::relay::NativeRelay;
 use crate::extension::protocols::relay::Relay;
 use crate::extension::protocols::relay::RelayCommand;
@@ -37,7 +36,6 @@ use crate::extension::transport::Frame;
 use crate::extension::transport::Initiator;
 use crate::extension::transport::RelaySessionId;
 use crate::extension::transport::SessionKey;
-use crate::extension::Extensions;
 use crate::processor::ProcessorBuilder;
 use crate::processor::ProcessorConfig;
 use crate::sync_lock::lock;
@@ -203,20 +201,24 @@ impl Protocol for DelegatingProtocol {
 /// delegating protocol owns it.
 #[tokio::test]
 async fn test_registration_installs_and_replacement_withdraws_delegation() -> Result<()> {
+    use rings_core::message::ProtocolId;
+
     let extensions = extensions()?;
-    let wire = Envelope::new("delegating", Bytes::from_static(b"cell")).encode()?;
-    let other = Envelope::new("ordered-effects", Bytes::from_static(b"x")).encode()?;
+    let proto = ProtocolId::from_namespace("delegating")
+        .map_err(|err| Error::ExtensionError(err.to_string()))?;
+    let other = ProtocolId::from_namespace("ordered-effects")
+        .map_err(|err| Error::ExtensionError(err.to_string()))?;
     let interpreter = Arc::new(FailingOrderedInterpreter::default());
 
     extensions.register(
         DelegatingProtocol { delegates: true },
         Arc::clone(&interpreter),
     )?;
-    assert!(extensions.delegates_admission(&wire));
+    assert!(extensions.delegates_admission(&proto));
     assert!(!extensions.delegates_admission(&other));
 
     extensions.replace(DelegatingProtocol { delegates: false }, interpreter)?;
-    assert!(!extensions.delegates_admission(&wire));
+    assert!(!extensions.delegates_admission(&proto));
     Ok(())
 }
 
@@ -227,10 +229,7 @@ async fn test_unknown_legacy_namespace_is_a_nonfatal_drop() -> Result<()> {
 
     extensions
         .core()
-        .dispatch(
-            from,
-            Envelope::new("snark", Bytes::from_static(b"legacy-task")),
-        )
+        .dispatch(from, from, "snark", Bytes::from_static(b"legacy-task"))
         .await?;
 
     assert!(extensions.core().route("snark").is_none());
@@ -285,10 +284,7 @@ async fn test_committed_transitions_execute_effects_in_commit_order() -> Result<
     let first = TestTask::spawn(async move {
         first_extensions
             .core()
-            .dispatch(
-                from,
-                Envelope::new("ordered-effects", Bytes::from_static(&[1])),
-            )
+            .dispatch(from, from, "ordered-effects", Bytes::from_static(&[1]))
             .await
     });
     interpreter.first_effect_started.notified().await;
@@ -298,10 +294,7 @@ async fn test_committed_transitions_execute_effects_in_commit_order() -> Result<
     let second = TestTask::spawn(async move {
         second_extensions
             .core()
-            .dispatch(
-                from,
-                Envelope::new("ordered-effects", Bytes::from_static(&[2])),
-            )
+            .dispatch(from, from, "ordered-effects", Bytes::from_static(&[2]))
             .await
     });
     gate_wait.notified().await;
@@ -333,18 +326,12 @@ async fn test_failed_effect_releases_ordered_turn_for_later_transition() -> Resu
 
     let failed = extensions
         .core()
-        .dispatch(
-            from,
-            Envelope::new("ordered-effects", Bytes::from_static(&[1])),
-        )
+        .dispatch(from, from, "ordered-effects", Bytes::from_static(&[1]))
         .await;
     assert!(matches!(failed, Err(Error::ExtensionError(_))));
     extensions
         .core()
-        .dispatch(
-            from,
-            Envelope::new("ordered-effects", Bytes::from_static(&[2])),
-        )
+        .dispatch(from, from, "ordered-effects", Bytes::from_static(&[2]))
         .await?;
 
     assert_eq!(*lock(&interpreter.observed)?, vec![1, 2]);
@@ -408,7 +395,7 @@ async fn test_returned_feedback_precedes_a_waiting_transition() -> Result<()> {
     let first = TestTask::spawn(async move {
         first_extensions
             .core()
-            .dispatch(from, Envelope::new(TCP, first_open))
+            .dispatch(from, from, TCP, first_open)
             .await
     });
     interpreter.first_effect_started.notified().await;
@@ -418,7 +405,7 @@ async fn test_returned_feedback_precedes_a_waiting_transition() -> Result<()> {
     let second = TestTask::spawn(async move {
         second_extensions
             .core()
-            .dispatch(from, Envelope::new(TCP, open))
+            .dispatch(from, from, TCP, open)
             .await
     });
     decoded.notified().await;
@@ -528,6 +515,7 @@ async fn test_repeated_connect_preserves_reducer_state_without_close_feedback() 
         let event = relay
             .decode(Wire {
                 from: did,
+                origin_delegatee: did,
                 me: did,
                 payload: payload.as_ref(),
             })
@@ -561,11 +549,7 @@ async fn test_repeated_connect_preserves_reducer_state_without_close_feedback() 
 #[tokio::test]
 async fn test_terminal_relay_control_effect_does_not_await_overlay_send() -> Result<()> {
     let extensions = extensions()?;
-    let hook = Arc::new(ControlSendTestHook::default());
-    let interpreter = Arc::new(NativeRelay::new_with_control_send_test_hook(
-        Arc::new(TransportSessions::new()),
-        Arc::clone(&hook),
-    ));
+    let interpreter = Arc::new(NativeRelay::new(Arc::new(TransportSessions::new())));
     let peer: Did = SecretKey::random().address().into();
     let core = extensions.core();
     let application = TestTask::spawn(async move {
@@ -579,84 +563,35 @@ async fn test_terminal_relay_control_effect_does_not_await_overlay_send() -> Res
             .await
     });
 
-    // Await a real outbox-worker suspension before observing completion. The interpreter
-    // must already have returned; otherwise this join times out deterministically while the
-    // hook remains held.
-    tokio::time::timeout(std::time::Duration::from_secs(1), hook.wait_until_blocked())
-        .await
-        .map_err(|_| Error::ExtensionError("control outbox did not reach test gate".to_string()))?;
     let applied = tokio::time::timeout(std::time::Duration::from_secs(1), application)
         .await
         .map_err(|_| Error::ExtensionError("terminal control effect held the gate".to_string()))?
         .map_err(|error| Error::ExtensionError(error.to_string()))??;
 
     assert!(applied.is_empty());
-    hook.release();
     Ok(())
 }
 
-#[tokio::test]
-async fn test_saturated_peer_control_lane_does_not_block_another_peer() -> Result<()> {
-    let extensions = extensions()?;
-    let hook = Arc::new(ControlSendTestHook::default());
-    let interpreter = NativeRelay::new_with_control_send_test_hook(
-        Arc::new(TransportSessions::new()),
-        Arc::clone(&hook),
+#[test]
+fn test_try_send_without_runtime_fails_fast_before_claiming_capacity() -> Result<()> {
+    use crate::test_support::without_runtime;
+
+    let rt = tokio::runtime::Runtime::new().expect("test runtime");
+    let scope = rt.block_on(async {
+        let extensions = extensions()?;
+        Ok::<_, Error>(Scope::new(extensions.core(), TCP.to_string()))
+    })?;
+    let peer: Did = SecretKey::random().address().into();
+    let result = without_runtime(|| scope.try_send(peer, Bytes::from_static(b"close")));
+    assert!(
+        matches!(
+            result,
+            Err(Error::SendMessage(
+                rings_core::error::Error::OutboundSchedulerRuntimeUnavailable
+            ))
+        ),
+        "expected OutboundSchedulerRuntimeUnavailable, got {result:?}"
     );
-    let blocked_peer: Did = SecretKey::random().address().into();
-    let independent_peer: Did = SecretKey::random().address().into();
-    let effect_scope = EffectScope::new(Scope::new(extensions.core(), TCP.to_string()));
-
-    interpreter
-        .run(&effect_scope, RelayEffect::SendClose {
-            to: blocked_peer,
-            session: RelaySessionId(0),
-            from_opener: false,
-        })
-        .await?;
-    tokio::time::timeout(std::time::Duration::from_secs(1), hook.wait_until_blocked())
-        .await
-        .map_err(|_| Error::ExtensionError("first peer control lane did not block".to_string()))?;
-
-    let mut saturated = false;
-    for session in 1..=8 {
-        let result = interpreter
-            .run(&effect_scope, RelayEffect::SendClose {
-                to: blocked_peer,
-                session: RelaySessionId(session),
-                from_opener: false,
-            })
-            .await;
-        if result.is_err() {
-            saturated = true;
-            break;
-        }
-    }
-    assert!(saturated, "the blocked peer must have a finite lane budget");
-
-    interpreter
-        .run(&effect_scope, RelayEffect::SendClose {
-            to: independent_peer,
-            session: RelaySessionId(9),
-            from_opener: false,
-        })
-        .await?;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        hook.wait_until_completed(independent_peer),
-    )
-    .await
-    .map_err(|_| {
-        Error::ExtensionError("independent peer control lane was blocked".to_string())
-    })??;
-
-    hook.release();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        hook.wait_until_completed(blocked_peer),
-    )
-    .await
-    .map_err(|_| Error::ExtensionError("blocked peer lane did not resume".to_string()))??;
     Ok(())
 }
 
@@ -781,10 +716,9 @@ async fn test_reentrant_inject_from_effect_fails_fast_and_releases_gate() -> Res
 
     let direct = tokio::time::timeout(
         bound,
-        extensions.core().dispatch(
-            from,
-            Envelope::new("ordered-effects", Bytes::from_static(&[1])),
-        ),
+        extensions
+            .core()
+            .dispatch(from, from, "ordered-effects", Bytes::from_static(&[1])),
     )
     .await
     .map_err(|_| Error::ExtensionError("direct re-entrant inject deadlocked".to_string()))?;
@@ -792,10 +726,9 @@ async fn test_reentrant_inject_from_effect_fails_fast_and_releases_gate() -> Res
 
     let after_yield = tokio::time::timeout(
         bound,
-        extensions.core().dispatch(
-            from,
-            Envelope::new("ordered-effects", Bytes::from_static(&[2])),
-        ),
+        extensions
+            .core()
+            .dispatch(from, from, "ordered-effects", Bytes::from_static(&[2])),
     )
     .await
     .map_err(|_| Error::ExtensionError("post-yield re-entrant inject deadlocked".to_string()))?;
@@ -804,10 +737,9 @@ async fn test_reentrant_inject_from_effect_fails_fast_and_releases_gate() -> Res
     // Spawned task from effect 3 is NOT re-entrant: it waits on transition_gate and runs effect 4.
     tokio::time::timeout(
         bound,
-        extensions.core().dispatch(
-            from,
-            Envelope::new("ordered-effects", Bytes::from_static(&[3])),
-        ),
+        extensions
+            .core()
+            .dispatch(from, from, "ordered-effects", Bytes::from_static(&[3])),
     )
     .await
     .map_err(|_| Error::ExtensionError("turn spawning lifecycle task timed out".to_string()))??;
@@ -827,17 +759,20 @@ async fn test_reentrant_inject_from_effect_fails_fast_and_releases_gate() -> Res
     Ok(())
 }
 
-/// Law (#1231): a protocol shell backed by `OverlayOutbox` (such as `JsShell`) releases
-/// `transition_gate` without awaiting outbound network I/O, so a stalled peer cannot block
-/// subsequent inbound transitions or sends to healthy peers on that namespace.
+/// Law (#1231, #1375): a protocol shell using synchronous `EffectScope::try_send_best_effort`
+/// (such as `JsShell`) releases `transition_gate` without awaiting outbound network I/O, skipping
+/// unreachable peers cleanly while delivering frames to connected peers end-to-end.
 #[tokio::test]
-async fn test_outbox_shell_does_not_hold_transition_gate_across_stalled_send() -> Result<()> {
-    use crate::extension::protocols::outbox::OverlayOutbox;
-    use crate::extension::protocols::outbox::OverlayOutboxTestHook;
+async fn test_try_send_shell_does_not_hold_transition_gate_and_delivers_to_connected_peer(
+) -> Result<()> {
+    use rings_core::swarm::application::ApplicationDelivery;
 
-    struct OutboxProtocol;
+    #[cfg(not(feature = "dummy"))]
+    let _guard = crate::tests::native::network_test_guard().await;
 
-    impl Protocol for OutboxProtocol {
+    struct TrySendProtocol;
+
+    impl Protocol for TrySendProtocol {
         type State = u32;
         type Event = (Did, Bytes);
         type Effect = (Did, Bytes);
@@ -863,74 +798,75 @@ async fn test_outbox_shell_does_not_hold_transition_gate_across_stalled_send() -
         }
     }
 
-    struct OutboxShell {
-        outbox: OverlayOutbox,
+    struct TrySendShell {
         commits: Mutex<u32>,
     }
 
     #[async_trait]
-    impl Interpret for Arc<OutboxShell> {
+    impl Interpret for Arc<TrySendShell> {
         type Effect = (Did, Bytes);
 
         async fn run(&self, scope: &EffectScope, effect: Self::Effect) -> Result<Vec<Bytes>> {
             *lock(&self.commits)? += 1;
-            self.outbox.enqueue(scope.lifecycle(), effect.0, effect.1)?;
+            scope.try_send_best_effort(effect.0, effect.1)?;
             Ok(Vec::new())
         }
     }
 
-    let extensions = extensions()?;
-    let hook = Arc::new(OverlayOutboxTestHook::default());
-    let shell = Arc::new(OutboxShell {
-        outbox: OverlayOutbox::with_test_hook(16, 4, Arc::clone(&hook)),
+    let p1 = Arc::new(crate::tests::native::prepare_processor().await);
+    let p2 = Arc::new(crate::tests::native::prepare_processor().await);
+    let p2_inbox = p2.swarm.application_inbox().map_err(Error::CoreError)?;
+    crate::tests::native::signal_edge(&p1, &p2)
+        .await
+        .map_err(Error::CoreError)?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !p1.swarm.is_peer_admitted(p2.did()).unwrap_or(false)
+            || !p2.swarm.is_peer_admitted(p1.did()).unwrap_or(false)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| Error::ExtensionError("peers did not admit link".to_string()))?;
+
+    let extensions = Extensions::new(Arc::clone(&p1));
+    let shell = Arc::new(TrySendShell {
         commits: Mutex::new(0),
     });
-    extensions.register(OutboxProtocol, Arc::clone(&shell))?;
+    extensions.register(TrySendProtocol, Arc::clone(&shell))?;
 
-    let stalled_peer: Did = SecretKey::random().address().into();
-    let healthy_peer: Did = SecretKey::random().address().into();
-    let bound = std::time::Duration::from_secs(1);
+    let unreachable_peer: Did = SecretKey::random().address().into();
+    let bound = std::time::Duration::from_secs(5);
 
-    // First inbound targets stalled_peer; dispatch must return before the send finishes.
-    tokio::time::timeout(
-        bound,
-        extensions.core().dispatch(
-            stalled_peer,
-            Envelope::new("js-like", Bytes::from_static(b"slow")),
-        ),
-    )
-    .await
-    .map_err(|_| Error::ExtensionError("first dispatch blocked on network send".to_string()))??;
-
-    tokio::time::timeout(bound, hook.wait_until_blocked())
-        .await
-        .map_err(|_| {
-            Error::ExtensionError("outbox worker did not reach stalled send".to_string())
-        })?;
-
-    // While stalled_peer's send is still blocked, a second inbound on the same namespace commits
-    // and completes its send to healthy_peer without waiting.
-    tokio::time::timeout(
-        bound,
-        extensions.core().dispatch(
-            healthy_peer,
-            Envelope::new("js-like", Bytes::from_static(b"fast")),
-        ),
-    )
-    .await
-    .map_err(|_| {
-        Error::ExtensionError("second dispatch stalled behind first peer".to_string())
-    })??;
+    extensions
+        .core()
+        .dispatch(
+            unreachable_peer,
+            unreachable_peer,
+            "js-like",
+            Bytes::from_static(b"unreachable"),
+        )
+        .await?;
+    extensions
+        .core()
+        .dispatch(p2.did(), p2.did(), "js-like", Bytes::from_static(b"fast"))
+        .await?;
 
     assert_eq!(*lock(&shell.commits)?, 2);
-    tokio::time::timeout(bound, hook.wait_until_completed(healthy_peer))
-        .await
-        .map_err(|_| Error::ExtensionError("healthy peer send did not complete".to_string()))??;
 
-    hook.release();
-    tokio::time::timeout(bound, hook.wait_until_completed(stalled_peer))
-        .await
-        .map_err(|_| Error::ExtensionError("stalled peer send did not resume".to_string()))??;
+    let delivered = tokio::time::timeout(bound, async {
+        loop {
+            if let Some(ApplicationDelivery::Message(msg)) = p2_inbox.next().await {
+                let app = msg.data.into_app();
+                if app.proto.namespace() == Some("js-like") {
+                    break app.payload;
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| Error::ExtensionError("connected peer send did not arrive".to_string()))?;
+    assert_eq!(delivered, Bytes::from_static(b"fast"));
     Ok(())
 }
 
@@ -1011,10 +947,7 @@ async fn test_runner_state_mutex_is_unlocked_during_protocol_step() -> Result<()
     let from = extensions.core().did();
     extensions
         .core()
-        .dispatch(
-            from,
-            Envelope::new("step-unlock-witness", Bytes::from_static(&[5])),
-        )
+        .dispatch(from, from, "step-unlock-witness", Bytes::from_static(&[5]))
         .await?;
     assert!(unlocked_during_step.load(std::sync::atomic::Ordering::Acquire));
     assert_eq!(*runner.state.lock().expect("state"), Some(15));

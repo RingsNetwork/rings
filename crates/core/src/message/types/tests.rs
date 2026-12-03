@@ -2,29 +2,26 @@
 use bytes::Bytes;
 
 use super::*;
-use crate::chunk::ChunkMeta;
 use crate::delegation::DelegateeKey;
+use crate::dht::entry::Entry;
 use crate::dht::entry::EntryKind;
 use crate::dht::entry::EntryOperation;
+use crate::dht::entry::PlacedEntry;
+use crate::dht::entry::PlacedEntryOperation;
+use crate::dht::entry::PlacementMiss;
+use crate::dht::entry::SyncedEntryAck;
+use crate::dht::PreviousHolder;
+use crate::dht::StorageSyncPurpose;
 use crate::ecc::SecretKey;
-use crate::message::MessageSigner;
-use crate::message::ProbeCompletion;
-use crate::message::ProvisionalEpoch;
-use crate::message::ProvisionalServiceClaim;
-use crate::message::ProvisionalServiceReceipt;
-use crate::message::Transaction;
 
 pub(super) struct MessageFixture {
     did: Did,
-    public_key: crate::ecc::PublicKey<33>,
     entry: Entry,
-    provider: DelegateeKey,
-    beneficiary: DelegateeKey,
 }
 
-/// The instant the fixture's sessions were delegated.
+/// The instant the fixture's session was delegated.
 const FIXTURE_DELEGATED_AT_MS: u128 = 1_700_000_000_000;
-/// The lifetime of the fixture's sessions.
+/// The lifetime of the fixture's session.
 const FIXTURE_SESSION_TTL_MS: u64 = 86_400_000;
 
 /// The fixture session of the account key `account` over the delegatee key `delegatee`, both
@@ -47,17 +44,10 @@ impl MessageFixture {
             "0000000000000000000000000000000000000000000000000000000000000001",
             "0000000000000000000000000000000000000000000000000000000000000002",
         )?;
-        let beneficiary = fixture_session(
-            "0000000000000000000000000000000000000000000000000000000000000003",
-            "0000000000000000000000000000000000000000000000000000000000000004",
-        )?;
         let did = provider.delegator_did();
         Ok(Self {
             did,
-            public_key: provider.delegatee_public_key(),
             entry: Entry::new(did, Vec::new(), EntryKind::Data),
-            provider,
-            beneficiary,
         })
     }
 }
@@ -88,22 +78,15 @@ macro_rules! sample_message_body {
     };
 }
 
-sample_message_body!(ConnectNodeSend, |_fixture| ConnectNodeSend::initial_offer(
+sample_message_body!(ConnectNode, |_fixture| ConnectNode::initial_offer(
     Bytes::new(),
     DhtProtocolMode::new(1, 1, 1),
-    RelayCustody::Holds,
+    crate::dht::RelayCustody::Holds,
 ));
-sample_message_body!(ConnectNodeReport, |_fixture| {
-    ConnectNodeReport::final_answer(
-        Bytes::new(),
-        DhtProtocolMode::new(1, 1, 1),
-        RelayCustody::Holds,
-    )
-});
 sample_message_body!(FindSuccessorSend, |fixture| FindSuccessorSend {
     did: fixture.did,
     strict: false,
-    then: FindSuccessorThen::Report(FindSuccessorReportHandler::None),
+    then: FindSuccessorReportHandler::None,
 });
 sample_message_body!(FindSuccessorReport, |fixture| FindSuccessorReport {
     did: fixture.did,
@@ -115,68 +98,56 @@ sample_message_body!(NotifyPredecessorSend, |fixture| NotifyPredecessorSend {
 sample_message_body!(Leave, |fixture| Leave {
     successor_list: vec![fixture.did],
 });
-sample_message_body!(ProbeRequest, |fixture| ProbeRequest {
-    epoch: ProvisionalEpoch { slot: 1 },
-    nonce: [u8::from(fixture.did != Did::from(0_u32)); 32],
-});
-impl SampleMessageBody for ProbeOffer {
-    fn sample(fixture: &MessageFixture) -> Result<Self> {
-        sample_probe_offer(fixture).map(|(offer, _)| offer)
+sample_message_body!(EntryQuery, |fixture| EntryQuery::affine(
+    fixture.did,
+    fixture.did,
+    1,
+));
+sample_message_body!(EntryQueryReport, |fixture| EntryQueryReport::Affine(
+    FoundEntry {
+        data: Some(fixture.entry.clone()),
+        misses: vec![PlacementMiss::new(fixture.did, fixture.did)],
+        resource: fixture.did,
+        redundancy: 1,
     }
-}
-impl SampleMessageBody for ProbeAcknowledgement {
-    fn sample(fixture: &MessageFixture) -> Result<Self> {
-        sample_probe_offer(fixture).map(|(_, receipt)| ProbeAcknowledgement { receipt })
+));
+sample_message_body!(EntryMutate, |fixture| EntryMutate::Placed(
+    PlacedEntryOperation {
+        placement: fixture.did,
+        op: EntryOperation::Overwrite(fixture.entry.clone()),
+        report: true,
     }
-}
-sample_message_body!(SearchEntry, |fixture| SearchEntry {
-    resource: fixture.did,
+));
+sample_message_body!(EntryMutateReport, |fixture| EntryMutateReport::Affine {
+    operation: OperationDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?,
     placement: fixture.did,
-    redundancy: 1,
+    outcome: StoreOutcome::Stored,
 });
-sample_message_body!(FoundEntry, |fixture| FoundEntry {
-    data: vec![fixture.entry.clone()],
-    misses: vec![PlacementMiss::new(fixture.did, fixture.did)],
-    resource: fixture.did,
-    redundancy: 1,
-});
-sample_message_body!(PlacedEntryOperation, |fixture| PlacedEntryOperation {
-    placement: fixture.did,
-    op: EntryOperation::Overwrite(fixture.entry.clone()),
-    report: true,
-});
-sample_message_body!(SyncEntriesWithSuccessor, |fixture| {
-    SyncEntriesWithSuccessor {
+sample_message_body!(EntrySync, |fixture| {
+    EntrySync::Push(EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::physical_owner(fixture.did),
         data: vec![PlacedEntry::new(fixture.did, fixture.entry.clone())],
-    }
+    })
 });
-sample_message_body!(SyncEntriesWithSuccessorReport, |fixture| {
-    SyncEntriesWithSuccessorReport::new(
+sample_message_body!(EntrySyncReport, |fixture| {
+    EntrySyncReport::Persisted(EntrySyncAck::new(
         StorageSyncPurpose::AdditiveRepair,
         StorageSyncDestination::physical_owner(fixture.did),
         fixture.did,
         vec![SyncedEntryAck::new(fixture.did, fixture.entry.clone())],
-    )
+    ))
 });
-sample_message_body!(CustomMessage, |fixture| CustomMessage(
-    fixture.did.to_string().into_bytes()
+sample_message_body!(RelayCustodyRoute, |fixture| {
+    RelayCustodyRoute::AnnouncePrevious(vec![PreviousHolder {
+        holder: fixture.did,
+        run_start: fixture.did,
+    }])
+});
+sample_message_body!(AppMessage, |fixture| AppMessage::new(
+    ProtocolId::ECHO,
+    Bytes::from(fixture.did.to_string().into_bytes()),
 ));
-sample_message_body!(E2eHandshakeRequest, |fixture| E2eHandshakeRequest {
-    requester_public_key: fixture.public_key,
-});
-sample_message_body!(E2eHandshakeResponse, |fixture| E2eHandshakeResponse {
-    responder_public_key: fixture.public_key,
-});
-sample_message_body!(E2eStreamFrame, |fixture| E2eStreamFrame {
-    stream_id: uuid::Uuid::nil(),
-    sender_public_key: fixture.public_key,
-    ephemeral_public_key: fixture.public_key,
-    sequence: 0,
-    is_final: true,
-    ciphertext: vec![0u8; 16],
-});
 sample_message_body!(QueryForTopoInfoSend, |fixture| QueryForTopoInfoSend {
     did: fixture.did,
     then: QueryFor::Stabilization,
@@ -187,116 +158,11 @@ sample_message_body!(QueryForTopoInfoReport, |fixture| QueryForTopoInfoReport {
         successors: vec![fixture.did],
         predecessor: Some(fixture.did),
         predecessors: vec![fixture.did],
+        relay_custody: crate::dht::RelayCustody::Holds,
     },
     then: QueryFor::Stabilization,
     request_id: uuid::Uuid::nil(),
 });
-sample_message_body!(AnnounceRelayHolder, |fixture| AnnounceRelayHolder {
-    previous: vec![PreviousRelayHolder {
-        holder: fixture.did,
-        run_start: fixture.did,
-    }],
-});
-sample_message_body!(FetchRelayInbox, |_fixture| FetchRelayInbox);
-sample_message_body!(RelayInboxReport, |_fixture| RelayInboxReport {
-    inbox: None
-});
-sample_message_body!(RelayCarrierRefused, |fixture| RelayCarrierRefused {
-    hold: RelayHoldDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?,
-});
-sample_message_body!(ReplicateRelayHold, |fixture| ReplicateRelayHold {
-    digest: RelayHoldDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?,
-    hold: Some(EntryOperation::Extend(fixture.entry.clone())),
-});
-sample_message_body!(RelayCarrierDigests, |fixture| RelayCarrierDigests {
-    carriers: vec![RelayCarrierDigest::of(fixture.did, &fixture.entry)?],
-});
-sample_message_body!(RelayCarriersWanted, |fixture| RelayCarriersWanted {
-    keys: vec![fixture.did],
-});
-sample_message_body!(DeclareRelayCustody, |_fixture| DeclareRelayCustody {
-    custody: crate::dht::RelayCustody::Holds,
-});
-sample_message_body!(RelayCarrierHeld, |fixture| RelayCarrierHeld {
-    hold: RelayHoldDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?,
-});
-sample_message_body!(EntryStoreReport, |fixture| EntryStoreReport {
-    operation: OperationDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?,
-    placement: fixture.did,
-    outcome: StoreOutcome::Stored,
-});
-sample_message_body!(FindRelayHolder, |fixture| FindRelayHolder {
-    key: fixture.did,
-    request_id: uuid::Uuid::nil(),
-    excluded: Vec::new(),
-});
-sample_message_body!(RelayHolderFound, |fixture| RelayHolderFound {
-    key: fixture.did,
-    request_id: uuid::Uuid::nil(),
-    holder: Some(fixture.did),
-    horizon: None,
-});
-sample_message_body!(Chunk, |fixture| Chunk {
-    chunk: [0, 1],
-    data: Bytes::from(fixture.did.to_string()),
-    meta: ChunkMeta::default(),
-});
-
-fn sample_probe_offer(fixture: &MessageFixture) -> Result<(ProbeOffer, ProvisionalServiceReceipt)> {
-    let network_id = 1;
-    let tx_id = uuid::Uuid::nil();
-    let request_body = ProbeRequest {
-        epoch: ProvisionalEpoch { slot: 1 },
-        nonce: [7; 32],
-    };
-    let request = Transaction::new(
-        fixture.provider.delegator_did(),
-        tx_id,
-        0,
-        None,
-        Message::ProbeRequest(request_body),
-        MessageSigner::new(&fixture.beneficiary, network_id),
-    )?;
-    let request_digest = request.digest()?.into_bytes();
-    let completion = Transaction::new(
-        fixture.beneficiary.delegator_did(),
-        tx_id,
-        0,
-        None,
-        ProbeCompletion {
-            request_digest,
-            nonce: request_body.nonce,
-        },
-        MessageSigner::new(&fixture.provider, network_id),
-    )?;
-    let claim = ProvisionalServiceClaim::probe(
-        network_id,
-        fixture.provider.delegator_did(),
-        fixture.beneficiary.delegator_did(),
-        request_body.epoch,
-        request_body.nonce,
-        request_digest,
-        completion.digest()?.into_bytes(),
-    );
-    let provider_attestation =
-        claim.sign_provider(MessageSigner::new(&fixture.provider, network_id))?;
-    let beneficiary_attestation =
-        claim.sign_beneficiary(MessageSigner::new(&fixture.beneficiary, network_id))?;
-    let receipt = ProvisionalServiceReceipt::new(
-        claim.clone(),
-        provider_attestation.clone(),
-        beneficiary_attestation,
-    )?;
-    Ok((
-        ProbeOffer {
-            request,
-            completion,
-            claim,
-            provider_attestation,
-        },
-        receipt,
-    ))
-}
 
 fn random_did() -> Did {
     SecretKey::random().address().into()
@@ -306,7 +172,7 @@ fn random_did() -> Did {
 fn test_find_successor_send_predicate_names_local_report_rule() {
     let local = random_did();
     let remote = random_did();
-    let then = FindSuccessorThen::Report(FindSuccessorReportHandler::None);
+    let then = FindSuccessorReportHandler::None;
 
     let strict_local = FindSuccessorSend {
         did: local,
@@ -428,59 +294,245 @@ fn test_message_metadata_wire_indices_follow_enum_declaration_order() -> Result<
     Ok(())
 }
 
-/// The embedded [`DhtProtocolMode`] encodes exactly as the three fields it replaced did:
-/// the codec writes a struct as its fields in declaration order with no framing, so
-/// nesting changes nothing on the wire.
+/// The embedded [`DhtProtocolMode`] encodes as its flattened fields and [`ConnectStep`] enforces
+/// canonical 1-byte single-round headers and 19-byte validated continuation headers (`|Rep| == |Spec|`).
 #[test]
-fn test_connect_node_advertisement_encodes_as_its_flattened_fields() -> Result<()> {
+fn test_connect_step_canonical_bijection_and_decode_tightness() -> Result<()> {
     #[derive(Serialize)]
     struct Flattened {
-        step_index: u8,
-        final_step: bool,
-        session_id: Option<[u8; 16]>,
+        step: ConnectStep,
         handshake: Bytes,
         network_id: u32,
         storage_redundancy: u16,
         dht_virtual_nodes: u16,
-        relay_custody: RelayCustody,
+        relay_custody: crate::dht::RelayCustody,
     }
 
+    let cont = ConnectStep::continuation(2, true, [7u8; 16])?;
     let flattened = Flattened {
-        step_index: 1,
-        final_step: true,
-        session_id: Some([7u8; 16]),
+        step: cont,
         handshake: Bytes::from_static(b"hs-payload"),
         network_id: 7,
         storage_redundancy: 3,
         dht_virtual_nodes: 160,
-        relay_custody: RelayCustody::HoldsNone,
+        relay_custody: crate::dht::RelayCustody::HoldsNone,
     };
-    let mode = DhtProtocolMode::new(7, 3, 160);
-    let offer = ConnectNodeSend {
-        step_index: 1,
-        final_step: true,
-        session_id: Some([7u8; 16]),
-        handshake: Bytes::from_static(b"hs-payload"),
-        dht_protocol_mode: mode,
-        relay_custody: RelayCustody::HoldsNone,
-    };
-    let answer = ConnectNodeReport {
-        step_index: 1,
-        final_step: true,
-        session_id: Some([7u8; 16]),
-        handshake: Bytes::from_static(b"hs-payload"),
-        dht_protocol_mode: mode,
-        relay_custody: RelayCustody::HoldsNone,
-    };
+    let node = ConnectNode::new(
+        cont,
+        Bytes::from_static(b"hs-payload"),
+        DhtProtocolMode::new(7, 3, 160),
+        crate::dht::RelayCustody::HoldsNone,
+    );
+    assert_eq!(
+        rings_codec::serialize(&node).map_err(Error::CodecSerialize)?,
+        rings_codec::serialize(&flattened).map_err(Error::CodecSerialize)?,
+    );
 
-    let expected = rings_codec::serialize(&flattened).map_err(Error::CodecSerialize)?;
+    for (step, expected_index, expected_final, expected_init) in [
+        (ConnectStep::InitialOffer, 0, false, true),
+        (ConnectStep::OneStepOffer, 0, true, true),
+        (ConnectStep::FinalAnswer, 1, true, false),
+    ] {
+        let wire = rings_codec::serialize(&step).map_err(Error::CodecSerialize)?;
+        assert_eq!(
+            wire.len(),
+            1,
+            "single-round ConnectStep must encode in 1 byte"
+        );
+        assert_eq!(step.step_index(), expected_index);
+        assert_eq!(step.is_final(), expected_final);
+        assert_eq!(step.is_initiator_step(), expected_init);
+        assert_eq!(step.session_id(), None);
+        let decoded: ConnectStep =
+            rings_codec::deserialize(&wire).map_err(Error::CodecDeserialize)?;
+        assert_eq!(decoded, step);
+    }
+
+    let valid_wire = rings_codec::serialize(&cont).map_err(Error::CodecSerialize)?;
+    assert_eq!(valid_wire.len(), 19);
     assert_eq!(
-        rings_codec::serialize(&offer).map_err(Error::CodecSerialize)?,
-        expected
+        rings_codec::deserialize::<ConnectStep>(&valid_wire).map_err(Error::CodecDeserialize)?,
+        cont
     );
-    assert_eq!(
-        rings_codec::serialize(&answer).map_err(Error::CodecSerialize)?,
-        expected
+
+    #[derive(Serialize)]
+    enum ForgedConnectStep {
+        _InitialOffer,
+        _OneStepOffer,
+        _FinalAnswer,
+        Continuation {
+            step_index: u8,
+            final_step: bool,
+            session_id: [u8; 16],
+        },
+    }
+
+    for (bad_index, bad_final) in [
+        (0, false),
+        (0, true),
+        (1, true),
+        (7, false),
+        (8, true),
+        (255, true),
+    ] {
+        assert!(
+            ConnectStep::continuation(bad_index, bad_final, [1u8; 16]).is_err(),
+            "constructor must reject ({bad_index}, {bad_final})"
+        );
+        let forged = rings_codec::serialize(&ForgedConnectStep::Continuation {
+            step_index: bad_index,
+            final_step: bad_final,
+            session_id: [1u8; 16],
+        })
+        .map_err(Error::CodecSerialize)?;
+        assert!(
+            rings_codec::deserialize::<ConnectStep>(&forged).is_err(),
+            "deserializer must reject forged Continuation ({bad_index}, {bad_final})"
+        );
+    }
+    Ok(())
+}
+
+/// Canonical bijection law for [`ProtocolId`]:
+/// 1. Builtin names map to `ProtocolId::Builtin`, custom names `1..=128` bytes map to
+///    `ProtocolId::Named`, and empty or `> 128` byte names are rejected.
+/// 2. Forged wire bytes encoding `Named("e2e")`, `Named("")`, or `Named("x" * 129)` are rejected
+///    by `Deserialize` so every valid protocol has a unique wire representation (`|Rep| == |Spec|`).
+#[test]
+fn test_protocol_id_canonical_bijection_and_decode_tightness() -> Result<()> {
+    for (name, expected) in [
+        ("onion-circuit", ProtocolId::ONION_CIRCUIT),
+        ("tcp", ProtocolId::TCP),
+        ("udp", ProtocolId::UDP),
+        ("e2e", ProtocolId::E2E),
+        ("echo", ProtocolId::ECHO),
+        (
+            "custom-js",
+            ProtocolId::Named(super::CustomProtocolName::new("custom-js")?),
+        ),
+    ] {
+        let parsed = ProtocolId::from_namespace(name)?;
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.namespace(), Some(name));
+        let wire = rings_codec::serialize(&parsed).map_err(Error::CodecSerialize)?;
+        let decoded: ProtocolId =
+            rings_codec::deserialize(&wire).map_err(Error::CodecDeserialize)?;
+        assert_eq!(decoded, parsed);
+    }
+    assert_eq!(ProtocolId::Raw.namespace(), None);
+    assert!(ProtocolId::from_namespace("").is_err());
+    assert!(ProtocolId::from_namespace(&"a".repeat(MAX_PROTOCOL_NAMESPACE_LEN + 1)).is_err());
+
+    #[derive(Serialize)]
+    enum ForgedProtocolId<'a> {
+        Raw,
+        Builtin(BuiltinProtocol),
+        Named(&'a str),
+    }
+    let _ = (
+        ForgedProtocolId::Raw,
+        ForgedProtocolId::Builtin(BuiltinProtocol::Echo),
     );
+    for invalid in [
+        "",
+        "onion-circuit",
+        "tcp",
+        "udp",
+        "e2e",
+        "echo",
+        &"z".repeat(MAX_PROTOCOL_NAMESPACE_LEN + 1),
+    ] {
+        let forged = rings_codec::serialize(&ForgedProtocolId::Named(invalid))
+            .map_err(Error::CodecSerialize)?;
+        assert!(
+            rings_codec::deserialize::<ProtocolId>(&forged).is_err(),
+            "forged Named({invalid:?}) must be rejected"
+        );
+    }
+    Ok(())
+}
+
+/// Proves that `EntryQuery`, `EntryMutate`, `EntrySync`, and `RelayCustodyRoute` refine
+/// `MessageKind` pre-filters (`permits_destination_reset` and `requires_storage_route`) without
+/// widening carrier destination reset or storage-route permits across sub-variants.
+#[test]
+fn test_unified_storage_and_relay_subvariants_preserve_routing_laws() -> Result<()> {
+    let fixture = MessageFixture::new()?;
+    let did = fixture.did;
+    let relay_entry = Entry::new(did, Vec::new(), EntryKind::RelayMessage);
+    let digest = OperationDigest::of(&EntryOperation::Extend(fixture.entry.clone()))?;
+
+    let reset_cases = [
+        (Message::EntryQuery(EntryQuery::affine(did, did, 1)), true),
+        (Message::EntryQuery(EntryQuery::RelayInbox), false),
+        (
+            Message::EntryMutate(EntryMutate::Placed(PlacedEntryOperation {
+                placement: did,
+                op: EntryOperation::Overwrite(fixture.entry.clone()),
+                report: false,
+            })),
+            true,
+        ),
+        (
+            Message::EntryMutate(EntryMutate::Placed(PlacedEntryOperation {
+                placement: did,
+                op: EntryOperation::Extend(relay_entry),
+                report: false,
+            })),
+            false,
+        ),
+        (
+            Message::EntryMutate(EntryMutate::RelayReplica { digest, hold: None }),
+            false,
+        ),
+        (
+            Message::RelayCustodyRoute(RelayCustodyRoute::FindHolder {
+                key: did,
+                request_id: uuid::Uuid::nil(),
+                excluded: Vec::new(),
+            }),
+            true,
+        ),
+        (
+            Message::RelayCustodyRoute(RelayCustodyRoute::Declare(crate::dht::RelayCustody::Holds)),
+            false,
+        ),
+        (
+            Message::RelayCustodyRoute(RelayCustodyRoute::AnnouncePrevious(Vec::new())),
+            false,
+        ),
+        (
+            Message::RelayCustodyRoute(RelayCustodyRoute::HolderFound {
+                key: did,
+                request_id: uuid::Uuid::nil(),
+                holder: None,
+                horizon: None,
+            }),
+            false,
+        ),
+    ];
+    for (msg, expected_reset) in reset_cases {
+        assert!(msg.kind().permits_destination_reset());
+        assert_eq!(msg.permits_destination_reset(), expected_reset, "{msg:?}");
+    }
+
+    let dest = StorageSyncDestination::physical_owner(did);
+    let push = Message::EntrySync(EntrySync::Push(EntrySyncPush {
+        purpose: StorageSyncPurpose::OwnershipHandoff,
+        destination: dest,
+        data: Vec::new(),
+    }));
+    let offer = Message::EntrySync(EntrySync::ReconcileSketch(EntryReconcileSketch {
+        scope: ReconcileScope::RelayChain,
+        fingerprint: crate::algebra::SetFingerprint::default(),
+        payload: ReconcilePayload::Symbols {
+            start_index: 0,
+            symbols: SymbolWindow::try_from_vec(vec![crate::algebra::CodedSymbol::default()])?,
+        },
+    }));
+    assert!(push.kind().requires_storage_route());
+    assert_eq!(push.storage_sync_destination(), Some(dest));
+    assert!(offer.kind().requires_storage_route());
+    assert_eq!(offer.storage_sync_destination(), None);
     Ok(())
 }

@@ -3,7 +3,7 @@
  *
  * Loaded after mdBook's own stylesheets (`additional-css` in book.toml), so it only overrides.
  * The palette, type, cards, pills, code blocks, and footer are the ones the frontend defines
- * in `examples/frontend/src/styles/theme` (WARM: page #f3ead8 / #fbf4e6, panel #fffaf0, line #dfd0b7,
+ * in `RingsNetwork/rings-frontend` (`src/styles/theme`: WARM page #f3ead8 / #fbf4e6, panel #fffaf0, line #dfd0b7,
  * ink #101828, accent #b42318); `theme/index.hbs` provides the header and footer markup this
  * styles. mdBook sets the root font size to 62.5%, so 1rem is 10px throughout.
  */
@@ -743,6 +743,16 @@ ul#mdbook-searchresults li {
     border-block-start: 1px solid rgba(255, 255, 255, 0.1);
     color: #667085;
     font-size: 1.25rem;
+}
+
+.rings-footer-bottom a {
+    color: #98a2b3;
+    text-decoration: none;
+}
+
+.rings-footer-bottom a:hover {
+    color: #ffffff;
+    text-decoration: underline;
 }
 
 /* Narrow viewports: the header keeps the brand and the controls; the page links live on the

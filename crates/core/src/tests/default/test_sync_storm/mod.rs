@@ -27,9 +27,10 @@ use crate::dht::StorageSyncPurpose;
 use crate::ecc::tests::deterministic_key;
 use crate::error::Error;
 use crate::fair_admission::retained_wire_bytes;
-use crate::message::test_probe_request;
+use crate::message::EntrySyncPush;
+use crate::message::FindSuccessorReport;
+use crate::message::FindSuccessorReportHandler;
 use crate::message::Message;
-use crate::message::SyncEntriesWithSuccessor;
 use crate::simulation::model::SimAction;
 use crate::simulation::model::SimConnectionState;
 use crate::simulation::model::SimEventId;
@@ -312,7 +313,6 @@ fn model_class(class: ScheduledDeliveryClass) -> Option<SimTransferClass> {
         ScheduledDeliveryClass::Control => Some(SimTransferClass::Control),
         ScheduledDeliveryClass::Storage => Some(SimTransferClass::Storage),
         ScheduledDeliveryClass::Reassembly => Some(SimTransferClass::Reassembly),
-        ScheduledDeliveryClass::E2e => Some(SimTransferClass::E2e),
         ScheduledDeliveryClass::Application => Some(SimTransferClass::Application),
     }
 }
@@ -514,7 +514,7 @@ async fn submit_workload(nodes: &[Node], kind: ScenarioTopology) -> Vec<BTreeMap
             "receiver does not own generated placement: {owner_action:?}"
         );
         expected_by_node[receiver].insert(entry.key.to_string(), entry.entry.clone());
-        let msg = SyncEntriesWithSuccessor {
+        let msg = EntrySyncPush {
             purpose: StorageSyncPurpose::AdditiveRepair,
             destination: StorageSyncDestination::PhysicalOwner(receiver_did),
             data: vec![entry],
@@ -532,11 +532,14 @@ async fn submit_workload(nodes: &[Node], kind: ScenarioTopology) -> Vec<BTreeMap
         nodes[sender]
             .swarm
             .send_direct_core_message_for_test(
-                Message::ProbeRequest(test_probe_request(1)),
+                Message::FindSuccessorReport(FindSuccessorReport {
+                    did: receiver_did,
+                    handler: FindSuccessorReportHandler::None,
+                }),
                 receiver_did,
             )
             .await
-            .expect("control probe must enter the real outbound scheduler");
+            .expect("control message must enter the real outbound scheduler");
     }
     expected_by_node
 }

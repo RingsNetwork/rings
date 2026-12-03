@@ -18,7 +18,7 @@ The script verifies the archive's SHA-256 checksum and installs `rings` to `/usr
 `--version vX.Y.Z` to install a specific tag:
 
 ```sh
-curl -fsSL https://rings.rs/install.sh | sh -s -- --version v1.0.0-pre.13
+curl -fsSL https://rings.rs/install.sh | sh -s -- --version v1.0.0-pre.14
 ```
 
 You can also download an archive directly from
@@ -26,8 +26,8 @@ You can also download an archive directly from
 place `rings` on your `PATH`:
 
 ```bash
-shasum -a 256 -c rings-v1.0.0-pre.13-aarch64-apple-darwin.zip.sha256
-unzip rings-v1.0.0-pre.13-aarch64-apple-darwin.zip
+shasum -a 256 -c rings-v1.0.0-pre.14-aarch64-apple-darwin.zip.sha256
+unzip rings-v1.0.0-pre.14-aarch64-apple-darwin.zip
 install -m 755 rings /usr/local/bin/rings
 rings --version
 ```
@@ -88,6 +88,8 @@ rings [OPTIONS] <COMMAND>
 * `peer`: manage connected peers (`list`, `disconnect`).
 * `send`: deliver a namespaced payload (`send message <TO_DID> <NAMESPACE> <DATA>`).
 * `service`: register or look up a named service provider (`register`, `lookup`).
+* `registry`: inspect raw normalized elements of a DHT registry topic (`registry lookup <TOPIC>`).
+* `onion`: inspect onion-exit descriptors or evaluate 1-stage Kleisli `invoke` loops (`onion exits`, `onion invoke`).
 * `inspect`: inspect local swarm peers, successor list, predecessor, and finger table.
 
 See [Operate a Node from the CLI](cli.md) for the full CLI reference and [Interactive Terminal UI (TUI)](tui.md) for `rings-tui`.

@@ -32,7 +32,7 @@ impl Consultations {
     fn predicate<'a>(&'a self, ring: &'a PeerRing, peer: Did) -> impl Fn(Did) -> bool + 'a {
         move |candidate| {
             self.evaluations.set(self.evaluations.get() + 1);
-            if ring.topology_transition.try_lock().is_err() {
+            if ring.topology.try_lock().is_err() {
                 self.locked.set(self.locked.get() + 1);
             }
             candidate == peer

@@ -19,7 +19,7 @@ pub(super) fn pack_delegation_parts(
     algorithm: &str,
     delegator_did: Did,
     delegatee_did: Did,
-    ts_ms: u128,
+    ts_ms: u64,
     ttl_ms: u64,
 ) -> String {
     format!("rings-delegation-v1\n{algorithm}\n{delegator_did}\n{delegatee_did}\n{ts_ms}\n{ttl_ms}")
@@ -29,7 +29,7 @@ pub(super) fn pack_delegation_parts(
 pub(super) fn pack_delegation(
     delegator: &Account,
     delegatee_did: Did,
-    ts_ms: u128,
+    ts_ms: u64,
     ttl_ms: u64,
 ) -> String {
     let verifier = delegator.account_verifier();
@@ -65,8 +65,8 @@ pub struct Delegation {
     pub(super) delegator: Account,
     /// Delegation lifetime.
     pub(super) ttl_ms: u64,
-    /// Timestamp when the delegation was created.
-    pub(super) ts_ms: u128,
+    /// Timestamp when the delegation was created in Unix epoch milliseconds.
+    pub(super) ts_ms: u64,
     /// Delegator signature authorizing the delegatee key.
     pub(super) delegator_signature: Vec<u8>,
 }
@@ -85,7 +85,7 @@ impl Delegation {
 
     /// Return the Unix epoch millisecond at which this delegation became valid.
     pub const fn created_at_ms(&self) -> u128 {
-        self.ts_ms
+        self.ts_ms as u128
     }
 
     /// Return the authorized lifetime of this delegation in milliseconds.
@@ -93,15 +93,15 @@ impl Delegation {
         self.ttl_ms
     }
 
-    /// Return the saturating Unix epoch millisecond at which this delegation expires.
+    /// Return the Unix epoch millisecond at which this delegation expires.
     pub fn expires_at_ms(&self) -> u128 {
-        self.ts_ms.saturating_add(u128::from(self.ttl_ms))
+        u128::from(self.ts_ms).saturating_add(u128::from(self.ttl_ms))
     }
 
     /// Check whether this delegation is not yet valid at `at_ms`, allowing up to
     /// [`TS_OFFSET_TOLERANCE_MS`] of future clock skew.
     pub const fn is_not_yet_valid_at(&self, at_ms: u128) -> bool {
-        self.ts_ms.saturating_sub(TS_OFFSET_TOLERANCE_MS) > at_ms
+        (self.ts_ms as u128).saturating_sub(TS_OFFSET_TOLERANCE_MS) > at_ms
     }
 
     /// Check whether this delegation has expired.
@@ -110,11 +110,8 @@ impl Delegation {
     }
 
     /// Check whether this delegation had expired at the instant `at_ms`.
-    ///
-    /// Total over every stamp: a lifetime that overflows the clock saturates, so a delegation
-    /// that arrives unsigned on a link (carried inline) cannot make this end panic.
     pub fn is_expired_at(&self, at_ms: u128) -> bool {
-        at_ms > self.ts_ms.saturating_add(u128::from(self.ttl_ms))
+        at_ms > u128::from(self.ts_ms).saturating_add(u128::from(self.ttl_ms))
     }
 
     /// Verify the delegator's cryptographic signature over this delegation's packed transcript,
@@ -277,22 +274,17 @@ impl Delegation {
             delegatee_did: Did::from(u32::MAX),
             delegator: Account::Bls12381(PublicKey([u8::MAX; 48])),
             ttl_ms: u64::MAX,
-            ts_ms: u128::MAX,
+            ts_ms: u64::MAX,
             delegator_signature: vec![u8::MAX; SignatureAlgorithm::Bls12381.signature_len()],
         }
     }
 
     /// A second widest delegation distinct from [`Self::widest_for_test`], so non-diagonal
-    /// (`origin != hop`) envelope supremum tests exercise `WireHopVerification::Distinct`.
+    /// (`origin != hop`) envelope supremum tests exercise `PacketRoute::Forwarded`.
     pub(crate) fn widest_distinct_for_test() -> Self {
         Self {
             delegatee_did: Did::from(u32::MAX - 1),
             ..Self::widest_for_test()
         }
-    }
-
-    /// A delegatee key that signs under [`Self::widest_for_test`].
-    pub(crate) fn widest_key_for_test() -> super::DelegateeKey {
-        super::DelegateeKey::from_parts(Self::widest_for_test(), crate::ecc::SecretKey::random())
     }
 }

@@ -21,7 +21,7 @@ pub struct DelegationBuilder {
     /// Requested delegation time-to-live in milliseconds.
     ttl_ms: u64,
     /// Creation timestamp in Unix epoch milliseconds.
-    ts_ms: u128,
+    ts_ms: u64,
     /// Delegator signature bytes over the unsigned delegation proof.
     delegator_signature: Vec<u8>,
 }
@@ -39,7 +39,7 @@ impl DelegationBuilder {
             delegator_entity,
             delegator_type,
             ttl_ms: DEFAULT_DELEGATION_TTL_MS,
-            ts_ms: utils::get_epoch_ms(),
+            ts_ms: u64::try_from(utils::get_epoch_ms()).unwrap_or(u64::MAX),
             delegator_signature: vec![],
         }
     }
@@ -94,7 +94,7 @@ impl DelegationBuilder {
 
     /// Set the delegation creation timestamp in milliseconds since the Unix epoch.
     pub fn set_ts(mut self, ts_ms: u128) -> Self {
-        self.ts_ms = ts_ms;
+        self.ts_ms = u64::try_from(ts_ms).unwrap_or(u64::MAX);
         self
     }
 

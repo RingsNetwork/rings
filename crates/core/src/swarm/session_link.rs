@@ -82,7 +82,7 @@ use crate::error::Result;
 use crate::message::DelegationRef;
 use crate::message::LinkControl;
 use crate::message::MessagePayload;
-use crate::message::PerSlot;
+use crate::message::PacketSlots;
 use crate::message::SlotEncoding;
 use crate::message::WirePayload;
 use crate::swarm::transport::DELIVERY_BOUND;
@@ -107,12 +107,9 @@ pub(crate) const LEASE_MARGIN_MS: u128 = DELIVERY_BOUND.as_millis();
 /// under `Δ + G` together.
 pub(crate) const LEASE_GRACE_MS: u128 = DELIVERY_BOUND.as_millis();
 
-/// The room each slot may fill in the receiver's table: the origin slot leaves
-/// [`LINK_PEER_RESERVE`] leases to the hop slot.
-const SLOT_ROOM: PerSlot<usize> = PerSlot {
-    origin: LESSOR_TABLE_CAPACITY - LINK_PEER_RESERVE,
-    hop: LESSOR_TABLE_CAPACITY,
-};
+/// The room a relayed origin slot may fill in the receiver's table, leaving
+/// [`LINK_PEER_RESERVE`] leases to the link peer's own (hop / `OriginOnly`) delegations.
+const ORIGIN_SLOT_ROOM: usize = LESSOR_TABLE_CAPACITY - LINK_PEER_RESERVE;
 
 const _: () = assert!(LINK_PEER_RESERVE < LESSOR_TABLE_CAPACITY);
 const _: () = assert!(LEASE_MARGIN_MS + LEASE_GRACE_MS < LEASE_MS / 2);
@@ -328,7 +325,7 @@ impl Lease {
 /// granted each, if any.
 ///
 /// ```text
-///   encode  : S × Generation × Payload × Time → S × PerSlot<DelegationRef>
+///   encode  : S × Generation × Payload × Time → S × PacketSlots<DelegationRef>
 ///   observe : S × Generation × LinkControl × Time → S
 /// ```
 #[derive(Debug)]
@@ -365,23 +362,23 @@ impl DelegationLessee {
         self.is_current(generation)
     }
 
-    /// Decide how each slot of `payload` travels on `generation` at `now_ms`, and remember
+    /// Decide how each active slot of `payload` travels on `generation` at `now_ms`, and remember
     /// what was sent inline.
     ///
     /// A slot whose delegation the peer leased, with more than `Δ` of the lease and of its own
     /// lifetime left, travels by digest; every other slot travels inline, and the delegation
     /// enters the table, unleased, if it was not held. Refused with
-    /// [`Error::DelegationExpiresWithinMargin`] when `delegations.hop` expires within `Δ` or
-    /// `delegations.origin` has already reached its expiry (`expires_at_ms() <= now_ms`).
+    /// [`Error::DelegationExpiresWithinMargin`] when `delegations.hop()` expires within `Δ` or
+    /// `delegations.origin()` has already reached its expiry (`expires_at_ms() <= now_ms`).
     pub(crate) fn encode<'a>(
         &mut self,
         generation: u64,
         payload: &'a MessagePayload,
         now_ms: u128,
-    ) -> Result<PerSlot<DelegationRef<'a>>> {
+    ) -> Result<PacketSlots<DelegationRef<'a>>> {
         let delegations = payload.delegations();
-        if within_margin(delegations.hop.expires_at_ms(), now_ms)
-            || delegations.origin.expires_at_ms() <= now_ms
+        if within_margin(delegations.hop().expires_at_ms(), now_ms)
+            || delegations.origin().expires_at_ms() <= now_ms
         {
             return Err(Error::DelegationExpiresWithinMargin);
         }
@@ -390,10 +387,7 @@ impl DelegationLessee {
         }
         self.sent
             .evict(|entry| entry.delegation.is_expired_at(now_ms));
-        Ok(PerSlot {
-            origin: self.encode_slot(delegations.origin, now_ms)?,
-            hop: self.encode_slot(delegations.hop, now_ms)?,
-        })
+        delegations.try_map(|delegation| self.encode_slot(delegation, now_ms))
     }
 
     /// [`Self::encode`] for one slot of the current generation.
@@ -433,12 +427,15 @@ impl DelegationLessee {
         if !self.is_current(generation) {
             return;
         }
-        let Some(entry) = self.sent.get_mut(control.digest()) else {
+        let Some(digest) = control.session_digest() else {
+            return;
+        };
+        let Some(entry) = self.sent.get_mut(digest) else {
             return;
         };
         entry.annotation = match *control {
             LinkControl::Known { remaining_ms, .. } => {
-                let received = Lease::received(remaining_ms, now_ms);
+                let received = Lease::received(u128::from(remaining_ms), now_ms);
                 Some(
                     entry
                         .annotation
@@ -446,6 +443,7 @@ impl DelegationLessee {
                 )
             }
             LinkControl::Unknown(_) => None,
+            LinkControl::Ping(_) | LinkControl::Pong(_) => return,
         };
     }
 }
@@ -455,8 +453,8 @@ impl DelegationLessee {
 pub(crate) struct Confirmation {
     /// The delegation leased.
     pub(crate) digest: DelegationDigest,
-    /// What is left of the lease when it was granted or renewed.
-    pub(crate) remaining_ms: u128,
+    /// What is left of the lease in milliseconds when it was granted or renewed.
+    pub(crate) remaining_ms: u64,
 }
 
 impl From<Confirmation> for LinkControl {
@@ -469,12 +467,12 @@ impl From<Confirmation> for LinkControl {
 }
 
 /// A frame the receiver resolved: the self-contained payload, not yet verified, and how each
-/// slot travelled, which is what [`DelegationLessor::admit_verified`] may learn from it.
+/// active slot travelled, which is what [`DelegationLessor::admit_verified`] may learn from it.
 pub(crate) struct ResolvedFrame {
     /// The self-contained payload; not yet verified.
     pub(crate) payload: MessagePayload,
-    /// How each slot travelled.
-    pub(crate) encoding: PerSlot<SlotEncoding>,
+    /// How each active slot travelled.
+    pub(crate) encoding: PacketSlots<SlotEncoding>,
 }
 
 /// What became of a frame on a link: resolved, or missed with the digests the table lacks.
@@ -506,8 +504,7 @@ impl DelegationLessor {
     pub(crate) fn resolve(&self, frame: Box<WirePayload<'static>>) -> Resolution {
         let missing: Digests = frame
             .delegation_refs()
-            .into_array()
-            .into_iter()
+            .into_iter_slots()
             .filter_map(DelegationRef::digest)
             .filter(|digest| self.leases.get(*digest).is_none())
             .collect();
@@ -539,27 +536,38 @@ impl DelegationLessor {
     ///
     /// So a sender that keeps sending a leased delegation inline (its confirmation lost or
     /// still in flight, or its lease ended) is confirmed again. A delegation that finds no room
-    /// is not leased and not confirmed: it keeps travelling inline. The origin slot leaves
-    /// [`LINK_PEER_RESERVE`] leases to the hop slot.
+    /// is not leased and not confirmed: it keeps travelling inline. A relayed origin slot leaves
+    /// [`LINK_PEER_RESERVE`] leases to the link peer's own (`OriginOnly` or `hop`) slot.
     ///
     /// Pre: `payload` verified at `now_ms`, so each of its delegations is a live, authorized
-    /// delegation; `encoding` is the [`ResolvedFrame::encoding`] it was resolved with.
+    /// delegation (and when `Forwarded`, `origin != hop`); `encoding` is the
+    /// [`ResolvedFrame::encoding`] it was resolved with.
     pub(crate) fn admit_verified(
         &mut self,
         payload: &MessagePayload,
-        encoding: PerSlot<SlotEncoding>,
+        encoding: PacketSlots<SlotEncoding>,
         now_ms: u128,
     ) -> Result<Vec<Confirmation>> {
-        let delegations = payload.delegations();
-        // A peer's own frame carries one delegation in both slots: learn it once, as the hop's.
-        let slots = delegations.zip(encoding).zip(SLOT_ROOM).into_array();
-        let distinct = if delegations.is_diagonal() {
-            &slots[1..]
-        } else {
-            &slots[..]
+        let (first, second) = match (payload.delegations(), encoding) {
+            (PacketSlots::OriginOnly(delegation), PacketSlots::OriginOnly(enc)) => {
+                (Some((delegation, enc, LESSOR_TABLE_CAPACITY)), None)
+            }
+            (
+                PacketSlots::Forwarded { origin, hop },
+                PacketSlots::Forwarded {
+                    origin: origin_enc,
+                    hop: hop_enc,
+                },
+            ) => (
+                Some((origin, origin_enc, ORIGIN_SLOT_ROOM)),
+                Some((hop, hop_enc, LESSOR_TABLE_CAPACITY)),
+            ),
+            (PacketSlots::OriginOnly(_), PacketSlots::Forwarded { .. })
+            | (PacketSlots::Forwarded { .. }, PacketSlots::OriginOnly(_)) => (None, None),
         };
-        let mut confirm = Vec::with_capacity(distinct.len());
-        for &((delegation, encoding), room) in distinct {
+        let mut confirm =
+            Vec::with_capacity(usize::from(first.is_some()) + usize::from(second.is_some()));
+        for (delegation, encoding, room) in [first, second].into_iter().flatten() {
             let digest = delegation.digest()?;
             let granted = Lease::granted(delegation, now_ms);
             let lease = match (encoding, self.leases.get_mut(digest)) {
@@ -585,7 +593,7 @@ impl DelegationLessor {
             if let Some(lease) = lease {
                 confirm.push(Confirmation {
                     digest,
-                    remaining_ms: lease.remaining_at(now_ms),
+                    remaining_ms: u64::try_from(lease.remaining_at(now_ms)).unwrap_or(u64::MAX),
                 });
             }
         }

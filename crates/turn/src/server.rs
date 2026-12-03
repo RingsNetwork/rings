@@ -4403,7 +4403,7 @@ impl TurnServer {
         let ticket = SignedTurnSessionTicket::issue(
             session_id,
             ephemeral_client_pubkey,
-            expires_at_ms,
+            u64::try_from(expires_at_ms).unwrap_or(u64::MAX),
             self.auth_handler.server_key(),
         )?;
 

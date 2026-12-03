@@ -1,13 +1,10 @@
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use bytes::Bytes;
 use futures::channel::oneshot;
 
 use super::capacity::OUTBOUND_DATA_RESERVED_TRANSFERS;
 use super::*;
-use crate::ecc::SecretKey;
-use crate::message::e2e::E2eHandshakeRequest;
 use crate::message::Message;
 
 type TestTransfer = (TransferClass, &'static str);
@@ -218,15 +215,9 @@ fn test_lower_classes_progress_round_robin() {
     let mut queues = TransferQueues::default();
     push(&mut queues, TransferClass::Storage, "storage-1");
     push(&mut queues, TransferClass::Storage, "storage-2");
-    push(&mut queues, TransferClass::E2e, "e2e");
     push(&mut queues, TransferClass::Application, "app");
 
-    assert_eq!(pop_order(queues, 4), vec![
-        "storage-1",
-        "e2e",
-        "app",
-        "storage-2"
-    ]);
+    assert_eq!(pop_order(queues, 3), vec!["storage-1", "app", "storage-2"]);
 }
 
 #[test]
@@ -234,7 +225,6 @@ fn test_every_transfer_class_uses_its_own_lane() {
     let classes = [
         TransferClass::DhtControl,
         TransferClass::Storage,
-        TransferClass::E2e,
         TransferClass::Application,
     ];
     let mut queues = TransferQueues::default();
@@ -255,16 +245,11 @@ fn test_every_transfer_class_uses_its_own_lane() {
 fn test_lower_cursor_wraps_and_skips_idle_lanes() {
     for (previous, expected) in [
         (TransferClass::Application, TransferClass::Storage),
-        (TransferClass::Storage, TransferClass::E2e),
-        (TransferClass::E2e, TransferClass::Application),
+        (TransferClass::Storage, TransferClass::Application),
     ] {
         let mut queues = TransferQueues::default();
         queues.record_frame_admitted(previous);
-        for class in [
-            TransferClass::Storage,
-            TransferClass::E2e,
-            TransferClass::Application,
-        ] {
+        for class in [TransferClass::Storage, TransferClass::Application] {
             push(&mut queues, class, "round-robin");
         }
         assert_eq!(
@@ -286,7 +271,6 @@ fn test_lower_cursor_wraps_and_skips_idle_lanes() {
 fn test_terminal_attempt_advances_the_lower_class_cursor() {
     let mut queues = TransferQueues::default();
     push(&mut queues, TransferClass::Storage, "stale-storage");
-    push(&mut queues, TransferClass::E2e, "e2e");
     push(&mut queues, TransferClass::Application, "application");
 
     let stale = queues
@@ -299,7 +283,7 @@ fn test_terminal_attempt_advances_the_lower_class_cursor() {
     let next = queues
         .pop(|_| true)
         .expect("a failed attempt must yield to the next lower class");
-    assert_eq!(next.item().1, "e2e");
+    assert_eq!(next.item().1, "application");
 }
 
 #[test]
@@ -427,14 +411,12 @@ fn test_transfer_capacity_is_strict_across_permit_lifetimes() {
                 .expect("reserved control capacity must remain available"),
         );
     }
-    for class in [TransferClass::Storage, TransferClass::E2e] {
-        for _ in 0..OUTBOUND_DATA_RESERVED_TRANSFERS {
-            permits.push(
-                capacity
-                    .admit_now(peer, class, 1)
-                    .expect("every data class retains its reserved capacity"),
-            );
-        }
+    for _ in 0..OUTBOUND_DATA_RESERVED_TRANSFERS {
+        permits.push(
+            capacity
+                .admit_now(peer, TransferClass::Storage, 1)
+                .expect("every data class retains its reserved capacity"),
+        );
     }
     assert!(matches!(
         capacity.admit_now(peer, TransferClass::DhtControl, 1),
@@ -451,7 +433,7 @@ fn test_transfer_capacity_is_strict_across_permit_lifetimes() {
     assert!(backpressure.is_deferrable_data_plane_send());
     assert!(!backpressure.records_peer_send_failure());
     permits.pop();
-    assert!(capacity.admit_now(peer, TransferClass::E2e, 1).is_ok());
+    assert!(capacity.admit_now(peer, TransferClass::Storage, 1).is_ok());
 }
 
 #[test]
@@ -645,30 +627,30 @@ fn test_final_handle_drop_requests_stop_before_channel_close() {
 
 #[test]
 fn test_message_classification_is_local_and_control_first() {
-    let dht = Message::ProbeRequest(crate::message::test_probe_request(1));
-    let storage = Message::SyncEntriesWithSuccessor(crate::message::SyncEntriesWithSuccessor {
-        purpose: crate::dht::StorageSyncPurpose::AdditiveRepair,
-        destination: crate::dht::StorageSyncDestination::PhysicalOwner(Did::from(1_u32)),
-        data: Vec::new(),
+    let dht = Message::NotifyPredecessorSend(crate::message::NotifyPredecessorSend {
+        did: Did::from(1_u32),
     });
-    let requester_public_key = SecretKey::random().pubkey();
-    let e2e = Message::E2eHandshakeRequest(E2eHandshakeRequest::new(requester_public_key));
+    let storage = Message::EntrySync(crate::message::EntrySync::Push(
+        crate::message::EntrySyncPush {
+            purpose: crate::dht::StorageSyncPurpose::AdditiveRepair,
+            destination: crate::dht::StorageSyncDestination::PhysicalOwner(Did::from(1_u32)),
+            data: Vec::new(),
+        },
+    ));
     let query = Message::QueryForTopoInfoSend(crate::message::QueryForTopoInfoSend::new_for_sync(
         Did::from(2_u32),
     ));
-    let chunk = Message::Chunk(crate::chunk::Chunk {
-        chunk: [0, 1],
-        data: Bytes::new(),
-        meta: crate::chunk::ChunkMeta::default(),
-    });
     let app = Message::custom(b"hello").expect("custom message must build");
+    let e2e_app = Message::app(
+        crate::message::ProtocolId::E2E,
+        bytes::Bytes::from_static(b"e2e"),
+    );
 
-    assert_wire_classification(&dht, "ProbeRequest", TransferClass::DhtControl);
-    assert_wire_classification(&storage, "SyncEntriesWithSuccessor", TransferClass::Storage);
-    assert_wire_classification(&app, "CustomMessage", TransferClass::Application);
-    assert_wire_classification(&e2e, "E2eHandshakeRequest", TransferClass::E2e);
+    assert_wire_classification(&dht, "NotifyPredecessorSend", TransferClass::DhtControl);
+    assert_wire_classification(&storage, "EntrySync", TransferClass::Storage);
+    assert_wire_classification(&app, "App", TransferClass::Application);
+    assert_wire_classification(&e2e_app, "App", TransferClass::Application);
     assert_wire_classification(&query, "QueryForTopoInfoSend", TransferClass::DhtControl);
-    assert_wire_classification(&chunk, "Chunk", TransferClass::Application);
 }
 
 #[cfg(not(target_family = "wasm"))]

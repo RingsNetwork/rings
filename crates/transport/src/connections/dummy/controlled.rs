@@ -7,6 +7,10 @@ use tokio::sync::watch;
 
 pub use super::delay::mix_seed;
 use super::set_parked;
+use super::state::FAULT_WIRE_MODE;
+use super::state::HELD_PARTITION_SIGNALS;
+use super::state::PARTITIONED_CONNS;
+use super::state::SILENTLY_KILLED_CONNS;
 use super::ACTIVE_DELIVERY_GATE;
 use super::CLOSE_PENDING;
 use super::CONNS;
@@ -129,6 +133,8 @@ pub enum QueuedDeliveryKind {
     ChannelOpen,
     /// The data channel closed.
     ChannelClose,
+    /// Remotely induced connection teardown emitted when the paired endpoint calls `close()`.
+    RemotePeerClose,
     /// One exact callback payload, before core decoding and dispatch, and the lane it travels
     /// on: a schedule that keeps the transport's lane law delivers one lane's messages in
     /// their enqueue order.
@@ -140,6 +146,10 @@ pub enum QueuedDeliveryKind {
 pub fn enable(on: bool) {
     CONTROLLED.with(|c| c.set(on));
     CONTROLLED_LINKS.with(|links| links.borrow_mut().clear());
+    SILENTLY_KILLED_CONNS.with(|killed| killed.borrow_mut().clear());
+    FAULT_WIRE_MODE.with(|mode| mode.set(false));
+    PARTITIONED_CONNS.with(|gens| gens.borrow_mut().clear());
+    HELD_PARTITION_SIGNALS.with(|held| held.borrow_mut().clear());
     if on {
         DELIVERY.with(|state| state.borrow_mut().reset());
     } else {
@@ -205,6 +215,74 @@ pub fn is_seeded() -> bool {
 /// Whether the process-wide registry retains this connection generation.
 pub fn is_connection_registered(id: &str) -> bool {
     CONNS.contains_key(id)
+}
+
+/// Test hook: abruptly terminate `generation_id` (`kill -9` / sudden power loss), deregistering
+/// it from `CONNS` and aborting its background listener **without** emitting local or remote
+/// `Disconnected` / `Closed` callbacks, while blackholing subsequent remote sends aimed at it.
+pub fn kill_connection_silently(generation_id: &str) -> bool {
+    SILENTLY_KILLED_CONNS.with(|killed| {
+        killed.borrow_mut().insert(generation_id.to_string());
+    });
+    let Some(conn) = CONNS.get(generation_id).map(|entry| Arc::clone(&*entry)) else {
+        return false;
+    };
+    super::DummyRetirementFence::new(&conn).kill_silently();
+    true
+}
+
+/// Enable or disable DST wire-fault fidelity mode on the current test thread.
+pub fn set_fault_wire_mode(on: bool) {
+    FAULT_WIRE_MODE.with(|mode| mode.set(on));
+}
+
+/// Mark or unmark `generation_id` as isolated by a network partition or directed cut.
+///
+/// While partitioned (`true`), credit signals emitted by `generation_id` are withheld from
+/// crossing the severed link; when unpartitioned (`false`), any signals withheld on a still-open
+/// surviving link are flushed to resynchronize cumulative `(ℕ, max)` flow-control credit.
+pub fn set_link_partitioned(generation_id: &str, partitioned: bool) {
+    let was_removed = PARTITIONED_CONNS.with(|gens| {
+        let mut set = gens.borrow_mut();
+        if partitioned {
+            set.insert(generation_id.to_string());
+            false
+        } else {
+            set.remove(generation_id)
+        }
+    });
+    if !was_removed {
+        return;
+    }
+    let released: Vec<_> = HELD_PARTITION_SIGNALS.with(|held| {
+        let all = std::mem::take(&mut *held.borrow_mut());
+        let mut matching = Vec::new();
+        let mut kept = Vec::new();
+        for (id, lane, signal) in all {
+            if id == generation_id {
+                matching.push((lane, signal));
+            } else {
+                kept.push((id, lane, signal));
+            }
+        }
+        *held.borrow_mut() = kept;
+        matching
+    });
+    if released.is_empty() {
+        return;
+    }
+    let Some(conn) = CONNS.get(generation_id).map(|entry| Arc::clone(&*entry)) else {
+        return;
+    };
+    if super::state::is_silently_killed_remote(&conn.remote_rand_id) {
+        return;
+    }
+    let Some(remote) = conn.remote_conn() else {
+        return;
+    };
+    for (lane, signal) in released {
+        remote.callback.link_credit().apply(lane, signal);
+    }
 }
 
 /// Test hook: override the `max_message_size` the dummy backend reports on this thread (`0`

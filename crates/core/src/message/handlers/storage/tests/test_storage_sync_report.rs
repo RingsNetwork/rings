@@ -24,8 +24,10 @@ use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::handlers::HandlerContext;
+use crate::message::types::EntrySync;
+use crate::message::types::EntrySyncPush;
+use crate::message::types::EntrySyncReport;
 use crate::message::types::Message;
-use crate::message::types::SyncEntriesWithSuccessor;
 use crate::message::HandleMsg;
 use crate::message::MessageHandler;
 use crate::message::MessagePayload;
@@ -64,25 +66,26 @@ async fn test_sync_entries_handler_reports_persisted_entries() -> Result<()> {
         PeerRingAction::Some(owner) if owner == receiver.did()
     ));
     let stored_entry = entry.clone().try_into_storage_entry()?;
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(receiver.did()),
         data: vec![PlacedEntry::new(placement_key, entry.clone())],
     };
+    let wire_msg = EntrySync::Push(sync_msg);
     let context = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(sync_msg.clone()),
+        Message::EntrySync(wire_msg.clone()),
         sender.swarm.transport.message_signer(),
         receiver.did(),
         receiver.did(),
     )?;
 
     receiver_handler
-        .handle(&HandlerContext::unbound_for_test(&context), &sync_msg)
+        .handle(&HandlerContext::unbound_for_test(&context), &wire_msg)
         .await?;
 
     let payload = next_payload_for_tx(&sender, context.transaction.tx_id).await?;
     match payload.transaction.data::<Message>()? {
-        Message::SyncEntriesWithSuccessorReport(report) => {
+        Message::EntrySyncReport(EntrySyncReport::Persisted(report)) => {
             assert_eq!(report.acks, vec![SyncedEntryAck::new(
                 placement_key,
                 stored_entry.clone()
@@ -90,7 +93,7 @@ async fn test_sync_entries_handler_reports_persisted_entries() -> Result<()> {
         }
         message => {
             return Err(Error::InvalidMessage(format!(
-                "expected SyncEntriesWithSuccessorReport, got {message:?}"
+                "expected EntrySyncReport::Persisted, got {message:?}"
             )))
         }
     }
@@ -137,7 +140,7 @@ async fn test_persist_synced_entries_relocates_a_relay_carrier_from_a_holder_alo
         EntryKind::Data,
     );
     let inbox = inbox_held_by_a_stranger(receiver.did())?;
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(receiver.did()),
         data: vec![
@@ -187,7 +190,7 @@ async fn charges_of(node: &Node, topic: Did) -> Result<Vec<Principal>> {
         .removal_storage
         .get(&key)
         .await?
-        .map(|record| record.removes.iter().map(|remove| remove.charge).collect())
+        .map(|record| record.tombstone_charges())
         .unwrap_or_default())
 }
 
@@ -222,7 +225,7 @@ async fn test_a_hand_off_from_the_previous_owner_is_charged_to_custody() -> Resu
     for (index, (purpose, sender, charged)) in cases.into_iter().enumerate() {
         let topic = Did::from(20u32 + u32::try_from(index).unwrap_or_default());
         let carrier = removes_only_carrier(topic, 2, now_ms, "hand-off")?;
-        let sync_msg = SyncEntriesWithSuccessor {
+        let sync_msg = EntrySyncPush {
             purpose,
             destination: StorageSyncDestination::PhysicalOwner(receiver.did()),
             data: vec![PlacedEntry::new(topic, carrier)],
@@ -251,7 +254,7 @@ async fn test_persist_synced_entries_returns_acks_for_owned_entries() -> Result<
     );
     let placement_key = entry.did;
     let stored_entry = entry.clone().try_into_storage_entry()?;
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(receiver.did()),
         data: vec![PlacedEntry::new(placement_key, entry.clone())],
@@ -312,13 +315,14 @@ async fn test_sync_entries_handler_skips_entries_owned_by_another_virtual_owner(
         .storage
         .put(&placement_key.to_string(), &stored_entry)
         .await?;
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(receiver.did()),
         data: vec![PlacedEntry::new(placement_key, entry)],
     };
+    let wire_msg = EntrySync::Push(sync_msg.clone());
     let context = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(sync_msg.clone()),
+        Message::EntrySync(wire_msg.clone()),
         sender.swarm.transport.message_signer(),
         receiver.did(),
         receiver.did(),
@@ -333,7 +337,7 @@ async fn test_sync_entries_handler_skips_entries_owned_by_another_virtual_owner(
     let receiver_handler = MessageHandler::new(receiver.swarm.transport.clone());
 
     receiver_handler
-        .handle(&HandlerContext::unbound_for_test(&context), &sync_msg)
+        .handle(&HandlerContext::unbound_for_test(&context), &wire_msg)
         .await?;
 
     assert_eq!(
@@ -346,12 +350,12 @@ async fn test_sync_entries_handler_skips_entries_owned_by_another_virtual_owner(
     );
     let payload = next_payload_for_tx(&sender, context.transaction.tx_id).await?;
     match payload.transaction.data::<Message>()? {
-        Message::SyncEntriesWithSuccessorReport(report) => {
+        Message::EntrySyncReport(EntrySyncReport::Persisted(report)) => {
             assert!(report.acks.is_empty());
         }
         message => {
             return Err(Error::InvalidMessage(format!(
-                "expected SyncEntriesWithSuccessorReport, got {message:?}"
+                "expected EntrySyncReport::Persisted, got {message:?}"
             )))
         }
     }
@@ -376,13 +380,13 @@ fn physical_destination_fixture() -> Result<(Node, [Did; 5])> {
 
 /// Route `destination` as `PhysicalOwner` through `node`'s sync handler.
 fn physical_owner_next_hop(node: &Node, destination: Did) -> Result<Option<Did>> {
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::OwnershipHandoff,
         destination: StorageSyncDestination::PhysicalOwner(destination),
         data: vec![],
     };
     let context = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(msg.clone()),
+        Message::EntrySync(EntrySync::Push(msg.clone())),
         node.swarm.transport.message_signer(),
         node.did(),
         destination,
@@ -434,7 +438,7 @@ async fn test_sync_entries_physical_destination_routes_by_physical_did_not_stora
     Ok(())
 }
 
-/// Regression test for #1343: when forwarding `SyncEntriesWithSuccessor`, even if the final
+/// Regression test for #1343: when forwarding `EntrySyncPush`, even if the final
 /// `destination` has a direct transport link, `forward_payload` must preserve the topology-proved
 /// `next_hop` (`head`) so `ChunkSendPermit::StorageSyncRoute` permits the transfer instead of
 /// cancelling it as `RouteNoLongerPermitted` and recording `Forwarded` / `Failed`.
@@ -538,13 +542,13 @@ async fn test_sync_entries_handler_preserves_topology_hop_when_destination_is_co
         vec![Bytes::from("multi-hop sync")],
         EntryKind::Data,
     );
-    let sync_msg = SyncEntriesWithSuccessor {
+    let sync_msg = EntrySync::Push(EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(destination.did()),
         data: vec![PlacedEntry::new(entry.did, entry)],
-    };
+    });
     let inbound_context = MessagePayload::new_send(
-        Message::SyncEntriesWithSuccessor(sync_msg.clone()),
+        Message::EntrySync(sync_msg.clone()),
         MessageSigner::new(&origin_key, crate::tests::TEST_NETWORK_ID),
         forwarder.did(),
         destination.did(),
@@ -570,15 +574,14 @@ async fn test_sync_entries_handler_preserves_topology_hop_when_destination_is_co
     );
 
     let observations = probe_on_activity(
-        "forwarded SyncEntriesWithSuccessor observation recorded",
+        "forwarded EntrySync observation recorded",
         TEST_HANG_GUARD,
         || async {
             let snapshot = observer.0.lock().map_err(|_| Error::LockPoisoned)?.clone();
             Ok(snapshot
                 .iter()
                 .any(|obs| {
-                    obs.activity == MessageActivity::Forwarded
-                        && obs.message_class == "SyncEntriesWithSuccessor"
+                    obs.activity == MessageActivity::Forwarded && obs.message_class == "EntrySync"
                 })
                 .then_some(snapshot))
         },
@@ -587,18 +590,18 @@ async fn test_sync_entries_handler_preserves_topology_hop_when_destination_is_co
     assert!(
         observations.iter().any(|obs| {
             obs.activity == MessageActivity::Forwarded
-                && obs.message_class == "SyncEntriesWithSuccessor"
+                && obs.message_class == "EntrySync"
                 && obs.outcome == ObservationOutcome::Succeeded
         }),
-        "expected Forwarded/SyncEntriesWithSuccessor/Succeeded observation, got {observations:?}"
+        "expected Forwarded/EntrySync/Succeeded observation, got {observations:?}"
     );
     assert!(
         !observations.iter().any(|obs| {
             obs.activity == MessageActivity::Forwarded
-                && obs.message_class == "SyncEntriesWithSuccessor"
+                && obs.message_class == "EntrySync"
                 && obs.outcome == ObservationOutcome::Failed
         }),
-        "forwarded SyncEntriesWithSuccessor must not fail with RouteNoLongerPermitted: {observations:?}"
+        "forwarded EntrySync must not fail with RouteNoLongerPermitted: {observations:?}"
     );
     Ok(())
 }

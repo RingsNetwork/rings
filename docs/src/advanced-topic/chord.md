@@ -57,7 +57,7 @@ which hands them over its direct link. Every other report goes straight to the o
 `reply_via` reflects at most one bounded answer per request. A connection answer needs neither:
 it retraces the path its offer recorded, as the next paragraph describes.
 
-Connect signaling does not wait for convergence either. A `ConnectNodeSend` records the
+Connect signaling does not wait for convergence either. An initiator `Message::Connect` records the
 relays it crosses, outside every signature and bounded by the hop budget, and its answer retraces
 them, each hop a link the offer itself just crossed, instead of being routed afresh over a view
 that may have just dead-ended. When two nodes offer to each other at once, an offer still being
@@ -90,7 +90,7 @@ liveness timeout:
 
 1. **Relay carrier handoff (`hand_off_relay_carriers_for_leave`)**: if the departing node holds
    offline relay-inbox carriers, it hands them to its next live holders via
-   `SyncEntriesWithSuccessor` and waits for acknowledgements before removing local state.
+   `EntrySync::Push` (`EntrySyncPush`) and waits for `EntrySyncReport::Persisted` acknowledgements before removing local state.
 2. **Authenticated `Message::Leave`**: the node transmits `Leave { successor_list }` to its
    `leave_targets()` (primary predecessor, successor head, and secondary predecessors). Receiving
    peers remove only the authenticated sender and promote routable successor replacements from the
@@ -219,21 +219,21 @@ survives.
   been online for 2 minutes (at least four stabilization periods). Until then it routes and
   fetches its own mail, but is no member, so a node that leaves within its first minutes never
   pays a member's copies. When its gate opens it declares the change to its connected peers
-  (`DeclareRelayCustody`); later peers read it in the handshake.
+  (`RelayCustodyRoute::Declare`); later peers read it in the handshake and topology sync.
 - **Chain replication.** The holder takes a hold and forwards it byte for byte to its next
-  member (`ReplicateRelayHold`), which forwards it on to the chain's end. Acknowledgements return
+  member (`EntryMutate::RelayReplica`), which forwards it on to the chain's end. Acknowledgements return
   from the end, each member acknowledging the member it came from once the rest of the chain
   did, and the holder acknowledges the writer last: an acknowledged hold is held by every member,
   `r` of them, or every holder of a ring with fewer. A forward sent again, on the writer's resend,
   carries the hold's digest alone.
 - **Next member.** A member's next member is the first holder after it. It is in the member's
   successor list, or past it: then the member asks the owner of the key just past its list
-  (`FindRelayHolder`), which names the first holder at or after it, or the last node it places to
+  (`RelayCustodyRoute::FindHolder`), which names the first holder at or after it, or the last node it places to
   ask past again, and the member caches the answer until its successor list changes.
 - **Chain repair.** Every carrier a member keeps has the same chain neighbours, its previous
   holder `p₁` and its next holder `n₁`, but at the chain's ends, so each repair pass sends one
-  digest set to each (`RelayCarrierDigests`), and a neighbour asks only for the carriers it lacks
-  or holds otherwise (`RelayCarriersWanted`): at most two repair messages per node and pass,
+  rateless RIBLT sketch to each (`EntrySync::ReconcileSketch`), and a neighbour asks only for the carriers it lacks
+  or holds otherwise (`EntrySyncReport::ReconcileRequest`): at most two initial sketch messages per node and pass,
   whatever the carriers it keeps. A node that keeps a carrier and is no member any more hands it
   to the members and deletes its copy only after a member acknowledges holding it.
 - **Event-driven repair.** The loss of a chain neighbour, by a closed connection or a failed
@@ -253,7 +253,7 @@ survives.
   copy is admitted only from its previous or its next member.
 - **Fetch and removal.** A recipient that holds relay mail reads its inbox from its own store;
   one that does not fetches it from its members, the holder first and then down the chain to
-  the next it can reach (`FetchRelayInbox`, answered only to the recipient itself), and removes what it
+  the next it can reach (`EntryQuery::RelayInbox`, answered only to the recipient itself via `EntryQueryReport::RelayInbox`), and removes what it
   delivered at the member it read it from. No report restricts relay custody: a lagging
   member's copy, or a new holder's before its hand-off lands, may miss an element that still
   exists.
@@ -273,10 +273,10 @@ then searches round the ring for members.
   hold refuses it with `RelayCarrierNotHeldHere` rather than pass it on, so two views that
   disagree cannot bounce it.
 - **Kept until acknowledged.** A writer keeps every hold it sends until the holder it sent it
-  to acknowledges taking it (`RelayCarrierHeld`), and sends every hold still kept again on each
+  to acknowledges taking it (`EntryMutateReport::RelayCustody` with `StoreOutcome::Stored`), and sends every hold still kept again on each
   repair pass, to the holder its view then names, until a holder takes it or the message's
   sender proof expires (10 minutes by default). A resend is byte-identical, so a holder that
-  took it already only acknowledges it again. A refusal (`RelayCarrierRefused`) only lets the
+  took it already only acknowledges it again. A refusal (`EntryMutateReport::RelayCustody` with `StoreOutcome::Refused`) only lets the
   writer send sooner, so a lost acknowledgement or refusal costs a resend, never the mail.
   Both name the hold by its digest and count only from the node it was sent to. A writer keeps
   at most 64 holds unacknowledged and refuses another to its local sender
@@ -296,7 +296,7 @@ then searches round the ring for members.
   relay-capable node joining inside a run takes custody back from the holder after it. Each move is
   an ownership hand-off acknowledged by the new holder before the old one deletes. A carrier whose
   owner the old holder cannot place is offered to both ends of its view and to the holder the key's
-  owner names: the owner always places its own keys, so the old holder asks it (`FindRelayHolder`). The new holder takes a carrier only for a key its own view makes it hold, from a node
+  owner names: the owner always places its own keys, so the old holder asks it (`RelayCustodyRoute::FindHolder`). The new holder takes a carrier only for a key its own view makes it hold, from a node
   that holds relay mail: custody can jump between holders that do not know each other, as when a
   holder gives back the keys of a run a relay-capable node joined.
 

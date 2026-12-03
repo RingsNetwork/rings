@@ -58,7 +58,7 @@ use crate::dht::ReplicaAcknowledgement;
 use crate::dht::ReplicationStep;
 use crate::dht::StorageSyncPurpose;
 use crate::ecc::SecretKey;
-use crate::message::RelayHoldDigest;
+use crate::message::OperationDigest;
 use crate::storage::MemStorage;
 use crate::tests::held_inbox_for;
 
@@ -255,7 +255,7 @@ impl RelayRings {
 /// Real 4-node [`PeerRing`] fixture `h₀ -> x -> h₁ -> h₂ -> h₀` with `s = 1, r = 2`.
 struct RelayRingFixture {
     rings: RelayRings,
-    hold_digest: RelayHoldDigest,
+    hold_digest: OperationDigest,
     hold_op: EntryOperation,
     carrier_entry: Entry,
 }
@@ -272,7 +272,7 @@ impl RelayRingFixture {
         let hold_op = EntryOperation::Extend(inbox)
             .stamped(MODEL_NOW_MS, h0_id)
             .unwrap();
-        let hold_digest = RelayHoldDigest::of(&hold_op).unwrap();
+        let hold_digest = OperationDigest::of(&hold_op).unwrap();
         let carrier_entry = hold_op.entry().clone().try_into_storage_entry().unwrap();
 
         Self {

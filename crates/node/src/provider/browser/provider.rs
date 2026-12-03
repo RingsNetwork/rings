@@ -38,7 +38,6 @@ use crate::consts::TRANSACTION_REPLAY_STORAGE_CAPACITY;
 use crate::error::Error;
 use crate::error::Result as NodeResult;
 use crate::mail::registration::MailOffer;
-use crate::measure::EvidenceStorage;
 use crate::measure::MeasureStorage;
 use crate::onion::https::OnionHttpsClient;
 use crate::onion::https_onion_exit_services;
@@ -143,7 +142,7 @@ fn wrapped_signer(signer: js_sys::Function) -> AsyncSigner {
 /// beyond it is refused, never evicting held mail (the budget law of a retained store).
 const RELAY_STORAGE_ROWS: u32 = 1024;
 
-/// Acquire the exclusive Web Lock `rings-node/<storage_name>` (#1055) and open the seven
+/// Acquire the exclusive Web Lock `rings-node/<storage_name>` (#1055) and open the six
 /// IndexedDB stores of `storage_name` under it.
 ///
 /// Law: if another tab or node in this origin holds `rings-node/<storage_name>`, this fails
@@ -160,8 +159,6 @@ const RELAY_STORAGE_ROWS: u32 = 1024;
 ///   error so tombstoned data can never resurrect across reloads.
 /// - **Peer measurement store** (`Disposable`, 50,000 rows, [`DEFAULT_STORAGE_CAPACITY`]): falls
 ///   back to in-memory storage.
-/// - **Provisional evidence store** (`Disposable`, 2 rows, [`DEFAULT_STORAGE_CAPACITY`]): required;
-///   fails closed on open error.
 /// - **Onion entry-guard store** (`DurableCache`, 1,024 rows,
 ///   [`ONION_ENTRY_GUARD_STORAGE_CAPACITY`], #911): retires undecodable guards; fails closed on
 ///   open error so entry-guard pinning survives browser restarts.
@@ -215,17 +212,6 @@ pub(super) async fn open_browser_provider_stores(
     )
     .await
     .map(|storage| Box::new(storage) as MeasureStorage);
-    let evidence_storage = Some(
-        lock::LockedBrowserStorage::open_with_byte_cap(
-            1024,
-            DEFAULT_STORAGE_CAPACITY,
-            &format!("{storage_name}/provisional-evidence"),
-            RecordAuthority::Disposable,
-            &storage_lock,
-        )
-        .await
-        .map(|storage| Box::new(storage) as EvidenceStorage)?,
-    );
     let onion_entry_guard_storage = Some(
         lock::LockedBrowserStorage::open_with_byte_cap(
             1024,
@@ -260,7 +246,6 @@ pub(super) async fn open_browser_provider_stores(
             relay: relay_storage,
             removals: removal_storage,
             measure: measure_storage,
-            evidence: evidence_storage,
             guards: onion_entry_guard_storage,
             replay: Some(replay_storage),
             released: StoresReleased::of([released]),
@@ -292,7 +277,7 @@ impl Provider {
         mail_offer: Option<MailOffer>,
     ) -> NodeResult<Self> {
         let provider =
-            Self::new_provider_with_storage_and_mail_internal(config, stores, mail_offer).await?;
+            Self::from_node(Self::build_node_with_stores(config, stores, mail_offer).await?);
         if let Err(error) = provider
             .install_relay_onion_runtime()
             .and_then(|()| provider.set_backend())
@@ -409,7 +394,7 @@ impl Provider {
     /// get self web3 address
     #[wasm_bindgen(getter)]
     pub fn address(&self) -> String {
-        self.processor.did().to_string()
+        self.node.did().to_string()
     }
 
     ///  create new unsigned Provider
@@ -503,7 +488,7 @@ impl Provider {
         address: String,
         addr_type: Option<AddressType>,
     ) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(address.as_str(), addr_type.unwrap_or(AddressType::DEFAULT))?;
             p.connect_with_did(did).await.map_err(JsError::from)?;
@@ -513,7 +498,7 @@ impl Provider {
 
     /// get info for self, will return build version and inspection of swarm
     pub fn get_node_info(&self) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let info = p.get_node_info().await.map_err(JsError::from)?;
             let v = js_value::serialize(&info).map_err(JsError::from)?;
@@ -527,12 +512,11 @@ impl Provider {
         address: String,
         addr_type: Option<AddressType>,
     ) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(address.as_str(), addr_type.unwrap_or(AddressType::DEFAULT))?;
             let measurement = p.peer_measurement(did).await;
-            let measurement = crate::rpc_dto::optional_peer_measurement_info(measurement)
-                .map_err(JsError::from)?;
+            let measurement = crate::rpc_dto::optional_peer_measurement_info(measurement);
             let v = js_value::serialize(&measurement).map_err(JsError::from)?;
             Ok(v)
         })
@@ -540,7 +524,7 @@ impl Provider {
 
     /// disconnect a peer with web3 address
     pub fn disconnect(&self, address: String, addr_type: Option<AddressType>) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(address.as_str(), addr_type.unwrap_or(AddressType::DEFAULT))?;
             p.disconnect(did).await.map_err(JsError::from)?;
@@ -552,9 +536,9 @@ impl Provider {
     /// Best-effort voluntary departure (#1057): hand off live relay carriers and send `Leave`
     /// to this node's predecessor and successor head.
     pub fn leave(&self) -> js_sys::Promise {
-        let provider = self.clone();
+        let node = self.node.clone();
         future_to_promise(async move {
-            provider.leave_internal().await.map_err(JsError::from)?;
+            node.leave().await.map_err(JsError::from)?;
             Ok(JsValue::null())
         })
     }
@@ -567,8 +551,8 @@ impl Provider {
 
     /// Replace this node's active session key in process before its signing horizon expires.
     pub fn renew_delegatee_key(&self, delegatee_key: DelegateeKey) -> Result<JsValue, JsError> {
-        self.processor
-            .renew_delegatee_key(delegatee_key, self.processor.clock().now_ms())
+        self.node
+            .renew_delegatee_key_now(delegatee_key)
             .map_err(JsError::from)?;
         js_value::serialize(&self.signing_horizon_snapshot()).map_err(JsError::from)
     }
@@ -615,19 +599,18 @@ impl Provider {
     ///
     /// The payload reaches the peer's protocol registered under `namespace` (see
     /// [`Provider::on`]). This is the uniform upper-layer send, identical to native
-    /// [`Provider::send`](crate::provider::Provider::send).
+    /// [`Node::send`](crate::node::Node::send).
     pub fn send_message(
         &self,
         destination: String,
         namespace: String,
         payload: js_sys::Uint8Array,
     ) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(destination.as_str(), AddressType::DEFAULT)?;
-            let envelope = crate::extension::ext::Envelope::new(namespace, payload.to_vec().into());
             let tx_id = p
-                .send_envelope(did, &envelope)
+                .send_app_namespace(did, &namespace, payload.to_vec().into())
                 .await
                 .map_err(JsError::from)?;
             Ok(JsValue::from_str(tx_id.to_string().as_str()))
@@ -641,7 +624,7 @@ impl Provider {
     pub fn onion_https_proxy(&self) -> Result<BrowserOnionProxy, JsError> {
         let runtime = self.onion_runtime().map_err(JsError::from)?;
         Ok(BrowserOnionProxy {
-            processor: self.processor.clone(),
+            processor: self.node.clone(),
             client: OnionHttpsClient::new(runtime),
             directory_endpoint: self.onion_directory_endpoint().map_err(JsError::from)?,
         })
@@ -681,7 +664,7 @@ impl Provider {
         address: String,
         addr_type: Option<AddressType>,
     ) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(address.as_str(), addr_type.unwrap_or(AddressType::DEFAULT))?;
             let v_node = p.storage_check_cache(did).await;
@@ -700,7 +683,7 @@ impl Provider {
         address: String,
         addr_type: Option<AddressType>,
     ) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             let did = get_did(address.as_str(), addr_type.unwrap_or(AddressType::DEFAULT))?;
             p.storage_fetch(did).await.map_err(JsError::from)?;
@@ -715,7 +698,7 @@ impl Provider {
     /// The stored element expires by the element lifetime rule of the DHT storage
     /// chapter (`docs/src/advanced-topic/chord.md`) unless it is stored again.
     pub fn storage_store(&self, data: String) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
         future_to_promise(async move {
             // Preserve the public API's topic-equals-value storage convention.
             let entry_info = entry::Entry::try_from((data.clone(), data)).map_err(JsError::from)?;
@@ -727,7 +710,7 @@ impl Provider {
     /// lookup service did on DHT by its name
     /// - name: The name of service
     pub fn lookup_service(&self, name: String) -> js_sys::Promise {
-        let p = self.processor.clone();
+        let p = self.node.clone();
 
         future_to_promise(async move {
             let dids = p

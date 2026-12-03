@@ -30,7 +30,7 @@ Six account verification algorithms are supported across native, browser, and FF
 - **Validity window**: a delegation created at `ts_ms` with `ttl_ms` (default 30 days = `2_592_000_000` ms) is valid across `[ts_ms - 3000 ms, ts_ms + ttl_ms]`; premature timestamps outside the 3-second clock skew tolerance fail with `DelegationNotYetValid`.
 - **Signing horizon (`25 s` before expiry)**: outbound frames are refused once `now_ms >= expires_at_ms - 25_000` (`DelegationHorizonReached`), preventing frames from expiring in flight.
 - **Load-time key verification**: loading a `DelegateeKey` verifies that its secret scalar matches the authorized `delegatee_did` (`DelegateeKeyMismatch`).
-- **In-process rotation**: `Processor::renew_delegatee_key` atomically swaps in a refreshed `DelegateeKey` while keeping the displaced key in memory until its original expiry `e` so in-flight mail and onion hops still decrypt cleanly.
+- **In-process rotation**: `Node::renew_delegatee_key` (`Provider::renew_delegatee_key`) atomically swaps in a refreshed `DelegateeKey` while keeping the displaced key in memory until its original expiry `e` so in-flight mail and onion hops still decrypt cleanly.
 
 ## Rust API
 

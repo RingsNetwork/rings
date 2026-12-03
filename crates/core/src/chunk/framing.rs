@@ -1,20 +1,22 @@
 use bytes::Bytes;
+use rings_transport::core::frame::encode_frame_bytes;
+use rings_transport::core::frame::split_protocol_frame;
+use rings_transport::core::frame::FrameKind;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::consts::DEFAULT_TTL_MS;
 use crate::consts::MAX_CHUNK_ENVELOPE_OVERHEAD;
 use crate::consts::MIN_CHUNK_DATA;
-use crate::consts::TRANSPORT_CUSTOM_OVERHEAD;
 use crate::error::Error;
 use crate::error::Result;
 use crate::utils::get_epoch_ms;
 
-/// One chunk of a chunked message, as it travels on the wire.
+/// One chunk of a chunked message, as it travels on the wire as [`FrameKind::Fragment`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Chunk {
     /// `[position, total]` - this chunk's index and the number of chunks in the message.
-    pub chunk: [usize; 2],
+    pub chunk: [u32; 2],
     /// chunk payload bytes
     pub data: Bytes,
     /// meta data of chunk
@@ -42,11 +44,23 @@ impl Chunk {
 
     /// [`Self::stream`] stamped with the caller's epoch timestamp `now_ms`.
     pub fn stream_at(bytes: Bytes, chunk_size: usize, now_ms: u128) -> impl Iterator<Item = Chunk> {
+        Self::stream_with_id_at(bytes, chunk_size, crate::utils::new_uuid(), now_ms)
+    }
+
+    /// [`Self::stream_at`] stamped with a caller-supplied correlation `id` (e.g. `tx_id`).
+    pub(crate) fn stream_with_id_at(
+        bytes: Bytes,
+        chunk_size: usize,
+        id: uuid::Uuid,
+        now_ms: u128,
+    ) -> impl Iterator<Item = Chunk> {
         let chunk_size = chunk_size.max(1);
-        let total = bytes.len().div_ceil(chunk_size);
-        let meta = ChunkMeta::new_at(now_ms);
+        let total = u32::try_from(bytes.len().div_ceil(chunk_size)).unwrap_or(u32::MAX);
+        let meta = ChunkMeta::with_id_at(id, now_ms);
         (0..total).map(move |i| {
-            let start = i * chunk_size;
+            let start = usize::try_from(i)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(chunk_size);
             let end = start.saturating_add(chunk_size).min(bytes.len());
             Chunk {
                 meta,
@@ -56,16 +70,19 @@ impl Chunk {
         })
     }
 
-    /// Serialize chunk to the Rings wire encoding.
+    /// Serialize chunk to its canonical [`FrameKind::Fragment`] wire frame.
     pub fn to_wire(&self) -> Result<Bytes> {
-        rings_codec::serialize(self)
-            .map(Bytes::from)
-            .map_err(Error::CodecSerialize)
+        let body = rings_codec::serialize(self).map_err(Error::CodecSerialize)?;
+        encode_frame_bytes(FrameKind::Fragment, &body).ok_or(Error::MessageSizeOverflow)
     }
 
-    /// Deserialize chunk from the Rings wire encoding.
+    /// Deserialize chunk from its canonical [`FrameKind::Fragment`] wire frame.
     pub fn from_wire(data: &[u8]) -> Result<Self> {
-        rings_codec::deserialize(data).map_err(Error::CodecDeserialize)
+        let (kind, body) = split_protocol_frame(data).map_err(Error::from)?;
+        if kind != FrameKind::Fragment {
+            return Err(Error::InvalidChunkMessage);
+        }
+        rings_codec::deserialize(body).map_err(Error::CodecDeserialize)
     }
 }
 
@@ -74,8 +91,8 @@ impl Chunk {
 pub struct ChunkMeta {
     /// uuid of msg
     pub id: uuid::Uuid,
-    /// Created time
-    pub ts_ms: u128,
+    /// Created time in Unix epoch milliseconds.
+    pub ts_ms: u64,
     /// Time to live
     pub ttl_ms: u64,
 }
@@ -83,9 +100,14 @@ pub struct ChunkMeta {
 impl ChunkMeta {
     /// Construct chunk metadata stamped at `ts_ms`.
     pub fn new_at(ts_ms: u128) -> Self {
+        Self::with_id_at(crate::utils::new_uuid(), ts_ms)
+    }
+
+    /// Construct chunk metadata with an explicit `id` stamped at `ts_ms`.
+    pub(crate) fn with_id_at(id: uuid::Uuid, ts_ms: u128) -> Self {
         Self {
-            id: crate::utils::new_uuid(),
-            ts_ms,
+            id,
+            ts_ms: u64::try_from(ts_ms).unwrap_or(u64::MAX),
             ttl_ms: DEFAULT_TTL_MS,
         }
     }
@@ -130,10 +152,11 @@ pub struct WireReserves {
 }
 
 impl WireReserves {
-    /// The reserves used in production, derived from the transport/message ceilings.
+    /// The reserves used in production, derived from the transport/message ceilings (`0` outer
+    /// transport overhead on canonical `LinkFrame` payloads).
     pub const PRODUCTION: Self = Self {
-        whole: TRANSPORT_CUSTOM_OVERHEAD,
-        chunk: MAX_CHUNK_ENVELOPE_OVERHEAD + TRANSPORT_CUSTOM_OVERHEAD,
+        whole: 0,
+        chunk: MAX_CHUNK_ENVELOPE_OVERHEAD,
         min_chunk_data: MIN_CHUNK_DATA,
     };
 

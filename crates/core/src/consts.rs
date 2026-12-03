@@ -43,39 +43,22 @@ pub const DEFAULT_DELEGATION_TTL_MS: u64 = 30 * 24 * 3600 * 1000;
 /// derived from it: the transport negotiates `max_message_size` per connection
 /// and the chunk layer sizes frames to that.
 pub const TRANSPORT_MAX_SIZE: usize = 60_000_000;
-/// Bytes the transport adds when it serializes a payload channel frame: every send is wrapped in
-/// the custom frame (`rings_transport::core::transport::custom_frame_wire`) before leaving the
-/// transport, and the framing decision accounts for this outer wrapper so a payload sized at the
-/// limit still fits once wrapped.
-///
-/// Derivation: the enum tag (1 byte) and the varint length prefix of a frame of at most
-/// `MAX_CHANNEL_MESSAGE_SIZE` bytes (3 bytes), `1 + 3 = 4`; the supremum, witnessed with
-/// equality by `test_chunk_envelope_reserves_are_the_widest_framed_chunk`.
-pub const TRANSPORT_CUSTOM_OVERHEAD: usize = 4;
-/// Bytes reserved, per chunk, for the `MessagePayload` envelope a chunk is re-wrapped in before
-/// sending, *not* counting the outer [`TRANSPORT_CUSTOM_OVERHEAD`], which is added separately.
-/// The chunk *data* size is the connection's negotiated `max_message_size` minus both reserves,
+/// Bytes reserved, per chunk, for the [`rings_transport::core::frame::FrameKind::Fragment`] link
+/// frame header and Postcard `Chunk` metadata around each fragment's payload slice (#1368).
+/// The chunk *data* size is the connection's negotiated `max_message_size` minus this reserve,
 /// so the wrapped on-wire message stays within the channel limit.
 ///
-/// Derivation: the encoded size, less its chunk data, of the widest frame the chunk framer
-/// (`frame_chunk`) emits. The fields it fixes are as it fixes them: a diagonal locally originated
-/// frame (sharing the signer's delegation and `(ttl_ms, ts_ms)` stamps via
-/// `WireHopVerification::SameDelegationAndStamps`), no `reply_via`, `relay.destination ==
-/// transaction.destination` and `relay.next_hop == relay.destination` elided in `WireRelay`, the
-/// relay aim toward the receiver, an exhausted hop budget, no recorded signaling path. Every
-/// field it leaves free takes its widest encoding: the origin delegation slot inline with the
-/// widest delegation (a BLS12-381 account key, 48 bytes, and its 96-byte signature, the longest
-/// any verified delegation carries; `SignatureAlgorithm::signature_len`), every timestamp,
-/// lifetime and sequence at its type's maximum, the chunk header at the most chunks one message
-/// is cut into (`TRANSPORT_MAX_SIZE / MIN_CHUNK_DATA`), and the length prefixes of
-/// `MAX_CHANNEL_MESSAGE_SIZE` data bytes. The value is that supremum, witnessed with
-/// equality through `frame_chunk` itself by
-/// `test_chunk_envelope_reserves_are_the_widest_framed_chunk`: a larger reserve wastes the same
-/// bytes in every chunk frame (#925), a smaller one lets a frame overflow the channel. A field
-/// the framer sets differently changes the witness, which then re-derives this value.
-pub const MAX_CHUNK_ENVELOPE_OVERHEAD: usize = 480;
-/// Bytes a whole `MessagePayload` encodes beyond its message's own encoding, at most: the
-/// envelope reserve of a payload sent unchunked, such as a storage hand-off batch.
+/// Derivation: the encoded size, less its chunk data, of the widest [`crate::chunk::Chunk`] frame
+/// emitted by [`crate::chunk::Chunk::to_wire`]: the 9-byte `LinkFrame` header (`"RINGS\0"` +
+/// `WIRE_VERSION` + `FrameKind::Fragment`), the `[position, total]` `[u32; 2]` header at the most
+/// chunks one message is cut into (`TRANSPORT_MAX_SIZE.div_ceil(MIN_CHUNK_DATA) = 58_594`, 3-byte
+/// Postcard varint each = 6), the varint length prefix of `MAX_CHANNEL_MESSAGE_SIZE` data bytes
+/// (3), the length-prefixed 16-byte `uuid::Uuid` (`1 + 16 = 17`), and `ts_ms` + `ttl_ms` at
+/// `u64::MAX` (10 bytes each = 20): `9 + 6 + 3 + 17 + 20 = 55`, witnessed with equality by
+/// `test_chunk_envelope_reserves_are_the_widest_framed_chunk`.
+pub const MAX_CHUNK_ENVELOPE_OVERHEAD: usize = 55;
+/// Bytes a whole `MessagePayload` `LinkFrame` encodes beyond its message's own encoding, at most:
+/// the envelope reserve of a payload sent unchunked, such as a storage hand-off batch.
 ///
 /// Derivation: every envelope field at its widest, two distinct delegation slots (`origin != hop`)
 /// each with the widest delegation, `reply_via`, `relay.destination != transaction.destination`,
@@ -85,31 +68,28 @@ pub const MAX_CHUNK_ENVELOPE_OVERHEAD: usize = 480;
 /// its DID's 20 canonical bytes, #952), and the length prefix of a message of up to
 /// `MAX_CHANNEL_MESSAGE_SIZE` bytes; the supremum, witnessed with equality by
 /// `test_payload_envelope_reserve_is_the_widest_envelope`.
-pub const MAX_PAYLOAD_ENVELOPE_OVERHEAD: usize = 2012;
-/// Maximum bytes of one binary handshake step payload (`ConnectNodeSend.handshake` and
-/// `ConnectNodeReport.handshake`), enforced at creation, deserialization, and handshake admission
-/// (#1130, #1291).
+pub const MAX_PAYLOAD_ENVELOPE_OVERHEAD: usize = 1976;
+/// Maximum bytes of one binary handshake step payload (`ConnectNode.handshake`), enforced at
+/// creation, deserialization, and handshake admission (#1130, #1291).
 ///
 /// Bounds the widest DHT control message below [`MIN_MAX_MESSAGE_SIZE`] regardless of the concrete
 /// transport backend's handshake format.
 pub const MAX_HANDSHAKE_BYTES: usize = 4096;
-/// Encoded bytes of a `Message::ConnectNodeSend` or `Message::ConnectNodeReport`, at most
-/// (#1130, #1291): the `Message` variant tag (1), `step_index` (1), `final_step` (1),
-/// `session_id: Some([u8; 16])` (`1 + 16 = 17`), the varint length prefix of
+/// Encoded bytes of a `Message::Connect`, at most (#1130, #1291, #1372): the `Message` variant
+/// tag (1), `ConnectStep::Continuation` (`1 + 1 + 1 + 16 = 19`), the varint length prefix of
 /// [`MAX_HANDSHAKE_BYTES`] (2), [`MAX_HANDSHAKE_BYTES`] (4096), `DhtProtocolMode` at its widest
 /// (`u32::MAX` network ID, 5; two `u16::MAX` counts, 3 each), and `RelayCustody` (1),
-/// `1 + 1 + 1 + 17 + 2 + 4096 + 5 + 3 + 3 + 1 = 4130`; witnessed with equality by
+/// `1 + 19 + 2 + 4096 + 5 + 3 + 3 + 1 = 4130`; witnessed with equality by
 /// `test_min_max_message_size_fits_widest_control_payloads_whole`.
 pub const CONNECT_NODE_WIRE_MAX: usize = MAX_HANDSHAKE_BYTES + 34;
-/// Control-frame law (#1130): the transport's [`MIN_MAX_MESSAGE_SIZE`] floor equals the widest
-/// `ConnectNodeSend` / `ConnectNodeReport` payload (`CONNECT_NODE_WIRE_MAX` plus the 2008-byte
-/// envelope around a `< 16 KiB` message, whose 2-byte `transaction.data` length prefix is one
-/// byte shorter than [`MAX_PAYLOAD_ENVELOPE_OVERHEAD`]) wrapped in [`TRANSPORT_CUSTOM_OVERHEAD`],
-/// so `WireReserves::PRODUCTION.plan` keeps every DHT control frame `Framing::Whole`.
+/// Control-frame law (#1130, #1367, #1372): the transport's [`MIN_MAX_MESSAGE_SIZE`] floor equals
+/// the widest `Message::Connect` payload (`CONNECT_NODE_WIRE_MAX` plus the `1975`-byte
+/// `LinkFrame` envelope around a `< 16 KiB` message, whose 2-byte `transaction.data` length prefix
+/// is one byte shorter than [`MAX_PAYLOAD_ENVELOPE_OVERHEAD`]), so `WireReserves::PRODUCTION.plan`
+/// keeps every DHT control frame `Framing::Whole`.
 const _: () = assert!(
-    MIN_MAX_MESSAGE_SIZE
-        == CONNECT_NODE_WIRE_MAX + (MAX_PAYLOAD_ENVELOPE_OVERHEAD - 1) + TRANSPORT_CUSTOM_OVERHEAD,
-    "MIN_MAX_MESSAGE_SIZE must match the widest ConnectNodeSend / ConnectNodeReport frame"
+    MIN_MAX_MESSAGE_SIZE == CONNECT_NODE_WIRE_MAX + (MAX_PAYLOAD_ENVELOPE_OVERHEAD - 1),
+    "MIN_MAX_MESSAGE_SIZE must match the widest Message::Connect frame"
 );
 /// Smallest per-chunk *data* payload we are willing to produce. A peer that advertises a
 /// `max_message_size` so small that, after the envelope reserves, fewer than this many data bytes
@@ -119,6 +99,31 @@ const _: () = assert!(
 pub const MIN_CHUNK_DATA: usize = 1024;
 /// Maximum number of encoded payloads kept in a data topic.
 pub const ENTRY_DATA_MAX_LEN: usize = 1024;
+/// Maximum number of secondary co-author add dots a data carrier may hold across all elements
+/// without truncating live attributions (`4 * ENTRY_DATA_MAX_LEN`).
+///
+/// Enforced by refusal (`Error::EntryElementsExceedMax`) rather than per-element truncation so
+/// carrier join commutes and associates across concurrent co-authors and per-actor tombstones.
+pub const ENTRY_CO_DOTS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN * 4;
+/// Maximum number of secondary per-actor reset floors a data carrier may carry alongside
+/// `register`.
+pub const ENTRY_CO_REGISTERS_MAX_LEN: usize = ENTRY_DATA_MAX_LEN;
+/// Ceiling applied to foreign-actor HLC counters observed from cache, replicated storage, or
+/// inbound operations during local stamping (`2^30 - 1`), leaving over `3.22e9` strictly
+/// admissible local HLC steps below [`MAX_ADMITTED_HLC_COUNTER`].
+pub const HLC_EXTERNAL_COUNTER_CAP: u32 = u32::MAX / 4;
+/// Maximum HLC logical counter admitted on [`crate::dht::entry::EntryVersion`]s and
+/// [`crate::dht::entry::SignedDataMutation`] claims (`u32::MAX - 3`, matching the exact ceiling of
+/// `EntryVersion::after` immediately below the reserved wire sentinels `u32::MAX - 2 ..= u32::MAX`).
+pub const MAX_ADMITTED_HLC_COUNTER: u32 = u32::MAX - 3;
+/// Maximum Merkle inclusion proof depth (`ceil(log2(ENTRY_DATA_MAX_LEN)) = 10`) for a batch
+/// mutation over at most [`ENTRY_DATA_MAX_LEN`] leaves.
+pub const MAX_MERKLE_PROOF_DEPTH: usize = 10;
+/// Maximum serialized byte length of a packed [`crate::dht::entry::SignedDataMutation`] proof
+/// bundle inside `WireEntryCrdt` (`10 MiB`, strictly above the `~9.08 MiB` supremum of
+/// [`ENTRY_PROOF_MAX_LEN`] distinct widest BLS12-381 batches at [`MAX_MERKLE_PROOF_DEPTH`], while
+/// keeping a full carrier below [`TRANSPORT_MAX_SIZE`]).
+pub const MAX_PROOF_BUNDLE_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum number of held messages kept in a relay inbox.
 pub const RELAY_INBOX_MAX_LEN: usize = 64;
 /// The relay holds a writer keeps unacknowledged at once: one inbox's worth. A writer keeps
@@ -151,6 +156,13 @@ pub const ENTRY_PAYLOAD_MAX_BYTES: usize = 32 * 1024;
 /// about 10 removes a minute per topic, sustained; an application that needs more shards the
 /// topic.
 pub const DATA_TOMBSTONE_MAX_LEN: usize = ENTRY_DATA_MAX_LEN;
+/// Maximum number of unique [`crate::dht::entry::SignedDataMutation`] items a data carrier may
+/// hold (`register` + `co_registers` + `dots` + `co_dots` + `tombstones`).
+pub const ENTRY_PROOF_MAX_LEN: usize = 1
+    + ENTRY_CO_REGISTERS_MAX_LEN
+    + ENTRY_DATA_MAX_LEN
+    + ENTRY_CO_DOTS_MAX_LEN
+    + DATA_TOMBSTONE_MAX_LEN;
 /// The unstable removes an owner's removal store holds in all at the default successor capacity,
 /// `B(3) = 328·128 + 16 384 + 7 168 + 16 384` (#920, #907; load-bounds paper, Sec. V), at most
 /// about 19.6 MB stored ([`REMOVAL_STORED_ITEM_WIRE_MAX`] each): each connection slot's floor of

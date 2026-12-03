@@ -123,7 +123,11 @@ use super::EntryVersion;
 use super::TombstoneBound;
 use crate::consts::DEFAULT_RELAY_INBOX_TTL_MS;
 use crate::consts::DEFAULT_TTL_MS;
+use crate::consts::ENTRY_CO_DOTS_MAX_LEN;
+use crate::consts::ENTRY_CO_REGISTERS_MAX_LEN;
 use crate::consts::ENTRY_PAYLOAD_MAX_BYTES;
+use crate::consts::ENTRY_PROOF_MAX_LEN;
+use crate::consts::MAX_ADMITTED_HLC_COUNTER;
 use crate::consts::MAX_RELAY_INBOX_TTL_MS;
 use crate::consts::MAX_TTL_MS;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
@@ -372,34 +376,24 @@ impl Entry {
         let proofs = if self.crdt.proofs.is_empty() {
             Vec::new()
         } else {
-            let mut surviving_adds = std::collections::BTreeMap::new();
-            for (index, value) in data.iter().enumerate() {
-                let digest = super::ElementDigest(crate::ecc::keccak256(value.as_ref()));
-                if let Some(dot) = dots.get(index) {
-                    if !dot.version.actor.is_default() {
-                        surviving_adds.insert((digest, dot.version.actor), *dot);
-                    }
-                }
-                for &(co_idx, dot) in &co_dots {
-                    if co_idx as usize == index && !dot.version.actor.is_default() {
-                        surviving_adds.insert((digest, dot.version.actor), dot);
-                    }
-                }
-            }
+            let surviving_adds =
+                super::provenance::collect_surviving_add_dots(&data, &dots, &co_dots);
+            let (surviving_registers, surviving_removes) =
+                super::provenance::index_surviving_floors_and_removes(
+                    register,
+                    &surviving_floors,
+                    &tombstones,
+                );
             self.crdt
                 .proofs
                 .into_iter()
-                .filter(|proof| match proof.key {
-                    super::provenance::DataProofKey::Register(_) => register
-                        .into_iter()
-                        .chain(surviving_floors.iter().copied())
-                        .any(|floor| proof.matches_register(floor)),
-                    super::provenance::DataProofKey::Add(digest, actor) => surviving_adds
-                        .get(&(digest, actor))
-                        .is_some_and(|dot| proof.matches_add(digest, *dot)),
-                    super::provenance::DataProofKey::Remove(_, _) => tombstones
-                        .iter()
-                        .any(|t| proof.matches_remove(t.element, t.dot)),
+                .filter(|proof| {
+                    super::provenance::matches_surviving_carrier_slot(
+                        proof,
+                        &surviving_adds,
+                        &surviving_registers,
+                        &surviving_removes,
+                    )
                 })
                 .collect()
         };
@@ -487,17 +481,52 @@ impl Entry {
     pub(crate) fn check_admissible_at(&self, now_ms: u128, network_id: u32) -> Result<()> {
         self.validate_bounds_at(now_ms)?;
         match self.kind {
-            EntryKind::Data => self.validate_data_proofs(now_ms, network_id),
+            EntryKind::Data => self.validate_data_carrier_proofs(now_ms, network_id),
             EntryKind::RelayMessage => self.validate_inbox_witness(now_ms, network_id),
         }
     }
 
-    /// The kind-independent part of the admission law: liveness, retention bound, version
-    /// clocks, payload sizes, and the tombstone bound.
-    pub(crate) fn validate_bounds_at(&self, now_ms: u128) -> Result<()> {
-        if !self.is_live_at(now_ms) {
-            return Err(Error::EntryNotLive);
+    /// Structural `O(1)` cardinality bounds on elements, dots, co-dots, co-registers, proofs, and
+    /// tombstones, checked before iterating versions or hashing payloads.
+    fn validate_cardinality_bounds(&self) -> Result<()> {
+        let count = self.data.len();
+        let bound = self.kind.max_data_len();
+        if count > bound {
+            return match self.kind {
+                EntryKind::Data => Err(Error::EntryElementsExceedMax { count, bound }),
+                EntryKind::RelayMessage => Err(Error::RelayInboxDeltaExceedsCapacity),
+            };
         }
+        self.check_tombstone_bound()?;
+        match self.kind {
+            EntryKind::Data => {
+                if self.crdt.dots.len() > bound
+                    || (count == 0 && !self.crdt.co_dots.is_empty())
+                    || self.crdt.proofs.len() > ENTRY_PROOF_MAX_LEN
+                {
+                    return Err(Error::DataEntryWriteUnauthorized);
+                }
+            }
+            EntryKind::RelayMessage => {
+                if self.crdt.register.is_some()
+                    || !self.crdt.co_registers.is_empty()
+                    || !self.crdt.co_dots.is_empty()
+                    || !self.crdt.proofs.is_empty()
+                {
+                    return Err(Error::RelayInboxRegisterNotAllowed);
+                }
+                if self.crdt.dots.len() > bound {
+                    return Err(Error::RelayInboxDeltaExceedsCapacity);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Structural, payload-size, retention-ceiling, and version-clock bounds that hold even on an
+    /// unstamped inbound relay operation before `stamp_operation_by` assigns a default lifetime.
+    pub(crate) fn validate_pre_stamp_bounds_at(&self, now_ms: u128) -> Result<()> {
+        self.validate_cardinality_bounds()?;
         let lifetime_bound = now_ms
             .saturating_add(u128::from(self.kind.max_lifetime_ms()))
             .saturating_add(TS_OFFSET_TOLERANCE_MS);
@@ -505,16 +534,25 @@ impl Entry {
             return Err(Error::EntryLifetimeExceedsMax);
         }
         let clock_bound = now_ms.saturating_add(TS_OFFSET_TOLERANCE_MS);
-        if self
-            .versions()
-            .any(|version| version.logical_time_ms > clock_bound)
-        {
+        if self.hlc_versions().any(|version| {
+            version.logical_time_ms > clock_bound || version.counter > MAX_ADMITTED_HLC_COUNTER
+        }) {
             return Err(Error::EntryVersionAheadOfClock);
         }
         if !self.data.iter().all(payload_within_bound) {
             return Err(Error::EntryPayloadExceedsMax);
         }
-        self.check_tombstone_bound()
+        Ok(())
+    }
+
+    /// The kind-independent part of the admission law: cardinality bounds, liveness, retention
+    /// bound, version clocks and counters, payload sizes, and the tombstone bound.
+    pub(crate) fn validate_bounds_at(&self, now_ms: u128) -> Result<()> {
+        self.validate_cardinality_bounds()?;
+        if !self.is_live_at(now_ms) {
+            return Err(Error::EntryNotLive);
+        }
+        self.validate_pre_stamp_bounds_at(now_ms)
     }
 
     /// The tombstone law of a carrier under a refusing bound (#921; removal-stability paper,
@@ -527,17 +565,43 @@ impl Entry {
         let count = self.crdt.tombstones.len();
         match self.kind.tombstone_bound() {
             TombstoneBound::Refuse(bound) if count > bound => {
-                Err(Error::EntryTombstonesExceedMax { count, bound })
+                return Err(Error::EntryTombstonesExceedMax { count, bound });
             }
-            TombstoneBound::Refuse(_) | TombstoneBound::Truncate(_) => Ok(()),
+            TombstoneBound::Refuse(_) | TombstoneBound::Truncate(_) => {}
         }
+        if self.kind == EntryKind::Data && self.crdt.co_registers.len() > ENTRY_CO_REGISTERS_MAX_LEN
+        {
+            return Err(Error::EntryTombstonesExceedMax {
+                count: self.crdt.co_registers.len(),
+                bound: ENTRY_CO_REGISTERS_MAX_LEN,
+            });
+        }
+        if self.kind == EntryKind::Data && self.crdt.co_dots.len() > ENTRY_CO_DOTS_MAX_LEN {
+            return Err(Error::EntryElementsExceedMax {
+                count: self.crdt.co_dots.len(),
+                bound: ENTRY_CO_DOTS_MAX_LEN,
+            });
+        }
+        Ok(())
     }
 }
 
 impl EntryOperation {
     /// Admission law for the delta this operation carries.
     pub fn validate_admissible_at(&self, now_ms: u128, network_id: u32) -> Result<()> {
-        self.entry().check_admissible_at(now_ms, network_id)
+        match self.kind() {
+            EntryKind::Data => {
+                self.entry().validate_bounds_at(now_ms)?;
+                let writer = self.inferred_data_writer()?;
+                self.validate_data_write(
+                    now_ms,
+                    network_id,
+                    writer,
+                    crate::message::Principal::Local,
+                )
+            }
+            EntryKind::RelayMessage => self.entry().check_admissible_at(now_ms, network_id),
+        }
     }
 }
 
@@ -565,8 +629,22 @@ impl AdmittedEntry {
         self.0.kind
     }
 
+    /// Borrow the admitted value before consuming it into storage.
+    pub(crate) const fn as_entry(&self) -> &Entry {
+        &self.0
+    }
+
     /// The admitted value, owned.
     pub(crate) fn into_entry(self) -> Entry {
         self.0
+    }
+}
+
+impl Entry {
+    /// Whether this carrier satisfies provenance prerequisites to participate in replicated
+    /// anti-entropy sync (`EntrySync::Push` and RIBLT set reconciliation).
+    pub(crate) fn is_syncable_data_carrier(&self) -> bool {
+        self.kind != EntryKind::Data
+            || (!self.crdt.proofs.is_empty() && !self.has_unproven_data_removals())
     }
 }

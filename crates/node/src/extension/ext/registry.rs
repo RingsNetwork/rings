@@ -4,11 +4,11 @@
 //! handed a namespace-scoped [`Scope`] (overlay `send` / `did` / self-`inject`, confined to its
 //! own namespace) — *not* the router-internal `Core`. Protocols that authenticate and select an
 //! exact physical next hop may additionally use crate-private `send_direct`; it preserves the
-//! namespace envelope while bypassing Chord route selection. `Core` is the crate-private capability
-//! that resolves a namespace's [`Route`], through which an inbound [`Envelope`] reaches its
-//! protocol, and drives the bounded re-injection fixpoint; the registry stays uniform (everything
-//! erased to the internal `Handler`) while each extension's shell is its own. Extension authors
-//! see only `Protocol` / `Interpret` / `Scope` / `Transition` / `Extensions`.
+//! namespace `ProtocolId` while bypassing Chord route selection. `Core` is the crate-private
+//! capability that resolves a namespace's [`Route`], through which an inbound [`AppMessage`]
+//! reaches its protocol, and drives the bounded re-injection fixpoint; the registry stays uniform
+//! (everything erased to the internal `Handler`) while each extension's shell is its own.
+//! Extension authors see only `Protocol` / `Interpret` / `Scope` / `Transition` / `Extensions`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,13 +25,18 @@ use std::sync::RwLock;
 use bytes::Bytes;
 use futures::lock::Mutex as AsyncMutex;
 use rings_core::dht::Did;
+use rings_core::message::AppMessage;
+use rings_core::message::ProtocolId;
+use rings_core::swarm::application::ApplicationData;
 use rings_core::swarm::LaneCreditView;
+use rings_core::swarm::Swarm;
 use rings_runtime::MaybeSendSync;
 
 use super::delegation;
 use super::delegation::Delegation;
+use super::scope::EffectScope;
+use super::scope::Scope;
 use super::Ctx;
-use super::Envelope;
 use super::Interpret;
 use super::LinkFact;
 use super::Protocol;
@@ -40,7 +45,9 @@ use super::Transition;
 use super::Wire;
 use crate::error::Error;
 use crate::error::Result;
-use crate::processor::Processor;
+use crate::onion::OnionEntryGuards;
+use crate::processor::Node;
+use crate::processor::SessionKeyRing;
 use crate::sync_lock::lock;
 use crate::tasks::NodeTasks;
 
@@ -109,8 +116,14 @@ type HandlerMap = RwLock<HashMap<String, Arc<DynHandler>>>;
 #[cfg_attr(rings_native, async_trait::async_trait)]
 pub(crate) trait Handler {
     /// Decode → step (pure, committed) → run the protocol's effects and synchronous
-    /// feedback. `handle : (from, payload) → IO ()`.
-    async fn handle(&self, core: &Core, from: Did, payload: Bytes) -> Result<()>;
+    /// feedback. `handle : (from, origin_delegatee, payload) → IO ()`.
+    async fn handle(
+        &self,
+        core: &Core,
+        from: Did,
+        origin_delegatee: Did,
+        payload: Bytes,
+    ) -> Result<()>;
 
     /// Step the protocol's [`Protocol::link_fact`] event for `fact`, if it makes one, as a turn
     /// of its own. `observe_link : LinkFact → IO ()`.
@@ -121,19 +134,21 @@ pub(crate) trait Handler {
 /// keep a copy and feed events back via [`inject`](Core::inject). Not handed to extension
 /// shells — they get a namespace-scoped [`Scope`] instead.
 ///
-/// Holds [`Processor`] weakly so background tasks spawned onto [`NodeTasks`] (such as
-/// [`Backend::serve`](crate::extension::Backend::serve)) never form an `Arc` cycle that keeps the
-/// swarm, its application inbox sender, or browser IndexedDB locks alive after the last
-/// [`Provider`](crate::provider::Provider) is dropped.
+/// Holds [`Swarm`], [`SessionKeyRing`], and [`OnionEntryGuards`] weakly so background tasks
+/// spawned onto [`NodeTasks`] never form an `Arc` cycle that keeps the swarm, its application
+/// outlet, or file / browser IndexedDB locks alive after the last [`Node`] handle is dropped.
 #[derive(Clone)]
 pub(crate) struct Core {
-    /// Weak reference to the owning node [`Processor`] to avoid `Arc` cycles.
-    processor: std::sync::Weak<Processor>,
+    /// Weak reference to the node's [`Swarm`] to avoid `Arc` cycles.
+    swarm: std::sync::Weak<Swarm>,
+    /// Weak reference to the node's [`SessionKeyRing`] to avoid `Arc` cycles.
+    session_keys: std::sync::Weak<SessionKeyRing>,
+    /// Weak reference to the node's [`OnionEntryGuards`] to avoid `Arc` cycles.
+    onion_entry_guards: std::sync::Weak<OnionEntryGuards>,
     /// Retained only when constructed standalone via [`Extensions::new`] without an enclosing
-    /// [`Provider`](crate::provider::Provider) owning the [`Processor`]. [`Provider`] builds its
-    /// registry via [`Extensions::new_weak`] so spawned [`Backend::serve`] / protocol tasks never
-    /// form a strong `Arc<Processor>` cycle.
-    _standalone_owner: Option<Arc<Processor>>,
+    /// [`Node`] owner. [`Node`] builds its internal registry via [`Extensions::for_node_parts`] so
+    /// spawned protocol tasks never form a strong `Arc<Node>` cycle.
+    _standalone_owner: Option<Arc<Node>>,
     /// Local node DID.
     did: Did,
     /// Network identifier of the node's swarm.
@@ -159,11 +174,18 @@ pub(crate) struct Core {
 }
 
 impl Core {
-    /// Upgrades the weak [`Processor`] handle, returning an error if the node is closed.
-    fn upgrade_processor(&self) -> Result<Arc<Processor>> {
-        self.processor
+    /// Upgrades the weak [`Swarm`] handle, returning an error if the node is closed.
+    fn upgrade_swarm(&self) -> Result<Arc<Swarm>> {
+        self.swarm
             .upgrade()
-            .ok_or_else(|| Error::ExtensionError("node processor is closed".to_string()))
+            .ok_or_else(|| Error::ExtensionError("node is closed".to_string()))
+    }
+
+    /// Upgrades the weak [`SessionKeyRing`] handle, returning an error if the node is closed.
+    fn upgrade_session_keys(&self) -> Result<Arc<SessionKeyRing>> {
+        self.session_keys
+            .upgrade()
+            .ok_or_else(|| Error::ExtensionError("node is closed".to_string()))
     }
 
     /// This node's DID.
@@ -177,37 +199,35 @@ impl Core {
     }
 
     /// Whether `peer`'s link generation is admitted now; `false` when the lifecycle cannot be
-    /// read or the processor has been dropped.
+    /// read or the node has been dropped.
     pub(crate) fn peer_admitted(&self, peer: Did) -> bool {
-        self.processor
+        self.swarm
             .upgrade()
-            .and_then(|processor| processor.swarm.is_peer_admitted(peer).ok())
+            .and_then(|swarm| swarm.is_peer_admitted(peer).ok())
             .unwrap_or(false)
     }
 
     /// The peers whose link generation is admitted now, each read under the lifecycle lock.
     pub(crate) fn admitted_peers(&self) -> Vec<Did> {
-        let Some(processor) = self.processor.upgrade() else {
+        let Some(swarm) = self.swarm.upgrade() else {
             return Vec::new();
         };
-        processor
-            .swarm
+        swarm
             .peer_dids()
             .into_iter()
-            .filter(|peer| processor.swarm.is_peer_admitted(*peer).unwrap_or(false))
+            .filter(|peer| swarm.is_peer_admitted(*peer).unwrap_or(false))
             .collect()
     }
 
     /// The read-only view of the Application lane's send credit of `peer`'s sendable
     /// connection generation, or `None` without one (`Swarm::application_credit`, #913).
     pub(crate) fn application_credit(&self, peer: Did) -> Option<LaneCreditView> {
-        self.processor.upgrade()?.swarm.application_credit(peer)
+        self.swarm.upgrade()?.application_credit(peer)
     }
 
     /// `𝓡`, the capacity of the swarm's connection registry (#723).
     pub(crate) fn connection_registry_capacity(&self) -> Result<usize> {
-        self.upgrade_processor()?
-            .swarm
+        self.upgrade_swarm()?
             .connection_registry_capacity()
             .map_err(Error::InternalError)
     }
@@ -223,9 +243,9 @@ impl Core {
         &self,
         now_ms: u128,
     ) -> Vec<rings_core::delegation::DelegateeKey> {
-        self.processor
+        self.session_keys
             .upgrade()
-            .map(|processor| processor.decryption_keys_at(now_ms))
+            .map(|keys| keys.decryption_keys_at(now_ms))
             .unwrap_or_default()
     }
 
@@ -250,8 +270,10 @@ impl Core {
     }
 
     /// The entry-guard manager shared across this node's onion route builders.
-    pub(crate) fn onion_entry_guards(&self) -> Result<Arc<crate::onion::OnionEntryGuards>> {
-        Ok(self.upgrade_processor()?.onion_entry_guards_arc())
+    pub(crate) fn onion_entry_guards(&self) -> Result<Arc<OnionEntryGuards>> {
+        self.onion_entry_guards
+            .upgrade()
+            .ok_or_else(|| Error::ExtensionError("node is closed".to_string()))
     }
 
     /// Network identifier of this node's swarm.
@@ -269,44 +291,118 @@ impl Core {
         &self.rng
     }
 
+    /// This node's active session delegatee key.
+    pub(crate) fn active_delegatee_key(&self) -> Result<rings_core::delegation::DelegateeKey> {
+        Ok(self.upgrade_session_keys()?.current())
+    }
+
+    /// This node's active session delegatee public key.
+    pub(crate) fn delegatee_public_key(&self) -> Result<rings_core::ecc::PublicKey<33>> {
+        Ok(self.active_delegatee_key()?.delegatee_public_key())
+    }
+
+    /// This node's active session delegatee DID, or `self.did()` if the node is closed.
+    pub(crate) fn delegatee_did(&self) -> Did {
+        self.session_keys
+            .upgrade()
+            .map(|keys| keys.current().delegation().delegatee_did())
+            .unwrap_or(self.did)
+    }
+
     /// Put a message on the overlay to `to` under `namespace`.
     pub async fn send(&self, to: Did, namespace: &str, payload: Bytes) -> Result<()> {
-        let processor = self.upgrade_processor()?;
-        let envelope = Envelope::new(namespace, payload);
-        processor.send_envelope(to, &envelope).await?;
+        let proto = ProtocolId::from_namespace(namespace)
+            .map_err(|err| Error::ExtensionError(err.to_string()))?;
+        self.upgrade_swarm()?
+            .send_message(ApplicationData::App(AppMessage::new(proto, payload)), to)
+            .await
+            .map_err(Error::SendMessage)?;
+        Ok(())
+    }
+
+    /// [`Self::send`] signing the transaction with a caller-pinned `delegatee` session key.
+    pub(crate) async fn send_with_delegatee(
+        &self,
+        to: Did,
+        namespace: &str,
+        payload: Bytes,
+        delegatee: &rings_core::delegation::DelegateeKey,
+    ) -> Result<()> {
+        let proto = ProtocolId::from_namespace(namespace)
+            .map_err(|err| Error::ExtensionError(err.to_string()))?;
+        self.upgrade_swarm()?
+            .send_message_with_delegatee(
+                ApplicationData::App(AppMessage::new(proto, payload)),
+                to,
+                delegatee,
+            )
+            .await
+            .map_err(Error::SendMessage)?;
         Ok(())
     }
 
     /// Put a message on an already-connected transport edge without Chord route selection.
-    async fn send_direct(&self, to: Did, namespace: &str, payload: Bytes) -> Result<()> {
-        let processor = self.upgrade_processor()?;
-        let envelope = Envelope::new(namespace, payload);
-        processor.send_direct_envelope(to, &envelope).await?;
+    pub(super) async fn send_direct(&self, to: Did, namespace: &str, payload: Bytes) -> Result<()> {
+        let proto = ProtocolId::from_namespace(namespace)
+            .map_err(|err| Error::ExtensionError(err.to_string()))?;
+        self.upgrade_swarm()?
+            .send_direct_message(ApplicationData::App(AppMessage::new(proto, payload)), to)
+            .await
+            .map_err(Error::SendMessage)?;
         Ok(())
+    }
+
+    /// Synchronously admit an overlay send to `to` under `namespace` without `.await`ing I/O.
+    pub(crate) fn try_send(&self, to: Did, namespace: &str, payload: Bytes) -> Result<()> {
+        let proto = ProtocolId::from_namespace(namespace)
+            .map_err(|err| Error::ExtensionError(err.to_string()))?;
+        self.upgrade_swarm()?
+            .try_send_app(AppMessage::new(proto, payload), to)
+            .map_err(Error::SendMessage)
+    }
+
+    /// [`Self::try_send`] signing with a caller-pinned `delegatee` session key.
+    pub(crate) fn try_send_with_delegatee(
+        &self,
+        to: Did,
+        namespace: &str,
+        payload: Bytes,
+        delegatee: &rings_core::delegation::DelegateeKey,
+    ) -> Result<()> {
+        let proto = ProtocolId::from_namespace(namespace)
+            .map_err(|err| Error::ExtensionError(err.to_string()))?;
+        self.upgrade_swarm()?
+            .try_send_app_with_delegatee(AppMessage::new(proto, payload), to, delegatee)
+            .map_err(Error::SendMessage)
     }
 
     /// Re-enter the router with a *self*-addressed message (`from = this node`): a locally
     /// injected command, or an engine task feeding a lifecycle event back to its protocol (the
     /// native relay engine, and the onion data plane's reconcile at install).
     pub async fn inject(&self, namespace: &str, payload: Bytes) -> Result<()> {
-        self.dispatch(self.did(), Envelope::new(namespace, payload))
+        self.dispatch(self.did(), self.delegatee_did(), namespace, payload)
             .await
     }
 
-    /// Route one [`Envelope`] to its protocol. An unknown namespace is logged and dropped
+    /// Route one namespaced payload to its protocol. An unknown namespace is logged and dropped
     /// (non-fatal). Same-turn feedback is reduced inside the selected handler; later lifecycle
     /// injection starts a new dispatch.
     ///
-    /// The caller chooses `from`, so a protocol's `decode` attributes the resulting event to that
-    /// DID (for the relay, a `from != me` envelope becomes a peer `Frame`). It is therefore
-    /// crate-private: production reaches it only through [`inject`](Core::inject), with
-    /// `from = self.did()`; inbound envelopes from peers take a [`Route`] instead, resolved by
-    /// the [`Backend`](crate::extension::Backend)'s router.
-    pub(crate) async fn dispatch(&self, from: Did, envelope: Envelope) -> Result<()> {
-        match self.route(envelope.namespace.as_str()) {
-            Some(route) => route.dispatch(from, envelope.payload).await,
+    /// The caller chooses `from` and `origin_delegatee`, so a protocol's `decode` attributes the
+    /// resulting event to those DIDs. It is therefore crate-private: production reaches it only
+    /// through [`inject`](Core::inject), with `from = self.did()`; inbound messages from peers take
+    /// a [`Route`] instead, resolved by the node's namespace router.
+    pub(crate) async fn dispatch(
+        &self,
+        from: Did,
+        origin_delegatee: Did,
+        namespace: &str,
+        payload: Bytes,
+    ) -> Result<()> {
+        match self.route(namespace) {
+            Some(route) => route.dispatch(from, origin_delegatee, payload).await,
             None => {
-                tracing::warn!(namespace = %envelope.namespace, "no protocol registered, dropping");
+                tracing::warn!(namespace = %namespace, "no protocol registered, dropping");
                 Ok(())
             }
         }
@@ -356,152 +452,25 @@ pub(crate) struct Route {
 }
 
 impl Route {
-    /// Run the resolved protocol on `payload` from `from`: decode, step, then its effects and
-    /// synchronous feedback. This is the **authenticated ingress**: `from` must be the
-    /// message's verified signer, which only the [`Backend`](crate::extension::Backend) has.
-    pub(crate) async fn dispatch(&self, from: Did, payload: Bytes) -> Result<()> {
-        self.handler.handle(&self.core, from, payload).await
+    /// Run the resolved protocol on `payload` from `from` (signed by `origin_delegatee`): decode,
+    /// step, then its effects and synchronous feedback. This is the **authenticated ingress**:
+    /// `from` and `origin_delegatee` must be the message's verified origin and session signer,
+    /// which only the inbound namespace router has.
+    pub(crate) async fn dispatch(
+        &self,
+        from: Did,
+        origin_delegatee: Did,
+        payload: Bytes,
+    ) -> Result<()> {
+        self.handler
+            .handle(&self.core, from, origin_delegatee, payload)
+            .await
     }
 
     /// Run the resolved protocol on `fact`, which only the router establishes: a retirement it
     /// reads off the core's inbox, or a drop by the namespace's own queue.
     pub(crate) async fn observe_link(&self, fact: LinkFact) -> Result<()> {
         self.handler.observe_link(&self.core, fact).await
-    }
-}
-
-/// A **namespace-scoped** capability handed to an [`Interpret`] shell — the effectful
-/// counterpart of the pure side's read-only [`Ctx`]. Every action is confined to the
-/// interpreter's own namespace: it may `send` to peers and self-`inject` only there, and it
-/// can neither reach another namespace nor forge a remote `from`. This is what keeps the
-/// capability honest: an extension shell cannot use the router as a generic
-/// inject-any-namespace bus (e.g. manufacture another extension's lifecycle events). Cloneable
-/// and `'static`, so a long-running engine task can keep a copy.
-#[derive(Clone)]
-pub struct Scope {
-    /// Underlying router capability confined to [`Self::namespace`].
-    core: Core,
-    /// Namespace this scope is allowed to send and inject under.
-    namespace: String,
-}
-
-impl Scope {
-    /// Confine `core` to `namespace`.
-    pub(crate) fn new(core: Core, namespace: String) -> Self {
-        Self { core, namespace }
-    }
-
-    /// This node's DID.
-    pub fn did(&self) -> Did {
-        self.core.did()
-    }
-
-    /// The node's tasks, onto which this scope's shell spawns its own (`crate::tasks`).
-    pub(crate) fn tasks(&self) -> &NodeTasks {
-        self.core.tasks()
-    }
-
-    /// The namespace this scope is confined to.
-    pub fn namespace(&self) -> &str {
-        self.namespace.as_str()
-    }
-
-    /// Put a message on the overlay to `to`, under this interpreter's own namespace.
-    pub async fn send(&self, to: Did, payload: Bytes) -> Result<()> {
-        self.core.send(to, self.namespace.as_str(), payload).await
-    }
-
-    /// Send to an exact, already-connected peer under this scope's namespace.
-    ///
-    /// This is intentionally crate-private: only protocols that already authenticate their own
-    /// hop selection, such as onion circuits, may bypass the overlay routing decision.
-    pub(crate) async fn send_direct(&self, to: Did, payload: Bytes) -> Result<()> {
-        self.core
-            .send_direct(to, self.namespace.as_str(), payload)
-            .await
-    }
-
-    /// Whether `peer`'s link generation is admitted now.
-    pub(crate) fn peer_admitted(&self, peer: Did) -> bool {
-        self.core.peer_admitted(peer)
-    }
-
-    /// The peers whose link generation is admitted now.
-    pub(crate) fn admitted_peers(&self) -> Vec<Did> {
-        self.core.admitted_peers()
-    }
-
-    /// The read-only view of the Application lane's send credit of `peer`'s connection, for a
-    /// sender that paces its own emission on it (#913): never a transport handle, and it
-    /// reserves nothing.
-    pub(crate) fn application_credit(&self, peer: Did) -> Option<LaneCreditView> {
-        self.core.application_credit(peer)
-    }
-
-    /// This node's active session key followed by any retained unexpired previous keys at
-    /// `now_ms` (#1153, #1223).
-    pub(crate) fn decryption_keys_at(
-        &self,
-        now_ms: u128,
-    ) -> Vec<rings_core::delegation::DelegateeKey> {
-        self.core.decryption_keys_at(now_ms)
-    }
-
-    /// Self-inject `payload` into this interpreter's **own** namespace (`from = this node`).
-    ///
-    /// `pub(crate)`: this is the **long-lived lifecycle sink** for an extension's own engine
-    /// (e.g. the relay's spawned socket tasks reporting `Accepted`/`Untrack` later), and it
-    /// starts a **fresh** [`dispatch`](Core::dispatch) fixpoint with its own
-    /// `MAX_FIXPOINT_STEPS` budget — it is *not* part of the bounded feedback fixpoint that
-    /// drives a single inbound. The synchronous per-effect feedback path is the `Vec<Bytes>`
-    /// returned from [`Interpret::run`], which the runner reduces within its current ordered
-    /// turn and budget.
-    /// A third-party shell therefore gets only that bounded return path, never this re-entrant
-    /// sink, so it cannot recurse `inject` to escape the budget.
-    pub(crate) async fn inject(&self, payload: Bytes) -> Result<()> {
-        self.core.inject(self.namespace.as_str(), payload).await
-    }
-}
-
-/// Capability available while an interpreter applies one committed effect.
-///
-/// It can send overlay messages and return synchronous feedback, but cannot re-enter its own
-/// reducer. Long-lived engines receive a [`Scope`] explicitly through the crate-private
-/// `EffectScope::lifecycle` handoff, making ownership visible at the effect boundary.
-pub struct EffectScope {
-    /// Namespace-scoped capability backing effect sends and lifecycle handoffs.
-    scope: Scope,
-}
-
-impl EffectScope {
-    /// Wraps a namespace [`Scope`] as an [`EffectScope`] for a single effect turn.
-    pub(crate) fn new(scope: Scope) -> Self {
-        Self { scope }
-    }
-
-    /// This node's DID.
-    pub fn did(&self) -> Did {
-        self.scope.did()
-    }
-
-    /// The namespace this effect is confined to.
-    pub fn namespace(&self) -> &str {
-        self.scope.namespace()
-    }
-
-    /// Put a message on the overlay under this effect's namespace.
-    pub async fn send(&self, to: Did, payload: Bytes) -> Result<()> {
-        self.scope.send(to, payload).await
-    }
-
-    /// Hand the lifecycle capability to an explicitly long-lived engine task.
-    ///
-    /// The interpreter itself must return same-turn feedback from [`Interpret::run`], rather
-    /// than await [`Scope::inject`] while the ordered effect turn is active; a same-task
-    /// re-entrant [`Scope::inject`] fails fast instead of deadlocking on `transition_gate`
-    /// (`Law (Lock order): transition_gate ≺ state`, non-reentrant `transition_gate`).
-    pub(crate) fn lifecycle(&self) -> Scope {
-        self.scope.clone()
     }
 }
 
@@ -559,12 +528,19 @@ where
     P::Effect: MaybeSendSync,
     I: Interpret<Effect = P::Effect> + MaybeSendSync + 'static,
 {
-    async fn handle(&self, core: &Core, from: Did, payload: Bytes) -> Result<()> {
+    async fn handle(
+        &self,
+        core: &Core,
+        from: Did,
+        origin_delegatee: Did,
+        payload: Bytes,
+    ) -> Result<()> {
         self.ensure_not_reentrant()?;
         // Boundary: decode raw bytes to a typed event. An undecodable/foreign message is an
         // explicit drop here, not a silent `Transition::pure` deep in `step`.
         let event = match self.protocol.decode(Wire {
             from,
+            origin_delegatee,
             me: core.did(),
             payload: payload.as_ref(),
         }) {
@@ -684,6 +660,7 @@ where
                     for payload in self.interpret.run(&scope, effect).await? {
                         match self.protocol.decode(Wire {
                             from: core.did(),
+                            origin_delegatee: core.delegatee_did(),
                             me: core.did(),
                             payload: payload.as_ref(),
                         }) {
@@ -705,9 +682,8 @@ where
 }
 
 /// Registry of `(Protocol, Interpret)` pairs by namespace, plus the router-internal `Core`.
-/// Cheaply cloneable and shared (interior mutability) so the
-/// [`Provider`](crate::provider::Provider) and the [`Backend`](crate::extension::Backend)
-/// serving the core's `ApplicationInbox` see the same table.
+/// Cheaply cloneable and shared (interior mutability) so [`Node`] and its inbound namespace
+/// router see the same table.
 #[derive(Clone)]
 pub struct Extensions {
     /// Shared router core holding the handler table and node capabilities.
@@ -715,48 +691,53 @@ pub struct Extensions {
 }
 
 impl Extensions {
-    /// Empty registry over a processor (the source of overlay `send` / `did`), retaining
-    /// `processor` for standalone callers that do not wrap it in a [`Provider`](crate::provider::Provider).
-    pub fn new(processor: Arc<Processor>) -> Self {
-        Self::from_processor_parts(&processor, Some(Arc::clone(&processor)))
+    /// Standalone empty registry over `node` (retaining `node` for unit-test callers that drop
+    /// their local `Arc<Node>` while exercising [`Extensions`] directly).
+    pub fn new(node: Arc<Node>) -> Self {
+        let mut ext = Self::for_node_parts(
+            &node.swarm,
+            node.session_keys_arc(),
+            node.onion_entry_guards_ref(),
+            node.tasks().clone(),
+            node.onion_role(),
+            node.onion_idle_floor(),
+            node.onion_udp_bind_config(),
+            node.onion_process_epoch(),
+        );
+        ext.core._standalone_owner = Some(node);
+        ext
     }
 
-    /// Empty registry holding `processor` weakly so an enclosing [`Provider`](crate::provider::Provider)
-    /// remains the sole strong owner and background [`Backend::serve`](crate::extension::Backend::serve)
-    /// tasks never keep `Processor` or its stores alive after `Provider` drops.
-    pub(crate) fn new_weak(processor: &Arc<Processor>) -> Self {
-        Self::from_processor_parts(processor, None)
-    }
-
-    /// Builds an [`Extensions`] registry from `processor` with an optional strong owner handle.
-    fn from_processor_parts(
-        processor: &Arc<Processor>,
-        standalone_owner: Option<Arc<Processor>>,
+    /// Empty registry referencing [`Swarm`], [`SessionKeyRing`], and [`OnionEntryGuards`] weakly so
+    /// [`Node`] owns its [`Extensions`] directly without forming an `Arc` cycle or keeping file /
+    /// IndexedDB stores locked after [`Node`] drops.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_node_parts(
+        swarm: &Arc<Swarm>,
+        session_keys: &Arc<SessionKeyRing>,
+        onion_entry_guards: &Arc<OnionEntryGuards>,
+        tasks: NodeTasks,
+        onion_role: &crate::onion::OnionRole<crate::onion::OnionExitOffer>,
+        onion_idle_floor: crate::onion::circuit::OnionIdleFloor,
+        onion_udp_bind_config: crate::onion::OnionUdpBindConfig,
+        onion_process_epoch: crate::onion::OnionProcessEpochCell,
     ) -> Self {
-        let did = processor.did();
-        let network_id = processor.swarm.network_id();
-        let tasks = processor.tasks().clone();
-        let slot_roster = Arc::clone(processor.swarm.dht().edges());
-        let onion_role = processor.onion_role().clone();
-        let onion_idle_floor = processor.onion_idle_floor();
-        let onion_udp_bind_config = processor.onion_udp_bind_config();
-        let onion_process_epoch = processor.onion_process_epoch();
-        let clock = processor.clock().clone();
-        let rng = processor.rng().clone();
         Self {
             core: Core {
-                processor: Arc::downgrade(processor),
-                _standalone_owner: standalone_owner,
-                did,
-                network_id,
+                swarm: Arc::downgrade(swarm),
+                session_keys: Arc::downgrade(session_keys),
+                onion_entry_guards: Arc::downgrade(onion_entry_guards),
+                _standalone_owner: None,
+                did: swarm.did(),
+                network_id: swarm.network_id(),
                 tasks,
-                slot_roster,
-                onion_role,
+                slot_roster: Arc::clone(swarm.dht().edges()),
+                onion_role: onion_role.clone(),
                 onion_idle_floor,
                 onion_udp_bind_config,
                 onion_process_epoch,
-                clock,
-                rng,
+                clock: swarm.clock().clone(),
+                rng: swarm.rng().clone(),
                 handlers: Arc::new(RwLock::new(HashMap::new())),
             },
         }
@@ -858,9 +839,9 @@ impl Extensions {
             }
         }
         // All free: publish the declarations and insert the batch under the same write lock.
-        let processor = self.core.upgrade_processor()?;
+        let swarm = self.core.upgrade_swarm()?;
         delegation::publish(
-            &processor.swarm,
+            &swarm,
             prepared
                 .iter()
                 .map(|(namespace, delegates, _)| (namespace.as_str(), *delegates)),
@@ -886,8 +867,8 @@ impl Extensions {
                 "namespace {namespace:?} is already registered"
             )));
         }
-        let processor = self.core.upgrade_processor()?;
-        delegation::publish(&processor.swarm, [(namespace.as_str(), delegates)])?;
+        let swarm = self.core.upgrade_swarm()?;
+        delegation::publish(&swarm, [(namespace.as_str(), delegates)])?;
         handlers.insert(namespace, runner);
         Ok(())
     }
@@ -901,24 +882,24 @@ impl Extensions {
             .unwrap_or(false)
     }
 
-    /// Whether an encoded envelope's namespace delegates its admission, as core reads it; see
-    /// [`Protocol::delegates_admission`].
+    /// Whether a [`ProtocolId`](rings_core::message::ProtocolId) delegates its admission, as core
+    /// reads it; see [`Protocol::delegates_admission`].
     #[cfg(all(test, rings_native))]
-    pub(crate) fn delegates_admission(&self, envelope: &[u8]) -> bool {
+    pub(crate) fn delegates_admission(&self, proto: &rings_core::message::ProtocolId) -> bool {
         self.core
-            .processor
+            .swarm
             .upgrade()
-            .is_some_and(|processor| processor.swarm.delegates_admission(envelope))
+            .is_some_and(|swarm| swarm.delegates_admission(proto))
     }
 
-    /// Whether an encoded envelope's namespace delegates its replay, as core reads it; see
-    /// [`Protocol::delegates_replay`].
+    /// Whether a [`ProtocolId`](rings_core::message::ProtocolId) delegates its replay, as core
+    /// reads it; see [`Protocol::delegates_replay`].
     #[cfg(all(test, rings_native))]
-    pub(crate) fn delegates_replay(&self, envelope: &[u8]) -> bool {
+    pub(crate) fn delegates_replay(&self, proto: &rings_core::message::ProtocolId) -> bool {
         self.core
-            .processor
+            .swarm
             .upgrade()
-            .is_some_and(|processor| processor.swarm.delegates_replay(envelope))
+            .is_some_and(|swarm| swarm.delegates_replay(proto))
     }
 }
 

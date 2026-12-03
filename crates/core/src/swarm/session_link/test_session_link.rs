@@ -34,7 +34,7 @@ use crate::message::Message;
 use crate::message::MessagePayload;
 use crate::message::MessageRelay;
 use crate::message::MessageSigner;
-use crate::message::PerSlot;
+use crate::message::PacketSlots;
 use crate::message::SlotEncoding;
 use crate::message::Transaction;
 use crate::message::WirePayload;
@@ -52,20 +52,27 @@ const ORIGIN_ROOM: usize = LESSOR_TABLE_CAPACITY - LINK_PEER_RESERVE;
 /// A clock offset far beyond any lease: ten minutes, either way.
 const CLOCK_OFFSET_MS: i128 = 10 * 60 * 1000;
 
+/// Origin-only slot inline.
+const ORIGIN_ONLY_INLINE: PacketSlots<SlotEncoding> = PacketSlots::OriginOnly(SlotEncoding::Inline);
+
+/// Origin-only slot by reference.
+const ORIGIN_ONLY_REFERENCED: PacketSlots<SlotEncoding> =
+    PacketSlots::OriginOnly(SlotEncoding::Referenced);
+
 /// Both slots inline.
-const BOTH_INLINE: PerSlot<SlotEncoding> = PerSlot {
+const BOTH_INLINE: PacketSlots<SlotEncoding> = PacketSlots::Forwarded {
     origin: SlotEncoding::Inline,
     hop: SlotEncoding::Inline,
 };
 
 /// Both slots by reference.
-const BOTH_REFERENCED: PerSlot<SlotEncoding> = PerSlot {
+const BOTH_REFERENCED: PacketSlots<SlotEncoding> = PacketSlots::Forwarded {
     origin: SlotEncoding::Referenced,
     hop: SlotEncoding::Referenced,
 };
 
 /// The origin slot by reference, the hop slot inline.
-const ORIGIN_REFERENCED: PerSlot<SlotEncoding> = PerSlot {
+const ORIGIN_REFERENCED: PacketSlots<SlotEncoding> = PacketSlots::Forwarded {
     origin: SlotEncoding::Referenced,
     hop: SlotEncoding::Inline,
 };
@@ -97,12 +104,13 @@ fn session() -> Result<DelegateeKey> {
 /// The frame a receiver decodes when `payload` is sent with its slots as `encoding` says.
 fn received(
     payload: &MessagePayload,
-    encoding: PerSlot<SlotEncoding>,
+    encoding: PacketSlots<SlotEncoding>,
 ) -> Result<Box<WirePayload<'static>>> {
     let bytes = WirePayload::encoded(payload, encoding)?.to_wire()?;
     match LinkFrame::from_wire(bytes.as_ref())? {
         LinkFrame::Payload(frame) => Ok(frame),
         LinkFrame::Control(control) => panic!("expected a payload frame, decoded {control:?}"),
+        LinkFrame::Fragment(chunk) => panic!("expected a payload frame, decoded {chunk:?}"),
     }
 }
 
@@ -117,7 +125,7 @@ fn sent_encoding(
     sender: &mut DelegationLessee,
     payload: &MessagePayload,
     now_ms: u128,
-) -> Result<PerSlot<SlotEncoding>> {
+) -> Result<PacketSlots<SlotEncoding>> {
     Ok(sender
         .encode(GENERATION, payload, now_ms)?
         .map(|slot| slot.encoding()))
@@ -137,7 +145,7 @@ fn sent(
 fn lease_of(session: &DelegateeKey, remaining_ms: u128) -> Result<Confirmation> {
     Ok(Confirmation {
         digest: session.delegation().digest()?,
-        remaining_ms,
+        remaining_ms: u64::try_from(remaining_ms).unwrap_or(u64::MAX),
     })
 }
 
@@ -245,10 +253,13 @@ fn test_sender_references_only_leased_sessions() -> Result<()> {
         ORIGIN_REFERENCED
     );
     grant(&mut sender, lease_of(&hop, LEASE_MS)?, now_ms);
-    assert_eq!(sender.encode(GENERATION, &payload, now_ms)?, PerSlot {
-        origin: by_digest(&origin.delegation())?,
-        hop: by_digest(&hop.delegation())?,
-    });
+    assert_eq!(
+        sender.encode(GENERATION, &payload, now_ms)?,
+        PacketSlots::Forwarded {
+            origin: by_digest(&origin.delegation())?,
+            hop: by_digest(&hop.delegation())?,
+        }
+    );
     Ok(())
 }
 
@@ -262,7 +273,10 @@ fn test_a_lease_of_an_unsent_session_marks_nothing() -> Result<()> {
 
     grant(&mut sender, lease_of(&stranger, LEASE_MS)?, now_ms);
     grant(&mut sender, lease_of(&node, LEASE_MS)?, now_ms);
-    assert_eq!(sent_encoding(&mut sender, &payload, now_ms)?, BOTH_INLINE);
+    assert_eq!(
+        sent_encoding(&mut sender, &payload, now_ms)?,
+        ORIGIN_ONLY_INLINE
+    );
     Ok(())
 }
 
@@ -307,7 +321,7 @@ fn test_sender_table_is_scoped_to_its_generation() -> Result<()> {
     grant(&mut sender, lease_of(&node, LEASE_MS)?, now_ms);
     assert_eq!(
         sent_encoding(&mut sender, &payload, now_ms)?,
-        BOTH_REFERENCED
+        ORIGIN_ONLY_REFERENCED
     );
 
     let next = sender.encode(GENERATION + 1, &payload, now_ms)?;
@@ -315,7 +329,10 @@ fn test_sender_table_is_scoped_to_its_generation() -> Result<()> {
     grant(&mut sender, lease_of(&node, LEASE_MS)?, now_ms);
     let stale = sender.encode(GENERATION, &payload, now_ms)?;
     assert_eq!(stale, payload.delegations().map(DelegationRef::inline));
-    assert_eq!(sent_encoding(&mut sender, &payload, now_ms)?, BOTH_INLINE);
+    assert_eq!(
+        sent_encoding(&mut sender, &payload, now_ms)?,
+        ORIGIN_ONLY_INLINE
+    );
     Ok(())
 }
 
@@ -336,10 +353,13 @@ fn test_sender_table_is_bounded_and_forgets_least_recently_referenced() -> Resul
     }
     grant(&mut sender, lease_of(&first_origin, LEASE_MS)?, now_ms);
     grant(&mut sender, lease_of(&hop, LEASE_MS)?, now_ms);
-    assert_eq!(sent_encoding(&mut sender, &first, now_ms)?, PerSlot {
-        origin: SlotEncoding::Inline,
-        hop: SlotEncoding::Referenced,
-    });
+    assert_eq!(
+        sent_encoding(&mut sender, &first, now_ms)?,
+        PacketSlots::Forwarded {
+            origin: SlotEncoding::Inline,
+            hop: SlotEncoding::Referenced,
+        }
+    );
     Ok(())
 }
 
@@ -359,11 +379,11 @@ fn test_sender_references_only_until_a_margin_before_the_lease_ends() -> Result<
     let last_reference_ms = receipt_ms + LEASE_MS - LEASE_MARGIN_MS - 1;
     assert_eq!(
         sent_encoding(&mut sender, &payload, last_reference_ms)?,
-        BOTH_REFERENCED
+        ORIGIN_ONLY_REFERENCED
     );
     assert_eq!(
         sent_encoding(&mut sender, &payload, last_reference_ms + 1)?,
-        BOTH_INLINE
+        ORIGIN_ONLY_INLINE
     );
     Ok(())
 }
@@ -383,14 +403,17 @@ fn test_a_disclaimed_session_travels_inline_until_leased_again() -> Result<()> {
     sender.observe(GENERATION + 1, &unknown, now_ms);
     assert_eq!(
         sent_encoding(&mut sender, &payload, now_ms)?,
-        BOTH_REFERENCED
+        ORIGIN_ONLY_REFERENCED
     );
     sender.observe(GENERATION, &unknown, now_ms);
-    assert_eq!(sent_encoding(&mut sender, &payload, now_ms)?, BOTH_INLINE);
+    assert_eq!(
+        sent_encoding(&mut sender, &payload, now_ms)?,
+        ORIGIN_ONLY_INLINE
+    );
     grant(&mut sender, lease_of(&node, LEASE_MS)?, now_ms);
     assert_eq!(
         sent_encoding(&mut sender, &payload, now_ms)?,
-        BOTH_REFERENCED
+        ORIGIN_ONLY_REFERENCED
     );
     Ok(())
 }
@@ -524,7 +547,7 @@ fn test_a_lease_runs_from_its_receipt_on_the_lessee_clock() -> Result<()> {
             BOTH_REFERENCED
         );
         assert_eq!(
-            sent_encoding(&mut sender, &payload, last_ms + 1)?.origin,
+            *sent_encoding(&mut sender, &payload, last_ms + 1)?.origin(),
             SlotEncoding::Inline
         );
 
@@ -596,14 +619,14 @@ fn test_a_verified_reference_renews_a_lease_with_less_than_half_left() -> Result
     let old_end_ms = granted_ms + LEASE_MS - LEASE_MARGIN_MS;
     assert_eq!(
         sent_encoding(&mut sender, &payload, old_end_ms)?,
-        BOTH_INLINE
+        ORIGIN_ONLY_INLINE
     );
     for confirmation in renewed {
         grant(&mut sender, confirmation, late_ms);
     }
     assert_eq!(
         sent_encoding(&mut sender, &payload, old_end_ms)?,
-        BOTH_REFERENCED
+        ORIGIN_ONLY_REFERENCED
     );
     Ok(())
 }
@@ -811,7 +834,7 @@ fn walk(seed: u64, offset_ms: i128) -> Result<usize> {
                         late_resolved += usize::from(referenced && !within_bound);
                         let leases = admit(&mut receiver, *resolved, receiver_ms)?;
                         for lease in &leases {
-                            let end_ms = receiver_ms + lease.remaining_ms;
+                            let end_ms = receiver_ms + u128::from(lease.remaining_ms);
                             granted
                                 .entry(lease.digest)
                                 .and_modify(|held: &mut u128| *held = (*held).max(end_ms))

@@ -1,37 +1,62 @@
-//! Standalone native daemon hosting `rings-turn` + `rings-node` overlay discovery and
-//! `turn.ticket` Sphinx `invoke` issuance without embedding WebRTC/TURN primitives inside
-//! `rings-node`.
+//! Standalone native daemon and operator CLI hosting `rings-turn` + `rings-node` overlay
+//! discovery, `turn.ticket` Sphinx `invoke` issuance, client discovery (`lookup`), anonymous
+//! ticket acquisition (`ticket`), and offline TURN credential signing (`sign`) without embedding
+//! WebRTC/TURN service primitives inside `rings-node`.
 
 use std::fs;
+use std::io::Read as _;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::Context;
+use clap::ArgAction;
+use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
+use rings_core::delegation::DelegateeKey;
+use rings_core::dht::Did;
+use rings_core::ecc::PublicKey;
+use rings_core::ecc::VerificationPublicKey;
+use rings_node::native::api_auth::load_api_token;
+use rings_node::native::api_auth::load_api_token_file;
 use rings_node::native::api_auth::load_or_create_api_token;
 use rings_node::native::config::Config as NodeConfig;
 use rings_node::native::daemon::NativeNodeRunOptions;
+use rings_node::onion::OnionProcessEpoch;
 use rings_node::seed::Seed;
 use rings_node::util::expand_home;
 use rings_node::util::loader::ResourceLoader;
+use rings_rpc::jsonrpc::Client as RpcClient;
+use rings_turn_service::lookup_turn_services_via_rpc;
+use rings_turn_service::request_turn_ticket_via_rpc;
 use rings_turn_service::run_turn_service_daemon;
+use rings_turn_service::sign_ice_servers_with_delegatee_key;
+use rings_turn_service::AcquiredTurnTicket;
 use rings_turn_service::TurnServiceConfig;
 use rings_turn_service::TurnServiceDaemonConfig;
+use rings_turn_service::TurnServiceDescriptor;
+use rings_turn_service::WebrtcIceServerJson;
+use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 
-/// Rings TURN overlay service daemon (`rings-turn` + `rings-node`).
+/// Rings TURN overlay daemon and client CLI (`rings-turn` + `rings-node`).
 #[derive(Debug, Parser)]
 #[command(name = "rings-turn-service", version, about)]
 struct Cli {
+    /// Subcommand to execute.
     #[command(subcommand)]
     command: Commands,
 }
 
+/// Top-level `rings-turn-service` subcommands.
 #[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
 enum Commands {
     /// Generate a sample `rings-turn-service.yaml` configuration file.
     Init {
@@ -71,8 +96,138 @@ enum Commands {
         #[arg(long)]
         allow_remote_external_api: bool,
     },
+    /// Discover live signed TURN services advertised on the `turn_services` DHT registry via a
+    /// running `rings` or `rings-turn-service` node.
+    Lookup(LookupArgs),
+    /// Anonymously acquire a single-use `turn://tkt-…:<pass>@host:port` TURN ticket over a
+    /// guard-closed Sphinx `invoke` loop (`turn.ticket`) via a running node.
+    Ticket(TicketArgs),
+    /// Offline helper signing `turn://…?pubkey=<base58>` ICE server URLs with a `delegatee_key`
+    /// into standard RFC 5766 `username:credential` URLs and W3C WebRTC `RTCIceServer` objects.
+    Sign(SignArgs),
 }
 
+/// Shared connection arguments targeting a running `rings` or `rings-turn-service` node's internal
+/// JSON-RPC API.
+#[derive(Args, Clone, Debug)]
+struct NodeClientArgs {
+    /// Path to either a standard `rings` `config.yaml` or a `rings-turn-service.yaml` file.
+    #[arg(
+        short = 'c',
+        long,
+        env = "CONFIG",
+        default_value = "~/.rings/config.yaml"
+    )]
+    config: String,
+    /// Override the running node's internal JSON-RPC endpoint URL (e.g. `http://127.0.0.1:50000`).
+    #[arg(short = 'u', long, env = "ENDPOINT_URL")]
+    endpoint_url: Option<String>,
+    /// Override the API Bearer token file path guarding the running node's internal API.
+    #[arg(long, env = "API_TOKEN_PATH")]
+    api_token_path: Option<String>,
+}
+
+/// CLI arguments for `rings-turn-service lookup`.
+#[derive(Args, Debug)]
+struct LookupArgs {
+    /// Running node endpoint and authentication configuration.
+    #[command(flatten)]
+    client: NodeClientArgs,
+    /// Include expired TURN service descriptors still retained in local DHT storage.
+    #[arg(long, action = ArgAction::SetTrue)]
+    include_expired: bool,
+    /// Output a single `;`-delimited `turn://…?pubkey=<base58>` string suitable for `--ice-servers`.
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with = "json")]
+    ice_servers: bool,
+    /// Output discovered TURN service descriptors as pretty-printed JSON.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+/// CLI arguments for `rings-turn-service ticket`.
+#[derive(Args, Debug)]
+struct TicketArgs {
+    /// Running node endpoint and authentication configuration.
+    #[command(flatten)]
+    client: NodeClientArgs,
+    /// Requested reservation TTL in seconds (`1..=60` under the default server policy).
+    #[arg(long, default_value_t = 60)]
+    ttl_secs: u64,
+    /// Optional target TURN service operator DID. When omitted, selects a live advertised service.
+    #[arg(long = "did")]
+    target_did: Option<Did>,
+    /// Output the full ticket metadata and W3C WebRTC `ice_server` object as pretty-printed JSON.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+/// CLI arguments for `rings-turn-service sign`.
+#[derive(Args, Debug)]
+struct SignArgs {
+    /// Semicolon-delimited ICE server specification (e.g. `turn://host:3478?pubkey=…`), or `-` to
+    /// read from stdin.
+    ice_servers: String,
+    /// Explicit `delegatee_key` file path. When omitted, reads `delegatee_key` from `--config`.
+    #[arg(short = 's', long)]
+    delegatee_key: Option<PathBuf>,
+    /// Node or `rings-turn-service` YAML configuration file used when `--delegatee-key` is omitted.
+    #[arg(
+        short = 'c',
+        long,
+        env = "CONFIG",
+        default_value = "~/.rings/config.yaml"
+    )]
+    config: String,
+    /// Output both the signed `;`-delimited string and W3C `webrtc_ice_servers` JSON array.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+/// JSON projection of a discovered [`TurnServiceDescriptor`] emitted by `lookup --json`.
+#[derive(Debug, Serialize)]
+struct LookupDescriptorJson {
+    /// Operator account DID.
+    did: Did,
+    /// Operator account verification public key.
+    public_key: VerificationPublicKey,
+    /// Delegatee session public key.
+    delegatee_public_key: PublicKey<33>,
+    /// Publishing process epoch.
+    process_epoch: OnionProcessEpoch,
+    /// Overlay network identifier.
+    network_id: u32,
+    /// Compressed secp256k1 TURN ECDH server public key.
+    server_pubkey: PublicKey<33>,
+    /// Canonical TURN base URL (`turn://host:port` or `turns://host:port`).
+    turn_url: String,
+    /// Ready-to-use `turn://…?pubkey=<base58>` ICE server template for `config.yaml` / `Provider`.
+    ice_server_template: String,
+    /// CRDT dot logical timestamp in Unix milliseconds.
+    heartbeat_at_ms: u128,
+    /// Freshness window in milliseconds.
+    fresh_for_ms: u64,
+    /// Lease expiration timestamp in Unix milliseconds.
+    expires_at_ms: u64,
+}
+
+/// JSON projection of an [`AcquiredTurnTicket`] emitted by `ticket --json`.
+#[derive(Debug, Serialize)]
+struct TicketJsonOutput {
+    /// Complete standard ICE server URL (`turn://tkt-…:<pass>@host:port`).
+    ice_url: String,
+    /// Decomposed W3C WebRTC `RTCIceServer` object (`{ urls, username, credential }`).
+    ice_server: WebrtcIceServerJson,
+    /// Ticket expiration timestamp in Unix epoch milliseconds.
+    expires_at_ms: u128,
+    /// Issuing TURN service operator DID.
+    turn_did: Did,
+    /// Issuing TURN service process epoch.
+    turn_process_epoch: OnionProcessEpoch,
+    /// Issuing TURN server secp256k1 public key.
+    server_pubkey: PublicKey<33>,
+}
+
+/// Build a sample `TurnServiceDaemonConfig` for `rings-turn-service init`.
 fn build_init_daemon_config(delegatee_key: PathBuf, public_ip: IpAddr) -> TurnServiceDaemonConfig {
     let mut node = NodeConfig::new(delegatee_key);
     node.advertise_onion_relay = true;
@@ -92,29 +247,218 @@ fn build_init_daemon_config(delegatee_key: PathBuf, public_ip: IpAddr) -> TurnSe
     }
 }
 
+/// Load a [`NodeConfig`] from either a standalone `rings` `config.yaml` or the `node:` section of
+/// a `TurnServiceDaemonConfig` YAML file, resolving config-relative paths against its parent.
+fn load_node_config_any(config_path: &str) -> anyhow::Result<(PathBuf, NodeConfig)> {
+    let expanded = expand_home(Path::new(config_path))
+        .with_context(|| format!("expanding config path {config_path}"))?;
+    let raw = fs::read_to_string(&expanded)
+        .with_context(|| format!("reading config from {}", expanded.display()))?;
+    let mut node_cfg = match serde_saphyr::from_str::<NodeConfig>(&raw) {
+        Ok(cfg) => cfg,
+        Err(node_err) => match serde_saphyr::from_str::<TurnServiceDaemonConfig>(&raw) {
+            Ok(daemon_cfg) => daemon_cfg.node,
+            Err(_) => {
+                return Err(anyhow::Error::new(node_err)).with_context(|| {
+                    format!(
+                        "parsing {} as either rings config.yaml or TurnServiceDaemonConfig",
+                        expanded.display()
+                    )
+                });
+            }
+        },
+    };
+    node_cfg
+        .resolve_paths_relative_to(&expanded)
+        .with_context(|| format!("resolving config-relative paths in {}", expanded.display()))?;
+    Ok((expanded, node_cfg))
+}
+
+/// Construct a Bearer-authenticated [`RpcClient`] from [`NodeClientArgs`].
+///
+/// When both `--endpoint-url` and an explicit `--api-token-path` that resolves without a config
+/// file are supplied, no YAML config file is required on disk.
+fn build_rpc_client(args: &NodeClientArgs) -> anyhow::Result<RpcClient> {
+    if let (Some(endpoint_url), Some(token_path)) =
+        (args.endpoint_url.as_deref(), args.api_token_path.as_deref())
+    {
+        let expanded_token = expand_home(Path::new(token_path))
+            .with_context(|| format!("expanding API token path {token_path}"))?;
+        if expanded_token.is_absolute() || expanded_token.exists() {
+            let token = load_api_token_file(
+                expanded_token
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("API token path is not valid UTF-8"))?,
+            )?;
+            return RpcClient::new(endpoint_url)
+                .and_then(|client| client.with_bearer_token(token.into_secret()))
+                .map_err(|e| anyhow::anyhow!("{e}"));
+        }
+    }
+
+    let (expanded_cfg, node_cfg) = load_node_config_any(&args.config)?;
+    let cfg_str = expanded_cfg.to_string_lossy();
+    let endpoint_url = args
+        .endpoint_url
+        .as_deref()
+        .unwrap_or(node_cfg.endpoint_url.as_str());
+    let configured_token_path = args
+        .api_token_path
+        .as_deref()
+        .or(node_cfg.api_token_path.as_deref());
+    let token = load_api_token(cfg_str.as_ref(), configured_token_path)?;
+    RpcClient::new(endpoint_url)
+        .and_then(|client| client.with_bearer_token(token.into_secret()))
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Read an argument string directly or from `stdin` when `-` is given.
+fn arg_or_stdin(raw: &str) -> anyhow::Result<String> {
+    if raw != "-" {
+        return Ok(raw.to_string());
+    }
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .context("reading ICE server specification from stdin")?;
+    Ok(buf.trim().to_string())
+}
+
+/// Load a [`DelegateeKey`] from an explicit path or from `--config`'s `delegatee_key` entry.
+fn load_delegatee_key_from_args(args: &SignArgs) -> anyhow::Result<DelegateeKey> {
+    let key_path = match &args.delegatee_key {
+        Some(path) => expand_home(path)
+            .with_context(|| format!("expanding delegatee_key path {}", path.display()))?,
+        None => {
+            let (_cfg_path, node_cfg) = load_node_config_any(&args.config)?;
+            expand_home(Path::new(&node_cfg.delegatee_key)).with_context(|| {
+                format!("expanding delegatee_key path {}", node_cfg.delegatee_key)
+            })?
+        }
+    };
+    let raw = fs::read_to_string(&key_path)
+        .with_context(|| format!("reading delegatee_key from {}", key_path.display()))?;
+    DelegateeKey::from_str(raw.trim())
+        .with_context(|| format!("parsing delegatee_key from {}", key_path.display()))
+}
+
+/// Format discovered [`TurnServiceDescriptor`]s according to CLI flags (`--json`, `--ice-servers`,
+/// or human-readable table).
+fn format_lookup_output(
+    services: &[TurnServiceDescriptor],
+    ice_servers_only: bool,
+    as_json: bool,
+) -> anyhow::Result<String> {
+    if as_json {
+        let mut items = Vec::with_capacity(services.len());
+        for desc in services {
+            let ice_server_template = desc.ice_server_base_url()?;
+            items.push(LookupDescriptorJson {
+                did: desc.body.did,
+                public_key: desc.body.public_key.clone(),
+                delegatee_public_key: desc.body.delegatee_public_key,
+                process_epoch: desc.body.process_epoch,
+                network_id: desc.body.network_id,
+                server_pubkey: desc.body.server_pubkey,
+                turn_url: desc.body.turn_url.clone(),
+                ice_server_template,
+                heartbeat_at_ms: desc.heartbeat_at_ms,
+                fresh_for_ms: desc.body.fresh_for_ms,
+                expires_at_ms: desc.body.expires_at_ms,
+            });
+        }
+        return Ok(serde_json::to_string_pretty(&items)?);
+    }
+    if ice_servers_only {
+        let mut templates = Vec::with_capacity(services.len());
+        for desc in services {
+            templates.push(desc.ice_server_base_url()?);
+        }
+        return Ok(templates.join(";"));
+    }
+    let mut lines = Vec::with_capacity(services.len().saturating_add(1));
+    lines.push("Did, IceServerTemplate, ExpiresAtMs".to_string());
+    for desc in services {
+        let template = desc.ice_server_base_url()?;
+        lines.push(format!(
+            "{}, {}, {}",
+            desc.body.did, template, desc.body.expires_at_ms
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Format an [`AcquiredTurnTicket`] for stdout (`--json` or raw `ice_url`) plus optional `stderr`
+/// notice.
+fn format_ticket_output(
+    acquired: &AcquiredTurnTicket,
+    as_json: bool,
+) -> anyhow::Result<(String, Option<String>)> {
+    if as_json {
+        let out = TicketJsonOutput {
+            ice_url: acquired.ice_url.clone(),
+            ice_server: acquired.to_webrtc_ice_server()?,
+            expires_at_ms: acquired.expires_at_ms,
+            turn_did: acquired.turn_did,
+            turn_process_epoch: acquired.turn_process_epoch,
+            server_pubkey: acquired.server_pubkey,
+        };
+        Ok((serde_json::to_string_pretty(&out)?, None))
+    } else {
+        let notice = format!(
+            "Acquired anonymous TURN ticket from {} (expires_at_ms={}).",
+            acquired.turn_did, acquired.expires_at_ms
+        );
+        Ok((acquired.ice_url.clone(), Some(notice)))
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let default_filter = match &cli.command {
+        Commands::Init { .. } | Commands::Run { .. } => "info",
+        Commands::Lookup(_) | Commands::Ticket(_) | Commands::Sign(_) => "error",
+    };
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter)),
         )
         .init();
 
-    let cli = Cli::parse();
     match cli.command {
         Commands::Init {
             output,
             delegatee_key,
             public_ip,
         } => {
-            let daemon_cfg = build_init_daemon_config(delegatee_key, public_ip);
+            let expanded_output = expand_home(&output)
+                .with_context(|| format!("expanding output path {}", output.display()))?;
+            if let Some(parent) = expanded_output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("creating config parent directory {}", parent.display())
+                })?;
+            }
+            let stored_key = NodeConfig::key_path_for_config(&delegatee_key, &expanded_output)
+                .with_context(|| {
+                    format!(
+                        "normalizing delegatee_key {} against {}",
+                        delegatee_key.display(),
+                        expanded_output.display()
+                    )
+                })?;
+            let daemon_cfg = build_init_daemon_config(PathBuf::from(stored_key), public_ip);
             let yaml = serde_saphyr::to_string(&daemon_cfg)
                 .context("serializing TurnServiceDaemonConfig to YAML")?;
-            fs::write(&output, yaml)
-                .with_context(|| format!("writing config to {}", output.display()))?;
-            load_or_create_api_token(&output, daemon_cfg.node.api_token_path.as_deref())?;
+            fs::write(&expanded_output, yaml)
+                .with_context(|| format!("writing config to {}", expanded_output.display()))?;
+            load_or_create_api_token(&expanded_output, daemon_cfg.node.api_token_path.as_deref())?;
             tracing::info!(
-                path = %output.display(),
+                path = %expanded_output.display(),
                 "wrote sample rings-turn-service configuration and initialized API token file"
             );
             Ok(())
@@ -158,13 +502,65 @@ async fn main() -> anyhow::Result<()> {
             options.allow_remote_external_api_override = allow_remote_external_api;
             run_turn_service_daemon(options, daemon_cfg.turn_service).await
         }
+        Commands::Lookup(args) => {
+            let client = build_rpc_client(&args.client)?;
+            let services = lookup_turn_services_via_rpc(&client, args.include_expired)
+                .await
+                .context("looking up TURN services via running node")?;
+            let out = format_lookup_output(&services, args.ice_servers, args.json)?;
+            println!("{out}");
+            Ok(())
+        }
+        Commands::Ticket(args) => {
+            if args.ttl_secs == 0 {
+                anyhow::bail!("--ttl-secs must be greater than 0");
+            }
+            let client = build_rpc_client(&args.client)?;
+            let acquired = request_turn_ticket_via_rpc(
+                &client,
+                Duration::from_secs(args.ttl_secs),
+                args.target_did,
+            )
+            .await
+            .context("acquiring anonymous TURN ticket over onion invoke")?;
+            let (stdout_text, stderr_notice) = format_ticket_output(&acquired, args.json)?;
+            if let Some(notice) = stderr_notice {
+                eprintln!("{notice}");
+            }
+            println!("{stdout_text}");
+            Ok(())
+        }
+        Commands::Sign(args) => {
+            let raw_spec = arg_or_stdin(&args.ice_servers)?;
+            let delegatee_key = load_delegatee_key_from_args(&args)?;
+            let signed = sign_ice_servers_with_delegatee_key(
+                &raw_spec,
+                &delegatee_key,
+                rings_core::utils::get_epoch_ms(),
+            )
+            .context("signing ICE server specification")?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&signed)?);
+            } else {
+                println!("{}", signed.ice_servers);
+            }
+            Ok(())
+        }
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[allow(
+    clippy::expect_used,
+    clippy::missing_docs_in_private_items,
+    clippy::unwrap_used
+)]
 mod tests {
     use std::sync::Arc;
+
+    use rings_core::ecc::SecretKey;
+    use rings_core::message::MessageSigner;
+    use rings_turn_service::TurnServiceDescriptorBody;
 
     use super::*;
 
@@ -208,5 +604,88 @@ mod tests {
             cfg.node.delegator_key.as_deref(),
             Some("/etc/rings/secrets/delegator.key")
         );
+    }
+
+    #[test]
+    fn load_node_config_any_accepts_both_rings_config_and_turn_daemon_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node_cfg_path = dir.path().join("config.yaml");
+        let node_cfg = NodeConfig::new("delegatee_key");
+        node_cfg
+            .write_fs(node_cfg_path.to_str().expect("utf8 path"))
+            .expect("write node config");
+
+        let (_, loaded_plain) =
+            load_node_config_any(node_cfg_path.to_str().expect("utf8 path")).expect("load plain");
+        assert_eq!(
+            Path::new(&loaded_plain.delegatee_key),
+            dir.path().join("delegatee_key")
+        );
+
+        let daemon_cfg_path = dir.path().join("rings-turn-service.yaml");
+        let daemon_cfg = build_init_daemon_config(
+            PathBuf::from("delegatee_key"),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+        );
+        fs::write(
+            &daemon_cfg_path,
+            serde_saphyr::to_string(&daemon_cfg).expect("yaml"),
+        )
+        .expect("write daemon config");
+        let (_, loaded_daemon) = load_node_config_any(daemon_cfg_path.to_str().expect("utf8 path"))
+            .expect("load daemon");
+        assert_eq!(
+            Path::new(&loaded_daemon.delegatee_key),
+            dir.path().join("delegatee_key")
+        );
+    }
+
+    #[test]
+    fn format_lookup_and_sign_outputs_preserve_templates_and_webrtc_credentials() {
+        let account_key = SecretKey::random();
+        let now_ms = 1_700_000_000_000_u128;
+        let delegatee_key =
+            DelegateeKey::new_with_seckey_at(&account_key, 3_600_000, now_ms).expect("delegatee");
+        let server_key = SecretKey::random();
+        let body = TurnServiceDescriptorBody {
+            did: account_key.address().into(),
+            public_key: VerificationPublicKey::Secp256k1(account_key.pubkey()),
+            delegatee_public_key: delegatee_key.delegatee_public_key(),
+            process_epoch: OnionProcessEpoch::new([7_u8; 16]),
+            network_id: 1,
+            server_pubkey: server_key.pubkey(),
+            turn_url: "turn://turn.rings.example:3478?transport=tcp".to_string(),
+            fresh_for_ms: 90_000,
+            expires_at_ms: u64::try_from(now_ms + 600_000).expect("expires_at_ms fits u64"),
+        };
+        let desc = TurnServiceDescriptor::new_signed(body, MessageSigner::new(&delegatee_key, 1))
+            .expect("sign descriptor");
+
+        let ice_template = format_lookup_output(std::slice::from_ref(&desc), true, false)
+            .expect("format --ice-servers");
+        assert!(ice_template.starts_with("turn://turn.rings.example:3478?transport=tcp&pubkey="));
+
+        let json_list =
+            format_lookup_output(std::slice::from_ref(&desc), false, true).expect("format --json");
+        let parsed_json: serde_json::Value = serde_json::from_str(&json_list).expect("valid json");
+        assert_eq!(
+            parsed_json
+                .pointer("/0/ice_server_template")
+                .and_then(serde_json::Value::as_str),
+            Some(ice_template.as_str())
+        );
+
+        let spec = format!("stun://stun.l.google.com:19302;{ice_template}");
+        let signed = sign_ice_servers_with_delegatee_key(&spec, &delegatee_key, now_ms)
+            .expect("sign ice servers");
+        assert_eq!(signed.webrtc_ice_servers.len(), 2);
+        let stun_entry = signed.webrtc_ice_servers.first().expect("stun entry");
+        let turn_entry = signed.webrtc_ice_servers.get(1).expect("turn entry");
+        assert!(stun_entry.username.is_none());
+        assert!(turn_entry.username.is_some());
+        assert!(turn_entry.credential.is_some());
+        assert_eq!(turn_entry.urls, vec![
+            "turn:turn.rings.example:3478?transport=tcp".to_string()
+        ]);
     }
 }

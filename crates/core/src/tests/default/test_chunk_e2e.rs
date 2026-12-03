@@ -29,10 +29,11 @@ use crate::measure::MeasureImpl;
 use crate::measure::MeasurementBatch;
 use crate::measure::MeasurementEvent;
 use crate::measure::PeerQuality;
-use crate::message::test_probe_request;
+use crate::message::EntrySyncPush;
+use crate::message::FindSuccessorReport;
+use crate::message::FindSuccessorReportHandler;
 use crate::message::Message;
 use crate::message::MessageCategory;
-use crate::message::SyncEntriesWithSuccessor;
 use crate::swarm::application::ApplicationData;
 use crate::swarm::transport::hold_frame_deadlines_for_test;
 use crate::swarm::transport::StorageSyncOutcome;
@@ -225,8 +226,8 @@ async fn wait_for_test_condition(description: &'static str, predicate: impl Fn()
 async fn recv_custom(node: &crate::tests::default::Node) -> Option<Vec<u8>> {
     for _ in 0..64 {
         let payload = node.listen_once().await?;
-        if let Ok(Message::CustomMessage(cm)) = payload.transaction.data() {
-            return Some(cm.0);
+        if let Ok(Message::App(cm)) = payload.transaction.data() {
+            return Some(cm.payload.to_vec());
         }
     }
     None
@@ -343,7 +344,7 @@ async fn test_spawned_storage_sync_tail_cancelled_by_route_disappear_does_not_de
     dummy_controlled::reset_sent_count();
     let dispatched = DispatchedFrames::from_now(&node1.swarm.transport);
     let _pending_after_first_chunk = PendingAfterSentCountGuard::new(1);
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node2.did()),
         data: large_storage_sync_entries()?,
@@ -391,7 +392,7 @@ async fn test_spawned_storage_sync_tail_cancels_when_transport_loses_readiness()
     dummy_controlled::reset_sent_count();
     let dispatched = DispatchedFrames::from_now(&node1.swarm.transport);
     let _pending_after_first_chunk = PendingAfterSentCountGuard::new(1);
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node2.did()),
         data: large_storage_sync_entries()?,
@@ -454,7 +455,7 @@ async fn test_spawned_chunk_tail_cancels_when_same_peer_is_readmitted() -> Resul
     dummy_controlled::reset_sent_count();
     let dispatched = DispatchedFrames::from_now(&node1.swarm.transport);
     let _pending_after_first_chunk = PendingAfterSentCountGuard::new(1);
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node2.did()),
         data: large_storage_sync_entries()?,
@@ -562,7 +563,7 @@ async fn test_storage_sync_waiting_at_dispatch_defers_when_its_route_disappears(
     let dispatch = PausedDispatchGuard::new();
     let transport = Arc::clone(&node1.swarm.transport);
     let peer = node2.did();
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(peer),
         data: Vec::new(),
@@ -606,7 +607,7 @@ async fn test_storage_sync_waiting_at_dispatch_defers_when_transport_loses_readi
     let dispatch = PausedDispatchGuard::new();
     let transport = Arc::clone(&node1.swarm.transport);
     let peer = node2.did();
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(peer),
         data: Vec::new(),
@@ -655,7 +656,7 @@ async fn test_detached_storage_sync_missing_routable_transport_does_not_degrade_
         .swarm
         .transport
         .force_connection_state_without_callback(peer, TransportConnectionState::Closed)?;
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(peer),
         data: Vec::new(),
@@ -698,7 +699,7 @@ async fn test_dht_control_frame_runs_while_storage_transfer_waits_for_delivery()
         .transport
         .start_outbound_frame_trace_for_test(node2.did());
 
-    let msg = SyncEntriesWithSuccessor {
+    let msg = EntrySyncPush {
         purpose: StorageSyncPurpose::AdditiveRepair,
         destination: StorageSyncDestination::PhysicalOwner(node2.did()),
         data: multi_frame_storage_sync_entries()?,
@@ -718,18 +719,16 @@ async fn test_dht_control_frame_runs_while_storage_transfer_waits_for_delivery()
         1,
         "detached storage send should admit exactly its first frame"
     );
-    let first = node2
-        .listen_once()
-        .await
-        .ok_or_else(|| crate::error::Error::InvalidMessage("expected storage chunk".to_string()))?;
-    assert!(
-        matches!(first.transaction.data::<Message>()?, Message::Chunk(_)),
-        "the first delivered frame should be the storage chunk envelope"
-    );
 
     node1
         .swarm
-        .send_core_message_for_test(Message::ProbeRequest(test_probe_request(7)), node2.did())
+        .send_core_message_for_test(
+            Message::FindSuccessorReport(FindSuccessorReport {
+                did: node2.did(),
+                handler: FindSuccessorReportHandler::None,
+            }),
+            node2.did(),
+        )
         .await?;
     assert_eq!(
         dispatched.count(),
@@ -742,7 +741,7 @@ async fn test_dht_control_frame_runs_while_storage_transfer_waits_for_delivery()
     assert!(
         matches!(
             second.transaction.data::<Message>()?,
-            Message::ProbeRequest(_)
+            Message::FindSuccessorReport(_)
         ),
         "new control work must be admitted before any new bulk frame"
     );

@@ -55,8 +55,6 @@ use super::pending::ActiveConnectionSet;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::MessagePayload;
-use crate::message::ProbeRequest;
 use crate::swarm::transport::PendingConnectionAttempt;
 use crate::swarm::transport::SwarmTransport;
 
@@ -90,13 +88,12 @@ pub(crate) enum ProbeScope {
     ChainNeighbours,
 }
 
-/// The outstanding probe of a generation: its challenge, its issue instant, and whether it
-/// reached its peer's queue. The challenge is the probe's identity: a probe sent again is
-/// signed anew, under a fresh transaction and sequence, and its answer still carries it.
+/// The outstanding probe of a generation: its 64-bit random challenge `nonce`, its issue instant,
+/// and whether it reached its peer's queue (#1370).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Outstanding {
-    /// The challenge the answer must carry.
-    pub(crate) request: ProbeRequest,
+    /// The 64-bit random challenge nonce the `LinkControl::Pong` answer must echo.
+    pub(crate) nonce: u64,
     /// When the probe was issued: its deadline counts from here.
     pub(crate) issued_ms: i64,
     /// Whether a transfer of it reached the peer's queue; until then it is sent again.
@@ -128,14 +125,14 @@ impl ProbeClock {
         self.outstanding.is_none() && now_ms.saturating_sub(self.last_issued_ms) >= period_ms
     }
 
-    /// Issue the probe of challenge `request` at `now_ms`. Refused (`false`) while another
+    /// Issue the probe of challenge `nonce` at `now_ms`. Refused (`false`) while another
     /// probe is outstanding.
-    pub(crate) fn issue(&mut self, request: ProbeRequest, now_ms: i64) -> bool {
+    pub(crate) fn issue(&mut self, nonce: u64, now_ms: i64) -> bool {
         if self.outstanding.is_some() {
             return false;
         }
         self.outstanding = Some(Outstanding {
-            request,
+            nonce,
             issued_ms: now_ms,
             queued: false,
         });
@@ -143,18 +140,18 @@ impl ProbeClock {
         true
     }
 
-    /// The challenge of the outstanding probe while no transfer of it reached the queue: the
-    /// probe to send again.
-    pub(crate) fn unsent(&self) -> Option<ProbeRequest> {
+    /// The challenge nonce of the outstanding probe while no transfer of it reached the queue:
+    /// the probe to send again.
+    pub(crate) fn unsent(&self) -> Option<u64> {
         self.outstanding
             .filter(|outstanding| !outstanding.queued)
-            .map(|outstanding| outstanding.request)
+            .map(|outstanding| outstanding.nonce)
     }
 
-    /// Record that a transfer of the probe of challenge `request` reached the peer's queue.
-    pub(crate) fn queued(&mut self, request: ProbeRequest) {
+    /// Record that a transfer of the probe of challenge `nonce` reached the peer's queue.
+    pub(crate) fn queued(&mut self, nonce: u64) {
         if let Some(outstanding) = self.outstanding.as_mut() {
-            outstanding.queued |= outstanding.request == request;
+            outstanding.queued |= outstanding.nonce == nonce;
         }
     }
 
@@ -168,10 +165,10 @@ impl ProbeClock {
         })
     }
 
-    /// Clear the outstanding probe on its answer carrying `request`. Returns whether that probe
-    /// was the outstanding one.
-    pub(crate) fn answer(&mut self, request: ProbeRequest) -> bool {
-        if self.outstanding.map(|outstanding| outstanding.request) != Some(request) {
+    /// Clear the outstanding probe on its `Pong` answer carrying `nonce`. Returns whether that
+    /// probe was the outstanding one.
+    pub(crate) fn answer(&mut self, nonce: u64) -> bool {
+        if self.outstanding.map(|outstanding| outstanding.nonce) != Some(nonce) {
             return false;
         }
         self.outstanding = None;
@@ -201,18 +198,15 @@ impl ProbeClock {
     }
 }
 
-/// One transfer of a probe its generation's clock issued and holds outstanding: built only
-/// here, by [`SwarmTransport::issue_liveness_probe`] and [`SwarmTransport::resend_liveness_probe`],
-/// which is what lets its transfer bypass the shared outbound capacity. Its fields are private,
-/// so no other code can forge one. It is an owned value: an answer or an eviction while it is
-/// in flight leaves it to be sent and ignored.
+/// One transfer of a `LinkControl::Ping` probe its generation's clock issued and holds
+/// outstanding (#1370): built only here, by [`SwarmTransport::issue_liveness_probe`] and
+/// [`SwarmTransport::resend_liveness_probe`], which is what lets its transfer bypass the shared
+/// outbound capacity.
 pub(crate) struct IssuedProbe {
     /// Admitted connection generation that this probe targets.
     attempt: PendingConnectionAttempt,
-    /// Challenge nonce identifying the probe request.
-    request: ProbeRequest,
-    /// Signed probe message payload to dispatch.
-    payload: MessagePayload,
+    /// 64-bit challenge nonce carried by `LinkControl::Ping`.
+    nonce: u64,
     /// How long the transfer may wait for credit: what is left of the answer deadline.
     deadline: Duration,
 }
@@ -223,14 +217,14 @@ impl IssuedProbe {
         self.attempt
     }
 
-    /// The probe's challenge, its identity.
-    pub(crate) fn request(&self) -> ProbeRequest {
-        self.request
+    /// The probe's 64-bit challenge nonce, its identity.
+    pub(crate) fn nonce(&self) -> u64 {
+        self.nonce
     }
 
-    /// The generation, payload and transfer deadline the egress sends.
-    pub(super) fn into_send(self) -> (PendingConnectionAttempt, MessagePayload, Duration) {
-        (self.attempt, self.payload, self.deadline)
+    /// The generation, challenge nonce, and transfer deadline the egress sends.
+    pub(super) fn into_send(self) -> (PendingConnectionAttempt, u64, Duration) {
+        (self.attempt, self.nonce, self.deadline)
     }
 }
 
@@ -239,14 +233,12 @@ impl IssuedProbe {
 pub(crate) enum ProbeWork {
     /// Issue a fresh probe of this generation.
     Issue(PendingConnectionAttempt),
-    /// Sign again, under a fresh transaction, and send the outstanding probe of challenge
-    /// `request` that has not reached the queue: a payload kept from its issue would carry a
-    /// sequence its peer's replay window may have passed meanwhile.
+    /// Resend the outstanding `LinkControl::Ping(nonce)` that has not reached the queue.
     Resend {
         /// Admitted connection generation whose outstanding probe is being resent.
         attempt: PendingConnectionAttempt,
-        /// Outstanding challenge nonce to re-sign and resend.
-        request: ProbeRequest,
+        /// Outstanding 64-bit challenge nonce to resend.
+        nonce: u64,
     },
 }
 
@@ -392,8 +384,8 @@ impl PeerLivenessMap {
                 if liveness.clock.due(now_ms, period_ms) {
                     return Some(ProbeWork::Issue(attempt));
                 }
-                let request = liveness.clock.unsent()?;
-                Some(ProbeWork::Resend { attempt, request })
+                let nonce = liveness.clock.unsent()?;
+                Some(ProbeWork::Resend { attempt, nonce })
             })
             .collect()
     }
@@ -529,45 +521,40 @@ impl SwarmTransport {
         }))
     }
 
-    /// Issue `payload`, carrying `request`, as `attempt`'s probe at `now_ms`: its deadline
-    /// starts now, and it is sent again until a transfer reaches the queue. `None` when the
-    /// generation is no longer active or a probe is outstanding.
+    /// Issue `nonce` as `attempt`'s `LinkControl::Ping` probe at `now_ms`: its deadline starts
+    /// now, and it is sent again until a transfer reaches the queue. `None` when the generation
+    /// is no longer active or a probe is outstanding.
     pub(crate) fn issue_liveness_probe(
         &self,
         _pass: &ProbePass<'_>,
         attempt: PendingConnectionAttempt,
-        payload: MessagePayload,
-        request: ProbeRequest,
+        nonce: u64,
         now_ms: i64,
     ) -> Result<Option<IssuedProbe>> {
-        self.liveness_probe_transfer(attempt, payload, request, now_ms, |clock| {
-            clock.issue(request, now_ms)
-        })
+        self.liveness_probe_transfer(attempt, nonce, now_ms, |clock| clock.issue(nonce, now_ms))
     }
 
-    /// Send `payload`, the outstanding probe of challenge `request` signed anew, as `attempt`'s
-    /// probe at `now_ms`, under the deadline of its first issue. `None` when the generation is
-    /// no longer active, or the probe was answered or reached the queue meanwhile.
+    /// Resend the outstanding `LinkControl::Ping(nonce)` as `attempt`'s probe at `now_ms`, under
+    /// the deadline of its first issue. `None` when the generation is no longer active, or the
+    /// probe was answered or reached the queue meanwhile.
     pub(crate) fn resend_liveness_probe(
         &self,
         _pass: &ProbePass<'_>,
         attempt: PendingConnectionAttempt,
-        payload: MessagePayload,
-        request: ProbeRequest,
+        nonce: u64,
         now_ms: i64,
     ) -> Result<Option<IssuedProbe>> {
-        self.liveness_probe_transfer(attempt, payload, request, now_ms, |clock| {
-            clock.unsent() == Some(request)
+        self.liveness_probe_transfer(attempt, nonce, now_ms, |clock| {
+            clock.unsent() == Some(nonce)
         })
     }
 
-    /// One transfer of `attempt`'s probe of challenge `request`, if `admits` admits it on the
+    /// One transfer of `attempt`'s probe of challenge `nonce`, if `admits` admits it on the
     /// generation's clock, under what is left of the probe's deadline at `now_ms`.
     fn liveness_probe_transfer(
         &self,
         attempt: PendingConnectionAttempt,
-        payload: MessagePayload,
-        request: ProbeRequest,
+        nonce: u64,
         now_ms: i64,
         admits: impl FnOnce(&mut ProbeClock) -> bool,
     ) -> Result<Option<IssuedProbe>> {
@@ -580,49 +567,45 @@ impl SwarmTransport {
         })?;
         Ok(deadline.flatten().map(|deadline| IssuedProbe {
             attempt,
-            request,
-            payload,
+            nonce,
             deadline,
         }))
     }
 
-    /// Record that a transfer of `attempt`'s probe of challenge `request` reached the peer's
+    /// Record that a transfer of `attempt`'s probe of challenge `nonce` reached the peer's
     /// queue: it is not sent again.
     pub(crate) fn liveness_probe_queued(
         &self,
         attempt: PendingConnectionAttempt,
-        request: ProbeRequest,
+        nonce: u64,
     ) -> Result<()> {
         self.with_active_slot(attempt, || {
             if let Some(record) = self
                 .peer_liveness()?
                 .generation_mut(attempt.peer, attempt.generation)
             {
-                record.clock.queued(request);
+                record.clock.queued(nonce);
             }
             Ok(())
         })
         .map(|_| ())
     }
 
-    /// Clear `provider`'s outstanding probe on its answer carrying `request`, and count the
+    /// Clear `provider`'s outstanding probe on its `Pong` answer carrying `nonce`, and count the
     /// answer toward clearing a suspicion of `provider` for relay custody, on time iff it came
     /// within the chain timeout (#1070, `Law (Clearing)`). Returns whether that probe was the
     /// outstanding one.
     #[allow(dead_code)]
-    pub(crate) fn answer_liveness_probe(
-        &self,
-        provider: Did,
-        request: ProbeRequest,
-    ) -> Result<bool> {
-        self.answer_liveness_probe_at(provider, request, self.now_ms_i64())
+    pub(crate) fn answer_liveness_probe(&self, provider: Did, nonce: u64) -> Result<bool> {
+        self.answer_liveness_probe_at(provider, nonce, self.now_ms_i64())
     }
 
-    /// Record an answer to `request` from `provider` at `now_ms`, returning whether it matched the outstanding probe.
+    /// Record a `Pong(nonce)` answer from `provider` at `now_ms`, returning whether it matched the
+    /// active generation's outstanding probe.
     pub(crate) fn answer_liveness_probe_at(
         &self,
         provider: Did,
-        request: ProbeRequest,
+        nonce: u64,
         now_ms: i64,
     ) -> Result<bool> {
         let answered = self.with_connection_lifecycle(|| {
@@ -634,12 +617,36 @@ impl SwarmTransport {
                 return Ok(None);
             };
             let on_time = !record.clock.suspected(now_ms);
-            Ok(record.clock.answer(request).then_some(on_time))
+            Ok(record.clock.answer(nonce).then_some(on_time))
         })?;
         if let Some(on_time) = answered {
             self.dht.observe_chain_neighbour_answer(provider, on_time)?;
         }
         Ok(answered.is_some())
+    }
+
+    /// Record a `Pong(nonce)` answer arriving on `attempt` at `now_ms`, ignoring answers from a
+    /// superseded connection generation.
+    pub(crate) fn answer_liveness_probe_attempt_at(
+        &self,
+        attempt: PendingConnectionAttempt,
+        nonce: u64,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let provider = attempt.peer();
+        let answered = self.with_active_slot(attempt, || {
+            let mut liveness = self.peer_liveness()?;
+            let Some(record) = liveness.generation_mut(provider, attempt.generation) else {
+                return Ok(None);
+            };
+            let on_time = !record.clock.suspected(now_ms);
+            Ok(record.clock.answer(nonce).then_some(on_time))
+        })?;
+        if let Some(on_time) = answered.flatten() {
+            self.dht.observe_chain_neighbour_answer(provider, on_time)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// This node's relay chain neighbours whose outstanding probe is
@@ -762,17 +769,16 @@ impl SwarmTransport {
         &self,
         peer: Did,
         issued_ms: i64,
-    ) -> Result<ProbeRequest> {
-        let epoch = crate::message::ProvisionalEpoch::from_unix_seconds(0);
-        let request = ProbeRequest::random_for_epoch(epoch);
+    ) -> Result<u64> {
+        let nonce = rand::RngCore::next_u64(&mut self.rng().lock_rng());
         self.with_connection_lifecycle(|| {
             let attempt = self
                 .active_attempt(peer)?
                 .ok_or(Error::SwarmMissDidInTable(peer))?;
             let mut liveness = PeerLiveness::new(attempt.generation, issued_ms);
-            liveness.clock.issue(request, issued_ms);
+            liveness.clock.issue(nonce, issued_ms);
             self.peer_liveness()?.peers.insert(peer, liveness);
-            Ok(request)
+            Ok(nonce)
         })
     }
 
@@ -819,17 +825,17 @@ mod test_composed_model;
 
 #[cfg(test)]
 mod tests {
+    use rand::Rng;
+
     use super::ProbeClock;
     use super::CHAIN_NEIGHBOUR_LIVENESS_PERIOD_MS;
     use super::CHAIN_NEIGHBOUR_SUSPICION_MS;
     use super::PEER_LIVENESS_PERIOD_MS;
     use super::PEER_LIVENESS_TIMEOUT_MS;
-    use crate::message::ProbeRequest;
-    use crate::message::ProvisionalEpoch;
 
-    /// A fresh probe challenge, as production issues one.
-    fn probe() -> ProbeRequest {
-        ProbeRequest::random_for_epoch(ProvisionalEpoch::from_unix_seconds(0))
+    /// A fresh 64-bit probe challenge nonce, as production issues one.
+    fn probe() -> u64 {
+        rand::thread_rng().gen()
     }
 
     /// One outstanding: a second issue is refused, so the first answer stays acceptable.

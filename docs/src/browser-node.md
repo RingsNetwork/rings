@@ -2,8 +2,9 @@
 
 The frontend at [rings.rs](https://rings.rs) is the same node compiled to WebAssembly and
 wrapped in a Rust/Yew application. It runs as a web app, and the same build packages as a
-Chrome extension. Its source is the repository's
-[`examples/frontend`](https://github.com/RingsNetwork/rings/tree/master/examples/frontend) workspace.
+Chrome extension. Its source lives in the standalone
+[`RingsNetwork/rings-frontend`](https://github.com/RingsNetwork/rings-frontend) repository,
+which tracks tagged `RingsNetwork/rings` releases.
 
 ## The hosted console
 
@@ -35,15 +36,17 @@ screen has a URL.
 
 ## Run it locally
 
-Install [Trunk](https://trunkrs.dev/) and the `wasm32-unknown-unknown` target, then:
+Install [Trunk](https://trunkrs.dev/) and the `wasm32-unknown-unknown` target, clone
+`RingsNetwork/rings-frontend`, then:
 
 ```bash
-cd examples/frontend
+git clone https://github.com/RingsNetwork/rings-frontend
+cd rings-frontend
+python3 scripts/ensure_upstream_rings.py
 trunk serve --release true
 ```
 
-Trunk prints the URL it serves. The frontend is its own Cargo workspace, so its checks run from
-that directory:
+Trunk prints the URL it serves. Run its checks from the `rings-frontend` root:
 
 ```bash
 cargo check --target wasm32-unknown-unknown
@@ -56,14 +59,14 @@ cargo test --release --target wasm32-unknown-unknown
 The extension is the same application rewritten into a Chrome Manifest V3 package: a side
 panel and options page over a retained offscreen node, a wallet bridge that asks Chrome to
 inject a short-lived signing request into the active `http`/`https` tab for MetaMask and
-Phantom, and the Onion WebView. From the repository root:
+Phantom, and the Onion WebView. From the `rings-frontend` root:
 
 ```bash
 npm ci --ignore-scripts
-npm run package:frontend-extension
+npm run package:extension
 ```
 
-The package is written to `examples/frontend/dist-extension/`. Load that directory from
+The package is written to `dist-extension/`. Load that directory from
 `chrome://extensions` with developer mode on; after each rebuild, click Reload there.
 
 Two security guarantees of the package are deliberate. First, the wallet bridge signs directly
@@ -74,7 +77,7 @@ remote scripts in an opaque origin so static and server-rendered pages with rewr
 browse safely without exposing same-origin gateway `fetch` or XHR surfaces (custom embedders that
 require dynamic runtime requests can opt into `rings-webview`'s `browser` runtime-request bridge
 below). The
-[frontend README](https://github.com/RingsNetwork/rings/blob/master/examples/frontend/README.md)
+[frontend README](https://github.com/RingsNetwork/rings-frontend/blob/main/README.md)
 records both contracts in full, with the test suites that pin them.
 
 ## Onion WebView & `rings-webview` architecture

@@ -55,7 +55,7 @@ pub(crate) enum OfferPhase {
         /// Optional 128-bit session correlation ID for `>= 3`-step handshakes.
         session_id: Option<[u8; 16]>,
     },
-    /// Atomically claimed an inbound non-final odd `ConnectNodeReport` and is now computing and
+    /// Atomically claimed an inbound non-final odd `ConnectNode` reply and is now computing and
     /// sending even continuation step `next_step_index` (`2, 4, ...`) under `session_id`. Prevents
     /// duplicate reports under the same transaction from racing into `handshake_step`.
     ClaimedReply {
@@ -125,8 +125,6 @@ pub(crate) enum CrossingOfferVerdict {
         final_step: bool,
         /// The initial offer's binary handshake payload.
         handshake: Bytes,
-        /// Optional session correlation ID sent with step `0`.
-        session_id: Option<[u8; 16]>,
         /// The transaction the offer left under.
         tx_id: uuid::Uuid,
     },
@@ -141,7 +139,7 @@ pub(crate) enum CrossingOfferVerdict {
 /// Offering(_, Creating)                        ──▶ Yield     nothing crossed yet: no tie
 /// Offering(Overlay, Sent(0, ..)), c = External ──▶ Yield     the out-of-band offer prevails
 /// Offering(External, Sent(0, ..)), c = Overlay ──▶ Refuse    this node's out-of-band offer prevails
-/// Offering(o, Sent(0, h, t, s)), c = o, l < p  ──▶ CounterOffer(h, s, t) if o = Overlay
+/// Offering(o, Sent(0, f, h, t)),  c = o, l < p ──▶ CounterOffer(f, h, t) if o = Overlay
 ///                                              ──▶ Refuse                if o = External
 /// Offering(o, Sent(0, ..)),      c = o, l > p  ──▶ Yield     the smaller DID's offer prevails
 /// Offering(_, Sent(2k>0, ..))                  ──▶ Refuse    responder already answered step 0
@@ -184,12 +182,11 @@ pub(crate) fn crossing_offer_verdict(
                     final_step,
                     handshake,
                     tx_id,
-                    session_id,
+                    ..
                 },
         } => CrossingOfferVerdict::CounterOffer {
             final_step: *final_step,
             handshake: handshake.clone(),
-            session_id: *session_id,
             tx_id: *tx_id,
         },
         Handshake::Offering {

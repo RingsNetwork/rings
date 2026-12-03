@@ -9,7 +9,7 @@ gathered ICE hole-punching, passive 1-hop non-transitive gap bridging, stateless
 UDP/TCP TURN (`rings-turn` + `turn_tcp`), and DHT-discovered anonymous Onion TURN
 (`rings-turn-service`).
 
-The overlay layer provides authenticated DID routing and end-to-end ElGamal stream encryption
+The overlay layer provides authenticated DID routing and session-keyed ECIES stream encryption
 after a peer handshake, while the privacy layer provides anonymous Sphinx onion circuits that
 bound what each relay can learn to its immediate predecessor and successor; see the
 [security model](https://github.com/RingsNetwork/rings/blob/master/SECURITY.md#layer-contracts).
@@ -44,7 +44,7 @@ client does not qualify. Structured P2P includes DHT-based discovery; it does no
 imply that application traffic is routed through the DHT. Privacy means network
 metadata protection, separate from payload encryption.
 
-1. Rings authenticates every overlay message by DID signature and provides E2E ElGamal stream encryption after a peer handshake.
+1. Rings authenticates every overlay message by DID signature and provides session-keyed ECIES E2E stream encryption after a peer handshake.
 2. libp2p offers an optional Kademlia DHT. I2P uses a Kademlia-based netDb for discovery; messages travel through tunnels.
 3. Encrypted peer connections: libp2p includes circuit-relayed connections; browser WebTorrent uses WebRTC/DTLS.
 4. aMule protocol obfuscation is transport-level only. This row covers Kad; eD2k uses indexing servers.
@@ -87,7 +87,7 @@ and to the JSON-RPC [API](jsonrpc.md) every runtime shares.
 ## How it works
 
 - [Architecture](advanced-topic/architecture.md): the layers and all 18 workspace crates.
-- [Transport Abstraction](advanced-topic/transport.md) and [Wire Protocol & LZ4 Compression](advanced-topic/wire-protocol.md): decoupled transports, 0–8 step binary handshakes, and postcard + LZ4 framing (`WIRE_VERSION = 6`).
+- [Transport Abstraction](advanced-topic/transport.md) and [Wire Protocol & LZ4 Compression](advanced-topic/wire-protocol.md): decoupled transports, 0–8 step binary handshakes, and postcard + LZ4 framing (`WIRE_VERSION = 7`).
 - [How handshake works](advanced-topic/handshake.md) and [Exchange SDP](advanced-topic/exchange-sdp.md): how two peers open a datachannel.
 - [Onion Routing & Kleisli Pipelines](onion.md): Sphinx/AEZ circuits, `tcp`/`https`/`udp` exits, and composable `invoke` operations.
 - [DHT - Network Layer](advanced-topic/chord.md): routing, authenticated CRDT storage, non-transitive bridging, and voluntary `Leave`.

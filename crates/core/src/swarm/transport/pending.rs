@@ -321,7 +321,7 @@ impl SwarmTransport {
     }
 
     /// Look up the raw backend transport connection for `peer`, if one exists.
-    pub(super) fn get_raw_connection(&self, peer: Did) -> Option<SwarmConnection> {
+    pub(crate) fn get_raw_connection(&self, peer: Did) -> Option<SwarmConnection> {
         self.transport
             .dyn_connection(&peer.to_string())
             .map(|conn| SwarmConnection {

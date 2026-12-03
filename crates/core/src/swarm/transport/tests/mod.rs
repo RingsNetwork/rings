@@ -645,6 +645,20 @@ impl PendingPeer {
         local_payload(Message::custom(data)?, &self.session, transport.dht.did)
     }
 
+    /// An app message of `(proto, data)` from this peer to `transport`'s node.
+    fn app_payload(
+        &self,
+        transport: &SwarmTransport,
+        proto: crate::message::ProtocolId,
+        data: &[u8],
+    ) -> Result<MessagePayload> {
+        local_payload(
+            Message::app(proto, bytes::Bytes::copy_from_slice(data)),
+            &self.session,
+            transport.dht.did,
+        )
+    }
+
     /// The wire bytes of [`Self::custom_payload`].
     fn custom_message_wire(&self, transport: &SwarmTransport, data: &[u8]) -> Result<Bytes> {
         self.custom_payload(transport, data)?.to_wire()
@@ -710,7 +724,7 @@ async fn test_nested_reassembled_chunk_is_rejected_without_recursive_callback_en
             data: current,
             meta: ChunkMeta::default(),
         };
-        current = local_wire(Message::Chunk(chunk), &pending.session, transport.dht.did)?;
+        current = chunk.to_wire()?;
     }
 
     reset_on_message_recursion_depth_for_test();
@@ -720,8 +734,11 @@ async fn test_nested_reassembled_chunk_is_rejected_without_recursive_callback_en
         .await
         .expect_err("nested chunks must be rejected");
 
-    assert!(error.to_string().contains("Nested chunk"));
-    assert_eq!(recorder.observed(), 1);
+    assert!(matches!(
+        error.downcast_ref::<Error>(),
+        Some(Error::InvalidChunkMessage)
+    ));
+    assert_eq!(recorder.observed(), 0);
     assert_eq!(recorder.inbounds(), 0);
     assert_eq!(max_on_message_recursion_depth_for_test(), 1);
     assert_eq!(failed_receive_count(&measure, peer)?, 1);
@@ -789,7 +806,9 @@ async fn test_invalid_inbound_log_omits_transaction_data() -> Result<()> {
         transport.dht.did,
         transport.dht.did,
     )?;
-    payload.transaction.data.push(171);
+    let mut data = payload.transaction.data.to_vec();
+    data.push(171);
+    payload.transaction.data = bytes::Bytes::from(data);
     let expected_tx_id = payload.transaction.tx_id;
     let expected_destination = payload.transaction.destination;
     let expected_data_bytes = payload.transaction.data.len();
@@ -804,7 +823,7 @@ async fn test_invalid_inbound_log_omits_transaction_data() -> Result<()> {
     let expected_fields = [
         ("peer", format!("Some({peer:?})")),
         ("destination", expected_destination.to_string()),
-        ("message_kind", "\"CustomMessage\"".to_owned()),
+        ("message_kind", "\"App\"".to_owned()),
         ("data_bytes", expected_data_bytes.to_string()),
         ("wire_bytes", expected_wire_bytes.to_string()),
     ];

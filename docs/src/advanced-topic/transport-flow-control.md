@@ -1,8 +1,8 @@
 # Transport flow control
 
-Every connection carries four lanes, each pinned to one ordered data channel, and every lane
-is credit flow controlled. Receive-side admission is lossless: no honest frame is refused
-for want of credit or mailbox capacity. Overload reaches the sender as backpressure instead. One
+Every connection carries three lanes (`DhtControl`, `Storage`, `Application`), each pinned to one
+ordered data channel, and every lane is credit flow controlled. Receive-side admission is lossless:
+no honest frame is refused for want of credit or mailbox capacity. Overload reaches the sender as backpressure instead. One
 hold of core is bounded on its own and does drop: a frame that finds the pre-admission hold full
 (it arrived before this end admitted the connection) is dropped, uncharged. Two link-level
 verdicts drop a frame too, uncharged and never for want of capacity: a frame whose delegation
@@ -13,7 +13,7 @@ link](delegation-references.md)).
 ## Credit
 
 A receiver holds at most `LANE_CREDIT_WINDOW` (16) frames of a lane, so at most
-`INBOUND_PEER_FRAME_CAPACITY` (64) frames of at most `MAX_CHANNEL_MESSAGE_SIZE` bytes per
+`INBOUND_PEER_FRAME_CAPACITY` (48) frames of at most `MAX_CHANNEL_MESSAGE_SIZE` bytes per
 connection. Every lane has a floor it is always granted: the priority lane its whole window, each
 data lane one frame. Beyond its floor a data lane borrows from the node's frame pool, up to the
 window (see below). The receiver advertises credit, as a cumulative `Credit(limit, generation)`
@@ -24,8 +24,8 @@ own lane, so it may wait behind up to a window of this end's committed frames on
 
 Credit counts frames, establishing a deterministic per-link memory bound and pacing each lane at
 one `16`-frame window per round trip: about 160 control/small messages per second at a 100 ms
-round trip (53 at 300 ms), or about 10 MiB/s per data lane of 64 KiB frames (`~30 MiB/s` combined
-across the three data lanes).
+round trip (53 at 300 ms), or about 10 MiB/s per data lane of 64 KiB frames (`~20 MiB/s` combined
+across the two data lanes).
 
 The laws, model checked with stateright over every interleaving, with credit, shrink and return
 signals reordered and duplicated (`rings-transport`, `core::credit`):
@@ -49,10 +49,10 @@ What a node holds of received frames is bounded hard, whatever the number of con
   is its demand, served first come, first served, up to the lane's window and within its edge's
   fair claim, `⌈256 / n⌉` frames with `n` the edges holding or waiting for pooled credit. When an
   edge below its share, `⌊256 / n⌋`, finds the pool full, every edge above its share is shrunk
-  to it. So a busy edge keeps at least `min(45, ⌊256 / n⌋)` pooled frames, its three data lanes'
-  whole windows while at most five edges are busy, however busy the others are. With connection
+  to it. So a busy edge keeps at least `min(30, ⌊256 / n⌋)` pooled frames, its two data lanes'
+  whole windows while at most eight edges are busy, however busy the others are. With connection
   admission keeping at most `2 × (160 + successors + 1)` connections (330 with the default 4
-  successors), a node holds at most `330 × 19 + 256 = 6 526` frames, about 408 MiB of 64 KiB
+  successors), a node holds at most `330 × 18 + 256 = 6 196` frames, about 387 MiB of 64 KiB
   frames, against about 1.3 GiB before.
 - **Reclaim.** A data lane that holds a share of the pool and admitted no frame for
   `LANE_IDLE_PERIOD` (1 s) is shrunk to its floor: the receiver sends `Shrink(limit, generation)`
@@ -68,7 +68,7 @@ What a node holds of received frames is bounded hard, whatever the number of con
   credit carries DHT control alone. Measured over the test suite, one edge had at most 10
   priority frames outstanding under asynchronous delivery and 16 in the sync storms, so a
   smaller floor would make control wait; bursts above 16 wait for credit as they did before, while
-  compact `WIRE_VERSION = 6` framing and static-dictionary LZ4 compression pack DHT control frames
+  compact `WIRE_VERSION = 7` framing and static-dictionary LZ4 compression pack DHT control frames
   well within `MIN_MAX_MESSAGE_SIZE` without ever competing for data-lane pool credits.
 
 Received frames and the mailbox are separate memories: a frame counts here until it is handed to
@@ -197,9 +197,9 @@ waiting) at its own pace, and no inbound lane ever waits for it to read:
   drop is told once while one waits, so a peer has at most four facts queued
   (`[MessageDropped] [PeerRetired] [PeerAdmitted] [MessageDropped]`).
 - Mail stored for this node in its relay inbox is offered only through a reservation of room
-  in the inbox, and retired from storage once the application has taken it from the inbox.
+  in the application inbox or target namespace queue, and retired from storage once dequeued.
   Taking ends core's custody: what the application does with the message afterwards is its
-  own (the node's `Backend`, below, may drop it beyond its namespace queues). Mail that finds
+  own. Mail that finds
   no room or no reader, or whose origin's quota is spent for now, stays stored for a later
   pass; an origin with a spent quota does not hold back the others. Crash-consistent at-least-once
   delivery across restarts is guaranteed by co-persisting the sequence window and receiver custody
@@ -208,16 +208,16 @@ waiting) at its own pace, and no inbound lane ever waits for it to read:
   released only after the application takes the message (leaving at most a single-record-write
   duplicate window deduplicated by `tx_id`, with zero silent mail loss).
 
-The node's `Backend` reads the inbox and dispatches each registered namespace on its own
-queue, bounded by 256 envelopes and by 16 MiB of encoded envelopes (an empty queue admits any
-one envelope), in arrival order, so one slow protocol holds back neither another namespace nor
-the peer facts. An envelope that cannot be decoded, names no registered namespace, finds its
-queue full or its namespace unserved is dropped, counted by reason
-(`Provider::dispatch_drop_counters`, [local RPC `dispatchDropCounters`](../jsonrpc.md#provider-local-rpc-methods)), and rate-limited at `warn` to power-of-two milestones (`debug` between milestones, `#1314`) so chatty peers never flood operator logs. Protocols are registered
-before the inbox is claimed: from the claim on, an envelope of a namespace not yet registered
-is dropped. Facts and E2E messages reach the `BackendObserver` at once, so they may overtake
-custom messages still queued for a namespace. The FFI/provider E2E event buffer is likewise
-bounded (4096 events) and drops further events, counted ([local RPC `takeE2eEvents`](../jsonrpc.md#provider-local-rpc-methods) reports `dropped`).
+In `rings-node`, `Node::set_backend` attaches a direct `ApplicationRouter` onto core's
+`ApplicationOutlet`, routing each registered namespace (`AppMessage`) directly into its own
+`SharedPeerFactQueue` (bounded by 256 messages and 16 MiB of payload bytes; an empty queue admits
+any one message) without an intermediate 64 MiB staging queue or pump task, so one slow protocol
+holds back neither another namespace nor peer facts. A namespaced message that names no registered namespace, finds its queue full or its
+namespace unserved is dropped, counted by reason
+(`Node::dispatch_drop_counters`, [local RPC `dispatchDropCounters`](../jsonrpc.md#provider-local-rpc-methods)), and rate-limited at `warn` to power-of-two milestones (`debug` between milestones, `#1314`) so chatty peers never flood operator logs. Protocols are registered
+before the inbox is claimed: from the claim on, a message of a namespace not yet registered
+is dropped. Built-in session-keyed E2E (`"e2e"`) runs on its own registered namespace queue and
+buffers up to 4096 events for host draining (`Node::take_e2e_events`, [local RPC `takeE2eEvents`](../jsonrpc.md#provider-local-rpc-methods) reports `dropped`).
 
 Outbound senders waiting for lane credit park quietly on the lane's credit waker, while inbound
 arrivals that saturate the mailbox budget log `inbound backpressure` at `warn` with the peer and lane.

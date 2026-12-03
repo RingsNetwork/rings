@@ -14,7 +14,6 @@ use tokio::time::timeout;
 use tokio::time::Duration;
 use tracing_test::traced_test;
 
-use crate::chunk::Chunk;
 use crate::consts::TRANSPORT_MAX_SIZE;
 use crate::dht::Did;
 use crate::ecc::SecretKey;
@@ -25,8 +24,8 @@ use crate::measure::Measure;
 use crate::measure::MeasureImpl;
 use crate::measure::MeasurementEvent;
 use crate::measure::PeerQuality;
-use crate::message::test_probe_request;
-use crate::message::CustomMessage;
+use crate::message::FindSuccessorReport;
+use crate::message::FindSuccessorReportHandler;
 use crate::message::FoundEntry;
 use crate::message::Message;
 use crate::message::MessagePayload;
@@ -750,7 +749,12 @@ async fn test_control_overtaking_an_application_backlog_never_makes_it_stale() -
     let mut sends = Vec::new();
     let messages = (0..backlog)
         .map(|index| Message::custom(format!("backlog-{index}").as_bytes()))
-        .chain((0..4).map(|nonce| Ok(Message::ProbeRequest(test_probe_request(nonce)))));
+        .chain((0..4).map(|_| {
+            Ok(Message::FindSuccessorReport(FindSuccessorReport {
+                did: peer,
+                handler: FindSuccessorReportHandler::None,
+            }))
+        }));
     for (index, message) in messages.enumerate() {
         let payload = transport
             .protocol_egress()
@@ -783,7 +787,7 @@ async fn test_control_overtaking_an_application_backlog_never_makes_it_stale() -
             .ok_or_else(|| invalid_test_state("node2 stopped listening"))?;
         received += usize::from(matches!(
             payload.transaction.data::<Message>()?,
-            Message::CustomMessage(_)
+            Message::App(_)
         ));
     }
     for send in sends {
@@ -818,23 +822,19 @@ async fn test_submitted_control_preempts_a_ready_bulk_tail() -> Result<()> {
         dummy_controlled::delivery_future_waiting()
     })
     .await?;
-    let first = node2
-        .listen_once()
-        .await
-        .ok_or_else(|| invalid_test_state("expected the first bulk chunk"))?;
-    assert!(message_chunk(first.transaction.data::<Message>()?).is_some());
+    assert_eq!(dispatched.count(), 1);
 
     let _paused_storage_dispatch = PausedDispatchGuard::new();
     let storage_swarm = node1.swarm.clone();
     let storage_send = tokio::spawn(async move {
         storage_swarm
             .send_direct_core_message_for_test(
-                Message::FoundEntry(FoundEntry {
-                    data: Vec::new(),
+                Message::EntryQueryReport(crate::message::EntryQueryReport::Affine(FoundEntry {
+                    data: None,
                     misses: Vec::new(),
                     resource: Did::from(91_u32),
                     redundancy: 1,
-                }),
+                })),
                 peer,
             )
             .await
@@ -850,7 +850,13 @@ async fn test_submitted_control_preempts_a_ready_bulk_tail() -> Result<()> {
     let control_swarm = node1.swarm.clone();
     let control_send = tokio::spawn(async move {
         control_swarm
-            .send_direct_core_message_for_test(Message::ProbeRequest(test_probe_request(41)), peer)
+            .send_direct_core_message_for_test(
+                Message::FindSuccessorReport(FindSuccessorReport {
+                    did: peer,
+                    handler: FindSuccessorReportHandler::None,
+                }),
+                peer,
+            )
             .await
     });
     wait_until("control transfer submission", || {
@@ -877,9 +883,9 @@ async fn test_submitted_control_preempts_a_ready_bulk_tail() -> Result<()> {
                 .await
                 .ok_or_else(|| invalid_test_state("message stream closed before control frame"))?;
             match payload.transaction.data::<Message>()? {
-                Message::Chunk(_) => observed.push("bulk"),
-                Message::FoundEntry(_) => observed.push("storage"),
-                Message::ProbeRequest(_) => observed.push("control"),
+                Message::App(_) => observed.push("bulk"),
+                Message::EntryQueryReport(_) => observed.push("storage"),
+                Message::FindSuccessorReport(_) => observed.push("control"),
                 _ => {}
             }
         }
@@ -890,14 +896,6 @@ async fn test_submitted_control_preempts_a_ready_bulk_tail() -> Result<()> {
     observed.sort_unstable();
     assert_eq!(observed, vec!["control", "storage"]);
     Ok(())
-}
-
-/// The chunk a message is, if it is one.
-fn message_chunk(message: Message) -> Option<Chunk> {
-    match message {
-        Message::Chunk(chunk) => Some(chunk),
-        _ => None,
-    }
 }
 
 mod test_boundaries;

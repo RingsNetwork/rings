@@ -260,6 +260,23 @@ impl RemovalRecord {
                     .map(|register| (register.charge, stable_at(&register.version))),
             )
     }
+
+    /// Construct the [`RemovalRecord`] of a normalized carrier `value` in tests.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn for_test(value: &Entry, charge: Principal) -> Option<Self> {
+        Self::of(value, None, charge)
+    }
+
+    /// Charged principals of the unstable tombstones in this record (excluding packed proof-bundle
+    /// metadata dots).
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn tombstone_charges(&self) -> Vec<Principal> {
+        self.removes
+            .iter()
+            .filter(|remove| remove.tombstone.element != PROOF_BUNDLE_DIGEST)
+            .map(|remove| remove.charge)
+            .collect()
+    }
 }
 
 /// `E(x)`: the carrier `value` without its remove side.
@@ -298,17 +315,17 @@ fn glue(
     let Some(removals) = removals else {
         return Ok(elements);
     };
+    let remove_side = removals.as_entry();
     let Some(elements) = elements else {
-        return Ok(Some(removals.as_entry()));
+        return Ok(Some(remove_side));
     };
     if dirty
         || !elements.crdt.tombstones.is_empty()
         || elements.crdt.register.is_some()
         || !elements.crdt.co_registers.is_empty()
     {
-        return elements.join(removals.as_entry()).map(Some);
+        return elements.join_trusted_local_removals(remove_side).map(Some);
     }
-    let remove_side = removals.as_entry();
     let mut proofs = elements.crdt.proofs;
     proofs.extend(remove_side.crdt.proofs);
     proofs.sort_by_key(|p| p.key);
@@ -794,8 +811,7 @@ impl CarrierStore<'_> {
                 index.clear_dirty_if_idle(&key);
                 continue;
             };
-            let normalized = held.join(record.as_entry())?;
-            let repaired = element_side(&normalized);
+            let repaired = element_side(&held.join_trusted_local_removals(record.as_entry())?);
             if repaired != held {
                 elements.put(&key, &repaired).await?;
             }
@@ -826,13 +842,14 @@ impl CarrierStore<'_> {
             }
             return Ok(elements_entry);
         };
+        let remove_side = removals_record.as_entry();
         let Some(held) = elements_entry else {
             if can_clear_dirty {
                 index.clear_dirty_if_idle(key);
             }
-            return Ok(Some(removals_record.as_entry()));
+            return Ok(Some(remove_side));
         };
-        let normalized = held.join(removals_record.as_entry())?;
+        let normalized = held.join_trusted_local_removals(remove_side)?;
         if can_clear_dirty && element_side(&normalized) == held {
             index.clear_dirty_if_idle(key);
         }

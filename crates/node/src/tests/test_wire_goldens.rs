@@ -5,7 +5,7 @@
 //!   goldens = formats             the serde format of every node wire root and nested enum
 //!           ∪ descriptors         signed DHT descriptors, signing transcripts, and topic names
 //!           ∪ mail                sealed mail manifest, chunk, digest, and AEAD associated data
-//!           ∪ extensions          extension Envelope, every Frame variant, every RelayCommand variant
+//!           ∪ extensions          every E2ePacket, Frame, and RelayCommand variant
 //!           ∪ onion               KDF salts/infos, derived carry seeds/slots, loop classes, symbols,
 //!                                 uniform layers, session arguments/frames, SURB, seeded loop cell,
 //!                                 every OnionLinkFact variant, HTTPS fetch codec
@@ -18,16 +18,14 @@
 //!
 //! - The formats are traced by serde reflection from each `rings-node` serde wire root
 //!   (`OnlineNodeDescriptor`, `OnionExitDescriptor`, `ServiceDescriptor`, `MailDescriptor` and
-//!   their signed bodies, `MailElement`/`MailManifest`/`MailDigest`/`AeadCiphertext`, extension
-//!   `Envelope`, transport `Frame`, `RelayCommand`, `OnionLinkFact`, and `OnionHttpsRequest`/
+//!   their signed bodies, `MailElement`/`MailManifest`/`MailDigest`/`AeadCiphertext`, `E2ePacket`,
+//!   transport `Frame`, `RelayCommand`, `OnionLinkFact`, and `OnionHttpsRequest`/
 //!   `OnionHttpsResponse`/`OnionHttpsOutcome`) plus every nested enum (`OnlineNodeType`,
 //!   `ProxyProtocol`, `Initiator`, `SocketAddr`, `OnionExitFailure`).
-//! - The canonical frames and elements cover custom and signed encodings that format reflection
-//!   alone does not show: signed descriptors as stored in the DHT, sealed mail (`#1124`),
-//!   extension envelopes, every `Frame` and `RelayCommand` variant (checked against
-//!   [`declared_variants`]), Sphinx headers, uniform layers, session arguments and frames,
-//!   reply blocks (SURBs), carry seeds/slots, KDF salts and info labels, every `OnionLinkFact`
-//!   variant, and HTTPS fetch request/outcome encodings.
+//! - Custom and signed encodings cover signed DHT descriptors, sealed mail (`#1124`),
+//!   `E2ePacket`/`Frame`/`RelayCommand` variants (checked against [`declared_variants`]), Sphinx
+//!   headers, uniform layers, session frames, SURBs, carry seeds/slots, KDF salts/infos,
+//!   `OnionLinkFact` variants, and HTTPS fetch request/outcome encodings.
 //!
 //! Law (pin): `PINNED = (WIRE_VERSION, hash(goldens))`. A change that moves a byte fails here
 //! until the same commit updates `PINNED`, and with it [`WIRE_VERSION`] by the bump rule in
@@ -75,7 +73,10 @@ use crate::dns_relay::ServedPort;
 use crate::dns_relay::ServedTxt;
 use crate::dns_relay::ServiceDescriptor;
 use crate::dns_relay::ServiceDescriptorBody;
-use crate::extension::ext::Envelope;
+use crate::extension::protocols::e2e;
+use crate::extension::protocols::e2e::E2eHandshakeRequest;
+use crate::extension::protocols::e2e::E2eHandshakeResponse;
+use crate::extension::protocols::e2e::E2ePacket;
 use crate::extension::protocols::echo;
 use crate::extension::protocols::relay;
 use crate::extension::protocols::relay::RelayCommand;
@@ -129,8 +130,8 @@ use crate::online::ONLINE_NODES_TOPIC;
 ///
 /// Both parts are one literal so a diff shows the version and the hash moving together.
 const PINNED: (u16, &str) = (
-    6,
-    "e315b57fd8f8d9c72149d7a040a1864baa45c2cccb430ad5239a1f7da50028b3",
+    7,
+    "6b95882c396f82113999433773e611e4aef55c78a32171647b150b7fa27e9d45",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -318,7 +319,8 @@ fn format_goldens() -> (String, Vec<u8>) {
     // Sample descriptors whose fields embed `VerificationPublicKey` (which includes a 48-byte
     // BLS12-381 variant alongside 33-byte keys) or validated string types (`OnionServiceName`,
     // `OnionExitTarget`).
-    let expires_at_ms = GOLDEN_EPOCH_MS + 180_000;
+    let started_at_ms = u64::try_from(GOLDEN_EPOCH_MS).unwrap();
+    let expires_at_ms = u64::try_from(GOLDEN_EPOCH_MS + 180_000).unwrap();
     let fresh_for_ms = 90_000;
     let online_body = OnlineNodeDescriptorBody {
         did,
@@ -330,7 +332,7 @@ fn format_goldens() -> (String, Vec<u8>) {
         dht_virtual_nodes: 3,
         capabilities: OnlineNodeCapabilities::onion_relay(OnionProcessEpoch::new([0x41; 16])),
         endpoint_hint: Some("https://node.example:8443".to_string()),
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),
@@ -356,7 +358,7 @@ fn format_goldens() -> (String, Vec<u8>) {
             max_sessions: 32,
             max_bytes_per_minute: 1_048_576,
         },
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),
@@ -383,7 +385,7 @@ fn format_goldens() -> (String, Vec<u8>) {
             max_concurrent: 16,
             max_invocations_per_minute: 600,
         },
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),
@@ -442,7 +444,7 @@ fn format_goldens() -> (String, Vec<u8>) {
     tracer.trace_type::<MailElement>(&samples).unwrap();
     tracer.trace_type::<MailManifest>(&samples).unwrap();
     tracer.trace_type::<MailDigest>(&samples).unwrap();
-    tracer.trace_type::<Envelope>(&samples).unwrap();
+    tracer.trace_type::<E2ePacket>(&samples).unwrap();
     tracer.trace_type::<Frame>(&samples).unwrap();
     tracer
         .trace_type::<RelayCommand<SocketAddr>>(&samples)
@@ -493,7 +495,8 @@ where
 /// Signed DHT descriptors, their signing transcripts, their domain tags, and their topic names.
 fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
     let alice = GoldenActor::new(ALICE_ACCOUNT_SEED, ALICE_DELEGATEE_SEED);
-    let expires_at_ms = GOLDEN_EPOCH_MS + 180_000;
+    let started_at_ms = u64::try_from(GOLDEN_EPOCH_MS).unwrap();
+    let expires_at_ms = u64::try_from(GOLDEN_EPOCH_MS + 180_000).unwrap();
     let fresh_for_ms = 90_000;
 
     let mut out = vec![
@@ -563,7 +566,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
         dht_virtual_nodes: 3,
         capabilities: OnlineNodeCapabilities::onion_relay(OnionProcessEpoch::new([0x41; 16])),
         endpoint_hint: Some("https://node.example:8443".to_string()),
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),
@@ -596,7 +599,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
             max_sessions: 32,
             max_bytes_per_minute: 1_048_576,
         },
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),
@@ -628,7 +631,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
             max_concurrent: 16,
             max_invocations_per_minute: 600,
         },
-        started_at_ms: GOLDEN_EPOCH_MS,
+        started_at_ms,
         fresh_for_ms,
         expires_at_ms,
         version: "0.7.0".to_string(),
@@ -741,10 +744,12 @@ fn mail_goldens() -> Vec<(String, Vec<u8>)> {
     ]
 }
 
-/// Extension envelope, transport frames, and relay protocol commands.
+/// Built-in extension namespaces, session-keyed E2E packets, transport frames, and relay commands.
 fn extension_goldens() -> Vec<(String, Vec<u8>)> {
+    let alice_secret = fixture_secret(ALICE_DELEGATEE_SEED);
+    let bob_secret = fixture_secret(BOB_ACCOUNT_SEED);
     let alice_did = Did::from(fixture_secret(ALICE_ACCOUNT_SEED).address());
-    let bob_did = Did::from(fixture_secret(BOB_ACCOUNT_SEED).address());
+    let bob_did = Did::from(bob_secret.address());
     let session_id = RelaySessionId(42);
     let v4_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 8080));
     let v6_addr = SocketAddr::V6(SocketAddrV6::new(
@@ -754,14 +759,40 @@ fn extension_goldens() -> Vec<(String, Vec<u8>)> {
         0,
     ));
 
-    let envelope = Envelope {
-        namespace: echo::NAMESPACE.to_string(),
-        payload: Bytes::from_static(b"hello-extension"),
-    };
-    let encoded_envelope = envelope.encode().unwrap();
-    let decoded_envelope = Envelope::decode(&encoded_envelope).unwrap();
-    assert_eq!(decoded_envelope.namespace, envelope.namespace);
-    assert_eq!(decoded_envelope.payload, envelope.payload);
+    let mut e2e_rng = ChaCha20Rng::from_seed([0x62; 32]);
+    let stream_id = uuid::Uuid::from_bytes([0x73; 16]);
+    let stream_frame = e2e::encrypt_stream_with_rng(
+        b"golden-e2e-payload",
+        stream_id,
+        alice_secret.pubkey(),
+        bob_secret.pubkey(),
+        32,
+        &mut e2e_rng,
+    )
+    .unwrap()
+    .into_iter()
+    .next()
+    .unwrap();
+    let e2e_packets = vec![
+        (
+            "HandshakeRequest",
+            E2ePacket::HandshakeRequest(E2eHandshakeRequest::new(alice_secret.pubkey())),
+        ),
+        (
+            "HandshakeResponse",
+            E2ePacket::HandshakeResponse(E2eHandshakeResponse::new(bob_secret.pubkey())),
+        ),
+        ("StreamFrame", E2ePacket::StreamFrame(stream_frame)),
+    ];
+    let declared_e2e = declared_variants::<E2ePacket>();
+    assert_eq!(
+        e2e_packets
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>(),
+        declared_e2e,
+        "E2ePacket goldens must cover every declared variant"
+    );
 
     let mut out = vec![
         (
@@ -777,6 +808,10 @@ fn extension_goldens() -> Vec<(String, Vec<u8>)> {
             relay::UDP.as_bytes().to_vec(),
         ),
         (
+            "extension/namespace/e2e".to_string(),
+            e2e::NAMESPACE.as_bytes().to_vec(),
+        ),
+        (
             "extension/namespace/echo".to_string(),
             echo::NAMESPACE.as_bytes().to_vec(),
         ),
@@ -784,8 +819,13 @@ fn extension_goldens() -> Vec<(String, Vec<u8>)> {
             "extension/service/dns_relay_443".to_string(),
             relay_service(443).into_bytes(),
         ),
-        ("extension/Envelope".to_string(), encoded_envelope.to_vec()),
     ];
+    for (name, packet) in e2e_packets {
+        let encoded = packet.encode().unwrap();
+        let decoded = E2ePacket::decode(&encoded).unwrap();
+        assert_eq!(decoded, packet);
+        out.push((format!("extension/E2ePacket/{name}"), encoded.to_vec()));
+    }
 
     let frames = vec![
         ("Open", Frame::Open {

@@ -1,23 +1,28 @@
 //! The frames one link carries, and the delegation references inside them.
 //!
-//! A [`MessagePayload`] is self-contained: each of its two proofs embeds the full [`Delegation`]
-//! that signed it. On a link that is redundant, because the same few delegations sign every
-//! frame for the lifetime of the connection. The wire form therefore carries, in each session
-//! slot, a [`DelegationRef`]:
+//! A [`MessagePayload`] is self-contained: its origin transaction embeds the origin [`Delegation`],
+//! and any intermediate forwarding proof embeds the current hop's [`Delegation`]. On a link that is
+//! redundant, because the same few delegations sign every frame for the lifetime of the connection.
+//! The wire form therefore carries, in each active session slot, a [`DelegationRef`], and factors
+//! routing into [`PacketRoute`]:
 //!
 //! ```text
-//!   DelegationRef = Inline(Delegation) + Digest(DelegationDigest)
+//!   DelegationRef   = Inline(Delegation) + Digest(DelegationDigest)
+//!   PacketSlots<T>  = OriginOnly(T) + Forwarded { origin: T, hop: T }
+//!   PacketRoute     = Direct + OriginRouted(WireRelay) + Forwarded { relay, forwarder }
 //!
-//!   view    : MessagePayload × PerSlot<DelegationRef> → WirePayload      (borrowing, no copy)
+//!   view    : MessagePayload × PacketSlots<DelegationRef> → WirePayload      (borrowing, no copy)
 //!   resolve : WirePayload × (DelegationRef → E + Delegation) → E + MessagePayload   (by move)
 //! ```
 //!
-//! Law (round trip): for every `p` and every choice of references `r` with
+//! Law (round trip): for every canonical `p` and every choice of references `r` with
 //! `ρ(r_slot) = p.session(slot)`, `resolve(decode(encode(view(p, r))), ρ) = p`. A digest is the
 //! content address of the session it replaces, so the resolved payload is the value that would
 //! have travelled inline: what is verified, attributed, and digested does not depend on how a
 //! slot was encoded. Neither signature covers the delegation slot (both sign the transaction
-//! hash), so re-encoding a slot per link leaves the origin's signature intact.
+//! hash), so re-encoding a slot per link leaves the origin's signature intact. A locally
+//! originated packet (`forwarder == None`) carries no second signature at all, and a 1-hop direct
+//! packet (`PacketRoute::Direct`) carries zero carrier fields as well (#1369).
 //!
 //! A frame is either a payload or a [`LinkControl`]; the two are told apart by the kind in the
 //! frame header (`frame`), read with the wire version before any decoding. A control frame is
@@ -112,56 +117,69 @@ const _: () = assert!(
     "WIRE_COMPRESSION_DICT must fit within a single 64 KiB LZ4 history window",
 );
 
-/// The two delegation slots of a payload, as a product: `PerSlot<T> ≅ T × T`.
-///
-/// Every per-slot quantity (a reference, an encoding, a room) is carried in this
-/// one shape, so the slots are always handled together and in the same order.
+/// The delegation slot(s) of a payload: one slot (`OriginOnly`) when emitted by the origin
+/// (`forwarder == None`), or two distinct slots (`Forwarded`) when re-signed by a relay (#1369).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PerSlot<T> {
-    /// The slot of the transaction proof: the origin's session.
-    pub(crate) origin: T,
-    /// The slot of the payload proof: the current hop's session.
-    pub(crate) hop: T,
+pub(crate) enum PacketSlots<T> {
+    /// Origin-emitted packet (`forwarder == None`): one delegation slot, belonging to the origin.
+    OriginOnly(T),
+    /// Relayed packet (`forwarder == Some`): distinct origin and current-hop slots.
+    Forwarded {
+        /// The slot of the transaction proof: the origin's session.
+        origin: T,
+        /// The slot of the forwarding proof: the current hop's session.
+        hop: T,
+    },
 }
 
-impl<T> PerSlot<T> {
-    /// The functor action: `map f (a, b) = (f a, f b)`, origin first.
-    pub(crate) fn map<U>(self, mut f: impl FnMut(T) -> U) -> PerSlot<U> {
-        let origin = f(self.origin);
-        let hop = f(self.hop);
-        PerSlot { origin, hop }
-    }
-
-    /// The slots paired pointwise: `(a, b) × (c, d) ↦ ((a, c), (b, d))`.
-    pub(crate) fn zip<U>(self, other: PerSlot<U>) -> PerSlot<(T, U)> {
-        PerSlot {
-            origin: (self.origin, other.origin),
-            hop: (self.hop, other.hop),
+impl<T> PacketSlots<T> {
+    /// The functor action: transform each slot in order (`origin`, then `hop` when `Forwarded`).
+    pub(crate) fn map<U>(self, mut f: impl FnMut(T) -> U) -> PacketSlots<U> {
+        match self {
+            Self::OriginOnly(origin) => PacketSlots::OriginOnly(f(origin)),
+            Self::Forwarded { origin, hop } => PacketSlots::Forwarded {
+                origin: f(origin),
+                hop: f(hop),
+            },
         }
     }
 
-    /// Both slots in order, origin first.
-    pub(crate) fn into_array(self) -> [T; 2] {
-        [self.origin, self.hop]
-    }
-}
-
-impl PerSlot<DelegatorAuthorization> {
-    /// Both slots verified in full: a frame that arrived on no link, whose delegations no lessor
-    /// table has seen.
-    pub(crate) const fn full_verification() -> Self {
-        Self {
-            origin: DelegatorAuthorization::Verify,
-            hop: DelegatorAuthorization::Verify,
+    /// Fallible functor action: transform each slot in order (`origin`, then `hop` when `Forwarded`).
+    pub(crate) fn try_map<U, E>(
+        self,
+        mut f: impl FnMut(T) -> std::result::Result<U, E>,
+    ) -> std::result::Result<PacketSlots<U>, E> {
+        match self {
+            Self::OriginOnly(origin) => Ok(PacketSlots::OriginOnly(f(origin)?)),
+            Self::Forwarded { origin, hop } => Ok(PacketSlots::Forwarded {
+                origin: f(origin)?,
+                hop: f(hop)?,
+            }),
         }
     }
-}
 
-impl<T: PartialEq> PerSlot<T> {
-    /// Whether both slots hold the same value: the image of the diagonal `T → T × T`, as on a
-    /// frame whose origin is its own hop.
-    pub(crate) fn is_diagonal(&self) -> bool {
-        self.origin == self.hop
+    /// The origin's slot.
+    pub(crate) const fn origin(&self) -> &T {
+        match self {
+            Self::OriginOnly(origin) | Self::Forwarded { origin, .. } => origin,
+        }
+    }
+
+    /// The current hop's slot (`origin` when `OriginOnly`, `hop` when `Forwarded`).
+    pub(crate) const fn hop(&self) -> &T {
+        match self {
+            Self::OriginOnly(origin) => origin,
+            Self::Forwarded { hop, .. } => hop,
+        }
+    }
+
+    /// Iterate over the 1 or 2 slots in order (`origin`, then `hop` when `Forwarded`).
+    pub(crate) fn into_iter_slots(self) -> impl Iterator<Item = T> {
+        let (first, second) = match self {
+            Self::OriginOnly(origin) => (Some(origin), None),
+            Self::Forwarded { origin, hop } => (Some(origin), Some(hop)),
+        };
+        [first, second].into_iter().flatten()
     }
 }
 
@@ -231,41 +249,17 @@ pub(crate) struct WireVerification<'a> {
     delegation: DelegationRef<'a>,
     /// The proof's lifetime stamp, in the clear whether or not the slot is resolved.
     ttl_ms: u64,
-    /// The proof's creation stamp.
-    ts_ms: u128,
+    /// The proof's creation stamp in Unix epoch milliseconds.
+    ts_ms: u64,
     /// The delegatee signature.
     sig: Cow<'a, [u8]>,
-}
-
-/// Compact wire form of the current hop's proof (#1315): elides the duplicate delegation slot and
-/// identical `(ttl_ms, ts_ms)` stamps whenever the hop slot shares the origin's [`DelegationRef`].
-#[derive(Deserialize, Serialize)]
-pub(crate) enum WireHopVerification<'a> {
-    /// Diagonal frame whose hop proof shares the origin's [`DelegationRef`] and `(ttl_ms, ts_ms)`
-    /// stamps (every locally originated 1-hop or initial-hop payload).
-    SameDelegationAndStamps {
-        /// The hop's `PAYLOAD_DOMAIN_TAG` delegatee signature.
-        sig: Cow<'a, [u8]>,
-    },
-    /// Diagonal frame whose hop proof shares the origin's [`DelegationRef`] with distinct
-    /// `(ttl_ms, ts_ms)` stamps.
-    SameDelegation {
-        /// The hop proof's lifetime stamp.
-        ttl_ms: u64,
-        /// The hop proof's creation stamp.
-        ts_ms: u128,
-        /// The hop's `PAYLOAD_DOMAIN_TAG` delegatee signature.
-        sig: Cow<'a, [u8]>,
-    },
-    /// Relayed frame whose hop slot carries its own [`DelegationRef`].
-    Distinct(WireVerification<'a>),
 }
 
 /// Compact wire form of [`MessageRelay`] (#1315): elides `destination` when it equals
 /// `transaction.destination` (saving 20 bytes on all non-reset frames) and elides `next_hop` when
 /// it equals `relay.destination` (saving another 20 bytes on every direct or final-hop frame).
 #[derive(Deserialize, Serialize)]
-struct WireRelay<'a> {
+pub(crate) struct WireRelay<'a> {
     /// `None` when `relay.destination == transaction.destination`.
     redirected_destination: Option<Did>,
     /// `None` when `relay.next_hop == relay.destination`.
@@ -276,6 +270,34 @@ struct WireRelay<'a> {
     stage: crate::dht::delivery::RouteStage,
     /// See [`MessageRelay::path`].
     path: Option<Cow<'a, crate::message::SignalingPath>>,
+}
+
+/// Canonical wire routing and forwarding-hop proof of a [`WirePayload`] (#1369).
+///
+/// Tightness law:
+/// - `Direct` encodes every origin-emitted 1-hop packet whose carrier equals the canonical direct
+///   carrier (`destination == next_hop == transaction.destination`, `hop_budget == HopBudget::MAX`,
+///   `stage == RouteStage::TOWARD`, `path == None`, `forwarder == None`) in a single tag byte.
+/// - `OriginRouted` encodes every remaining origin-emitted packet (`forwarder == None` with a
+///   non-default carrier, such as multi-hop Hop 0, `reply_via`, or a connect `SignalingPath`);
+///   decoding rejects `OriginRouted` when its carrier equals the `Direct` default.
+/// - `Forwarded` encodes every packet re-signed by a distinct intermediate relay
+///   (`forwarder.delegation != origin.delegation`); decoding and verification reject self-relay
+///   frames that repeat the origin delegation.
+#[derive(Deserialize, Serialize)]
+pub(crate) enum PacketRoute<'a> {
+    /// 1-hop direct packet emitted by `origin` to `transaction.destination` with zero carrier or
+    /// hop-signature bytes.
+    Direct,
+    /// Origin-emitted packet (`forwarder == None`) carrying a non-default [`WireRelay`].
+    OriginRouted(WireRelay<'a>),
+    /// Forwarded packet re-signed by a distinct intermediate relay (`forwarder != origin`).
+    Forwarded {
+        /// Compact relay carrier for the current hop.
+        relay: WireRelay<'a>,
+        /// Forwarding hop's `PAYLOAD_DOMAIN_TAG` proof.
+        forwarder: WireVerification<'a>,
+    },
 }
 
 /// The wire form of a [`Transaction`].
@@ -295,16 +317,14 @@ struct WireTransaction<'a> {
     verification: WireVerification<'a>,
 }
 
-/// The wire form of a [`MessagePayload`]: each delegation slot a [`DelegationRef`]. Borrowed when
-/// built by [`Self::view`], owned when decoded.
+/// The wire form of a [`MessagePayload`]: each active delegation slot a [`DelegationRef`]. Borrowed
+/// when built by [`Self::view`], owned when decoded.
 #[derive(Deserialize, Serialize)]
 pub(crate) struct WirePayload<'a> {
     /// The origin's transaction.
     transaction: WireTransaction<'a>,
-    /// The compact relay carrier.
-    relay: WireRelay<'a>,
-    /// The current hop's proof.
-    verification: WireHopVerification<'a>,
+    /// Canonical route and optional forwarding-hop proof.
+    route: PacketRoute<'a>,
 }
 
 impl<'a> WireVerification<'a> {
@@ -338,57 +358,36 @@ impl<'a> WireVerification<'a> {
     }
 }
 
-impl<'a> WireHopVerification<'a> {
-    /// Borrow a compact wire view of `hop_verification` deduplicated against `origin_verification`.
-    fn view(
-        origin_verification: &'a MessageVerification,
-        origin_delegation: &DelegationRef<'a>,
-        hop_verification: &'a MessageVerification,
-        hop_delegation: DelegationRef<'a>,
-    ) -> Self {
-        if *origin_delegation == hop_delegation {
-            let sig = Cow::Borrowed(hop_verification.sig.as_slice());
-            if origin_verification.ttl_ms == hop_verification.ttl_ms
-                && origin_verification.ts_ms == hop_verification.ts_ms
-            {
-                Self::SameDelegationAndStamps { sig }
-            } else {
-                Self::SameDelegation {
-                    ttl_ms: hop_verification.ttl_ms,
-                    ts_ms: hop_verification.ts_ms,
-                    sig,
-                }
-            }
-        } else {
-            Self::Distinct(WireVerification::view(hop_verification, hop_delegation))
-        }
-    }
-
-    /// Reconstruct a full [`MessageVerification`] from this wire view using `origin` and `resolve`.
-    fn resolve<E>(
-        self,
-        origin: &MessageVerification,
-        resolve: &mut impl FnMut(DelegationRef<'a>) -> std::result::Result<Delegation, E>,
-    ) -> std::result::Result<MessageVerification, E> {
-        match self {
-            Self::SameDelegationAndStamps { sig } => Ok(MessageVerification {
-                delegation: origin.delegation.clone(),
-                ttl_ms: origin.ttl_ms,
-                ts_ms: origin.ts_ms,
-                sig: sig.into_owned(),
-            }),
-            Self::SameDelegation { ttl_ms, ts_ms, sig } => Ok(MessageVerification {
-                delegation: origin.delegation.clone(),
-                ttl_ms,
-                ts_ms,
-                sig: sig.into_owned(),
-            }),
-            Self::Distinct(verification) => verification.resolve(resolve),
-        }
-    }
-}
-
 impl<'a> WireRelay<'a> {
+    /// Whether `relay` equals the canonical [`PacketRoute::Direct`] carrier for `tx_destination`.
+    fn matches_direct_default(relay: &MessageRelay, tx_destination: Did) -> bool {
+        relay.destination == tx_destination
+            && relay.next_hop == tx_destination
+            && relay.hop_budget == crate::message::HopBudget::MAX
+            && relay.stage == crate::dht::delivery::RouteStage::TOWARD
+            && relay.path.is_none()
+    }
+
+    /// Whether this wire view equals the canonical [`PacketRoute::Direct`] carrier.
+    fn is_direct_default(&self) -> bool {
+        self.redirected_destination.is_none()
+            && self.intermediate_next_hop.is_none()
+            && self.hop_budget == crate::message::HopBudget::MAX
+            && self.stage == crate::dht::delivery::RouteStage::TOWARD
+            && self.path.is_none()
+    }
+
+    /// Construct the canonical [`PacketRoute::Direct`] carrier for `tx_destination`.
+    const fn direct_relay(tx_destination: Did) -> MessageRelay {
+        MessageRelay {
+            next_hop: tx_destination,
+            destination: tx_destination,
+            hop_budget: crate::message::HopBudget::MAX,
+            stage: crate::dht::delivery::RouteStage::TOWARD,
+            path: None,
+        }
+    }
+
     /// Borrow a compact wire view of `relay`, eliding `destination` and `next_hop` when redundant.
     fn view(relay: &'a MessageRelay, tx_destination: Did) -> Self {
         let redirected_destination =
@@ -418,71 +417,165 @@ impl<'a> WireRelay<'a> {
 }
 
 impl<'a> WirePayload<'a> {
-    /// View `payload` with `sessions` in its slots. Nothing is copied: every field borrows.
+    /// View `payload` with `sessions` in its active slot(s). Nothing is copied: every field borrows.
     ///
-    /// Pre: each reference stands for the session in its slot (it is that session inline, or
-    /// its digest); the round-trip law holds only then.
-    pub(crate) fn view(payload: &'a MessagePayload, sessions: PerSlot<DelegationRef<'a>>) -> Self {
+    /// Pre: `sessions` matches `payload.delegations()` in shape, and each reference stands for the
+    /// session in its slot (it is that session inline, or its digest); the round-trip law holds
+    /// only then.
+    pub(crate) fn view(
+        payload: &'a MessagePayload,
+        sessions: PacketSlots<DelegationRef<'a>>,
+    ) -> Self {
         let transaction = &payload.transaction;
-        let hop_verification = WireHopVerification::view(
-            &transaction.verification,
-            &sessions.origin,
-            &payload.verification,
-            sessions.hop,
-        );
+        let (origin_session, route) = match (&payload.forwarder, sessions) {
+            (None, PacketSlots::OriginOnly(origin_session)) => {
+                let route =
+                    if WireRelay::matches_direct_default(&payload.relay, transaction.destination) {
+                        PacketRoute::Direct
+                    } else {
+                        PacketRoute::OriginRouted(WireRelay::view(
+                            &payload.relay,
+                            transaction.destination,
+                        ))
+                    };
+                (origin_session, route)
+            }
+            (
+                Some(forwarder),
+                PacketSlots::Forwarded {
+                    origin: origin_session,
+                    hop: hop_session,
+                },
+            ) => (origin_session, PacketRoute::Forwarded {
+                relay: WireRelay::view(&payload.relay, transaction.destination),
+                forwarder: WireVerification::view(forwarder, hop_session),
+            }),
+            (None, PacketSlots::Forwarded { origin, .. }) => {
+                let route =
+                    if WireRelay::matches_direct_default(&payload.relay, transaction.destination) {
+                        PacketRoute::Direct
+                    } else {
+                        PacketRoute::OriginRouted(WireRelay::view(
+                            &payload.relay,
+                            transaction.destination,
+                        ))
+                    };
+                (origin, route)
+            }
+            (Some(forwarder), PacketSlots::OriginOnly(origin)) => {
+                (origin, PacketRoute::Forwarded {
+                    relay: WireRelay::view(&payload.relay, transaction.destination),
+                    forwarder: WireVerification::view(
+                        forwarder,
+                        DelegationRef::inline(&forwarder.delegation),
+                    ),
+                })
+            }
+        };
         Self {
             transaction: WireTransaction {
                 destination: transaction.destination,
                 tx_id: transaction.tx_id,
                 sequence: transaction.sequence,
                 reply_via: transaction.reply_via,
-                data: Cow::Borrowed(transaction.data.as_slice()),
-                verification: WireVerification::view(&transaction.verification, sessions.origin),
+                data: Cow::Borrowed(transaction.data.as_ref()),
+                verification: WireVerification::view(&transaction.verification, origin_session),
             },
-            relay: WireRelay::view(&payload.relay, transaction.destination),
-            verification: hop_verification,
+            route,
         }
     }
 
-    /// View `payload` with both sessions inline: the self-contained frame, valid on any link and
-    /// in any context that has no link at all.
+    /// View `payload` with every active session inline: the self-contained frame, valid on any link
+    /// and in any context that has no link at all.
     pub(crate) fn inline(payload: &'a MessagePayload) -> Self {
         Self::view(payload, payload.delegations().map(DelegationRef::inline))
     }
 
-    /// View `payload` with each slot travelling as `encoding` says: the session inline, or its
-    /// digest. `encoded(p, (Inline, Inline)) = inline(p)`.
+    /// View `payload` with each active slot travelling as `encoding` says: the session inline, or
+    /// its digest.
     #[cfg(test)]
     pub(crate) fn encoded(
         payload: &'a MessagePayload,
-        encoding: PerSlot<SlotEncoding>,
+        encoding: PacketSlots<SlotEncoding>,
     ) -> Result<Self> {
         let slot = |(session, encoding): (&'a Delegation, SlotEncoding)| match encoding {
             SlotEncoding::Inline => Ok(DelegationRef::inline(session)),
             SlotEncoding::Referenced => session.digest().map(DelegationRef::Digest),
         };
-        let slots = payload.delegations().zip(encoding);
-        let sessions = PerSlot {
-            origin: slot(slots.origin)?,
-            hop: slot(slots.hop)?,
+        let sessions = match (payload.delegations(), encoding) {
+            (PacketSlots::OriginOnly(origin), PacketSlots::OriginOnly(origin_enc))
+            | (
+                PacketSlots::OriginOnly(origin),
+                PacketSlots::Forwarded {
+                    origin: origin_enc, ..
+                },
+            ) => PacketSlots::OriginOnly(slot((origin, origin_enc))?),
+            (
+                PacketSlots::Forwarded { origin, hop },
+                PacketSlots::Forwarded {
+                    origin: origin_enc,
+                    hop: hop_enc,
+                },
+            ) => PacketSlots::Forwarded {
+                origin: slot((origin, origin_enc))?,
+                hop: slot((hop, hop_enc))?,
+            },
+            (PacketSlots::Forwarded { origin, hop }, PacketSlots::OriginOnly(enc)) => {
+                PacketSlots::Forwarded {
+                    origin: slot((origin, enc))?,
+                    hop: slot((hop, enc))?,
+                }
+            }
         };
         Ok(Self::view(payload, sessions))
+    }
+
+    /// Enforce canonical [`PacketRoute`] invariants on a decoded wire payload before slot
+    /// resolution.
+    fn validate_canonical(&self) -> Result<()> {
+        match &self.route {
+            PacketRoute::Direct => Ok(()),
+            PacketRoute::OriginRouted(relay) if relay.is_direct_default() => {
+                Err(Error::InvalidMessage(
+                    "non-canonical OriginRouted frame matches Direct route".to_owned(),
+                ))
+            }
+            PacketRoute::OriginRouted(_) => Ok(()),
+            PacketRoute::Forwarded { forwarder, .. }
+                if forwarder.delegation == self.transaction.verification.delegation =>
+            {
+                Err(Error::InvalidMessage(
+                    "non-canonical Forwarded frame repeats origin delegation".to_owned(),
+                ))
+            }
+            PacketRoute::Forwarded { .. } => Ok(()),
+        }
     }
 
     /// The payload, with every slot required inline: the self-contained reading, valid outside
     /// any link. A slot sent by reference is refused as
     /// [`Error::DelegationReferenceUnresolved`].
     pub(crate) fn into_self_contained(self) -> Result<MessagePayload> {
-        self.resolve(resolve_inline)
+        let payload = self.resolve(resolve_inline)?;
+        if payload
+            .forwarder
+            .as_ref()
+            .is_some_and(|f| f.delegation == payload.transaction.verification.delegation)
+        {
+            return Err(Error::InvalidMessage(
+                "non-canonical Forwarded frame repeats origin delegation".to_owned(),
+            ));
+        }
+        Ok(payload)
     }
 
     /// Whether this payload's transaction belongs to a public, cleartext-signed traffic class
     /// eligible for outer wire-frame compression (`MessageCategory::DhtControl` or
     /// `MessageCategory::Storage`).
     ///
-    /// Law (compression boundary, #1280): `MessageCategory::E2e` and
-    /// `MessageCategory::Application` (including fixed-width Onion frames) never compress on the
-    /// wire and are rejected if received as [`FrameKind::CompressedPayload`].
+    /// Law (compression boundary, #1280): `MessageCategory::Application` (including E2E and
+    /// fixed-width Onion frames) never compresses on the wire and is rejected if received as
+    /// [`FrameKind::CompressedPayload`].
     pub(crate) fn permits_wire_compression(&self) -> bool {
         MessageKind::from_wire(self.transaction.data.as_ref()).is_ok_and(|kind| {
             matches!(
@@ -520,15 +613,16 @@ impl<'a> WirePayload<'a> {
             .ok_or(Error::MessageSizeOverflow)
     }
 
-    /// What each slot holds.
-    pub(crate) const fn delegation_refs(&self) -> PerSlot<&DelegationRef<'a>> {
+    /// What each active slot holds.
+    pub(crate) const fn delegation_refs(&self) -> PacketSlots<&DelegationRef<'a>> {
         let origin = &self.transaction.verification.delegation;
-        let hop = match &self.verification {
-            WireHopVerification::SameDelegationAndStamps { .. }
-            | WireHopVerification::SameDelegation { .. } => origin,
-            WireHopVerification::Distinct(verification) => &verification.delegation,
-        };
-        PerSlot { origin, hop }
+        match &self.route {
+            PacketRoute::Direct | PacketRoute::OriginRouted(_) => PacketSlots::OriginOnly(origin),
+            PacketRoute::Forwarded { forwarder, .. } => PacketSlots::Forwarded {
+                origin,
+                hop: &forwarder.delegation,
+            },
+        }
     }
 
     /// The encoded message, readable before the slots are resolved.
@@ -543,38 +637,42 @@ impl<'a> WirePayload<'a> {
         self.transaction.tx_id
     }
 
-    /// The self-contained payload: `traverse` of `resolve` over the two slots, origin first.
+    /// The self-contained payload: `traverse` of `resolve` over the active slot(s), origin first.
     ///
     /// Owned fields move; nothing is copied for a decoded frame.
     pub(crate) fn resolve<E>(
         self,
         mut resolve: impl FnMut(DelegationRef<'a>) -> std::result::Result<Delegation, E>,
     ) -> std::result::Result<MessagePayload, E> {
-        let Self {
-            transaction,
-            relay,
-            verification,
-        } = self;
+        let Self { transaction, route } = self;
         let origin = transaction.verification.resolve(&mut resolve)?;
-        let hop = verification.resolve(&origin, &mut resolve)?;
         let tx_destination = transaction.destination;
+        let (relay, forwarder) = match route {
+            PacketRoute::Direct => (WireRelay::direct_relay(tx_destination), None),
+            PacketRoute::OriginRouted(relay) => (relay.into_relay(tx_destination), None),
+            PacketRoute::Forwarded { relay, forwarder } => (
+                relay.into_relay(tx_destination),
+                Some(forwarder.resolve(&mut resolve)?),
+            ),
+        };
         Ok(MessagePayload {
             transaction: Transaction {
                 destination: tx_destination,
                 tx_id: transaction.tx_id,
                 sequence: transaction.sequence,
                 reply_via: transaction.reply_via,
-                data: transaction.data.into_owned(),
+                data: Bytes::from(transaction.data.into_owned()),
                 verification: origin,
             },
-            relay: relay.into_relay(tx_destination),
-            verification: hop,
+            relay,
+            forwarder,
         })
     }
 }
 
-/// What the two ends of one link tell each other about delegation references. See the module
-/// documentation for why these are unsigned.
+/// Unsigned link-local control signals exchanged over an authenticated transport edge:
+/// delegation reference leases (`Known` / `Unknown`) and neighbor liveness challenges
+/// (`Ping` / `Pong`, #1370).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) enum LinkControl {
     /// "A frame of yours carried this session inline and it verified: you may reference it for
@@ -583,19 +681,37 @@ pub(crate) enum LinkControl {
     Known {
         /// The session leased.
         digest: DelegationDigest,
-        /// What is left of the lease when the end that sent this frame granted or renewed it.
-        remaining_ms: u128,
+        /// What is left of the lease in milliseconds when the end that sent this frame granted or
+        /// renewed it.
+        remaining_ms: u64,
     },
     /// "A frame of yours referenced this digest and I do not hold it: the frame was dropped;
     /// send the session inline."
     Unknown(DelegationDigest),
+    /// Unsigned link-local liveness challenge (`nonce`) carried on `ChannelLane::PRIORITY`.
+    Ping(u64),
+    /// Unsigned link-local liveness answer echoing `Ping(nonce)` on `ChannelLane::PRIORITY`.
+    Pong(u64),
 }
 
 impl LinkControl {
-    /// The session this frame is about.
-    pub(crate) const fn digest(&self) -> DelegationDigest {
+    /// The session this frame is about, if it is a delegation lease control frame.
+    pub(crate) const fn session_digest(&self) -> Option<DelegationDigest> {
         match self {
-            Self::Known { digest, .. } | Self::Unknown(digest) => *digest,
+            Self::Known { digest, .. } | Self::Unknown(digest) => Some(*digest),
+            Self::Ping(_) | Self::Pong(_) => None,
+        }
+    }
+
+    /// Deterministic transfer correlation identity shared by a liveness `Ping(nonce)` and its
+    /// echoing `Pong(nonce)` (`None` for delegation-lease `Known`/`Unknown` frames), tagged in
+    /// the upper 64 bits (`1 << 64`) to avoid RFC 4122 v4 UUID collisions.
+    pub(crate) const fn liveness_correlation_id(&self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Ping(nonce) | Self::Pong(nonce) => {
+                Some(uuid::Uuid::from_u128((1_u128 << 64) | (*nonce as u128)))
+            }
+            Self::Known { .. } | Self::Unknown(_) => None,
         }
     }
 
@@ -613,6 +729,8 @@ pub(crate) enum LinkFrame {
     Payload(Box<WirePayload<'static>>),
     /// A link-control frame.
     Control(LinkControl),
+    /// A sub-signature fragment of a chunked payload frame.
+    Fragment(crate::chunk::Chunk),
 }
 
 impl LinkFrame {
@@ -644,10 +762,13 @@ impl LinkFrame {
     ) -> Result<(Self, usize)> {
         let (kind, body) = split_frame(bytes)?;
         match kind {
-            FrameKind::Payload => rings_codec::deserialize(body)
-                .map(Box::new)
-                .map(|payload| (Self::Payload(payload), bytes.len()))
-                .map_err(Error::CodecDeserialize),
+            FrameKind::Payload => {
+                let payload: Box<WirePayload<'static>> = rings_codec::deserialize(body)
+                    .map(Box::new)
+                    .map_err(Error::CodecDeserialize)?;
+                payload.validate_canonical()?;
+                Ok((Self::Payload(payload), bytes.len()))
+            }
             FrameKind::CompressedPayload => {
                 let max_payload_bytes = max_uncompressed_wire_bytes
                     .saturating_sub(FRAME_HEADER_LEN)
@@ -678,6 +799,7 @@ impl LinkFrame {
                 let payload: Box<WirePayload<'static>> = rings_codec::deserialize(&decompressed)
                     .map(Box::new)
                     .map_err(Error::CodecDeserialize)?;
+                payload.validate_canonical()?;
                 if !payload.permits_wire_compression() {
                     return Err(Error::InvalidMessage(
                         "compressed payload frame carries a message category that forbids compression"
@@ -688,6 +810,9 @@ impl LinkFrame {
             }
             FrameKind::LinkControl => rings_codec::deserialize(body)
                 .map(|control| (Self::Control(control), bytes.len()))
+                .map_err(Error::CodecDeserialize),
+            FrameKind::Fragment => rings_codec::deserialize(body)
+                .map(|chunk| (Self::Fragment(chunk), bytes.len()))
                 .map_err(Error::CodecDeserialize),
         }
     }
