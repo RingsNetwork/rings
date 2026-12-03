@@ -19,6 +19,7 @@ mod connect;
 mod reconcile;
 mod storage;
 
+pub use connect::ConnectLinkKem;
 pub use connect::ConnectNode;
 pub use connect::ConnectStep;
 pub use connect::ContinuationStep;

@@ -271,3 +271,59 @@ fn hybrid_delegatee_and_kem_are_bit_identical_under_simulation_runtime_replay() 
 
     assert_eq!(run_once(), run_once());
 }
+
+#[test]
+fn delegatee_key_binds_independent_kem_seed_to_delegation_and_round_trips() {
+    use super::DelegateeKey;
+    use crate::ecc::kem::Secp256k1MlKem768Ciphertext;
+    use crate::ecc::kem::Secp256k1MlKem768PublicKey;
+
+    let mut rng = Hc128Rng::seed_from_u64(1402);
+    let root = SecretKey::random_with_rng(&mut rng);
+    let first = DelegateeKey::new_with_seckey_at(&root, 600_000, FIXED_EPOCH_MS).expect("first");
+    let first_json = serde_json::to_value(&first).expect("json");
+    let first_k256_sk: SecretKey =
+        serde_json::from_value(first_json["delegatee_secret_key"].clone()).expect("sk");
+
+    // Swapping the ML-KEM-768 seed under an existing Delegation MUST fail `DelegateeKemDigestMismatch` (#1402).
+    assert!(matches!(
+        DelegateeKey::try_from_parts_with_kem_seed(first.delegation(), first_k256_sk, [0x99; 64]),
+        Err(crate::error::Error::DelegateeKemDigestMismatch)
+    ));
+
+    let pk1 = first.kem_public_key().expect("pk1");
+    assert_eq!(
+        pk1.commitment_digest(),
+        first.delegation().delegatee_kem_digest()
+    );
+
+    // Base58Check and hex round-trip on `Secp256k1MlKem768PublicKey` and `Ciphertext`.
+    let b58_pk = pk1.to_base58_check().expect("b58 pk");
+    assert_eq!(
+        Secp256k1MlKem768PublicKey::from_encoded_str(&b58_pk).expect("decode b58 pk"),
+        pk1
+    );
+    let hex_pk = format!("0x{}", hex::encode(pk1.to_bytes()));
+    assert_eq!(
+        Secp256k1MlKem768PublicKey::from_encoded_str(&hex_pk).expect("decode hex pk"),
+        pk1
+    );
+
+    let (ct, ss) = pk1
+        .encapsulate_with_rng(b"e2e-kem-domain", &mut rng)
+        .expect("encapsulate");
+    let b58_ct = ct.to_base58_check().expect("b58 ct");
+    assert_eq!(
+        Secp256k1MlKem768Ciphertext::from_encoded_str(&b58_ct).expect("decode b58 ct"),
+        ct
+    );
+
+    // `dump()` / `FromStr` preserves the exact ML-KEM-768 seed so historical ciphertexts open.
+    let dumped = first.dump().expect("dump");
+    let restored = DelegateeKey::from_str(&dumped).expect("restore");
+    assert_eq!(restored, first);
+    let ss_dec = restored
+        .decapsulate_kem(b"e2e-kem-domain", &ct)
+        .expect("decapsulate");
+    assert_eq!(*ss, *ss_dec);
+}

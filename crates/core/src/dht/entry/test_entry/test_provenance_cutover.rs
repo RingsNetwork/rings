@@ -248,7 +248,8 @@ fn test_floor_bounds_proof_supremum_conflicting_retract_and_restart_floor() -> R
         MAX_PROOF_BUNDLE_BYTES,
     )
     .ok_or_else(|| Error::InvalidMessage("single widest proof must encode".into()))?;
-    assert!(one_encoded.len() < 8_600);
+    // Single widest SLH-DSA-128s proof item includes 32 B `delegatee_kem_digest` (`8,611 B < 8,640`).
+    assert!(one_encoded.len() < 8_640);
     assert!(one_encoded.len() * crate::consts::ENTRY_DATA_MAX_LEN < MAX_PROOF_BUNDLE_BYTES);
     let shared_slh_batches: Vec<SignedDataMutation> = (0..ENTRY_PROOF_MAX_LEN)
         .map(|idx| {

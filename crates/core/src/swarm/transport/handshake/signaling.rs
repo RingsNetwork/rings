@@ -40,6 +40,7 @@ use crate::dht::Did;
 use crate::error::DetachedWork;
 use crate::error::Error;
 use crate::error::Result;
+use crate::message::ConnectLinkKem;
 use crate::message::ConnectNode;
 use crate::message::ConnectStep;
 use crate::message::Message;
@@ -374,7 +375,13 @@ impl SwarmTransport {
             return self
                 .negotiate_detached(attempt, "continuation", async move {
                     match transport
-                        .advance_responder_step(attempt, &conn, offer_step, handshake)
+                        .advance_responder_step(
+                            attempt,
+                            &conn,
+                            offer_step,
+                            handshake,
+                            ConnectLinkKem::None,
+                        )
                         .await?
                     {
                         ResponderStepOutcome::Completed => Ok(()),
@@ -413,7 +420,7 @@ impl SwarmTransport {
                     .send_reply(request, carrier, tx_id, Message::Connect(offer))
                     .await
             }
-            OfferReply::Answer((pending, offer_bytes)) => {
+            OfferReply::Answer((pending, offer_bytes, reply_kem)) => {
                 let attempt = pending.attempt();
                 let (transport, request, offer_step) =
                     (Arc::clone(self), request.clone(), offer.step);
@@ -424,6 +431,7 @@ impl SwarmTransport {
                             pending.connection(),
                             offer_step,
                             offer_bytes,
+                            reply_kem,
                         )
                         .await?
                     {
@@ -499,6 +507,7 @@ impl SwarmTransport {
                 .map(|_| true);
         }
 
+        answer.validate_link_kem()?;
         if !self.accepts_connection_node(answer) {
             return Err(Error::InvalidMessage(
                 "connection answer DHT protocol mismatch".to_string(),

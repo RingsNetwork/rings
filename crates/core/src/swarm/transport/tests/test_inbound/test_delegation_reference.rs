@@ -506,6 +506,7 @@ async fn test_an_origin_expired_in_flight_under_an_invalid_hop_proof_is_charged(
     if let Some(byte) = tampered
         .forwarder
         .as_mut()
+        .and_then(crate::message::ForwarderProof::as_signature_mut)
         .and_then(|forwarder| forwarder.sig.first_mut())
     {
         *byte ^= 1;
@@ -515,7 +516,11 @@ async fn test_an_origin_expired_in_flight_under_an_invalid_hop_proof_is_charged(
     let charges = failed_receive_count(&scene.measure, pending.peer)?;
 
     let mut garbage = scene.just_expired(b"garbage-hop-delegation")?;
-    if let Some(forwarder) = garbage.forwarder.as_mut() {
+    if let Some(forwarder) = garbage
+        .forwarder
+        .as_mut()
+        .and_then(crate::message::ForwarderProof::as_signature_mut)
+    {
         forwarder.delegation = DelegateeKey::new_with_seckey(&SecretKey::random())?.delegation();
     }
     scene.deliver(&garbage).await?;

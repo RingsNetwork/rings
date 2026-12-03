@@ -34,7 +34,7 @@ use crate::TURN_TICKET_INVOKE_SHAPE;
 
 const PINNED: (u16, &str) = (
     8,
-    "2addb651827dd9fab42c727eb3efcfdbb6b7a60a25e241cd75516e103b7ca28b",
+    "fb21edd13c9d3bd2a598615cd85e832326bb369eaa0984b3870ea50e3d3a67be",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -71,18 +71,30 @@ impl GoldenActor {
         let delegator = Account::Secp256k1(did);
         let ttl_ms = DEFAULT_DELEGATION_TTL_MS;
         let ts_ms = u64::try_from(GOLDEN_EPOCH_MS).unwrap();
-        let proof =
-            format!("rings-delegation-v1\nsecp256k1\n{did}\n{delegatee_did}\n{ts_ms}\n{ttl_ms}");
+        let kem_seed = [delegatee_seed; 64];
+        let kem_digest = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(
+            delegatee_secret_key.clone(),
+            &kem_seed,
+        )
+        .unwrap()
+        .commitment_digest();
+        let kem_digest_hex: String = kem_digest.iter().map(|b| format!("{b:02x}")).collect();
+        let kem_seed_hex: String = kem_seed.iter().map(|b| format!("{b:02x}")).collect();
+        let proof = format!(
+            "rings-delegation-v2\nsecp256k1\n{did}\n{delegatee_did}\n0x{kem_digest_hex}\n{ts_ms}\n{ttl_ms}"
+        );
         let delegator_signature = account_key.sign(&proof).unwrap().to_vec();
         let delegatee_key: DelegateeKey = serde_json::from_value(serde_json::json!({
             "delegation": {
                 "delegatee_did": delegatee_did,
+                "delegatee_kem_digest": kem_digest.to_vec(),
                 "delegator": delegator,
                 "ttl_ms": ttl_ms,
                 "ts_ms": ts_ms,
                 "delegator_signature": delegator_signature,
             },
             "delegatee_secret_key": delegatee_secret_key,
+            "delegatee_kem_seed": kem_seed_hex,
         }))
         .unwrap();
         delegatee_key

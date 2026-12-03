@@ -171,10 +171,9 @@ pub(super) fn canonical_proof_slot(
 /// across per-slot Merkle inclusion items (#1401, #1402).
 ///
 /// Canonical normal-form invariants enforced on decode:
-/// - `1 <= delegations.len() <= batches.len() <= ENTRY_PROOF_MAX_LEN` and
-///   `1 <= items.len() <= ENTRY_PROOF_MAX_LEN`.
-/// - `delegations` contains pairwise-distinct [`DelegationDigest`]s, and every delegation index
-///   `0..delegations.len()` is referenced by at least one batch.
+/// - `1 <= delegations.len() <= batches.len() <= items.len() <= ENTRY_PROOF_MAX_LEN`.
+/// - `delegations` contains pairwise-distinct [`DelegationDigest`]s, `batches` contains
+///   pairwise-distinct entries, and every delegation and batch index is referenced.
 #[derive(Serialize, Deserialize)]
 struct WireProofBundle {
     /// Duplicate-free table of distinct delegations referenced by `batches`.
@@ -370,8 +369,8 @@ pub(in crate::dht::entry) fn encode_proof_bundle_bounded(
     best
 }
 
-/// Validate `delegations` uniqueness and resolve each [`WireBatchProof`] back into
-/// `(DataMutationClaim, MessageVerification)`.
+/// Validate `delegations` and `batches` uniqueness and signature bounds, resolving each
+/// [`WireBatchProof`] back into `(DataMutationClaim, MessageVerification)`.
 fn resolve_bundle_batches(
     delegations: &[Delegation],
     batches: Vec<WireBatchProof>,
@@ -384,9 +383,23 @@ fn resolve_bundle_batches(
         }
     }
     let mut delegation_used = vec![false; delegations.len()];
+    let mut seen_batches = BTreeSet::new();
     let mut resolved = Vec::with_capacity(batches.len());
     for batch in batches {
-        if batch.claim.leaf_count > MAX_MERKLE_LEAVES {
+        if batch.claim.leaf_count > MAX_MERKLE_LEAVES
+            || batch.sig.is_empty()
+            || batch.sig.len() > crate::ecc::signers::slh_dsa::SLH_DSA_SHA2_128S_SIGNATURE_BYTES
+        {
+            return Err(Error::DataEntryWriteUnauthorized);
+        }
+        let batch_key = (
+            batch.claim,
+            batch.delegation_index,
+            batch.ttl_ms,
+            batch.ts_ms,
+            keccak256(&batch.sig),
+        );
+        if !seen_batches.insert(batch_key) {
             return Err(Error::DataEntryWriteUnauthorized);
         }
         let del_idx = batch.delegation_index as usize;
@@ -410,14 +423,15 @@ fn resolve_bundle_batches(
 }
 
 /// Deserialize and structurally bound a [`WireProofBundle`], rejecting empty/oversized bundles,
-/// duplicate or unreferenced delegations, oversized Merkle sibling paths, and duplicate proof
-/// slots before signature verification.
+/// duplicate or unreferenced delegations or batches, oversized signatures or Merkle sibling paths,
+/// and duplicate proof slots before signature verification.
 pub(in crate::dht::entry) fn decode_proof_bundle(raw: &[u8]) -> Result<Vec<SignedDataMutation>> {
     let bundle =
         rings_codec::deserialize::<WireProofBundle>(raw).map_err(Error::CodecDeserialize)?;
     if bundle.delegations.is_empty()
         || bundle.delegations.len() > bundle.batches.len()
         || bundle.batches.is_empty()
+        || bundle.batches.len() > bundle.items.len()
         || bundle.batches.len() > ENTRY_PROOF_MAX_LEN
         || bundle.items.is_empty()
         || bundle.items.len() > ENTRY_PROOF_MAX_LEN
@@ -425,6 +439,7 @@ pub(in crate::dht::entry) fn decode_proof_bundle(raw: &[u8]) -> Result<Vec<Signe
         return Err(Error::DataEntryWriteUnauthorized);
     }
     let resolved_batches = resolve_bundle_batches(&bundle.delegations, bundle.batches)?;
+    let mut batch_used = vec![false; resolved_batches.len()];
     let mut seen_slots = BTreeSet::new();
     let mut out = Vec::with_capacity(bundle.items.len());
     for item in bundle.items {
@@ -435,9 +450,13 @@ pub(in crate::dht::entry) fn decode_proof_bundle(raw: &[u8]) -> Result<Vec<Signe
         if !seen_slots.insert(slot) {
             return Err(Error::DataEntryWriteUnauthorized);
         }
-        let Some((claim, proof)) = resolved_batches.get(item.batch_index as usize) else {
+        let batch_idx = item.batch_index as usize;
+        let Some((claim, proof)) = resolved_batches.get(batch_idx) else {
             return Err(Error::DataEntryWriteUnauthorized);
         };
+        if let Some(used) = batch_used.get_mut(batch_idx) {
+            *used = true;
+        }
         out.push(SignedDataMutation {
             key: item.key,
             claim: *claim,
@@ -446,6 +465,9 @@ pub(in crate::dht::entry) fn decode_proof_bundle(raw: &[u8]) -> Result<Vec<Signe
             merkle_siblings: item.merkle_siblings,
             proof: proof.clone(),
         });
+    }
+    if batch_used.iter().any(|used| !*used) {
+        return Err(Error::DataEntryWriteUnauthorized);
     }
     Ok(out)
 }
@@ -519,6 +541,7 @@ mod tests {
         let valid_bundle: WireProofBundle =
             rings_codec::deserialize(&valid_raw).expect("deserialize valid");
 
+        // 1. Duplicate delegation entry is rejected.
         let dup_raw = rings_codec::serialize(&WireProofBundle {
             delegations: vec![d1.clone(), d1],
             batches: valid_bundle.batches.clone(),
@@ -537,6 +560,7 @@ mod tests {
         .expect("serialize dup");
         assert!(decode_proof_bundle(&dup_raw).is_err());
 
+        // 2. Unreferenced extra delegation is rejected (`delegations.len() > batches.len()` or unused).
         let second_actor_key = SecretKey::random();
         let m2 = sample_mutation(
             crate::delegation::DelegateeKey::new_with_seckey(&second_actor_key)
@@ -551,10 +575,21 @@ mod tests {
         let unused_raw = rings_codec::serialize(&two_bundle).expect("serialize unused");
         assert!(decode_proof_bundle(&unused_raw).is_err());
 
+        // 3. Out-of-bounds `delegation_index` is rejected.
         let mut oob_bundle: WireProofBundle =
             rings_codec::deserialize(&valid_raw).expect("deserialize oob");
         oob_bundle.batches[0].delegation_index = 1;
         let oob_raw = rings_codec::serialize(&oob_bundle).expect("serialize oob");
         assert!(decode_proof_bundle(&oob_raw).is_err());
+
+        // 4. Unreferenced or duplicate `WireBatchProof` entries are rejected.
+        let mut unref_batch_bundle: WireProofBundle =
+            rings_codec::deserialize(&two_raw).expect("deserialize unref batch");
+        unref_batch_bundle.delegations.truncate(1);
+        unref_batch_bundle.batches[1].delegation_index = 0;
+        unref_batch_bundle.items.truncate(1);
+        let unref_batch_raw =
+            rings_codec::serialize(&unref_batch_bundle).expect("serialize unref batch");
+        assert!(decode_proof_bundle(&unref_batch_raw).is_err());
     }
 }

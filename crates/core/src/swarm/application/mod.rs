@@ -192,6 +192,9 @@ pub struct ApplicationMessage {
     /// The verified session delegatee DID (`delegation.delegatee_did()`) that signed the
     /// transaction on `from`'s behalf.
     pub origin_delegatee: Did,
+    /// The `32`-byte `Keccak-256` commitment over the sender session's
+    /// `Secp256k1MlKem768PublicKey` signed inside `from`'s [`crate::delegation::Delegation`].
+    pub origin_kem_digest: [u8; 32],
     /// The application data.
     pub data: ApplicationData,
 }
@@ -204,6 +207,11 @@ impl ApplicationMessage {
             tx_id: payload.transaction.tx_id,
             from: payload.transaction.signer(),
             origin_delegatee: payload.transaction.verification.delegation.delegatee_did(),
+            origin_kem_digest: payload
+                .transaction
+                .verification
+                .delegation
+                .delegatee_kem_digest(),
             data,
         })
     }

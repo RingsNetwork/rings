@@ -70,6 +70,20 @@ pub const HYBRID_KEM_SHARED_SECRET_BYTES: usize = 32;
 /// Domain-separation label for the `HKDF-SHA256` IND-CCA2 hybrid KEM combiner.
 const HYBRID_KEM_COMBINER_LABEL: &[u8] = b"rings-core:hybrid-kem:secp256k1-mlkem768:v1\0";
 
+/// Domain-separation prefix for the `32`-byte [`Delegation`](crate::delegation::Delegation)
+/// commitment over a [`Secp256k1MlKem768PublicKey`].
+const DELEGATEE_KEM_COMMITMENT_DOMAIN: &[u8] = b"rings-core:delegatee-kem-commitment:v1\0";
+
+/// Compute the `32`-byte `Keccak-256` commitment digest over `(secp256k1, ml_kem_768)`.
+fn compute_kem_commitment_digest(secp256k1: PublicKey<33>, ml_kem_768: &[u8]) -> [u8; 32] {
+    let mut buf =
+        Vec::with_capacity(DELEGATEE_KEM_COMMITMENT_DOMAIN.len() + HYBRID_KEM_PUBLIC_KEY_BYTES);
+    buf.extend_from_slice(DELEGATEE_KEM_COMMITMENT_DOMAIN);
+    buf.extend_from_slice(&secp256k1.0);
+    buf.extend_from_slice(ml_kem_768);
+    crate::ecc::keccak256(&buf)
+}
+
 /// Heap-allocated `ML-KEM-768` encapsulation public key (`1,184` bytes).
 pub type MlKem768PublicKey = BoxedPublicKey<ML_KEM_768_PUBLIC_KEY_BYTES>;
 
@@ -182,6 +196,18 @@ impl Secp256k1MlKem768Ciphertext {
         out
     }
 
+    /// Encode the canonical `1,121`-byte ciphertext as Base58Check (`base58_monero`).
+    pub fn to_base58_check(&self) -> Result<String> {
+        let raw = self.to_bytes();
+        base58_monero::encode_check(&raw).map_err(|_| Error::Encode)
+    }
+
+    /// Decode a hybrid ciphertext from Base58Check or hex (with optional `0x` prefix).
+    pub fn from_encoded_str(encoded: &str) -> Result<Self> {
+        let raw = decode_base58_or_hex(encoded, HYBRID_KEM_CIPHERTEXT_BYTES)?;
+        Self::from_bytes(&raw)
+    }
+
     /// Return the ephemeral `secp256k1` public key (`33` bytes).
     pub const fn secp256k1_ephemeral(&self) -> PublicKey<33> {
         self.secp256k1_ephemeral
@@ -224,6 +250,18 @@ impl Secp256k1MlKem768PublicKey {
         out
     }
 
+    /// Encode the canonical `1,217`-byte hybrid public key as Base58Check (`base58_monero`).
+    pub fn to_base58_check(&self) -> Result<String> {
+        let raw = self.to_bytes();
+        base58_monero::encode_check(&raw).map_err(|_| Error::Encode)
+    }
+
+    /// Decode a hybrid public key from Base58Check or hex (with optional `0x` prefix).
+    pub fn from_encoded_str(encoded: &str) -> Result<Self> {
+        let raw = decode_base58_or_hex(encoded, HYBRID_KEM_PUBLIC_KEY_BYTES)?;
+        Self::from_bytes(&raw)
+    }
+
     /// Return the `secp256k1` component public key (`33` bytes).
     pub const fn secp256k1(&self) -> PublicKey<33> {
         self.secp256k1
@@ -232,6 +270,13 @@ impl Secp256k1MlKem768PublicKey {
     /// Borrow the `ML-KEM-768` component encapsulation key (`1,184` bytes).
     pub const fn ml_kem_768(&self) -> &MlKem768PublicKey {
         &self.ml_kem_768
+    }
+
+    /// Compute the canonical `32`-byte `Keccak-256` commitment digest bound into a session
+    /// [`Delegation`](crate::delegation::Delegation) (`256`-bit output, `128`-bit post-quantum
+    /// Grover preimage resistance).
+    pub fn commitment_digest(&self) -> [u8; 32] {
+        compute_kem_commitment_digest(self.secp256k1, self.ml_kem_768.as_bytes())
     }
 
     /// Encapsulate a fresh `32`-byte shared secret to `self` under `domain` using `rng`.
@@ -296,6 +341,32 @@ fn parse_encapsulation_key(pk: &MlKem768PublicKey) -> Result<Box<EncapsulationKe
         .map_err(|_| Error::PublicKeyBadFormat)?;
     let ek = EncapsulationKey768::new(&key_arr).map_err(|_| Error::PublicKeyBadFormat)?;
     Ok(Box::new(ek))
+}
+
+/// Decode a fixed-length binary payload from Base58Check (`base58_monero`) or hex.
+fn decode_base58_or_hex(encoded: &str, expected_len: usize) -> Result<Vec<u8>> {
+    if let Some(hex_body) = encoded
+        .strip_prefix("0x")
+        .or_else(|| encoded.strip_prefix("0X"))
+    {
+        let raw = hex::decode(hex_body).map_err(|_| Error::PublicKeyBadFormat)?;
+        if raw.len() == expected_len {
+            return Ok(raw);
+        }
+        return Err(Error::PublicKeyBadFormat);
+    }
+    if encoded.len() == expected_len.saturating_mul(2) {
+        if let Ok(raw) = hex::decode(encoded) {
+            if raw.len() == expected_len {
+                return Ok(raw);
+            }
+        }
+    }
+    let raw = crate::base58_check::decode(encoded).map_err(|_| Error::PublicKeyBadFormat)?;
+    if raw.len() != expected_len {
+        return Err(Error::PublicKeyBadFormat);
+    }
+    Ok(raw)
 }
 
 /// Derive the transcript-bound `32`-byte IND-CCA2 hybrid shared secret via `HKDF-SHA256`.
@@ -446,6 +517,11 @@ impl Secp256k1MlKem768SecretKey {
     /// Borrow the cached [`Secp256k1MlKem768PublicKey`].
     pub fn public_key_ref(&self) -> &Secp256k1MlKem768PublicKey {
         &self.cached_pk
+    }
+
+    /// Compute the `32`-byte commitment digest of this secret key's public encapsulation key.
+    pub fn commitment_digest(&self) -> [u8; 32] {
+        self.cached_pk.commitment_digest()
     }
 
     /// Return a clone of the cached [`Secp256k1MlKem768PublicKey`].

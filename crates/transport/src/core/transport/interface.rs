@@ -63,18 +63,21 @@ pub const DEFAULT_MAX_HANDSHAKE_STEP_BYTES: usize = 4096;
 /// Maximum number of signaling steps permitted in a multi-step transport handshake (`8`).
 pub const MAX_HANDSHAKE_STEPS: u8 = 8;
 
-/// Smallest `max_message_size` a transport connection may expose (`21595` bytes, #1130 / #1291 / #1367 / #1372 / #1401).
+/// Smallest `max_message_size` a transport connection may expose (`14874` bytes, #1130 / #1291 / #1367 / #1372 / #1401 / #1402).
 ///
-/// Every connection must fit the widest unchunked DHT control frame (`Message::Connect`) whole
-/// without chunk fragmentation:
-/// - Variant tag (`1`) + `ConnectStep::Continuation` (`1 + 1 + 1 + 16 = 19`) + `handshake` length
-///   varint (`2`) + `DEFAULT_MAX_HANDSHAKE_STEP_BYTES` (`4096`) + widest `DhtProtocolMode` (`11`)
-///   + `RelayCustody` (`1`) = `4130` message bytes;
-/// - Plus the widest `< 16 KiB` `MessagePayload` `LinkFrame` envelope (`17465` bytes across two
-///   `SLH-DSA-SHA2-128s` delegation slots, zero outer transport wrapper overhead):
-///   `4130 + 17465 = 21595`, witnessed with equality in `rings_core` by
+/// Every keyed connection must fit the widest unchunked DHT control frame (`Message::Connect`
+/// carrying `ConnectStep::InitialOffer` + `ConnectLinkKem::Offer`) whole without chunk
+/// fragmentation while staying strictly below the `16384`-byte browser WebRTC data-channel floor:
+/// - Variant tag (`1`) + `ConnectStep::InitialOffer` (`1`) + `handshake` length varint (`2`)
+///   + `DEFAULT_MAX_HANDSHAKE_STEP_BYTES` (`4096`) + widest `DhtProtocolMode` (`11`)
+///   + `RelayCustody` (`1`) + `ConnectLinkKem::Offer` (`1 + 1219 = 1220`) = `5332` message bytes;
+/// - Plus the widest `< 16 KiB` keyed-link `MessagePayload` envelope (`9516` bytes: one inline
+///   `SLH-DSA-SHA2-128s` origin delegation with `32`-byte KEM commitment + `37`-byte
+///   `WireForwarder::LinkMac`) and the `26`-byte `FrameKind::Encrypted` AEAD wrapper
+///   (`LINK_AEAD_OVERHEAD`):
+///   `5332 + 9516 + 26 = 14874`, witnessed with equality in `rings_core` by
 ///   `test_min_max_message_size_fits_widest_control_payloads_whole`.
-pub const MIN_MAX_MESSAGE_SIZE: usize = 21595;
+pub const MIN_MAX_MESSAGE_SIZE: usize = 14874;
 
 /// Decode the internal `0 = not negotiated` sentinel used by connection backends.
 #[cfg(any(

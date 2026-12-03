@@ -342,24 +342,19 @@ async fn test_answered_and_answering_generations_refuse_a_delayed_offer() -> Res
 
     let [first, second] = ring_nodes::<2>()?;
     let (_, offer) = first.swarm.offer_connection(second.did()).await?;
+    let sent_connect = offer
+        .transaction
+        .data::<Message>()
+        .and_then(|message| match message {
+            Message::Connect(offer) if offer.step.is_initiator_step() => Ok(offer),
+            _ => Err(Error::InvalidMessage("not an offer".to_string())),
+        })?;
     let duplicate = first
         .swarm
         .transport
         .protocol_egress()
         .originate(
-            Message::Connect(ConnectNode::initial_offer(
-                offer
-                    .transaction
-                    .data::<Message>()
-                    .and_then(|message| match message {
-                        Message::Connect(offer) if offer.step.is_initiator_step() => {
-                            Ok(offer.handshake)
-                        }
-                        _ => Err(Error::InvalidMessage("not an offer".to_string())),
-                    })?,
-                first.swarm.dht_protocol_mode(),
-                first.swarm.transport.dht.relay_custody(),
-            )),
+            Message::Connect(sent_connect),
             second.did(),
             Some(second.did()),
         )
@@ -1839,12 +1834,13 @@ async fn test_zero_step_and_three_step_custom_transports_establish_admitted_dht_
             .transport
             .application_egress()
             .originate(
-                Message::Connect(ConnectNode::new(
+                Message::Connect(ConnectNode::try_new(
                     ConnectStep::continuation(3, false, [0x77; 16])?,
                     Bytes::from_static(&[0xff, 0x01, 0x02]),
                     g2.swarm.transport.dht_protocol_mode(),
                     g2.swarm.transport.dht.relay_custody(),
-                )),
+                    crate::message::ConnectLinkKem::None,
+                )?),
                 g1.did(),
                 Some(g2.did()),
             )

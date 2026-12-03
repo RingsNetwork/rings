@@ -55,6 +55,8 @@ mod handshake;
 #[cfg(test)]
 mod inbound_tap;
 mod link_control;
+/// Per-generation ephemeral hybrid KEM offers and established link session keys.
+mod link_keys;
 mod liveness;
 /// Peer quality measurement and disconnect-duration tracking.
 mod measurement;
@@ -227,6 +229,8 @@ pub struct SwarmTransport {
     peer_lifecycles: SharedConnectionLifecycles,
     /// Pending finger-table update dials awaiting completion.
     pending_finger_updates: Mutex<PendingFingerUpdates>,
+    /// Per-generation hybrid KEM offers and directional AEAD / hop-MAC session keys.
+    pub(crate) link_keys: self::link_keys::LinkKeyStore,
     /// Per-peer liveness probe and activity state.
     peer_liveness: Mutex<PeerLivenessMap>,
     /// The exclusive right to run a probe pass; see [`ProbePass`].
@@ -401,6 +405,7 @@ impl SwarmTransport {
                 lifecycle_bounds,
             ))),
             pending_finger_updates: Mutex::new(BTreeMap::new()),
+            link_keys: self::link_keys::LinkKeyStore::new(),
             peer_liveness: Mutex::new(PeerLivenessMap::new()),
             probe_pass: FuturesMutex::new(()),
             storage_lookup_observations: Mutex::new(BTreeMap::new()),

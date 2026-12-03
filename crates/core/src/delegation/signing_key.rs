@@ -3,12 +3,18 @@ use std::str::FromStr;
 use rings_derive::wasm_export;
 use serde::Deserialize;
 use serde::Serialize;
+use zeroize::Zeroize;
 use zeroize::Zeroizing;
 
 use super::Delegation;
 use super::DelegationBuilder;
 use crate::dht::Did;
 use crate::ecc::keccak256;
+use crate::ecc::kem::Secp256k1MlKem768Ciphertext;
+use crate::ecc::kem::Secp256k1MlKem768PublicKey;
+use crate::ecc::kem::Secp256k1MlKem768SecretKey;
+use crate::ecc::kem::HYBRID_KEM_SHARED_SECRET_BYTES;
+use crate::ecc::kem::ML_KEM_768_SEED_BYTES;
 use crate::ecc::keys::AccountVerifier;
 use crate::ecc::prime_order::NonIdentityPoint;
 use crate::ecc::prime_order::NonZeroScalar;
@@ -21,39 +27,76 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::utils;
 
-/// A verified [`Delegation`] and the delegatee's private signing key.
+/// A verified [`Delegation`] paired with the delegatee's signing and hybrid `Secp256k1MlKem768`
+/// decapsulation secret key.
 ///
-/// Invariant: every non-test `DelegateeKey` constructed, deserialized, or parsed via [`FromStr`]
-/// satisfies `Did::from(delegatee_secret_key.address()) == delegation.delegatee_did()` and carries
-/// a cryptographically valid delegator signature over `delegation`.
+/// Invariant:
+/// - Every non-test `DelegateeKey` constructed, deserialized, or parsed via [`FromStr`] satisfies
+///   `Did::from(delegatee_kem_key.secp256k1().address()) == delegation.delegatee_did()`,
+///   `delegatee_kem_key.commitment_digest() == delegation.delegatee_kem_digest()`, and carries a
+///   cryptographically valid delegator signature over `delegation`.
+/// - **Quantum Entropy Independence Law**: `delegatee_kem_key.ml_kem_seed()` (`64` bytes) is sampled
+///   independently from `delegatee_kem_key.secp256k1()` via [`crate::utils::SystemEntropy`], never
+///   derived from the `secp256k1` scalar whose public curve point `d·G` travels on the wire (#928,
+///   #1402).
 ///
 /// Clone law: cloning a `DelegateeKey` duplicates the same in-memory signing and decryption
-/// authority. The clone preserves the delegator DID, delegatee identity, and delegatee public
+/// authority. The clone preserves the delegator DID, delegatee identity, and hybrid KEM public
 /// key; it does not mint, rotate, or narrow the capability.
 #[wasm_export]
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
-#[serde(try_from = "UnverifiedDelegateeKey")]
+#[serde(try_from = "SerializedDelegateeKey", into = "SerializedDelegateeKey")]
 pub struct DelegateeKey {
-    /// Verified delegation authorizing `delegatee_secret_key` to act for the delegator.
+    /// Verified delegation authorizing `delegatee_kem_key` to act for the delegator.
     delegation: Delegation,
-    /// Delegatee's private key bound to `delegation.delegatee_did()`.
-    delegatee_secret_key: SecretKey,
+    /// Delegatee's combined `secp256k1` + independent `ML-KEM-768` secret key.
+    delegatee_kem_key: Secp256k1MlKem768SecretKey,
 }
 
-/// Raw deserialization helper validated via [`TryFrom`] before producing a [`DelegateeKey`].
-#[derive(Deserialize)]
-struct UnverifiedDelegateeKey {
-    /// Unverified delegation payload.
+/// Wire and configuration serialization carrier for [`DelegateeKey`].
+#[derive(Serialize, Deserialize)]
+struct SerializedDelegateeKey {
+    /// Verified or candidate delegation payload.
     delegation: Delegation,
-    /// Unverified delegatee secret key.
+    /// Delegatee `secp256k1` signing and ECDH scalar.
     delegatee_secret_key: SecretKey,
+    /// Hex-encoded `64`-byte `ML-KEM-768` seed (`d ‖ z`).
+    delegatee_kem_seed: String,
 }
 
-impl TryFrom<UnverifiedDelegateeKey> for DelegateeKey {
+impl From<DelegateeKey> for SerializedDelegateeKey {
+    fn from(key: DelegateeKey) -> Self {
+        let kem_seed = key.delegatee_kem_key.ml_kem_seed();
+        Self {
+            delegation: key.delegation,
+            delegatee_secret_key: key.delegatee_kem_key.secp256k1().clone(),
+            delegatee_kem_seed: hex::encode(*kem_seed),
+        }
+    }
+}
+
+impl TryFrom<SerializedDelegateeKey> for DelegateeKey {
     type Error = Error;
 
-    fn try_from(raw: UnverifiedDelegateeKey) -> Result<Self> {
-        Self::try_from_parts(raw.delegation, raw.delegatee_secret_key)
+    fn try_from(mut raw: SerializedDelegateeKey) -> Result<Self> {
+        let decoded = {
+            let seed_str = raw
+                .delegatee_kem_seed
+                .strip_prefix("0x")
+                .or_else(|| raw.delegatee_kem_seed.strip_prefix("0X"))
+                .unwrap_or(raw.delegatee_kem_seed.as_str());
+            Zeroizing::new(hex::decode(seed_str).map_err(|_| {
+                raw.delegatee_kem_seed.zeroize();
+                Error::PrivateKeyBadFormat
+            })?)
+        };
+        raw.delegatee_kem_seed.zeroize();
+        if decoded.len() != ML_KEM_768_SEED_BYTES {
+            return Err(Error::PrivateKeyBadFormat);
+        }
+        let mut kem_seed = Zeroizing::new([0u8; ML_KEM_768_SEED_BYTES]);
+        kem_seed.copy_from_slice(&decoded);
+        Self::try_from_parts_with_kem_seed(raw.delegation, raw.delegatee_secret_key, *kem_seed)
     }
 }
 
@@ -67,33 +110,45 @@ impl FromStr for DelegateeKey {
 }
 
 impl DelegateeKey {
-    /// Construct a [`DelegateeKey`] directly from its parts without re-running verification.
-    pub(super) const fn from_parts(
+    /// Construct a [`DelegateeKey`] directly from a verified [`Delegation`] and
+    /// [`Secp256k1MlKem768SecretKey`] without re-running verification.
+    pub(super) const fn from_kem_parts(
         delegation: Delegation,
-        delegatee_secret_key: SecretKey,
+        delegatee_kem_key: Secp256k1MlKem768SecretKey,
     ) -> Self {
         Self {
             delegation,
-            delegatee_secret_key,
+            delegatee_kem_key,
         }
     }
 
-    /// Construct a [`DelegateeKey`] after verifying both the private-key-to-delegation DID binding
-    /// and the delegator's signature over `delegation`, without enforcing wall-clock expiry so
-    /// genuinely bound historical keys used solely for decryption can still be restored.
-    pub fn try_from_parts(delegation: Delegation, delegatee_secret_key: SecretKey) -> Result<Self> {
-        let candidate = Self::from_parts(delegation, delegatee_secret_key);
+    /// Construct a [`DelegateeKey`] from an explicit `delegatee_secret_key` and `64`-byte
+    /// `ML-KEM-768` seed after verifying both `secp256k1` DID binding and the `32`-byte
+    /// `ML-KEM-768` commitment inside `delegation`, plus the delegator signature, without
+    /// enforcing wall-clock expiry so genuinely bound historical keys used solely for decryption
+    /// can still be restored.
+    pub fn try_from_parts_with_kem_seed(
+        delegation: Delegation,
+        delegatee_secret_key: SecretKey,
+        kem_seed: [u8; ML_KEM_768_SEED_BYTES],
+    ) -> Result<Self> {
+        let kem_key = Secp256k1MlKem768SecretKey::from_parts(delegatee_secret_key, &kem_seed)?;
+        let candidate = Self::from_kem_parts(delegation, kem_key);
         candidate.verify_binding()?;
         candidate.delegation.verify_delegator_signature()?;
         Ok(candidate)
     }
 
-    /// Verify that this key's private scalar derives `delegation.delegatee_did()`.
+    /// Verify that this key's private scalar derives `delegation.delegatee_did()` and that its
+    /// hybrid `Secp256k1MlKem768PublicKey` commitment matches `delegation.delegatee_kem_digest()`.
     pub fn verify_binding(&self) -> Result<()> {
-        let actual = Did::from(self.delegatee_secret_key.address());
+        let actual = Did::from(self.delegatee_kem_key.secp256k1().address());
         let expected = self.delegation.delegatee_did();
         if actual != expected {
             return Err(Error::DelegateeKeyMismatch { expected, actual });
+        }
+        if self.delegatee_kem_key.commitment_digest() != self.delegation.delegatee_kem_digest() {
+            return Err(Error::DelegateeKemDigestMismatch);
         }
         Ok(())
     }
@@ -118,18 +173,41 @@ impl DelegateeKey {
         ttl_ms: u64,
     ) -> Result<Self> {
         let ts_u64 = u64::try_from(ts_ms).unwrap_or(u64::MAX);
+        let k256_bytes = delegatee_key.ser();
+        let mut d_in = Vec::with_capacity(64);
+        d_in.extend_from_slice(b"rings-core:test-delegatee-kem-d:v1\0");
+        d_in.extend_from_slice(&*k256_bytes);
+        let mut z_in = Vec::with_capacity(64);
+        z_in.extend_from_slice(b"rings-core:test-delegatee-kem-z:v1\0");
+        z_in.extend_from_slice(&*k256_bytes);
+        let mut kem_seed = [0u8; ML_KEM_768_SEED_BYTES];
+        if let Some(first) = kem_seed.get_mut(..32) {
+            first.copy_from_slice(&keccak256(&d_in));
+        }
+        if let Some(second) = kem_seed.get_mut(32..) {
+            second.copy_from_slice(&keccak256(&z_in));
+        }
         let delegatee_did = Did::from(delegatee_key.address());
+        let kem_key = Secp256k1MlKem768SecretKey::from_parts(delegatee_key, &kem_seed)?;
+        let delegatee_kem_digest = kem_key.commitment_digest();
         let delegator = super::Account::Secp256k1(account_key.address().into());
-        let proof = super::model::pack_delegation(&delegator, delegatee_did, ts_u64, ttl_ms);
+        let proof = super::model::pack_delegation(
+            &delegator,
+            delegatee_did,
+            &delegatee_kem_digest,
+            ts_u64,
+            ttl_ms,
+        );
         let delegation = Delegation {
             delegatee_did,
+            delegatee_kem_digest,
             delegator,
             ttl_ms,
             ts_ms: ts_u64,
             delegator_signature: account_key.sign(&proof)?.to_vec(),
         };
         delegation.verify_delegator_authorization_at(ts_ms)?;
-        Ok(Self::from_parts(delegation, delegatee_key))
+        Ok(Self::from_kem_parts(delegation, kem_key))
     }
 
     /// Generate a self-delegated key from an existing private key. Only use this for unit tests.
@@ -161,9 +239,23 @@ impl DelegateeKey {
         self.delegation.clone()
     }
 
-    /// Return the secp256k1 delegatee public key used for encryption.
+    /// Return the secp256k1 delegatee public key used for ElGamal/ECDH and DID binding.
     pub fn delegatee_public_key(&self) -> PublicKey<33> {
-        self.delegatee_secret_key.pubkey()
+        self.delegatee_kem_key.secp256k1().pubkey()
+    }
+
+    /// Derive the hybrid `Secp256k1MlKem768PublicKey` (`1,217` bytes) bound to this delegatee key.
+    pub fn kem_public_key(&self) -> Result<Secp256k1MlKem768PublicKey> {
+        self.delegatee_kem_key.public_key()
+    }
+
+    /// Decapsulate a [`Secp256k1MlKem768Ciphertext`] under `domain` using this delegatee key.
+    pub fn decapsulate_kem(
+        &self,
+        domain: &[u8],
+        ciphertext: &Secp256k1MlKem768Ciphertext,
+    ) -> Result<Zeroizing<[u8; HYBRID_KEM_SHARED_SECRET_BYTES]>> {
+        self.delegatee_kem_key.decapsulate(domain, ciphertext)
     }
 
     /// Decrypt an ElGamal-AEAD envelope with this delegatee key.
@@ -172,7 +264,11 @@ impl DelegateeKey {
         sealed: &crate::ecc::elgamal::impls::secp256k1::AeadCiphertext,
         aad: &[u8],
     ) -> Result<Vec<u8>> {
-        crate::ecc::elgamal::impls::secp256k1::decrypt_aead(sealed, aad, &self.delegatee_secret_key)
+        crate::ecc::elgamal::impls::secp256k1::decrypt_aead(
+            sealed,
+            aad,
+            self.delegatee_kem_key.secp256k1(),
+        )
     }
 
     /// The Diffie–Hellman shared secret `x(P·d)` of a peer element `P` and the delegatee secret
@@ -185,13 +281,15 @@ impl DelegateeKey {
         &self,
         peer: &NonIdentityPoint<Secp256k1>,
     ) -> Zeroizing<[u8; SHARED_SECRET_BYTES]> {
-        peer.shared_secret(&NonZeroScalar::from_secret_key(&self.delegatee_secret_key))
+        peer.shared_secret(&NonZeroScalar::from_secret_key(
+            self.delegatee_kem_key.secp256k1(),
+        ))
     }
 
     /// Sign a message with this delegatee key.
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>> {
         let h = keccak256(msg);
-        Ok(signers::secp256k1::sign(&self.delegatee_secret_key, &h)?.to_vec())
+        Ok(signers::secp256k1::sign(self.delegatee_kem_key.secp256k1(), &h)?.to_vec())
     }
 
     /// Get the DID of the delegator.

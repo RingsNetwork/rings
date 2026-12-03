@@ -1,26 +1,30 @@
-//! Session-keyed end-to-end authenticated encryption (`"e2e"` built-in extension).
+//! Session-keyed post-quantum hybrid end-to-end authenticated encryption (`"e2e"` built-in
+//! extension, `#928`, `#1402`).
 //!
-//! Peers negotiate secp256k1 session encryption keys via [`E2eHandshakeRequest`] and
-//! [`E2eHandshakeResponse`], and exchange per-frame ephemeral-key ECIES
-//! (`ECDH` + `HKDF-SHA256` + `ChaCha20-Poly1305`) stream frames ([`E2eStreamFrame`]) serialized as
-//! [`E2ePacket`] payloads under [`ProtocolId::E2E`](rings_core::message::ProtocolId::E2E).
+//! Peers negotiate hybrid `Secp256k1MlKem768` session encapsulation keys via
+//! [`E2eHandshakeRequest`] and [`E2eHandshakeResponse`], and exchange stream-amortized hybrid KEM
+//! (`Secp256k1MlKem768` + `HKDF-SHA256` + `ChaCha20-Poly1305`) stream frames ([`E2eStreamFrame`])
+//! serialized as [`E2ePacket`] payloads under [`ProtocolId::E2E`](rings_core::message::ProtocolId::E2E).
 //!
-//! ## Session-Key Binding, Multi-Curve Support & Bounded Inbox Conservation
+//! ## Session-Key Binding, Multi-Scheme Support & Bounded Inbox Conservation
 //!
 //! Every [`MessagePayload`](rings_core::message::MessagePayload) already proves via
 //! [`Delegation`](rings_core::delegation::Delegation) that `origin_delegatee` is an authorized
-//! secp256k1 session key for `origin` (regardless of whether `origin` is `Secp256k1`, `Eip191`,
-//! `Bip137`, `Ed25519`, `Secp256r1`, or `Bls12381`, or held inside an external wallet).
+//! session key for `origin` across all classical and post-quantum root `Account` schemes
+//! (`Secp256k1`, `Eip191`, `Bip137`, `Ed25519`, `Secp256r1`, `Bls12381`, `MlDsa44`, and
+//! `SlhDsaSha2_128s`).
 //!
-//! [`E2eProtocol::decode`] binds every handshake public key and stream `sender_public_key` directly
-//! to `wire.origin_delegatee` (`Did::from(pk.address()) == wire.origin_delegatee`) and bounds each
-//! frame's ciphertext to [`MAX_E2E_FRAME_CIPHERTEXT_BYTES`]. The `"e2e"` interpreter shell then
-//! opens every inbound [`E2eStreamFrame`] against the node's active and retained session keys
-//! (`decryption_keys_at`), dropping undecryptable or unauthenticated frames before they enter the
-//! bounded inbox, which enforces both [`E2E_EVENT_CAPACITY`] and [`MAX_E2E_INBOX_BYTES`].
+//! [`E2eProtocol::decode`] binds every handshake public key (`pk.secp256k1()`) and stream
+//! `sender_public_key` directly to `wire.origin_delegatee`
+//! (`Did::from(pk.address()) == wire.origin_delegatee`) and bounds each frame's ciphertext to
+//! [`MAX_E2E_FRAME_CIPHERTEXT_BYTES`]. Only frame `0` ([`E2eFramePosition::Initial`]) carries the
+//! `1,121`-byte `Secp256k1MlKem768Ciphertext` capsule; continuation frames (`sequence >= 1`) derive
+//! per-frame AEAD keys from frame `0`'s stream root secret with zero KEM overhead.
 
+mod inbox_streams;
 mod stream;
 
+use std::num::NonZeroU64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -29,6 +33,8 @@ use std::sync::Mutex;
 use bytes::Bytes;
 use rings_core::dht::Did;
 use rings_core::ecc::elgamal::impls::secp256k1;
+use rings_core::ecc::kem::Secp256k1MlKem768Ciphertext;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::ecc::PublicKey;
 use serde::Deserialize;
 use serde::Serialize;
@@ -70,9 +76,10 @@ pub const MAX_E2E_FRAME_PLAINTEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_E2E_FRAME_CIPHERTEXT_BYTES: usize = MAX_E2E_FRAME_PLAINTEXT_BYTES + E2E_AEAD_TAG_LEN;
 
 /// Maximum serialized [`E2ePacket`] byte length accepted before deserialization (`1 MiB` + 16-byte
-/// AEAD tag + 160-byte fixed header ceiling), preventing multi-megabyte chunked `AppMessage`
-/// payloads from transiently allocating a second buffer inside `rings_codec::deserialize` (R2-05).
-pub const MAX_E2E_PACKET_WIRE_BYTES: usize = MAX_E2E_FRAME_CIPHERTEXT_BYTES + 160;
+/// AEAD tag + `1,600`-byte header/KEM-capsule ceiling), preventing multi-megabyte chunked
+/// `AppMessage` payloads from transiently allocating a second buffer inside `rings_codec::deserialize`
+/// (R2-05).
+pub const MAX_E2E_PACKET_WIRE_BYTES: usize = MAX_E2E_FRAME_CIPHERTEXT_BYTES + 1600;
 
 /// Maximum E2E events retained in a provider's bounded E2E inbox before further events drop.
 pub const E2E_EVENT_CAPACITY: usize = 4096;
@@ -98,9 +105,13 @@ pub enum E2eError {
         /// Actual DID derived from the carried public key.
         actual: Did,
     },
-    /// Compressed secp256k1 point failed curve validation.
-    #[error("invalid E2E secp256k1 public key: {0}")]
+    /// Compressed secp256k1 point or hybrid KEM key failed validation.
+    #[error("invalid E2E public key: {0}")]
     InvalidPublicKey(String),
+    /// Handshake hybrid KEM public key commitment does not match the `32`-byte digest signed inside
+    /// the sender's [`rings_core::delegation::Delegation`].
+    #[error("E2E hybrid KEM public key does not match sender Delegation commitment")]
+    KemCommitmentMismatch,
     /// Frame ciphertext length lies outside `E2E_AEAD_TAG_LEN..=MAX_E2E_FRAME_CIPHERTEXT_BYTES`.
     #[error("E2E frame ciphertext size {actual} outside {min}..={max}")]
     CiphertextSizeOutOfBounds {
@@ -185,33 +196,69 @@ pub enum E2eError {
     Codec(String),
 }
 
-/// An invitation to start E2E encryption with the requester's active session public key.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+/// An invitation to start E2E encryption with the requester's active hybrid KEM session key.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct E2eHandshakeRequest {
-    /// Compressed secp256k1 session public key owned by `origin_delegatee`.
-    pub requester_public_key: PublicKey<33>,
+    /// Hybrid `Secp256k1MlKem768` session encapsulation key owned by `origin_delegatee`.
+    pub requester_public_key: Secp256k1MlKem768PublicKey,
 }
 
-/// An acceptance of an E2E handshake with the responder's active session public key.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+/// An acceptance of an E2E handshake with the responder's active hybrid KEM session key.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct E2eHandshakeResponse {
-    /// Compressed secp256k1 session public key owned by `origin_delegatee`.
-    pub responder_public_key: PublicKey<33>,
+    /// Hybrid `Secp256k1MlKem768` session encapsulation key owned by `origin_delegatee`.
+    pub responder_public_key: Secp256k1MlKem768PublicKey,
 }
 
-/// One ordered ECIES-authenticated stream frame.
+/// Tight sequence and KEM-capsule discriminant of an [`E2eStreamFrame`] (`|Rep| == |Spec|`).
+///
+/// Frame `0` (`Initial`) carries the `1,121`-byte `Secp256k1MlKem768Ciphertext` capsule, while
+/// every continuation frame (`sequence >= 1`) carries only its non-zero sequence number.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub enum E2eFramePosition {
+    /// Initial frame (`sequence == 0`) carrying the stream-root hybrid KEM ciphertext.
+    Initial {
+        /// Hybrid `Secp256k1MlKem768` ciphertext encapsulating the `32`-byte stream root secret.
+        kem_capsule: Secp256k1MlKem768Ciphertext,
+    },
+    /// Continuation frame (`sequence >= 1`) keyed from frame `0`'s stream root secret.
+    Continuation {
+        /// Positive monotonic frame counter (`>= 1`).
+        sequence: NonZeroU64,
+    },
+}
+
+impl E2eFramePosition {
+    /// Zero-based sequence number of this frame (`0` for `Initial`, `sequence.get()` for
+    /// `Continuation`).
+    pub const fn sequence(&self) -> u64 {
+        match self {
+            Self::Initial { .. } => 0,
+            Self::Continuation { sequence } => sequence.get(),
+        }
+    }
+
+    /// Borrow the hybrid KEM ciphertext capsule when this frame is `Initial` (`sequence == 0`).
+    pub const fn kem_capsule(&self) -> Option<&Secp256k1MlKem768Ciphertext> {
+        match self {
+            Self::Initial { kem_capsule } => Some(kem_capsule),
+            Self::Continuation { .. } => None,
+        }
+    }
+}
+
+/// One ordered post-quantum hybrid KEM-authenticated stream frame.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct E2eStreamFrame {
     /// Stream identifier shared by all frames in this body stream.
     pub stream_id: E2eStreamId,
     /// Session public key owned by the sender's `origin_delegatee` DID.
     pub sender_public_key: PublicKey<33>,
-    /// Recipient session public key this frame was encrypted to (bound in AEAD AAD).
+    /// Recipient session `secp256k1` identifier this stream was encapsulated to (bound in KEM
+    /// domain and AEAD AAD).
     pub recipient_public_key: PublicKey<33>,
-    /// Per-frame ephemeral secp256k1 public key for ECDH key agreement.
-    pub ephemeral_public_key: PublicKey<33>,
-    /// Monotonic frame counter checked by the decryptor and bound in AEAD AAD.
-    pub sequence: u64,
+    /// Tight frame position (`Initial` with KEM capsule at `0`, or `Continuation` at `>= 1`).
+    pub position: E2eFramePosition,
     /// End-of-stream marker authenticated by AEAD AAD and the transaction signature.
     pub is_final: bool,
     /// ChaCha20-Poly1305 ciphertext and 16-byte authentication tag.
@@ -219,8 +266,8 @@ pub struct E2eStreamFrame {
 }
 
 impl E2eHandshakeRequest {
-    /// Build a handshake request for a sender session public key.
-    pub fn new(requester_public_key: PublicKey<33>) -> Self {
+    /// Build a handshake request for a sender hybrid KEM session public key.
+    pub fn new(requester_public_key: Secp256k1MlKem768PublicKey) -> Self {
         Self {
             requester_public_key,
         }
@@ -228,14 +275,28 @@ impl E2eHandshakeRequest {
 
     /// Verify that the requester public key hashes to `requester_delegatee` and lies on secp256k1.
     pub fn verify_requester(&self, requester_delegatee: Did) -> Result<()> {
-        ensure_valid_public_key(self.requester_public_key)?;
-        ensure_public_key_matches_did(self.requester_public_key, requester_delegatee)
+        ensure_valid_public_key(self.requester_public_key.secp256k1())?;
+        ensure_public_key_matches_did(self.requester_public_key.secp256k1(), requester_delegatee)
+    }
+
+    /// Verify that `requester_public_key` matches both `requester_delegatee` (`secp256k1` DID) and
+    /// the `32`-byte `expected_kem_digest` signed inside the sender's `Delegation`.
+    pub fn verify_requester_with_kem_digest(
+        &self,
+        requester_delegatee: Did,
+        expected_kem_digest: [u8; 32],
+    ) -> Result<()> {
+        self.verify_requester(requester_delegatee)?;
+        if self.requester_public_key.commitment_digest() != expected_kem_digest {
+            return Err(E2eError::KemCommitmentMismatch);
+        }
+        Ok(())
     }
 }
 
 impl E2eHandshakeResponse {
-    /// Build a handshake response for a responder session public key.
-    pub fn new(responder_public_key: PublicKey<33>) -> Self {
+    /// Build a handshake response for a responder hybrid KEM session public key.
+    pub fn new(responder_public_key: Secp256k1MlKem768PublicKey) -> Self {
         Self {
             responder_public_key,
         }
@@ -243,12 +304,36 @@ impl E2eHandshakeResponse {
 
     /// Verify that the responder public key hashes to `responder_delegatee` and lies on secp256k1.
     pub fn verify_responder(&self, responder_delegatee: Did) -> Result<()> {
-        ensure_valid_public_key(self.responder_public_key)?;
-        ensure_public_key_matches_did(self.responder_public_key, responder_delegatee)
+        ensure_valid_public_key(self.responder_public_key.secp256k1())?;
+        ensure_public_key_matches_did(self.responder_public_key.secp256k1(), responder_delegatee)
+    }
+
+    /// Verify that `responder_public_key` matches both `responder_delegatee` (`secp256k1` DID) and
+    /// the `32`-byte `expected_kem_digest` signed inside the responder's `Delegation`.
+    pub fn verify_responder_with_kem_digest(
+        &self,
+        responder_delegatee: Did,
+        expected_kem_digest: [u8; 32],
+    ) -> Result<()> {
+        self.verify_responder(responder_delegatee)?;
+        if self.responder_public_key.commitment_digest() != expected_kem_digest {
+            return Err(E2eError::KemCommitmentMismatch);
+        }
+        Ok(())
     }
 }
 
 impl E2eStreamFrame {
+    /// Zero-based sequence number of this frame (`0` for `Initial`, `>= 1` for `Continuation`).
+    pub const fn sequence(&self) -> u64 {
+        self.position.sequence()
+    }
+
+    /// Borrow the hybrid KEM capsule when this frame is `Initial` (`sequence == 0`).
+    pub const fn kem_capsule(&self) -> Option<&Secp256k1MlKem768Ciphertext> {
+        self.position.kem_capsule()
+    }
+
     /// Verify that `ciphertext.len()` lies within `E2E_AEAD_TAG_LEN..=MAX_E2E_FRAME_CIPHERTEXT_BYTES`.
     pub fn verify_ciphertext_bounds(&self) -> Result<()> {
         let actual = self.ciphertext.len();
@@ -262,14 +347,17 @@ impl E2eStreamFrame {
         Ok(())
     }
 
-    /// Verify that `sender_public_key` hashes to `sender_delegatee`, all public keys on the frame
-    /// are valid non-identity secp256k1 curve points, and `ciphertext` satisfies frame bounds.
+    /// Verify that `sender_public_key` hashes to `sender_delegatee`, all carried curve points are
+    /// valid non-identity secp256k1 points, and `ciphertext` satisfies frame bounds.
     pub fn verify_sender(&self, sender_delegatee: Did) -> Result<()> {
         self.verify_ciphertext_bounds()?;
         ensure_valid_public_key(self.sender_public_key)?;
         ensure_public_key_matches_did(self.sender_public_key, sender_delegatee)?;
         ensure_valid_public_key(self.recipient_public_key)?;
-        ensure_valid_public_key(self.ephemeral_public_key)
+        if let Some(kem_capsule) = self.position.kem_capsule() {
+            ensure_valid_public_key(kem_capsule.secp256k1_ephemeral())?;
+        }
+        Ok(())
     }
 
     /// Logical ciphertext block count (`>= 1` for every valid AEAD frame, including an empty
@@ -332,6 +420,25 @@ impl E2ePacket {
             Self::StreamFrame(frame) => frame.verify_sender(origin_delegatee),
         }
     }
+
+    /// Verify that the public key carried by this packet matches both `origin_delegatee` and, for
+    /// handshake packets, the `32`-byte `origin_kem_digest` signed inside the sender's
+    /// [`rings_core::delegation::Delegation`].
+    pub fn verify_origin_session(
+        &self,
+        origin_delegatee: Did,
+        origin_kem_digest: [u8; 32],
+    ) -> Result<()> {
+        match self {
+            Self::HandshakeRequest(req) => {
+                req.verify_requester_with_kem_digest(origin_delegatee, origin_kem_digest)
+            }
+            Self::HandshakeResponse(resp) => {
+                resp.verify_responder_with_kem_digest(origin_delegatee, origin_kem_digest)
+            }
+            Self::StreamFrame(frame) => frame.verify_sender(origin_delegatee),
+        }
+    }
 }
 
 /// One inbound E2E handshake or decrypted stream-frame event retained by
@@ -342,12 +449,14 @@ pub struct E2eEvent {
     pub kind: String,
     /// Verified sender account DID.
     pub from: String,
-    /// Sender / responder compressed secp256k1 session public key when present.
+    /// Base58Check-encoded `Secp256k1MlKem768PublicKey` on handshake events, or compressed
+    /// `secp256k1` sender public key on `"streamFrame"` events.
     pub public_key: Option<String>,
-    /// Recipient compressed secp256k1 session public key for `"streamFrame"` events.
+    /// Recipient Base58Check-encoded `Secp256k1MlKem768PublicKey` for `"streamFrame"` events.
     pub recipient_public_key: Option<String>,
-    /// Per-frame ECIES ephemeral secp256k1 public key for `"streamFrame"` events.
-    pub ephemeral_public_key: Option<String>,
+    /// Base58Check-encoded `Secp256k1MlKem768Ciphertext` on initial (`sequence == 0`)
+    /// `"streamFrame"` events (`None` on continuation frames and handshakes).
+    pub kem_capsule: Option<String>,
     /// Stream UUID for `"streamFrame"` events.
     pub stream_id: Option<String>,
     /// Stream sequence number for `"streamFrame"` events.
@@ -370,7 +479,7 @@ impl E2eEvent {
             .saturating_add(self.from.len())
             .saturating_add(self.public_key.as_ref().map_or(0, String::len))
             .saturating_add(self.recipient_public_key.as_ref().map_or(0, String::len))
-            .saturating_add(self.ephemeral_public_key.as_ref().map_or(0, String::len))
+            .saturating_add(self.kem_capsule.as_ref().map_or(0, String::len))
             .saturating_add(self.stream_id.as_ref().map_or(0, String::len))
             .saturating_add(self.ciphertext.as_ref().map_or(0, String::len))
             .saturating_add(self.plaintext.as_ref().map_or(0, String::len))
@@ -485,7 +594,7 @@ impl Protocol for E2eProtocol {
     fn decode(&self, wire: Wire<'_>) -> std::result::Result<Self::Event, Reject> {
         let packet = E2ePacket::decode(wire.payload).map_err(|err| Reject(err.to_string()))?;
         packet
-            .verify_origin_delegatee(wire.origin_delegatee)
+            .verify_origin_session(wire.origin_delegatee, wire.origin_kem_digest)
             .map_err(|err| Reject(err.to_string()))?;
         Ok(VerifiedE2ePacket {
             from: wire.from,
@@ -512,12 +621,17 @@ impl Protocol for E2eProtocol {
 pub(crate) struct E2eInterpret {
     /// Bounded inbox shared with [`Node::take_e2e_events`](crate::node::Node::take_e2e_events).
     inbox: Arc<E2eInbox>,
+    /// Bounded per-stream root-secret cache and out-of-order continuation buffer.
+    streams: Mutex<inbox_streams::E2eInboxStreams>,
 }
 
 impl E2eInterpret {
     /// Bind an E2E interpreter to `inbox`.
     pub(crate) fn new(inbox: Arc<E2eInbox>) -> Self {
-        Self { inbox }
+        Self {
+            inbox,
+            streams: Mutex::new(inbox_streams::E2eInboxStreams::default()),
+        }
     }
 }
 
@@ -534,20 +648,23 @@ impl Interpret for E2eInterpret {
         match effect {
             E2eEffect::ReplyHandshake { to } => {
                 let delegatee = scope.active_delegatee_key()?;
-                let responder_public_key = delegatee.delegatee_public_key();
+                let responder_public_key = delegatee.kem_public_key()?;
                 let payload =
                     E2ePacket::HandshakeResponse(E2eHandshakeResponse::new(responder_public_key))
                         .encode()?;
                 scope.try_send_with_delegatee_best_effort(to, payload, &delegatee)?;
             }
             E2eEffect::RecordEvent { from, packet } => {
-                let event = if matches!(packet, E2ePacket::StreamFrame(_)) {
-                    let keys = scope.decryption_keys_at(scope.now_ms());
-                    e2e_event_from_packet(from, &packet, &keys)?
+                let keys = if matches!(packet, E2ePacket::StreamFrame(_)) {
+                    scope.decryption_keys_at(scope.now_ms())
                 } else {
-                    e2e_event_from_packet(from, &packet, &[])?
+                    Vec::new()
                 };
-                if let Some(event) = event {
+                let events = {
+                    let mut streams = self.streams.lock().map_err(|_| Error::Lock)?;
+                    streams.process_packet(from, &packet, &keys)?
+                };
+                for event in events {
                     self.inbox.push(event)?;
                 }
             }
@@ -556,74 +673,8 @@ impl Interpret for E2eInterpret {
     }
 }
 
-/// Converts a verified `(from, packet)` pair into its JSON-safe [`E2eEvent`], opening
-/// [`E2ePacket::StreamFrame`] payloads against `decryption_keys` and dropping frames that fail
-/// recipient-key matching or ChaCha20-Poly1305 authentication.
-fn e2e_event_from_packet(
-    from: Did,
-    packet: &E2ePacket,
-    decryption_keys: &[rings_core::delegation::DelegateeKey],
-) -> crate::error::Result<Option<E2eEvent>> {
-    let from_str = from.to_string();
-    Ok(match packet {
-        E2ePacket::HandshakeRequest(request) => Some(E2eEvent {
-            kind: "handshakeRequest".to_owned(),
-            from: from_str,
-            public_key: Some(public_key_json_string(request.requester_public_key)?),
-            recipient_public_key: None,
-            ephemeral_public_key: None,
-            stream_id: None,
-            sequence: None,
-            is_final: None,
-            ciphertext_blocks: None,
-            ciphertext: None,
-            plaintext: None,
-        }),
-        E2ePacket::HandshakeResponse(response) => Some(E2eEvent {
-            kind: "handshakeResponse".to_owned(),
-            from: from_str,
-            public_key: Some(public_key_json_string(response.responder_public_key)?),
-            recipient_public_key: None,
-            ephemeral_public_key: None,
-            stream_id: None,
-            sequence: None,
-            is_final: None,
-            ciphertext_blocks: None,
-            ciphertext: None,
-            plaintext: None,
-        }),
-        E2ePacket::StreamFrame(frame) => {
-            match stream::decrypt_ecies_frame_with_delegatee_keys(frame, decryption_keys) {
-                Ok(plaintext_bytes) => Some(E2eEvent {
-                    kind: "streamFrame".to_owned(),
-                    from: from_str,
-                    public_key: Some(public_key_json_string(frame.sender_public_key)?),
-                    recipient_public_key: Some(public_key_json_string(frame.recipient_public_key)?),
-                    ephemeral_public_key: Some(public_key_json_string(frame.ephemeral_public_key)?),
-                    stream_id: Some(frame.stream_id.to_string()),
-                    sequence: Some(frame.sequence),
-                    is_final: Some(frame.is_final),
-                    ciphertext_blocks: Some(frame.ciphertext_blocks()),
-                    ciphertext: Some(base64::encode(&frame.ciphertext)),
-                    plaintext: Some(base64::encode(&plaintext_bytes)),
-                }),
-                Err(err) => {
-                    tracing::debug!(
-                        sender = %from,
-                        stream_id = %frame.stream_id,
-                        sequence = frame.sequence,
-                        error = %err,
-                        "dropping undecryptable inbound E2E stream frame before inbox admission"
-                    );
-                    None
-                }
-            }
-        }
-    })
-}
-
 /// Encodes a 33-byte compressed public key as its canonical JSON string representation.
-fn public_key_json_string(public_key: PublicKey<33>) -> crate::error::Result<String> {
+pub(super) fn public_key_json_string(public_key: PublicKey<33>) -> crate::error::Result<String> {
     let value = serde_json::to_value(public_key)?;
     value.as_str().map(str::to_owned).ok_or(Error::InvalidData)
 }

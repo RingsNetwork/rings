@@ -113,7 +113,11 @@ pub(super) fn refresh_delivery_cache(
     let queued = dummy_controlled::inspect_after(runtime.last_inspected_delivery);
     let mut added = Vec::with_capacity(queued.len());
     for queued in queued {
-        let delivery = inspect_delivery(queued, &runtime.outbound_submission_ms)?;
+        let delivery = inspect_delivery(
+            queued,
+            &runtime.outbound_submission_ms,
+            &mut runtime.link_aead_keys,
+        )?;
         let sequence = delivery.sequence;
         runtime.last_inspected_delivery = Some(sequence);
         runtime.delivery_order.insert(sequence);
@@ -218,6 +222,7 @@ fn digest_queued_kind(kind: &QueuedDeliveryKind) -> [u8; 32] {
 fn inspect_delivery(
     queued: rings_transport::connections::dummy_controlled::QueuedDelivery,
     outbound_submission_ms: &BTreeMap<uuid::Uuid, u64>,
+    link_aead_keys: &mut BTreeMap<[u8; 16], [u8; 32]>,
 ) -> Result<ScheduledDelivery, SimulationRuntimeError> {
     let content_digest = digest_queued_kind(queued.kind());
     let (class, origin, bytes, transaction_id, lane) = match queued.kind() {
@@ -238,7 +243,8 @@ fn inspect_delivery(
             None,
         ),
         QueuedDeliveryKind::Message(bytes, lane) => {
-            let (class, transaction_id) = inspect_message(queued.sequence(), bytes)?;
+            let (class, transaction_id) =
+                inspect_message_with_keys(queued.sequence(), bytes, link_aead_keys)?;
             (
                 class,
                 DeliveryOrigin::RemoteWire,
@@ -264,6 +270,33 @@ fn inspect_delivery(
         lane,
         content_digest,
     })
+}
+
+/// Classify one queued frame as the production link would, opening [`FrameKind::Encrypted`] frames
+/// via the simulation's recorded directional link AEAD keys when present.
+fn inspect_message_with_keys(
+    sequence: u64,
+    bytes: &[u8],
+    link_aead_keys: &mut BTreeMap<[u8; 16], [u8; 32]>,
+) -> Result<(ScheduledDeliveryClass, Option<uuid::Uuid>), SimulationRuntimeError> {
+    if let Some(poly_tag) =
+        crate::swarm::link_crypto::encrypted_frame_poly_tag_for_simulation(bytes)
+    {
+        let key = link_aead_keys.remove(&poly_tag).ok_or_else(|| {
+            SimulationRuntimeError::UndecodableQueuedMessage {
+                sequence,
+                reason: "missing simulation link AEAD key for encrypted frame".to_owned(),
+            }
+        })?;
+        let plain =
+            crate::swarm::link_crypto::open_encrypted_frame_stateless_for_simulation(bytes, &key)
+                .map_err(|error| SimulationRuntimeError::UndecodableQueuedMessage {
+                sequence,
+                reason: error.to_string(),
+            })?;
+        return inspect_message(sequence, &plain);
+    }
+    inspect_message(sequence, bytes)
 }
 
 /// Classify one queued frame as the production link would, without resolving its delegation slots:

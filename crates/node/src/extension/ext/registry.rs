@@ -116,12 +116,13 @@ type HandlerMap = RwLock<HashMap<String, Arc<DynHandler>>>;
 #[cfg_attr(rings_native, async_trait::async_trait)]
 pub(crate) trait Handler {
     /// Decode → step (pure, committed) → run the protocol's effects and synchronous
-    /// feedback. `handle : (from, origin_delegatee, payload) → IO ()`.
+    /// feedback. `handle : (from, origin_delegatee, origin_kem_digest, payload) → IO ()`.
     async fn handle(
         &self,
         core: &Core,
         from: Did,
         origin_delegatee: Did,
+        origin_kem_digest: [u8; 32],
         payload: Bytes,
     ) -> Result<()>;
 
@@ -309,6 +310,14 @@ impl Core {
             .unwrap_or(self.did)
     }
 
+    /// This node's active session `ML-KEM-768` commitment digest, or `[0u8; 32]` if closed.
+    pub(crate) fn delegatee_kem_digest(&self) -> [u8; 32] {
+        self.session_keys
+            .upgrade()
+            .map(|keys| keys.current().delegation().delegatee_kem_digest())
+            .unwrap_or([0u8; 32])
+    }
+
     /// Put a message on the overlay to `to` under `namespace`.
     pub async fn send(&self, to: Did, namespace: &str, payload: Bytes) -> Result<()> {
         let proto = ProtocolId::from_namespace(namespace)
@@ -380,8 +389,14 @@ impl Core {
     /// injected command, or an engine task feeding a lifecycle event back to its protocol (the
     /// native relay engine, and the onion data plane's reconcile at install).
     pub async fn inject(&self, namespace: &str, payload: Bytes) -> Result<()> {
-        self.dispatch(self.did(), self.delegatee_did(), namespace, payload)
-            .await
+        self.dispatch(
+            self.did(),
+            self.delegatee_did(),
+            self.delegatee_kem_digest(),
+            namespace,
+            payload,
+        )
+        .await
     }
 
     /// Route one namespaced payload to its protocol. An unknown namespace is logged and dropped
@@ -396,11 +411,16 @@ impl Core {
         &self,
         from: Did,
         origin_delegatee: Did,
+        origin_kem_digest: [u8; 32],
         namespace: &str,
         payload: Bytes,
     ) -> Result<()> {
         match self.route(namespace) {
-            Some(route) => route.dispatch(from, origin_delegatee, payload).await,
+            Some(route) => {
+                route
+                    .dispatch(from, origin_delegatee, origin_kem_digest, payload)
+                    .await
+            }
             None => {
                 tracing::warn!(namespace = %namespace, "no protocol registered, dropping");
                 Ok(())
@@ -460,10 +480,17 @@ impl Route {
         &self,
         from: Did,
         origin_delegatee: Did,
+        origin_kem_digest: [u8; 32],
         payload: Bytes,
     ) -> Result<()> {
         self.handler
-            .handle(&self.core, from, origin_delegatee, payload)
+            .handle(
+                &self.core,
+                from,
+                origin_delegatee,
+                origin_kem_digest,
+                payload,
+            )
             .await
     }
 
@@ -533,6 +560,7 @@ where
         core: &Core,
         from: Did,
         origin_delegatee: Did,
+        origin_kem_digest: [u8; 32],
         payload: Bytes,
     ) -> Result<()> {
         self.ensure_not_reentrant()?;
@@ -541,6 +569,7 @@ where
         let event = match self.protocol.decode(Wire {
             from,
             origin_delegatee,
+            origin_kem_digest,
             me: core.did(),
             payload: payload.as_ref(),
         }) {
@@ -661,6 +690,7 @@ where
                         match self.protocol.decode(Wire {
                             from: core.did(),
                             origin_delegatee: core.delegatee_did(),
+                            origin_kem_digest: core.delegatee_kem_digest(),
                             me: core.did(),
                             payload: payload.as_ref(),
                         }) {

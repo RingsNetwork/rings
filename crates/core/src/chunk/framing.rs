@@ -10,6 +10,7 @@ use crate::consts::MAX_CHUNK_ENVELOPE_OVERHEAD;
 use crate::consts::MIN_CHUNK_DATA;
 use crate::error::Error;
 use crate::error::Result;
+use crate::swarm::link_crypto::LINK_AEAD_OVERHEAD;
 use crate::utils::get_epoch_ms;
 
 /// One chunk of a chunked message, as it travels on the wire as [`FrameKind::Fragment`].
@@ -152,9 +153,16 @@ pub struct WireReserves {
 }
 
 impl WireReserves {
-    /// The reserves used in production, derived from the transport/message ceilings (`0` outer
-    /// transport overhead on canonical `LinkFrame` payloads).
+    /// The reserves used in production on keyed (`FrameKind::Encrypted`) links, accounting for the
+    /// `26`-byte `LINK_AEAD_OVERHEAD` added around every sealed link frame.
     pub const PRODUCTION: Self = Self {
+        whole: LINK_AEAD_OVERHEAD,
+        chunk: MAX_CHUNK_ENVELOPE_OVERHEAD + LINK_AEAD_OVERHEAD,
+        min_chunk_data: MIN_CHUNK_DATA,
+    };
+
+    /// Reserves for unkeyed 0/1-step or synthetic unit-test links (`0` outer transport overhead).
+    pub const UNKEYED: Self = Self {
         whole: 0,
         chunk: MAX_CHUNK_ENVELOPE_OVERHEAD,
         min_chunk_data: MIN_CHUNK_DATA,

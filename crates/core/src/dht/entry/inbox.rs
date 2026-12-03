@@ -134,10 +134,11 @@ impl HeldMessage {
 
     /// Hold `payload` under `holder`'s authority at the instant `held_at_ms`.
     pub(crate) fn hold(
-        payload: MessagePayload,
+        mut payload: MessagePayload,
         holder: MessageSigner<impl Borrow<DelegateeKey>>,
         held_at_ms: u128,
     ) -> Result<Self> {
+        payload.strip_link_mac_for_storage();
         let data = rings_codec::serialize(&payload).map_err(Error::CodecSerialize)?;
         Ok(Self {
             holder: holder.sign_at(HELD_MESSAGE_DOMAIN_TAG, &data, held_at_ms)?,

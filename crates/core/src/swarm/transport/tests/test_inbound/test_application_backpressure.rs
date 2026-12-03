@@ -53,6 +53,7 @@ fn fill_inbox(transport: &SwarmTransport) {
         tx_id: FILLER_TX,
         from: transport.dht.did,
         origin_delegatee: transport.dht.did,
+        origin_kem_digest: [0u8; 32],
         data: ApplicationData::App(AppMessage::raw(bytes::Bytes::from(vec![
             0;
             APPLICATION_INBOX_WEIGHT
