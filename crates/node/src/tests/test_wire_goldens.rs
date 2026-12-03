@@ -131,7 +131,7 @@ use crate::online::ONLINE_NODES_TOPIC;
 /// Both parts are one literal so a diff shows the version and the hash moving together.
 const PINNED: (u16, &str) = (
     8,
-    "a8d032571e7f9916e8fb840082ba53193dec409dd915c19225c4059cbfad6f55",
+    "1af0adf1aebd7118e9ba21aeb1bf57e9631df02750449e1b9c7592dc3dc65a32",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;

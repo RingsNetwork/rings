@@ -50,10 +50,13 @@ pub use config::DEFAULT_PORT_RANGE_MAX_RETRIES;
 pub use config::DEFAULT_TURN_PORT;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use config::DEFAULT_TURN_REALM;
+pub use credentials::decode_turn_kem_pubkey;
 pub use credentials::derive_turn_credential_secret;
 pub use credentials::encode_turn_credential_secret;
+pub use credentials::encode_turn_kem_pubkey;
 pub use credentials::extract_turn_server_kem_pubkey;
 pub use credentials::format_turn_server_url;
+pub use credentials::generate_kem_secret_key;
 pub use credentials::has_legacy_turn_pubkey_query_param;
 pub use credentials::has_turn_kem_query_param;
 pub use credentials::pack_turn_ticket_auth;
@@ -944,7 +947,7 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), bound_port)
         );
         let base_url = server.ice_server_base_url()?;
-        let kem_str = server.server_kem_pubkey().to_base58_check().unwrap();
+        let kem_str = encode_turn_kem_pubkey(server.server_kem_pubkey()).unwrap();
         assert_eq!(
             base_url,
             format!("turn://203.0.113.10:{bound_port}?kem={kem_str}")

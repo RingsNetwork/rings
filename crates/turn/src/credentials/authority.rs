@@ -543,7 +543,7 @@ impl TurnTicketAuthority {
 
     /// Construct a [`TurnTicketAuthority`] from `rng`.
     pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
-        let server_kem_key = Secp256k1MlKem768SecretKey::random_with_rng(rng);
+        let server_kem_key = generate_kem_secret_key(rng);
         let keyring = TurnTicketKeyring::random_with_rng(rng);
         Self::from_parts_infallible(server_kem_key, keyring)
     }
@@ -553,7 +553,7 @@ impl TurnTicketAuthority {
         server_kem_key: Secp256k1MlKem768SecretKey,
         keyring: TurnTicketKeyring,
     ) -> Result<Self> {
-        let server_kem_pubkey = server_kem_key.public_key()?;
+        let server_kem_pubkey = server_kem_key.public_key_ref().clone();
         Ok(Self {
             server_kem_key,
             server_kem_pubkey,
@@ -562,20 +562,13 @@ impl TurnTicketAuthority {
         })
     }
 
-    /// Construct from validated key parts (`Secp256k1MlKem768SecretKey::public_key` only serializes
-    /// validated curve & lattice keys).
+    /// Construct from validated key parts (`Secp256k1MlKem768SecretKey` caches its validated
+    /// public key at construction).
     fn from_parts_infallible(
         server_kem_key: Secp256k1MlKem768SecretKey,
         keyring: TurnTicketKeyring,
     ) -> Self {
-        let secp_pk = server_kem_key.secp256k1().pubkey();
-        let server_kem_pubkey = server_kem_key.public_key().unwrap_or_else(|_| {
-            // Unreachable for valid `Secp256k1MlKem768SecretKey`, fallback regenerates deterministically.
-            let fresh = Secp256k1MlKem768SecretKey::from_parts(SecretKey::random(), [0u8; 64]);
-            fresh
-                .public_key()
-                .unwrap_or_else(|_| unreachable_fallback_kem_pk(secp_pk))
-        });
+        let server_kem_pubkey = server_kem_key.public_key_ref().clone();
         Self {
             server_kem_key,
             server_kem_pubkey,
@@ -812,24 +805,11 @@ impl TurnTicketMinter for TurnTicketAuthority {
     }
 }
 
-/// Zero-coefficient valid FIPS 203 `ML-KEM-768` public key fallback so [`TurnTicketAuthority::random`]
-/// never introduces a panicking `.expect()` path.
-fn unreachable_fallback_kem_pk(
-    secp_pk: rings_core::ecc::PublicKey<33>,
-) -> Secp256k1MlKem768PublicKey {
-    let ml_kem = rings_core::ecc::BoxedPublicKey::from_boxed(Box::new([0u8; 1184]));
-    match Secp256k1MlKem768PublicKey::new(secp_pk, ml_kem) {
-        Ok(pk) => pk,
-        Err(_) => {
-            let sk = Secp256k1MlKem768SecretKey::from_parts(SecretKey::random(), [1u8; 64]);
-            match sk.public_key() {
-                Ok(pk) => pk,
-                Err(_) => loop {
-                    if let Ok(pk) = Secp256k1MlKem768SecretKey::random().public_key() {
-                        break pk;
-                    }
-                },
-            }
+/// Generate a fresh [`Secp256k1MlKem768SecretKey`] from `rng` without panicking.
+pub fn generate_kem_secret_key(rng: &mut impl RngCore) -> Secp256k1MlKem768SecretKey {
+    loop {
+        if let Ok(sk) = Secp256k1MlKem768SecretKey::random_with_rng(rng) {
+            return sk;
         }
     }
 }

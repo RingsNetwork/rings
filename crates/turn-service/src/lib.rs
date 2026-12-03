@@ -1896,7 +1896,7 @@ impl TurnServiceConfig {
                     Error::InvalidConfig(format!("invalid turn_service.server_kem_key seed: {e}"))
                 })?
             }
-            None => Secp256k1MlKem768SecretKey::random(),
+            None => Secp256k1MlKem768SecretKey::random().map_err(Error::CoreError)?,
         };
         let ticket_keyring = match self.ticket_key.as_deref() {
             Some(raw) => rings_turn::TurnTicketKeyring::from_hex_key(0, raw).map_err(|e| {
@@ -2296,7 +2296,10 @@ mod tests {
 
     #[test]
     fn validate_turn_service_endpoint_rejects_loopback_private_link_local_ula_and_unspecified() {
-        let pk = Secp256k1MlKem768SecretKey::random().public_key().unwrap();
+        let pk = Secp256k1MlKem768SecretKey::random()
+            .unwrap()
+            .public_key()
+            .unwrap();
         for rejected in [
             "turn://127.0.0.1:3478",
             "turn://127.1:3478",
@@ -2475,7 +2478,10 @@ mod tests {
         let evil_account = SecretKey::random();
         let evil_delegatee = DelegateeKey::new_with_seckey_at(&evil_account, 600_000, t0).unwrap();
         let epoch_a = OnionProcessEpoch::new([0x42; 16]);
-        let evil_kem_pk = Secp256k1MlKem768SecretKey::random().public_key().unwrap();
+        let evil_kem_pk = Secp256k1MlKem768SecretKey::random()
+            .unwrap()
+            .public_key()
+            .unwrap();
         let older_valid = TurnServiceDescriptor::new_signed(
             TurnServiceDescriptorBody {
                 did: evil_delegatee.delegator_did(),
@@ -2676,7 +2682,10 @@ mod tests {
 
         // When processes advertise distinct KEM keys, `prepare_turn_ticket_onion_invoke` pins
         // `eligible_stages` to descriptors matching the encapsulated `server_kem_pubkey`.
-        let distinct_kem_pk = Secp256k1MlKem768SecretKey::random().public_key().unwrap();
+        let distinct_kem_pk = Secp256k1MlKem768SecretKey::random()
+            .unwrap()
+            .public_key()
+            .unwrap();
         let desc2_distinct = TurnServiceDescriptor::new_signed(
             TurnServiceDescriptorBody {
                 server_kem_pubkey: distinct_kem_pk,

@@ -224,7 +224,9 @@ impl Default for TurnServerConfig {
             listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_TURN_PORT),
             advertised_ip: None,
             realm: DEFAULT_TURN_REALM.to_string(),
-            server_kem_key: Secp256k1MlKem768SecretKey::random(),
+            server_kem_key: crate::credentials::generate_kem_secret_key(
+                &mut rings_core::utils::SystemEntropy,
+            ),
             ticket_keyring: TurnTicketKeyring::random(),
             relay: RelayAddressConfig::default(),
             peer_policy: RelayPeerPolicy::PublicOnly,
@@ -250,7 +252,9 @@ impl TurnServerConfig {
             listen_addr: SocketAddr::new(localhost, 0),
             advertised_ip: None,
             realm: DEFAULT_TURN_REALM.to_string(),
-            server_kem_key: Secp256k1MlKem768SecretKey::random(),
+            server_kem_key: crate::credentials::generate_kem_secret_key(
+                &mut rings_core::utils::SystemEntropy,
+            ),
             ticket_keyring: TurnTicketKeyring::random(),
             relay: RelayAddressConfig::Static {
                 relay_ip: localhost,

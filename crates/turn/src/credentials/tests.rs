@@ -242,7 +242,7 @@ fn anonymous_and_delegatee_reservations_reject_expired_delegations_and_forged_pr
 
 #[test]
 fn turn_kem_url_formatting_and_minter_ice_servers_round_trip() {
-    let server_kem_sk = Secp256k1MlKem768SecretKey::random();
+    let server_kem_sk = Secp256k1MlKem768SecretKey::random().unwrap();
     let keyring = TurnTicketKeyring::random();
     let authority = TurnTicketAuthority::new(server_kem_sk, keyring).unwrap();
     let server_kem_pk = authority.server_kem_pubkey();

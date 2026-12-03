@@ -716,7 +716,8 @@ mod tests {
         let now_ms = 1_700_000_000_000_u128;
         let delegatee_key =
             DelegateeKey::new_with_seckey_at(&account_key, 3_600_000, now_ms).expect("delegatee");
-        let server_kem_key = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random();
+        let server_kem_key =
+            rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random().expect("random kem key");
         let server_kem_pubkey = server_kem_key.public_key().expect("server kem pubkey");
         let body = TurnServiceDescriptorBody {
             did: account_key.address().into(),

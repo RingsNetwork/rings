@@ -146,7 +146,8 @@ impl Cli {
                 Secp256k1MlKem768SecretKey::from_seed_slice(&seed_bytes)
                     .map_err(|e| format!("invalid --server-kem-key 96-byte seed: {e}"))?
             }
-            None => Secp256k1MlKem768SecretKey::random(),
+            None => Secp256k1MlKem768SecretKey::random()
+                .map_err(|e| format!("failed to generate random server KEM key: {e}"))?,
         };
 
         let ticket_keyring = match self.ticket_key {
@@ -250,10 +251,8 @@ async fn main() {
     let ice_url = server
         .ice_server_base_url()
         .unwrap_or_else(|_| format!("turn://{}", server.advertised_addr()));
-    let server_kem_pubkey = server
-        .server_kem_pubkey()
-        .to_base58_check()
-        .unwrap_or_default();
+    let server_kem_pubkey =
+        rings_turn::encode_turn_kem_pubkey(server.server_kem_pubkey()).unwrap_or_default();
     tracing::info!(
         listen_addr = %server.local_addr(),
         advertised_addr = %server.advertised_addr(),

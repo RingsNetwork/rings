@@ -21,6 +21,7 @@ mod url;
 #[cfg(test)]
 mod tests;
 
+pub use authority::generate_kem_secret_key;
 pub use authority::pack_turn_ticket_auth;
 pub use authority::IssuedTurnTicket;
 pub use authority::PendingTurnKemClient;
@@ -45,6 +46,8 @@ use rings_core::utils::SystemEntropy;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Sha256;
+pub use url::decode_turn_kem_pubkey;
+pub use url::encode_turn_kem_pubkey;
 pub use url::extract_turn_server_kem_pubkey;
 pub use url::format_turn_server_url;
 pub use url::has_legacy_turn_pubkey_query_param;

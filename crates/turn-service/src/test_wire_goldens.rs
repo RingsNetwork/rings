@@ -164,7 +164,7 @@ impl RngCore for GoldenRng {
 #[test]
 fn turn_service_wire_goldens_match_pinned_version() {
     let alice = GoldenActor::new(ALICE_ACCOUNT_SEED, ALICE_DELEGATEE_SEED);
-    let server_kem_key = Secp256k1MlKem768SecretKey::from_seed([BOB_SERVER_SEED; 96]).unwrap();
+    let server_kem_key = Secp256k1MlKem768SecretKey::from_seed(&[BOB_SERVER_SEED; 96]).unwrap();
     let server_kem_pubkey = server_kem_key.public_key().unwrap();
     let server_kem_fingerprint = keccak256(&server_kem_pubkey.to_bytes());
     let ephemeral_pk = alice.delegatee_key.delegatee_public_key();

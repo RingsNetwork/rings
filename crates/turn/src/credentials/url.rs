@@ -1,9 +1,33 @@
 //! `turn://` / `turns://` URL parsing and `?kem=<Secp256k1MlKem768PublicKey>` formatting (#1403).
 
 use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
+use rings_core::error::Error;
 use rings_core::error::Result;
 
 use super::TurnCredentials;
+
+/// Encode a [`Secp256k1MlKem768PublicKey`] (`1,217` bytes) as a Base58Check string for `turn://`
+/// `?kem=` URL parameters and CLI output.
+pub fn encode_turn_kem_pubkey(server_kem_pubkey: &Secp256k1MlKem768PublicKey) -> Result<String> {
+    base58_monero::encode_check(&server_kem_pubkey.to_bytes()).map_err(|_| Error::Encode)
+}
+
+/// Decode a [`Secp256k1MlKem768PublicKey`] from Base58Check or hex (`0x`-prefixed or bare).
+pub fn decode_turn_kem_pubkey(raw: &str) -> Result<Secp256k1MlKem768PublicKey> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::PublicKeyBadFormat);
+    }
+    if let Ok(bytes) = base58_monero::decode_check(trimmed) {
+        return Secp256k1MlKem768PublicKey::from_bytes(&bytes);
+    }
+    let hex_body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = hex::decode(hex_body).map_err(|_| Error::PublicKeyBadFormat)?;
+    Secp256k1MlKem768PublicKey::from_bytes(&bytes)
+}
 
 /// Attach `?kem=<base58check(server_kem_pubkey)>` (or `&kem=...`) to a `turn://`, `turns://`,
 /// `turn:`, or `turns:` URL.
@@ -11,7 +35,7 @@ pub fn format_turn_server_url(
     raw_url: &str,
     server_kem_pubkey: &Secp256k1MlKem768PublicKey,
 ) -> Result<String> {
-    let kem_b58 = server_kem_pubkey.to_base58_check()?;
+    let kem_b58 = encode_turn_kem_pubkey(server_kem_pubkey)?;
     let trimmed = raw_url.trim();
     if trimmed.contains('?') {
         Ok(format!("{trimmed}&kem={kem_b58}"))
@@ -90,7 +114,7 @@ pub fn extract_turn_server_kem_pubkey(raw_url: &str) -> Option<Secp256k1MlKem768
             };
             if key.eq_ignore_ascii_case("kem") {
                 let raw_val = value_opt.filter(|v| !v.is_empty())?;
-                let pk = Secp256k1MlKem768PublicKey::from_encoded_str(raw_val).ok()?;
+                let pk = decode_turn_kem_pubkey(raw_val).ok()?;
                 if found.replace(pk).is_some() {
                     return None;
                 }
@@ -105,7 +129,7 @@ pub fn extract_turn_server_kem_pubkey(raw_url: &str) -> Option<Secp256k1MlKem768
     let authority = rest.get(..authority_end)?;
     let (userinfo, _host_port) = authority.rsplit_once('@')?;
     if !userinfo.contains(':') && !userinfo.is_empty() {
-        return Secp256k1MlKem768PublicKey::from_encoded_str(userinfo).ok();
+        return decode_turn_kem_pubkey(userinfo).ok();
     }
     None
 }
@@ -161,9 +185,7 @@ pub(super) fn apply_credentials_to_ice_server_url(
         if has_explicit_user_pass {
             return trimmed.to_string();
         }
-        if !userinfo.trim_matches(':').is_empty()
-            && Secp256k1MlKem768PublicKey::from_encoded_str(userinfo).is_err()
-        {
+        if !userinfo.trim_matches(':').is_empty() && decode_turn_kem_pubkey(userinfo).is_err() {
             return trimmed.to_string();
         }
         if host_port.is_empty() {
