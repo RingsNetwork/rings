@@ -248,7 +248,15 @@ fn test_floor_bounds_proof_supremum_conflicting_retract_and_restart_floor() -> R
         MAX_PROOF_BUNDLE_BYTES,
     )
     .ok_or_else(|| Error::InvalidMessage("single widest proof must encode".into()))?;
-    assert!(one_encoded.len() * ENTRY_PROOF_MAX_LEN < MAX_PROOF_BUNDLE_BYTES);
+    assert!(one_encoded.len() * crate::consts::ENTRY_DATA_MAX_LEN < MAX_PROOF_BUNDLE_BYTES);
+    let mut widest_classical = widest_mutation.clone();
+    widest_classical.proof.delegation = Delegation::widest_classical_for_test();
+    let one_classical = super::super::provenance::encode_proof_bundle_bounded(
+        std::slice::from_ref(&widest_classical),
+        MAX_PROOF_BUNDLE_BYTES,
+    )
+    .ok_or_else(|| Error::InvalidMessage("single widest classical proof must encode".into()))?;
+    assert!(one_classical.len() * ENTRY_PROOF_MAX_LEN < MAX_PROOF_BUNDLE_BYTES);
 
     let d1 = EntryDot::for_index(EntryVersion::new(NOW_MS + 10, attacker, attacker), 0)?;
     let d2 = EntryDot::for_index(EntryVersion::new(NOW_MS + 20, attacker, attacker), 0)?;

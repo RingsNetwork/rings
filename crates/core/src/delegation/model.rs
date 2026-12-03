@@ -290,4 +290,16 @@ impl Delegation {
             ..Self::widest_for_test()
         }
     }
+
+    /// The widest classical delegation (`Account::Bls12381`, `48` public-key bytes + `96`
+    /// signature bytes).
+    pub(crate) fn widest_classical_for_test() -> Self {
+        Self {
+            delegatee_did: Did::from(u32::MAX),
+            delegator: Account::Bls12381(PublicKey([u8::MAX; 48])),
+            ttl_ms: u64::MAX,
+            ts_ms: u64::MAX,
+            delegator_signature: vec![u8::MAX; SignatureAlgorithm::Bls12381.signature_len()],
+        }
+    }
 }
