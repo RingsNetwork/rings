@@ -53,6 +53,7 @@ pub struct Secp256k1MlDsa44PublicKey {
 
 /// Raw deserialization mirror validated by [`Secp256k1MlDsa44PublicKey::new`].
 #[derive(Deserialize)]
+#[serde(rename = "Secp256k1MlDsa44PublicKey")]
 struct UncheckedHybridSigPublicKey {
     /// Raw SEC1 `secp256k1` public key candidate.
     secp256k1: PublicKey<33>,
@@ -150,10 +151,9 @@ impl Secp256k1MlDsa44SecretKey {
         }
     }
 
-    /// Construct from a compact `64`-byte seed `k256_scalar (32 B) ‖ mldsa44_seed (32 B)`.
-    pub fn from_seed(seed: [u8; HYBRID_SIG_SEED_BYTES]) -> Result<Self> {
-        let wrapped = Zeroizing::new(seed);
-        Self::from_seed_slice(&*wrapped)
+    /// Construct from a borrowed `64`-byte seed `k256_scalar (32 B) ‖ mldsa44_seed (32 B)`.
+    pub fn from_seed(seed: &[u8; HYBRID_SIG_SEED_BYTES]) -> Result<Self> {
+        Self::from_seed_slice(seed.as_slice())
     }
 
     /// Construct from an exact `64`-byte seed slice.

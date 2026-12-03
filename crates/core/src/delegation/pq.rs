@@ -2,10 +2,11 @@
 //! `HybridDelegationBuilder`).
 //!
 //! Basis & Security Invariants (#928, #1401):
-//! 1. **Explicit Non-Recoverable Session Keys**: Lattice signatures (`ML-DSA-44`) cannot recover a
-//!    public key from a signature, so [`HybridDelegation`] explicitly embeds both the hybrid
-//!    signing verification key ([`Secp256k1MlDsa44PublicKey`](crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey), `1,345` bytes) and the hybrid KEM
-//!    encapsulation key ([`Secp256k1MlKem768PublicKey`](crate::ecc::kem::Secp256k1MlKem768PublicKey), `1,217` bytes).
+//! 1. **Explicit Non-Recoverable & Domain-Separated Session Keys**: Lattice signatures (`ML-DSA-44`)
+//!    cannot recover a public key from a signature, so [`HybridDelegation`] explicitly embeds both
+//!    the hybrid signing verification key ([`Secp256k1MlDsa44PublicKey`](crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey), `1,345` bytes) and the
+//!    hybrid KEM encapsulation key ([`Secp256k1MlKem768PublicKey`](crate::ecc::kem::Secp256k1MlKem768PublicKey), `1,217` bytes), enforcing
+//!    distinct `secp256k1` curve points across ECDSA signing and ECDH decapsulation.
 //! 2. **Unified 20-Byte `delegatee_did` Binding**: Both session public keys are bound into the
 //!    20-byte `delegatee_did`:
 //!    `keccak256("rings-delegatee-v2\0" ‖ signing_pk_bytes ‖ kem_pk_bytes)[12..]`.
@@ -14,7 +15,8 @@
 //!    short ASCII `rings-delegation-v1\n...` transcript, locking in all session keys with zero
 //!    wallet UX changes.
 //! 3. **Compact `128`-Byte Seed Persistence & WASM Heap Layout**: [`HybridDelegateeKey`] serializes
-//!    only its `128`-byte compact seed (`32 B` `secp256k1` scalar + `32 B` `ML-DSA-44` `ξ` + `64 B`
+//!    only its `128`-byte compact seed (`32 B` classical master seed expanded via `HKDF-SHA256`
+//!    into independent signing and KEM `secp256k1` scalars + `32 B` `ML-DSA-44` `ξ` + `64 B`
 //!    `ML-KEM-768` `d ‖ z`) to configuration files and IndexedDB, expanding lattice matrices onto
 //!    the heap (`Box` / `Zeroizing`) at load time so `wasm32`'s `1 MiB` linear stack stays small.
 
@@ -22,19 +24,24 @@
 
 use std::str::FromStr;
 
+use hkdf::Hkdf;
 use rand::RngCore;
 use rings_derive::wasm_export;
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+use super::model::check_delegation_window_at;
+use super::model::delegation_expired_at;
+use super::model::delegation_expires_at_ms;
+use super::model::delegation_not_yet_valid_at;
 use super::model::pack_delegation;
-use super::model::pack_delegation_parts;
 use super::model::DelegatorAuthorization;
 use super::Account;
 use super::DelegationDigest;
 use crate::consts::DEFAULT_DELEGATION_TTL_MS;
-use crate::consts::TS_OFFSET_TOLERANCE_MS;
 use crate::dht::Did;
 use crate::ecc::keccak256;
 use crate::ecc::kem::Secp256k1MlKem768Ciphertext;
@@ -56,12 +63,42 @@ use crate::error::Result;
 use crate::utils;
 use crate::utils::SystemEntropy;
 
-/// Compact seed length in bytes for [`HybridDelegateeKey`] (`32 B` `secp256k1` + `32 B` `ML-DSA-44`
-/// + `64 B` `ML-KEM-768` = `128` bytes).
-pub const HYBRID_DELEGATEE_SEED_BYTES: usize = 32 + ML_DSA_44_SEED_BYTES + ML_KEM_768_SEED_BYTES;
+/// Classical master seed byte length inside [`HybridDelegateeKey`] (`32` bytes).
+const CLASSICAL_MASTER_SEED_BYTES: usize = 32;
+
+/// Compact seed length in bytes for [`HybridDelegateeKey`] (`32 B` classical master seed +
+/// `32 B` `ML-DSA-44` + `64 B` `ML-KEM-768` = `128` bytes).
+pub const HYBRID_DELEGATEE_SEED_BYTES: usize =
+    CLASSICAL_MASTER_SEED_BYTES + ML_DSA_44_SEED_BYTES + ML_KEM_768_SEED_BYTES;
 
 /// Domain-separation prefix for deriving [`hybrid_delegatee_did`].
 const HYBRID_DELEGATEE_DID_DOMAIN: &[u8] = b"rings-delegatee-v2\0";
+
+/// `HKDF-SHA256` salt separating `HybridDelegateeKey` classical subkey derivation.
+const DELEGATEE_K256_KDF_SALT: &[u8] = b"rings-core:hybrid-delegatee:k256-kdf:v1";
+
+/// `HKDF-SHA256` info label deriving the session ECDSA signing `secp256k1` scalar.
+const DELEGATEE_K256_SIGNING_INFO: &[u8] = b"secp256k1-session-signing\0";
+
+/// `HKDF-SHA256` info label deriving the session ECDH KEM `secp256k1` scalar.
+const DELEGATEE_K256_KEM_INFO: &[u8] = b"secp256k1-session-kem\0";
+
+/// Derive a domain-separated non-zero `secp256k1` [`SecretKey`] from `classical_seed` and `label`.
+fn derive_delegatee_k256_subkey(
+    classical_seed: &[u8; CLASSICAL_MASTER_SEED_BYTES],
+    label: &[u8],
+) -> Result<SecretKey> {
+    let hkdf = Hkdf::<Sha256>::new(Some(DELEGATEE_K256_KDF_SALT), classical_seed);
+    let mut candidate = Zeroizing::new([0u8; 32]);
+    for counter in 0u8..=u8::MAX {
+        let counter_slice = [counter];
+        let _ = hkdf.expand_multi_info(&[label, &counter_slice], &mut *candidate);
+        if let Ok(secret) = SecretKey::from_bytes(*candidate) {
+            return Ok(secret);
+        }
+    }
+    Err(Error::PrivateKeyBadFormat)
+}
 
 /// Compute the canonical 20-byte `delegatee_did` committing to both hybrid session public keys.
 pub fn hybrid_delegatee_did(
@@ -84,6 +121,12 @@ pub fn hybrid_delegatee_did(
 }
 
 /// A serializable post-quantum hybrid session authorization signed by an [`Account`] delegator.
+///
+/// Invariant:
+/// - `delegatee_signing_pubkey.secp256k1() != delegatee_kem_pubkey.secp256k1()` (no ECDSA/ECDH key
+///   reuse),
+/// - `delegator_signature.len() == delegator.account_verifier().algorithm().signature_len()`, and
+/// - `delegatee_did == hybrid_delegatee_did(&delegatee_signing_pubkey, &delegatee_kem_pubkey)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedHybridDelegation")]
 pub struct HybridDelegation {
@@ -105,6 +148,7 @@ pub struct HybridDelegation {
 
 /// Raw deserialization mirror validated by [`HybridDelegation::try_from`].
 #[derive(Deserialize)]
+#[serde(rename = "HybridDelegation")]
 struct UncheckedHybridDelegation {
     /// Claimed delegatee DID checked against the embedded hybrid public keys.
     delegatee_did: Did,
@@ -147,8 +191,8 @@ impl TryFrom<UncheckedHybridDelegation> for HybridDelegation {
 }
 
 impl HybridDelegation {
-    /// Construct a [`HybridDelegation`] whose `delegatee_did` is deterministically derived from
-    /// `(delegatee_signing_pubkey, delegatee_kem_pubkey)`.
+    /// Construct a structurally validated [`HybridDelegation`] whose `delegatee_did` is
+    /// deterministically derived from `(delegatee_signing_pubkey, delegatee_kem_pubkey)`.
     pub fn new(
         delegatee_signing_pubkey: Secp256k1MlDsa44PublicKey,
         delegatee_kem_pubkey: Secp256k1MlKem768PublicKey,
@@ -157,6 +201,13 @@ impl HybridDelegation {
         ts_ms: u64,
         delegator_signature: Vec<u8>,
     ) -> Result<Self> {
+        if delegatee_signing_pubkey.secp256k1() == delegatee_kem_pubkey.secp256k1() {
+            return Err(Error::InvalidPublicKey);
+        }
+        let expected_sig_len = delegator.account_verifier().algorithm().signature_len();
+        if delegator_signature.len() != expected_sig_len {
+            return Err(Error::VerifySignatureFailed);
+        }
         let delegatee_did = hybrid_delegatee_did(&delegatee_signing_pubkey, &delegatee_kem_pubkey);
         Ok(Self {
             delegatee_did,
@@ -227,33 +278,31 @@ impl HybridDelegation {
 
     /// Saturating expiration timestamp in Unix epoch milliseconds.
     pub const fn expires_at_ms(&self) -> u128 {
-        (self.ts_ms as u128).saturating_add(self.ttl_ms as u128)
+        delegation_expires_at_ms(self.ts_ms, self.ttl_ms)
     }
 
-    /// Return whether this delegation is not yet valid at `at_ms` beyond [`TS_OFFSET_TOLERANCE_MS`].
+    /// Return whether this delegation is not yet valid at `at_ms` beyond
+    /// [`TS_OFFSET_TOLERANCE_MS`](crate::consts::TS_OFFSET_TOLERANCE_MS).
     pub const fn is_not_yet_valid_at(&self, at_ms: u128) -> bool {
-        (self.ts_ms as u128).saturating_sub(TS_OFFSET_TOLERANCE_MS) > at_ms
+        delegation_not_yet_valid_at(self.ts_ms, at_ms)
     }
 
     /// Return whether this delegation had expired at `at_ms`.
     pub const fn is_expired_at(&self, at_ms: u128) -> bool {
-        at_ms > self.expires_at_ms()
+        delegation_expired_at(self.ts_ms, self.ttl_ms, at_ms)
     }
 
     /// Check the `[ts_ms - TS_OFFSET_TOLERANCE_MS, ts_ms + ttl_ms]` validity window at `at_ms`.
     fn check_validity_window_at(&self, at_ms: u128) -> Result<()> {
-        if self.is_not_yet_valid_at(at_ms) {
-            return Err(Error::DelegationNotYetValid);
-        }
-        if self.is_expired_at(at_ms) {
-            return Err(Error::DelegationExpired);
-        }
-        Ok(())
+        check_delegation_window_at(self.ts_ms, self.ttl_ms, at_ms)
     }
 
-    /// Verify that `self.delegator_signature` is valid over [`Self::pack`] and that `self.delegatee_did`
-    /// matches the embedded hybrid public keys.
+    /// Verify that `self.delegator_signature` is valid over [`Self::pack`] and that
+    /// `self.delegatee_did` matches the domain-separated hybrid public keys.
     pub fn verify_delegator_signature(&self) -> Result<()> {
+        if self.delegatee_signing_pubkey.secp256k1() == self.delegatee_kem_pubkey.secp256k1() {
+            return Err(Error::InvalidPublicKey);
+        }
         let expected =
             hybrid_delegatee_did(&self.delegatee_signing_pubkey, &self.delegatee_kem_pubkey);
         if self.delegatee_did != expected {
@@ -375,20 +424,39 @@ impl<'de> Deserialize<'de> for Seed128Codec {
 /// Heap-boxed, verified post-quantum hybrid session signing & KEM key (`128`-byte compact seed).
 ///
 /// Invariant: every constructed or deserialized `HybridDelegateeKey` satisfies:
-/// 1. `signing_secret` and `kem_secret` derive `delegation.delegatee_signing_pubkey()` and
+/// 1. `classical_seed` derives distinct `signing_secret.secp256k1()` and `kem_secret.secp256k1()`
+///    scalars via domain-separated `HKDF-SHA256`,
+/// 2. `signing_secret` and `kem_secret` derive `delegation.delegatee_signing_pubkey()` and
 ///    `delegation.delegatee_kem_pubkey()`,
-/// 2. `delegation.delegatee_did()` equals [`hybrid_delegatee_did`] of those public keys, and
-/// 3. `delegation.verify_delegator_signature()` holds.
+/// 3. `delegation.delegatee_did()` equals [`hybrid_delegatee_did`] of those public keys, and
+/// 4. `delegation.verify_delegator_signature()` holds.
 #[wasm_export]
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct HybridDelegateeKey {
     /// Heap-boxed verified [`HybridDelegation`].
     delegation: Box<HybridDelegation>,
+    /// Zeroizing `32`-byte master seed for the domain-separated `secp256k1` signing & KEM subkeys.
+    classical_seed: Zeroizing<[u8; CLASSICAL_MASTER_SEED_BYTES]>,
     /// Hybrid session signing secret key.
     signing_secret: Secp256k1MlDsa44SecretKey,
     /// Hybrid session KEM decapsulation secret key.
     kem_secret: Secp256k1MlKem768SecretKey,
 }
+
+impl PartialEq for HybridDelegateeKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.delegation == other.delegation
+            && bool::from(
+                self.classical_seed
+                    .as_slice()
+                    .ct_eq(other.classical_seed.as_slice()),
+            )
+            && self.signing_secret == other.signing_secret
+            && self.kem_secret == other.kem_secret
+    }
+}
+
+impl Eq for HybridDelegateeKey {}
 
 impl std::fmt::Debug for HybridDelegateeKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -410,6 +478,7 @@ struct SerializedHybridDelegateeKey<'a> {
 
 /// Raw deserialization mirror verified by [`HybridDelegateeKey::try_from_seed_and_delegation`].
 #[derive(Deserialize)]
+#[serde(rename = "HybridDelegateeKey")]
 struct UnverifiedHybridDelegateeKey {
     /// Deserialized [`HybridDelegation`] candidate.
     delegation: HybridDelegation,
@@ -432,7 +501,7 @@ impl<'de> Deserialize<'de> for HybridDelegateeKey {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where D: serde::Deserializer<'de> {
         let raw = UnverifiedHybridDelegateeKey::deserialize(deserializer)?;
-        Self::try_from_seed_and_delegation(*raw.delegatee_seed.0, raw.delegation)
+        Self::try_from_seed_reduce(&raw.delegatee_seed.0, raw.delegation)
             .map_err(serde::de::Error::custom)
     }
 }
@@ -446,15 +515,20 @@ impl FromStr for HybridDelegateeKey {
     }
 }
 
-/// Expand a `128`-byte compact seed into `(Secp256k1MlDsa44SecretKey, Secp256k1MlKem768SecretKey)`.
-fn expand_seed_128(
-    seed: &[u8; HYBRID_DELEGATEE_SEED_BYTES],
-) -> Result<(Secp256k1MlDsa44SecretKey, Secp256k1MlKem768SecretKey)> {
-    let mut k256_arr = Zeroizing::new([0u8; 32]);
+/// Expanded secret components derived from a `128`-byte compact delegatee seed.
+type ExpandedDelegateeSecrets = (
+    Zeroizing<[u8; CLASSICAL_MASTER_SEED_BYTES]>,
+    Secp256k1MlDsa44SecretKey,
+    Secp256k1MlKem768SecretKey,
+);
+
+/// Expand a `128`-byte compact seed into domain-separated signing and KEM secret keys.
+fn expand_seed_128(seed: &[u8; HYBRID_DELEGATEE_SEED_BYTES]) -> Result<ExpandedDelegateeSecrets> {
+    let mut classical_seed = Zeroizing::new([0u8; CLASSICAL_MASTER_SEED_BYTES]);
     let mut mldsa_arr = Zeroizing::new([0u8; ML_DSA_44_SEED_BYTES]);
     let mut mlkem_arr = Zeroizing::new([0u8; ML_KEM_768_SEED_BYTES]);
     if let Some(slice) = seed.get(..32) {
-        k256_arr.copy_from_slice(slice);
+        classical_seed.copy_from_slice(slice);
     }
     if let Some(slice) = seed.get(32..64) {
         mldsa_arr.copy_from_slice(slice);
@@ -462,14 +536,33 @@ fn expand_seed_128(
     if let Some(slice) = seed.get(64..128) {
         mlkem_arr.copy_from_slice(slice);
     }
-    let k256_sk = SecretKey::from_bytes(*k256_arr)?;
-    let mldsa_sk = MlDsa44SecretKey::from_seed(*mldsa_arr);
-    let signing_secret = Secp256k1MlDsa44SecretKey::from_parts(k256_sk.clone(), mldsa_sk);
-    let kem_secret = Secp256k1MlKem768SecretKey::from_parts(k256_sk, *mlkem_arr);
-    Ok((signing_secret, kem_secret))
+    let k256_sig_sk = derive_delegatee_k256_subkey(&classical_seed, DELEGATEE_K256_SIGNING_INFO)?;
+    let k256_kem_sk = derive_delegatee_k256_subkey(&classical_seed, DELEGATEE_K256_KEM_INFO)?;
+    let mldsa_sk = MlDsa44SecretKey::from_seed(&mldsa_arr);
+    let signing_secret = Secp256k1MlDsa44SecretKey::from_parts(k256_sig_sk, mldsa_sk);
+    let kem_secret = Secp256k1MlKem768SecretKey::from_parts(k256_kem_sk, &mlkem_arr)?;
+    Ok((classical_seed, signing_secret, kem_secret))
 }
 
 impl HybridDelegateeKey {
+    /// Restore and cryptographically verify a [`HybridDelegateeKey`] from a borrowed `128`-byte
+    /// compact seed and [`HybridDelegation`].
+    fn try_from_seed_reduce(
+        seed: &[u8; HYBRID_DELEGATEE_SEED_BYTES],
+        delegation: HybridDelegation,
+    ) -> Result<Self> {
+        let (classical_seed, signing_secret, kem_secret) = expand_seed_128(seed)?;
+        let candidate = Self {
+            delegation: Box::new(delegation),
+            classical_seed,
+            signing_secret,
+            kem_secret,
+        };
+        candidate.verify_binding()?;
+        candidate.delegation.verify_delegator_signature()?;
+        Ok(candidate)
+    }
+
     /// Restore and cryptographically verify a [`HybridDelegateeKey`] from its `128`-byte compact
     /// seed and [`HybridDelegation`].
     pub fn try_from_seed_and_delegation(
@@ -477,15 +570,7 @@ impl HybridDelegateeKey {
         delegation: HybridDelegation,
     ) -> Result<Self> {
         let wrapped = Zeroizing::new(seed);
-        let (signing_secret, kem_secret) = expand_seed_128(&wrapped)?;
-        let candidate = Self {
-            delegation: Box::new(delegation),
-            signing_secret,
-            kem_secret,
-        };
-        candidate.verify_binding()?;
-        candidate.delegation.verify_delegator_signature()?;
-        Ok(candidate)
+        Self::try_from_seed_reduce(&wrapped, delegation)
     }
 
     /// Mint a self-authorized [`HybridDelegateeKey`] from any [`SigningSecretKey`] (`Secp256k1`,
@@ -498,7 +583,7 @@ impl HybridDelegateeKey {
         rng: &mut (impl RngCore + rand::CryptoRng),
     ) -> Result<Self> {
         let delegator = Account::from(account_key.public_key()?);
-        let builder = HybridDelegationBuilder::from_account_with_rng(delegator, rng)
+        let builder = HybridDelegationBuilder::from_account_with_rng(delegator, rng)?
             .set_ttl(ttl_ms)
             .set_ts(ts_ms);
         let proof = builder.try_unsigned_proof()?;
@@ -522,9 +607,19 @@ impl HybridDelegateeKey {
         )
     }
 
-    /// Verify that `self`'s private signing and KEM seeds derive `self.delegation`'s embedded
-    /// public keys and `delegatee_did`.
+    /// Verify that `self`'s private signing and KEM seeds derive domain-separated `secp256k1`
+    /// subkeys and match `self.delegation`'s embedded public keys and `delegatee_did`.
     pub fn verify_binding(&self) -> Result<()> {
+        let expected_sig_k256 =
+            derive_delegatee_k256_subkey(&self.classical_seed, DELEGATEE_K256_SIGNING_INFO)?;
+        let expected_kem_k256 =
+            derive_delegatee_k256_subkey(&self.classical_seed, DELEGATEE_K256_KEM_INFO)?;
+        if self.signing_secret.secp256k1() != &expected_sig_k256
+            || self.kem_secret.secp256k1() != &expected_kem_k256
+            || self.signing_secret.secp256k1() == self.kem_secret.secp256k1()
+        {
+            return Err(Error::PrivateKeyBadFormat);
+        }
         let actual_sig_pk = self.signing_secret.public_key()?;
         let actual_kem_pk = self.kem_secret.public_key()?;
         if &actual_sig_pk != self.delegation.delegatee_signing_pubkey()
@@ -552,17 +647,20 @@ impl HybridDelegateeKey {
         self.delegation.verify_delegator_authorization_at(at_ms)
     }
 
-    /// Export a zeroizing `128`-byte compact seed (`32 B` `secp256k1` + `32 B` `ML-DSA-44` +
-    /// `64 B` `ML-KEM-768`).
+    /// Export a zeroizing `128`-byte compact seed (`32 B` classical master seed + `32 B`
+    /// `ML-DSA-44` `ξ` + `64 B` `ML-KEM-768` `d ‖ z`).
     pub fn to_seed(&self) -> Zeroizing<[u8; HYBRID_DELEGATEE_SEED_BYTES]> {
         let mut out = Zeroizing::new([0u8; HYBRID_DELEGATEE_SEED_BYTES]);
-        let sig_seed = self.signing_secret.to_seed();
+        let mldsa_seed = self.signing_secret.ml_dsa_44().to_seed();
         let kem_seed = self.kem_secret.ml_kem_seed();
-        if let Some(prefix) = out.get_mut(..64) {
-            prefix.copy_from_slice(&*sig_seed);
+        if let Some(first) = out.get_mut(..32) {
+            first.copy_from_slice(&*self.classical_seed);
         }
-        if let Some(suffix) = out.get_mut(64..128) {
-            suffix.copy_from_slice(&*kem_seed);
+        if let Some(second) = out.get_mut(32..64) {
+            second.copy_from_slice(&*mldsa_seed);
+        }
+        if let Some(third) = out.get_mut(64..128) {
+            third.copy_from_slice(&*kem_seed);
         }
         out
     }
@@ -628,20 +726,41 @@ impl HybridDelegateeKey {
     }
 }
 
+/// Canonical sum type representing the delegator identity source in [`HybridDelegationBuilder`].
+enum DelegatorInput {
+    /// Already-validated [`Account`] value.
+    Account(Account),
+    /// Unparsed `(entity, algorithm)` string pair supplied across FFI/WASM boundaries.
+    Raw {
+        /// Encoded delegator account entity string.
+        entity: String,
+        /// Lowercase delegator signature algorithm string.
+        alg: String,
+    },
+}
+
+impl DelegatorInput {
+    /// Resolve this input into a validated [`Account`].
+    fn resolve(&self) -> Result<Account> {
+        match self {
+            Self::Account(account) => Ok(account.clone()),
+            Self::Raw { entity, alg } => Account::try_from((entity.clone(), alg.clone())),
+        }
+    }
+}
+
 /// Builder assembling a [`HybridDelegateeKey`] from an external wallet or post-quantum [`Account`]
 /// signature.
 #[wasm_export]
 pub struct HybridDelegationBuilder {
+    /// Zeroizing `32`-byte master seed for domain-separated `secp256k1` signing & KEM subkeys.
+    classical_seed: Zeroizing<[u8; CLASSICAL_MASTER_SEED_BYTES]>,
     /// Ephemeral hybrid session signing secret key.
     signing_secret: Secp256k1MlDsa44SecretKey,
     /// Ephemeral hybrid session KEM secret key.
     kem_secret: Secp256k1MlKem768SecretKey,
-    /// Pre-parsed [`Account`] when constructed via [`Self::from_account_with_rng`].
-    delegator_override: Option<Account>,
-    /// Encoded delegator account entity string.
-    delegator_entity: String,
-    /// Lowercase delegator signature algorithm string.
-    delegator_type: String,
+    /// Delegator identity representation without mutually exclusive optional fields.
+    delegator: DelegatorInput,
     /// Requested delegation lifetime in milliseconds.
     ttl_ms: u64,
     /// Creation timestamp in Unix epoch milliseconds.
@@ -654,22 +773,14 @@ pub struct HybridDelegationBuilder {
 impl HybridDelegationBuilder {
     /// Create a new [`HybridDelegationBuilder`] generating fresh hybrid session keys from
     /// [`SystemEntropy`].
-    pub fn new(delegator_entity: String, delegator_type: String) -> Self {
+    pub fn new(delegator_entity: String, delegator_type: String) -> Result<Self> {
         Self::new_with_rng(delegator_entity, delegator_type, &mut SystemEntropy)
     }
 
-    /// Construct the domain-separated ASCII proof string that the external account must sign.
-    pub fn unsigned_proof(&self) -> String {
-        self.try_unsigned_proof().unwrap_or_else(|_| {
-            let delegatee_did = self.compute_delegatee_did().unwrap_or_default();
-            pack_delegation_parts(
-                &self.delegator_type,
-                Did::default(),
-                delegatee_did,
-                self.ts_ms,
-                self.ttl_ms,
-            )
-        })
+    /// Construct the validated domain-separated ASCII proof string that the external account must
+    /// sign, failing closed on malformed delegator inputs instead of substituting `Did::default()`.
+    pub fn unsigned_proof(&self) -> Result<String> {
+        self.try_unsigned_proof()
     }
 
     /// Attach the delegator's signature over [`Self::unsigned_proof`].
@@ -691,48 +802,41 @@ impl HybridDelegationBuilder {
 }
 
 impl HybridDelegationBuilder {
+    /// Sample a fresh `128`-byte seed from `rng` and construct a [`HybridDelegationBuilder`] over
+    /// `delegator`.
+    fn with_delegator_and_rng(delegator: DelegatorInput, rng: &mut impl RngCore) -> Result<Self> {
+        let mut seed = Zeroizing::new([0u8; HYBRID_DELEGATEE_SEED_BYTES]);
+        rng.fill_bytes(&mut *seed);
+        let (classical_seed, signing_secret, kem_secret) = expand_seed_128(&seed)?;
+        Ok(Self {
+            classical_seed,
+            signing_secret,
+            kem_secret,
+            delegator,
+            ttl_ms: DEFAULT_DELEGATION_TTL_MS,
+            ts_ms: u64::try_from(utils::get_epoch_ms()).unwrap_or(u64::MAX),
+            delegator_signature: Vec::new(),
+        })
+    }
+
     /// Create a new [`HybridDelegationBuilder`] using an explicit RNG.
     pub fn new_with_rng(
         delegator_entity: String,
         delegator_type: String,
         rng: &mut impl RngCore,
-    ) -> Self {
-        let k256_sk = SecretKey::random_with_rng(rng);
-        let mut mldsa_seed = Zeroizing::new([0u8; ML_DSA_44_SEED_BYTES]);
-        rng.fill_bytes(&mut *mldsa_seed);
-        let mut mlkem_seed = Zeroizing::new([0u8; ML_KEM_768_SEED_BYTES]);
-        rng.fill_bytes(&mut *mlkem_seed);
-        let signing_secret = Secp256k1MlDsa44SecretKey::from_parts(
-            k256_sk.clone(),
-            MlDsa44SecretKey::from_seed(*mldsa_seed),
-        );
-        let kem_secret = Secp256k1MlKem768SecretKey::from_parts(k256_sk, *mlkem_seed);
-        Self {
-            signing_secret,
-            kem_secret,
-            delegator_override: None,
-            delegator_entity,
-            delegator_type,
-            ttl_ms: DEFAULT_DELEGATION_TTL_MS,
-            ts_ms: u64::try_from(utils::get_epoch_ms()).unwrap_or(u64::MAX),
-            delegator_signature: Vec::new(),
-        }
+    ) -> Result<Self> {
+        Self::with_delegator_and_rng(
+            DelegatorInput::Raw {
+                entity: delegator_entity,
+                alg: delegator_type,
+            },
+            rng,
+        )
     }
 
     /// Create a new [`HybridDelegationBuilder`] directly for an already-typed [`Account`].
-    pub fn from_account_with_rng(delegator: Account, rng: &mut impl RngCore) -> Self {
-        let alg = delegator.account_verifier().algorithm().as_str().to_owned();
-        let mut builder = Self::new_with_rng(String::new(), alg, rng);
-        builder.delegator_override = Some(delegator);
-        builder
-    }
-
-    /// Resolve the authorizing [`Account`] from `delegator_override` or `(delegator_entity, delegator_type)`.
-    fn resolve_delegator(&self) -> Result<Account> {
-        if let Some(account) = &self.delegator_override {
-            return Ok(account.clone());
-        }
-        Account::try_from((self.delegator_entity.clone(), self.delegator_type.clone()))
+    pub fn from_account_with_rng(delegator: Account, rng: &mut impl RngCore) -> Result<Self> {
+        Self::with_delegator_and_rng(DelegatorInput::Account(delegator), rng)
     }
 
     /// Derive the 20-byte [`Did`] committing to this builder's hybrid session public keys.
@@ -744,7 +848,7 @@ impl HybridDelegationBuilder {
 
     /// Construct the validated unsigned proof string for external signing.
     pub fn try_unsigned_proof(&self) -> Result<String> {
-        let delegator = self.resolve_delegator()?;
+        let delegator = self.delegator.resolve()?;
         let delegatee_did = self.compute_delegatee_did()?;
         Ok(pack_delegation(
             &delegator,
@@ -762,7 +866,7 @@ impl HybridDelegationBuilder {
 
     /// Verify the authorization at `at_ms` and build the [`HybridDelegateeKey`].
     pub fn build_at(self, at_ms: u128) -> Result<HybridDelegateeKey> {
-        let delegator = self.resolve_delegator()?;
+        let delegator = self.delegator.resolve()?;
         let sig_pk = self.signing_secret.public_key()?;
         let kem_pk = self.kem_secret.public_key()?;
         let delegation = HybridDelegation::new(
@@ -774,10 +878,13 @@ impl HybridDelegationBuilder {
             self.delegator_signature,
         )?;
         delegation.verify_delegator_authorization_at(at_ms)?;
-        Ok(HybridDelegateeKey {
+        let built = HybridDelegateeKey {
             delegation: Box::new(delegation),
+            classical_seed: self.classical_seed,
             signing_secret: self.signing_secret,
             kem_secret: self.kem_secret,
-        })
+        };
+        built.verify_binding()?;
+        Ok(built)
     }
 }

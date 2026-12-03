@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use bundle::canonical_proof_slot;
 pub(in crate::dht::entry) use bundle::decode_proof_bundle;
 pub(in crate::dht::entry) use bundle::encode_proof_bundle_bounded;
+pub(in crate::dht::entry) use bundle::encoded_proof_bundle_len;
 use bundle::merkle_leaf_element;
 use bundle::merkle_leaf_element_dot;
 use bundle::verify_merkle_inclusion;

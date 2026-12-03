@@ -120,10 +120,13 @@ pub const MAX_ADMITTED_HLC_COUNTER: u32 = u32::MAX - 3;
 /// mutation over at most [`ENTRY_DATA_MAX_LEN`] leaves.
 pub const MAX_MERKLE_PROOF_DEPTH: usize = 10;
 /// Maximum serialized byte length of a packed [`crate::dht::entry::SignedDataMutation`] proof
-/// bundle inside `WireEntryCrdt` (`14 MiB`, strictly above both [`ENTRY_DATA_MAX_LEN`] distinct
-/// widest `SLH-DSA-SHA2-128s` batches and [`ENTRY_PROOF_MAX_LEN`] distinct classical batches at
-/// [`MAX_MERKLE_PROOF_DEPTH`], while keeping `DATA_CARRIER_WIRE_MAX` plus packed proof dots
-/// strictly below [`TRANSPORT_MAX_SIZE`]).
+/// bundle inside `WireEntryCrdt` (`14 MiB`).
+///
+/// `WireProofBundle` interns distinct [`crate::delegation::Delegation`]s across batches so
+/// [`ENTRY_PROOF_MAX_LEN`] batches sharing session delegations stay compact, while
+/// `Entry::check_tombstone_bound` enforces this ceiling by refusal (`Error::EntryElementsExceedMax`)
+/// before storage mutation so `WireEntryCrdt` never silently drops actor proofs and
+/// `DATA_CARRIER_WIRE_MAX` plus packed proof dots stays strictly below [`TRANSPORT_MAX_SIZE`].
 pub const MAX_PROOF_BUNDLE_BYTES: usize = 14 * 1024 * 1024;
 /// Maximum number of held messages kept in a relay inbox.
 pub const RELAY_INBOX_MAX_LEN: usize = 64;

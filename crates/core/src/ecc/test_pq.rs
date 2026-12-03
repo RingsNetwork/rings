@@ -3,6 +3,8 @@
 
 use rand::SeedableRng;
 use rand_hc::Hc128Rng;
+use sha2::Digest;
+use sha2::Sha256;
 
 use super::keccak256;
 use super::kem::MlKem768PublicKey;
@@ -14,6 +16,7 @@ use super::kem::HYBRID_KEM_PUBLIC_KEY_BYTES;
 use super::kem::HYBRID_KEM_SEED_BYTES;
 use super::kem::HYBRID_KEM_SHARED_SECRET_BYTES;
 use super::kem::ML_KEM_768_PUBLIC_KEY_BYTES;
+use super::kem::ML_KEM_768_SEED_BYTES;
 use super::signers::hybrid::Secp256k1MlDsa44PublicKey;
 use super::signers::hybrid::Secp256k1MlDsa44SecretKey;
 use super::signers::hybrid::HYBRID_SIGNATURE_BYTES;
@@ -29,6 +32,7 @@ use super::signers::slh_dsa;
 use super::signers::slh_dsa::SlhDsa128sSecretKey;
 use super::signers::slh_dsa::SLH_DSA_SHA2_128S_PUBLIC_KEY_BYTES;
 use super::signers::slh_dsa::SLH_DSA_SHA2_128S_SECRET_KEY_BYTES;
+use super::signers::slh_dsa::SLH_DSA_SHA2_128S_SEED_PART_BYTES;
 use super::signers::slh_dsa::SLH_DSA_SHA2_128S_SIGNATURE_BYTES;
 use super::PublicKey;
 use super::SecretKey;
@@ -48,14 +52,29 @@ fn pq_types_keep_pointer_sized_or_small_stack_footprint_for_wasm() {
 }
 
 #[test]
-fn ml_dsa_44_deterministic_kat_and_forgery_rejection() {
-    let seed = [0x42u8; ML_DSA_44_SEED_BYTES];
-    let sk = MlDsa44SecretKey::from_seed(seed);
-    assert_eq!(*sk.to_seed(), seed);
+fn ml_dsa_44_ietf_fips_204_kat_and_forgery_rejection() {
+    // Official IETF LAMPS RFC 9881 / FIPS 204 ML-DSA-44 seed `0x00..=0x1f` (`ML-DSA-44-seed.priv`
+    // -> `ML-DSA-44.pub`).
+    let kat_seed: [u8; ML_DSA_44_SEED_BYTES] =
+        core::array::from_fn(|idx| u8::try_from(idx).expect("0..32 fits in u8"));
+    let sk = MlDsa44SecretKey::from_seed(&kat_seed);
+    assert_eq!(*sk.to_seed(), kat_seed);
     assert_eq!(format!("{sk:?}"), "MlDsa44SecretKey(\"<redacted>\")");
 
     let pk = sk.public_key().expect("ml-dsa-44 pubkey");
     assert_eq!(pk.as_bytes().len(), ML_DSA_44_PUBLIC_KEY_BYTES);
+    assert_eq!(
+        hex::encode(&pk.as_bytes()[..32]),
+        "d7b2b47254aae0db45e7930d4a98d2c97d8f1397d1789dafa17024b316e9bec9"
+    );
+    assert_eq!(
+        hex::encode(&pk.as_bytes()[ML_DSA_44_PUBLIC_KEY_BYTES - 32..]),
+        "2202766151f16a965f9f81ece76cc070b55869e4db9784cf05c830b3242c8312"
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(pk.as_bytes())),
+        "9f107644c1084526af3bc8098680b05499a2325a644e388fb4f970e058d19d46"
+    );
 
     let msg = b"rings-fips-204-ml-dsa-44-kat";
     let det_sig_1 = sk.sign_deterministic(msg).expect("deterministic sign 1");
@@ -63,6 +82,10 @@ fn ml_dsa_44_deterministic_kat_and_forgery_rejection() {
     assert_eq!(det_sig_1.len(), ML_DSA_44_SIGNATURE_BYTES);
     assert_eq!(det_sig_1, det_sig_2);
     assert!(ml_dsa::verify(msg, det_sig_1.as_slice(), &pk));
+    assert_eq!(
+        hex::encode(Sha256::digest(det_sig_1.as_slice())),
+        "3609af4743e3a2981fd3e160788f14b4f0450232b0f7764a8029efde6cb6b6bc"
+    );
 
     // Hedged signature with explicit RNG also verifies under FIPS 204 Algorithm 3.
     let mut rng = Hc128Rng::seed_from_u64(204);
@@ -110,21 +133,50 @@ fn ml_dsa_44_deterministic_kat_and_forgery_rejection() {
 }
 
 #[test]
-fn slh_dsa_sha2_128s_deterministic_kat_and_forgery_rejection() {
-    let mut rng = Hc128Rng::seed_from_u64(205);
-    let sk = SlhDsa128sSecretKey::random_with_rng(&mut rng).expect("slh-dsa keygen");
+fn slh_dsa_sha2_128s_nist_fips_205_kat_and_forgery_rejection() {
+    // Official NIST PQC `count = 0` / FIPS 205 SLH-DSA-SHA2-128s seed vector.
+    let sk_seed: [u8; SLH_DSA_SHA2_128S_SEED_PART_BYTES] =
+        hex::decode("7c9935a0b07694aa0c6d10e4db6b1add")
+            .expect("sk_seed hex")
+            .try_into()
+            .expect("16 B");
+    let sk_prf: [u8; SLH_DSA_SHA2_128S_SEED_PART_BYTES] =
+        hex::decode("2fd81a25ccb148032dcd739936737f2d")
+            .expect("sk_prf hex")
+            .try_into()
+            .expect("16 B");
+    let pk_seed: [u8; SLH_DSA_SHA2_128S_SEED_PART_BYTES] =
+        hex::decode("b505d7cfad1b497499323c8686325e47")
+            .expect("pk_seed hex")
+            .try_into()
+            .expect("16 B");
+    let sk = SlhDsa128sSecretKey::from_seeds(&sk_seed, &sk_prf, &pk_seed);
     assert_eq!(sk.to_bytes().len(), SLH_DSA_SHA2_128S_SECRET_KEY_BYTES);
     assert_eq!(format!("{sk:?}"), "SlhDsa128sSecretKey(\"<redacted>\")");
 
     let pk = sk.public_key();
     assert_eq!(pk.0.len(), SLH_DSA_SHA2_128S_PUBLIC_KEY_BYTES);
+    assert_eq!(
+        hex::encode(pk.0),
+        "b505d7cfad1b497499323c8686325e476d2e5993d919b7f288cc823133046cf9"
+    );
 
-    let msg = b"rings-fips-205-slh-dsa-sha2-128s-kat";
-    let det_1 = sk.sign_deterministic(msg).expect("slh deterministic 1");
-    let det_2 = sk.sign_deterministic(msg).expect("slh deterministic 2");
+    // Corrupted `PK.root` in 64-byte secret key MUST fail `from_bytes`.
+    let mut bad_sk_raw = *sk.to_bytes();
+    bad_sk_raw[SLH_DSA_SHA2_128S_SECRET_KEY_BYTES - 1] ^= 0x01;
+    assert!(SlhDsa128sSecretKey::from_bytes(&bad_sk_raw).is_err());
+
+    let msg = hex::decode("d81c4d8d734fcbfbeade3d3f8a039faa2a2c9957e835ad55b22e75bf57bb556ac8")
+        .expect("nist kat msg");
+    let det_1 = sk.sign_deterministic(&msg).expect("slh deterministic 1");
+    let det_2 = sk.sign_deterministic(&msg).expect("slh deterministic 2");
     assert_eq!(det_1.len(), SLH_DSA_SHA2_128S_SIGNATURE_BYTES);
     assert_eq!(det_1, det_2);
-    assert!(slh_dsa::verify(msg, det_1.as_slice(), &pk));
+    assert!(slh_dsa::verify(&msg, det_1.as_slice(), &pk));
+    assert_eq!(
+        hex::encode(Sha256::digest(det_1.as_slice())),
+        "b5f8b14cae1b5e7e9fe34b8b6302a954be92742cca9258966d334d0d98a42ecc"
+    );
 
     // Serde JSON and Postcard round-trips.
     let sk_json = serde_json::to_string(&sk).expect("slh sk json");
@@ -142,12 +194,12 @@ fn slh_dsa_sha2_128s_deterministic_kat_and_forgery_rejection() {
     assert!(!slh_dsa::verify(b"other", det_1.as_slice(), &pk));
     let mut bad_sig = det_1.to_vec();
     bad_sig[100] ^= 0x80;
-    assert!(!slh_dsa::verify(msg, &bad_sig, &pk));
+    assert!(!slh_dsa::verify(&msg, &bad_sig, &pk));
     let mut bad_pk = pk;
     bad_pk.0[0] ^= 0x01;
-    assert!(!slh_dsa::verify(msg, det_1.as_slice(), &bad_pk));
+    assert!(!slh_dsa::verify(&msg, det_1.as_slice(), &bad_pk));
     assert!(!slh_dsa::verify(
-        msg,
+        &msg,
         &det_1[..SLH_DSA_SHA2_128S_SIGNATURE_BYTES - 1],
         &pk
     ));
@@ -165,7 +217,7 @@ fn hybrid_secp256k1_ml_dsa_44_enforces_conjunctive_soundness() {
     // Compact 64 B seed round-trip.
     let seed_a = sk_a.to_seed();
     assert_eq!(seed_a.len(), HYBRID_SIG_SEED_BYTES);
-    let restored_a = Secp256k1MlDsa44SecretKey::from_seed(*seed_a).expect("restore seed");
+    let restored_a = Secp256k1MlDsa44SecretKey::from_seed(&seed_a).expect("restore seed");
     assert_eq!(restored_a, sk_a);
 
     let msg = b"hybrid-session-conjunctive-law";
@@ -203,13 +255,34 @@ fn hybrid_secp256k1_ml_dsa_44_enforces_conjunctive_soundness() {
 }
 
 #[test]
-fn hybrid_secp256k1_ml_kem_768_cca2_combiner_and_modulus_tightness() {
+fn hybrid_secp256k1_ml_kem_768_ietf_fips_203_kat_and_modulus_tightness() {
+    // Official IETF LAMPS / FIPS 203 ML-KEM-768 seed `0x00..=0x3f` (`ML-KEM-768-seed.priv`
+    // -> `ML-KEM-768.pub`).
+    let kat_kem_seed: [u8; ML_KEM_768_SEED_BYTES] =
+        core::array::from_fn(|idx| u8::try_from(idx).expect("0..64 fits in u8"));
+    let k256_kat = SecretKey::from_bytes([0x11u8; 32]).expect("valid k256 scalar");
+    let kat_sk =
+        Secp256k1MlKem768SecretKey::from_parts(k256_kat, &kat_kem_seed).expect("kat kem sk");
+    let kat_ek_bytes = kat_sk.public_key_ref().ml_kem_768().as_bytes();
+    assert_eq!(
+        hex::encode(&kat_ek_bytes[..32]),
+        "298aa10d423c8dda069d02bc59e6cdf03a096b8b3da4cab9b80ca4a14907672c"
+    );
+    assert_eq!(
+        hex::encode(&kat_ek_bytes[ML_KEM_768_PUBLIC_KEY_BYTES - 32..]),
+        "5e43481c3eeb397eb192505229b67a201ea893c3e2cb32da8bc342fa4dea0578"
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(kat_ek_bytes)),
+        "0b7934c83125c788995e2ba6bd761e33046b3e40571be53e023309a29f398cc9"
+    );
+
     let mut rng = Hc128Rng::seed_from_u64(203);
-    let sk = Secp256k1MlKem768SecretKey::random_with_rng(&mut rng);
+    let sk = Secp256k1MlKem768SecretKey::random_with_rng(&mut rng).expect("random kem sk");
     let seed = sk.to_seed();
     assert_eq!(seed.len(), HYBRID_KEM_SEED_BYTES);
     assert_eq!(
-        Secp256k1MlKem768SecretKey::from_seed(*seed).expect("kem seed restore"),
+        Secp256k1MlKem768SecretKey::from_seed(&seed).expect("kem seed restore"),
         sk
     );
 
@@ -237,7 +310,10 @@ fn hybrid_secp256k1_ml_kem_768_cca2_combiner_and_modulus_tightness() {
     // Pinned deterministic KAT digest for `seed_from_u64(203)` + `seed_from_u64(777)`.
     let ss_receiver = sk.decapsulate(domain, &ct).expect("decapsulate");
     assert_eq!(*ss_sender, *ss_receiver);
-    assert_ne!(*ss_sender, [0u8; 32]);
+    assert_eq!(
+        hex::encode(keccak256(ss_sender.as_slice())),
+        "c8cb86f36e97fd223065d2df51c8665c7f9bbe6d40b23d6860d9dc0a8934dec0"
+    );
 
     // Domain separation: distinct `domain` derives an unrelated shared secret.
     let ss_other_domain = sk
@@ -273,5 +349,4 @@ fn hybrid_secp256k1_ml_kem_768_cca2_combiner_and_modulus_tightness() {
     let bad_point = PublicKey([0u8; 33]);
     assert!(Secp256k1MlKem768PublicKey::new(bad_point, pk.ml_kem_768().clone()).is_err());
     assert!(Secp256k1MlKem768Ciphertext::new(bad_point, ct.ml_kem_768().clone()).is_err());
-    let _ = keccak256(ss_sender.as_slice());
 }

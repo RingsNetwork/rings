@@ -96,9 +96,9 @@ impl PartialEq for MlDsa44SecretKey {
 impl Eq for MlDsa44SecretKey {}
 
 impl MlDsa44SecretKey {
-    /// Expand an `ML-DSA-44` signing key deterministically from its 32-byte seed `ξ`.
-    pub fn from_seed(seed: [u8; ML_DSA_44_SEED_BYTES]) -> Self {
-        let seed_arr = Zeroizing::new(Seed::from(seed));
+    /// Expand an `ML-DSA-44` signing key deterministically from its borrowed 32-byte seed `ξ`.
+    pub fn from_seed(seed: &[u8; ML_DSA_44_SEED_BYTES]) -> Self {
+        let seed_arr = Zeroizing::new(Seed::from(*seed));
         let key = SigningKey::<MlDsa44>::from_seed(&seed_arr);
         Self {
             inner: Box::new(key),
@@ -107,7 +107,7 @@ impl MlDsa44SecretKey {
 
     /// Construct an `ML-DSA-44` signing key from an exact 32-byte seed slice.
     pub fn from_seed_slice(bytes: &[u8]) -> Result<Self> {
-        let seed: [u8; ML_DSA_44_SEED_BYTES] =
+        let seed: &[u8; ML_DSA_44_SEED_BYTES] =
             bytes.try_into().map_err(|_| Error::PrivateKeyBadFormat)?;
         Ok(Self::from_seed(seed))
     }
@@ -116,7 +116,7 @@ impl MlDsa44SecretKey {
     pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
         let mut seed = Zeroizing::new([0u8; ML_DSA_44_SEED_BYTES]);
         rng.fill_bytes(&mut *seed);
-        Self::from_seed(*seed)
+        Self::from_seed(&seed)
     }
 
     /// Generate a fresh `ML-DSA-44` signing key using [`SystemEntropy`].

@@ -14,6 +14,7 @@ use super::HybridDelegation;
 use super::HybridDelegationBuilder;
 use crate::consts::DEFAULT_DELEGATION_TTL_MS;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
+use crate::ecc::kem::Secp256k1MlKem768PublicKey;
 use crate::ecc::SecretKey;
 use crate::ecc::SigningSecretKey;
 use crate::ecc::VerificationPublicKey;
@@ -22,7 +23,8 @@ use crate::error::Error;
 /// Fixed epoch timestamp used across deterministic delegation tests.
 const FIXED_EPOCH_MS: u128 = 1_700_000_000_000;
 
-/// Format a [`SigningSecretKey`] into external `(entity, algorithm)` strings accepted by [`HybridDelegationBuilder::new`].
+/// Format a [`SigningSecretKey`] into external `(entity, algorithm)` strings accepted by
+/// [`HybridDelegationBuilder::new`].
 fn encoded_account_parts(secret: &SigningSecretKey) -> (String, String) {
     let pk = secret.public_key().expect("public key");
     let alg = secret.algorithm().to_owned();
@@ -68,6 +70,11 @@ fn hybrid_delegatee_supports_all_eight_classical_and_pq_account_delegators() {
         )
         .expect("mint hybrid delegatee key");
         assert_eq!(key.delegator_did(), expected_delegator_did);
+        // Key-separation invariant (`F2`): signing and KEM `secp256k1` points MUST differ.
+        assert_ne!(
+            key.signing_public_key().secp256k1(),
+            key.kem_public_key().secp256k1()
+        );
         key.verify_at(FIXED_EPOCH_MS).expect("key verifies");
 
         let msg = b"hybrid session signed payload";
@@ -88,9 +95,10 @@ fn hybrid_delegatee_supports_all_eight_classical_and_pq_account_delegators() {
         // 2. External wallet `HybridDelegationBuilder` `(entity, type)` flow.
         let (entity, alg_type) = encoded_account_parts(&account_secret);
         let builder = HybridDelegationBuilder::new_with_rng(entity, alg_type, &mut rng)
+            .expect("builder new_with_rng")
             .set_ttl(DEFAULT_DELEGATION_TTL_MS)
             .set_ts(FIXED_EPOCH_MS);
-        let proof = builder.unsigned_proof();
+        let proof = builder.unsigned_proof().expect("unsigned proof");
         assert!(proof.starts_with("rings-delegation-v1\n"));
         let ext_sig = account_secret
             .sign_raw(proof.as_bytes())
@@ -105,7 +113,7 @@ fn hybrid_delegatee_supports_all_eight_classical_and_pq_account_delegators() {
 }
 
 #[test]
-fn hybrid_delegatee_compact_128_byte_seed_persistence_and_tamper_rejection() {
+fn hybrid_delegatee_compact_128_byte_seed_persistence_and_tightness_rejection() {
     let mut rng = Hc128Rng::seed_from_u64(928);
     let mldsa_root = SigningSecretKey::random_ml_dsa_44_with_rng(&mut rng);
     let key = HybridDelegateeKey::new_with_signing_key_and_rng(
@@ -153,7 +161,7 @@ fn hybrid_delegatee_compact_128_byte_seed_persistence_and_tamper_rejection() {
     let mut raw_seed = hex::decode(&seed_hex).expect("decode seed hex");
     raw_seed[80] ^= 0x01;
     json_val["delegatee_seed"] = serde_json::Value::String(hex::encode(raw_seed));
-    assert!(serde_json::from_value::<HybridDelegateeKey>(json_val.clone()).is_err());
+    assert!(serde_json::from_value::<HybridDelegateeKey>(json_val).is_err());
 
     // Tampering with `delegatee_did` inside serialized `HybridDelegation` MUST fail `TryFrom`!
     let mut del_json = serde_json::to_value(&del).expect("del json");
@@ -163,6 +171,47 @@ fn hybrid_delegatee_compact_128_byte_seed_persistence_and_tamper_rejection() {
             .into_did_string(),
     );
     assert!(serde_json::from_value::<HybridDelegation>(del_json).is_err());
+
+    // Tightness (`F2` + `M2` + `M3`):
+    // 1. Reusing the signing `secp256k1` curve point in `delegatee_kem_pubkey` MUST fail `HybridDelegation::new`.
+    let reused_kem_pk = Secp256k1MlKem768PublicKey::new(
+        del.delegatee_signing_pubkey().secp256k1(),
+        del.delegatee_kem_pubkey().ml_kem_768().clone(),
+    )
+    .expect("valid kem pk components");
+    assert!(matches!(
+        HybridDelegation::new(
+            del.delegatee_signing_pubkey().clone(),
+            reused_kem_pk,
+            del.delegator().clone(),
+            del.ttl_ms(),
+            1_700_000_000_000,
+            vec![0u8; 2420],
+        ),
+        Err(Error::InvalidPublicKey)
+    ));
+
+    // 2. Wrong-length `delegator_signature` MUST fail `HybridDelegation::new` and deserialization (`M2`).
+    assert!(matches!(
+        HybridDelegation::new(
+            del.delegatee_signing_pubkey().clone(),
+            del.delegatee_kem_pubkey().clone(),
+            del.delegator().clone(),
+            del.ttl_ms(),
+            1_700_000_000_000,
+            vec![0u8; 64],
+        ),
+        Err(Error::VerifySignatureFailed)
+    ));
+
+    // 3. Malformed delegator strings MUST fail `unsigned_proof()` closed rather than emitting `Did::default()` (`M3`).
+    let bad_builder = HybridDelegationBuilder::new_with_rng(
+        "not-a-valid-key".into(),
+        "unknown-alg".into(),
+        &mut rng,
+    )
+    .expect("builder init");
+    assert!(bad_builder.unsigned_proof().is_err());
 
     // Validity window & `DelegatorAuthorization::Established` vs `Verify`.
     let msg = b"window test";

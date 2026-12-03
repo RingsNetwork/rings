@@ -4,7 +4,8 @@
 //! Basis & Security Laws:
 //! - **Tightness**: [`Secp256k1MlKem768PublicKey`](crate::ecc::kem::Secp256k1MlKem768PublicKey) validates both the SEC1 compressed non-identity
 //!   `secp256k1` curve point (`NonIdentityPoint<Secp256k1>`) and the FIPS 203 §7.2 `ML-KEM-768`
-//!   modulus check (`EncapsulationKey768::new`) at construction and deserialization.
+//!   modulus check (`EncapsulationKey768::new`) once at construction and deserialization, caching
+//!   the parsed heap-boxed `EncapsulationKey768`.
 //! - **IND-CCA2 Hybrid Combiner**: The `32`-byte shared secret derives via `HKDF-SHA256` over
 //!   `ss_k256 (32 B) ‖ ss_mlkem768 (32 B)` salted by caller `domain` and bound in `info` to the
 //!   complete public-key and ciphertext transcript
@@ -12,9 +13,9 @@
 //!   preserving IND-CCA2 security whenever *either* `secp256k1` CDH or `ML-KEM-768` Module-LWE
 //!   remains secure (#928, #1401).
 //! - **Seed-First & Heap-Boxed WASM Layout**: Secret keys persist as `96`-byte seeds
-//!   (`32 B` `secp256k1` + `64 B` `ML-KEM-768` `d ‖ z`), while expanded NTT decapsulation matrices
-//!   and `1,088`-byte ciphertexts reside on the heap (`Box` / `Zeroizing`), protecting `wasm32`'s
-//!   `1 MiB` linear stack.
+//!   (`32 B` `secp256k1` + `64 B` `ML-KEM-768` `d ‖ z`), caching their derived public key and
+//!   expanded NTT decapsulation matrices on the heap (`Box` / `Zeroizing`), protecting `wasm32`'s
+//!   `1 MiB` linear stack and avoiding per-decapsulation scalar multiplications.
 
 #![deny(missing_docs)]
 
@@ -76,17 +77,38 @@ pub type MlKem768PublicKey = BoxedPublicKey<ML_KEM_768_PUBLIC_KEY_BYTES>;
 pub type MlKem768Ciphertext = BoxedPublicKey<ML_KEM_768_CIPHERTEXT_BYTES>;
 
 /// Validated hybrid `secp256k1` + `ML-KEM-768` encapsulation (public) key (`1,217` raw bytes).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedHybridKemPublicKey")]
 pub struct Secp256k1MlKem768PublicKey {
     /// Classical SEC1 compressed `secp256k1` public key (`33` bytes).
     secp256k1: PublicKey<33>,
     /// Post-quantum FIPS 203 `ML-KEM-768` encapsulation key (`1,184` bytes, heap-boxed).
     ml_kem_768: MlKem768PublicKey,
+    /// Pre-validated heap-boxed `EncapsulationKey768` derived bijectively from `ml_kem_768`.
+    #[serde(skip)]
+    parsed_ek: Box<EncapsulationKey768>,
 }
+
+impl std::fmt::Debug for Secp256k1MlKem768PublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Secp256k1MlKem768PublicKey")
+            .field("secp256k1", &self.secp256k1)
+            .field("ml_kem_768", &self.ml_kem_768)
+            .finish()
+    }
+}
+
+impl PartialEq for Secp256k1MlKem768PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.secp256k1 == other.secp256k1 && self.ml_kem_768 == other.ml_kem_768
+    }
+}
+
+impl Eq for Secp256k1MlKem768PublicKey {}
 
 /// Raw deserialization mirror validated by [`Secp256k1MlKem768PublicKey::new`].
 #[derive(Deserialize)]
+#[serde(rename = "Secp256k1MlKem768PublicKey")]
 struct UncheckedHybridKemPublicKey {
     /// Raw SEC1 `secp256k1` public key candidate.
     secp256k1: PublicKey<33>,
@@ -114,6 +136,7 @@ pub struct Secp256k1MlKem768Ciphertext {
 
 /// Raw deserialization mirror validated by [`Secp256k1MlKem768Ciphertext::new`].
 #[derive(Deserialize)]
+#[serde(rename = "Secp256k1MlKem768Ciphertext")]
 struct UncheckedHybridKemCiphertext {
     /// Raw ephemeral SEC1 `secp256k1` public key candidate.
     secp256k1_ephemeral: PublicKey<33>,
@@ -175,10 +198,11 @@ impl Secp256k1MlKem768PublicKey {
     /// point and the FIPS 203 §7.2 `ML-KEM-768` modulus invariant.
     pub fn new(secp256k1: PublicKey<33>, ml_kem_768: MlKem768PublicKey) -> Result<Self> {
         let _ = NonIdentityPoint::<Secp256k1>::try_from(secp256k1)?;
-        let _ = parse_encapsulation_key(&ml_kem_768)?;
+        let parsed_ek = parse_encapsulation_key(&ml_kem_768)?;
         Ok(Self {
             secp256k1,
             ml_kem_768,
+            parsed_ek,
         })
     }
 
@@ -222,7 +246,7 @@ impl Secp256k1MlKem768PublicKey {
         let ephem_sk = SecretKey::random_with_rng(rng);
         let mut kem_rand = Zeroizing::new([0u8; 32]);
         rng.fill_bytes(&mut *kem_rand);
-        self.encapsulate_deterministic_inner(domain, &ephem_sk, &kem_rand)
+        self.encapsulate_deterministic(domain, &ephem_sk, &kem_rand)
     }
 
     /// Encapsulate a fresh `32`-byte shared secret to `self` under `domain` using [`SystemEntropy`].
@@ -236,8 +260,8 @@ impl Secp256k1MlKem768PublicKey {
         self.encapsulate_with_rng(domain, &mut SystemEntropy)
     }
 
-    /// Deterministic encapsulation core over explicit ephemeral randomness `(ephem_sk, kem_m)`.
-    fn encapsulate_deterministic_inner(
+    /// Deterministic encapsulation over explicit ephemeral randomness `(ephem_sk, kem_m)`.
+    pub fn encapsulate_deterministic(
         &self,
         domain: &[u8],
         ephem_sk: &SecretKey,
@@ -251,9 +275,8 @@ impl Secp256k1MlKem768PublicKey {
         let ss_k256 = peer_point.shared_secret(&ephem_scalar);
         let ephem_pk = ephem_sk.pubkey();
 
-        let ek = parse_encapsulation_key(&self.ml_kem_768)?;
         let m_arr = Zeroizing::new(MlKemB32::from(*kem_m));
-        let (ct_kem, ss_kem_raw) = ek.encapsulate_deterministic(&m_arr);
+        let (ct_kem, ss_kem_raw) = self.parsed_ek.encapsulate_deterministic(&m_arr);
         let mut ss_kem = Zeroizing::new([0u8; 32]);
         ss_kem.copy_from_slice(ss_kem_raw.as_slice());
 
@@ -313,6 +336,8 @@ pub struct Secp256k1MlKem768SecretKey {
     ml_kem_seed: Zeroizing<[u8; ML_KEM_768_SEED_BYTES]>,
     /// Heap-allocated expanded FIPS 203 `ML-KEM-768` decapsulation key.
     ml_kem_dk: Box<DecapsulationKey768>,
+    /// Precomputed heap-boxed hybrid encapsulation key reused during [`Self::decapsulate`].
+    cached_pk: Box<Secp256k1MlKem768PublicKey>,
 }
 
 impl std::fmt::Debug for Secp256k1MlKem768SecretKey {
@@ -337,24 +362,33 @@ impl PartialEq for Secp256k1MlKem768SecretKey {
 impl Eq for Secp256k1MlKem768SecretKey {}
 
 impl Secp256k1MlKem768SecretKey {
-    /// Construct a hybrid decapsulation key from a `secp256k1` [`SecretKey`] and a `64`-byte
-    /// `ML-KEM-768` seed `d ‖ z`.
-    pub fn from_parts(secp256k1: SecretKey, ml_kem_seed: [u8; ML_KEM_768_SEED_BYTES]) -> Self {
-        let seed_zeroizing = Zeroizing::new(ml_kem_seed);
+    /// Construct a hybrid decapsulation key from a `secp256k1` [`SecretKey`] and a borrowed
+    /// `64`-byte `ML-KEM-768` seed `d ‖ z`.
+    pub fn from_parts(
+        secp256k1: SecretKey,
+        ml_kem_seed: &[u8; ML_KEM_768_SEED_BYTES],
+    ) -> Result<Self> {
+        let seed_zeroizing = Zeroizing::new(*ml_kem_seed);
         let mut seed_arr = MlKemSeed::from(*seed_zeroizing);
         let dk = Box::new(DecapsulationKey768::from_seed(seed_arr));
         seed_arr.zeroize();
-        Self {
+        let ek_bytes = dk.encapsulation_key().to_bytes();
+        let ml_kem_pk = MlKem768PublicKey::from_exact_u8(ek_bytes.as_slice())?;
+        let cached_pk = Box::new(Secp256k1MlKem768PublicKey::new(
+            secp256k1.pubkey(),
+            ml_kem_pk,
+        )?);
+        Ok(Self {
             secp256k1,
             ml_kem_seed: seed_zeroizing,
             ml_kem_dk: dk,
-        }
+            cached_pk,
+        })
     }
 
     /// Construct from a compact `96`-byte seed `k256_scalar (32 B) ‖ mlkem768_seed (64 B)`.
-    pub fn from_seed(seed: [u8; HYBRID_KEM_SEED_BYTES]) -> Result<Self> {
-        let wrapped = Zeroizing::new(seed);
-        Self::from_seed_slice(&*wrapped)
+    pub fn from_seed(seed: &[u8; HYBRID_KEM_SEED_BYTES]) -> Result<Self> {
+        Self::from_seed_slice(seed.as_slice())
     }
 
     /// Construct from an exact `96`-byte seed slice.
@@ -370,19 +404,19 @@ impl Secp256k1MlKem768SecretKey {
         let mut kem_arr = Zeroizing::new([0u8; ML_KEM_768_SEED_BYTES]);
         kem_arr.copy_from_slice(kem_raw);
         let secp256k1 = SecretKey::from_bytes(*k256_arr)?;
-        Ok(Self::from_parts(secp256k1, *kem_arr))
+        Self::from_parts(secp256k1, &kem_arr)
     }
 
     /// Generate a fresh hybrid decapsulation key from an explicit RNG.
-    pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
+    pub fn random_with_rng(rng: &mut impl RngCore) -> Result<Self> {
         let secp256k1 = SecretKey::random_with_rng(rng);
         let mut kem_seed = Zeroizing::new([0u8; ML_KEM_768_SEED_BYTES]);
         rng.fill_bytes(&mut *kem_seed);
-        Self::from_parts(secp256k1, *kem_seed)
+        Self::from_parts(secp256k1, &kem_seed)
     }
 
     /// Generate a fresh hybrid decapsulation key using [`SystemEntropy`].
-    pub fn random() -> Self {
+    pub fn random() -> Result<Self> {
         Self::random_with_rng(&mut SystemEntropy)
     }
 
@@ -409,14 +443,14 @@ impl Secp256k1MlKem768SecretKey {
         &self.secp256k1
     }
 
-    /// Derive the corresponding [`Secp256k1MlKem768PublicKey`].
+    /// Borrow the cached [`Secp256k1MlKem768PublicKey`].
+    pub fn public_key_ref(&self) -> &Secp256k1MlKem768PublicKey {
+        &self.cached_pk
+    }
+
+    /// Return a clone of the cached [`Secp256k1MlKem768PublicKey`].
     pub fn public_key(&self) -> Result<Secp256k1MlKem768PublicKey> {
-        let ek_bytes = self.ml_kem_dk.encapsulation_key().to_bytes();
-        let ml_kem_pk = MlKem768PublicKey::from_exact_u8(ek_bytes.as_slice())?;
-        Ok(Secp256k1MlKem768PublicKey {
-            secp256k1: self.secp256k1.pubkey(),
-            ml_kem_768: ml_kem_pk,
-        })
+        Ok((*self.cached_pk).clone())
     }
 
     /// Decapsulate `ciphertext` under `domain`, returning the `32`-byte hybrid shared secret.
@@ -439,9 +473,12 @@ impl Secp256k1MlKem768SecretKey {
         let mut ss_kem = Zeroizing::new([0u8; 32]);
         ss_kem.copy_from_slice(ss_kem_raw.as_slice());
 
-        let pk = self.public_key()?;
         Ok(combine_shared_secrets(
-            domain, &ss_k256, &ss_kem, &pk, ciphertext,
+            domain,
+            &ss_k256,
+            &ss_kem,
+            &self.cached_pk,
+            ciphertext,
         ))
     }
 }

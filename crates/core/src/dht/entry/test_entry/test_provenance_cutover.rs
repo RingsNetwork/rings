@@ -248,7 +248,19 @@ fn test_floor_bounds_proof_supremum_conflicting_retract_and_restart_floor() -> R
         MAX_PROOF_BUNDLE_BYTES,
     )
     .ok_or_else(|| Error::InvalidMessage("single widest proof must encode".into()))?;
+    assert!(one_encoded.len() < 8_600);
     assert!(one_encoded.len() * crate::consts::ENTRY_DATA_MAX_LEN < MAX_PROOF_BUNDLE_BYTES);
+    let shared_slh_batches: Vec<SignedDataMutation> = (0..ENTRY_PROOF_MAX_LEN)
+        .map(|idx| {
+            let mut item = widest_mutation.clone();
+            item.leaf_index = u32::try_from(idx % 1024).unwrap_or(0);
+            item.claim.version.counter = u32::try_from(idx).unwrap_or(0);
+            item
+        })
+        .collect();
+    let dedup_len = super::super::provenance::encoded_proof_bundle_len(&shared_slh_batches)?;
+    assert!(dedup_len < MAX_PROOF_BUNDLE_BYTES);
+
     let mut widest_classical = widest_mutation.clone();
     widest_classical.proof.delegation = Delegation::widest_classical_for_test();
     let one_classical = super::super::provenance::encode_proof_bundle_bounded(
@@ -257,6 +269,26 @@ fn test_floor_bounds_proof_supremum_conflicting_retract_and_restart_floor() -> R
     )
     .ok_or_else(|| Error::InvalidMessage("single widest classical proof must encode".into()))?;
     assert!(one_classical.len() * ENTRY_PROOF_MAX_LEN < MAX_PROOF_BUNDLE_BYTES);
+
+    // Refusal law (#1401): when distinct `SLH-DSA-SHA2-128s` delegations exceed
+    // `MAX_PROOF_BUNDLE_BYTES`, `check_tombstone_bound` refuses with `EntryElementsExceedMax`
+    // rather than admitting a carrier whose proofs `WireEntryCrdt` would silently truncate.
+    let overflow_distinct_count = (MAX_PROOF_BUNDLE_BYTES / one_encoded.len()) + 32;
+    let mut overflow_entry = Entry::new(topic, vec![Bytes::from("x")], EntryKind::Data);
+    overflow_entry.crdt.proofs = (0..overflow_distinct_count)
+        .map(|idx| {
+            let mut item = widest_mutation.clone();
+            let mut pk_bytes = [0xAAu8; 32];
+            pk_bytes[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+            item.proof.delegation = Delegation::widest_with_slh_pubkey_for_test(pk_bytes);
+            item
+        })
+        .collect();
+    assert!(matches!(
+        overflow_entry.check_tombstone_bound(),
+        Err(Error::EntryElementsExceedMax { count, bound })
+            if count > bound && bound == MAX_PROOF_BUNDLE_BYTES
+    ));
 
     let d1 = EntryDot::for_index(EntryVersion::new(NOW_MS + 10, attacker, attacker), 0)?;
     let d2 = EntryDot::for_index(EntryVersion::new(NOW_MS + 20, attacker, attacker), 0)?;
