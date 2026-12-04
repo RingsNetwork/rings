@@ -96,11 +96,22 @@ const ONION_SESSION_TICK_MS: u128 = 10_000;
 
 /// Period in milliseconds between background hop-key refreshes on an active session (`60 s`).
 ///
-/// Law (KEM rotation survival, #1404 / #1410): `T_heartbeat (30 s) + ONION_ROUTE_KEY_REFRESH_MS
-/// (60 s) + ONION_ADMISSION_WINDOW_MS (150 s) < ONION_KEM_ROTATION_GRACE_MS (300 s)`, so every
-/// active session refreshes its route's hop KEM keys and drains pre-rotation SURBs before any
-/// rotated hop evicts its retired `onion_kem_secret`.
+/// Law (KEM rotation survival, #1404 / #1410): even under the maximum permitted registry
+/// heartbeat bound (`DEFAULT_TTL_MS / 2 = 300 s`), `300 s + ONION_ROUTE_KEY_REFRESH_MS (60 s) +
+/// ONION_ADMISSION_WINDOW_MS (150 s) + TS_OFFSET_TOLERANCE_MS (60 s) <=
+/// ONION_KEM_ROTATION_GRACE_MS (600 s)`, so every active session refreshes its route's hop KEM
+/// keys and drains pre-rotation SURBs before any rotated hop evicts its retired
+/// `onion_kem_secret`.
 const ONION_ROUTE_KEY_REFRESH_MS: u128 = 60_000;
+
+const _: () = assert!(
+    (rings_core::consts::DEFAULT_TTL_MS as u128 / 2)
+        + ONION_ROUTE_KEY_REFRESH_MS
+        + crate::onion::circuit::ONION_ADMISSION_WINDOW_MS
+        + rings_core::consts::TS_OFFSET_TOLERANCE_MS
+        <= crate::processor::ONION_KEM_ROTATION_GRACE_MS,
+    "ONION_KEM_ROTATION_GRACE_MS must cover max heartbeat + route refresh + SURB lifetime + clock tolerance"
+);
 
 /// Commands and events queued between a stream and its driver.
 pub(crate) const ONION_SESSION_QUEUE: usize = 32;

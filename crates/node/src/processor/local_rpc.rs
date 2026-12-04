@@ -366,6 +366,7 @@ impl Node {
                     })?;
                 let next = DelegateeKey::from_str(raw_key)?;
                 self.renew_delegatee_key(next, self.clock().now_ms())?;
+                self.republish_registrations().await;
                 return Ok(serde_json::to_value(self.signing_horizon_snapshot())?);
             }
             "lookupRegistry" => {

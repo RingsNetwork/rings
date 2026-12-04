@@ -947,7 +947,7 @@ fn test_short_ttl_consecutive_renewals_preserve_retired_kem_drain_window() {
         .collect();
     assert_eq!(live_after_drain, vec![k1.clone()]);
 
-    let r4_ms = t0 + 550_000;
+    let r4_ms = drained_ms + 10_000;
     let d4 = DelegateeKey::new_with_seckey_at(&delegator, short_ttl_ms, r4_ms).expect("d4");
     ring.renew_with(r4_ms, |_| Ok(d4), |_, _| Ok(()))
         .expect("r4 renewal");

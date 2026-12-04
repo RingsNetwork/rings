@@ -126,12 +126,25 @@ impl_node_rpc! {
         // The reply is the answer: the caller's offer, carried out of band, prevails over this
         // node's own sent overlay offer to the caller (`Law (Tie-break)`), so a caller without
         // the API token, which cannot reach `acceptAnswer`, is never handed a counter-offer.
-        let answer_payload = self
+        let answer_payload = match self
             .swarm
-            .answer_offer(offer_payload)
+            .answer_offer_step(offer_payload)
             .await
             .map_err(ServerError::AnswerOffer)?
-            .into_inner();
+        {
+            rings_core::swarm::OfferReply::Answer(Some(payload)) => payload,
+            rings_core::swarm::OfferReply::Answer(None) => {
+                return Err(ServerError::AnswerOffer(
+                    rings_core::error::Error::Transport(
+                        rings_transport::error::Error::UnsupportedOperation(
+                            "HTTP answerOffer requires a responder reply payload".to_string(),
+                        ),
+                    ),
+                )
+                .into());
+            }
+            rings_core::swarm::OfferReply::CounterOffer(payload) => payload,
+        };
 
         tracing::debug!("connect_peer_via_ice response: {:?}", answer_payload);
         let encoded = answer_payload

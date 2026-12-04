@@ -319,16 +319,29 @@ impl Processor {
             ));
         }
         let exchange = async {
-            let reply = remote.answer_offer(&offer).await?;
-            if OfferReplyKind::from_payload(&reply)? == OfferReplyKind::CounterOffer {
-                self.answer_counter_offer(remote, peer, reply).await?;
-                return Ok(HttpExchange::PeerHandshake);
+            let mut outbound = offer;
+            for _ in 0..usize::from(rings_transport::core::transport::MAX_HANDSHAKE_STEPS) {
+                let reply = remote.answer_offer(&outbound).await?;
+                if OfferReplyKind::from_payload(&reply)? == OfferReplyKind::CounterOffer {
+                    self.answer_counter_offer(remote, peer, reply).await?;
+                    return Ok(HttpExchange::PeerHandshake);
+                }
+                match self
+                    .swarm
+                    .accept_answer_step_for(attempt, reply)
+                    .await
+                    .map_err(|error| {
+                        HandshakeFailure::from_stage(peer, Error::AcceptAnswer, error)
+                    })? {
+                    None => return Ok(HttpExchange::Accepted),
+                    Some(next_offer) => outbound = next_offer,
+                }
             }
-            self.swarm
-                .accept_answer_for(attempt, reply)
-                .await
-                .map_err(|error| HandshakeFailure::from_stage(peer, Error::AcceptAnswer, error))
-                .map(|()| HttpExchange::Accepted)
+            Err(HandshakeFailure::Failed(Error::AcceptAnswer(
+                CoreError::InvalidMessage(
+                    "HTTP handshake exceeded MAX_HANDSHAKE_STEPS".to_string(),
+                ),
+            )))
         };
         match exchange.await {
             Ok(HttpExchange::Accepted) => Ok(attempt),

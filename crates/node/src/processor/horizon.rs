@@ -45,10 +45,10 @@ use crate::error::Result;
 /// operator can rotate the delegation before the process ends.
 pub const SIGNING_HORIZON_LEAD_MS: u128 = 24 * 60 * 60 * 1000;
 
-/// Maximum grace window (`5` minutes, `2 * ONION_ADMISSION_WINDOW_MS`) during which a retired
-/// onion KEM decapsulation key stays eligible for `OnionHeader::peel` while descriptor
-/// republication settles across peers (#1404, #1410).
-pub(crate) const ONION_KEM_ROTATION_GRACE_MS: u128 = 5 * 60 * 1000;
+/// Maximum grace window (`10` minutes, `DEFAULT_TTL_MS`) during which a retired onion KEM
+/// decapsulation key stays eligible for `OnionHeader::peel` while descriptor republication,
+/// client route refresh, and pre-rotation SURBs drain across peers (#1404, #1410).
+pub(crate) const ONION_KEM_ROTATION_GRACE_MS: u128 = 10 * 60 * 1000;
 
 /// What a node can do at one instant, by its own delegation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

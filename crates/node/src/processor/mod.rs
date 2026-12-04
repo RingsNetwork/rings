@@ -127,6 +127,7 @@ pub use handshake::OfferReplyKind;
 pub use horizon::DelegationHorizon;
 pub(crate) use horizon::SessionKeyRing;
 pub use horizon::SigningState;
+pub(crate) use horizon::ONION_KEM_ROTATION_GRACE_MS;
 pub use horizon::SIGNING_HORIZON_LEAD_MS;
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 pub(crate) use local_rpc::BrowserDirectoryEndpoint;
@@ -313,6 +314,13 @@ impl Node {
                 Ok(())
             },
         )?;
+        self.registration_readiness.notify_renewal();
+        if self.listener_lifecycle_lock.try_lock().is_some() && self.swarm.admitted_edges() > 0 {
+            let node = self.clone();
+            let _ = self.tasks.spawn(async move {
+                node.republish_registrations().await;
+            });
+        }
         Ok(horizon)
     }
 
