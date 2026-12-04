@@ -70,6 +70,7 @@ pub use credentials::TurnTicketAuthority;
 pub use credentials::TurnTicketClaims;
 pub use credentials::TurnTicketControlRequest;
 pub use credentials::TurnTicketIntent;
+pub use credentials::TurnTicketKeyRotationError;
 pub use credentials::TurnTicketKeyring;
 pub use credentials::TurnTicketMinter;
 pub use credentials::TurnTicketSubject;
@@ -436,8 +437,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turn_server_keeps_established_allocation_alive_across_delegation_expiry() -> Result<()>
-    {
+    async fn turn_server_keeps_established_allocation_alive_across_expiry_and_key_rotation(
+    ) -> Result<()> {
         let ts_ms = 1_700_000_000_000_u128;
         let ttl_ms = 30_000_u64;
         let clock = Arc::new(ManualClock::new(ts_ms));
@@ -470,8 +471,15 @@ mod tests {
         let relay_conn = client.allocate().await?;
         let relay_addr = relay_conn.local_addr()?;
 
+        // Multiple rotations cannot revoke the still-valid ticket.
+        server.auth_handler().rotate_generated_ticket_key()?;
+        server.auth_handler().rotate_generated_ticket_key()?;
+
         // Advance clock past initial delegation expiry.
         clock.set(ts_ms + u128::from(ttl_ms) + 10_000);
+        // The allocation's key lease must outlive ticket expiry and subsequent rotations.
+        server.auth_handler().rotate_generated_ticket_key()?;
+        server.auth_handler().rotate_generated_ticket_key()?;
 
         // Creating a brand-new allocation with the expired delegation fails.
         let second_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);

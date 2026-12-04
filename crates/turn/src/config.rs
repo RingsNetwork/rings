@@ -181,6 +181,8 @@ pub struct TurnServerConfig {
     /// Optional upper bound applied to multi-allocation `PrincipalLease` ticket TTLs (`None` = uncapped).
     pub max_lease_ttl: Option<Duration>,
     /// Optional interval at which `TurnServer` automatically rotates its active symmetric AEAD ticket key.
+    /// Retains keys through ticket expiry and live allocations; defers rotation when all 256 IDs
+    /// are retained. Explicit operator keys remain pinned for independently issued tickets.
     pub ticket_key_rotation: Option<Duration>,
     /// Maximum number of active peer IP permissions retained concurrently per allocation.
     pub max_permissions_per_allocation: usize,

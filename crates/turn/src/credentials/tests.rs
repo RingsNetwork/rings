@@ -50,10 +50,10 @@ fn stateless_turn_ticket_round_trips_fits_rfc5389_and_rejects_tampering() {
     keyring.rotate(8, [0x55; 32]).unwrap();
     assert_eq!(keyring.open(&decoded_ticket).unwrap(), claims);
 
-    // Rotating a second time evicts key_id 7 while keeping key_id 8 active.
+    // Repeated rotation must preserve both operator-issued ticket keys.
     let sealed_v8 = keyring.seal(&claims).unwrap();
     keyring.rotate(9, [0x66; 32]).unwrap();
-    assert!(keyring.open(&decoded_ticket).is_err());
+    assert_eq!(keyring.open(&decoded_ticket).unwrap(), claims);
     assert_eq!(keyring.open(&sealed_v8).unwrap(), claims);
 
     // Bit-flip anywhere in `key_id`, `nonce`, ciphertext, or Poly1305 tag must fail AEAD open.

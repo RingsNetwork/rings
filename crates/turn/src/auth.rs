@@ -95,7 +95,7 @@ impl DelegationAuthHandler {
     ) -> Self {
         Self {
             policy,
-            authority,
+            authority: authority.with_time_source(Arc::clone(&clock)),
             clock,
         }
     }
@@ -132,9 +132,18 @@ impl DelegationAuthHandler {
         self.authority.server_kem_pubkey()
     }
 
-    /// Rotate the active symmetric AEAD ticket key to `(next_key_id, next_key)`.
+    /// Install a pinned operator key, failing if its ID still protects tickets or allocations.
     pub fn rotate_ticket_key(&self, next_key_id: u8, next_key: [u8; 32]) -> Result<()> {
-        Ok(self.authority.rotate_ticket_key(next_key_id, next_key)?)
+        Ok(self
+            .authority
+            .rotate_ticket_key_at(next_key_id, next_key, self.clock.now_ms())?)
+    }
+
+    /// Generate a local rotation key using the same clock as issuance and authentication.
+    pub(crate) fn rotate_generated_ticket_key(&self) -> Result<u8> {
+        Ok(self
+            .authority
+            .rotate_generated_ticket_key_at(self.clock.now_ms())?)
     }
 
     /// Validate a control-plane [`TurnTicketControlRequest`] against `self.policy` at `now_ms`,
@@ -214,7 +223,7 @@ impl DelegationAuthHandler {
             None => false,
         };
         let ticket = StatelessTurnTicket::from_stun_username(username)?;
-        let claims = self.authority.open_ticket(&ticket)?;
+        let (claims, key_lease) = self.authority.open_ticket_with_lease(&ticket)?;
         let now_ms = self.clock.now_ms();
         if !established_allocation && claims.is_expired_at(now_ms) {
             return Err(TurnError::Core(rings_core::error::Error::DelegationExpired));
@@ -228,6 +237,7 @@ impl DelegationAuthHandler {
         let key = generate_auth_key(username, realm, &credential);
         Ok((
             VerifiedTurnAuth {
+                key_lease,
                 session_id: claims.session_id,
                 subject: claims.subject,
                 expires_at_ms: claims.expires_at_ms,

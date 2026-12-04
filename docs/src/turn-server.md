@@ -114,6 +114,23 @@ Options:
      --allow-did 0x1111111111111111111111111111111111111111,0x2222222222222222222222222222222222222222
    ```
 
+### Ticket key rotation
+
+`--ticket-key-rotation-secs` periodically generates a new sealing key. Earlier generated keys
+remain available until every ticket they issued has expired and every pending request,
+established allocation, and cached deletion response has released its key lease. Expiry alone
+does not revoke an established allocation.
+
+The one-byte ticket key ID limits the ring to 256 keys. If all IDs are still needed, automatic
+rotation logs a warning and defers until a later interval; it keeps issuing with the current
+key. Long-lived tickets and allocations can therefore delay rotation. Explicit operator keys,
+including `--ticket-key` and keys installed through `rotate_ticket_key`, stay pinned because
+independent issuers may mint tickets whose expiration the server cannot observe. Manual
+rotation returns an error if the requested ID is still in use.
+
+Generated keys are held in memory. Restarting the server discards those keys and allocations;
+automatic rotation does not provide persistent ticket validity across restarts.
+
 ## TURN over TCP (`?transport=tcp`) and `turns://`
 
 `rings-turn` automatically binds **both UDP and TCP** listeners on `--listen` (capped at `512`

@@ -192,6 +192,18 @@ Options:
      --allow-did 0x1111111111111111111111111111111111111111,0x2222222222222222222222222222222222222222
    ```
 
+### Ticket key rotation
+
+`--ticket-key-rotation-secs` generates a new sealing key at each interval. Generated keys remain
+available until their tickets expire and their pending requests, allocations, and cached deletion
+responses release them. The ring holds at most 256 key IDs. When no ID is safely reusable,
+automatic rotation logs a warning and defers; issuance continues with the current key.
+
+Explicit operator keys (`--ticket-key` or `rotate_ticket_key`) stay pinned because independent
+issuers can mint tickets with unobserved expiration times. Manual rotation rejects IDs still in
+use. Long-lived tickets and allocations can delay rotation. Generated keys are in memory only
+and are lost on restart, along with allocations.
+
 ## Configuring Rings Nodes to Use `rings-turn`
 
 - **Anonymous overlay ticket mode (`rings-turn-service`)**: acquire `turn://tkt-…:<pass>@host:port` over `turn.ticket` (`rings-turn-service ticket` or `request_turn_ticket`) and pass the resulting pre-issued credential URL to `ice_servers`.

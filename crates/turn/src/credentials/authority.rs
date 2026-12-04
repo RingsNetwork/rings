@@ -34,6 +34,9 @@ use super::has_turn_kem_query_param;
 use super::StatelessTurnTicket;
 use super::TurnCredentials;
 use super::TurnTicketClaims;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+use super::TurnTicketKeyLease;
+use super::TurnTicketKeyRotationError;
 use super::TurnTicketKeyring;
 use super::TurnTicketSubject;
 use super::TURN_KEM_DOMAIN;
@@ -565,6 +568,13 @@ impl TurnTicketAuthority {
         auth
     }
 
+    /// Keep direct authority calls on the same clock as the enclosing server's authentication.
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
+    pub(crate) fn with_time_source(mut self, clock: SharedClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
     /// Configure an upper bound in milliseconds applied to issued `PrincipalLease` tickets.
     pub const fn with_max_lease_ttl_ms(mut self, max_lease_ttl_ms: Option<u64>) -> Self {
         self.max_lease_ttl_ms = max_lease_ttl_ms;
@@ -619,12 +629,38 @@ impl TurnTicketAuthority {
             .active_key_id()
     }
 
-    /// Rotate the active symmetric AEAD ticket key to `(next_key_id, next_key)`.
-    pub fn rotate_ticket_key(&self, next_key_id: u8, next_key: [u8; 32]) -> Result<()> {
+    /// Install a pinned operator key, failing if its ID still protects tickets or allocations.
+    pub fn rotate_ticket_key(
+        &self,
+        next_key_id: u8,
+        next_key: [u8; 32],
+    ) -> std::result::Result<(), TurnTicketKeyRotationError> {
+        self.rotate_ticket_key_at(next_key_id, next_key, self.clock.now_ms())
+    }
+
+    /// Rotate an operator key using the server's configured clock.
+    pub(crate) fn rotate_ticket_key_at(
+        &self,
+        next_key_id: u8,
+        next_key: [u8; 32],
+        now_ms: u128,
+    ) -> std::result::Result<(), TurnTicketKeyRotationError> {
         self.keyring
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .rotate(next_key_id, next_key)
+            .rotate_at(next_key_id, next_key, now_ms)
+    }
+
+    /// Generate a locally tracked rotation key without replacing a still-retained wire ID.
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
+    pub(crate) fn rotate_generated_ticket_key_at(
+        &self,
+        now_ms: u128,
+    ) -> std::result::Result<u8, TurnTicketKeyRotationError> {
+        self.keyring
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rotate_generated_at(now_ms, &mut SystemEntropy)
     }
 
     /// Open and authenticate a [`StatelessTurnTicket`] in $O(1)$ symmetric CPU time.
@@ -633,6 +669,18 @@ impl TurnTicketAuthority {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .open(ticket)
+    }
+
+    /// Open a ticket and acquire its retention lease under the same lock as rotation.
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
+    pub(crate) fn open_ticket_with_lease(
+        &self,
+        ticket: &StatelessTurnTicket,
+    ) -> Result<(TurnTicketClaims, TurnTicketKeyLease)> {
+        self.keyring
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open_with_lease(ticket)
     }
 
     /// Directly mint operator-issued [`TurnCredentials`] for `subject` expiring at `expires_at_ms`.

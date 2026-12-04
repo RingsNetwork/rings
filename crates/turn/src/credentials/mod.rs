@@ -16,14 +16,11 @@
 //! `forall ticket, ticket.to_stun_username()?.len() <= MAX_STUN_USERNAME_BYTES`.
 
 mod authority;
+mod keyring;
 mod url;
 
 #[cfg(test)]
 mod tests;
-
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 pub use authority::generate_kem_secret_key;
 pub use authority::pack_turn_ticket_auth;
@@ -35,18 +32,14 @@ pub use authority::TurnTicketAuthority;
 pub use authority::TurnTicketControlRequest;
 pub use authority::TurnTicketIntent;
 pub use authority::TurnTicketMinter;
-use chacha20poly1305::aead::Aead;
-use chacha20poly1305::aead::KeyInit;
-use chacha20poly1305::aead::Payload;
-use chacha20poly1305::ChaCha20Poly1305;
-use chacha20poly1305::Key;
-use chacha20poly1305::Nonce;
 use hkdf::Hkdf;
-use rand::RngCore;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub(crate) use keyring::TurnTicketKeyLease;
+pub use keyring::TurnTicketKeyRotationError;
+pub use keyring::TurnTicketKeyring;
 use rings_core::dht::Did;
 use rings_core::error::Error;
 use rings_core::error::Result;
-use rings_core::utils::SystemEntropy;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Sha256;
@@ -333,242 +326,6 @@ impl StatelessTurnTicket {
     }
 }
 
-/// Build the domain-separated AEAD additional authenticated data binding `key_id`.
-fn ticket_aad_for_key_id(key_id: u8) -> [u8; TURN_STATELESS_TICKET_AAD_PREFIX.len() + 1] {
-    let mut aad = [0u8; TURN_STATELESS_TICKET_AAD_PREFIX.len() + 1];
-    if let Some(prefix) = aad.get_mut(..TURN_STATELESS_TICKET_AAD_PREFIX.len()) {
-        prefix.copy_from_slice(TURN_STATELESS_TICKET_AAD_PREFIX);
-    }
-    if let Some(last) = aad.last_mut() {
-        *last = key_id;
-    }
-    aad
-}
-
-/// Rotating symmetric `ChaCha20-Poly1305` keyring for sealing and opening [`StatelessTurnTicket`]s.
-///
-/// Cloning a keyring shares its monotonic per-key `seal_counter` across clones so concurrent seals
-/// under the same in-process key never reuse a counter value; calling [`Self::rotate`] installs a
-/// fresh counter for the new `active_key`.
-#[derive(Clone)]
-pub struct TurnTicketKeyring {
-    /// Identifier of the active sealing key.
-    active_key_id: u8,
-    /// Active 256-bit `ChaCha20-Poly1305` key used for sealing new tickets and opening current ones.
-    active_key: Zeroizing<[u8; TURN_TICKET_KEY_BYTES]>,
-    /// Optional previous `(key_id, key)` retained across rotation so recently minted tickets open cleanly.
-    previous_key: Option<(u8, Zeroizing<[u8; TURN_TICKET_KEY_BYTES]>)>,
-    /// Monotonic counter XORed into the trailing 64 bits of each 96-bit AEAD nonce.
-    seal_counter: Arc<AtomicU64>,
-}
-
-impl std::fmt::Debug for TurnTicketKeyring {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TurnTicketKeyring")
-            .field("active_key_id", &self.active_key_id)
-            .field("active_key", &"<redacted>")
-            .field(
-                "previous_key_id",
-                &self.previous_key.as_ref().map(|(id, _)| *id),
-            )
-            .finish()
-    }
-}
-
-impl Default for TurnTicketKeyring {
-    fn default() -> Self {
-        Self::random()
-    }
-}
-
-impl TurnTicketKeyring {
-    /// Generate a fresh [`TurnTicketKeyring`] (`active_key_id = 0`) using [`SystemEntropy`].
-    pub fn random() -> Self {
-        Self::random_with_rng(&mut SystemEntropy)
-    }
-
-    /// Generate a fresh [`TurnTicketKeyring`] (`active_key_id = 0`) from `rng`.
-    pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
-        let mut key = Zeroizing::new([0u8; TURN_TICKET_KEY_BYTES]);
-        rng.fill_bytes(key.as_mut_slice());
-        Self {
-            active_key_id: 0,
-            active_key: key,
-            previous_key: None,
-            seal_counter: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    /// Construct a [`TurnTicketKeyring`] from an explicit `(key_id, key)`.
-    pub fn from_active_key(key_id: u8, key: [u8; TURN_TICKET_KEY_BYTES]) -> Self {
-        Self {
-            active_key_id: key_id,
-            active_key: Zeroizing::new(key),
-            previous_key: None,
-            seal_counter: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    /// Parse a 32-byte hex-encoded symmetric key (with optional `0x` prefix) under `key_id`.
-    pub fn from_hex_key(key_id: u8, hex_str: &str) -> Result<Self> {
-        let trimmed = hex_str
-            .trim()
-            .strip_prefix("0x")
-            .or_else(|| hex_str.trim().strip_prefix("0X"))
-            .unwrap_or_else(|| hex_str.trim());
-        let raw = Zeroizing::new(hex::decode(trimmed).map_err(|_| Error::PrivateKeyBadFormat)?);
-        if raw.len() != TURN_TICKET_KEY_BYTES {
-            return Err(Error::PrivateKeyBadFormat);
-        }
-        let mut key = Zeroizing::new([0u8; TURN_TICKET_KEY_BYTES]);
-        key.copy_from_slice(&raw);
-        Ok(Self {
-            active_key_id: key_id,
-            active_key: key,
-            previous_key: None,
-            seal_counter: Arc::new(AtomicU64::new(0)),
-        })
-    }
-
-    /// Return the active `key_id`.
-    pub const fn active_key_id(&self) -> u8 {
-        self.active_key_id
-    }
-
-    /// Rotate the active sealing key to `(next_key_id, next_key)`, retaining the prior active key
-    /// in `previous_key` so in-flight tickets continue to verify until expiry.
-    pub fn rotate(&mut self, next_key_id: u8, next_key: [u8; TURN_TICKET_KEY_BYTES]) -> Result<()> {
-        if next_key_id == self.active_key_id {
-            return Err(Error::InvalidMessage(
-                "rotated TURN ticket key_id must differ from current active_key_id".to_string(),
-            ));
-        }
-        let prev = std::mem::replace(&mut self.active_key, Zeroizing::new(next_key));
-        let prev_id = self.active_key_id;
-        self.active_key_id = next_key_id;
-        self.previous_key = Some((prev_id, prev));
-        self.seal_counter = Arc::new(AtomicU64::new(0));
-        Ok(())
-    }
-
-    /// Seal `claims` under the active symmetric key using `rng` mixed with a monotonic 64-bit
-    /// counter for the 96-bit AEAD nonce.
-    pub fn seal_with_rng(
-        &self,
-        claims: &TurnTicketClaims,
-        rng: &mut impl RngCore,
-    ) -> Result<StatelessTurnTicket> {
-        let mut nonce_bytes = [0u8; 12];
-        rng.fill_bytes(&mut nonce_bytes);
-        let seq = self.seal_counter.fetch_add(1, Ordering::Relaxed);
-        if let Some(tail) = nonce_bytes.get_mut(4..12) {
-            for (dst, src) in tail.iter_mut().zip(seq.to_be_bytes()) {
-                *dst ^= src;
-            }
-        }
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.active_key.as_slice()));
-        let plaintext = claims.encode_bytes();
-        let aad = ticket_aad_for_key_id(self.active_key_id);
-        let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), Payload {
-                msg: plaintext.as_slice(),
-                aad: &aad,
-            })
-            .map_err(|_| Error::Encode)?;
-
-        let mut sealed = Box::new([0u8; STATELESS_TURN_TICKET_BYTES]);
-        if let Some(slot) = sealed.get_mut(0) {
-            *slot = self.active_key_id;
-        }
-        if let Some(slot) = sealed.get_mut(1..13) {
-            slot.copy_from_slice(&nonce_bytes);
-        }
-        let Some(body_slot) = sealed.get_mut(13..STATELESS_TURN_TICKET_BYTES) else {
-            return Err(Error::Encode);
-        };
-        if ciphertext.len() != body_slot.len() {
-            return Err(Error::Encode);
-        }
-        body_slot.copy_from_slice(&ciphertext);
-        Ok(StatelessTurnTicket(sealed))
-    }
-
-    /// Seal `claims` under the active symmetric key using [`SystemEntropy`].
-    pub fn seal(&self, claims: &TurnTicketClaims) -> Result<StatelessTurnTicket> {
-        self.seal_with_rng(claims, &mut SystemEntropy)
-    }
-
-    /// Open and authenticate a [`StatelessTurnTicket`] in $O(1)$ symmetric CPU time.
-    pub fn open(&self, ticket: &StatelessTurnTicket) -> Result<TurnTicketClaims> {
-        let raw = ticket.as_bytes();
-        let key_id = *raw.first().ok_or(Error::Decode)?;
-        let key_bytes = if key_id == self.active_key_id {
-            self.active_key.as_slice()
-        } else if let Some((prev_id, ref prev_key)) = self.previous_key {
-            if key_id == prev_id {
-                prev_key.as_slice()
-            } else {
-                return Err(Error::VerifySignatureFailed);
-            }
-        } else {
-            return Err(Error::VerifySignatureFailed);
-        };
-
-        let nonce_slice = raw.get(1..13).ok_or(Error::Decode)?;
-        let ct_slice = raw
-            .get(13..STATELESS_TURN_TICKET_BYTES)
-            .ok_or(Error::Decode)?;
-        let aad = ticket_aad_for_key_id(key_id);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
-        let plaintext = Zeroizing::new(
-            cipher
-                .decrypt(Nonce::from_slice(nonce_slice), Payload {
-                    msg: ct_slice,
-                    aad: &aad,
-                })
-                .map_err(|_| Error::VerifySignatureFailed)?,
-        );
-        TurnTicketClaims::decode_bytes(&plaintext)
-    }
-
-    /// Directly mint a [`StatelessTurnTicket`] and ready-to-use [`TurnCredentials`] for `subject`
-    /// using `rng` (intended for TURN operators pre-issuing bootstrap credentials).
-    pub fn mint_credentials_with_rng(
-        &self,
-        subject: TurnTicketSubject,
-        expires_at_ms: u64,
-        rng: &mut impl RngCore,
-    ) -> Result<(StatelessTurnTicket, TurnCredentials)> {
-        let mut session_id = [0u8; 16];
-        rng.fill_bytes(&mut session_id);
-        let mut credential_secret = Zeroizing::new([0u8; 16]);
-        rng.fill_bytes(credential_secret.as_mut_slice());
-        let credential = encode_turn_credential_secret(&credential_secret)?;
-        let claims = TurnTicketClaims {
-            session_id,
-            subject,
-            credential_secret,
-            expires_at_ms,
-        };
-        let ticket = self.seal_with_rng(&claims, rng)?;
-        let username = ticket.to_stun_username()?;
-        Ok((ticket, TurnCredentials {
-            username,
-            credential,
-        }))
-    }
-
-    /// Directly mint a [`StatelessTurnTicket`] and ready-to-use [`TurnCredentials`] for `subject`
-    /// using [`SystemEntropy`].
-    pub fn mint_credentials(
-        &self,
-        subject: TurnTicketSubject,
-        expires_at_ms: u64,
-    ) -> Result<(StatelessTurnTicket, TurnCredentials)> {
-        self.mint_credentials_with_rng(subject, expires_at_ms, &mut SystemEntropy)
-    }
-}
-
 /// RFC 5389 / RFC 5766 TURN long-term credentials backed by a [`StatelessTurnTicket`] (`<= 512 B`
 /// `USERNAME`) and a `Secp256k1MlKem768`-derived `MESSAGE-INTEGRITY` password (#1403).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -611,8 +368,13 @@ impl TurnCredentials {
 }
 
 /// Verified TURN authentication opened symmetrically from a [`StatelessTurnTicket`] STUN `USERNAME`.
-#[derive(Clone, PartialEq, Eq)]
+/// Cloning retains the same ticket key for another authentication lifetime. Equality compares
+/// authenticated values, independent of which keyring supplied the retention lease.
+#[derive(Clone)]
 pub struct VerifiedTurnAuth {
+    /// Keeps this ticket key available while an authenticated request or allocation is live.
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
+    pub(crate) key_lease: TurnTicketKeyLease,
     /// 16-byte ticket session identifier.
     pub session_id: [u8; 16],
     /// Authenticated subject and reservation/lease mode.
@@ -622,6 +384,17 @@ pub struct VerifiedTurnAuth {
     /// Symmetric ticket-backed RFC 5389 `MESSAGE-INTEGRITY` password.
     pub credential: String,
 }
+
+impl PartialEq for VerifiedTurnAuth {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.subject == other.subject
+            && self.expires_at_ms == other.expires_at_ms
+            && self.credential == other.credential
+    }
+}
+
+impl Eq for VerifiedTurnAuth {}
 
 impl std::fmt::Debug for VerifiedTurnAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
