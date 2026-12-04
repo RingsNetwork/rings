@@ -11,10 +11,11 @@
 //!   responder_did)`, and `HKDF-SHA256` derives four independent `32`-byte keys (`i2r_aead`,
 //!   `r2i_aead`, `i2r_hop_mac`, `r2i_hop_mac`) so initiator-to-responder and responder-to-initiator
 //!   keys have zero overlap (`<i2r, r2i> = 0`).
-//! - **Lane-Orthogonal Anti-Replay**: Each transport [`ChannelLane`] (`0..=3`, plus unlaned `0xff`
-//!   at slot `4`) owns an independent monotonic `u64` sequence counter and `256`-packet sliding
-//!   replay window, preventing cross-lane head-of-line scheduling skew from evicting valid control
-//!   or data nonces while rejecting replays and cross-lane splicing.
+//! - **Lane-Orthogonal Anti-Replay**: Each transport [`ChannelLane`] (`0..CHANNEL_POOL_SIZE`,
+//!   plus unlaned `0xff` at slot [`CHANNEL_POOL_SIZE`]) owns an independent monotonic `u64`
+//!   sequence counter and `256`-packet sliding replay window, preventing cross-lane head-of-line
+//!   scheduling skew from evicting valid control or data nonces while rejecting replays and
+//!   cross-lane splicing.
 
 #![deny(missing_docs)]
 
@@ -270,12 +271,16 @@ fn slot_from_lane_tag(lane_tag: u8) -> Result<usize> {
     }
 }
 
-/// Construct the `12`-byte `ChaCha20-Poly1305` nonce `[lane_tag, 0, 0, 0, seq_be_8B]`.
-const fn build_aead_nonce(lane_tag: u8, seq: u64) -> [u8; 12] {
-    let s = seq.to_be_bytes();
-    [
-        lane_tag, 0, 0, 0, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]
+/// Encode the lane namespace as `u32` little-endian and the sequence as `u64` big-endian.
+///
+/// The disjoint fields make this encoding injective in `(lane_tag, seq)`. The lane namespace
+/// separates counters sharing one directional key; `seal_frame` reserves each sequence once
+/// and refuses counter exhaustion. A new connection uses fresh KEM-derived directional keys.
+/// The canonical bytes remain `[lane_tag, 0, 0, 0, seq_be_8B]`.
+fn build_aead_nonce(lane_tag: u8, seq: u64) -> [u8; 12] {
+    let [l0, l1, l2, l3] = u32::from(lane_tag).to_le_bytes();
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = seq.to_be_bytes();
+    [l0, l1, l2, l3, s0, s1, s2, s3, s4, s5, s6, s7]
 }
 
 /// Construct the `18`-byte AEAD associated data `MAGIC (6B) ‖ WIRE_VERSION (2B) ‖ Encrypted (1B) ‖ lane_tag (1B) ‖ seq (8B)`.
@@ -643,6 +648,9 @@ pub(crate) fn encrypted_frame_poly_tag_for_simulation(
     let tail = body.get(body.len() - POLY1305_TAG_LEN..)?;
     <[u8; POLY1305_TAG_LEN]>::try_from(tail).ok()
 }
+
+#[cfg(test)]
+mod nonce_tests;
 
 #[cfg(test)]
 mod tests {

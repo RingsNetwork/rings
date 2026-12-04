@@ -2,12 +2,14 @@
 //! envelope (#928, #1410).
 
 use chacha20poly1305::aead::Aead;
+use chacha20poly1305::aead::AeadCore;
 use chacha20poly1305::aead::KeyInit;
 use chacha20poly1305::aead::Payload;
 use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::Key;
 use chacha20poly1305::Nonce;
 use hkdf::Hkdf;
+use rand::CryptoRng;
 use rand::RngCore;
 use serde::Deserialize;
 use serde::Serialize;
@@ -104,17 +106,17 @@ fn derive_kem_aead_key(
     Ok(key)
 }
 
-/// Seal `plaintext` to `recipient` using `Secp256k1MlKem768` + `ChaCha20-Poly1305` with explicit `rng`.
+/// Seal `plaintext` to `recipient` using `Secp256k1MlKem768` + `ChaCha20-Poly1305` with an
+/// explicit cryptographically secure `rng` for fresh KEM randomness and the AEAD nonce.
 pub fn encrypt_kem_aead_with_rng(
     plaintext: &[u8],
     aad: &[u8],
     recipient: &Secp256k1MlKem768PublicKey,
-    rng: &mut impl RngCore,
+    rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<KemAeadCiphertext> {
     let (kem_capsule, shared_secret) = recipient.encapsulate_with_rng(KEM_AEAD_KEM_DOMAIN, rng)?;
     let key = derive_kem_aead_key(&shared_secret, aad, true)?;
-    let mut nonce = [0u8; KEM_AEAD_NONCE_LEN];
-    rng.fill_bytes(&mut nonce);
+    let nonce: [u8; KEM_AEAD_NONCE_LEN] = ChaCha20Poly1305::generate_nonce(&mut *rng).into();
     let associated_data = kem_aead_associated_data(&kem_capsule, aad)?;
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_slice()));
     let ciphertext = cipher
@@ -168,7 +170,35 @@ pub fn decrypt_kem_aead(
 
 #[cfg(test)]
 mod tests {
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
     use super::*;
+
+    #[test]
+    fn test_kem_aead_sequential_seals_refresh_nonce_and_capsule() {
+        let mut rng = StdRng::seed_from_u64(203);
+        let recipient_sk = Secp256k1MlKem768SecretKey::random_with_rng(&mut rng).expect("keygen");
+        let recipient_pk = recipient_sk.public_key().expect("pubkey");
+        let message = b"same recipient and payload, fresh encapsulation and nonce";
+        let aad = b"kem-aead nonce regression";
+
+        let mut first =
+            encrypt_kem_aead_with_rng(message, aad, &recipient_pk, &mut rng).expect("first seal");
+        let second =
+            encrypt_kem_aead_with_rng(message, aad, &recipient_pk, &mut rng).expect("second seal");
+        assert_ne!(first.nonce, second.nonce);
+        assert_ne!(first.kem_capsule, second.kem_capsule);
+        for sealed in [&first, &second] {
+            assert_eq!(
+                decrypt_kem_aead(sealed, aad, &recipient_sk).expect("open"),
+                message
+            );
+        }
+
+        first.nonce[0] ^= 0x01;
+        assert!(decrypt_kem_aead(&first, aad, &recipient_sk).is_err());
+    }
 
     #[test]
     fn test_kem_aead_roundtrip_and_tamper_rejection() {

@@ -86,7 +86,11 @@ pub(crate) const ONION_COMPACT_HEADER_BYTES: usize = ONION_SEGMENT_RELAYS * ONIO
     + ONION_COMPACT_HEADER_SEED_BYTES
     + ONION_HEADER_MAC_BYTES;
 
-/// HKDF salt `D` of the per-hop KEM-Sphinx key schedule.
+/// Public domain-separation salt `D` of the per-hop KEM-Sphinx key schedule.
+///
+/// Freshness comes from each position's independently encapsulated `ct_i || ss_i`, not this
+/// label. HKDF permits a fixed, reusable salt; this is not a password-hashing salt or secret
+/// key (RFC 5869 §3.1). Changing it changes the protocol's derived keys.
 pub(crate) const HEADER_KDF_SALT: &[u8] = b"rings-node:onion-kem-sphinx-header";
 
 /// HKDF info label of the stream-cipher key.
@@ -149,6 +153,10 @@ impl Drop for ZeroizingRouting {
 }
 
 /// Expand `pad_seed` via `ChaCha20` into `dest`.
+///
+/// This is a deterministic padding PRG, not encryption of a message. Each compact header draws
+/// a fresh 32-byte seed and carries that seed so its decoder can reproduce these exact bytes.
+/// A fixed zero IV is intentional: repeated expansion of one seed must yield the same padding.
 fn expand_compact_tail(pad_seed: &[u8; ONION_COMPACT_HEADER_SEED_BYTES], dest: &mut [u8]) {
     dest.fill(0);
     ChaCha20::new(pad_seed.into(), &[0_u8; 12].into()).apply_keystream(dest);
@@ -296,6 +304,11 @@ fn compute_header_mac(
 }
 
 /// Expand `(layer_mask, slot_masks)` on the heap from `stream_key`.
+///
+/// Each header position derives a fresh key from its own KEM capsule/shared secret, even when
+/// several positions use the same relay public key. Zero is the single IV for that key's PRG
+/// stream (RFC 8439 §2.3 requires nonce uniqueness per key). Both masks consume one continuous
+/// stream here; peeling regenerates that same stream, never a second plaintext under the key.
 fn expand_stream_masks(
     stream_key: &[u8; STREAM_KEY_BYTES],
 ) -> (Zeroizing<[u8; ONION_LAYER_BYTES]>, ZeroizingRouting) {

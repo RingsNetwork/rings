@@ -1,6 +1,8 @@
 //! Header correctness, client loop tag, class binding, L5' fixed widths, L8 unlinkability,
 //! compact 2-hop SURB header expansion, and rejection outcomes of [`OnionHeader::peel`] (#1404).
 
+use std::collections::BTreeSet;
+
 use rand::RngCore;
 use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 
@@ -12,6 +14,7 @@ use super::fixture_rng;
 use super::fixture_route;
 use super::hop_key;
 use crate::onion::loop_shape::MAX_ONION_LOOP_HOPS;
+use crate::onion::loop_shape::ONION_SEGMENT_RELAYS;
 use crate::onion::sphinx::cell::OnionCell;
 use crate::onion::sphinx::cell::OnionCellWidth;
 use crate::onion::sphinx::cell::OnionStep;
@@ -24,7 +27,9 @@ use crate::onion::sphinx::header::OnionHeaderRouteError;
 use crate::onion::sphinx::header::OnionLoopTag;
 use crate::onion::sphinx::header::OnionPeelError;
 use crate::onion::sphinx::header::ONION_COMPACT_HEADER_BYTES;
+use crate::onion::sphinx::header::ONION_COMPACT_HEADER_SEED_BYTES;
 use crate::onion::sphinx::header::ONION_HEADER_BYTES;
+use crate::onion::sphinx::header::ONION_HEADER_ROUTING_BYTES;
 use crate::onion::sphinx::header::ONION_KEM_CIPHERTEXT_BYTES;
 use crate::onion::sphinx::header::ONION_SLOT_BYTES;
 use crate::onion::sphinx::seed::OnionSegmentSeed;
@@ -78,6 +83,37 @@ fn test_every_position_of_every_loop_length_peels_its_own_layer() {
     }
 }
 
+/// Repeating a relay within one route and rebuilding that route draw independent per-position
+/// capsules; the zero-IV header PRG therefore does not reuse a key across those encryptions.
+#[test]
+fn test_successive_headers_draw_distinct_capsules_for_repeated_relay_positions() {
+    let class = OnionLoopClass::DEFAULT;
+    let keys = [hop_key(0), hop_key(0), hop_key(0)];
+    let route = fixture_route(91, &keys);
+    let mut rng = fixture_rng(91);
+    let mut capsules = BTreeSet::new();
+
+    for _ in 0..2 {
+        let (mut header, tag) = OnionHeader::build(&route, class, &mut rng).expect("build header");
+        for (position, key) in keys.iter().enumerate() {
+            let bytes = header.to_bytes();
+            let capsule = bytes
+                .get(..ONION_KEM_CIPHERTEXT_BYTES)
+                .expect("capsule prefix")
+                .to_vec();
+            assert!(
+                capsules.insert(capsule),
+                "reused capsule at position {position}"
+            );
+            let peeled = header.peel(class, key).expect("peel repeated relay");
+            assert_eq!(peeled.layer, fixture_layer(91, position, keys.len()));
+            header = peeled.next;
+        }
+        assert_eq!(header.loop_tag(), tag);
+    }
+    assert_eq!(capsules.len(), 2 * keys.len());
+}
+
 /// Compact `2`-hop `Credit` header round-trips at `2,700` bytes and expands into a full `18,580`-byte
 /// header that peels cleanly across both return relays (`r_{1,1}` and `g`).
 #[test]
@@ -117,6 +153,50 @@ fn test_compact_two_hop_header_round_trips_and_peels_identically() {
     let step_2 = step_1.next.peel(class, &keys[1]).expect("peel hop 2");
     assert_eq!(step_2.layer, fixture_layer(90, 1, 2));
     assert_eq!(step_2.next.loop_tag(), tag);
+}
+
+/// Compact padding has a fresh seed for each header, but both direct and decoded expansion of
+/// one header produce identical bytes. Its fixed-IV PRG does not encrypt secret plaintext.
+#[test]
+fn test_compact_headers_draw_fresh_padding_seeds_with_reproducible_expansion() {
+    let class = OnionLoopClass::DEFAULT;
+    let keys = fixture_keys(ONION_SEGMENT_RELAYS);
+    let mut rng = fixture_rng(92);
+    let mut seeds = BTreeSet::new();
+    let mut tails = BTreeSet::new();
+    let seed_start = ONION_SEGMENT_RELAYS * ONION_SLOT_BYTES;
+    let seed_end = seed_start + ONION_COMPACT_HEADER_SEED_BYTES;
+
+    for _ in 0..2 {
+        let hops = std::array::from_fn(|position| OnionHeaderHop {
+            public_key: keys[position].public_key_ref().clone(),
+            layer: fixture_layer(92, position, ONION_SEGMENT_RELAYS),
+        });
+        let (compact, _) =
+            OnionCompactHeader::build(hops, class, &mut rng).expect("compact header");
+        let mut wire = Vec::new();
+        compact.encode_into(&mut wire);
+        let seed = wire
+            .get(seed_start..seed_end)
+            .expect("padding seed")
+            .to_vec();
+        assert!(seeds.insert(seed), "reused compact padding seed");
+
+        let mut expanded = Vec::new();
+        compact.expand_header_into(&mut expanded);
+        let decoded = OnionCompactHeader::of(wire.as_slice().try_into().expect("compact width"));
+        let mut reproduced = Vec::new();
+        decoded.expand_header_into(&mut reproduced);
+        assert_eq!(expanded, reproduced);
+        let tail = expanded
+            .get(seed_start..ONION_HEADER_ROUTING_BYTES)
+            .expect("expanded padding")
+            .to_vec();
+        assert!(
+            tails.insert(tail),
+            "distinct seeds produced the same padding"
+        );
+    }
 }
 
 /// H1 at the cell level: a colluding hop that re-pads a 32 KiB cell to 12 MiB forwards a cell

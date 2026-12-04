@@ -25,6 +25,7 @@
 //! ```
 
 use bytes::Bytes;
+use rand::CryptoRng;
 use rand::RngCore;
 use rings_core::consts::ENTRY_PAYLOAD_MAX_BYTES;
 use rings_core::dht::Did;
@@ -150,7 +151,7 @@ pub struct SealedMail {
     pub elements: Vec<Bytes>,
 }
 
-/// Seal `message` for `recipient`, with ephemerals from `rng`.
+/// Seal `message` for `recipient`, with ephemerals and nonce from cryptographically secure `rng`.
 ///
 /// Post: `Ok(s)` has `1 + n` elements with `1 ≤ n ≤ MAIL_CHUNKS_MAX`, each at most
 /// `ENTRY_PAYLOAD_MAX_BYTES`, and opens to `message` for the holder of
@@ -160,7 +161,7 @@ pub struct SealedMail {
 pub fn seal(
     message: &[u8],
     recipient: &MailRecipient,
-    rng: &mut impl RngCore,
+    rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<SealedMail, SealError> {
     let sealed = encrypt_kem_aead_with_rng(
         message,
