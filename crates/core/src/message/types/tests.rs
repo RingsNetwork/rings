@@ -371,12 +371,14 @@ fn test_connect_step_canonical_bijection_and_decode_tightness() -> Result<()> {
         },
     }
 
+    use rings_transport::core::transport::MAX_HANDSHAKE_STEPS;
+
     for (bad_index, bad_final) in [
         (0, false),
         (0, true),
         (1, true),
-        (7, false),
-        (8, true),
+        (MAX_HANDSHAKE_STEPS - 1, false),
+        (MAX_HANDSHAKE_STEPS, true),
         (255, true),
     ] {
         assert!(

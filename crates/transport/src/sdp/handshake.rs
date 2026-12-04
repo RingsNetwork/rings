@@ -804,7 +804,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_family = "wasm"), tokio::test)]
     async fn test_compact_sdp_remains_verbatim_utf8_single_step() {
         let offer = multi_candidate_sdp(900);
         let answer = multi_candidate_sdp(850);
@@ -821,7 +822,8 @@ mod tests {
         assert_eq!(total_steps, 2);
     }
 
-    #[tokio::test]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_family = "wasm"), tokio::test)]
     async fn test_multi_candidate_3kib_sdp_compresses_into_two_step_exchange() {
         let offer = multi_candidate_sdp(3_400);
         let answer = multi_candidate_sdp(3_200);
@@ -843,7 +845,8 @@ mod tests {
         assert_eq!(total_steps, 2);
     }
 
-    #[tokio::test]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_family = "wasm"), tokio::test)]
     async fn test_incompressible_4096b_sdp_completes_via_chunked_fallback_within_10_steps() {
         let offer = incompressible_sdp(MAX_SDP_HANDSHAKE_BYTES);
         let answer = incompressible_sdp(MAX_SDP_HANDSHAKE_BYTES);
@@ -860,7 +863,8 @@ mod tests {
         assert_eq!(total_steps, MAX_HANDSHAKE_STEPS);
     }
 
-    #[test]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_family = "wasm"), test)]
     fn test_oversized_and_spoofed_sdp_frames_fail_closed() {
         let too_large = incompressible_sdp(MAX_SDP_HANDSHAKE_BYTES + 1);
         assert!(encode_sdp_steps(&too_large).is_err());

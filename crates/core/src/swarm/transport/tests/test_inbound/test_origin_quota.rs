@@ -741,7 +741,7 @@ async fn compressed_storage_frames_charge_decompressed_bytes_and_reject_invalid_
         let entry = crate::tests::with_retention(
             crate::dht::entry::Entry::new(
                 local_did,
-                vec![Bytes::from(vec![b'A'; 8192])],
+                vec![Bytes::from(vec![b'A'; 24 * 1024])],
                 EntryKind::Data,
             ),
             now_ms + 60_000,
