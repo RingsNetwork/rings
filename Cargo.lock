@@ -4863,6 +4863,7 @@ dependencies = [
  "futures-util",
  "js-sys",
  "lazy_static",
+ "lz4_flex",
  "rand 0.8.6",
  "rcgen",
  "rings-codec",

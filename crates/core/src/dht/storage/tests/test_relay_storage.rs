@@ -58,7 +58,7 @@ async fn test_held_mail_survives_a_restart_and_the_data_budget() -> Result<()> {
     let holder = DelegateeKey::new_with_seckey(&SecretKey::random())?;
     let destination = Did::from(50u32);
     {
-        let data = FileStorage::new_with_cap_and_path(4096, &data_root).await?;
+        let data = FileStorage::new_with_cap_and_path(16_384, &data_root).await?;
         let node = ring(&holder, data, retained(&relay_root, 1 << 20).await?);
         hold(&node, &holder, destination).await?;
         let now_ms = get_epoch_ms();
@@ -79,7 +79,7 @@ async fn test_held_mail_survives_a_restart_and_the_data_budget() -> Result<()> {
         );
     }
 
-    let data = FileStorage::new_with_cap_and_path(4096, &data_root).await?;
+    let data = FileStorage::new_with_cap_and_path(16_384, &data_root).await?;
     let restarted = ring(&holder, data, retained(&relay_root, 1 << 20).await?);
     let held = restarted
         .live_storage_entry(StorageKey::inbox_of(destination), get_epoch_ms())

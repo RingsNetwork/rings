@@ -469,7 +469,7 @@ fn test_processor_renew_delegatee_key_preserves_three_component_lockstep_invaria
     assert_lockstep(&k0);
 
     // 5. PersistErr: failure at the single commit point (`persist`) aborts BEFORE any
-    //    in-memory state (`swarm`, `transport`, `ring`) is mutated — `commit_calls` stays 0!
+    //    in-memory state (`swarm`, `transport`, `ring`) is mutated; `commit_calls` stays 0!
     let persist_err = processor.renew_delegatee_key_with(
         renew_ms,
         |_| Ok(k1.clone()),
@@ -840,5 +840,59 @@ fn test_stateright_two_phase_rotation_lockstep_and_mutant_refutation() {
             .discovery("four-component lockstep invariant")
             .is_some(),
         "Stateright must refute fallible-rollback mutant"
+    );
+}
+
+/// Renewing a delegation over the same `DelegateeKey` seed (`delegatee_public_key` unchanged)
+/// still rotates the ephemeral onion KEM key, retains the displaced `onion_kem_secret` for the
+/// full `ONION_KEM_ROTATION_GRACE_MS` window, keeps `decryption_keys_at` deduplicated, and evicts
+/// the same-key retained entry once the grace window elapses (#1404, #1410).
+#[test]
+fn test_same_key_delegation_renewal_retains_onion_kem_grace_and_dedups_decryption_keys() {
+    let delegator = SecretKey::random();
+    let seed = [0x42u8; 128];
+    let t0: u128 = 1_800_000_000_000;
+    let ttl_ms = u64::try_from(4 * SIGNING_HORIZON_LEAD_MS).unwrap_or(u64::MAX);
+    let initial =
+        DelegateeKey::from_deterministic_seed(&delegator, seed, t0, ttl_ms).expect("initial key");
+    let shared_pubkey = initial.delegatee_public_key();
+    let ring = SessionKeyRing::new(initial);
+    let initial_kem = ring.onion_kem_public_key();
+    let renew_ms = ring.horizon().horizon_ms() - SIGNING_HORIZON_LEAD_MS;
+
+    let extended = DelegateeKey::from_deterministic_seed(&delegator, seed, renew_ms, ttl_ms)
+        .expect("extended same-seed key");
+    assert_eq!(extended.delegatee_public_key(), shared_pubkey);
+
+    ring.renew_with(renew_ms, |_| Ok(extended), |_, _| Ok(()))
+        .expect("same-seed renewal must succeed");
+    let next_kem = ring.onion_kem_public_key();
+    assert_ne!(next_kem, initial_kem);
+
+    for grace_ms in [renew_ms, renew_ms + ONION_KEM_ROTATION_GRACE_MS] {
+        let kem_pks: Vec<_> = ring
+            .onion_kem_keys_at(grace_ms)
+            .into_iter()
+            .map(|key| key.public_key_ref().clone())
+            .collect();
+        assert_eq!(kem_pks, vec![next_kem.clone(), initial_kem.clone()]);
+        let mail_pks: Vec<_> = ring
+            .decryption_keys_at(grace_ms)
+            .into_iter()
+            .map(|key| key.delegatee_public_key())
+            .collect();
+        assert_eq!(mail_pks, vec![shared_pubkey]);
+    }
+
+    let post_grace_ms = renew_ms + ONION_KEM_ROTATION_GRACE_MS + 1;
+    let kem_pks_after: Vec<_> = ring
+        .onion_kem_keys_at(post_grace_ms)
+        .into_iter()
+        .map(|key| key.public_key_ref().clone())
+        .collect();
+    assert_eq!(kem_pks_after, vec![next_kem]);
+    assert!(
+        ring.state.read().unwrap().retained.is_empty(),
+        "same-key retained entry must be pruned once its onion KEM grace window expires"
     );
 }

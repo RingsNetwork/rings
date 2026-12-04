@@ -27,6 +27,63 @@ use crate::prelude::entry;
 use crate::registration::OnlineNodeRegistration;
 use crate::registration::RegistrationContext;
 
+/// Refresh an active [`crate::onion::OnionRoute`]'s hop KEM and signing keys from `swarm`'s
+/// `ONLINE_NODES_TOPIC` and `ONION_EXITS_TOPIC` registries (#1404, #1410).
+pub(crate) async fn refresh_onion_route_from_swarm(
+    swarm: &std::sync::Arc<rings_core::swarm::Swarm>,
+    local_did: Did,
+    now_ms: u128,
+    route: &crate::onion::OnionRoute,
+) -> Option<crate::onion::OnionRoute> {
+    use std::time::Duration;
+
+    use futures::future::Either;
+    use rings_core::lifecycle::StopSource;
+    use rings_core::message::ChordStorageInterfaceCacheChecker;
+
+    let online_key = entry::Entry::gen_did(ONLINE_NODES_TOPIC).ok()?;
+    let exits_key = entry::Entry::gen_did(ONION_EXITS_TOPIC).ok()?;
+    let fetch_topic = |key: Did| {
+        let swarm = std::sync::Arc::clone(swarm);
+        async move {
+            if swarm.peer_dids().is_empty() {
+                return swarm.storage_check_cache(key).await;
+            }
+            let stop = StopSource::new();
+            let token = stop.token();
+            let fetch = std::pin::pin!(super::fetch_storage_entry_from_swarm_with_stop(
+                &swarm, key, &token
+            ));
+            let timeout =
+                std::pin::pin!(crate::onion::session::session_sleep(Duration::from_secs(5)));
+            match futures::future::select(fetch, timeout).await {
+                Either::Left((Ok(entry), _)) => entry,
+                Either::Left((Err(_), _)) | Either::Right(_) => {
+                    stop.request_stop();
+                    swarm.storage_check_cache(key).await
+                }
+            }
+        }
+    };
+    let (online_entry, exits_entry) =
+        futures::future::join(fetch_topic(online_key), fetch_topic(exits_key)).await;
+    let online_nodes = online_entry
+        .as_ref()
+        .map(OnlineNodeRegistration::descriptors_from_entry)
+        .unwrap_or_default();
+    let exits = exits_entry
+        .as_ref()
+        .map(OnionExitRegistration::descriptors_from_entry)
+        .unwrap_or_default();
+    Some(route.refresh_hop_keys(
+        local_did,
+        swarm.dht_protocol_mode(),
+        now_ms,
+        online_nodes,
+        exits,
+    ))
+}
+
 impl Node {
     /// Builds a [`RegistrationContext`] borrowing this node for descriptor publication.
     pub(in crate::processor) fn registration_context(&self) -> RegistrationContext<'_> {

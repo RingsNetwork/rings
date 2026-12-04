@@ -60,8 +60,8 @@ pub const MAX_CHANNEL_MESSAGE_SIZE: usize = 65536;
 /// Default and protocol-ceiling maximum byte size of a single handshake step payload (`1800`).
 pub const DEFAULT_MAX_HANDSHAKE_STEP_BYTES: usize = 1800;
 
-/// Maximum number of signaling steps permitted in a multi-step transport handshake (`8`).
-pub const MAX_HANDSHAKE_STEPS: u8 = 8;
+/// Maximum number of signaling steps permitted in a multi-step transport handshake (`10`).
+pub const MAX_HANDSHAKE_STEPS: u8 = 10;
 
 /// Smallest `max_message_size` a transport connection may expose (`16346` bytes, #1130 / #1291 / #1367 / #1372 / #1401 / #1402 / #1410).
 ///

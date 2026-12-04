@@ -376,6 +376,27 @@ impl<P> OnionLoop<P> {
         }
         self.stages.get(k.checked_sub(1)?).map(|(symbol, _)| symbol)
     }
+
+    /// Relabel every distinct hop of this loop via `f`, preserving segment shape and guard closure
+    /// (`guard` is mapped once and shared by positions `1` and `H`).
+    pub(crate) fn map_hops(&self, mut f: impl FnMut(&P) -> P) -> Self {
+        let guard = f(&self.guard);
+        let lead = self.lead.iter().map(&mut f).collect();
+        let stages = self
+            .stages
+            .iter()
+            .map(|(symbol, relays)| (f(symbol), relays.iter().map(&mut f).collect()))
+            .collect();
+        let terminal = f(&self.terminal);
+        let tail = self.tail.iter().map(&mut f).collect();
+        Self {
+            guard,
+            lead,
+            stages,
+            terminal,
+            tail,
+        }
+    }
 }
 
 #[cfg(test)]

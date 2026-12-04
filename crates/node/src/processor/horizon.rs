@@ -326,13 +326,17 @@ impl SessionKeyRing {
     /// expired at `now_ms` (`t < e`).
     pub(crate) fn decryption_keys_at(&self, now_ms: u128) -> Vec<DelegateeKey> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let current_pubkey = state.current.delegatee.delegatee_public_key();
         std::iter::once(state.current.delegatee.clone())
             .chain(
                 state
                     .retained
                     .iter()
                     .rev()
-                    .filter(|gen| gen.is_delegatee_live_at(now_ms))
+                    .filter(|gen| {
+                        gen.is_delegatee_live_at(now_ms)
+                            && gen.delegatee.delegatee_public_key() != current_pubkey
+                    })
                     .map(|gen| gen.delegatee.clone()),
             )
             .collect()
@@ -361,11 +365,17 @@ impl SessionKeyRing {
         };
         if has_stale_kem {
             let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            let current_pubkey = state.current.delegatee.delegatee_public_key();
             for gen in &mut state.retained {
                 if !gen.is_onion_kem_within_grace_at(now_ms) {
                     gen.onion_kem_secret = None;
                 }
             }
+            state.retained.retain(|gen| {
+                gen.is_delegatee_live_at(now_ms)
+                    && (gen.delegatee.delegatee_public_key() != current_pubkey
+                        || gen.onion_kem_secret.is_some())
+            });
         }
         keys
     }
@@ -415,20 +425,21 @@ impl SessionKeyRing {
         match outcome {
             Ok((next, next_horizon)) => {
                 let next_kem = generate_ephemeral_kem_key(rng);
-                state
-                    .retained
-                    .retain(|gen| gen.is_delegatee_live_at(now_ms));
-                for gen in &mut state.retained {
-                    gen.onion_kem_secret = None;
-                }
+                let next_pubkey = next.delegatee_public_key();
                 let previous = std::mem::replace(&mut state.current, SessionGeneration {
                     delegatee: next.clone(),
                     onion_kem_secret: next_kem,
                 });
-                if !previous.delegatee.delegation().is_expired_at(now_ms)
-                    && previous.delegatee.delegatee_public_key()
-                        != state.current.delegatee.delegatee_public_key()
-                {
+                let prev_pubkey = previous.delegatee.delegatee_public_key();
+                for gen in &mut state.retained {
+                    gen.onion_kem_secret = None;
+                }
+                state.retained.retain(|gen| {
+                    gen.is_delegatee_live_at(now_ms)
+                        && gen.delegatee.delegatee_public_key() != next_pubkey
+                        && gen.delegatee.delegatee_public_key() != prev_pubkey
+                });
+                if !previous.delegatee.delegation().is_expired_at(now_ms) {
                     state.retained.push(RetainedSessionGeneration {
                         delegatee: previous.delegatee,
                         onion_kem_secret: Some(previous.onion_kem_secret),

@@ -23,7 +23,7 @@ use crate::message::types::Message;
 
 /// Maximum wire budget for one `SyncEntriesWithSuccessor` hand-off batch (`48 KiB`).
 ///
-/// Three quarters of [`MAX_CHANNEL_MESSAGE_SIZE`] (`64 KiB`), leaving `> 31 KiB` of entry payload
+/// Three quarters of [`MAX_CHANNEL_MESSAGE_SIZE`] (`64 KiB`), leaving `> 23 KiB` of entry payload
 /// headroom above [`MAX_PAYLOAD_ENVELOPE_OVERHEAD`] while staying below one WebRTC data-channel
 /// frame so storage anti-entropy cannot monopolize the chunk sender.
 pub(crate) const SYNC_BATCH_MAX_BYTES: usize = MAX_CHANNEL_MESSAGE_SIZE * 3 / 4;

@@ -179,6 +179,50 @@ impl OnionRoute {
     pub fn exit_did(&self) -> Did {
         self.exit.did
     }
+
+    /// Refresh rotated session signing and KEM public keys of existing hops from validated live
+    /// descriptors while preserving hop DIDs, process epochs, guard closure (L7), and exit-relay
+    /// registration agreement (D2) (#1404, #1410).
+    pub(crate) fn refresh_hop_keys(
+        &self,
+        local: Did,
+        dht_protocol: DhtProtocolMode,
+        now_ms: u128,
+        online_nodes: impl IntoIterator<Item = OnlineNodeDescriptor>,
+        exits: impl IntoIterator<Item = OnionExitDescriptor>,
+    ) -> Self {
+        let relays =
+            RelayRegistrants::new(eligible_relays(dht_protocol, now_ms, local, online_nodes));
+        let exit_did = self.exit.did;
+        let updated_exit = eligible_exits(dht_protocol.network_id, now_ms, &self.service, exits)
+            .into_iter()
+            .find(|desc| desc.did == exit_did && desc.process_epoch == self.exit.process_epoch)
+            .and_then(|desc| {
+                let candidate_hop = OnionRouteHop::of_symbol(&desc);
+                let live_relay = relays.get(exit_did)?;
+                (candidate_hop == *live_relay).then_some((candidate_hop, desc))
+            });
+
+        let next_exit = updated_exit
+            .as_ref()
+            .map_or_else(|| self.exit.clone(), |(_, desc)| desc.clone());
+        let next_hops = self.hops.map_hops(|hop| {
+            if hop.did == exit_did {
+                return updated_exit
+                    .as_ref()
+                    .map_or_else(|| hop.clone(), |(updated, _)| updated.clone());
+            }
+            match relays.get(hop.did) {
+                Some(live) if live.process_epoch == hop.process_epoch => live.clone(),
+                _ => hop.clone(),
+            }
+        });
+        Self {
+            service: self.service.clone(),
+            hops: next_hops,
+            exit: next_exit,
+        }
+    }
 }
 
 /// Source of the uniform draws behind weighted hop selection, injected for determinism.

@@ -262,6 +262,22 @@ impl Core {
             .unwrap_or_default()
     }
 
+    /// Refresh an active [`crate::onion::OnionRoute`]'s hop KEM and signing keys from the DHT
+    /// `ONLINE_NODES_TOPIC` and `ONION_EXITS_TOPIC` registries (#1404, #1410).
+    pub(crate) async fn refresh_onion_route(
+        &self,
+        route: &crate::onion::OnionRoute,
+    ) -> Option<crate::onion::OnionRoute> {
+        let swarm = self.swarm.upgrade()?;
+        crate::processor::refresh_onion_route_from_swarm(
+            &swarm,
+            self.did,
+            self.clock.now_ms(),
+            route,
+        )
+        .await
+    }
+
     /// This process's onion role (#834 D2).
     pub(crate) fn onion_role(&self) -> &crate::onion::OnionRole<crate::onion::OnionExitOffer> {
         &self.onion_role

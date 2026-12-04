@@ -40,7 +40,7 @@ This crate implements the transport layer for the Rings Network across native, b
 
 ## Transport Contract & Capabilities
 
-- **Generic multi-step handshake (`HandshakeStep`)**: supports zero- to eight-step handshakes (`MAX_HANDSHAKE_STEPS = 8`, `DEFAULT_MAX_HANDSHAKE_STEP_BYTES = 1800`), covering pre-provisioned (`Done`), 1-step announce (`SendFinal`), 2-step offer/answer (`Send` + `SendFinal`), and 3-step challenge protocols.
+- **Generic multi-step handshake (`HandshakeStep`)**: supports zero- to ten-step handshakes (`MAX_HANDSHAKE_STEPS = 10`, `DEFAULT_MAX_HANDSHAKE_STEP_BYTES = 1800`), covering pre-provisioned (`Done`), 1-step announce (`SendFinal`), 2-step offer/answer (`Send` + `SendFinal`), 3-step challenge, and multi-chunk WebRTC SDP fallback protocols.
 - **Four-lane credit flow control & framing**: every connection multiplexes four ordered `ChannelLane` streams governed by cumulative receiver-advertised credit windows (`credit`) and enforces `max_message_size() >= MIN_MAX_MESSAGE_SIZE` (`16346` bytes) up to `MAX_CHANNEL_MESSAGE_SIZE` (`65536` bytes) so unchunked control frames fit whole without fragmentation.
 - **ICE gathering & TURN-over-TCP/TLS**: `IceCandidateTier` models `Host < Reflexive < Relay` gathering settle rules, and native connections bridge `?transport=tcp` / `turns://` relay URLs to the WebRTC stack.
 
