@@ -201,61 +201,37 @@ fn generate_ephemeral_kem_key(
     }
 }
 
-/// Active session generation: its persisted [`DelegateeKey`] paired with its strictly in-memory
-/// forward-secret [`Secp256k1MlKem768SecretKey`] (#1404).
+/// Retired RAM-only onion KEM decapsulation key draining in-flight descriptors and SURBs for
+/// [`ONION_KEM_ROTATION_GRACE_MS`] after rotation (#1404, #1410).
 #[derive(Clone, Debug)]
-struct SessionGeneration {
-    /// Delegated session signing key.
-    delegatee: DelegateeKey,
-    /// Ephemeral RAM-only hybrid KEM decapsulation key, zeroized when the last `Arc` drops.
-    onion_kem_secret: Arc<Secp256k1MlKem768SecretKey>,
-}
-
-/// Retired session generation retained until delegation expiry for async mail, with its onion KEM
-/// decapsulation key bounded to [`ONION_KEM_ROTATION_GRACE_MS`] and at most one retired slot
-/// (#1404, #1410).
-#[derive(Clone, Debug)]
-struct RetainedSessionGeneration {
-    /// Retired delegated session key, kept until `delegatee.delegation().is_expired_at(now_ms)`.
-    delegatee: DelegateeKey,
-    /// Optional RAM-only onion KEM key for the immediately preceding generation; cleared and
-    /// zeroized once [`ONION_KEM_ROTATION_GRACE_MS`] elapses or a newer rotation supersedes it.
-    onion_kem_secret: Option<Arc<Secp256k1MlKem768SecretKey>>,
-    /// Monotonic timestamp (`ms`) at which this generation was retired.
+struct RetiredOnionKem {
+    /// Retired hybrid KEM secret key, zeroized once the last `Arc` drops.
+    secret: Arc<Secp256k1MlKem768SecretKey>,
+    /// Monotonic timestamp (`ms`) at which this KEM key was displaced.
     retired_at_ms: u128,
 }
 
-impl RetainedSessionGeneration {
-    /// Whether the retired [`DelegateeKey`] remains live for async decryption at `now_ms`.
-    fn is_delegatee_live_at(&self, now_ms: u128) -> bool {
-        !self.delegatee.delegation().is_expired_at(now_ms)
-    }
-
-    /// Whether `now_ms` still lies within the post-rotation onion KEM grace window.
-    fn is_onion_kem_within_grace_at(&self, now_ms: u128) -> bool {
-        self.is_delegatee_live_at(now_ms)
-            && now_ms.saturating_sub(self.retired_at_ms) <= ONION_KEM_ROTATION_GRACE_MS
-    }
-
-    /// Return the retired onion KEM key when still live inside [`ONION_KEM_ROTATION_GRACE_MS`].
-    fn live_onion_kem_at(&self, now_ms: u128) -> Option<Arc<Secp256k1MlKem768SecretKey>> {
-        if self.is_onion_kem_within_grace_at(now_ms) {
-            self.onion_kem_secret.as_ref().map(Arc::clone)
-        } else {
-            None
-        }
+impl RetiredOnionKem {
+    /// Whether `now_ms` still lies within [`ONION_KEM_ROTATION_GRACE_MS`] of `retired_at_ms`.
+    const fn is_within_grace_at(&self, now_ms: u128) -> bool {
+        now_ms.saturating_sub(self.retired_at_ms) <= ONION_KEM_ROTATION_GRACE_MS
     }
 }
 
-/// Mutable state behind [`SessionKeyRing`].
+/// Mutable state behind [`SessionKeyRing`], factored into two orthogonal retention axes:
+/// 1. `DelegateeKey` retention until delegation expiry `e` for async mail/E2E decryption, and
+/// 2. RAM-only forward-secret onion KEM rotation with a guaranteed [`ONION_KEM_ROTATION_GRACE_MS`]
+///    drain window and at most two live decapsulation keys by type construction (`|Rep| == |Spec|`).
 #[derive(Debug)]
 struct SessionKeyRingState {
-    /// Active generation used for all new signatures and descriptor publications.
-    current: SessionGeneration,
-    /// Previous generations retained until their delegation expiry `e` so mail sealed to a prior
-    /// key still opens, while only the latest retired entry holds an `onion_kem_secret` within
-    /// [`ONION_KEM_ROTATION_GRACE_MS`].
-    retained: Vec<RetainedSessionGeneration>,
+    /// Active delegated session signing & mail key.
+    current_delegatee: DelegateeKey,
+    /// Unexpired distinct previous `DelegateeKey`s retained so mail sealed to a prior key opens.
+    retained_delegatees: Vec<DelegateeKey>,
+    /// Active ephemeral hybrid KEM key advertised in online-node and onion-exit descriptors.
+    current_onion_kem: Arc<Secp256k1MlKem768SecretKey>,
+    /// Single optional retired onion KEM key draining in-flight descriptors and SURBs.
+    retired_onion_kem: Option<RetiredOnionKem>,
     /// Successful runtime rotations in this process lifetime.
     rotation_succeeded_total: u64,
     /// Failed runtime rotation attempts in this process lifetime.
@@ -264,8 +240,9 @@ struct SessionKeyRingState {
 
 /// Shared live session key and retained unexpired previous keys for a [`super::Processor`].
 ///
-/// Enforces the **Monotone horizon** (`h' > h`), **No unsigned gap**, and **RAM-only forward-secret
-/// KEM rotation** laws across every clone of the processor (#1153, #1404).
+/// Enforces the **Monotone horizon** (`h' > h`), **No unsigned gap**, and **Grace-preserving
+/// RAM-only forward-secret KEM rotation** laws across every clone of the processor (#1153, #1404,
+/// #1410).
 #[derive(Debug)]
 pub(crate) struct SessionKeyRing {
     /// Synchronized active and retained session key state.
@@ -281,14 +258,13 @@ impl SessionKeyRing {
 
     /// Construct a key ring starting with `current` and a fresh KEM key drawn from `rng`.
     pub(crate) fn new_with_rng(current: DelegateeKey, rng: &mut impl RngCore) -> Self {
-        let onion_kem_secret = generate_ephemeral_kem_key(rng);
+        let current_onion_kem = generate_ephemeral_kem_key(rng);
         Self {
             state: RwLock::new(SessionKeyRingState {
-                current: SessionGeneration {
-                    delegatee: current,
-                    onion_kem_secret,
-                },
-                retained: Vec::new(),
+                current_delegatee: current,
+                retained_delegatees: Vec::new(),
+                current_onion_kem,
+                retired_onion_kem: None,
                 rotation_succeeded_total: 0,
                 rotation_failed_total: 0,
             }),
@@ -300,8 +276,7 @@ impl SessionKeyRing {
         self.state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .current
-            .delegatee
+            .current_delegatee
             .clone()
     }
 
@@ -310,8 +285,7 @@ impl SessionKeyRing {
         self.state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .current
-            .onion_kem_secret
+            .current_onion_kem
             .public_key_ref()
             .clone()
     }
@@ -319,25 +293,25 @@ impl SessionKeyRing {
     /// Return the [`DelegationHorizon`] of the active key.
     pub(crate) fn horizon(&self) -> DelegationHorizon {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        DelegationHorizon::of(&state.current.delegatee.delegation())
+        DelegationHorizon::of(&state.current_delegatee.delegation())
     }
 
     /// Return the active [`DelegateeKey`] followed by any retained previous keys that have not yet
     /// expired at `now_ms` (`t < e`).
     pub(crate) fn decryption_keys_at(&self, now_ms: u128) -> Vec<DelegateeKey> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let current_pubkey = state.current.delegatee.delegatee_public_key();
-        std::iter::once(state.current.delegatee.clone())
+        let current_pubkey = state.current_delegatee.delegatee_public_key();
+        std::iter::once(state.current_delegatee.clone())
             .chain(
                 state
-                    .retained
+                    .retained_delegatees
                     .iter()
                     .rev()
-                    .filter(|gen| {
-                        gen.is_delegatee_live_at(now_ms)
-                            && gen.delegatee.delegatee_public_key() != current_pubkey
+                    .filter(|key| {
+                        !key.delegation().is_expired_at(now_ms)
+                            && key.delegatee_public_key() != current_pubkey
                     })
-                    .map(|gen| gen.delegatee.clone()),
+                    .cloned(),
             )
             .collect()
     }
@@ -348,34 +322,30 @@ impl SessionKeyRing {
     pub(crate) fn onion_kem_keys_at(&self, now_ms: u128) -> Vec<Arc<Secp256k1MlKem768SecretKey>> {
         let (keys, has_stale_kem) = {
             let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-            let stale = state.retained.iter().any(|gen| {
-                gen.onion_kem_secret.is_some() && !gen.is_onion_kem_within_grace_at(now_ms)
-            });
-            let live = std::iter::once(Arc::clone(&state.current.onion_kem_secret))
+            let stale = state
+                .retired_onion_kem
+                .as_ref()
+                .is_some_and(|retired| !retired.is_within_grace_at(now_ms));
+            let live = std::iter::once(Arc::clone(&state.current_onion_kem))
                 .chain(
                     state
-                        .retained
-                        .iter()
-                        .rev()
-                        .filter_map(|gen| gen.live_onion_kem_at(now_ms))
-                        .take(1),
+                        .retired_onion_kem
+                        .as_ref()
+                        .filter(|retired| retired.is_within_grace_at(now_ms))
+                        .map(|retired| Arc::clone(&retired.secret)),
                 )
                 .collect();
             (live, stale)
         };
         if has_stale_kem {
             let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-            let current_pubkey = state.current.delegatee.delegatee_public_key();
-            for gen in &mut state.retained {
-                if !gen.is_onion_kem_within_grace_at(now_ms) {
-                    gen.onion_kem_secret = None;
-                }
+            if state
+                .retired_onion_kem
+                .as_ref()
+                .is_some_and(|retired| !retired.is_within_grace_at(now_ms))
+            {
+                state.retired_onion_kem = None;
             }
-            state.retained.retain(|gen| {
-                gen.is_delegatee_live_at(now_ms)
-                    && (gen.delegatee.delegatee_public_key() != current_pubkey
-                        || gen.onion_kem_secret.is_some())
-            });
         }
         keys
     }
@@ -402,8 +372,9 @@ impl SessionKeyRing {
     }
 
     /// Monadic `Result` Kleisli pipeline (`mint >=> validate_delegation_renewal >=> persist`) that
-    /// installs `next` alongside a fresh in-memory [`Secp256k1MlKem768SecretKey`] while retaining
-    /// the displaced unexpired generation; any error short-circuits and leaves `state` untouched.
+    /// installs `next` while rotating the in-memory [`Secp256k1MlKem768SecretKey`] iff no prior
+    /// retired KEM key is still draining its [`ONION_KEM_ROTATION_GRACE_MS`] window; any error
+    /// short-circuits and leaves `state` untouched.
     pub(crate) fn renew_with_rng<R, M, P>(
         &self,
         now_ms: u128,
@@ -417,34 +388,42 @@ impl SessionKeyRing {
         P: FnOnce(&DelegateeKey, &DelegateeKey) -> Result<()>,
     {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let outcome = mint(&state.current.delegatee)
-            .and_then(|next| validate_delegation_renewal(&state.current.delegatee, next, now_ms))
+        let outcome = mint(&state.current_delegatee)
+            .and_then(|next| validate_delegation_renewal(&state.current_delegatee, next, now_ms))
             .and_then(|(next, next_horizon)| {
-                persist(&state.current.delegatee, &next).map(|()| (next, next_horizon))
+                persist(&state.current_delegatee, &next).map(|()| (next, next_horizon))
             });
         match outcome {
             Ok((next, next_horizon)) => {
-                let next_kem = generate_ephemeral_kem_key(rng);
-                let next_pubkey = next.delegatee_public_key();
-                let previous = std::mem::replace(&mut state.current, SessionGeneration {
-                    delegatee: next.clone(),
-                    onion_kem_secret: next_kem,
-                });
-                let prev_pubkey = previous.delegatee.delegatee_public_key();
-                for gen in &mut state.retained {
-                    gen.onion_kem_secret = None;
+                if state
+                    .retired_onion_kem
+                    .as_ref()
+                    .is_some_and(|retired| !retired.is_within_grace_at(now_ms))
+                {
+                    state.retired_onion_kem = None;
                 }
-                state.retained.retain(|gen| {
-                    gen.is_delegatee_live_at(now_ms)
-                        && gen.delegatee.delegatee_public_key() != next_pubkey
-                        && gen.delegatee.delegatee_public_key() != prev_pubkey
-                });
-                if !previous.delegatee.delegation().is_expired_at(now_ms) {
-                    state.retained.push(RetainedSessionGeneration {
-                        delegatee: previous.delegatee,
-                        onion_kem_secret: Some(previous.onion_kem_secret),
+                if state.retired_onion_kem.is_none() {
+                    let next_kem = generate_ephemeral_kem_key(rng);
+                    let displaced_kem = std::mem::replace(&mut state.current_onion_kem, next_kem);
+                    state.retired_onion_kem = Some(RetiredOnionKem {
+                        secret: displaced_kem,
                         retired_at_ms: now_ms,
                     });
+                }
+
+                let next_pubkey = next.delegatee_public_key();
+                let previous_delegatee =
+                    std::mem::replace(&mut state.current_delegatee, next.clone());
+                let prev_pubkey = previous_delegatee.delegatee_public_key();
+                state.retained_delegatees.retain(|key| {
+                    !key.delegation().is_expired_at(now_ms)
+                        && key.delegatee_public_key() != next_pubkey
+                        && key.delegatee_public_key() != prev_pubkey
+                });
+                if !previous_delegatee.delegation().is_expired_at(now_ms)
+                    && prev_pubkey != next_pubkey
+                {
+                    state.retained_delegatees.push(previous_delegatee);
                 }
                 state.rotation_succeeded_total = state.rotation_succeeded_total.saturating_add(1);
                 Ok((next, next_horizon))

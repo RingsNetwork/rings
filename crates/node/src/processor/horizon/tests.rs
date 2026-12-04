@@ -157,12 +157,7 @@ fn test_session_key_ring_enforces_monotone_horizon_and_no_unsigned_gap() {
         .collect();
     assert_eq!(kem_keys_post_grace, vec![renewed_kem_pubkey.clone()]);
     assert!(
-        ring.state
-            .read()
-            .unwrap()
-            .retained
-            .iter()
-            .all(|gen| gen.onion_kem_secret.is_none()),
+        ring.state.read().unwrap().retired_onion_kem.is_none(),
         "expired grace window must drop and zeroize retired onion_kem_secret in RAM"
     );
     let mail_keys_post_grace: Vec<_> = ring
@@ -173,8 +168,9 @@ fn test_session_key_ring_enforces_monotone_horizon_and_no_unsigned_gap() {
     assert_eq!(mail_keys_post_grace, vec![renewed_pubkey, initial_pubkey]);
 
     // Rapid consecutive renewals within the grace window cap `onion_kem_keys_at` at `<= 2`
-    // (active + 1 retired) and immediately clear superseded retired KEM secrets.
-    let rapid_ms_1 = renew_ms + 1_000;
+    // while preserving the draining retired KEM key across its full `ONION_KEM_ROTATION_GRACE_MS`
+    // window instead of overwriting it prematurely.
+    let rapid_ms_1 = post_grace_ms + 1_000;
     let rapid_1 = match DelegateeKey::new_with_seckey_at(&delegator, ttl_ms, rapid_ms_1) {
         Ok(key) => key,
         Err(error) => panic!("rapid_1 key mint must succeed: {error}"),
@@ -183,8 +179,9 @@ fn test_session_key_ring_enforces_monotone_horizon_and_no_unsigned_gap() {
     ring.renew_with(rapid_ms_1, |_| Ok(rapid_1), |_, _| Ok(()))
         .expect("rapid_1 renewal must succeed");
     let rapid_1_kem = ring.onion_kem_public_key();
+    assert_ne!(rapid_1_kem, renewed_kem_pubkey);
 
-    let rapid_ms_2 = renew_ms + 2_000;
+    let rapid_ms_2 = rapid_ms_1 + 1_000;
     let rapid_2 = match DelegateeKey::new_with_seckey_at(&delegator, ttl_ms, rapid_ms_2) {
         Ok(key) => key,
         Err(error) => panic!("rapid_2 key mint must succeed: {error}"),
@@ -193,24 +190,20 @@ fn test_session_key_ring_enforces_monotone_horizon_and_no_unsigned_gap() {
     ring.renew_with(rapid_ms_2, |_| Ok(rapid_2), |_, _| Ok(()))
         .expect("rapid_2 renewal must succeed");
     let rapid_2_kem = ring.onion_kem_public_key();
+    assert_eq!(
+        rapid_2_kem, rapid_1_kem,
+        "consecutive renewal while a retired KEM is still draining must keep the active and draining KEM keys intact"
+    );
 
     let capped_kem_keys: Vec<_> = ring
         .onion_kem_keys_at(rapid_ms_2)
         .into_iter()
         .map(|key| key.public_key_ref().clone())
         .collect();
-    assert_eq!(capped_kem_keys, vec![rapid_2_kem.clone(), rapid_1_kem]);
-    assert_eq!(
-        ring.state
-            .read()
-            .unwrap()
-            .retained
-            .iter()
-            .filter(|gen| gen.onion_kem_secret.is_some())
-            .count(),
-        1,
-        "at most one retired generation may retain an onion_kem_secret"
-    );
+    assert_eq!(capped_kem_keys, vec![
+        rapid_1_kem.clone(),
+        renewed_kem_pubkey
+    ]);
 
     // Once the initial delegation expires (`t > e0`), `decryption_keys_at` keeps unexpired
     // generations while `onion_kem_keys_at` past grace holds only the active key.
@@ -229,7 +222,7 @@ fn test_session_key_ring_enforces_monotone_horizon_and_no_unsigned_gap() {
         .into_iter()
         .map(|key| key.public_key_ref().clone())
         .collect();
-    assert_eq!(kem_keys_after_expiry, vec![rapid_2_kem]);
+    assert_eq!(kem_keys_after_expiry, vec![rapid_1_kem]);
 }
 
 /// Law (**Renewal instant**, #1153): `renew_at_ms(c) = max(h − lead, c + ⌊(h − c) / 2⌋)`,
@@ -892,7 +885,78 @@ fn test_same_key_delegation_renewal_retains_onion_kem_grace_and_dedups_decryptio
         .collect();
     assert_eq!(kem_pks_after, vec![next_kem]);
     assert!(
-        ring.state.read().unwrap().retained.is_empty(),
-        "same-key retained entry must be pruned once its onion KEM grace window expires"
+        ring.state.read().unwrap().retired_onion_kem.is_none(),
+        "retired onion KEM entry must be cleared once its grace window expires"
     );
+    assert!(
+        ring.state.read().unwrap().retained_delegatees.is_empty(),
+        "same-key renewal must not leave duplicate delegatee entries"
+    );
+}
+
+/// Regression test (#1404, #1410): with a 300-second short-TTL delegation renewed at `137.5 s` and
+/// `275 s`, the original `onion_kem_secret` (`k0`, retired at `137.5 s`) remains available at
+/// `280 s` and `310 s` for SURBs issued before route refresh, then evicts cleanly after
+/// `137.5 s + ONION_KEM_ROTATION_GRACE_MS` (`437.5 s`), after which subsequent renewals rotate
+/// `k1 -> k2`.
+#[test]
+fn test_short_ttl_consecutive_renewals_preserve_retired_kem_drain_window() {
+    let delegator = SecretKey::random();
+    let t0: u128 = 1_800_000_000_000;
+    let short_ttl_ms: u64 = 300_000;
+    let d0 = DelegateeKey::new_with_seckey_at(&delegator, short_ttl_ms, t0).expect("d0");
+    let ring = SessionKeyRing::new(d0);
+    let k0 = ring.onion_kem_public_key();
+
+    // 1st renewal at `t0 + 137_500`: rotates `k0 -> k1` and retains `k0` through `t0 + 437_500`.
+    let r1_ms = t0 + 137_500;
+    let d1 = DelegateeKey::new_with_seckey_at(&delegator, short_ttl_ms, r1_ms).expect("d1");
+    ring.renew_with(r1_ms, |_| Ok(d1), |_, _| Ok(()))
+        .expect("r1 renewal");
+    let k1 = ring.onion_kem_public_key();
+    assert_ne!(k1, k0);
+
+    // 2nd renewal at `t0 + 275_000`: `k0` is still draining (`137.5 s < 300 s`), so `k1` stays
+    // active and `k0` is preserved rather than overwritten.
+    let r2_ms = t0 + 275_000;
+    let d2 = DelegateeKey::new_with_seckey_at(&delegator, short_ttl_ms, r2_ms).expect("d2");
+    ring.renew_with(r2_ms, |_| Ok(d2), |_, _| Ok(()))
+        .expect("r2 renewal");
+    assert_eq!(ring.onion_kem_public_key(), k1);
+
+    for reply_ms in [
+        t0 + 280_000,
+        t0 + 310_000,
+        r1_ms + ONION_KEM_ROTATION_GRACE_MS,
+    ] {
+        let live: Vec<_> = ring
+            .onion_kem_keys_at(reply_ms)
+            .into_iter()
+            .map(|key| key.public_key_ref().clone())
+            .collect();
+        assert_eq!(live, vec![k1.clone(), k0.clone()]);
+    }
+
+    // Past `r1_ms + ONION_KEM_ROTATION_GRACE_MS` (`t0 + 437_501`), `k0` evicts and the next
+    // renewal rotates `k1 -> k2`.
+    let drained_ms = r1_ms + ONION_KEM_ROTATION_GRACE_MS + 1;
+    let live_after_drain: Vec<_> = ring
+        .onion_kem_keys_at(drained_ms)
+        .into_iter()
+        .map(|key| key.public_key_ref().clone())
+        .collect();
+    assert_eq!(live_after_drain, vec![k1.clone()]);
+
+    let r4_ms = t0 + 550_000;
+    let d4 = DelegateeKey::new_with_seckey_at(&delegator, short_ttl_ms, r4_ms).expect("d4");
+    ring.renew_with(r4_ms, |_| Ok(d4), |_, _| Ok(()))
+        .expect("r4 renewal");
+    let k2 = ring.onion_kem_public_key();
+    assert_ne!(k2, k1);
+    let live_at_r4: Vec<_> = ring
+        .onion_kem_keys_at(r4_ms)
+        .into_iter()
+        .map(|key| key.public_key_ref().clone())
+        .collect();
+    assert_eq!(live_at_r4, vec![k2, k1]);
 }
