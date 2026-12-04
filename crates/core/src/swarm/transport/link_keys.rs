@@ -6,7 +6,8 @@
 //! finite-state model checking (`test_model_check`, `test_lifecycle_model`). Ephemeral KEM secret
 //! material and AEAD/MAC session state therefore live in this dedicated leaf side-table keyed by
 //! [`PendingConnectionAttempt`], scrubbed whenever a generation yields, cancels, expires, or
-//! retires.
+//! retires. Cryptographic preparation runs outside the lifecycle boundary; every insertion
+//! rechecks generation ownership and commits under the same boundary as retirement.
 
 #![deny(missing_docs)]
 
@@ -54,11 +55,7 @@ impl LinkKeyStore {
     }
 
     /// Record the ephemeral KEM offer generated for initiator `attempt`.
-    pub(super) fn insert_offer(
-        &self,
-        attempt: PendingConnectionAttempt,
-        offer: PendingLinkKemOffer,
-    ) {
+    fn insert_offer(&self, attempt: PendingConnectionAttempt, offer: PendingLinkKemOffer) {
         self.offers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -90,11 +87,7 @@ impl LinkKeyStore {
     }
 
     /// Install established [`LinkSessionKeys`] for `attempt`.
-    pub(super) fn insert_session(
-        &self,
-        attempt: PendingConnectionAttempt,
-        keys: Arc<LinkSessionKeys>,
-    ) {
+    fn insert_session(&self, attempt: PendingConnectionAttempt, keys: Arc<LinkSessionKeys>) {
         self.sessions
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -128,6 +121,31 @@ impl LinkKeyStore {
 }
 
 impl SwarmTransport {
+    /// Commit prepared key material only while `attempt` still owns its lifecycle record.
+    ///
+    /// Invariant: every stored key belongs to a current connection generation. The lifecycle
+    /// boundary serializes this ownership check and insertion with every retirement's removal;
+    /// cryptographic work must finish before entering this short commit boundary.
+    fn install_link_keys(
+        &self,
+        attempt: PendingConnectionAttempt,
+        install: impl FnOnce(&LinkKeyStore),
+    ) -> Result<()> {
+        let installed = self.with_connection_lifecycle(|| {
+            if !self.is_current_connection_attempt(attempt)? {
+                return Ok(false);
+            }
+            install(&self.link_keys);
+            Ok(true)
+        })?;
+        if installed {
+            Ok(())
+        } else {
+            // `lost_slot` takes the lifecycle boundary itself, after the commit guard drops.
+            Err(self.lost_slot(attempt)?)
+        }
+    }
+
     /// Sample and store a fresh ephemeral `Secp256k1MlKem768` offer for initiator `attempt`,
     /// returning its public key for `ConnectNode::initial_offer`.
     pub(super) fn prepare_initial_link_kem_offer(
@@ -138,10 +156,12 @@ impl SwarmTransport {
             let sk = Secp256k1MlKem768SecretKey::random_with_rng(rng)?;
             sk.public_key().map(|pk| (sk, pk))
         })?;
-        self.link_keys.insert_offer(attempt, PendingLinkKemOffer {
-            secret,
-            public: public.clone(),
-        });
+        self.install_link_keys(attempt, |store| {
+            store.insert_offer(attempt, PendingLinkKemOffer {
+                secret,
+                public: public.clone(),
+            });
+        })?;
         Ok(public)
     }
 
@@ -184,7 +204,9 @@ impl SwarmTransport {
                         rng,
                     )
                 })?;
-                self.link_keys.insert_session(attempt, Arc::new(keys));
+                self.install_link_keys(attempt, |store| {
+                    store.insert_session(attempt, Arc::new(keys));
+                })?;
                 Ok(ConnectLinkKem::Answer(ct))
             }
             ConnectLinkKem::None => Ok(ConnectLinkKem::None),
@@ -224,7 +246,11 @@ impl SwarmTransport {
             &offer.secret,
             ct,
         )?;
-        self.link_keys.insert_session(attempt, Arc::new(keys));
-        Ok(())
+        self.install_link_keys(attempt, |store| {
+            store.insert_session(attempt, Arc::new(keys));
+        })
     }
 }
+
+#[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+mod tests;
