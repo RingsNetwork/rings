@@ -2618,7 +2618,7 @@ dependencies = [
 
 [[package]]
 name = "rings-aez"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "aes",
  "subtle",
@@ -2628,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "rings-codec"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "postcard",
  "serde",
@@ -2636,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "rings-core"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",
@@ -2651,6 +2651,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "curve25519-dalek",
+ "digest 0.10.7",
  "ecdsa",
  "ed25519-dalek",
  "elliptic-curve",
@@ -2679,7 +2680,6 @@ dependencies = [
  "serde",
  "serde-wasm-bindgen 0.6.5",
  "serde_json",
- "sha1",
  "sha2 0.11.1",
  "subtle",
  "thiserror 1.0.69",
@@ -2697,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "rings-derive"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "rings-measure"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -2731,7 +2731,7 @@ dependencies = [
 
 [[package]]
 name = "rings-network-policy"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "thiserror 1.0.69",
  "url",
@@ -2739,7 +2739,7 @@ dependencies = [
 
 [[package]]
 name = "rings-node"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "anyhow",
  "arrayref",
@@ -2793,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "rings-rpc"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "async-trait",
  "base64 0.13.1",
@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "rings-runtime"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "futures",
  "futures-timer",
@@ -2827,7 +2827,7 @@ dependencies = [
 
 [[package]]
 name = "rings-test-support"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "futures",
  "rings-core",
@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "rings-transport"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2844,6 +2844,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "js-sys",
+ "lz4_flex",
  "rings-codec",
  "rings-network-policy",
  "rings-runtime",
@@ -2859,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "rings-turn"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "base58-monero",
  "chacha20poly1305",
@@ -3054,17 +3055,6 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct",
  "serde",
-]
-
-[[package]]
-name = "sha1"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
 ]
 
 [[package]]
