@@ -26,7 +26,7 @@ Standard WebRTC clients (both browser `RTCPeerConnection` and native `webrtc-rs`
   1. Control-plane ticket issuance (turn.ticket / TurnTicketMinter):
      - Encapsulate (kem_capsule, ss_turn) = Encap(server_kem_pk)
      - Optional client proof signing pack_turn_ticket_auth:
-       HybridDelegateeKey | DelegateeKey | Account (all 8 schemes)
+       DelegateeKey (Secp256k1MlDsa44) | Account (all 8 schemes)
      - Send TurnTicketControlRequest -----------------------> 2. Verify client proof & policy (if non-anonymous)
                                                                  Decapsulate ss_turn = Decap(server_kem_sk, kem_capsule)
                                                                  Sample session_id (16 B) & credential_seed (16 B)
@@ -50,7 +50,7 @@ Three orthogonal `TurnTicketSubject` variants are supported inside `StatelessTur
 - **`PrincipalReservation(Did)` (Single-Use, Admitted Principal)**:
   - Enforces `TurnAdmissionPolicy::is_admitted(did)` and consumes a single reservation slot on `Allocate`.
 - **`PrincipalLease(Did)` (Multi-Allocation Session / Account Lease)**:
-  - Issued from `HybridDelegateeKey`, `DelegateeKey`, any of the 8 root `Account` signature schemes (`Secp256k1`, `EIP191`, `BIP137`, `Ed25519`, `Secp256r1`, `Bls12381`, `MlDsa44`, `SlhDsaSha2_128s`), or operator `TurnTicketKeyring::mint_credentials`. Valid across WebRTC peer connections until `expires_at_ms`, and rotated in lockstep by `Processor::renew_delegatee_key`.
+  - Issued from `DelegateeKey` (`Secp256k1MlDsa44`), any of the 8 root `Account` signature schemes (`Secp256k1`, `EIP191`, `BIP137`, `Ed25519`, `Secp256r1`, `Bls12381`, `MlDsa44`, `SlhDsaSha2_128s`), or operator `TurnTicketKeyring::mint_credentials`. Valid across WebRTC peer connections until `expires_at_ms`, and rotated in lockstep by `Processor::renew_delegatee_key`.
 
 ### Single-Hop Threat Model
 

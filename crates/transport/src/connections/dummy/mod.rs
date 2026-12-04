@@ -1002,10 +1002,7 @@ impl TransportInterface for DummyTransport {
         self.pool.connection_ids()
     }
 
-    fn validate_inbound_handshake(&self, _step_index: u8, payload: &[u8]) -> Result<()> {
-        let text = std::str::from_utf8(payload).map_err(|err| {
-            Error::RemoteHandshakeApplyError(format!("invalid UTF-8 handshake payload: {err}"))
-        })?;
-        effective_max_message_size(text).map(|_| ())
+    fn validate_inbound_handshake(&self, step_index: u8, payload: &[u8]) -> Result<()> {
+        crate::sdp::validate_inbound_sdp_step(step_index, payload)
     }
 }

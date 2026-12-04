@@ -217,7 +217,7 @@ pub(crate) struct WireRelay<'a> {
 #[derive(Deserialize, Serialize)]
 pub(crate) enum WireForwarder<'a> {
     /// Public delegatee signature (`PAYLOAD_DOMAIN_TAG`) and hop [`DelegationRef`].
-    Signature(WireVerification<'a>),
+    Signature(Box<WireVerification<'a>>),
     /// Keyed-link `16`-byte symmetric `HMAC-SHA256-128` hop proof (`hop_did` is elided on the wire
     /// and filled from the authenticated link peer on resolution).
     LinkMac {
@@ -407,15 +407,18 @@ impl<'a> WirePayload<'a> {
                 },
             ) => (origin_session, PacketRoute::Forwarded {
                 relay: WireRelay::view(&payload.relay, transaction.destination),
-                forwarder: WireForwarder::Signature(WireVerification::view(forwarder, hop_session)),
+                forwarder: WireForwarder::Signature(Box::new(WireVerification::view(
+                    forwarder,
+                    hop_session,
+                ))),
             }),
             (Some(ForwarderProof::Signature(forwarder)), PacketSlots::OriginOnly(origin)) => {
                 (origin, PacketRoute::Forwarded {
                     relay: WireRelay::view(&payload.relay, transaction.destination),
-                    forwarder: WireForwarder::Signature(WireVerification::view(
+                    forwarder: WireForwarder::Signature(Box::new(WireVerification::view(
                         forwarder,
                         DelegationRef::inline(&forwarder.delegation),
-                    )),
+                    ))),
                 })
             }
             (Some(ForwarderProof::LinkMac(mac)), sessions) => (

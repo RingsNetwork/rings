@@ -23,7 +23,7 @@
 //! let delegator_entity = user_secret_key_did.to_string();
 //!
 //! let builder = DelegationBuilder::new(delegator_entity, delegator_type);
-//! let unsigned_proof = builder.unsigned_proof();
+//! let unsigned_proof = builder.unsigned_proof().unwrap();
 //! let delegator_signature = user_secret_key.sign(&unsigned_proof).unwrap().to_vec();
 //! let delegatee_key = builder
 //!     .set_delegator_signature(delegator_signature)
@@ -63,6 +63,8 @@ pub use builder::DelegationBuilder;
 pub use digest::DelegationDigest;
 pub use model::Delegation;
 pub(crate) use model::DelegatorAuthorization;
+pub use pq::compute_delegatee_did;
+pub use pq::compute_session_keys_digest;
 pub use pq::hybrid_delegatee_did;
 pub use pq::HybridDelegateeKey;
 pub use pq::HybridDelegation;

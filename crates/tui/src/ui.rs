@@ -1741,7 +1741,7 @@ fn render_dht_storage_tab(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     Style::default().fg(Color::Gray),
                 )),
                 Line::from(Span::styled(
-                    " Computes the 160-bit SHA-1 Entry DID (or inspects raw 0x... VNode DID directly without double-hashing).",
+                    " Computes the 160-bit truncated SHA-256 Entry DID (or inspects raw 0x... VNode DID directly without double-hashing).",
                     Style::default().fg(Color::DarkGray),
                 )),
             ],

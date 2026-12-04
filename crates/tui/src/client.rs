@@ -136,8 +136,9 @@ pub trait NodeClient: Send + Sync {
     /// Answer a peer's manual WebRTC offer.
     async fn answer_offer(&self, offer: &str) -> Result<String>;
 
-    /// Accept a peer's manual WebRTC answer.
-    async fn accept_answer(&self, answer: &str) -> Result<()>;
+    /// Accept a peer's manual WebRTC answer step, returning `Some(next_offer)` if another
+    /// continuation round is required or `None` once complete.
+    async fn accept_answer(&self, answer: &str) -> Result<Option<String>>;
 
     /// Send a namespaced backend message (`data` is UTF-8 text that will be base64-encoded).
     async fn send_backend_message(
@@ -612,13 +613,14 @@ impl NodeClient for HttpNodeClient {
         Ok(resp.answer)
     }
 
-    async fn accept_answer(&self, answer: &str) -> Result<()> {
-        self.rpc
+    async fn accept_answer(&self, answer: &str) -> Result<Option<String>> {
+        let resp = self
+            .rpc
             .accept_answer(&AcceptAnswerRequest {
                 answer: answer.trim().to_string(),
             })
             .await?;
-        Ok(())
+        Ok(resp.next_offer)
     }
 
     async fn send_backend_message(
@@ -756,7 +758,7 @@ impl NodeClient for HttpNodeClient {
             }
             DhtQueryTarget::RawEntryDid { entry_did } => {
                 // Do not call `fetchTopicMessages` on a raw `0x...` Entry DID because the server's
-                // `fetch_text_elements` hashes its string parameter via SHA-1 (`Entry::gen_did`),
+                // `fetch_text_elements` hashes its string parameter via truncated SHA-256 (`Entry::gen_did`),
                 // which would double-hash the raw DID and query the wrong VNode address.
                 let info_req = NodeInfoRequest {};
                 let info = self.rpc.node_info(&info_req).await?;
@@ -1132,6 +1134,7 @@ impl NodeClient for DemoNodeClient {
                     did: local_did,
                     public_key: serde_json::Value::Null,
                     delegatee_public_key: serde_json::Value::Null,
+                    kem_public_key: serde_json::Value::Null,
                     node_type: OnlineNodeTypeInfo::Native,
                     network_id: 1,
                     storage_redundancy: 3,
@@ -1152,6 +1155,7 @@ impl NodeClient for DemoNodeClient {
                     did: "0x9f1c2e3a4b5d6e7f8091a2b3c4d5e6f708192a3b".to_string(),
                     public_key: serde_json::Value::Null,
                     delegatee_public_key: serde_json::Value::Null,
+                    kem_public_key: serde_json::Value::Null,
                     node_type: OnlineNodeTypeInfo::Native,
                     network_id: 1,
                     storage_redundancy: 3,
@@ -1173,6 +1177,7 @@ impl NodeClient for DemoNodeClient {
                 did: "0x4a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b".to_string(),
                 public_key: serde_json::Value::Null,
                 delegatee_public_key: serde_json::Value::Null,
+                kem_public_key: serde_json::Value::Null,
                 process_epoch: serde_json::json!(1),
                 node_type: OnlineNodeTypeInfo::Native,
                 network_id: 1,
@@ -1262,8 +1267,8 @@ impl NodeClient for DemoNodeClient {
         Ok(format!("5KDemoAnswerBase58ReplyTo{}", offer.len()))
     }
 
-    async fn accept_answer(&self, _answer: &str) -> Result<()> {
-        Ok(())
+    async fn accept_answer(&self, _answer: &str) -> Result<Option<String>> {
+        Ok(None)
     }
 
     async fn send_backend_message(

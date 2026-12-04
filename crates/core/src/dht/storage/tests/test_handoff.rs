@@ -167,7 +167,7 @@ async fn test_sync_ack_deletes_placement_key_not_entry_identity() -> Result<()> 
 async fn test_sync_entries_with_successor_batches_by_wire_budget() -> Result<()> {
     let node = PeerRing::new_with_storage(Did::from(0u32), 3, Box::new(MemStorage::new()));
     let new_successor = Did::from(50u32);
-    let payload_len = SYNC_BATCH_MAX_BYTES / 2;
+    let payload_len = (SYNC_BATCH_MAX_BYTES - MAX_PAYLOAD_ENVELOPE_OVERHEAD) * 3 / 5;
     let entries = vec![
         PlacedEntry::new(
             Did::from(100u32),
@@ -283,7 +283,7 @@ fn test_sync_entries_batch_wire_cost_matches_serialized_message_cost() -> Result
 async fn test_sync_batch_ack_deletes_acked_batch_and_retries_unacked_batches() -> Result<()> {
     let node = PeerRing::new_with_storage(Did::from(0u32), 3, Box::new(MemStorage::new()));
     let new_successor = Did::from(50u32);
-    let payload_len = SYNC_BATCH_MAX_BYTES / 2;
+    let payload_len = (SYNC_BATCH_MAX_BYTES - MAX_PAYLOAD_ENVELOPE_OVERHEAD) * 3 / 5;
     let entries = vec![
         PlacedEntry::new(
             Did::from(100u32),

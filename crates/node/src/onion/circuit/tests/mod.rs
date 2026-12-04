@@ -54,10 +54,12 @@ fn expiry() -> OnionExpiry {
     grid_expiry(5)
 }
 
-/// One hop of the fixture loop: its key and its admission state.
+/// One hop of the fixture loop: its keys and its admission state.
 struct Hop {
-    /// `d_i`, the hop's session key.
+    /// `d_i`, the hop's session signing key.
     key: DelegateeKey,
+    /// Ephemeral hybrid KEM decapsulation key bound to `key`.
+    kem_key: rings_core::ecc::kem::Secp256k1MlKem768SecretKey,
     /// The hop's admission state, with its predecessor's link live.
     admission: OnionAdmissionState,
 }
@@ -65,8 +67,11 @@ struct Hop {
 impl Hop {
     /// The hop with the fixed scalar `(seed)·0x0101…01`, with no link live yet.
     fn new(seed: u8) -> Self {
+        let key = DelegateeKey::new_with_seckey(&fixture_secret(seed)).expect("fixture delegation");
+        let kem_key = crate::onion::tests::fixture::fixture_kem_for_delegatee(&key);
         Self {
-            key: DelegateeKey::new_with_seckey(&fixture_secret(seed)).expect("fixture delegation"),
+            key,
+            kem_key,
             admission: OnionAdmissionState::new(
                 EPOCH,
                 OnionReplayFilterKey::new([seed; 32]),
@@ -99,7 +104,7 @@ impl Hop {
     fn step(&mut self, from: Did, cell: OnionCell) -> OnionHopOutcome {
         hop(
             &mut self.admission,
-            std::slice::from_ref(&self.key),
+            std::slice::from_ref(&self.kem_key),
             true,
             |_| false,
             from,

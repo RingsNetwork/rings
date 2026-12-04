@@ -316,6 +316,11 @@ impl<'a> RegistrationContext<'a> {
         self.processor.delegatee_key()
     }
 
+    /// Return the active ephemeral hybrid KEM public key advertised in descriptors (#1404).
+    pub fn onion_kem_public_key(&self) -> rings_core::ecc::kem::Secp256k1MlKem768PublicKey {
+        self.processor.onion_kem_public_key()
+    }
+
     /// Return the current process epoch (`OnionProcessEpoch`) of this node.
     pub fn onion_process_epoch(&self) -> crate::onion::OnionProcessEpoch {
         self.processor.onion_process_epoch().get()
@@ -639,6 +644,7 @@ impl OnlineNodeRegistration {
                 did: context.did(),
                 public_key: context.delegator_verification_pubkey()?,
                 delegatee_public_key: context.delegatee_key().delegatee_public_key(),
+                kem_public_key: context.onion_kem_public_key(),
                 node_type: self.node_type.clone(),
                 network_id: context.network_id(),
                 storage_redundancy: context.storage_redundancy(),

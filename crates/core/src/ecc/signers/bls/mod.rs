@@ -45,31 +45,31 @@ const BLS_KEYGEN_INFO: &[u8] = b"rings-core:bls12-381:keygen:v1";
 #[derive(Clone, Default)]
 struct BlsSha256(sha2::Sha256);
 
-impl sha1::digest::OutputSizeUser for BlsSha256 {
-    type OutputSize = sha1::digest::consts::U32;
+impl digest::OutputSizeUser for BlsSha256 {
+    type OutputSize = digest::consts::U32;
 }
 
-impl sha1::digest::Update for BlsSha256 {
+impl digest::Update for BlsSha256 {
     fn update(&mut self, data: &[u8]) {
         sha2::Digest::update(&mut self.0, data);
     }
 }
 
-impl sha1::digest::Reset for BlsSha256 {
+impl digest::Reset for BlsSha256 {
     fn reset(&mut self) {
         sha2::Digest::reset(&mut self.0);
     }
 }
 
-impl sha1::digest::FixedOutput for BlsSha256 {
-    fn finalize_into(self, out: &mut sha1::digest::Output<Self>) {
+impl digest::FixedOutput for BlsSha256 {
+    fn finalize_into(self, out: &mut digest::Output<Self>) {
         let digest = sha2::Digest::finalize(self.0);
         out.copy_from_slice(digest.as_slice());
     }
 }
 
-impl sha1::digest::FixedOutputReset for BlsSha256 {
-    fn finalize_into_reset(&mut self, out: &mut sha1::digest::Output<Self>) {
+impl digest::FixedOutputReset for BlsSha256 {
+    fn finalize_into_reset(&mut self, out: &mut digest::Output<Self>) {
         let digest = sha2::Digest::finalize_reset(&mut self.0);
         out.copy_from_slice(digest.as_slice());
     }

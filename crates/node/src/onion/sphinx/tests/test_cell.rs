@@ -108,7 +108,7 @@ fn test_loop_carries_each_segment_value_to_its_consumer() {
         keys.iter()
             .zip(layers)
             .map(|(key, layer)| OnionHeaderHop {
-                public_key: key.delegatee_public_key(),
+                public_key: key.public_key_ref().clone(),
                 layer,
             })
             .collect(),

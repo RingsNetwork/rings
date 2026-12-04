@@ -94,6 +94,25 @@ pub(crate) const ONION_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(45);
 /// keep-alive and the deadline wake the driver at their own instants.
 const ONION_SESSION_TICK_MS: u128 = 10_000;
 
+/// Period in milliseconds between background hop-key refreshes on an active session (`60 s`).
+///
+/// Law (KEM rotation survival, #1404 / #1410): even under the maximum permitted registry
+/// heartbeat bound (`DEFAULT_TTL_MS / 2 = 300 s`), `300 s + ONION_ROUTE_KEY_REFRESH_MS (60 s) +
+/// ONION_ADMISSION_WINDOW_MS (150 s) + TS_OFFSET_TOLERANCE_MS (60 s) <=
+/// ONION_KEM_ROTATION_GRACE_MS (600 s)`, so every active session refreshes its route's hop KEM
+/// keys and drains pre-rotation SURBs before any rotated hop evicts its retired
+/// `onion_kem_secret`.
+const ONION_ROUTE_KEY_REFRESH_MS: u128 = 60_000;
+
+const _: () = assert!(
+    (rings_core::consts::DEFAULT_TTL_MS as u128 / 2)
+        + ONION_ROUTE_KEY_REFRESH_MS
+        + crate::onion::circuit::ONION_ADMISSION_WINDOW_MS
+        + rings_core::consts::TS_OFFSET_TOLERANCE_MS
+        <= crate::processor::ONION_KEM_ROTATION_GRACE_MS,
+    "ONION_KEM_ROTATION_GRACE_MS must cover max heartbeat + route refresh + SURB lifetime + clock tolerance"
+);
+
 /// Commands and events queued between a stream and its driver.
 pub(crate) const ONION_SESSION_QUEUE: usize = 32;
 
@@ -344,6 +363,7 @@ pub(crate) async fn open_with_capabilities(
     let (opened, mut open_result) = futures::channel::oneshot::channel();
     let (events, delivered) = mpsc::channel(ONION_SESSION_QUEUE);
     let machine = OnionClientSession::with_clock(target, clock.as_ref());
+    let open_now_ms = clock.now_ms();
     let driver = OnionSessionDriver {
         loops,
         scope,
@@ -358,6 +378,7 @@ pub(crate) async fn open_with_capabilities(
         machine,
         credit: OnionClientCredit::default(),
         last_forward_ms: 0,
+        last_route_refresh_ms: open_now_ms,
         fin_sent: false,
         given_up: false,
         world_ended: false,
@@ -409,6 +430,8 @@ struct OnionSessionDriver {
     credit: OnionClientCredit,
     /// When the last loop left.
     last_forward_ms: u128,
+    /// When the session's route hop keys were last refreshed from the directory.
+    last_route_refresh_ms: u128,
     /// Whether this direction's `fin` has been sent.
     fin_sent: bool,
     /// Whether the session is given up, by `h` or by the client: nothing more is sent.
@@ -425,6 +448,9 @@ type OnionOpenAnswer = futures::channel::oneshot::Sender<Result<bool>>;
 
 /// An in-flight stream frame send on the loop client.
 type LoopSend = Pin<Box<rings_runtime::maybe_send!(dyn Future<Output = Result<OnionExpiry>>)>>;
+
+/// An in-flight background route hop-key refresh from the DHT directory.
+type RouteRefresh = Pin<Box<rings_runtime::maybe_send!(dyn Future<Output = Option<OnionRoute>>)>>;
 
 /// What the driver does after one reply.
 enum OnionReplyFlow {
@@ -473,6 +499,7 @@ impl OnionSessionDriver {
         self.control(OnionControlStep::Refill, &sink)?;
         let mut tick = Box::pin(session_sleep(self.tick_after(self.clock.now_ms())).fuse());
         let mut sending: Fuse<LoopSend> = Fuse::terminated();
+        let mut refreshing_route: Fuse<RouteRefresh> = Fuse::terminated();
         let mut upload_rest = Bytes::new();
         let mut fin_requested = false;
         let mut pending_events = VecDeque::new();
@@ -494,6 +521,12 @@ impl OnionSessionDriver {
                         (Ok(()), None)
                     }
                     Err(error) => (Err(error), None),
+                },
+                refreshed = refreshing_route => {
+                    if let Some(updated_route) = refreshed {
+                        self.route = updated_route;
+                    }
+                    (Ok(()), None)
                 },
                 command = next_command(&mut commands, can_send_command).fuse() => match command {
                     Some(OnionStreamCommand::Data(bytes)) => {
@@ -546,7 +579,17 @@ impl OnionSessionDriver {
                     ),
                 },
                 _ = tick => {
-                    tick = Box::pin(session_sleep(self.tick_after(self.clock.now_ms())).fuse());
+                    let now_ms = self.clock.now_ms();
+                    if refreshing_route.is_terminated()
+                        && !self.given_up
+                        && !(self.fin_sent && self.world_ended)
+                        && now_ms.saturating_sub(self.last_route_refresh_ms)
+                            >= ONION_ROUTE_KEY_REFRESH_MS
+                    {
+                        self.last_route_refresh_ms = now_ms;
+                        refreshing_route = self.start_route_refresh().fuse();
+                    }
+                    tick = Box::pin(session_sleep(self.tick_after(now_ms)).fuse());
                     (self.expire(), Some(OnionControlStep::Tick))
                 },
             };
@@ -651,6 +694,13 @@ impl OnionSessionDriver {
             }
         }
         Ok(())
+    }
+
+    /// Start a background lookup to refresh hop KEM and signing keys on [`Self::route`].
+    fn start_route_refresh(&self) -> RouteRefresh {
+        let scope = self.scope.clone();
+        let current_route = self.route.clone();
+        Box::pin(async move { scope.refresh_onion_route(&current_route).await })
     }
 
     /// Build a future that sends `frame` in a fresh loop and resolves once it has left.

@@ -18,7 +18,7 @@
 //!
 //! - The formats are traced by serde reflection from each `rings-node` serde wire root
 //!   (`OnlineNodeDescriptor`, `OnionExitDescriptor`, `ServiceDescriptor`, `MailDescriptor` and
-//!   their signed bodies, `MailElement`/`MailManifest`/`MailDigest`/`AeadCiphertext`, `E2ePacket`,
+//!   their signed bodies, `MailElement`/`MailManifest`/`MailDigest`/`KemAeadCiphertext`, `E2ePacket`,
 //!   transport `Frame`, `RelayCommand`, `OnionLinkFact`, and `OnionHttpsRequest`/
 //!   `OnionHttpsResponse`/`OnionHttpsOutcome`) plus every nested enum (`OnlineNodeType`,
 //!   `ProxyProtocol`, `Initiator`, `SocketAddr`, `OnionExitFailure`).
@@ -46,8 +46,10 @@ use rings_core::consts::DEFAULT_DELEGATION_TTL_MS;
 use rings_core::delegation::Account;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
-use rings_core::ecc::elgamal::impls::secp256k1::encrypt_aead_with_rng;
 use rings_core::ecc::keccak256;
+use rings_core::ecc::kem::encrypt_kem_aead_with_rng;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::PublicKey;
 use rings_core::ecc::SecretKey;
 use rings_core::ecc::VerificationPublicKey;
@@ -131,7 +133,7 @@ use crate::online::ONLINE_NODES_TOPIC;
 /// Both parts are one literal so a diff shows the version and the hash moving together.
 const PINNED: (u16, &str) = (
     8,
-    "045b6f10edbe575cab4e97e05295942c887b15ea1ca8edc5777256e5d8a87685",
+    "6364f7c7cc7abbd6693a8d2f1d457b862ce225948bc929d162713675139bf101",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -152,52 +154,30 @@ struct GoldenActor {
     did: Did,
     public_key: VerificationPublicKey,
     delegatee_key: DelegateeKey,
+    kem_public_key: Secp256k1MlKem768PublicKey,
 }
 
 impl GoldenActor {
     fn new(account_seed: u8, delegatee_seed: u8) -> Self {
         let account_key: SecretKey = fixture_secret(account_seed);
-        let delegatee_secret_key: SecretKey = fixture_secret(delegatee_seed);
+        let kem_public_key = Secp256k1MlKem768SecretKey::from_seed(&[delegatee_seed; 96])
+            .unwrap()
+            .public_key()
+            .unwrap();
         let did = Did::from(account_key.address());
         let public_key = VerificationPublicKey::Secp256k1(account_key.pubkey());
-        let delegatee_did = Did::from(delegatee_secret_key.address());
-        let delegator = Account::Secp256k1(did);
-        let ttl_ms = DEFAULT_DELEGATION_TTL_MS;
-        let ts_ms = GOLDEN_EPOCH_MS;
-        let kem_seed = [delegatee_seed; 64];
-        let kem_digest = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(
-            delegatee_secret_key.clone(),
-            &kem_seed,
+        let delegatee_key = DelegateeKey::from_deterministic_seed(
+            &account_key,
+            [delegatee_seed; 128],
+            GOLDEN_EPOCH_MS,
+            DEFAULT_DELEGATION_TTL_MS,
         )
-        .unwrap()
-        .commitment_digest();
-        let kem_digest_hex: String = kem_digest.iter().map(|b| format!("{b:02x}")).collect();
-        let kem_seed_hex: String = kem_seed.iter().map(|b| format!("{b:02x}")).collect();
-        let proof = format!(
-            "rings-delegation-v2\nsecp256k1\n{did}\n{delegatee_did}\n0x{kem_digest_hex}\n{ts_ms}\n{ttl_ms}"
-        );
-        let delegator_signature = account_key.sign(&proof).unwrap().to_vec();
-        let delegatee_key: DelegateeKey = serde_json::from_value(serde_json::json!({
-            "delegation": {
-                "delegatee_did": delegatee_did,
-                "delegatee_kem_digest": kem_digest.to_vec(),
-                "delegator": delegator,
-                "ttl_ms": ttl_ms,
-                "ts_ms": ts_ms,
-                "delegator_signature": delegator_signature,
-            },
-            "delegatee_secret_key": delegatee_secret_key,
-            "delegatee_kem_seed": kem_seed_hex,
-        }))
         .unwrap();
-        delegatee_key
-            .delegation()
-            .verify_delegator_authorization_at(GOLDEN_EPOCH_MS)
-            .unwrap();
         Self {
             did,
             public_key,
             delegatee_key,
+            kem_public_key,
         }
     }
 
@@ -311,6 +291,9 @@ fn format_goldens() -> (String, Vec<u8>) {
     tracer
         .trace_value(&mut samples, &alice.delegatee_key.delegation())
         .unwrap();
+    tracer
+        .trace_value(&mut samples, &alice.kem_public_key)
+        .unwrap();
     let mldsa_pk = rings_core::ecc::BoxedPublicKey::from_boxed(Box::new([0x44; 1312]));
     let slhdsa_pk = rings_core::ecc::PublicKey::<32>::from_exact_u8(&[0x53; 32]).unwrap();
     trace_enum_samples(&mut tracer, &mut samples, vec![
@@ -344,6 +327,7 @@ fn format_goldens() -> (String, Vec<u8>) {
         did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: pk33,
+        kem_public_key: alice.kem_public_key.clone(),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,
         storage_redundancy: 3,
@@ -366,6 +350,7 @@ fn format_goldens() -> (String, Vec<u8>) {
         did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: pk33,
+        kem_public_key: alice.kem_public_key.clone(),
         process_epoch: OnionProcessEpoch::new([0x42; 16]),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,
@@ -390,6 +375,7 @@ fn format_goldens() -> (String, Vec<u8>) {
         did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: pk33,
+        kem_public_key: alice.kem_public_key.clone(),
         process_epoch: OnionProcessEpoch::new([0x43; 16]),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,
@@ -440,6 +426,7 @@ fn format_goldens() -> (String, Vec<u8>) {
     let mail_body = MailDescriptorBody {
         did,
         public_key: alice.public_key.clone(),
+        kem_public_key: alice.delegatee_key.kem_public_key().unwrap(),
         network_id: GOLDEN_NETWORK_ID,
         fresh_for_ms,
         expires_at_ms,
@@ -449,21 +436,23 @@ fn format_goldens() -> (String, Vec<u8>) {
     tracer.trace_value(&mut samples, &mail_body).unwrap();
     tracer.trace_value(&mut samples, &mail_descriptor).unwrap();
 
-    // Sealed mail ciphertext (`AeadCiphertext`): its `Deserialize` enforces
-    // `encrypted_key.len() == 2`, so it is traced from a canonical sealed sample.
+    // Sealed mail ciphertext (`KemAeadCiphertext`): traced from a canonical hybrid KEM-AEAD sample.
     let mut aead_rng = ChaCha20Rng::from_seed([0x51; 32]);
-    let sample_ciphertext =
-        encrypt_aead_with_rng(b"sample-mail", &mail_aad(did), pk33, &mut aead_rng).unwrap();
+    let sample_kem_pk =
+        Secp256k1MlKem768SecretKey::from_parts(fixture_secret(ALICE_DELEGATEE_SEED), &[0x41; 64])
+            .unwrap()
+            .public_key()
+            .unwrap();
+    let sample_ciphertext = encrypt_kem_aead_with_rng(
+        b"sample-mail",
+        &mail_aad(did),
+        &sample_kem_pk,
+        &mut aead_rng,
+    )
+    .unwrap();
     tracer
         .trace_value(&mut samples, &sample_ciphertext)
         .unwrap();
-    let sample_kem_pk = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(
-        fixture_secret(ALICE_DELEGATEE_SEED),
-        &[0x41; 64],
-    )
-    .unwrap()
-    .public_key()
-    .unwrap();
     let (sample_kem_ct, _) = sample_kem_pk
         .encapsulate_with_rng(b"sample-e2e-kem", &mut aead_rng)
         .unwrap();
@@ -511,9 +500,10 @@ where
     B::Descriptor: SignedDescriptor<Body = B> + RegistryElement + PartialEq + std::fmt::Debug,
 {
     let signing_data = body.body_signing_data().unwrap();
+    let mut sig_rng = ChaCha20Rng::from_seed([0x63; 32]);
     let signature = actor
         .signer()
-        .sign_at(B::DOMAIN_TAG, &signing_data, GOLDEN_EPOCH_MS)
+        .sign_at_with_rng(B::DOMAIN_TAG, &signing_data, GOLDEN_EPOCH_MS, &mut sig_rng)
         .unwrap();
     assert!(signature.verify_live_at(
         SigningDomain::new(B::DOMAIN_TAG, GOLDEN_NETWORK_ID),
@@ -596,6 +586,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
         did: alice.did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: alice.delegatee_key.delegatee_public_key(),
+        kem_public_key: alice.kem_public_key.clone(),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,
         storage_redundancy: 3,
@@ -621,6 +612,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
         did: alice.did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: alice.delegatee_key.delegatee_public_key(),
+        kem_public_key: alice.kem_public_key.clone(),
         process_epoch: OnionProcessEpoch::new([0x42; 16]),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,
@@ -654,6 +646,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
         did: alice.did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: alice.delegatee_key.delegatee_public_key(),
+        kem_public_key: alice.kem_public_key.clone(),
         process_epoch: OnionProcessEpoch::new([0x43; 16]),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,
@@ -718,6 +711,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
     let mail_body = MailDescriptorBody {
         did: alice.did,
         public_key: alice.public_key.clone(),
+        kem_public_key: alice.delegatee_key.kem_public_key().unwrap(),
         network_id: GOLDEN_NETWORK_ID,
         fresh_for_ms,
         expires_at_ms,
@@ -725,7 +719,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
     let (mail_signing_data, mail_element, mail_descriptor) = sign_descriptor_at(mail_body, &alice);
     assert_eq!(
         mail_descriptor.encryption_key_at(GOLDEN_NETWORK_ID, GOLDEN_EPOCH_MS),
-        Some(alice.delegatee_key.delegatee_public_key())
+        Some(alice.delegatee_key.kem_public_key().unwrap())
     );
     out.push((
         "descriptor/MailDescriptor/signing_data".to_string(),
@@ -744,7 +738,7 @@ fn mail_goldens() -> Vec<(String, Vec<u8>)> {
     let alice = GoldenActor::new(ALICE_ACCOUNT_SEED, ALICE_DELEGATEE_SEED);
     let recipient = MailRecipient {
         did: alice.did,
-        encryption_key: alice.delegatee_key.delegatee_public_key(),
+        encryption_key: alice.delegatee_key.kem_public_key().unwrap(),
     };
     let message =
         b"Message-ID: <golden-1141@rings.example>\r\nSubject: golden\r\n\r\nhello from #1141\r\n";

@@ -279,14 +279,21 @@ impl E2eHandshakeRequest {
         ensure_public_key_matches_did(self.requester_public_key.secp256k1(), requester_delegatee)
     }
 
-    /// Verify that `requester_public_key` matches both `requester_delegatee` (`secp256k1` DID) and
-    /// the `32`-byte `expected_kem_digest` signed inside the sender's `Delegation`.
+    /// Verify that `requester_public_key` has a valid non-identity `secp256k1` component, a
+    /// non-default `requester_delegatee`, and matches the `32`-byte `expected_kem_digest` signed
+    /// inside the sender's `Delegation`.
     pub fn verify_requester_with_kem_digest(
         &self,
         requester_delegatee: Did,
         expected_kem_digest: [u8; 32],
     ) -> Result<()> {
-        self.verify_requester(requester_delegatee)?;
+        ensure_valid_public_key(self.requester_public_key.secp256k1())?;
+        if requester_delegatee == Did::default() {
+            return Err(E2eError::PublicKeyDidMismatch {
+                expected: requester_delegatee,
+                actual: Did::from(self.requester_public_key.secp256k1().address()),
+            });
+        }
         if self.requester_public_key.commitment_digest() != expected_kem_digest {
             return Err(E2eError::KemCommitmentMismatch);
         }
@@ -308,14 +315,21 @@ impl E2eHandshakeResponse {
         ensure_public_key_matches_did(self.responder_public_key.secp256k1(), responder_delegatee)
     }
 
-    /// Verify that `responder_public_key` matches both `responder_delegatee` (`secp256k1` DID) and
-    /// the `32`-byte `expected_kem_digest` signed inside the responder's `Delegation`.
+    /// Verify that `responder_public_key` has a valid non-identity `secp256k1` component, a
+    /// non-default `responder_delegatee`, and matches the `32`-byte `expected_kem_digest` signed
+    /// inside the responder's `Delegation`.
     pub fn verify_responder_with_kem_digest(
         &self,
         responder_delegatee: Did,
         expected_kem_digest: [u8; 32],
     ) -> Result<()> {
-        self.verify_responder(responder_delegatee)?;
+        ensure_valid_public_key(self.responder_public_key.secp256k1())?;
+        if responder_delegatee == Did::default() {
+            return Err(E2eError::PublicKeyDidMismatch {
+                expected: responder_delegatee,
+                actual: Did::from(self.responder_public_key.secp256k1().address()),
+            });
+        }
         if self.responder_public_key.commitment_digest() != expected_kem_digest {
             return Err(E2eError::KemCommitmentMismatch);
         }

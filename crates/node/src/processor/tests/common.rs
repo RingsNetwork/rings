@@ -247,6 +247,7 @@ pub(super) fn online_relay_descriptor_for_processor(
                 .delegator_verification_pubkey()
                 .map_err(Error::CoreError)?,
             delegatee_public_key: delegatee_key.delegatee_public_key(),
+            kem_public_key: processor.onion_kem_public_key(),
             node_type: default_online_node_type(),
             network_id: processor.swarm.network_id(),
             storage_redundancy: processor.swarm.storage_redundancy(),

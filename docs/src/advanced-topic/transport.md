@@ -33,10 +33,10 @@ descriptors, and runtime contracts provided by `crates/runtime`.
   can register alternative transport implementations (for example QUIC, BLE, or packet radio) via
   `NetworkConfigDescriptor` without patching `rings-core`.
 
-## Generalized `0`–`8` step binary handshakes
+## Generalized `0` to `10` step binary handshakes
 
 `ConnectionInterface::handshake_step` replaces WebRTC-specific SDP strings inside `rings-core` with
-opaque byte payloads (`DEFAULT_MAX_HANDSHAKE_STEP_BYTES = 4096`, `MAX_HANDSHAKE_STEPS = 8`) driven
+opaque byte payloads (`DEFAULT_MAX_HANDSHAKE_STEP_BYTES = 1800`, `MAX_HANDSHAKE_STEPS = 10`) driven
 by the three-variant `HandshakeStep` state machine:
 
 | Pattern | Initiator emissions | Responder emissions | Example transport |

@@ -171,6 +171,73 @@ def test_create_provider_reports_null_provider_ptr_as_runtime_error():
     assert rings.log_levels == [rings.Error]
 
 
+def test_connect_providers_drives_continuation_steps_to_completion():
+    import json
+
+    module = load_example_module()
+    ffi = module.build_ffi()
+
+    class MultiStepRings:
+        def __init__(self):
+            self.calls = []
+            self.buffers = []
+            self.connected = {"a": False, "b": False}
+
+        def _ret(self, obj):
+            buf = ffi.new("char[]", json.dumps(obj).encode("utf-8"))
+            self.buffers.append(buf)
+            return buf
+
+        def rings_node_request(self, provider, method_ptr, data_ptr):
+            who = "a" if int(ffi.cast("uintptr_t", provider)) == 1 else "b"
+            method = ffi.string(method_ptr).decode("utf-8")
+            params = json.loads(ffi.string(data_ptr).decode("utf-8"))
+            self.calls.append((who, method, params))
+            if method == "nodeDid":
+                return self._ret({"did": f"did-{who}"})
+            if method == "createOffer":
+                return self._ret({"offer": "offer-chunk-0"})
+            if method == "answerOffer":
+                offer = params["offer"]
+                if offer == "offer-chunk-0":
+                    return self._ret({"answer": "ack-0"})
+                if offer == "offer-chunk-1":
+                    self.connected[who] = True
+                    return self._ret({"answer": "answer-final"})
+                raise AssertionError(f"unexpected offer {offer}")
+            if method == "acceptAnswer":
+                ans = params["answer"]
+                if ans == "ack-0":
+                    return self._ret({"next_offer": "offer-chunk-1"})
+                if ans == "answer-final":
+                    self.connected[who] = True
+                    return self._ret({})
+                raise AssertionError(f"unexpected answer {ans}")
+            if method == "listPeers":
+                peer_did = "did-b" if who == "a" else "did-a"
+                peers = [{"did": peer_did, "state": "Connected"}] if self.connected[who] else []
+                return self._ret({"peers": peers})
+            raise AssertionError(f"unexpected method {method}")
+
+        def rings_node_string_free(self, _value):
+            pass
+
+    rings = MultiStepRings()
+    runtime = module.FfiRuntime(ffi=ffi, rings=rings)
+    p_a = ffi.cast("struct ProviderHandle *", 1)
+    p_b = ffi.cast("struct ProviderHandle *", 2)
+    module.connect_providers(runtime, p_a, p_b, timeout_seconds=1.0)
+    assert rings.connected == {"a": True, "b": True}
+    methods = [(who, m) for who, m, _ in rings.calls if m in ("createOffer", "answerOffer", "acceptAnswer")]
+    assert methods == [
+        ("a", "createOffer"),
+        ("b", "answerOffer"),
+        ("a", "acceptAnswer"),
+        ("b", "answerOffer"),
+        ("a", "acceptAnswer"),
+    ]
+
+
 @pytest.fixture(scope="module")
 def ffi_runtime():
     module = load_example_module()

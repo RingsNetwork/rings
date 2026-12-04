@@ -465,7 +465,10 @@ impl NodeBuilder {
         }
         let swarm = Arc::new(swarm_builder.build());
         let local_did = swarm.did();
-        let session_keys = Arc::new(SessionKeyRing::new(delegatee_key));
+        let session_keys = Arc::new(SessionKeyRing::new_with_rng(
+            delegatee_key,
+            &mut swarm.rng().lock_rng(),
+        ));
         let onion_entry_guards = Arc::new(OnionEntryGuards::new_for_did(
             onion_entry_guard_storage,
             local_did,

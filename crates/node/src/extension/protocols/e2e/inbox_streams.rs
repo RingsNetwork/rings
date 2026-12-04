@@ -221,7 +221,7 @@ impl E2eInboxStreams {
     ) -> crate::error::Result<Vec<E2eEvent>> {
         let Some(matched) = decryption_keys
             .iter()
-            .find(|dk| dk.delegatee_public_key() == frame.recipient_public_key)
+            .find(|dk| dk.kem_public_key_ref().secp256k1() == frame.recipient_public_key)
         else {
             return Ok(Vec::new());
         };

@@ -1,10 +1,8 @@
-//! Header correctness (Prop. header correctness) with the client tag (D6′, #834 H2), class
-//! binding at the cell level (#834 H1), L5′ lengths and L8 on the header, and the rejection
-//! outcomes of [`OnionHeader::peel`].
+//! Header correctness, client loop tag, class binding, L5' fixed widths, L8 unlinkability,
+//! compact 2-hop SURB header expansion, and rejection outcomes of [`OnionHeader::peel`] (#1404).
 
 use rand::RngCore;
-use rings_core::delegation::DelegateeKey;
-use rings_core::ecc::PublicKey;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 
 use super::admitted;
 use super::charged;
@@ -18,21 +16,24 @@ use crate::onion::sphinx::cell::OnionCell;
 use crate::onion::sphinx::cell::OnionCellWidth;
 use crate::onion::sphinx::cell::OnionStep;
 use crate::onion::sphinx::class::OnionLoopClass;
+use crate::onion::sphinx::header::OnionCompactHeader;
 use crate::onion::sphinx::header::OnionHeader;
 use crate::onion::sphinx::header::OnionHeaderHop;
 use crate::onion::sphinx::header::OnionHeaderRoute;
 use crate::onion::sphinx::header::OnionHeaderRouteError;
 use crate::onion::sphinx::header::OnionLoopTag;
 use crate::onion::sphinx::header::OnionPeelError;
+use crate::onion::sphinx::header::ONION_COMPACT_HEADER_BYTES;
 use crate::onion::sphinx::header::ONION_HEADER_BYTES;
-use crate::onion::sphinx::layer::ONION_LAYER_BYTES;
+use crate::onion::sphinx::header::ONION_KEM_CIPHERTEXT_BYTES;
+use crate::onion::sphinx::header::ONION_SLOT_BYTES;
 use crate::onion::sphinx::seed::OnionSegmentSeed;
 
-/// Width of `α` in the header encoding.
+/// Width of the SEC1 compressed `secp256k1` ephemeral point prefix inside `ct_i`.
 const ALPHA_BYTES: usize = 33;
 
-/// The header of fixture `seed` built over `keys` in the default class, with its tag.
-fn fixture_header(seed: u64, keys: &[DelegateeKey]) -> (OnionHeader, OnionLoopTag) {
+/// Build a fixture header over `keys` in `OnionLoopClass::DEFAULT`.
+fn fixture_header(seed: u64, keys: &[Secp256k1MlKem768SecretKey]) -> (OnionHeader, OnionLoopTag) {
     OnionHeader::build(
         &fixture_route(seed, keys),
         OnionLoopClass::DEFAULT,
@@ -41,15 +42,13 @@ fn fixture_header(seed: u64, keys: &[DelegateeKey]) -> (OnionHeader, OnionLoopTa
     .expect("build the header")
 }
 
-/// A header's bytes decoded back, as the cell parser does.
+/// Decode a header back from its `18,580` wire bytes.
 fn decode(bytes: &[u8]) -> OnionHeader {
     OnionHeader::of(bytes.try_into().expect("header width"))
 }
 
-/// For every `1 ≤ H ≤ Ĥ` and every position `1 ≤ i ≤ H`, `i = H` included, peeling `χ_i` under
-/// hop `i`'s key yields exactly `λ_i` (so every `γ_i` verified), the forwarded header keeps the
-/// width `|χ|` (L5′), and the header the guard forwards to the client carries the `t_⋄` that
-/// `build` drew (H2).
+/// For every `1 <= H <= Ĥ` and every position `1 <= i <= H`, peeling `χ_i` under hop `i`'s hybrid
+/// KEM key yields `λ_i`, preserves `|χ| = 18,580` (L5'), and delivers `t_⋄` to the client (H2).
 #[test]
 fn test_every_position_of_every_loop_length_peels_its_own_layer() {
     let class = OnionLoopClass::DEFAULT;
@@ -79,9 +78,49 @@ fn test_every_position_of_every_loop_length_peels_its_own_layer() {
     }
 }
 
-/// H1 at the cell level: a colluding hop that re-pads a 16 KiB cell to 12 MiB forwards a cell
-/// whose parsed class is the new length, and the next honest hop rejects it as invalid; the
-/// honest cell passes the same hop.
+/// Compact `2`-hop `Credit` header round-trips at `2,700` bytes and expands into a full `18,580`-byte
+/// header that peels cleanly across both return relays (`r_{1,1}` and `g`).
+#[test]
+fn test_compact_two_hop_header_round_trips_and_peels_identically() {
+    let class = OnionLoopClass::DEFAULT;
+    let keys = fixture_keys(2);
+    let (compact, tag) = OnionCompactHeader::build(
+        [
+            OnionHeaderHop {
+                public_key: keys[0].public_key_ref().clone(),
+                layer: fixture_layer(90, 0, 2),
+            },
+            OnionHeaderHop {
+                public_key: keys[1].public_key_ref().clone(),
+                layer: fixture_layer(90, 1, 2),
+            },
+        ],
+        class,
+        &mut fixture_rng(90),
+    )
+    .expect("compact header");
+
+    let mut wire = Vec::new();
+    compact.encode_into(&mut wire);
+    assert_eq!(wire.len(), ONION_COMPACT_HEADER_BYTES);
+    let decoded_compact = OnionCompactHeader::of(wire.as_slice().try_into().expect("compact len"));
+    let mut reencoded = Vec::new();
+    decoded_compact.encode_into(&mut reencoded);
+    assert_eq!(reencoded, wire);
+
+    let mut expanded = Vec::new();
+    decoded_compact.expand_header_into(&mut expanded);
+    assert_eq!(expanded.len(), ONION_HEADER_BYTES);
+    let full = decode(&expanded);
+    let step_1 = full.peel(class, &keys[0]).expect("peel hop 1");
+    assert_eq!(step_1.layer, fixture_layer(90, 0, 2));
+    let step_2 = step_1.next.peel(class, &keys[1]).expect("peel hop 2");
+    assert_eq!(step_2.layer, fixture_layer(90, 1, 2));
+    assert_eq!(step_2.next.loop_tag(), tag);
+}
+
+/// H1 at the cell level: a colluding hop that re-pads a 32 KiB cell to 12 MiB forwards a cell
+/// whose parsed class is the new length, and the next honest hop rejects it as invalid.
 #[test]
 fn test_relabelled_cell_dies_at_the_next_honest_hop() {
     let keys = fixture_keys(5);
@@ -126,24 +165,23 @@ fn test_cell_parser_admits_exactly_the_class_lengths() {
     for width in [
         0,
         ONION_HEADER_BYTES,
-        4 * 1024,
-        16 * 1024 - 1,
-        16 * 1024 + 1,
+        16 * 1024,
+        32 * 1024 - 1,
+        32 * 1024 + 1,
     ] {
         assert_eq!(
             OnionCell::parse(&vec![0; width]).err(),
             Some(OnionCellWidth(width))
         );
     }
-    let mut bytes = vec![0; 16 * 1024];
+    let mut bytes = vec![0; 32 * 1024];
     fixture_rng(26).fill_bytes(&mut bytes);
-    let cell = OnionCell::parse(&bytes).expect("a 16 KiB cell");
+    let cell = OnionCell::parse(&bytes).expect("a 32 KiB cell");
     assert_eq!(cell.class(), OnionLoopClass::DEFAULT);
     assert_eq!(cell.into_bytes(), bytes);
 }
 
-/// L7 guard closure: one guard key at positions `1` and `H` peels both of its layers, and the
-/// tag reaches the client.
+/// L7 guard closure: one guard key at positions `1` and `H` peels both of its layers.
 #[test]
 fn test_guard_key_at_first_and_last_position() {
     let class = OnionLoopClass::DEFAULT;
@@ -163,8 +201,7 @@ fn test_guard_key_at_first_and_last_position() {
     assert_eq!(client.loop_tag(), tag);
 }
 
-/// L8 on the header: `χ_i ≠ χ_{i+1}` on every edge, in `α` and in `β`, and no forwarded header
-/// exposes an all-zero layer block (the filler hides where the loop ends, L5′).
+/// L8 on the header: `χ_i != χ_{i+1}` on every edge and no forwarded header exposes an all-zero slot.
 #[test]
 fn test_header_bytes_change_on_every_edge_and_show_no_padding() {
     let class = OnionLoopClass::DEFAULT;
@@ -176,20 +213,26 @@ fn test_header_bytes_change_on_every_edge_and_show_no_padding() {
         keys.iter().fold(header, |header, key| {
             let next = header.peel(class, key).expect("peel").next;
             let (before, after) = (header.to_bytes(), next.to_bytes());
-            assert_ne!(before[..ALPHA_BYTES], after[..ALPHA_BYTES]);
-            assert_ne!(before[ALPHA_BYTES..], after[ALPHA_BYTES..]);
-            assert!(after[ALPHA_BYTES..ONION_HEADER_BYTES - 16]
-                .chunks(ONION_LAYER_BYTES)
-                .all(|block| block.iter().any(|byte| *byte != 0)));
+            assert_ne!(
+                before[..ONION_KEM_CIPHERTEXT_BYTES],
+                after[..ONION_KEM_CIPHERTEXT_BYTES]
+            );
+            assert_ne!(
+                before[ONION_KEM_CIPHERTEXT_BYTES..],
+                after[ONION_KEM_CIPHERTEXT_BYTES..]
+            );
+            assert!(after[..ONION_HEADER_BYTES - 16]
+                .chunks(ONION_SLOT_BYTES)
+                .all(|slot| slot.iter().any(|byte| *byte != 0)));
             next
         });
     }
 }
 
-/// A header is bound to its hop: another hop's key, `−α` in place of `α` (same `K_i`, other
-/// `SEC1(α)`), or one flipped bit of `β` or `γ` makes it invalid, and nothing is decoded.
+/// Wrong KEM key, negated `secp256k1` ephemeral y-parity, tampered `ML-KEM-768` ciphertext, or any
+/// flipped bit in `B` or `γ` is rejected as `OnionPeelError::Invalid` without mutating header bytes.
 #[test]
-fn test_wrong_key_negated_alpha_or_flipped_bit_is_invalid() {
+fn test_wrong_key_tampered_capsule_or_flipped_bit_is_invalid() {
     let class = OnionLoopClass::DEFAULT;
     let keys = fixture_keys(5);
     let (header, _) = fixture_header(22, &keys);
@@ -205,14 +248,14 @@ fn test_wrong_key_negated_alpha_or_flipped_bit_is_invalid() {
         Some(OnionPeelError::Invalid)
     );
     for bit in [
-        8 * ALPHA_BYTES,
-        8 * (ALPHA_BYTES + ONION_LAYER_BYTES) + 5,
+        8 * ALPHA_BYTES + 3,
+        8 * ONION_KEM_CIPHERTEXT_BYTES,
+        8 * ONION_SLOT_BYTES + 5,
         8 * (ONION_HEADER_BYTES - 16) - 1,
         8 * ONION_HEADER_BYTES - 1,
     ] {
         let mut bytes = header.to_bytes();
         bytes[bit / 8] ^= 1 << (bit % 8);
-
         assert_eq!(
             decode(&bytes).peel(class, &keys[0]).err(),
             Some(OnionPeelError::Invalid),
@@ -221,8 +264,7 @@ fn test_wrong_key_negated_alpha_or_flipped_bit_is_invalid() {
     }
 }
 
-/// `α` that is not a compressed point, and a uniformly random header (link cover under
-/// `F = 0`), are one outcome: invalid.
+/// Invalid `secp256k1` curve points and uniformly random link-cover headers are rejected as `Invalid`.
 #[test]
 fn test_invalid_group_element_and_random_headers_are_invalid() {
     let class = OnionLoopClass::DEFAULT;
@@ -248,16 +290,15 @@ fn test_invalid_group_element_and_random_headers_are_invalid() {
     }
 }
 
-/// A loop has between `1` and `Ĥ` positions, each keyed by a point.
+/// A loop route requires `1 <= H <= Ĥ` positions.
 #[test]
-fn test_route_rejects_bad_lengths_and_keys() {
-    let hop = |key: PublicKey<33>| OnionHeaderHop {
-        public_key: key,
-        layer: fixture_layer(25, 0, 2),
-    };
+fn test_route_rejects_bad_lengths() {
     let overlong = fixture_keys(MAX_ONION_LOOP_HOPS + 1)
         .iter()
-        .map(|key| hop(key.delegatee_public_key()))
+        .map(|key| OnionHeaderHop {
+            public_key: key.public_key_ref().clone(),
+            layer: fixture_layer(25, 0, 2),
+        })
         .collect();
 
     assert_eq!(
@@ -267,9 +308,5 @@ fn test_route_rejects_bad_lengths_and_keys() {
     assert_eq!(
         OnionHeaderRoute::new(overlong).err(),
         Some(OnionHeaderRouteError::HopCount(MAX_ONION_LOOP_HOPS + 1))
-    );
-    assert_eq!(
-        OnionHeaderRoute::new(vec![hop(PublicKey([0; 33]))]).err(),
-        Some(OnionHeaderRouteError::PublicKey)
     );
 }

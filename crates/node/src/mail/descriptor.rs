@@ -1,17 +1,18 @@
 //! The mail descriptor `μ(d)`: a recipient's opt-in to mail, and the key mail is sealed to.
 //!
 //! ```text
-//!   μ(d) = (d, pk, network, freshness, lease end, sig)          heard at the dot of its element
+//!   μ(d) = (d, pk, ek, network, freshness, lease end, sig)      heard at the dot of its element
 //!   sig  = the delegatee's signature, carrying the delegation that authorizes it
-//!   ek   = recover(sig)                    the delegatee's secp256k1 public key, mail's key
+//!   ek   = body.kem_public_key, checked against sig.delegation.delegatee_kem_digest()
 //! ```
 //!
 //! The service descriptor of the DNS relay carries the account key, which a wallet account
-//! (EIP-191, BIP-137) cannot decrypt with; mail is sealed to the delegatee's key instead.
+//! (EIP-191, BIP-137) cannot decrypt with; mail is sealed to the delegatee's post-quantum hybrid
+//! `Secp256k1MlKem768` key instead (#928, #1410).
 //!
-//! Law (key): `ek` is the key the signature recovers to (`MessageVerification::signer_key_at`),
-//! so it is the key of the session that signed `μ(d)`, whose holder therefore published `μ(d)`
-//! for `d`. The descriptor carries no copy of `ek` that could name another key.
+//! Law (key): `ek` is admitted iff `sig` verifies under `d` AND `ek.commitment_digest()` equals
+//! `sig.delegation.delegatee_kem_digest()`, binding `ek` cryptographically to the exact hybrid KEM
+//! public key authorized by the delegator for the signing session.
 //!
 //! A recipient publishes `μ(d)` on its own [`descriptor_topic`], under the registry lease (#918,
 //! the lease law of `descriptor`), so a gateway finds it with one fetch, and the newest live
@@ -22,7 +23,7 @@ use std::borrow::Borrow;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::domain_tag;
-use rings_core::ecc::PublicKey;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::ecc::VerificationPublicKey;
 use rings_core::error::Error;
 use rings_core::error::Result;
@@ -52,12 +53,12 @@ pub fn descriptor_topic(did: Did) -> String {
 
 /// Where a gateway writes a recipient's mail, and the key it seals it to: what a live
 /// [`MailDescriptor`] and its signature say.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MailRecipient {
     /// The recipient's DID, whose [`mail_topic`](super::mail_topic) the mail is written to.
     pub did: Did,
-    /// The delegatee key the mail is sealed to.
-    pub encryption_key: PublicKey<33>,
+    /// The hybrid `Secp256k1MlKem768PublicKey` (`1,217` bytes) the mail is sealed to.
+    pub encryption_key: Secp256k1MlKem768PublicKey,
 }
 
 /// Descriptor fields covered by the mail-descriptor signature.
@@ -67,6 +68,9 @@ pub struct MailDescriptorBody {
     pub did: Did,
     /// Account public key corresponding to `did`.
     pub public_key: VerificationPublicKey,
+    /// Session hybrid KEM encapsulation key (`1,217` bytes), bound to the signing session's
+    /// [`rings_core::delegation::Delegation::delegatee_kem_digest`].
+    pub kem_public_key: Secp256k1MlKem768PublicKey,
     /// Network identifier.
     pub network_id: u32,
     /// Freshness window `T` in milliseconds (see the lease law of `descriptor`).
@@ -127,11 +131,15 @@ pub struct MailDescriptor {
 }
 
 impl MailDescriptor {
-    /// Create and sign a descriptor.
+    /// Create and sign a descriptor after checking that `body.kem_public_key` matches the signing
+    /// delegation's `delegatee_kem_digest`.
     pub fn new_signed(
         body: MailDescriptorBody,
         signer: MessageSigner<impl Borrow<DelegateeKey>>,
     ) -> Result<Self> {
+        if body.kem_public_key.commitment_digest() != signer.delegation().delegatee_kem_digest() {
+            return Err(Error::DelegateeKemDigestMismatch);
+        }
         sign_descriptor_body(
             body,
             signer,
@@ -139,12 +147,23 @@ impl MailDescriptor {
         )
     }
 
-    /// The key mail to this descriptor's recipient is sealed to, `ek`: the key its signature
-    /// recovers to under the overlay `network_id` at `now_ms` (the key law), if it verifies.
-    pub fn encryption_key_at(&self, network_id: u32, now_ms: u128) -> Option<PublicKey<33>> {
+    /// The hybrid KEM key mail to this descriptor's recipient is sealed to, `ek`: admitted iff the
+    /// signature verifies under `network_id` at `now_ms` AND `body.kem_public_key`'s commitment
+    /// digest matches the signing delegation's `delegatee_kem_digest` (the key law).
+    pub fn encryption_key_at(
+        &self,
+        network_id: u32,
+        now_ms: u128,
+    ) -> Option<Secp256k1MlKem768PublicKey> {
         let domain = SigningDomain::new(MAIL_DESCRIPTOR_DOMAIN_TAG, network_id);
         let data = self.body.signing_data().ok()?;
-        self.signature.signer_key_at(domain, &data, now_ms)
+        if !self.signature.verify_at(domain, &data, now_ms) {
+            return None;
+        }
+        if !self.descriptor_verify_body_binding() {
+            return None;
+        }
+        Some(self.body.kem_public_key.clone())
     }
 
     /// Where mail to `did` goes and the key it is sealed to: the newest descriptor among
@@ -214,6 +233,11 @@ impl SignedDescriptor for MailDescriptor {
             heartbeat_at_ms,
             ..self
         }
+    }
+
+    fn descriptor_verify_body_binding(&self) -> bool {
+        self.body.kem_public_key.commitment_digest()
+            == self.signature.delegation.delegatee_kem_digest()
     }
 }
 

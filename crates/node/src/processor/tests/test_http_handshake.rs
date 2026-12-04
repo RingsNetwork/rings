@@ -56,12 +56,22 @@ impl RemoteHandshake for PrevailingPeer {
             .ok_or(Error::DecodeError)
     }
 
-    async fn accept_answer(&self, answer: &MessagePayload) -> Result<()> {
-        self.processor
-            .swarm
-            .accept_answer(answer.clone())
+    async fn accept_answer(&self, answer: &MessagePayload) -> Result<Option<MessagePayload>> {
+        let encoded = answer.encode().map_err(|_| Error::EncodeError)?;
+        let resp = self
+            .processor
+            .handle_rpc(rings_rpc::protos::rings_node::AcceptAnswerRequest {
+                answer: encoded.to_string(),
+            })
             .await
-            .map_err(Error::AcceptAnswer)
+            .map_err(Error::InternalRpcError)?;
+        resp.next_offer
+            .map(|next| {
+                crate::processor::handshake::decode_handshake_payload(
+                    &rings_core::message::Encoded::from(next),
+                )
+            })
+            .transpose()
     }
 }
 
@@ -120,16 +130,20 @@ impl RemoteHandshake for PublicSeed {
     }
 
     async fn answer_offer(&self, offer: &MessagePayload) -> Result<MessagePayload> {
-        Ok(self
+        let encoded = offer.encode().map_err(|_| Error::EncodeError)?;
+        let resp = self
             .processor
-            .swarm
-            .answer_offer(offer.clone())
+            .handle_rpc(rings_rpc::protos::rings_node::AnswerOfferRequest {
+                offer: encoded.to_string(),
+            })
             .await
-            .map_err(Error::AnswerOffer)?
-            .into_inner())
+            .map_err(Error::InternalRpcError)?;
+        crate::processor::handshake::decode_handshake_payload(&rings_core::message::Encoded::from(
+            resp.answer,
+        ))
     }
 
-    async fn accept_answer(&self, _answer: &MessagePayload) -> Result<()> {
+    async fn accept_answer(&self, _answer: &MessagePayload) -> Result<Option<MessagePayload>> {
         Err(Error::RemoteRpcError("401 Unauthorized".to_string()))
     }
 }
@@ -442,5 +456,344 @@ async fn test_connect_peer_via_http_uses_configured_remote_rpc_proxy() -> Result
         "POST http://seed.example.test:50001/ HTTP/1.1".to_string(),
     ]);
     wait_processors_connected(&dialer, &seed).await;
+    Ok(())
+}
+
+mod chunked_fixture {
+    use std::any::Any;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use bytes::Bytes;
+    use rings_transport::connection_pool::Pool;
+    use rings_transport::connection_ref::ConnectionRef;
+    use rings_transport::core::callback::BoxedTransportCallback;
+    use rings_transport::core::pool::ChannelLane;
+    use rings_transport::core::transport::ConnectionInterface;
+    use rings_transport::core::transport::ConnectionStateCell;
+    use rings_transport::core::transport::ConnectionStateSnapshot;
+    use rings_transport::core::transport::HandshakeStep;
+    use rings_transport::core::transport::LaneCreditView;
+    use rings_transport::core::transport::SendPermit;
+    use rings_transport::core::transport::SharedTransport;
+    use rings_transport::core::transport::TransportConnectionState;
+    use rings_transport::core::transport::TransportInterface;
+    use rings_transport::delivery::DeliveryFuture;
+    use rings_transport::delivery::SendCreditWait;
+    use rings_transport::error::Error as TransportError;
+    use rings_transport::sdp::validate_inbound_sdp_step;
+
+    use crate::error::Result;
+    use crate::processor::NodeNetworkParameters;
+
+    pub(super) fn high_entropy_4kib_sdp(seed_tag: u64) -> String {
+        let prefix =
+            "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=max-message-size:65536\r\na=x:";
+        let suffix = "\r\n";
+        let body_len = 4_096 - prefix.len() - suffix.len();
+        let alphabet =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/!#$%&()*,-.;<=>?@[]^_`{|}~";
+        let mut state = seed_tag;
+        let mut sdp = String::with_capacity(4_096);
+        sdp.push_str(prefix);
+        for _ in 0..body_len {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            sdp.push(char::from(alphabet[(z as usize) % alphabet.len()]));
+        }
+        sdp.push_str(suffix);
+        sdp
+    }
+
+    pub(super) struct ChunkedTestConn {
+        cid: String,
+        is_initiator: bool,
+        state: ConnectionStateCell,
+        callback: Mutex<Option<BoxedTransportCallback>>,
+        local_chunks: Vec<Bytes>,
+        step_cursor: AtomicUsize,
+    }
+
+    impl ChunkedTestConn {
+        async fn mark_open(&self) {
+            self.state
+                .observe_phase(TransportConnectionState::Connected);
+            self.state.observe_channels(true);
+            let cb = self.callback.lock().unwrap().take();
+            if let Some(cb) = cb {
+                let _ = cb
+                    .on_connection_state_change(&self.cid, TransportConnectionState::Connected)
+                    .await;
+                let _ = cb.on_channel_open(&self.cid).await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ConnectionInterface for ChunkedTestConn {
+        type Error = TransportError;
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        async fn send_message_with_permit(
+            &self,
+            _payload: Bytes,
+            _lane: ChannelLane,
+            _permit: SendPermit,
+        ) -> std::result::Result<DeliveryFuture, Self::Error> {
+            Ok(Box::pin(async { Ok(()) }))
+        }
+
+        fn reserve_send_credit(&self, _lane: ChannelLane) -> SendCreditWait<Self::Error> {
+            unreachable!("not exercised during HTTP handshake exchange test")
+        }
+
+        fn send_credit_view(&self, _lane: ChannelLane) -> LaneCreditView {
+            LaneCreditView::closed()
+        }
+
+        fn connection_state_snapshot(&self) -> ConnectionStateSnapshot {
+            self.state.snapshot()
+        }
+
+        fn max_message_size(&self) -> usize {
+            65_536
+        }
+
+        async fn handshake_step(
+            &self,
+            inbound: Option<Bytes>,
+        ) -> std::result::Result<HandshakeStep, Self::Error> {
+            let step = self.step_cursor.fetch_add(1, Ordering::SeqCst);
+            if self.is_initiator {
+                match (inbound, step) {
+                    (None, 0) => Ok(HandshakeStep::Send(self.local_chunks[0].clone())),
+                    (Some(_), 1) => Ok(HandshakeStep::Send(self.local_chunks[1].clone())),
+                    (Some(_), 2) => Ok(HandshakeStep::Send(self.local_chunks[2].clone())),
+                    (Some(_), 3) => Ok(HandshakeStep::Send(Bytes::from_static(b"\0ACK\x00"))),
+                    (Some(_), 4) => Ok(HandshakeStep::Send(Bytes::from_static(b"\0ACK\x01"))),
+                    (Some(_), 5) => {
+                        self.mark_open().await;
+                        Ok(HandshakeStep::Done)
+                    }
+                    _ => unreachable!("unexpected initiator step"),
+                }
+            } else {
+                match step {
+                    0 => Ok(HandshakeStep::Send(Bytes::from_static(b"\0ACK\x00"))),
+                    1 => Ok(HandshakeStep::Send(Bytes::from_static(b"\0ACK\x01"))),
+                    2 => Ok(HandshakeStep::Send(self.local_chunks[0].clone())),
+                    3 => Ok(HandshakeStep::Send(self.local_chunks[1].clone())),
+                    4 => {
+                        self.mark_open().await;
+                        Ok(HandshakeStep::SendFinal(self.local_chunks[2].clone()))
+                    }
+                    _ => unreachable!("unexpected responder step"),
+                }
+            }
+        }
+
+        async fn wait_for_channel_open(&self) -> std::result::Result<(), Self::Error> {
+            Ok(())
+        }
+
+        async fn close(&self) -> std::result::Result<(), Self::Error> {
+            self.state.close();
+            Ok(())
+        }
+    }
+
+    pub(super) struct ChunkedTestTransport {
+        pool: Pool<ChunkedTestConn>,
+        chunks: Vec<Bytes>,
+        is_initiator: bool,
+    }
+
+    impl ChunkedTestTransport {
+        pub(super) fn shared(chunks: Vec<Bytes>, is_initiator: bool) -> SharedTransport {
+            Arc::new(Self {
+                pool: Pool::new(),
+                chunks,
+                is_initiator,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TransportInterface for ChunkedTestTransport {
+        type Connection = ChunkedTestConn;
+        type Error = TransportError;
+
+        async fn new_connection(
+            &self,
+            cid: &str,
+            callback: BoxedTransportCallback,
+        ) -> std::result::Result<ConnectionRef<Self::Connection>, Self::Error> {
+            let conn = ChunkedTestConn {
+                cid: cid.to_owned(),
+                is_initiator: self.is_initiator,
+                state: ConnectionStateCell::new(),
+                callback: Mutex::new(Some(callback)),
+                local_chunks: self.chunks.clone(),
+                step_cursor: AtomicUsize::new(0),
+            };
+            self.pool.safely_insert(cid, conn).await
+        }
+
+        async fn close_connection_if_current(
+            &self,
+            connection: &ConnectionRef<Self::Connection>,
+        ) -> std::result::Result<bool, Self::Error> {
+            self.pool.safely_remove_if_current(connection).await
+        }
+
+        fn connection(
+            &self,
+            cid: &str,
+        ) -> std::result::Result<ConnectionRef<Self::Connection>, Self::Error> {
+            self.pool.connection(cid)
+        }
+
+        fn connection_ids(&self) -> Vec<String> {
+            self.pool.connection_ids()
+        }
+
+        fn validate_inbound_handshake(
+            &self,
+            step_index: u8,
+            payload: &[u8],
+        ) -> std::result::Result<(), Self::Error> {
+            validate_inbound_sdp_step(step_index, payload)
+        }
+    }
+
+    #[derive(Clone)]
+    pub(super) struct FixedTransportParams(pub(super) SharedTransport);
+
+    impl std::fmt::Debug for FixedTransportParams {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FixedTransportParams")
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl NodeNetworkParameters for FixedTransportParams {
+        fn build_transport(
+            &self,
+            _key: &rings_core::delegation::DelegateeKey,
+        ) -> Result<SharedTransport> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+}
+
+/// Regression test (#1410): when an SDP exceeds `1,800` bytes even after compression (`2..=3`
+/// `\0SDP` chunks, up to `10` signaling steps), `Processor::exchange_offer` and the public HTTP
+/// `answerOffer` RPC handler drive all continuation steps to completion instead of failing on a
+/// 2-step assumption.
+#[tokio::test]
+async fn test_http_exchange_offer_drives_multi_step_chunked_handshake_to_completion() -> Result<()>
+{
+    use rings_transport::sdp::encode_sdp_steps;
+
+    use crate::tests::test_processor_builder;
+    use crate::tests::test_processor_config;
+
+    let offer_chunks =
+        encode_sdp_steps(&chunked_fixture::high_entropy_4kib_sdp(0x1111)).expect("3 offer chunks");
+    let answer_chunks =
+        encode_sdp_steps(&chunked_fixture::high_entropy_4kib_sdp(0x2222)).expect("3 answer chunks");
+    assert_eq!(offer_chunks.len(), 3);
+    assert_eq!(answer_chunks.len(), 3);
+
+    let dialer_transport = chunked_fixture::ChunkedTestTransport::shared(offer_chunks, true);
+    let seed_transport = chunked_fixture::ChunkedTestTransport::shared(answer_chunks, false);
+
+    let dialer_cfg = test_processor_config(&SecretKey::random(), 0)
+        .with_network_parameters(chunked_fixture::FixedTransportParams(dialer_transport));
+    let seed_cfg = test_processor_config(&SecretKey::random(), 0)
+        .with_network_parameters(chunked_fixture::FixedTransportParams(seed_transport));
+    let dialer = test_processor_builder(&dialer_cfg).build()?;
+    let seed = Arc::new(test_processor_builder(&seed_cfg).build()?);
+
+    let remote = PublicSeed {
+        processor: Arc::clone(&seed),
+    };
+    let attempt = dialer
+        .connect_peer_over(&remote, crate::processor::HandshakePeer::Pinned(seed.did()))
+        .await
+        .map_err(Error::from)?;
+    assert_eq!(attempt.peer(), seed.did());
+    Ok(())
+}
+
+/// Regression test (#1410): manual JSON-RPC callers (`CreateOfferRequest` -> `AnswerOfferRequest` ->
+/// `AcceptAnswerRequest`) complete a 3-chunk (`10`-step) SDP handshake by following
+/// `AcceptAnswerResponse::next_offer` until `None`.
+#[tokio::test]
+async fn test_manual_rpc_create_answer_accept_drives_chunked_continuation_to_completion(
+) -> Result<()> {
+    use rings_rpc::protos::rings_node::AcceptAnswerRequest;
+    use rings_rpc::protos::rings_node::CreateOfferRequest;
+    use rings_transport::sdp::encode_sdp_steps;
+
+    use crate::tests::test_processor_builder;
+    use crate::tests::test_processor_config;
+
+    let offer_chunks =
+        encode_sdp_steps(&chunked_fixture::high_entropy_4kib_sdp(0x3333)).expect("3 offer chunks");
+    let answer_chunks =
+        encode_sdp_steps(&chunked_fixture::high_entropy_4kib_sdp(0x4444)).expect("3 answer chunks");
+    let dialer_cfg = test_processor_config(&SecretKey::random(), 0).with_network_parameters(
+        chunked_fixture::FixedTransportParams(chunked_fixture::ChunkedTestTransport::shared(
+            offer_chunks,
+            true,
+        )),
+    );
+    let responder_cfg = test_processor_config(&SecretKey::random(), 0).with_network_parameters(
+        chunked_fixture::FixedTransportParams(chunked_fixture::ChunkedTestTransport::shared(
+            answer_chunks,
+            false,
+        )),
+    );
+    let dialer = test_processor_builder(&dialer_cfg).build()?;
+    let responder = test_processor_builder(&responder_cfg).build()?;
+
+    let mut offer = dialer
+        .handle_rpc(CreateOfferRequest {
+            did: responder.did().to_string(),
+        })
+        .await
+        .map_err(Error::InternalRpcError)?
+        .offer;
+    let mut rounds = 0usize;
+    loop {
+        rounds += 1;
+        let answer = responder
+            .handle_rpc(AnswerOfferRequest { offer })
+            .await
+            .map_err(Error::InternalRpcError)?
+            .answer;
+        let accepted = dialer
+            .handle_rpc(AcceptAnswerRequest { answer })
+            .await
+            .map_err(Error::InternalRpcError)?;
+        match accepted.next_offer {
+            Some(next_offer) => offer = next_offer,
+            None => break,
+        }
+        assert!(rounds < 10, "manual RPC continuation loop must terminate");
+    }
+    assert_eq!(
+        rounds, 5,
+        "3 offer chunks + 3 answer chunks = 5 RPC round-trips"
+    );
     Ok(())
 }

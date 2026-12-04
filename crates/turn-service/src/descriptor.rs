@@ -285,9 +285,7 @@ impl SignedDescriptor for TurnServiceDescriptor {
         if NonIdentityPoint::<Secp256k1>::try_from(self.body.delegatee_public_key).is_err() {
             return false;
         }
-        if Did::from(self.body.delegatee_public_key.address())
-            != self.signature.delegation.delegatee_did()
-        {
+        if self.body.delegatee_public_key != self.signature.delegation.delegatee_public_key() {
             return false;
         }
         let did = self.body.did;
@@ -316,13 +314,13 @@ impl TurnServiceDescriptor {
         signer: MessageSigner<impl Borrow<DelegateeKey>>,
     ) -> rings_core::error::Result<Self> {
         let _ = NonIdentityPoint::<Secp256k1>::try_from(body.delegatee_public_key)?;
-        let expected_delegatee = Did::from(body.delegatee_public_key.address());
+        let expected_pubkey = body.delegatee_public_key;
         let signed = sign_descriptor_body(
             body,
             signer,
             "turn service descriptor DID does not match signer delegation",
         )?;
-        if signed.signature.delegation.delegatee_did() != expected_delegatee {
+        if signed.signature.delegation.delegatee_public_key() != expected_pubkey {
             return Err(rings_core::error::Error::InvalidMessage(
                 "turn service descriptor delegatee_public_key does not match signer session key"
                     .to_string(),

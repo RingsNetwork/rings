@@ -1826,8 +1826,13 @@ async fn test_zero_step_and_three_step_custom_transports_establish_admitted_dht_
             panic!("expected step-0 offer");
         };
         assert!(
-            ConnectStep::continuation(7, false, [0x77; 16]).is_err(),
-            "non-final step 7 must be unrepresentable in ConnectStep"
+            ConnectStep::continuation(
+                rings_transport::core::transport::MAX_HANDSHAKE_STEPS - 1,
+                false,
+                [0x77; 16],
+            )
+            .is_err(),
+            "non-final last permitted step must be unrepresentable in ConnectStep"
         );
         let forged_step3 = g2
             .swarm

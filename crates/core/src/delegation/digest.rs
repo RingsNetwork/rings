@@ -30,11 +30,6 @@ const KECCAK256_BYTES: usize = 32;
 pub struct DelegationDigest([u8; DELEGATION_DIGEST_BYTES]);
 
 impl DelegationDigest {
-    /// Construct from canonical digest bytes within `delegation`.
-    pub(super) const fn from_bytes(bytes: [u8; DELEGATION_DIGEST_BYTES]) -> Self {
-        Self(bytes)
-    }
-
     /// The canonical digest bytes.
     pub const fn into_bytes(self) -> [u8; DELEGATION_DIGEST_BYTES] {
         self.0

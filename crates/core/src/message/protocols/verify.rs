@@ -170,6 +170,11 @@ where S: Borrow<DelegateeKey>
         self.delegatee_key().delegatee_public_key()
     }
 
+    /// The hybrid `Secp256k1MlKem768PublicKey` committed by the session this authority signs with.
+    pub fn kem_public_key(&self) -> Result<crate::ecc::kem::Secp256k1MlKem768PublicKey> {
+        self.delegatee_key().kem_public_key()
+    }
+
     /// The delegation authorizing the session this authority signs with.
     pub fn delegation(&self) -> Delegation {
         self.delegatee_key().delegation()
@@ -211,6 +216,27 @@ where S: Borrow<DelegateeKey>
         Ok(MessageVerification {
             delegation: self.delegatee_key().delegation(),
             sig: self.delegatee_key().sign(&msg)?,
+            ttl_ms,
+            ts_ms: ts_u64,
+        })
+    }
+
+    /// Sign `data` as a member of the message family `tag` inside this overlay at `ts_ms` using
+    /// an explicit `rng` (enabling deterministic cross-crate wire golden fixtures).
+    pub fn sign_at_with_rng(
+        &self,
+        tag: DomainTag,
+        data: &[u8],
+        ts_ms: u128,
+        rng: &mut impl rand::RngCore,
+    ) -> Result<MessageVerification> {
+        let domain = SigningDomain::new(tag, self.network_id);
+        let ttl_ms = DEFAULT_TTL_MS;
+        let ts_u64 = u64::try_from(ts_ms).unwrap_or(u64::MAX);
+        let msg = domain.transcript(data, ts_u64, ttl_ms);
+        Ok(MessageVerification {
+            delegation: self.delegatee_key().delegation(),
+            sig: self.delegatee_key().sign_with_rng(&msg, rng)?.to_vec(),
             ttl_ms,
             ts_ms: ts_u64,
         })

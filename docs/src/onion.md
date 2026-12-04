@@ -26,14 +26,15 @@ LoopOf(P):  cl → g → r_{0,2} → h_1 → r_{1,1} → r_{1,2} → ⋯ → h_n
 
 ### Cryptographic framing & link defenses
 
-- **Sphinx + AEZ v5 wide-block cipher (`rings-aez`)**: every cell uses fixed-width framing
-  `α (33 B ephemeral key) ‖ β (14 × 205 B = 2870 B routing block) ‖ γ (16 B MAC) ‖ carry`
-  (`ONION_HEADER_BYTES = 2919` bytes). Cell size belongs solely to one of six discrete
-  `OnionLoopClass` sizes (`KiB16`, `KiB64`, `KiB256`, `MiB1`, `MiB4`, `MiB12`) and wire
-  compression is explicitly disabled on application/onion traffic.
-- **SURB reply blocks (`OnionSurbPool`)**: world-facing sessions attach Single-Use Reply Blocks
-  to forward traffic so an exit (`tcp`, `https`, `udp`) returns frames along a guard-closed path
-  without learning the client's identity or IP address.
+- **Hybrid KEM-Sphinx + AEZ v5 wide-block cipher (`rings-aez`)**: every cell uses fixed-width
+  framing `B (14 × 1326 B = 18564 B routing block of Secp256k1MlKem768 ciphertexts + encrypted
+  layers) ‖ γ (16 B MAC) ‖ carry` (`ONION_HEADER_BYTES = 18580` bytes). Cell size belongs solely
+  to one of six discrete `OnionLoopClass` sizes (`KiB32`, `KiB64`, `KiB256`, `MiB1`, `MiB4`,
+  `MiB12`) and wire compression is explicitly disabled on application/onion traffic.
+- **SURB reply blocks (`OnionSurbPool`)**: world-facing sessions attach `2,760`-byte compressed-tail
+  Single-Use Reply Blocks (`5` per `KiB32` `Credit` frame) to forward traffic so an exit (`tcp`,
+  `https`, `udp`) returns frames along a guard-closed path without learning the client's identity
+  or IP address.
 - **Pinned entry guards**: native nodes persist up to `3` entry guards in the dedicated
   `onion-entry-guards` store (`RecordAuthority::DurableCache`), rotating them on a 30-day
   lifetime (24-hour unreachable grace, evicted after 3 consecutive timeouts with a 5-minute

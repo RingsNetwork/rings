@@ -72,6 +72,9 @@ netlink-packet-core = { path = "crates/gateway/vendor/netlink-packet-core" }
 [profile.dev.package."*"]
 opt-level = 3
 
+[profile.dev.package.rings-aez]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = true

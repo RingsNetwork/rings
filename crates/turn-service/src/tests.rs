@@ -516,7 +516,7 @@ struct OverlayTestNode {
     processor: Arc<Processor>,
     provider: Arc<Provider>,
     stop: rings_core::lifecycle::StopSource,
-    listen_task: tokio::task::JoinHandle<Result<()>>,
+    listen_task: std::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
 }
 
 impl OverlayTestNode {
@@ -543,15 +543,11 @@ impl OverlayTestNode {
             install_turn_client_rpc(&provider)?;
         }
         let stop = rings_core::lifecycle::StopSource::new();
-        let stop_token = stop.token();
-        let listen_provider = Arc::clone(&provider);
-        let listen_task =
-            tokio::spawn(async move { listen_provider.listen_with(stop_token).await });
         Ok(Self {
             processor,
             provider,
             stop,
-            listen_task,
+            listen_task: std::sync::Mutex::new(None),
         })
     }
 
@@ -562,9 +558,23 @@ impl OverlayTestNode {
         Self::new_with_options(role, turn_offer, false).await
     }
 
+    fn start_listen(&self) {
+        let mut slot = self.listen_task.lock().unwrap();
+        if slot.is_none() {
+            let stop_token = self.stop.token();
+            let listen_provider = Arc::clone(&self.provider);
+            *slot = Some(tokio::spawn(async move {
+                listen_provider.listen_with(stop_token).await
+            }));
+        }
+    }
+
     async fn shutdown(self) -> Result<()> {
         self.stop.request_stop();
-        let _ = self.listen_task.await;
+        let task = self.listen_task.lock().unwrap().take();
+        if let Some(handle) = task {
+            let _ = handle.await;
+        }
         self.processor.close().await
     }
 }
@@ -631,6 +641,9 @@ async fn turn_ticket_onion_invoke_works_over_builtin_rings_node_rpc_and_relays_u
         for j in (i + 1)..all_refs.len() {
             signal_edge(&all_refs[i].processor, &all_refs[j].processor).await?;
         }
+    }
+    for node in &all_refs {
+        node.start_listen();
     }
 
     with_hang_guard(

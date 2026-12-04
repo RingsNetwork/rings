@@ -1,14 +1,14 @@
 # How handshake works
 
 Rings Network decouples transport link negotiation from `rings-core` through the generalized
-`HandshakeStep` interface in `crates/transport` (`0` to `MAX_HANDSHAKE_STEPS = 8` binary steps,
-up to `DEFAULT_MAX_HANDSHAKE_STEP_BYTES = 4096` per step), so Native nodes, Browser nodes (via
+`HandshakeStep` interface in `crates/transport` (`0` to `MAX_HANDSHAKE_STEPS = 10` binary steps,
+up to `DEFAULT_MAX_HANDSHAKE_STEP_BYTES = 1800` per step), so Native nodes, Browser nodes (via
 WebAssembly), and custom transports participate as equal peers.
 
 For the built-in WebRTC backend, peers use Interactive Connectivity Establishment (ICE) and
-UDP/TCP TURN traversal to establish direct, DTLS-encrypted datachannels across a 2-step Session
+UDP/TCP TURN traversal to establish direct, DTLS-encrypted datachannels across a Session
 Description Protocol (SDP) offer/answer exchange. Every handshake payload is framed with the
-active wire header (`"RINGS\0" ‖ WIRE_VERSION (7)`) and mismatched versions fail fast with error
+active wire header (`"RINGS\0" ‖ WIRE_VERSION (8)`) and mismatched versions fail fast with error
 `210` before decoding.
 
 ## Three connection paths

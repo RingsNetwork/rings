@@ -477,15 +477,25 @@ mod tests {
 
     /// Link two in-page providers with the offer/answer handshake (no signaling server).
     async fn connect(a: &Arc<Provider>, b: &Arc<Provider>) {
-        let offer = get_str(
+        let mut offer = get_str(
             &rpc(a, "createOffer", obj(&[("did", &b.address())])).await,
             "offer",
         );
-        let answer = get_str(
-            &rpc(b, "answerOffer", obj(&[("offer", &offer)])).await,
-            "answer",
-        );
-        let _ = rpc(a, "acceptAnswer", obj(&[("answer", &answer)])).await;
+        for _ in 0..5 {
+            let answer = get_str(
+                &rpc(b, "answerOffer", obj(&[("offer", &offer)])).await,
+                "answer",
+            );
+            let accepted = rpc(a, "acceptAnswer", obj(&[("answer", &answer)])).await;
+            let next_offer = js_sys::Reflect::get(&accepted, &JsValue::from_str("next_offer"))
+                .ok()
+                .and_then(|val| val.as_string());
+            match next_offer {
+                Some(next) if !next.is_empty() => offer = next,
+                _ => return,
+            }
+        }
+        panic!("dweb manual handshake exceeded 5 offer/answer round-trips");
     }
 
     /// Hang guard of one awaited state in the end-to-end test; a failure bound only.

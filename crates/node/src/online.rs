@@ -75,8 +75,10 @@ pub struct OnlineNodeDescriptorBody {
     pub did: Did,
     /// Account public key corresponding to `did`.
     pub public_key: VerificationPublicKey,
-    /// Delegation public key used for encrypted onion relay frames.
+    /// Delegation public key signing this node's session descriptors.
     pub delegatee_public_key: PublicKey<33>,
+    /// Ephemeral post-quantum hybrid KEM public key (`1,217` bytes) for KEM-Sphinx routing (#1404).
+    pub kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
     /// Runtime family of this node.
     pub node_type: OnlineNodeType,
     /// Network identifier.
@@ -107,6 +109,7 @@ impl OnlineNodeDescriptorBody {
             did: self.did,
             public_key: &self.public_key,
             delegatee_public_key: &self.delegatee_public_key,
+            kem_public_key: &self.kem_public_key,
             node_type: &self.node_type,
             network_id: self.network_id,
             storage_redundancy: self.storage_redundancy,
@@ -152,6 +155,7 @@ impl SignedDescriptorBody for OnlineNodeDescriptorBody {
             did: self.did,
             public_key: self.public_key,
             delegatee_public_key: self.delegatee_public_key,
+            kem_public_key: self.kem_public_key,
             node_type: self.node_type,
             network_id: self.network_id,
             storage_redundancy: self.storage_redundancy,
@@ -175,8 +179,10 @@ struct OnlineNodeDescriptorBodyRef<'a> {
     did: Did,
     /// Account public key corresponding to `did`.
     public_key: &'a VerificationPublicKey,
-    /// Delegation public key used for encrypted onion relay frames.
+    /// Delegation public key signing this node's session descriptors.
     delegatee_public_key: &'a PublicKey<33>,
+    /// Ephemeral post-quantum hybrid KEM public key for KEM-Sphinx routing (#1404).
+    kem_public_key: &'a rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
     /// Runtime family of this node.
     node_type: &'a OnlineNodeType,
     /// Network identifier.
@@ -213,8 +219,10 @@ pub struct OnlineNodeDescriptor {
     pub did: Did,
     /// Account public key corresponding to `did`.
     pub public_key: VerificationPublicKey,
-    /// Delegation public key used for encrypted onion relay frames.
+    /// Delegation public key signing this node's session descriptors.
     pub delegatee_public_key: PublicKey<33>,
+    /// Ephemeral post-quantum hybrid KEM public key (`1,217` bytes) for KEM-Sphinx routing (#1404).
+    pub kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
     /// Runtime family of this node.
     pub node_type: OnlineNodeType,
     /// Network identifier.
@@ -263,6 +271,7 @@ impl OnlineNodeDescriptor {
             did,
             public_key,
             delegatee_public_key,
+            kem_public_key,
             node_type,
             network_id,
             storage_redundancy,
@@ -281,6 +290,7 @@ impl OnlineNodeDescriptor {
             did: *did,
             public_key,
             delegatee_public_key,
+            kem_public_key,
             node_type,
             network_id: *network_id,
             storage_redundancy: *storage_redundancy,
@@ -432,11 +442,14 @@ mod tests {
         expires_at_ms: u128,
     ) -> Result<OnlineNodeDescriptor> {
         let did = delegatee_key.delegator_did();
+        let kem_public_key =
+            crate::onion::tests::fixture::fixture_kem_for_delegatee(delegatee_key).public_key()?;
         OnlineNodeDescriptor::new_signed(
             OnlineNodeDescriptorBody {
                 did,
                 public_key: delegatee_key.delegation().delegator_verification_pubkey()?,
                 delegatee_public_key: delegatee_key.delegatee_public_key(),
+                kem_public_key,
                 node_type: OnlineNodeType::Native,
                 network_id: 1,
                 storage_redundancy: 6,

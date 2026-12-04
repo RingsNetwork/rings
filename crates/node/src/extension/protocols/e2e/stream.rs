@@ -108,10 +108,10 @@ pub(super) enum RecipientDecryptionKey {
 }
 
 impl RecipientDecryptionKey {
-    /// Return the compressed `secp256k1` session public key identifying this key slot.
+    /// Return the compressed `secp256k1` KEM public key identifying this key slot.
     pub(super) fn public_key(&self) -> PublicKey<33> {
         match self {
-            Self::Delegatee(key) => key.delegatee_public_key(),
+            Self::Delegatee(key) => key.kem_public_key_ref().secp256k1(),
             Self::HybridSecret(secret) => secret.secp256k1().pubkey(),
         }
     }
@@ -630,7 +630,7 @@ pub(super) fn decrypt_initial_frame_with_delegatee_keys(
 ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>)> {
     let matched = delegatee_keys
         .iter()
-        .find(|key| key.delegatee_public_key() == frame.recipient_public_key)
+        .find(|key| key.kem_public_key_ref().secp256k1() == frame.recipient_public_key)
         .ok_or(E2eError::RecipientKeyUnavailable {
             recipient_public_key: frame.recipient_public_key,
         })?;

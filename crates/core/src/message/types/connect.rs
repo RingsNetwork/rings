@@ -58,7 +58,7 @@ fn deserialize_connect_handshake<'de, D: serde::Deserializer<'de>>(
 /// Validated multi-round handshake continuation header (`|Rep| == |Spec|`).
 ///
 /// Invariants enforced at construction and deserialization:
-/// 1. `1 <= step_index < MAX_HANDSHAKE_STEPS` (`1..=7`),
+/// 1. `1 <= step_index < MAX_HANDSHAKE_STEPS` (`1..=9`),
 /// 2. `!(step_index == 1 && final_step)` (canonically represented as [`ConnectStep::FinalAnswer`]),
 /// 3. `!(step_index + 1 == MAX_HANDSHAKE_STEPS && !final_step)` (the last permitted step must be final).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

@@ -250,6 +250,34 @@ impl Core {
             .unwrap_or_default()
     }
 
+    /// This node's active ephemeral hybrid KEM secret key followed by any retained unexpired
+    /// previous KEM keys at `now_ms` (#1404).
+    pub(crate) fn onion_kem_keys_at(
+        &self,
+        now_ms: u128,
+    ) -> Vec<Arc<rings_core::ecc::kem::Secp256k1MlKem768SecretKey>> {
+        self.session_keys
+            .upgrade()
+            .map(|keys| keys.onion_kem_keys_at(now_ms))
+            .unwrap_or_default()
+    }
+
+    /// Refresh an active [`crate::onion::OnionRoute`]'s hop KEM and signing keys from the DHT
+    /// `ONLINE_NODES_TOPIC` and `ONION_EXITS_TOPIC` registries (#1404, #1410).
+    pub(crate) async fn refresh_onion_route(
+        &self,
+        route: &crate::onion::OnionRoute,
+    ) -> Option<crate::onion::OnionRoute> {
+        let swarm = self.swarm.upgrade()?;
+        crate::processor::refresh_onion_route_from_swarm(
+            &swarm,
+            self.did,
+            self.clock.now_ms(),
+            route,
+        )
+        .await
+    }
+
     /// This process's onion role (#834 D2).
     pub(crate) fn onion_role(&self) -> &crate::onion::OnionRole<crate::onion::OnionExitOffer> {
         &self.onion_role

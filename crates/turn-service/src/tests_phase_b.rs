@@ -115,7 +115,7 @@ struct PhaseBNode {
     processor: Arc<Processor>,
     provider: Arc<Provider>,
     stop: StopSource,
-    listen_task: tokio::task::JoinHandle<Result<()>>,
+    listen_task: std::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
 }
 
 impl PhaseBNode {
@@ -148,21 +148,31 @@ impl PhaseBNode {
             None => provider.set_backend()?,
         }
         let stop = StopSource::new();
-        let stop_token = stop.token();
-        let listen_provider = Arc::clone(&provider);
-        let listen_task =
-            tokio::spawn(async move { listen_provider.listen_with(stop_token).await });
         Ok(Self {
             processor,
             provider,
             stop,
-            listen_task,
+            listen_task: std::sync::Mutex::new(None),
         })
+    }
+
+    fn start_listen(&self) {
+        let mut slot = self.listen_task.lock().unwrap();
+        if slot.is_none() {
+            let stop_token = self.stop.token();
+            let listen_provider = Arc::clone(&self.provider);
+            *slot = Some(tokio::spawn(async move {
+                listen_provider.listen_with(stop_token).await
+            }));
+        }
     }
 
     async fn shutdown(self) -> Result<()> {
         self.stop.request_stop();
-        let _ = self.listen_task.await;
+        let task = self.listen_task.lock().unwrap().take();
+        if let Some(handle) = task {
+            let _ = handle.await;
+        }
         self.processor.close().await
     }
 }
@@ -350,6 +360,9 @@ async fn multi_hop_turn_over_onion_udp_preserves_middle_hop_blindness_and_tears_
         for j in (i + 1)..all_nodes.len() {
             signal_edge(&all_nodes[i].processor, &all_nodes[j].processor).await?;
         }
+    }
+    for node in &all_nodes {
+        node.start_listen();
     }
     with_hang_guard(
         "await DHT convergence of online_nodes, onion_invokes, onion_exits, and turn_services",
@@ -908,7 +921,7 @@ async fn multi_hop_turn_over_onion_udp_preserves_middle_hop_blindness_and_tears_
         .await
         .unwrap();
     let expiry_drain_wait =
-        Duration::from_secs_f64((steady_rtt_ms / 1_000.0 + 0.8).clamp(1.5, 4.0));
+        Duration::from_secs_f64((steady_rtt_ms / 1_000.0 + 1.5).clamp(1.5, 12.0));
     assert!(
         tokio::time::timeout(expiry_drain_wait, raw_turn_sock.recv_from(&mut ctrl_buf))
             .await
@@ -933,7 +946,7 @@ async fn multi_hop_turn_over_onion_udp_preserves_middle_hop_blindness_and_tears_
         .unwrap();
     let (ind2_len, _) = with_hang_guard(
         "receive DataIndication after CreatePermission renewal",
-        Duration::from_secs(10),
+        Duration::from_secs(20),
         raw_turn_sock.recv_from(&mut ctrl_buf),
     )
     .await

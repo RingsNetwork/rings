@@ -3,7 +3,6 @@
 
 use rand::RngCore;
 use rings_core::consts::DEFAULT_DELEGATION_TTL_MS;
-use rings_core::delegation::Account;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::ecc::keccak256;
@@ -41,7 +40,7 @@ use crate::TURN_TICKET_INVOKE_SHAPE;
 
 const PINNED: (u16, &str) = (
     8,
-    "d818900be2ce5fb31a0d6e832562047e55a08fe380643e95a0438eba69b48b05",
+    "c2edc2bc3be62e9a819478f340c0b44600b50dbd82a0b664d8e47e022a6d5735",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -71,43 +70,15 @@ struct GoldenActor {
 impl GoldenActor {
     fn new(account_seed: u8, delegatee_seed: u8) -> Self {
         let account_key = fixture_secret(account_seed);
-        let delegatee_secret_key = fixture_secret(delegatee_seed);
         let did = Did::from(account_key.address());
         let public_key = VerificationPublicKey::Secp256k1(account_key.pubkey());
-        let delegatee_did = Did::from(delegatee_secret_key.address());
-        let delegator = Account::Secp256k1(did);
-        let ttl_ms = DEFAULT_DELEGATION_TTL_MS;
-        let ts_ms = u64::try_from(GOLDEN_EPOCH_MS).unwrap();
-        let kem_seed = [delegatee_seed; 64];
-        let kem_digest = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(
-            delegatee_secret_key.clone(),
-            &kem_seed,
+        let delegatee_key = DelegateeKey::from_deterministic_seed(
+            &account_key,
+            [delegatee_seed; 128],
+            GOLDEN_EPOCH_MS,
+            DEFAULT_DELEGATION_TTL_MS,
         )
-        .unwrap()
-        .commitment_digest();
-        let kem_digest_hex: String = kem_digest.iter().map(|b| format!("{b:02x}")).collect();
-        let kem_seed_hex: String = kem_seed.iter().map(|b| format!("{b:02x}")).collect();
-        let proof = format!(
-            "rings-delegation-v2\nsecp256k1\n{did}\n{delegatee_did}\n0x{kem_digest_hex}\n{ts_ms}\n{ttl_ms}"
-        );
-        let delegator_signature = account_key.sign(&proof).unwrap().to_vec();
-        let delegatee_key: DelegateeKey = serde_json::from_value(serde_json::json!({
-            "delegation": {
-                "delegatee_did": delegatee_did,
-                "delegatee_kem_digest": kem_digest.to_vec(),
-                "delegator": delegator,
-                "ttl_ms": ttl_ms,
-                "ts_ms": ts_ms,
-                "delegator_signature": delegator_signature,
-            },
-            "delegatee_secret_key": delegatee_secret_key,
-            "delegatee_kem_seed": kem_seed_hex,
-        }))
         .unwrap();
-        delegatee_key
-            .delegation()
-            .verify_delegator_authorization_at(GOLDEN_EPOCH_MS)
-            .unwrap();
         Self {
             did,
             public_key,
@@ -188,10 +159,11 @@ fn turn_service_wire_goldens_match_pinned_version() {
     let signing_data = body.body_signing_data().unwrap();
     let signature = alice
         .signer()
-        .sign_at(
+        .sign_at_with_rng(
             <TurnServiceDescriptorBody as SignedDescriptorBody>::DOMAIN_TAG,
             &signing_data,
             GOLDEN_EPOCH_MS,
+            &mut rng,
         )
         .unwrap();
     let descriptor = body.clone().into_signed_descriptor(signature);

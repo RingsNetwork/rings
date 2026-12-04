@@ -420,6 +420,9 @@ pub fn split_sdp_remote_candidates(sdp: &str) -> (String, Vec<String>) {
     (stripped, candidates)
 }
 
+pub mod handshake;
+pub use handshake::*;
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod test_ice_gather_model;
 

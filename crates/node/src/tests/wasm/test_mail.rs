@@ -113,7 +113,7 @@ fn recipient_of(config: &ProcessorConfig) -> MailRecipient {
     let delegatee_key = config.delegatee_key();
     MailRecipient {
         did: delegatee_key.delegator_did(),
-        encryption_key: delegatee_key.delegatee_public_key(),
+        encryption_key: delegatee_key.kem_public_key().unwrap(),
     }
 }
 

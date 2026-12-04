@@ -66,6 +66,7 @@ web-sys = { version = "0.3.64", optional = true, features = [
 async-trait = { workspace = true }
 bytes = { version = "1.4.0", features = ["serde"] }
 dashmap = "5.5.1"
+lz4_flex = { workspace = true }
 rings-codec = { workspace = true }
 rings-network-policy = { workspace = true }
 rings-runtime = { workspace = true }

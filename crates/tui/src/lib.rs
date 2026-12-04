@@ -615,8 +615,12 @@ mod tests {
             Ok("base58-answer-payload".to_string())
         }
 
-        async fn accept_answer(&self, _answer: &str) -> Result<()> {
-            Ok(())
+        async fn accept_answer(&self, answer: &str) -> Result<Option<String>> {
+            if answer == "chunk-ack" {
+                Ok(Some("base58-continuation-offer".to_string()))
+            } else {
+                Ok(None)
+            }
         }
 
         async fn send_backend_message(

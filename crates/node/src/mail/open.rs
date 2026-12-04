@@ -28,8 +28,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
-use rings_core::ecc::elgamal::impls::secp256k1::AeadCiphertext;
-use rings_core::ecc::PublicKey;
+use rings_core::ecc::kem::KemAeadCiphertext;
 
 use super::envelope::mail_aad;
 use super::envelope::MailDigest;
@@ -106,7 +105,7 @@ pub fn open_mail(
         .collect()
 }
 
-/// Bounded join-semilattice join (`⊔`) over `(Opening, Option<PublicKey<33>>)` ordered by
+/// Bounded join-semilattice join (`⊔`) over `(Opening, Option<[u8; 32]>)` ordered by
 /// `Incomplete < Unreadable < Opened` (`Law (Join)`).
 ///
 /// # Semilattice Laws
@@ -117,9 +116,9 @@ pub fn open_mail(
 /// - **Bottom Element**: `(Opening::Incomplete { mail_id }, None)` is the identity element for a
 ///   given `mail_id`.
 fn join_opening(
-    earlier: (Opening, Option<PublicKey<33>>),
-    candidate: (Opening, Option<PublicKey<33>>),
-) -> (Opening, Option<PublicKey<33>>) {
+    earlier: (Opening, Option<[u8; 32]>),
+    candidate: (Opening, Option<[u8; 32]>),
+) -> (Opening, Option<[u8; 32]>) {
     if candidate.0.rank() > earlier.0.rank() {
         candidate
     } else {
@@ -128,13 +127,14 @@ fn join_opening(
 }
 
 /// Open the mail in `elements` for `recipient` trying `keys` in order, returning each mail id's
-/// outcome and the delegatee public key of the key that decrypted it when opened (#1153).
+/// outcome and the `32`-byte KEM commitment digest (`delegatee_kem_digest`) of the key that
+/// decrypted it when opened (#1153, #1410).
 pub(crate) fn open_mail_with_keys(
     elements: &[Bytes],
     recipient: Did,
     keys: &[DelegateeKey],
     fresh: impl Fn(&MailDigest) -> bool,
-) -> Vec<(Opening, Option<PublicKey<33>>)> {
+) -> Vec<(Opening, Option<[u8; 32]>)> {
     let by_digest = elements
         .iter()
         .map(|element| (MailDigest::of(element), element))
@@ -148,7 +148,7 @@ pub(crate) fn open_mail_with_keys(
         .filter(|manifest| fresh(&manifest.mail_id) && manifest.is_well_formed())
         .filter_map(|manifest| open_manifest(&manifest, &by_digest, recipient, keys))
         .fold(
-            BTreeMap::<MailDigest, (Opening, Option<PublicKey<33>>)>::new(),
+            BTreeMap::<MailDigest, (Opening, Option<[u8; 32]>)>::new(),
             |mut outcomes, candidate| {
                 let mail_id = candidate.0.mail_id();
                 let joined = match outcomes.remove(&mail_id) {
@@ -170,7 +170,7 @@ fn open_manifest(
     by_digest: &BTreeMap<MailDigest, &Bytes>,
     recipient: Did,
     keys: &[DelegateeKey],
-) -> Option<(Opening, Option<PublicKey<33>>)> {
+) -> Option<(Opening, Option<[u8; 32]>)> {
     let mail_id = manifest.mail_id;
     let Some(ciphertext) = assemble(manifest, by_digest) else {
         return Some((Opening::Incomplete { mail_id }, None));
@@ -179,13 +179,13 @@ fn open_manifest(
         return None;
     }
     let aad = mail_aad(recipient);
-    let message = rings_codec::deserialize::<AeadCiphertext>(&ciphertext)
+    let message = rings_codec::deserialize::<KemAeadCiphertext>(&ciphertext)
         .ok()
         .and_then(|sealed| {
             keys.iter().find_map(|key| {
-                key.decrypt_elgamal_aead(&sealed, &aad)
+                key.decrypt_kem_aead(&sealed, &aad)
                     .ok()
-                    .map(|plaintext| (plaintext, key.delegatee_public_key()))
+                    .map(|plaintext| (plaintext, key.delegation_ref().delegatee_kem_digest()))
             })
         });
     Some(match message {

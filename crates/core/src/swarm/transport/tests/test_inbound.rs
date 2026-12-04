@@ -589,7 +589,7 @@ async fn test_keyed_link_rejects_unencrypted_frames_and_verifies_slh_dsa_relayed
     let slh_pk = slh_sk.public_key();
     let slh_entity = base58_monero::encode_check(&slh_pk.0).map_err(|_| Error::Encode)?;
     let mut builder = DelegationBuilder::new(slh_entity, "slh-dsa-sha2-128s".to_owned());
-    let slh_sig = slh_sk.sign_with_rng(builder.unsigned_proof().as_bytes(), &mut rng)?;
+    let slh_sig = slh_sk.sign_with_rng(builder.unsigned_proof()?.as_bytes(), &mut rng)?;
     builder = builder.set_delegator_signature(slh_sig.to_vec());
     let slh_origin_session = builder.build()?;
 
