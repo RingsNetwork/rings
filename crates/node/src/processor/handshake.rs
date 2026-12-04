@@ -43,8 +43,9 @@ pub(crate) trait RemoteHandshake {
     /// The peer's reply to `offer`: an answer, or its own prevailing offer (#947).
     async fn answer_offer(&self, offer: &MessagePayload) -> Result<MessagePayload>;
 
-    /// Deliver `answer` to the peer's own offer.
-    async fn accept_answer(&self, answer: &MessagePayload) -> Result<()>;
+    /// Deliver `answer` to the peer's own offer, returning the peer's next continuation offer when
+    /// a multi-step SDP exchange continues.
+    async fn accept_answer(&self, answer: &MessagePayload) -> Result<Option<MessagePayload>>;
 }
 
 #[cfg_attr(rings_browser, async_trait::async_trait(?Send))]
@@ -67,14 +68,16 @@ impl RemoteHandshake for rings_rpc::jsonrpc::Client {
         decode_handshake_payload(&Encoded::from(reply))
     }
 
-    async fn accept_answer(&self, answer: &MessagePayload) -> Result<()> {
+    async fn accept_answer(&self, answer: &MessagePayload) -> Result<Option<MessagePayload>> {
         let answer = answer.encode().map_err(|_| Error::EncodeError)?;
-        rings_rpc::jsonrpc::Client::accept_answer(self, &AcceptAnswerRequest {
+        let resp = rings_rpc::jsonrpc::Client::accept_answer(self, &AcceptAnswerRequest {
             answer: answer.to_string(),
         })
         .await
         .map_err(Error::from)?;
-        Ok(())
+        resp.next_offer
+            .map(|encoded| decode_handshake_payload(&Encoded::from(encoded)))
+            .transpose()
     }
 }
 
@@ -353,23 +356,39 @@ impl Processor {
         }
     }
 
-    /// Answer the peer's prevailing `counter_offer` (#947) and deliver the answer with the
-    /// peer's `acceptAnswer`. Answering releases this node's own losing generation.
+    /// Answer the peer's prevailing `counter_offer` (#947) and deliver the answer (plus any
+    /// multi-step SDP continuations) with the peer's `acceptAnswer`. Answering releases this
+    /// node's own losing generation.
     async fn answer_counter_offer(
         &self,
         remote: &impl RemoteHandshake,
         peer: Did,
         counter_offer: MessagePayload,
     ) -> std::result::Result<(), HandshakeFailure> {
-        let answer = self
-            .swarm
-            .answer_offer(counter_offer)
-            .await
-            .map_err(|error| HandshakeFailure::from_stage(peer, Error::AnswerOffer, error))?
-            .answer()
-            .ok_or(HandshakeFailure::InFlight { peer })?;
-        remote.accept_answer(&answer).await?;
-        Ok(())
+        let mut inbound = counter_offer;
+        for _ in 0..usize::from(rings_transport::core::transport::MAX_HANDSHAKE_STEPS) {
+            let answer = match self
+                .swarm
+                .answer_offer_step(inbound)
+                .await
+                .map_err(|error| HandshakeFailure::from_stage(peer, Error::AnswerOffer, error))?
+            {
+                rings_core::swarm::OfferReply::Answer(Some(payload)) => payload,
+                rings_core::swarm::OfferReply::Answer(None) => return Ok(()),
+                rings_core::swarm::OfferReply::CounterOffer(_) => {
+                    return Err(HandshakeFailure::InFlight { peer });
+                }
+            };
+            match remote.accept_answer(&answer).await? {
+                None => return Ok(()),
+                Some(next_offer) => inbound = next_offer,
+            }
+        }
+        Err(HandshakeFailure::Failed(Error::AcceptAnswer(
+            CoreError::InvalidMessage(
+                "HTTP counter-offer handshake exceeded MAX_HANDSHAKE_STEPS".to_string(),
+            ),
+        )))
     }
 
     /// Cancel the generation `attempt` reserved iff it is still pending, that is, no data

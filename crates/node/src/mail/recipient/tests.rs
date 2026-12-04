@@ -309,3 +309,86 @@ async fn test_recipient_poll_times_out_when_storage_stalls() {
         Err(RecipientError::PollTimeout { timeout: actual }) if actual == timeout
     ));
 }
+
+/// Regression test (#1410): when a session renewal reuses the first 64 bytes of `delegatee_seed`
+/// (preserving `delegatee_public_key`) while rotating the 64-byte `ML-KEM-768` seed, mail sealed
+/// to the previous still-live KEM key continues to open after renewal, and an earlier unreadable
+/// verdict under `k0` does not suppress opening mail sealed to `k1`.
+#[tokio::test]
+async fn test_same_signing_key_distinct_kem_seed_retains_mail_decryption_and_isolates_verdicts() {
+    use rings_core::delegation::DelegateeKey;
+    use rings_core::utils::ManualClock;
+
+    use crate::processor::ProcessorConfig;
+
+    let delegator = SecretKey::random();
+    let t0: u128 = 1_800_000_000_000;
+    let ttl_ms: u64 = 300_000;
+    let mut seed0 = [0x31u8; 128];
+    seed0[64..].fill(0x11);
+    let mut seed1 = seed0;
+    seed1[64..].fill(0x22);
+
+    let k0 = DelegateeKey::from_deterministic_seed(&delegator, seed0, t0, ttl_ms).unwrap();
+    let renew_ms = t0 + 137_500;
+    let k1 = DelegateeKey::from_deterministic_seed(&delegator, seed1, renew_ms, ttl_ms).unwrap();
+    assert_eq!(k0.delegatee_public_key(), k1.delegatee_public_key());
+    assert_ne!(k0.kem_public_key_ref(), k1.kem_public_key_ref());
+
+    let clock = Arc::new(ManualClock::new(t0));
+    let cfg = ProcessorConfig::new(
+        0,
+        "stun://stun.l.google.com:19302".to_owned(),
+        k0.clone(),
+        15,
+    )
+    .with_clock(clock.clone());
+    let processor = Arc::new(
+        test_processor_builder(&cfg)
+            .dht_virtual_nodes(0)
+            .build_at(t0)
+            .unwrap(),
+    );
+    let recipient = memory_recipient(Arc::clone(&processor));
+
+    // Mail 1 is sealed to `k1` BEFORE `k1` is installed: `k0` records `unreadable = 1` under its
+    // own KEM digest, which must NOT block `k1` from opening Mail 1 after renewal.
+    let early_for_k1 = seal(
+        b"Message-ID: <early-k1@example.org>\r\n\r\nFor k1.\r\n",
+        &MailRecipient {
+            did: processor.did(),
+            encryption_key: k1.kem_public_key().unwrap(),
+        },
+        &mut OsRng,
+    )
+    .unwrap();
+    store_mail(&processor, &early_for_k1).await;
+    assert_eq!(recipient.poll().await.unwrap(), PollReport {
+        unreadable: 1,
+        ..PollReport::default()
+    });
+
+    // Mail 2 is sealed to `k0` right before renewal, then `processor` renews `k0 -> k1` without
+    // polling in between: `decryption_keys_at` must retain `k0` and open BOTH Mail 1 and Mail 2.
+    let in_flight_for_k0 = seal(
+        b"Message-ID: <inflight-k0@example.org>\r\n\r\nFor k0.\r\n",
+        &MailRecipient {
+            did: processor.did(),
+            encryption_key: k0.kem_public_key().unwrap(),
+        },
+        &mut OsRng,
+    )
+    .unwrap();
+    store_mail(&processor, &in_flight_for_k0).await;
+
+    clock.set(renew_ms);
+    processor
+        .renew_delegatee_key_with(renew_ms, |_| Ok(k1.clone()), |_| Ok(()))
+        .unwrap();
+
+    assert_eq!(recipient.poll().await.unwrap(), PollReport {
+        filed: 2,
+        ..PollReport::default()
+    });
+    assert_eq!(recipient.inbox().store().count().await.unwrap(), 2);
+}

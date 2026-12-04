@@ -892,6 +892,31 @@ fn test_same_key_delegation_renewal_retains_onion_kem_grace_and_dedups_decryptio
         ring.state.read().unwrap().retained_delegatees.is_empty(),
         "same-key renewal must not leave duplicate delegatee entries"
     );
+
+    // Renewing with the SAME 64-byte signing prefix (`delegatee_public_key` unchanged) and a NEW
+    // 64-byte ML-KEM-768 seed produces a distinct `kem_public_key` and MUST retain the previous
+    // unexpired decryption key (#1410).
+    let mut kem_rotated_seed = seed;
+    kem_rotated_seed[64..].fill(0x99);
+    let renew_ms_2 = ring.horizon().horizon_ms() - SIGNING_HORIZON_LEAD_MS;
+    let kem_rotated =
+        DelegateeKey::from_deterministic_seed(&delegator, kem_rotated_seed, renew_ms_2, ttl_ms)
+            .expect("same signing key, distinct ML-KEM seed");
+    assert_eq!(kem_rotated.delegatee_public_key(), shared_pubkey);
+    assert_ne!(
+        kem_rotated.kem_public_key_ref(),
+        ring.current().kem_public_key_ref()
+    );
+    let prev_kem_pk = ring.current().kem_public_key_ref().clone();
+    let new_kem_pk = kem_rotated.kem_public_key_ref().clone();
+    ring.renew_with(renew_ms_2, |_| Ok(kem_rotated), |_, _| Ok(()))
+        .expect("KEM-only seed rotation must succeed");
+    let retained_kem_pks: Vec<_> = ring
+        .decryption_keys_at(renew_ms_2)
+        .into_iter()
+        .map(|key| key.kem_public_key_ref().clone())
+        .collect();
+    assert_eq!(retained_kem_pks, vec![new_kem_pk, prev_kem_pk]);
 }
 
 /// Regression test (#1404, #1410): with a 300-second short-TTL delegation renewed at `137.5 s` and

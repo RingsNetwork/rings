@@ -138,9 +138,14 @@ pub struct AcceptAnswerRequest {
     pub answer: String,
 }
 
-/// Empty response returned after an answer is accepted.
+/// Response returned after an answer step is accepted.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
-pub struct AcceptAnswerResponse {}
+pub struct AcceptAnswerResponse {
+    /// Next signed initiator continuation offer when the handshake requires another out-of-band
+    /// round trip, or `None` once the final answer completes the handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offer: Option<String>,
+}
 
 /// Request to disconnect from a peer.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]

@@ -163,11 +163,21 @@ impl_node_rpc! {
         let answer_payload = decode_handshake_payload(&encoded)?;
         answer_payload.transaction.signer();
 
-        self.swarm
-            .accept_answer(answer_payload)
+        let next_offer = match self
+            .swarm
+            .accept_answer_step(answer_payload)
             .await
-            .map_err(ServerError::AcceptAnswer)?;
-        Ok(AcceptAnswerResponse {})
+            .map_err(ServerError::AcceptAnswer)?
+        {
+            Some(payload) => Some(
+                payload
+                    .encode()
+                    .map_err(|_| ServerError::EncodeError)?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        Ok(AcceptAnswerResponse { next_offer })
     }
 
     (DisconnectRequest => DisconnectResponse) (self, req) {

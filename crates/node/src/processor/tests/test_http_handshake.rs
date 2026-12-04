@@ -56,12 +56,22 @@ impl RemoteHandshake for PrevailingPeer {
             .ok_or(Error::DecodeError)
     }
 
-    async fn accept_answer(&self, answer: &MessagePayload) -> Result<()> {
-        self.processor
-            .swarm
-            .accept_answer(answer.clone())
+    async fn accept_answer(&self, answer: &MessagePayload) -> Result<Option<MessagePayload>> {
+        let encoded = answer.encode().map_err(|_| Error::EncodeError)?;
+        let resp = self
+            .processor
+            .handle_rpc(rings_rpc::protos::rings_node::AcceptAnswerRequest {
+                answer: encoded.to_string(),
+            })
             .await
-            .map_err(Error::AcceptAnswer)
+            .map_err(Error::InternalRpcError)?;
+        resp.next_offer
+            .map(|next| {
+                crate::processor::handshake::decode_handshake_payload(
+                    &rings_core::message::Encoded::from(next),
+                )
+            })
+            .transpose()
     }
 }
 
@@ -133,7 +143,7 @@ impl RemoteHandshake for PublicSeed {
         ))
     }
 
-    async fn accept_answer(&self, _answer: &MessagePayload) -> Result<()> {
+    async fn accept_answer(&self, _answer: &MessagePayload) -> Result<Option<MessagePayload>> {
         Err(Error::RemoteRpcError("401 Unauthorized".to_string()))
     }
 }
@@ -721,5 +731,69 @@ async fn test_http_exchange_offer_drives_multi_step_chunked_handshake_to_complet
         .await
         .map_err(Error::from)?;
     assert_eq!(attempt.peer(), seed.did());
+    Ok(())
+}
+
+/// Regression test (#1410): manual JSON-RPC callers (`CreateOfferRequest` -> `AnswerOfferRequest` ->
+/// `AcceptAnswerRequest`) complete a 3-chunk (`10`-step) SDP handshake by following
+/// `AcceptAnswerResponse::next_offer` until `None`.
+#[tokio::test]
+async fn test_manual_rpc_create_answer_accept_drives_chunked_continuation_to_completion(
+) -> Result<()> {
+    use rings_rpc::protos::rings_node::AcceptAnswerRequest;
+    use rings_rpc::protos::rings_node::CreateOfferRequest;
+    use rings_transport::sdp::encode_sdp_steps;
+
+    use crate::tests::test_processor_builder;
+    use crate::tests::test_processor_config;
+
+    let offer_chunks =
+        encode_sdp_steps(&chunked_fixture::high_entropy_4kib_sdp(0x3333)).expect("3 offer chunks");
+    let answer_chunks =
+        encode_sdp_steps(&chunked_fixture::high_entropy_4kib_sdp(0x4444)).expect("3 answer chunks");
+    let dialer_cfg = test_processor_config(&SecretKey::random(), 0).with_network_parameters(
+        chunked_fixture::FixedTransportParams(chunked_fixture::ChunkedTestTransport::shared(
+            offer_chunks,
+            true,
+        )),
+    );
+    let responder_cfg = test_processor_config(&SecretKey::random(), 0).with_network_parameters(
+        chunked_fixture::FixedTransportParams(chunked_fixture::ChunkedTestTransport::shared(
+            answer_chunks,
+            false,
+        )),
+    );
+    let dialer = test_processor_builder(&dialer_cfg).build()?;
+    let responder = test_processor_builder(&responder_cfg).build()?;
+
+    let mut offer = dialer
+        .handle_rpc(CreateOfferRequest {
+            did: responder.did().to_string(),
+        })
+        .await
+        .map_err(Error::InternalRpcError)?
+        .offer;
+    let mut rounds = 0usize;
+    loop {
+        rounds += 1;
+        let answer = responder
+            .handle_rpc(AnswerOfferRequest { offer })
+            .await
+            .map_err(Error::InternalRpcError)?
+            .answer;
+        let accepted = dialer
+            .handle_rpc(AcceptAnswerRequest { answer })
+            .await
+            .map_err(Error::InternalRpcError)?;
+        match accepted.next_offer {
+            Some(next_offer) => offer = next_offer,
+            None => break,
+        }
+        assert!(rounds < 10, "manual RPC continuation loop must terminate");
+    }
+    assert_eq!(
+        rounds, 5,
+        "3 offer chunks + 3 answer chunks = 5 RPC round-trips"
+    );
     Ok(())
 }

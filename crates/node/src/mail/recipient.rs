@@ -43,7 +43,6 @@ use futures::lock::Mutex;
 use rings_core::consts::MAX_TTL_MS;
 use rings_core::consts::TS_OFFSET_TOLERANCE_MS;
 use rings_core::dht::entry::Entry;
-use rings_core::ecc::PublicKey;
 use rings_core::lifecycle::StopToken;
 use rings_core::storage::KvStorageInterface;
 use rings_core::utils::SharedClock;
@@ -167,14 +166,14 @@ impl RecipientRecord {
 }
 
 /// Format the key-isolated [`RecipientRecord::Opened`] storage key
-/// `opened-<public key hex>-<mail id hex>`.
+/// `opened-<kem digest hex>-<mail id hex>`.
 ///
-/// Law: opening names bind both the delegatee public key and the mail digest, so distinct
-/// delegatee public keys never share an opening verdict.
-fn opened_record_name(delegatee_public_key: PublicKey<33>, mail_id: MailDigest) -> String {
-    let mut name = String::with_capacity(7 + 66 + 1 + 64);
+/// Law: opening names bind both the delegatee KEM commitment digest and the mail digest, so
+/// distinct decryption keys never share an opening verdict even when they share a signing key.
+fn opened_record_name(kem_digest: [u8; 32], mail_id: MailDigest) -> String {
+    let mut name = String::with_capacity(7 + 64 + 1 + 64);
     name.push_str("opened-");
-    let _ = write_lowercase_hex(&mut name, &delegatee_public_key.0);
+    let _ = write_lowercase_hex(&mut name, &kem_digest);
     name.push('-');
     let _ = std::fmt::Write::write_fmt(&mut name, format_args!("{mail_id}"));
     name
@@ -242,7 +241,7 @@ pub enum RecipientError<E> {
     Timer(#[source] rings_runtime::TimerError),
 }
 
-/// Pure decision ADT classifying one `(Opening, Option<PublicKey<33>>)` against the current
+/// Pure decision ADT classifying one `(Opening, Option<[u8; 32]>)` against the current
 /// `records` snapshot before any inbox or storage side effect runs.
 enum OpeningAction {
     /// Manifest lists a missing chunk; retry on the next poll without recording `opened`.
@@ -281,29 +280,32 @@ enum OpeningAction {
     },
 }
 
-/// Pure decision function mapping an `(Opening, Option<PublicKey<33>>)` and the current
+/// Pure decision function mapping an `(Opening, Option<[u8; 32]>)` and the current
 /// `records` snapshot into an [`OpeningAction`].
 ///
-/// Enforces the **Key-isolation law** and **Cross-key retention law** (#1153): if a retained
-/// previous key already recorded `opened-<retained_pk>-<mail_id>`, re-observing the same mail
-/// after key rotation records `opened-<active_pk>-<mail_id>` without double-counting `unreadable`
-/// or `duplicates` in [`PollReport`].
+/// Enforces the **Key-isolation law** and **Cross-key retention law** (#1153, #1410): if a
+/// retained previous key already recorded `opened-<retained_kem_digest>-<mail_id>`, re-observing
+/// the same mail after key rotation records `opened-<active_kem_digest>-<mail_id>` without
+/// double-counting `unreadable` or `duplicates` in [`PollReport`].
 fn classify_opening(
     opening: Opening,
-    opened_by: Option<PublicKey<33>>,
-    delegatee_public_key: PublicKey<33>,
+    opened_by: Option<[u8; 32]>,
+    active_kem_digest: [u8; 32],
     decryption_keys: &[rings_core::delegation::DelegateeKey],
     records: &BTreeMap<String, RecipientRecord>,
 ) -> OpeningAction {
     let mail_id = opening.mail_id();
-    let active_opened_record = opened_record_name(delegatee_public_key, mail_id);
+    let active_opened_record = opened_record_name(active_kem_digest, mail_id);
     let retained_opened_record = opened_by
-        .filter(|&pk| pk != delegatee_public_key)
-        .map(|pk| opened_record_name(pk, mail_id));
+        .filter(|&digest| digest != active_kem_digest)
+        .map(|digest| opened_record_name(digest, mail_id));
     let already_handled_by_retained_key = match &retained_opened_record {
         Some(record_name) => records.contains_key(record_name),
         None if opened_by.is_none() => decryption_keys.iter().skip(1).any(|key| {
-            records.contains_key(&opened_record_name(key.delegatee_public_key(), mail_id))
+            records.contains_key(&opened_record_name(
+                key.delegation_ref().delegatee_kem_digest(),
+                mail_id,
+            ))
         }),
         None => false,
     };
@@ -470,10 +472,10 @@ where
             return Ok(PollReport::default());
         };
         let delegatee_key = self.processor.delegatee_key();
-        let delegatee_public_key = delegatee_key.delegatee_public_key();
+        let active_kem_digest = delegatee_key.delegation_ref().delegatee_kem_digest();
         let decryption_keys = self.processor.decryption_keys_at(now_ms);
         let fresh = |mail_id: &MailDigest| {
-            !records.contains_key(&opened_record_name(delegatee_public_key, *mail_id))
+            !records.contains_key(&opened_record_name(active_kem_digest, *mail_id))
         };
         let openings = open_mail_with_keys(&entry.data, did, &decryption_keys, fresh);
         let mut report = PollReport::default();
@@ -481,7 +483,7 @@ where
             match classify_opening(
                 opening,
                 opened_by,
-                delegatee_public_key,
+                active_kem_digest,
                 &decryption_keys,
                 &records,
             ) {

@@ -14,6 +14,7 @@ use rings_core::ecc::SecretKey;
 use rings_core::storage::idb::IdbStorage;
 use rings_core::swarm::application::SwarmEvent;
 use rings_rpc::protos::rings_node::AcceptAnswerRequest;
+use rings_rpc::protos::rings_node::AcceptAnswerResponse;
 use rings_rpc::protos::rings_node::AnswerOfferRequest;
 use rings_rpc::protos::rings_node::AnswerOfferResponse;
 use rings_rpc::protos::rings_node::CreateOfferRequest;
@@ -275,29 +276,36 @@ pub async fn create_connection(node1: &ObservedProvider, node2: &ObservedProvide
     .await
     .unwrap();
 
-    let offer = js_value::deserialize::<CreateOfferResponse>(resp0)
+    let mut offer = js_value::deserialize::<CreateOfferResponse>(resp0)
         .unwrap()
         .offer;
 
-    let req1 = AnswerOfferRequest { offer };
-    let resp1 = JsFuture::from(node2.provider.request(
-        "answerOffer".to_string(),
-        js_value::serialize(&req1).unwrap(),
-    ))
-    .await
-    .unwrap();
+    for _ in 0..5 {
+        let req1 = AnswerOfferRequest { offer };
+        let resp1 = JsFuture::from(node2.provider.request(
+            "answerOffer".to_string(),
+            js_value::serialize(&req1).unwrap(),
+        ))
+        .await
+        .unwrap();
 
-    let answer = js_value::deserialize::<AnswerOfferResponse>(resp1)
-        .unwrap()
-        .answer;
+        let answer = js_value::deserialize::<AnswerOfferResponse>(resp1)
+            .unwrap()
+            .answer;
 
-    let req2 = AcceptAnswerRequest { answer };
-    let _resp2 = JsFuture::from(node1.provider.request(
-        "acceptAnswer".to_string(),
-        js_value::serialize(&req2).unwrap(),
-    ))
-    .await
-    .unwrap();
+        let req2 = AcceptAnswerRequest { answer };
+        let resp2 = JsFuture::from(node1.provider.request(
+            "acceptAnswer".to_string(),
+            js_value::serialize(&req2).unwrap(),
+        ))
+        .await
+        .unwrap();
+        let accepted = js_value::deserialize::<AcceptAnswerResponse>(resp2).unwrap();
+        match accepted.next_offer {
+            Some(next_offer) => offer = next_offer,
+            None => break,
+        }
+    }
 
     await_mutual_admission(
         (provider_did(&node1.provider), &node1.transitions),

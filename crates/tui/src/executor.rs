@@ -147,7 +147,21 @@ pub async fn execute_node_command(client: &dyn NodeClient, cmd: NodeCommand) -> 
             },
         },
         NodeCommand::AcceptAnswer { answer } => match client.accept_answer(&answer).await {
-            Ok(()) => CommandOutcome::CommandSuccess {
+            Ok(Some(next_offer)) => CommandOutcome::CommandSuccess {
+                command: command_name,
+                summary: format!(
+                    "Accepted handshake step; generated continuation offer ({} chars)",
+                    next_offer.len()
+                ),
+                output: Some(format!(
+                    "=== WebRTC Continuation Offer ===\n{next_offer}\n\nNext step: pass this offer to peer's Answer Offer ([A]), then return its reply to Accept Answer ([Y])."
+                )),
+                measurement: None,
+                dht_lookup: None,
+                registered_service: None,
+                duration_ms: elapsed_ms(started),
+            },
+            Ok(None) => CommandOutcome::CommandSuccess {
                 command: command_name,
                 summary: "Accepted WebRTC answer; manual handshake completed!".to_string(),
                 output: Some("Manual WebRTC handshake completed.".to_string()),

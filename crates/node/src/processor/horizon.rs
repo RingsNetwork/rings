@@ -297,10 +297,10 @@ impl SessionKeyRing {
     }
 
     /// Return the active [`DelegateeKey`] followed by any retained previous keys that have not yet
-    /// expired at `now_ms` (`t < e`).
+    /// expired at `now_ms` (`t < e`) and carry a distinct [`Secp256k1MlKem768PublicKey`].
     pub(crate) fn decryption_keys_at(&self, now_ms: u128) -> Vec<DelegateeKey> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let current_pubkey = state.current_delegatee.delegatee_public_key();
+        let current_kem_pk = state.current_delegatee.kem_public_key_ref();
         std::iter::once(state.current_delegatee.clone())
             .chain(
                 state
@@ -308,8 +308,8 @@ impl SessionKeyRing {
                     .iter()
                     .rev()
                     .filter(|key| {
-                        !key.delegation().is_expired_at(now_ms)
-                            && key.delegatee_public_key() != current_pubkey
+                        !key.delegation_ref().is_expired_at(now_ms)
+                            && key.kem_public_key_ref() != current_kem_pk
                     })
                     .cloned(),
             )
@@ -411,17 +411,17 @@ impl SessionKeyRing {
                     });
                 }
 
-                let next_pubkey = next.delegatee_public_key();
+                let next_kem_pk = next.kem_public_key_ref().clone();
                 let previous_delegatee =
                     std::mem::replace(&mut state.current_delegatee, next.clone());
-                let prev_pubkey = previous_delegatee.delegatee_public_key();
+                let prev_kem_pk = previous_delegatee.kem_public_key_ref();
                 state.retained_delegatees.retain(|key| {
-                    !key.delegation().is_expired_at(now_ms)
-                        && key.delegatee_public_key() != next_pubkey
-                        && key.delegatee_public_key() != prev_pubkey
+                    !key.delegation_ref().is_expired_at(now_ms)
+                        && key.kem_public_key_ref() != &next_kem_pk
+                        && key.kem_public_key_ref() != prev_kem_pk
                 });
-                if !previous_delegatee.delegation().is_expired_at(now_ms)
-                    && prev_pubkey != next_pubkey
+                if !previous_delegatee.delegation_ref().is_expired_at(now_ms)
+                    && prev_kem_pk != &next_kem_pk
                 {
                     state.retained_delegatees.push(previous_delegatee);
                 }

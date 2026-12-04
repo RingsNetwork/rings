@@ -136,8 +136,9 @@ pub trait NodeClient: Send + Sync {
     /// Answer a peer's manual WebRTC offer.
     async fn answer_offer(&self, offer: &str) -> Result<String>;
 
-    /// Accept a peer's manual WebRTC answer.
-    async fn accept_answer(&self, answer: &str) -> Result<()>;
+    /// Accept a peer's manual WebRTC answer step, returning `Some(next_offer)` if another
+    /// continuation round is required or `None` once complete.
+    async fn accept_answer(&self, answer: &str) -> Result<Option<String>>;
 
     /// Send a namespaced backend message (`data` is UTF-8 text that will be base64-encoded).
     async fn send_backend_message(
@@ -612,13 +613,14 @@ impl NodeClient for HttpNodeClient {
         Ok(resp.answer)
     }
 
-    async fn accept_answer(&self, answer: &str) -> Result<()> {
-        self.rpc
+    async fn accept_answer(&self, answer: &str) -> Result<Option<String>> {
+        let resp = self
+            .rpc
             .accept_answer(&AcceptAnswerRequest {
                 answer: answer.trim().to_string(),
             })
             .await?;
-        Ok(())
+        Ok(resp.next_offer)
     }
 
     async fn send_backend_message(
@@ -1265,8 +1267,8 @@ impl NodeClient for DemoNodeClient {
         Ok(format!("5KDemoAnswerBase58ReplyTo{}", offer.len()))
     }
 
-    async fn accept_answer(&self, _answer: &str) -> Result<()> {
-        Ok(())
+    async fn accept_answer(&self, _answer: &str) -> Result<Option<String>> {
+        Ok(None)
     }
 
     async fn send_backend_message(

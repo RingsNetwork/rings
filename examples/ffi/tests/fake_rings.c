@@ -7,6 +7,7 @@
 struct ProviderHandle {
   size_t (*signer)(const char *, char *, size_t);
   char *account;
+  int connected;
 };
 
 static char *copy_string(const char *value) {
@@ -30,7 +31,6 @@ void rings_node_listen(const struct ProviderHandle *provider) { (void)provider; 
 char *rings_node_request(const struct ProviderHandle *provider,
                          const char *method,
                          const char *params) {
-  (void)params;
   if (provider == NULL || method == NULL) {
     return NULL;
   }
@@ -43,17 +43,33 @@ char *rings_node_request(const struct ProviderHandle *provider,
                       provider->account);
   } else if (strcmp(method, "createOffer") == 0) {
     length = snprintf(response, sizeof(response),
-                      "{\"offer\":\"fixture-offer\"}");
+                      "{\"offer\":\"fixture-offer-step0\"}");
   } else if (strcmp(method, "answerOffer") == 0) {
-    length = snprintf(response, sizeof(response),
-                      "{\"answer\":\"fixture-answer\"}");
+    if (params != NULL && strstr(params, "fixture-offer-step0") != NULL) {
+      length = snprintf(response, sizeof(response),
+                        "{\"answer\":\"fixture-answer-step1\"}");
+    } else {
+      ((struct ProviderHandle *)provider)->connected = 1;
+      length = snprintf(response, sizeof(response),
+                        "{\"answer\":\"fixture-answer-final\"}");
+    }
   } else if (strcmp(method, "acceptAnswer") == 0) {
-    length = snprintf(response, sizeof(response), "{\"accepted\":true}");
+    if (params != NULL && strstr(params, "fixture-answer-step1") != NULL) {
+      length = snprintf(response, sizeof(response),
+                        "{\"next_offer\":\"fixture-offer-step2\"}");
+    } else {
+      ((struct ProviderHandle *)provider)->connected = 1;
+      length = snprintf(response, sizeof(response), "{}");
+    }
   } else if (strcmp(method, "listPeers") == 0) {
-    length = snprintf(
-        response, sizeof(response),
-        "{\"peers\":[{\"did\":\"%s\",\"state\":\"Connected\"}]}",
-        fixture_peer_did(provider));
+    if (provider->connected) {
+      length = snprintf(
+          response, sizeof(response),
+          "{\"peers\":[{\"did\":\"%s\",\"state\":\"Connected\"}]}",
+          fixture_peer_did(provider));
+    } else {
+      length = snprintf(response, sizeof(response), "{\"peers\":[]}");
+    }
   } else if (strcmp(method, "sendE2eHandshake") == 0) {
     length = snprintf(response, sizeof(response),
                       "{\"tx_id\":\"fixture-transaction\"}");
@@ -124,6 +140,7 @@ struct ProviderHandle *rings_node_new_provider_with_callback(
   }
   provider->signer = signer;
   provider->account = copy_string(account);
+  provider->connected = 0;
   if (provider->account == NULL) {
     free(provider);
     return NULL;
@@ -153,6 +170,7 @@ struct ProviderHandle *rings_node_new_provider_with_serialized_config(
   }
   provider->signer = NULL;
   provider->account = copy_string("serialized-config");
+  provider->connected = 0;
   if (provider->account == NULL) {
     free(provider);
     return NULL;
