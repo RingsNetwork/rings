@@ -122,6 +122,7 @@ fn step_frame(
         .decode(Wire {
             from,
             origin_delegatee: from,
+            origin_kem_digest: [0u8; 32],
             me: this_node(),
             payload: payload.as_ref(),
         })
@@ -146,6 +147,7 @@ fn step_command(
         .decode(Wire {
             from: this_node(),
             origin_delegatee: this_node(),
+            origin_kem_digest: [0u8; 32],
             me: this_node(),
             payload: payload.as_ref(),
         })
@@ -508,6 +510,7 @@ fn test_malformed_payload_is_rejected_at_the_boundary() {
     let result = relay.decode(Wire {
         from: peer_a(),
         origin_delegatee: peer_a(),
+        origin_kem_digest: [0u8; 32],
         me: this_node(),
         payload: &bad,
     });

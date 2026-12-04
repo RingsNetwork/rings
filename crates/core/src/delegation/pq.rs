@@ -37,7 +37,7 @@ use super::model::check_delegation_window_at;
 use super::model::delegation_expired_at;
 use super::model::delegation_expires_at_ms;
 use super::model::delegation_not_yet_valid_at;
-use super::model::pack_delegation;
+use super::model::pack_delegation_v1;
 use super::model::DelegatorAuthorization;
 use super::Account;
 use super::DelegationDigest;
@@ -233,7 +233,8 @@ impl HybridDelegation {
 
     /// Pack the domain-separated ASCII delegation transcript signed by `self.delegator`.
     pub fn pack(&self) -> Vec<u8> {
-        pack_delegation(&self.delegator, self.delegatee_did, self.ts_ms, self.ttl_ms).into_bytes()
+        pack_delegation_v1(&self.delegator, self.delegatee_did, self.ts_ms, self.ttl_ms)
+            .into_bytes()
     }
 
     /// Return the 20-byte [`Did`] derived from the hybrid delegatee public keys.
@@ -858,7 +859,7 @@ impl HybridDelegationBuilder {
     pub fn try_unsigned_proof(&self) -> Result<String> {
         let delegator = self.delegator.resolve()?;
         let delegatee_did = self.compute_delegatee_did()?;
-        Ok(pack_delegation(
+        Ok(pack_delegation_v1(
             &delegator,
             delegatee_did,
             self.ts_ms,

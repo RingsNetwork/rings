@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use rings_core::dht::Did;
-use rings_core::ecc::PublicKey;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::message::AppMessage;
 use rings_core::message::ProtocolId;
 use rings_core::swarm::application::ApplicationData;
@@ -162,24 +162,24 @@ impl Processor {
         self.try_send_direct_app(destination, proto, payload)
     }
 
-    /// Send an E2E handshake request advertising this node's active session public key to
+    /// Send an E2E handshake request advertising this node's active hybrid KEM session key to
     /// `destination`, pinning the same session key for both the request body and transaction proof.
     pub async fn send_e2e_handshake(&self, destination: Did) -> Result<uuid::Uuid> {
         let delegatee = self.delegatee_key();
-        let public_key = delegatee.delegatee_public_key();
+        let public_key = delegatee.kem_public_key()?;
         let payload = E2ePacket::HandshakeRequest(E2eHandshakeRequest::new(public_key)).encode()?;
         self.send_app_with_delegatee(destination, ProtocolId::E2E, payload, &delegatee)
             .await
     }
 
-    /// Send an ECIES-encrypted E2E message to `destination` under `recipient_public_key` (the
-    /// peer's negotiated session public key).
+    /// Send a post-quantum hybrid KEM-encrypted E2E message to `destination` under
+    /// `recipient_public_key` (the peer's negotiated session encapsulation key).
     ///
     /// Returns the stream id shared by all emitted E2E stream frames.
     pub async fn send_e2e_message(
         &self,
         destination: Did,
-        recipient_public_key: PublicKey<33>,
+        recipient_public_key: Secp256k1MlKem768PublicKey,
         msg: &[u8],
     ) -> Result<uuid::Uuid> {
         self.send_e2e_message_with_frame_len(
@@ -191,19 +191,19 @@ impl Processor {
         .await
     }
 
-    /// Send an ECIES-encrypted E2E stream with an explicit plaintext frame size, pinning one
-    /// snapped `DelegateeKey` across every emitted frame so concurrent session renewal never
-    /// desynchronizes `frame.sender_public_key` from `origin_delegatee`.
+    /// Send a post-quantum hybrid KEM-encrypted E2E stream with an explicit plaintext frame size,
+    /// pinning one snapped `DelegateeKey` across every emitted frame so concurrent session renewal
+    /// never desynchronizes `frame.sender_public_key` from `origin_delegatee`.
     ///
     /// Returns the stream id shared by all emitted E2E stream frames.
     pub async fn send_e2e_message_with_frame_len(
         &self,
         destination: Did,
-        recipient_public_key: PublicKey<33>,
+        recipient_public_key: Secp256k1MlKem768PublicKey,
         msg: &[u8],
         max_plaintext_frame_len: usize,
     ) -> Result<uuid::Uuid> {
-        e2e::ensure_valid_public_key(recipient_public_key)?;
+        e2e::ensure_valid_public_key(recipient_public_key.secp256k1())?;
         let delegatee = self.delegatee_key();
         let sender_public_key = delegatee.delegatee_public_key();
         let stream_id = self.rng().next_uuid();
@@ -226,26 +226,34 @@ impl Processor {
         Ok(stream_id)
     }
 
-    /// Verify an E2E handshake request against the sender's verified `origin_delegatee` DID and
-    /// return the requester's session public key.
+    /// Verify an E2E handshake request against the sender's verified [`Delegation`](rings_core::delegation::Delegation)
+    /// (`origin_delegatee` DID and `32`-byte KEM commitment digest) and return the requester's
+    /// hybrid KEM session public key.
     pub fn verify_e2e_handshake_request(
         &self,
-        requester_delegatee: Did,
+        requester_delegation: &rings_core::delegation::Delegation,
         request: &E2eHandshakeRequest,
-    ) -> Result<PublicKey<33>> {
-        request.verify_requester(requester_delegatee)?;
-        Ok(request.requester_public_key)
+    ) -> Result<Secp256k1MlKem768PublicKey> {
+        request.verify_requester_with_kem_digest(
+            requester_delegation.delegatee_did(),
+            requester_delegation.delegatee_kem_digest(),
+        )?;
+        Ok(request.requester_public_key.clone())
     }
 
-    /// Verify an E2E handshake response against the responder's verified `origin_delegatee` DID
-    /// and return the responder's session public key.
+    /// Verify an E2E handshake response against the responder's verified [`Delegation`](rings_core::delegation::Delegation)
+    /// (`origin_delegatee` DID and `32`-byte KEM commitment digest) and return the responder's
+    /// hybrid KEM session public key.
     pub fn verify_e2e_handshake_response(
         &self,
-        responder_delegatee: Did,
+        responder_delegation: &rings_core::delegation::Delegation,
         response: &E2eHandshakeResponse,
-    ) -> Result<PublicKey<33>> {
-        response.verify_responder(responder_delegatee)?;
-        Ok(response.responder_public_key)
+    ) -> Result<Secp256k1MlKem768PublicKey> {
+        response.verify_responder_with_kem_digest(
+            responder_delegation.delegatee_did(),
+            responder_delegation.delegatee_kem_digest(),
+        )?;
+        Ok(response.responder_public_key.clone())
     }
 
     /// Create an E2E stream decryptor backed by this node's active and retained unexpired session

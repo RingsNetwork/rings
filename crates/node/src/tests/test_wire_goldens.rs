@@ -131,7 +131,7 @@ use crate::online::ONLINE_NODES_TOPIC;
 /// Both parts are one literal so a diff shows the version and the hash moving together.
 const PINNED: (u16, &str) = (
     8,
-    "a3471664a4ffbcf7933cd4858bd86b70957c095fffa0a45c1cd8a2fbca3800a8",
+    "e234df62e0478a8c414ac0fc29c25909fbe049cb38dc756063d8e71c02e0aa17",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -164,18 +164,30 @@ impl GoldenActor {
         let delegator = Account::Secp256k1(did);
         let ttl_ms = DEFAULT_DELEGATION_TTL_MS;
         let ts_ms = GOLDEN_EPOCH_MS;
-        let proof =
-            format!("rings-delegation-v1\nsecp256k1\n{did}\n{delegatee_did}\n{ts_ms}\n{ttl_ms}");
+        let kem_seed = [delegatee_seed; 64];
+        let kem_digest = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(
+            delegatee_secret_key.clone(),
+            &kem_seed,
+        )
+        .unwrap()
+        .commitment_digest();
+        let kem_digest_hex: String = kem_digest.iter().map(|b| format!("{b:02x}")).collect();
+        let kem_seed_hex: String = kem_seed.iter().map(|b| format!("{b:02x}")).collect();
+        let proof = format!(
+            "rings-delegation-v2\nsecp256k1\n{did}\n{delegatee_did}\n0x{kem_digest_hex}\n{ts_ms}\n{ttl_ms}"
+        );
         let delegator_signature = account_key.sign(&proof).unwrap().to_vec();
         let delegatee_key: DelegateeKey = serde_json::from_value(serde_json::json!({
             "delegation": {
                 "delegatee_did": delegatee_did,
+                "delegatee_kem_digest": kem_digest.to_vec(),
                 "delegator": delegator,
                 "ttl_ms": ttl_ms,
                 "ts_ms": ts_ms,
                 "delegator_signature": delegator_signature,
             },
             "delegatee_secret_key": delegatee_secret_key,
+            "delegatee_kem_seed": kem_seed_hex,
         }))
         .unwrap();
         delegatee_key
@@ -445,6 +457,21 @@ fn format_goldens() -> (String, Vec<u8>) {
     tracer
         .trace_value(&mut samples, &sample_ciphertext)
         .unwrap();
+    let sample_kem_pk = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(
+        fixture_secret(ALICE_DELEGATEE_SEED),
+        &[0x41; 64],
+    )
+    .unwrap()
+    .public_key()
+    .unwrap();
+    let (sample_kem_ct, _) = sample_kem_pk
+        .encapsulate_with_rng(b"sample-e2e-kem", &mut aead_rng)
+        .unwrap();
+    tracer.trace_value(&mut samples, &sample_kem_pk).unwrap();
+    tracer.trace_value(&mut samples, &sample_kem_ct).unwrap();
+    tracer
+        .trace_value(&mut samples, &std::num::NonZeroU64::MIN)
+        .unwrap();
 
     // Node wire roots and nested enums.
     tracer.trace_type::<MailElement>(&samples).unwrap();
@@ -464,6 +491,9 @@ fn format_goldens() -> (String, Vec<u8>) {
 
     // Nested enums without custom deserializers: `trace_type` visits every variant.
     tracer.trace_type::<OnlineNodeType>(&samples).unwrap();
+    tracer
+        .trace_type::<crate::extension::protocols::e2e::E2eFramePosition>(&samples)
+        .unwrap();
     tracer.trace_type::<ProxyProtocol>(&samples).unwrap();
     tracer.trace_type::<Initiator>(&samples).unwrap();
     tracer.trace_type::<std::net::IpAddr>(&samples).unwrap();
@@ -765,13 +795,27 @@ fn extension_goldens() -> Vec<(String, Vec<u8>)> {
         0,
     ));
 
+    let alice_kem_pk = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(
+        alice_secret.clone(),
+        &[0x41; 64],
+    )
+    .unwrap()
+    .public_key()
+    .unwrap();
+    let bob_kem_pk = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(
+        bob_secret.clone(),
+        &[0x42; 64],
+    )
+    .unwrap()
+    .public_key()
+    .unwrap();
     let mut e2e_rng = ChaCha20Rng::from_seed([0x62; 32]);
     let stream_id = uuid::Uuid::from_bytes([0x73; 16]);
     let stream_frame = e2e::encrypt_stream_with_rng(
         b"golden-e2e-payload",
         stream_id,
         alice_secret.pubkey(),
-        bob_secret.pubkey(),
+        bob_kem_pk.clone(),
         32,
         &mut e2e_rng,
     )
@@ -782,11 +826,11 @@ fn extension_goldens() -> Vec<(String, Vec<u8>)> {
     let e2e_packets = vec![
         (
             "HandshakeRequest",
-            E2ePacket::HandshakeRequest(E2eHandshakeRequest::new(alice_secret.pubkey())),
+            E2ePacket::HandshakeRequest(E2eHandshakeRequest::new(alice_kem_pk)),
         ),
         (
             "HandshakeResponse",
-            E2ePacket::HandshakeResponse(E2eHandshakeResponse::new(bob_secret.pubkey())),
+            E2ePacket::HandshakeResponse(E2eHandshakeResponse::new(bob_kem_pk)),
         ),
         ("StreamFrame", E2ePacket::StreamFrame(stream_frame)),
     ];

@@ -13,7 +13,10 @@ use crate::dht::Did;
 use crate::error::Result;
 use crate::message::LinkControl;
 use crate::message::MessagePayload;
+#[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+use crate::message::PacketSlots;
 use crate::message::WirePayload;
+use crate::swarm::link_crypto::LinkSessionKeys;
 use crate::swarm::session_link::DelegationLessee;
 
 /// The one handle on a peer's [`DelegationLessee`]: every access is one pure step under the
@@ -44,8 +47,31 @@ impl SharedDelegationLessee {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The bytes of `payload` on the link of `generation` at `now_ms`: its delegation slots are
-    /// decided by the table, sessions leased with more than `Δ` left by digest and every other
+    /// Encode `payload` on `generation` at `now_ms`, projecting any forwarding hop onto a
+    /// `16`-byte `LinkMac` when `link_keys` is `Some((network_id, keys))`.
+    pub(super) fn encode_on_link(
+        &self,
+        generation: u64,
+        payload: &MessagePayload,
+        now_ms: u128,
+        link_keys: Option<(u32, &LinkSessionKeys)>,
+    ) -> Result<Bytes> {
+        let Some((network_id, keys)) = link_keys else {
+            return self.encode(generation, payload, now_ms);
+        };
+        let origin_session = self
+            .lock()
+            .encode_origin_only(generation, payload, now_ms)?;
+        #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+        super::test_trace::record_encoded_frame(
+            (payload.last_hop_signer(), payload.relay.next_hop),
+            &PacketSlots::OriginOnly(origin_session.clone()),
+        );
+        WirePayload::view_with_link_mac(payload, origin_session, network_id, keys).to_wire()
+    }
+
+    /// The bytes of `payload` on an unkeyed link of `generation` at `now_ms`: its delegation slots
+    /// are decided by the table, sessions leased with more than `Δ` left by digest and every other
     /// session inline.
     pub(super) fn encode(
         &self,

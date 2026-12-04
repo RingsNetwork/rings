@@ -483,9 +483,10 @@ pub(super) fn e2e_stream_complete<'a>(
     let (sequences, finals): (BTreeSet<u64>, Vec<u64>) = frames.into_iter().fold(
         (BTreeSet::new(), Vec::new()),
         |(mut sequences, mut finals), frame| {
-            sequences.insert(frame.sequence);
+            let seq = frame.sequence();
+            sequences.insert(seq);
             if frame.is_final {
-                finals.push(frame.sequence);
+                finals.push(seq);
             }
             (sequences, finals)
         },

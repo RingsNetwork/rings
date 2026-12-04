@@ -266,10 +266,12 @@ impl InboundProcessor {
         msg: &[u8],
         max_uncompressed_wire_bytes: usize,
     ) -> crate::error::Result<(MessagePayload, usize)> {
-        let (payload, uncompressed_bytes) =
-            match MessagePayload::from_wire_with_max_uncompressed_len(
+        let bound_attempt = peer.and_then(|did| self.pending_attempt().filter(|a| a.is_with(did)));
+        let (mut payload, uncompressed_bytes) =
+            match MessagePayload::from_wire_on_link_with_max_uncompressed_len(
                 msg,
                 max_uncompressed_wire_bytes,
+                bound_attempt.map(PendingConnectionAttempt::peer),
             ) {
                 Ok(decoded) => decoded,
                 Err(e) => {
@@ -277,15 +279,17 @@ impl InboundProcessor {
                     return Err(e);
                 }
             };
-        if let Some(bound_peer) =
-            peer.filter(|&did| self.pending_attempt().is_some_and(|a| a.is_with(did)))
-        {
+        if let Some(attempt) = bound_attempt {
+            let bound_peer = attempt.peer();
             if payload.last_hop_signer() != bound_peer {
                 self.record_receive_failure(peer, authentication).await;
                 return Err(crate::error::Error::InvalidMessage(format!(
                     "inbound link hop signer {} does not match bound peer {bound_peer}",
                     payload.last_hop_signer()
                 )));
+            }
+            if let Some(keys) = self.logical.transport.link_keys.session(attempt) {
+                payload.authenticate_link_mac(self.logical.transport.network_id, &keys);
             }
         }
         let network_id = self.logical.transport.network_id;

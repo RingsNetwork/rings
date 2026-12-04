@@ -86,7 +86,7 @@ use crate::simulation::SimulationRuntimeGuard;
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
     8,
-    "e1ab6abf98ecf5aca229623f9c98addb69d860f873261d8f06596037ea3d3596",
+    "19001959b5a712f14b5952e1ec86aa32be68e6f00a008dcd9d36eeed8dc0b808",
 );
 
 /// The overlay every golden is signed in.
@@ -156,6 +156,7 @@ fn connect_offer() -> Message {
         bytes::Bytes::from_static(b"v=0"),
         DhtProtocolMode::new(1, 1, 1),
         crate::dht::RelayCustody::Holds,
+        ConnectNode::test_kem_offer(),
     ))
 }
 
@@ -318,6 +319,18 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
     tracer
         .trace_value(&mut samples, &ContinuationStep::new(1, false, [0; 16])?)
         .map_err(reflect)?;
+    tracer
+        .trace_value(&mut samples, &ConnectNode::test_kem_offer())
+        .map_err(reflect)?;
+    tracer
+        .trace_value(&mut samples, &ConnectNode::test_kem_answer())
+        .map_err(reflect)?;
+    let Message::Connect(sample_connect) = connect_offer() else {
+        return Err(Error::InvalidMessage("expected connect_offer".to_owned()));
+    };
+    tracer
+        .trace_value(&mut samples, &sample_connect)
+        .map_err(reflect)?;
     // An account's keys differ in width, so no one invented string reads as all of them: the
     // delegation that holds the account is replayed from a sample, and the account is traced
     // from one value per variant, checked against the variants serde declares.
@@ -354,8 +367,10 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
         crate::message::ProtocolId,
         super::DelegationRef<'_>,
         super::PacketRoute<'_>,
+        super::wire::WireForwarder<'_>,
         crate::dht::entry::EntryKind,
         crate::dht::entry::EntryOperation,
+        crate::message::ConnectLinkKem,
         crate::message::ConnectStep,
         crate::message::EntryMutate,
         crate::message::EntryMutateReport,

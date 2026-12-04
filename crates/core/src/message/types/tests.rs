@@ -82,6 +82,7 @@ sample_message_body!(ConnectNode, |_fixture| ConnectNode::initial_offer(
     Bytes::new(),
     DhtProtocolMode::new(1, 1, 1),
     crate::dht::RelayCustody::Holds,
+    ConnectNode::test_kem_offer(),
 ));
 sample_message_body!(FindSuccessorSend, |fixture| FindSuccessorSend {
     did: fixture.did,
@@ -306,6 +307,7 @@ fn test_connect_step_canonical_bijection_and_decode_tightness() -> Result<()> {
         storage_redundancy: u16,
         dht_virtual_nodes: u16,
         relay_custody: crate::dht::RelayCustody,
+        link_kem: ConnectLinkKem,
     }
 
     let cont = ConnectStep::continuation(2, true, [7u8; 16])?;
@@ -316,13 +318,15 @@ fn test_connect_step_canonical_bijection_and_decode_tightness() -> Result<()> {
         storage_redundancy: 3,
         dht_virtual_nodes: 160,
         relay_custody: crate::dht::RelayCustody::HoldsNone,
+        link_kem: ConnectLinkKem::None,
     };
-    let node = ConnectNode::new(
+    let node = ConnectNode::try_new(
         cont,
         Bytes::from_static(b"hs-payload"),
         DhtProtocolMode::new(7, 3, 160),
         crate::dht::RelayCustody::HoldsNone,
-    );
+        ConnectLinkKem::None,
+    )?;
     assert_eq!(
         rings_codec::serialize(&node).map_err(Error::CodecSerialize)?,
         rings_codec::serialize(&flattened).map_err(Error::CodecSerialize)?,

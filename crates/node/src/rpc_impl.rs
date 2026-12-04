@@ -9,7 +9,7 @@ use jsonrpc_core::types::error::Error;
 use jsonrpc_core::types::error::ErrorCode;
 use jsonrpc_core::Result;
 use rings_core::dht::Did;
-use rings_core::ecc::PublicKey;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::message::Encoded;
 use rings_core::message::Encoder;
 use rings_core::message::MessageVerificationExt;
@@ -182,7 +182,7 @@ impl_node_rpc! {
 
     (SendE2eMessageRequest => SendE2eMessageResponse) (self, req) {
         let destination = s2d(&req.destination_did)?;
-        let recipient_public_key = s2pk(&req.recipient_public_key)?;
+        let recipient_public_key = s2kem_pk(&req.recipient_public_key)?;
         let payload = base64::decode(req.data.as_str())
             .map_err(|e| Error::invalid_params(format!("data is not valid base64: {e:?}")))?;
         let frame_len = if req.max_plaintext_frame_len == 0 {
@@ -293,11 +293,10 @@ fn s2d(s: &str) -> Result<Did> {
     Did::from_str(s).map_err(|_| Error::invalid_params(format!("Invalid Did: {s}")))
 }
 
-/// Parses a base58-multibase or hex-encoded compressed secp256k1 public key, or returns `InvalidParams`.
-fn s2pk(s: &str) -> Result<PublicKey<33>> {
-    PublicKey::try_from_b58m(s)
-        .or_else(|_| PublicKey::from_hex_string(s))
-        .map_err(|_| Error::invalid_params("Invalid secp256k1 public key"))
+/// Parses a Base58Check or hex-encoded `Secp256k1MlKem768PublicKey`, or returns `InvalidParams`.
+fn s2kem_pk(s: &str) -> Result<Secp256k1MlKem768PublicKey> {
+    Secp256k1MlKem768PublicKey::from_encoded_str(s)
+        .map_err(|_| Error::invalid_params("Invalid Secp256k1MlKem768 public key"))
 }
 
 #[cfg(test)]

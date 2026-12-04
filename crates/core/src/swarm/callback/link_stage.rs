@@ -29,6 +29,7 @@
 //! logical stage in arrival order.
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rings_transport::core::callback::InboundCreditLease;
@@ -36,6 +37,7 @@ use rings_transport::core::pool::ChannelLane;
 
 use super::BoundCallback;
 use super::InboundFrameLease;
+use super::InboundGate;
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 use super::OnMessageRecursionDepthGuard;
 use super::TransportCallbackError;
@@ -44,9 +46,18 @@ use crate::message::LinkControl;
 use crate::message::LinkFrame;
 use crate::message::SlotEncoding;
 use crate::message::WirePayload;
+use crate::swarm::link_crypto::LinkSessionKeys;
 use crate::swarm::session_link::Resolution;
 use crate::swarm::session_link::ResolvedFrame;
 use crate::swarm::transport::PendingConnectionAttempt;
+
+/// Result of opening and decoding an outer link datagram at the transport boundary.
+enum OpenedLinkFrame {
+    /// Decoded inner [`LinkFrame`] with its uncompressed byte count.
+    Decoded(LinkFrame, usize),
+    /// Frame arrived on a superseded or refused generation after its link keys were scrubbed.
+    SupersededOrRefused,
+}
 
 impl BoundCallback {
     /// Take one frame from the transport through the link stage.
@@ -67,65 +78,19 @@ impl BoundCallback {
     ) -> std::result::Result<(), TransportCallbackError> {
         #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
         let _depth_guard = OnMessageRecursionDepthGuard::enter();
-        // Test builds: the frame arrived; it stays in flight until it is dropped here or its
-        // lease is released at the inbound actor's handoff.
         #[cfg(test)]
         let in_flight = self.processor.logical.transport.frames_for_test().arrive();
 
         let peer = Did::from_str(cid).ok();
-        let (frame, uncompressed_bytes) =
-            match LinkFrame::from_wire_with_uncompressed_len(msg.as_ref()) {
-                Ok(decoded) => decoded,
-                Err(error) => {
-                    self.processor.record_receive_failure_now(peer).await;
-                    return Err(error.into());
-                }
-            };
-        let frame = match frame {
-            LinkFrame::Control(control) => match control {
-                LinkControl::Known { .. } | LinkControl::Unknown(_) => {
-                    self.handle_link_control(peer, control);
-                    return Ok(());
-                }
-                LinkControl::Ping(nonce) => {
-                    let lease = InboundFrameLease {
-                        bytes: msg,
-                        uncompressed_bytes,
-                        transport_credit,
-                        carrier,
-                        #[cfg(test)]
-                        in_flight,
-                    };
-                    return self
-                        .gate_liveness_control(peer, super::LivenessControl::Ping(nonce), lease)
-                        .await;
-                }
-                LinkControl::Pong(nonce) => {
-                    let lease = InboundFrameLease {
-                        bytes: msg,
-                        uncompressed_bytes,
-                        transport_credit,
-                        carrier,
-                        #[cfg(test)]
-                        in_flight,
-                    };
-                    return self
-                        .gate_liveness_control(peer, super::LivenessControl::Pong(nonce), lease)
-                        .await;
-                }
-            },
-            LinkFrame::Fragment(chunk) => {
-                let lease = InboundFrameLease {
-                    bytes: msg,
-                    uncompressed_bytes,
-                    transport_credit,
-                    carrier,
-                    #[cfg(test)]
-                    in_flight,
-                };
-                return self.gate_fragment(peer, chunk, lease).await;
-            }
-            LinkFrame::Payload(frame) => frame,
+        let bound_link = self.bound_attempt(peer);
+        let link_keys = bound_link
+            .and_then(|attempt| self.processor.logical.transport.link_keys.session(attempt));
+        let (decoded, uncompressed_bytes) = match self
+            .open_and_decode_link_frame(peer, bound_link, link_keys.as_deref(), &msg, carrier)
+            .await?
+        {
+            OpenedLinkFrame::Decoded(decoded, len) => (decoded, len),
+            OpenedLinkFrame::SupersededOrRefused => return Ok(()),
         };
         let lease = InboundFrameLease {
             bytes: msg,
@@ -135,19 +100,106 @@ impl BoundCallback {
             #[cfg(test)]
             in_flight,
         };
-        let Some(link) = self.bound_attempt(peer) else {
+        let frame = match decoded {
+            LinkFrame::Control(control) => {
+                return self.dispatch_link_control(peer, control, lease).await;
+            }
+            LinkFrame::Fragment(chunk) => return self.gate_fragment(peer, chunk, lease).await,
+            LinkFrame::Payload(frame) => frame,
+        };
+        let Some(link) = bound_link else {
             return self.submit_off_link(peer, frame, lease).await;
         };
-        let resolution = self.processor.session_link().resolve(frame);
+        self.resolve_and_admit_on_link(link, link_keys, frame, lease)
+            .await
+    }
+
+    /// Decrypt (when `link_keys` is present) and decode `msg`, dropping superseded or refused
+    /// bound generations silently if `link_keys` has already been scrubbed on teardown.
+    async fn open_and_decode_link_frame(
+        &self,
+        peer: Option<Did>,
+        bound_link: Option<PendingConnectionAttempt>,
+        link_keys: Option<&LinkSessionKeys>,
+        msg: &Bytes,
+        carrier: Option<ChannelLane>,
+    ) -> std::result::Result<OpenedLinkFrame, TransportCallbackError> {
+        let opened_msg = match link_keys {
+            Some(keys) => match keys.open_frame(msg.as_ref(), carrier) {
+                Ok(plain) => plain,
+                Err(error) => {
+                    self.processor.record_receive_failure_now(peer).await;
+                    return Err(error.into());
+                }
+            },
+            None => {
+                if bound_link.is_some()
+                    && matches!(
+                        self.processor.pending_connection_gate(peer).await?,
+                        InboundGate::Superseded | InboundGate::Refused
+                    )
+                {
+                    return Ok(OpenedLinkFrame::SupersededOrRefused);
+                }
+                msg.clone()
+            }
+        };
+        match LinkFrame::from_wire_with_uncompressed_len(opened_msg.as_ref()) {
+            Ok((decoded, len)) => Ok(OpenedLinkFrame::Decoded(decoded, len)),
+            Err(error) => {
+                self.processor.record_receive_failure_now(peer).await;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Dispatch a decoded [`LinkControl`] frame to session-lease state or liveness gating.
+    async fn dispatch_link_control(
+        &self,
+        peer: Option<Did>,
+        control: LinkControl,
+        lease: InboundFrameLease,
+    ) -> std::result::Result<(), TransportCallbackError> {
+        match control {
+            LinkControl::Known { .. } | LinkControl::Unknown(_) => {
+                drop(lease);
+                self.handle_link_control(peer, control);
+                Ok(())
+            }
+            LinkControl::Ping(nonce) => {
+                self.gate_liveness_control(peer, super::LivenessControl::Ping(nonce), lease)
+                    .await
+            }
+            LinkControl::Pong(nonce) => {
+                self.gate_liveness_control(peer, super::LivenessControl::Pong(nonce), lease)
+                    .await
+            }
+        }
+    }
+
+    /// Resolve delegation references on `link` and admit or disclaim the frame.
+    async fn resolve_and_admit_on_link(
+        &self,
+        link: PendingConnectionAttempt,
+        link_keys: Option<Arc<LinkSessionKeys>>,
+        frame: Box<WirePayload<'static>>,
+        lease: InboundFrameLease,
+    ) -> std::result::Result<(), TransportCallbackError> {
+        let resolution = self
+            .processor
+            .session_link()
+            .resolve_on_link(frame, link.peer());
         match resolution {
-            Resolution::Resolved(resolved) => self.admit_on_link(link, *resolved, lease).await,
+            Resolution::Resolved(resolved) => {
+                self.admit_on_link(link, link_keys.as_deref(), *resolved, lease)
+                    .await
+            }
             Resolution::Missed(missing) => {
                 tracing::debug!(
                     peer = %link.peer(),
                     missing = ?missing,
                     "dropping message; it references sessions this link does not hold"
                 );
-                // Dropping the lease is the effect: it releases the frame's transport credit.
                 drop(lease);
                 self.emit_link_controls(link, missing.into_iter().map(LinkControl::Unknown))
                     .await;
@@ -165,12 +217,16 @@ impl BoundCallback {
     async fn admit_on_link(
         &self,
         link: PendingConnectionAttempt,
+        link_keys: Option<&LinkSessionKeys>,
         resolved: ResolvedFrame,
         lease: InboundFrameLease,
     ) -> std::result::Result<(), TransportCallbackError> {
         let link_peer = link.peer();
         let peer = Some(link_peer);
-        let ResolvedFrame { payload, encoding } = resolved;
+        let ResolvedFrame {
+            mut payload,
+            encoding,
+        } = resolved;
         if payload.last_hop_signer() != link_peer {
             self.processor.record_receive_failure_now(peer).await;
             return Err(crate::error::Error::InvalidMessage(format!(
@@ -178,6 +234,9 @@ impl BoundCallback {
                 payload.last_hop_signer()
             ))
             .into());
+        }
+        if let Some(keys) = link_keys {
+            payload.authenticate_link_mac(self.processor.logical.transport.network_id, keys);
         }
         // A slot that resolved from this link's lessor table carries an established delegator
         // authorization (`SlotEncoding::delegator_authorization`).

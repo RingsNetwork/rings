@@ -231,6 +231,14 @@ pub struct MessageVerification {
     pub sig: Vec<u8>,
 }
 
+/// Canonical liveness window check shared by [`MessageVerification`] and link-MAC hop proofs:
+/// `ttl_ms <= MAX_TTL_MS`, `ts_ms - TS_OFFSET_TOLERANCE_MS <= now_ms`, and `now_ms <= ts_ms + ttl_ms`.
+pub(crate) const fn is_proof_stamp_live_at(ttl_ms: u64, ts_ms: u64, now_ms: u128) -> bool {
+    ttl_ms <= MAX_TTL_MS
+        && (ts_ms as u128).saturating_sub(TS_OFFSET_TOLERANCE_MS) <= now_ms
+        && now_ms <= (ts_ms as u128).saturating_add(ttl_ms as u128)
+}
+
 impl MessageVerification {
     /// Verify the signature over `data` under the receiver's `domain`, with the signing session
     /// judged as of now.
@@ -307,9 +315,7 @@ impl MessageVerification {
     /// Post: `true` implies `ttl_ms <= MAX_TTL_MS`, the timestamp is not beyond the accepted future
     /// skew, and `now_ms` has not passed `ts_ms + ttl_ms`.
     pub fn is_live_at(&self, now_ms: u128) -> bool {
-        self.ttl_ms <= MAX_TTL_MS
-            && u128::from(self.ts_ms).saturating_sub(TS_OFFSET_TOLERANCE_MS) <= now_ms
-            && now_ms <= u128::from(self.ts_ms).saturating_add(u128::from(self.ttl_ms))
+        is_proof_stamp_live_at(self.ttl_ms, self.ts_ms, now_ms)
     }
 
     /// Return whether both the proof liveness window and the attached delegation's validity

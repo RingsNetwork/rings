@@ -377,17 +377,52 @@ impl DelegationLessee {
         now_ms: u128,
     ) -> Result<PacketSlots<DelegationRef<'a>>> {
         let delegations = payload.delegations();
-        if within_margin(delegations.hop().expires_at_ms(), now_ms)
-            || delegations.origin().expires_at_ms() <= now_ms
-        {
+        if !self.prepare_encode_generation(generation, payload, now_ms)? {
+            return Ok(delegations.map(DelegationRef::inline));
+        }
+        delegations.try_map(|delegation| self.encode_slot(delegation, now_ms))
+    }
+
+    /// Encode only the `origin` delegation slot of `payload` on a keyed link (where any forwarding
+    /// hop proof travels as a `16`-byte `LinkMac` with zero hop `Delegation`), still checking the
+    /// local sender's own session margin.
+    pub(crate) fn encode_origin_only<'a>(
+        &mut self,
+        generation: u64,
+        payload: &'a MessagePayload,
+        now_ms: u128,
+    ) -> Result<DelegationRef<'a>> {
+        let origin = &payload.transaction.verification.delegation;
+        if !self.prepare_encode_generation(generation, payload, now_ms)? {
+            return Ok(DelegationRef::inline(origin));
+        }
+        self.encode_slot(origin, now_ms)
+    }
+
+    /// Validate local/origin delegation expiry margins, advance or reject `generation`, and evict
+    /// expired entries from `self.sent`. Returns `Ok(true)` when `generation` is active and slots
+    /// may be encoded from `self.sent`, or `Ok(false)` when a stale generation falls back inline.
+    fn prepare_encode_generation(
+        &mut self,
+        generation: u64,
+        payload: &MessagePayload,
+        now_ms: u128,
+    ) -> Result<bool> {
+        let origin = &payload.transaction.verification.delegation;
+        let hop_expires_at = match &payload.forwarder {
+            None => origin.expires_at_ms(),
+            Some(crate::message::ForwarderProof::Signature(hop)) => hop.delegation.expires_at_ms(),
+            Some(crate::message::ForwarderProof::LinkMac(_)) => u128::MAX,
+        };
+        if within_margin(hop_expires_at, now_ms) || origin.expires_at_ms() <= now_ms {
             return Err(Error::DelegationExpiresWithinMargin);
         }
         if !self.enter(generation) {
-            return Ok(delegations.map(DelegationRef::inline));
+            return Ok(false);
         }
         self.sent
             .evict(|entry| entry.delegation.is_expired_at(now_ms));
-        delegations.try_map(|delegation| self.encode_slot(delegation, now_ms))
+        Ok(true)
     }
 
     /// [`Self::encode`] for one slot of the current generation.
@@ -499,9 +534,13 @@ impl DelegationLessor {
         }
     }
 
-    /// Resolve `frame` against the table. Residence alone decides (the residence law): when
-    /// the frame arrived, or how long it waited since, does not.
-    pub(crate) fn resolve(&self, frame: Box<WirePayload<'static>>) -> Resolution {
+    /// Resolve `frame` against the table on the link from `link_peer`. Residence alone decides
+    /// (the residence law): when the frame arrived, or how long it waited since, does not.
+    pub(crate) fn resolve_on_link(
+        &self,
+        frame: Box<WirePayload<'static>>,
+        link_peer: crate::dht::Did,
+    ) -> Resolution {
         let missing: Digests = frame
             .delegation_refs()
             .into_iter_slots()
@@ -512,7 +551,7 @@ impl DelegationLessor {
             return Resolution::Missed(missing);
         }
         let encoding = frame.delegation_refs().map(DelegationRef::encoding);
-        let resolved = frame.resolve(|delegation| match delegation {
+        let resolved = frame.resolve_on_link(link_peer, |delegation| match delegation {
             DelegationRef::Inline(delegation) => Ok(delegation.into_owned()),
             DelegationRef::Digest(digest) => self
                 .leases
@@ -524,6 +563,12 @@ impl DelegationLessor {
             Ok(payload) => Resolution::Resolved(Box::new(ResolvedFrame { payload, encoding })),
             Err(digest) => Resolution::Missed(Digests::from([digest])),
         }
+    }
+
+    /// Test-convenience resolver when no `LinkMac` peer attribution is required.
+    #[cfg(test)]
+    pub(crate) fn resolve(&self, frame: Box<WirePayload<'static>>) -> Resolution {
+        self.resolve_on_link(frame, crate::dht::Did::default())
     }
 
     /// Learn from a frame that verified at `now_ms`, and name the leases to confirm to the
@@ -548,9 +593,14 @@ impl DelegationLessor {
         encoding: PacketSlots<SlotEncoding>,
         now_ms: u128,
     ) -> Result<Vec<Confirmation>> {
+        let origin_only_room = if payload.forwarder.is_some() {
+            ORIGIN_SLOT_ROOM
+        } else {
+            LESSOR_TABLE_CAPACITY
+        };
         let (first, second) = match (payload.delegations(), encoding) {
             (PacketSlots::OriginOnly(delegation), PacketSlots::OriginOnly(enc)) => {
-                (Some((delegation, enc, LESSOR_TABLE_CAPACITY)), None)
+                (Some((delegation, enc, origin_only_room)), None)
             }
             (
                 PacketSlots::Forwarded { origin, hop },

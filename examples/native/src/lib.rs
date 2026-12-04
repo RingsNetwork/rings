@@ -166,23 +166,26 @@ pub fn example_message_request(destination_did: String) -> SendBackendMessageReq
     }
 }
 
-/// Exercise the example's E2E encryption model with session keys.
+/// Exercise the example's post-quantum hybrid KEM E2E encryption model with session keys.
 ///
-/// This is the same ECIES stream model used by [`rings_node::node::Node`]:
-/// the sender encrypts with its session public key to the recipient session public key, and the
-/// recipient decrypts with its session secret key.
+/// This is the same stream-amortized hybrid KEM model used by [`rings_node::node::Node`]:
+/// the sender encrypts with its session public key to the recipient's hybrid KEM public key, and
+/// the recipient decrypts with its hybrid KEM secret key.
 pub fn e2e_example_round_trip(
     sender: &SecretKey,
-    recipient: SecretKey,
+    recipient: rings_core::ecc::kem::Secp256k1MlKem768SecretKey,
     plaintext: &[u8],
     max_plaintext_frame_len: usize,
 ) -> e2e::Result<Vec<u8>> {
     let stream_id = uuid::Uuid::new_v4();
+    let recipient_pk = recipient
+        .public_key()
+        .map_err(|err| e2e::E2eError::InvalidPublicKey(err.to_string()))?;
     let frames = e2e::encrypt_stream_frames(
         plaintext,
         stream_id,
         sender.pubkey(),
-        recipient.pubkey(),
+        recipient_pk,
         max_plaintext_frame_len,
     )?
     .collect::<e2e::Result<Vec<_>>>()?;
@@ -264,6 +267,7 @@ mod tests {
             .decode(Wire {
                 from: did,
                 origin_delegatee: did,
+                origin_kem_digest: [0u8; 32],
                 me: did,
                 payload: b"hello",
             })
@@ -291,7 +295,7 @@ mod tests {
     #[test]
     fn test_e2e_example_round_trip_decrypts_session_ecies_stream() {
         let sender = SecretKey::random();
-        let recipient = SecretKey::random();
+        let recipient = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random().expect("kem sk");
         let plaintext = b"native example encrypted e2e body";
         let decrypted = e2e_example_round_trip(&sender, recipient, plaintext, 8).expect("e2e");
 

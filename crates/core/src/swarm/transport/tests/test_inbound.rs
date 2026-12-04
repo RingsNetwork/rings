@@ -42,6 +42,7 @@ async fn test_a_link_frame_of_another_wire_version_is_refused_before_decoding() 
         bytes::Bytes::new(),
         transport.dht_protocol_mode(),
         RelayCustody::Holds,
+        ConnectNode::test_kem_offer(),
     ));
     let theirs = WIRE_VERSION + 1;
     let mut frame = local_wire(offer, &pending.session, transport.dht.did)?.to_vec();
@@ -507,6 +508,161 @@ async fn test_bound_link_rejects_stripped_forwarder_from_third_party_origin() ->
         "expected link hop signer mismatch error, got {res:?}"
     );
     assert_eq!(recorder.observed(), 0);
+    Ok(())
+}
+
+/// Post-quantum link security witness (`#928`, `#1402`): once a `1`-RTT `Secp256k1MlKem768`
+/// handshake keys a connection generation:
+/// 1. Unencrypted `FrameKind::Payload` datagrams are rejected fail-closed before payload decode
+///    and scored as `FailedToReceive`;
+/// 2. A relayed packet originated by an `SlhDsaSha2_128s` (`7,856 B`) root account and forwarded
+///    with a `16`-byte `LinkMacProof` inside `FrameKind::Encrypted` fits comfortably below
+///    `MIN_MAX_MESSAGE_SIZE` (`14,874 < 16,384`);
+/// 3. Flipping a bit in the inner `16`-byte hop MAC tag (even under a valid outer AEAD tag) fails
+///    closed, while the authentic `FrameKind::Encrypted` + `LinkMacProof` frame delivers cleanly;
+/// 4. Late `FrameKind::Encrypted` datagrams arriving on a superseded/disconnected generation after
+///    `link_keys` teardown drop silently without scoring `FailedToReceive`.
+#[tokio::test]
+async fn test_keyed_link_rejects_unencrypted_frames_and_verifies_slh_dsa_relayed_hop_mac(
+) -> Result<()> {
+    use rand::SeedableRng;
+    use rand_hc::Hc128Rng;
+    use rings_transport::core::transport::MIN_MAX_MESSAGE_SIZE;
+
+    use crate::delegation::DelegationBuilder;
+    use crate::ecc::signers::slh_dsa::SlhDsa128sSecretKey;
+    use crate::message::ConnectLinkKem;
+    use crate::swarm::link_crypto::LinkSessionKeys;
+
+    let mut rng = Hc128Rng::seed_from_u64(9_281_402);
+    let resp_measure = Arc::new(RecordingMeasure::default());
+    let resp_transport = Arc::new(transport_with_measure(resp_measure.clone())?);
+    let recorder = ApplicationRecorder::attach(&resp_transport)?;
+    let local_did = resp_transport.dht.did;
+
+    // 1. Key `pending`'s connection generation via the 1-RTT `Secp256k1MlKem768` handshake.
+    let pending = pending_peer(&resp_transport).await?;
+    let attempt = pending.attempt()?;
+    let peer_did = pending.peer;
+    let ConnectLinkKem::Offer(offer_pk) = resp_transport.counter_offer_link_kem(attempt, false)?
+    else {
+        panic!("expected cached ConnectLinkKem::Offer on pending attempt");
+    };
+    let (kem_ct, peer_keys) = LinkSessionKeys::responder_encapsulate(
+        TEST_NETWORK_ID,
+        local_did,
+        peer_did,
+        &offer_pk,
+        &mut rng,
+    )?;
+    let answer_node = ConnectNode::final_answer(
+        bytes::Bytes::new(),
+        resp_transport.dht_protocol_mode(),
+        RelayCustody::Holds,
+        kem_ct,
+    );
+    resp_transport.decapsulate_initiator_link_kem(attempt, peer_did, &answer_node)?;
+    pending.admit(&resp_transport).await?;
+
+    // 2. Unencrypted `FrameKind::Payload` on the keyed connection is rejected fail-closed.
+    let plain_unencrypted = local_wire(
+        Message::custom(b"downgrade-unencrypted")?,
+        &pending.session,
+        local_did,
+    )?;
+    let unenc_err = pending
+        .callback
+        .on_admitted_message_for_test(&peer_did.to_string(), &plain_unencrypted)
+        .await;
+    assert!(
+        matches!(
+            unenc_err.as_ref().map_err(|e| e.downcast_ref::<Error>()),
+            Err(Some(Error::InvalidMessage(msg))) if msg.contains("unencrypted frame rejected on keyed link")
+        ),
+        "expected keyed-link downgrade rejection, got {unenc_err:?}"
+    );
+    assert_eq!(failed_receive_count(&resp_measure, peer_did)?, 1);
+    assert_eq!(recorder.observed(), 0);
+
+    // 3. Build an `SlhDsaSha2_128s`-originated relayed payload forwarded by `pending.peer` via `LinkMac`.
+    let slh_sk = SlhDsa128sSecretKey::random_with_rng(&mut rng)?;
+    let slh_pk = slh_sk.public_key();
+    let slh_entity = base58_monero::encode_check(&slh_pk.0).map_err(|_| Error::Encode)?;
+    let mut builder = DelegationBuilder::new(slh_entity, "slh-dsa-sha2-128s".to_owned());
+    let slh_sig = slh_sk.sign_with_rng(builder.unsigned_proof().as_bytes(), &mut rng)?;
+    builder = builder.set_delegator_signature(slh_sig.to_vec());
+    let slh_origin_session = builder.build()?;
+
+    let mut relayed = relayed_payload(
+        Message::custom(b"slh-dsa-relayed-over-pq-keyed-link")?,
+        &slh_origin_session,
+        &pending.session,
+        local_did,
+        0,
+    )?;
+    let expected_wire_size = relayed.wire_size_on_keyed_link()?;
+    let now_ms = u64::try_from(resp_transport.clock().now_ms()).unwrap_or(u64::MAX);
+    let ttl_ms = crate::consts::DEFAULT_TTL_MS;
+    let tx_hash = relayed.transaction.signed_hash();
+    let honest_tag = peer_keys.sign_hop_mac(TEST_NETWORK_ID, peer_did, ttl_ms, now_ms, &tx_hash);
+
+    // 3a. Tampered inner hop MAC tag under a valid outer AEAD seal fails closed!
+    let mut bad_tag = honest_tag;
+    bad_tag[0] ^= 0x80;
+    relayed.forwarder = Some(crate::message::ForwarderProof::LinkMac(
+        crate::message::LinkMacProof::unauthenticated(peer_did, ttl_ms, now_ms, bad_tag),
+    ));
+    let tampered_inner = relayed.to_wire()?;
+    let tampered_sealed = peer_keys.seal_frame(&tampered_inner, None)?;
+    let bad_mac_res = pending
+        .callback
+        .on_admitted_message_for_test(&peer_did.to_string(), &tampered_sealed)
+        .await;
+    assert!(
+        matches!(
+            bad_mac_res.as_ref().map_err(|e| e.downcast_ref::<Error>()),
+            Err(Some(Error::InvalidMessage(msg))) if msg.contains("message verification failed")
+        ),
+        "expected tampered hop MAC rejection, got {bad_mac_res:?}"
+    );
+    assert_eq!(failed_receive_count(&resp_measure, peer_did)?, 2);
+    assert_eq!(recorder.observed(), 0);
+
+    // 3b. Authentic `FrameKind::Encrypted` + `LinkMacProof` fits `< MIN_MAX_MESSAGE_SIZE` and delivers!
+    relayed.forwarder = Some(crate::message::ForwarderProof::LinkMac(
+        crate::message::LinkMacProof::unauthenticated(peer_did, ttl_ms, now_ms, honest_tag),
+    ));
+    let honest_inner = relayed.to_wire()?;
+    let honest_sealed = peer_keys.seal_frame(&honest_inner, None)?;
+    assert!(
+        honest_sealed.len() < MIN_MAX_MESSAGE_SIZE,
+        "SLH-DSA relayed encrypted datagram ({}) must fit below MIN_MAX_MESSAGE_SIZE ({MIN_MAX_MESSAGE_SIZE})",
+        honest_sealed.len()
+    );
+    assert_eq!(
+        expected_wire_size + crate::swarm::link_crypto::LINK_AEAD_OVERHEAD,
+        honest_sealed.len()
+    );
+
+    pending
+        .callback
+        .on_admitted_message_for_test(&peer_did.to_string(), &honest_sealed)
+        .await
+        .map_err(|err| Error::InvalidMessage(err.to_string()))?;
+    assert_eq!(recorder.observed(), 1);
+
+    // 4. Late `FrameKind::Encrypted` arriving on a retired/superseded generation after
+    // `link_keys.remove_attempt` is dropped silently without charging `FailedToReceive`.
+    let late_sealed = peer_keys.seal_frame(&honest_inner, None)?;
+    resp_transport.disconnect(peer_did).await?;
+    assert!(resp_transport.link_keys.session(attempt).is_none());
+    pending
+        .callback
+        .on_admitted_message_for_test(&peer_did.to_string(), &late_sealed)
+        .await
+        .map_err(|err| Error::InvalidMessage(err.to_string()))?;
+    assert_eq!(failed_receive_count(&resp_measure, peer_did)?, 2);
+    assert_eq!(recorder.observed(), 1);
     Ok(())
 }
 

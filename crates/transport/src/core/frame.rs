@@ -48,7 +48,7 @@ const WIRE_VERSION_LEN: usize = 2;
 /// Total byte length of the fixed frame header (`FRAME_MAGIC` + `WIRE_VERSION` + `tag`).
 pub const FRAME_HEADER_LEN: usize = FRAME_MAGIC.len() + WIRE_VERSION_LEN + 1;
 
-/// Protocol-layer frame kind carried in byte 8 of a canonical Rings frame (`0..=3`).
+/// Protocol-layer frame kind carried in byte 8 of a canonical Rings frame (`0..=3`, `6`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameKind {
     /// Uncompressed protocol message payload (`0`).
@@ -59,6 +59,8 @@ pub enum FrameKind {
     CompressedPayload = 2,
     /// Sub-signature link fragment of an oversized protocol payload (`3`).
     Fragment = 3,
+    /// `ChaCha20-Poly1305`-encrypted inner protocol frame keyed by `Secp256k1MlKem768` (`6`, #1402).
+    Encrypted = 6,
 }
 
 impl FrameKind {
@@ -69,25 +71,27 @@ impl FrameKind {
             Self::LinkControl => 1,
             Self::CompressedPayload => 2,
             Self::Fragment => 3,
+            Self::Encrypted => 6,
         }
     }
 
-    /// Decode a protocol [`FrameKind`] from its wire discriminant byte (`0..=3`).
+    /// Decode a protocol [`FrameKind`] from its wire discriminant byte (`0..=3`, `6`).
     pub const fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             0 => Some(Self::Payload),
             1 => Some(Self::LinkControl),
             2 => Some(Self::CompressedPayload),
             3 => Some(Self::Fragment),
+            6 => Some(Self::Encrypted),
             _ => None,
         }
     }
 }
 
-/// Complete set of wire frame tags recognized by the transport layer (`0..=5`).
+/// Complete set of wire frame tags recognized by the transport layer (`0..=6`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WireFrameTag {
-    /// Canonical protocol frame (`0..=3`), carried through transport with zero re-wrapping.
+    /// Canonical protocol frame (`0..=3`, `6`), carried through transport with zero re-wrapping.
     Protocol(FrameKind),
     /// Transport-private lane credit control frame (`4`).
     CreditSignal,
@@ -114,6 +118,7 @@ impl WireFrameTag {
             3 => Some(Self::Protocol(FrameKind::Fragment)),
             4 => Some(Self::CreditSignal),
             5 => Some(Self::RawCustom),
+            6 => Some(Self::Protocol(FrameKind::Encrypted)),
             _ => None,
         }
     }

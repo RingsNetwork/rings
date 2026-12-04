@@ -169,6 +169,7 @@ fn test_delegation_digest_golden_vector() {
     let delegatee_key = SecretKey::from_bytes([9u8; 32]).expect("fixed scalar must be a valid key");
     let delegation = super::model::Delegation {
         delegatee_did: delegatee_key.address().into(),
+        delegatee_kem_digest: [0x22; 32],
         delegator: super::account::Account::try_from((
             delegator_did.to_string(),
             "secp256k1".to_string(),
@@ -181,7 +182,7 @@ fn test_delegation_digest_golden_vector() {
     let digest = delegation.digest().expect("fixed delegation must digest");
     assert_eq!(
         hex::encode(digest.into_bytes()),
-        "d4332cab6619bbc3f62c281aee53094714ffe2b7"
+        "7c89c30767dc127d10f9a910b65307eafd108432"
     );
 }
 
@@ -276,6 +277,7 @@ fn test_delegatee_key_rejects_mismatched_private_key_and_preserves_bound_histori
     let mismatched_json = serde_json::to_string(&serde_json::json!({
         "delegation": valid.delegation(),
         "delegatee_secret_key": unrelated_secret,
+        "delegatee_kem_seed": hex::encode([0x42_u8; 64]),
     }))
     .unwrap();
     assert!(serde_json::from_str::<DelegateeKey>(&mismatched_json).is_err());
@@ -283,7 +285,11 @@ fn test_delegatee_key_rejects_mismatched_private_key_and_preserves_bound_histori
     let mismatched_dump = base58_monero::encode_check(mismatched_json.as_bytes()).unwrap();
     assert!(DelegateeKey::from_str(&mismatched_dump).is_err());
     assert!(matches!(
-        DelegateeKey::try_from_parts(valid.delegation(), unrelated_secret),
+        DelegateeKey::try_from_parts_with_kem_seed(
+            valid.delegation(),
+            unrelated_secret,
+            [0x42; 64]
+        ),
         Err(crate::error::Error::DelegateeKeyMismatch { .. })
     ));
 
@@ -369,6 +375,7 @@ fn test_delegation_proof_binds_delegator_and_algorithm_against_cross_replay() {
 
     let replayed_to_b = Delegation {
         delegatee_did: delegation_a.delegatee_did,
+        delegatee_kem_digest: delegation_a.delegatee_kem_digest,
         delegator: Account::Secp256k1(delegator_b.address().into()),
         ttl_ms: delegation_a.ttl_ms,
         ts_ms: delegation_a.ts_ms,
@@ -380,6 +387,7 @@ fn test_delegation_proof_binds_delegator_and_algorithm_against_cross_replay() {
 
     let replayed_as_eip191 = Delegation {
         delegatee_did: delegation_a.delegatee_did,
+        delegatee_kem_digest: delegation_a.delegatee_kem_digest,
         delegator: Account::EIP191(delegator_a.address().into()),
         ttl_ms: delegation_a.ttl_ms,
         ts_ms: delegation_a.ts_ms,
@@ -389,7 +397,7 @@ fn test_delegation_proof_binds_delegator_and_algorithm_against_cross_replay() {
         .verify_delegator_authorization_at(ts_ms)
         .is_err());
 
-    // Ensure non-recoverable delegator signature also binds delegator_did.
+    // Ensure non-recoverable delegator signature also binds delegator_did and delegatee_kem_digest.
     let ed_key = SigningSecretKey::random_ed25519();
     let VerificationPublicKey::Ed25519(ed_pk) = ed_key.public_key().unwrap() else {
         unreachable!("random_ed25519 produces Ed25519 public key");
@@ -397,7 +405,7 @@ fn test_delegation_proof_binds_delegator_and_algorithm_against_cross_replay() {
     let mut builder =
         DelegationBuilder::new(ed_pk.to_base58_string().unwrap(), "ed25519".to_string());
     let proof = builder.unsigned_proof();
-    assert!(proof.starts_with("rings-delegation-v1\ned25519\n"));
+    assert!(proof.starts_with("rings-delegation-v2\ned25519\n"));
     builder = builder.set_delegator_signature(ed_key.sign_raw(proof.as_bytes()).unwrap());
     let built = builder.build().unwrap().delegation();
     assert!(built.verify_delegator_authorization().is_ok());
@@ -411,6 +419,11 @@ fn test_delegation_proof_binds_delegator_and_algorithm_against_cross_replay() {
         ..built.clone()
     };
     assert!(swapped_ed.verify_delegator_authorization().is_err());
+    let swapped_ed_kem = Delegation {
+        delegatee_kem_digest: [0xaa; 32],
+        ..built.clone()
+    };
+    assert!(swapped_ed_kem.verify_delegator_authorization().is_err());
     let swapped_ed_delegator = Delegation {
         delegator: Account::Ed25519(other_ed_pk),
         ..built

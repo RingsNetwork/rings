@@ -157,6 +157,7 @@ fn test_connection_node_protocol_mode_includes_storage_redundancy() -> Result<()
         bytes::Bytes::new(),
         DhtProtocolMode::new(0, 1, 0),
         RelayCustody::Holds,
+        crate::message::ConnectNode::test_kem_offer(),
     );
     let mismatched_offer = crate::message::ConnectNode {
         dht_protocol_mode: DhtProtocolMode::new(0, 2, 0),
@@ -166,6 +167,7 @@ fn test_connection_node_protocol_mode_includes_storage_redundancy() -> Result<()
         bytes::Bytes::new(),
         DhtProtocolMode::new(0, 1, 0),
         RelayCustody::Holds,
+        crate::message::ConnectNode::test_kem_answer(),
     );
     let mismatched_answer = crate::message::ConnectNode {
         dht_protocol_mode: DhtProtocolMode::new(0, 2, 0),

@@ -44,6 +44,8 @@ use super::frame::frame_bytes;
 use super::frame::split_frame;
 use super::frame::FrameKind;
 use super::frame::FRAME_HEADER_LEN;
+use super::ForwarderProof;
+use super::LinkMacProof;
 use super::MessagePayload;
 use super::Transaction;
 use crate::delegation::Delegation;
@@ -56,6 +58,8 @@ use crate::message::protocols::MessageRelay;
 use crate::message::protocols::MessageVerification;
 use crate::message::MessageCategory;
 use crate::message::MessageKind;
+use crate::swarm::link_crypto::LinkSessionKeys;
+use crate::swarm::link_crypto::LINK_HOP_MAC_BYTES;
 
 /// Hard upper bound on the uncompressed `WirePayload` body of a
 /// [`FrameKind::CompressedPayload`] frame (#1280).
@@ -93,9 +97,9 @@ pub(crate) const WIRE_COMPRESSION_DICT: &[u8] = concat!(
     " typ host generation 0\r\n",
     " typ srflx raddr 0.0.0.0 rport 0 generation 0\r\n",
     " typ relay raddr 0.0.0.0 rport 0 generation 0\r\n",
-    "rings-delegation-v1\nsecp256k1\n0x",
-    "rings-delegation-v1\ned25519\n0x",
-    "rings-delegation-v1\nbls12381\n0x",
+    "rings-delegation-v2\nsecp256k1\n0x",
+    "rings-delegation-v2\ned25519\n0x",
+    "rings-delegation-v2\nbls12381\n0x",
     "rings-core:message-verification:transaction",
     "rings-core:message-verification:payload",
     "https://",
@@ -117,71 +121,7 @@ const _: () = assert!(
     "WIRE_COMPRESSION_DICT must fit within a single 64 KiB LZ4 history window",
 );
 
-/// The delegation slot(s) of a payload: one slot (`OriginOnly`) when emitted by the origin
-/// (`forwarder == None`), or two distinct slots (`Forwarded`) when re-signed by a relay (#1369).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PacketSlots<T> {
-    /// Origin-emitted packet (`forwarder == None`): one delegation slot, belonging to the origin.
-    OriginOnly(T),
-    /// Relayed packet (`forwarder == Some`): distinct origin and current-hop slots.
-    Forwarded {
-        /// The slot of the transaction proof: the origin's session.
-        origin: T,
-        /// The slot of the forwarding proof: the current hop's session.
-        hop: T,
-    },
-}
-
-impl<T> PacketSlots<T> {
-    /// The functor action: transform each slot in order (`origin`, then `hop` when `Forwarded`).
-    pub(crate) fn map<U>(self, mut f: impl FnMut(T) -> U) -> PacketSlots<U> {
-        match self {
-            Self::OriginOnly(origin) => PacketSlots::OriginOnly(f(origin)),
-            Self::Forwarded { origin, hop } => PacketSlots::Forwarded {
-                origin: f(origin),
-                hop: f(hop),
-            },
-        }
-    }
-
-    /// Fallible functor action: transform each slot in order (`origin`, then `hop` when `Forwarded`).
-    pub(crate) fn try_map<U, E>(
-        self,
-        mut f: impl FnMut(T) -> std::result::Result<U, E>,
-    ) -> std::result::Result<PacketSlots<U>, E> {
-        match self {
-            Self::OriginOnly(origin) => Ok(PacketSlots::OriginOnly(f(origin)?)),
-            Self::Forwarded { origin, hop } => Ok(PacketSlots::Forwarded {
-                origin: f(origin)?,
-                hop: f(hop)?,
-            }),
-        }
-    }
-
-    /// The origin's slot.
-    pub(crate) const fn origin(&self) -> &T {
-        match self {
-            Self::OriginOnly(origin) | Self::Forwarded { origin, .. } => origin,
-        }
-    }
-
-    /// The current hop's slot (`origin` when `OriginOnly`, `hop` when `Forwarded`).
-    pub(crate) const fn hop(&self) -> &T {
-        match self {
-            Self::OriginOnly(origin) => origin,
-            Self::Forwarded { hop, .. } => hop,
-        }
-    }
-
-    /// Iterate over the 1 or 2 slots in order (`origin`, then `hop` when `Forwarded`).
-    pub(crate) fn into_iter_slots(self) -> impl Iterator<Item = T> {
-        let (first, second) = match self {
-            Self::OriginOnly(origin) => (Some(origin), None),
-            Self::Forwarded { origin, hop } => (Some(origin), Some(hop)),
-        };
-        [first, second].into_iter().flatten()
-    }
-}
+pub(crate) use super::forwarder::PacketSlots;
 
 /// What a delegation slot holds on the wire.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -272,7 +212,25 @@ pub(crate) struct WireRelay<'a> {
     path: Option<Cow<'a, crate::message::SignalingPath>>,
 }
 
-/// Canonical wire routing and forwarding-hop proof of a [`WirePayload`] (#1369).
+/// Wire representation of a forwarding hop's authentication proof inside [`PacketRoute::Forwarded`]
+/// (`#1369`, `#1402`).
+#[derive(Deserialize, Serialize)]
+pub(crate) enum WireForwarder<'a> {
+    /// Public delegatee signature (`PAYLOAD_DOMAIN_TAG`) and hop [`DelegationRef`].
+    Signature(WireVerification<'a>),
+    /// Keyed-link `16`-byte symmetric `HMAC-SHA256-128` hop proof (`hop_did` is elided on the wire
+    /// and filled from the authenticated link peer on resolution).
+    LinkMac {
+        /// Proof time-to-live in milliseconds.
+        ttl_ms: u64,
+        /// Proof creation timestamp in Unix epoch milliseconds.
+        ts_ms: u64,
+        /// Truncated `16`-byte `HMAC-SHA256-128` authentication tag.
+        tag: [u8; LINK_HOP_MAC_BYTES],
+    },
+}
+
+/// Canonical wire routing and forwarding-hop proof of a [`WirePayload`] (#1369, #1402).
 ///
 /// Tightness law:
 /// - `Direct` encodes every origin-emitted 1-hop packet whose carrier equals the canonical direct
@@ -281,9 +239,8 @@ pub(crate) struct WireRelay<'a> {
 /// - `OriginRouted` encodes every remaining origin-emitted packet (`forwarder == None` with a
 ///   non-default carrier, such as multi-hop Hop 0, `reply_via`, or a connect `SignalingPath`);
 ///   decoding rejects `OriginRouted` when its carrier equals the `Direct` default.
-/// - `Forwarded` encodes every packet re-signed by a distinct intermediate relay
-///   (`forwarder.delegation != origin.delegation`); decoding and verification reject self-relay
-///   frames that repeat the origin delegation.
+/// - `Forwarded` encodes every packet forwarded by a distinct intermediate relay (`Signature` on
+///   unkeyed/off-link contexts, or `LinkMac` on keyed links).
 #[derive(Deserialize, Serialize)]
 pub(crate) enum PacketRoute<'a> {
     /// 1-hop direct packet emitted by `origin` to `transaction.destination` with zero carrier or
@@ -291,12 +248,12 @@ pub(crate) enum PacketRoute<'a> {
     Direct,
     /// Origin-emitted packet (`forwarder == None`) carrying a non-default [`WireRelay`].
     OriginRouted(WireRelay<'a>),
-    /// Forwarded packet re-signed by a distinct intermediate relay (`forwarder != origin`).
+    /// Forwarded packet authenticated by a distinct intermediate relay (`forwarder != origin`).
     Forwarded {
         /// Compact relay carrier for the current hop.
         relay: WireRelay<'a>,
-        /// Forwarding hop's `PAYLOAD_DOMAIN_TAG` proof.
-        forwarder: WireVerification<'a>,
+        /// Forwarding hop's `Signature` or `LinkMac` proof.
+        forwarder: WireForwarder<'a>,
     },
 }
 
@@ -427,49 +384,102 @@ impl<'a> WirePayload<'a> {
         sessions: PacketSlots<DelegationRef<'a>>,
     ) -> Self {
         let transaction = &payload.transaction;
+        let origin_route = |origin_session| {
+            let route =
+                if WireRelay::matches_direct_default(&payload.relay, transaction.destination) {
+                    PacketRoute::Direct
+                } else {
+                    PacketRoute::OriginRouted(WireRelay::view(
+                        &payload.relay,
+                        transaction.destination,
+                    ))
+                };
+            (origin_session, route)
+        };
         let (origin_session, route) = match (&payload.forwarder, sessions) {
-            (None, PacketSlots::OriginOnly(origin_session)) => {
-                let route =
-                    if WireRelay::matches_direct_default(&payload.relay, transaction.destination) {
-                        PacketRoute::Direct
-                    } else {
-                        PacketRoute::OriginRouted(WireRelay::view(
-                            &payload.relay,
-                            transaction.destination,
-                        ))
-                    };
-                (origin_session, route)
-            }
+            (None, PacketSlots::OriginOnly(origin_session)) => origin_route(origin_session),
+            (None, PacketSlots::Forwarded { origin, .. }) => origin_route(origin),
             (
-                Some(forwarder),
+                Some(ForwarderProof::Signature(forwarder)),
                 PacketSlots::Forwarded {
                     origin: origin_session,
                     hop: hop_session,
                 },
             ) => (origin_session, PacketRoute::Forwarded {
                 relay: WireRelay::view(&payload.relay, transaction.destination),
-                forwarder: WireVerification::view(forwarder, hop_session),
+                forwarder: WireForwarder::Signature(WireVerification::view(forwarder, hop_session)),
             }),
-            (None, PacketSlots::Forwarded { origin, .. }) => {
-                let route =
-                    if WireRelay::matches_direct_default(&payload.relay, transaction.destination) {
-                        PacketRoute::Direct
-                    } else {
-                        PacketRoute::OriginRouted(WireRelay::view(
-                            &payload.relay,
-                            transaction.destination,
-                        ))
-                    };
-                (origin, route)
-            }
-            (Some(forwarder), PacketSlots::OriginOnly(origin)) => {
+            (Some(ForwarderProof::Signature(forwarder)), PacketSlots::OriginOnly(origin)) => {
                 (origin, PacketRoute::Forwarded {
                     relay: WireRelay::view(&payload.relay, transaction.destination),
-                    forwarder: WireVerification::view(
+                    forwarder: WireForwarder::Signature(WireVerification::view(
                         forwarder,
                         DelegationRef::inline(&forwarder.delegation),
-                    ),
+                    )),
                 })
+            }
+            (Some(ForwarderProof::LinkMac(mac)), sessions) => (
+                match sessions {
+                    PacketSlots::OriginOnly(o) | PacketSlots::Forwarded { origin: o, .. } => o,
+                },
+                PacketRoute::Forwarded {
+                    relay: WireRelay::view(&payload.relay, transaction.destination),
+                    forwarder: WireForwarder::LinkMac {
+                        ttl_ms: mac.ttl_ms(),
+                        ts_ms: mac.ts_ms(),
+                        tag: *mac.tag(),
+                    },
+                },
+            ),
+        };
+        Self {
+            transaction: WireTransaction {
+                destination: transaction.destination,
+                tx_id: transaction.tx_id,
+                sequence: transaction.sequence,
+                reply_via: transaction.reply_via,
+                data: Cow::Borrowed(transaction.data.as_ref()),
+                verification: WireVerification::view(&transaction.verification, origin_session),
+            },
+            route,
+        }
+    }
+
+    /// View `payload` for transmission over a keyed link: `origin` uses `origin_session`, and any
+    /// `forwarder` is projected onto a `16`-byte `HMAC-SHA256-128` [`WireForwarder::LinkMac`]
+    /// computed with `keys` under `network_id`.
+    pub(crate) fn view_with_link_mac(
+        payload: &'a MessagePayload,
+        origin_session: DelegationRef<'a>,
+        network_id: u32,
+        keys: &LinkSessionKeys,
+    ) -> Self {
+        let transaction = &payload.transaction;
+        let route = match &payload.forwarder {
+            None => {
+                if WireRelay::matches_direct_default(&payload.relay, transaction.destination) {
+                    PacketRoute::Direct
+                } else {
+                    PacketRoute::OriginRouted(WireRelay::view(
+                        &payload.relay,
+                        transaction.destination,
+                    ))
+                }
+            }
+            Some(forwarder) => {
+                let ttl_ms = forwarder.ttl_ms();
+                let ts_ms = forwarder.ts_ms();
+                let tag = keys.sign_hop_mac(
+                    network_id,
+                    forwarder.hop_signer(),
+                    ttl_ms,
+                    ts_ms,
+                    &transaction.signed_hash(),
+                );
+                PacketRoute::Forwarded {
+                    relay: WireRelay::view(&payload.relay, transaction.destination),
+                    forwarder: WireForwarder::LinkMac { ttl_ms, ts_ms, tag },
+                }
             }
         };
         Self {
@@ -480,6 +490,60 @@ impl<'a> WirePayload<'a> {
                 reply_via: transaction.reply_via,
                 data: Cow::Borrowed(transaction.data.as_ref()),
                 verification: WireVerification::view(&transaction.verification, origin_session),
+            },
+            route,
+        }
+    }
+
+    /// View `payload` with `origin` inline and any `forwarder` projected to [`WireForwarder::LinkMac`].
+    pub(crate) fn inline_with_link_mac(
+        payload: &'a MessagePayload,
+        network_id: u32,
+        keys: &LinkSessionKeys,
+    ) -> Self {
+        Self::view_with_link_mac(
+            payload,
+            DelegationRef::inline(&payload.transaction.verification.delegation),
+            network_id,
+            keys,
+        )
+    }
+
+    /// Sizing-only view with `origin` inline and any `forwarder` shaped as [`WireForwarder::LinkMac`]
+    /// (since fixed-width `[u8; 16]` has constant serialized size regardless of `tag` contents).
+    pub(crate) fn inline_keyed_link_sizing_view(payload: &'a MessagePayload) -> Self {
+        let transaction = &payload.transaction;
+        let route = match &payload.forwarder {
+            None => {
+                if WireRelay::matches_direct_default(&payload.relay, transaction.destination) {
+                    PacketRoute::Direct
+                } else {
+                    PacketRoute::OriginRouted(WireRelay::view(
+                        &payload.relay,
+                        transaction.destination,
+                    ))
+                }
+            }
+            Some(forwarder) => PacketRoute::Forwarded {
+                relay: WireRelay::view(&payload.relay, transaction.destination),
+                forwarder: WireForwarder::LinkMac {
+                    ttl_ms: forwarder.ttl_ms(),
+                    ts_ms: forwarder.ts_ms(),
+                    tag: [0_u8; LINK_HOP_MAC_BYTES],
+                },
+            },
+        };
+        Self {
+            transaction: WireTransaction {
+                destination: transaction.destination,
+                tx_id: transaction.tx_id,
+                sequence: transaction.sequence,
+                reply_via: transaction.reply_via,
+                data: Cow::Borrowed(transaction.data.as_ref()),
+                verification: WireVerification::view(
+                    &transaction.verification,
+                    DelegationRef::inline(&transaction.verification.delegation),
+                ),
             },
             route,
         }
@@ -541,9 +605,10 @@ impl<'a> WirePayload<'a> {
                 ))
             }
             PacketRoute::OriginRouted(_) => Ok(()),
-            PacketRoute::Forwarded { forwarder, .. }
-                if forwarder.delegation == self.transaction.verification.delegation =>
-            {
+            PacketRoute::Forwarded {
+                forwarder: WireForwarder::Signature(forwarder),
+                ..
+            } if forwarder.delegation == self.transaction.verification.delegation => {
                 Err(Error::InvalidMessage(
                     "non-canonical Forwarded frame repeats origin delegation".to_owned(),
                 ))
@@ -554,19 +619,47 @@ impl<'a> WirePayload<'a> {
 
     /// The payload, with every slot required inline: the self-contained reading, valid outside
     /// any link. A slot sent by reference is refused as
-    /// [`Error::DelegationReferenceUnresolved`].
+    /// [`Error::DelegationReferenceUnresolved`], and a link-MAC hop proof is refused outside a
+    /// bound link.
     pub(crate) fn into_self_contained(self) -> Result<MessagePayload> {
-        let payload = self.resolve(resolve_inline)?;
-        if payload
-            .forwarder
-            .as_ref()
-            .is_some_and(|f| f.delegation == payload.transaction.verification.delegation)
-        {
+        if matches!(self.route, PacketRoute::Forwarded {
+            forwarder: WireForwarder::LinkMac { .. },
+            ..
+        }) {
             return Err(Error::InvalidMessage(
-                "non-canonical Forwarded frame repeats origin delegation".to_owned(),
+                "link-MAC forwarder proof outside bound link".to_owned(),
             ));
         }
+        let payload = self.resolve_on_link(Did::default(), resolve_inline)?;
+        Self::ensure_distinct_forwarder(&payload)?;
         Ok(payload)
+    }
+
+    /// Resolve a reassembled inline frame arriving on the bound link with `link_peer`, allowing
+    /// [`WireForwarder::LinkMac`] attributed to `link_peer`.
+    pub(crate) fn into_inline_on_link(self, link_peer: Did) -> Result<MessagePayload> {
+        let payload = self.resolve_on_link(link_peer, resolve_inline)?;
+        Self::ensure_distinct_forwarder(&payload)?;
+        Ok(payload)
+    }
+
+    /// Ensure a resolved `forwarder` does not repeat the origin delegation or self-relay.
+    fn ensure_distinct_forwarder(payload: &MessagePayload) -> Result<()> {
+        match &payload.forwarder {
+            Some(ForwarderProof::Signature(f))
+                if f.delegation == payload.transaction.verification.delegation =>
+            {
+                Err(Error::InvalidMessage(
+                    "non-canonical Forwarded frame repeats origin delegation".to_owned(),
+                ))
+            }
+            Some(ForwarderProof::LinkMac(mac)) if mac.hop_did() == payload.transaction.origin() => {
+                Err(Error::InvalidMessage(
+                    "non-canonical Forwarded frame repeats origin DID in LinkMac".to_owned(),
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether this payload's transaction belongs to a public, cleartext-signed traffic class
@@ -613,12 +706,20 @@ impl<'a> WirePayload<'a> {
             .ok_or(Error::MessageSizeOverflow)
     }
 
-    /// What each active slot holds.
+    /// What each active delegation slot holds.
     pub(crate) const fn delegation_refs(&self) -> PacketSlots<&DelegationRef<'a>> {
         let origin = &self.transaction.verification.delegation;
         match &self.route {
-            PacketRoute::Direct | PacketRoute::OriginRouted(_) => PacketSlots::OriginOnly(origin),
-            PacketRoute::Forwarded { forwarder, .. } => PacketSlots::Forwarded {
+            PacketRoute::Direct
+            | PacketRoute::OriginRouted(_)
+            | PacketRoute::Forwarded {
+                forwarder: WireForwarder::LinkMac { .. },
+                ..
+            } => PacketSlots::OriginOnly(origin),
+            PacketRoute::Forwarded {
+                forwarder: WireForwarder::Signature(forwarder),
+                ..
+            } => PacketSlots::Forwarded {
                 origin,
                 hop: &forwarder.delegation,
             },
@@ -637,11 +738,12 @@ impl<'a> WirePayload<'a> {
         self.transaction.tx_id
     }
 
-    /// The self-contained payload: `traverse` of `resolve` over the active slot(s), origin first.
+    /// Resolve active delegation slot(s) on the link from `link_peer`, origin first.
     ///
     /// Owned fields move; nothing is copied for a decoded frame.
-    pub(crate) fn resolve<E>(
+    pub(crate) fn resolve_on_link<E>(
         self,
+        link_peer: Did,
         mut resolve: impl FnMut(DelegationRef<'a>) -> std::result::Result<Delegation, E>,
     ) -> std::result::Result<MessagePayload, E> {
         let Self { transaction, route } = self;
@@ -650,9 +752,21 @@ impl<'a> WirePayload<'a> {
         let (relay, forwarder) = match route {
             PacketRoute::Direct => (WireRelay::direct_relay(tx_destination), None),
             PacketRoute::OriginRouted(relay) => (relay.into_relay(tx_destination), None),
-            PacketRoute::Forwarded { relay, forwarder } => (
+            PacketRoute::Forwarded {
+                relay,
+                forwarder: WireForwarder::Signature(forwarder),
+            } => (
                 relay.into_relay(tx_destination),
-                Some(forwarder.resolve(&mut resolve)?),
+                Some(ForwarderProof::Signature(forwarder.resolve(&mut resolve)?)),
+            ),
+            PacketRoute::Forwarded {
+                relay,
+                forwarder: WireForwarder::LinkMac { ttl_ms, ts_ms, tag },
+            } => (
+                relay.into_relay(tx_destination),
+                Some(ForwarderProof::LinkMac(LinkMacProof::unauthenticated(
+                    link_peer, ttl_ms, ts_ms, tag,
+                ))),
             ),
         };
         Ok(MessagePayload {
@@ -667,6 +781,15 @@ impl<'a> WirePayload<'a> {
             relay,
             forwarder,
         })
+    }
+
+    /// Test-convenience slot resolver when no `LinkMac` peer attribution is needed.
+    #[cfg(test)]
+    pub(crate) fn resolve<E>(
+        self,
+        resolve: impl FnMut(DelegationRef<'a>) -> std::result::Result<Delegation, E>,
+    ) -> std::result::Result<MessagePayload, E> {
+        self.resolve_on_link(Did::default(), resolve)
     }
 }
 
@@ -814,6 +937,10 @@ impl LinkFrame {
             FrameKind::Fragment => rings_codec::deserialize(body)
                 .map(|chunk| (Self::Fragment(chunk), bytes.len()))
                 .map_err(Error::CodecDeserialize),
+            FrameKind::Encrypted => Err(Error::InvalidMessage(
+                "encrypted link frame must be opened with LinkSessionKeys before decoding"
+                    .to_owned(),
+            )),
         }
     }
 }

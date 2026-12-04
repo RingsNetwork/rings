@@ -196,6 +196,8 @@ struct SimulationRuntimeState {
     unreported_deliveries: BTreeSet<u64>,
     last_inspected_delivery: Option<u64>,
     outbound_submission_ms: BTreeMap<uuid::Uuid, u64>,
+    link_aead_keys: BTreeMap<[u8; 16], [u8; 32]>,
+    link_aead_order: std::collections::VecDeque<[u8; 16]>,
     capacity_observations: ProductionCapacityObservations,
     storage_progress_notify: Option<Arc<Notify>>,
     storage_progress_epoch: u64,
@@ -226,6 +228,8 @@ impl SimulationRuntimeState {
             unreported_deliveries: BTreeSet::new(),
             last_inspected_delivery: None,
             outbound_submission_ms: BTreeMap::new(),
+            link_aead_keys: BTreeMap::new(),
+            link_aead_order: std::collections::VecDeque::new(),
             capacity_observations: ProductionCapacityObservations::default(),
             storage_progress_notify: None,
             storage_progress_epoch: 0,
@@ -288,6 +292,24 @@ impl SimulationRuntimeState {
             .copied()
             .ok_or(SimulationRuntimeError::EmptyDeliveryQueue)
     }
+}
+
+/// Record the `32`-byte link AEAD key associated with an outbound frame's `16`-byte Poly1305 tag
+/// when running inside an active deterministic simulation runtime.
+pub(crate) fn record_link_aead_key(poly_tag: [u8; 16], key: [u8; 32]) {
+    RUNTIME.with(|cell| {
+        if let Some(runtime) = cell.borrow_mut().as_mut() {
+            while runtime.link_aead_order.len() >= 65_536 {
+                let Some(oldest) = runtime.link_aead_order.pop_front() else {
+                    break;
+                };
+                runtime.link_aead_keys.remove(&oldest);
+            }
+            if runtime.link_aead_keys.insert(poly_tag, key).is_none() {
+                runtime.link_aead_order.push_back(poly_tag);
+            }
+        }
+    });
 }
 
 /// Violations recorded only when a simulated storm reaches the corresponding

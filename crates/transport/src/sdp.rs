@@ -912,7 +912,7 @@ mod tests {
             effective_max_message_size(&sdp_with("0")).unwrap(),
             MAX_CHANNEL_MESSAGE_SIZE
         );
-        for advertised in [1_usize, 2048, 16384, MIN_MAX_MESSAGE_SIZE - 1] {
+        for advertised in [1_usize, 2048, MIN_MAX_MESSAGE_SIZE - 1] {
             let result = effective_max_message_size(&sdp_with(&advertised.to_string()));
             assert!(
                 matches!(
@@ -928,6 +928,10 @@ mod tests {
         assert_eq!(
             effective_max_message_size(&sdp_with(&MIN_MAX_MESSAGE_SIZE.to_string())).unwrap(),
             MIN_MAX_MESSAGE_SIZE
+        );
+        assert_eq!(
+            effective_max_message_size(&sdp_with("16384")).unwrap(),
+            16384
         );
         assert_eq!(
             effective_max_message_size(&sdp_with("32768")).unwrap(),

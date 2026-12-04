@@ -24,6 +24,9 @@ pub struct Wire<'a> {
     pub from: Did,
     /// Authenticated session-key DID delegated by `from` (`Transaction::signer_did()`).
     pub origin_delegatee: Did,
+    /// Authenticated `32`-byte `Keccak-256` commitment over `origin_delegatee`'s
+    /// `Secp256k1MlKem768PublicKey` signed inside `from`'s [`rings_core::delegation::Delegation`].
+    pub origin_kem_digest: [u8; 32],
     /// This node's own did (so `decode` can tell self-injection from a peer).
     pub me: Did,
     /// Opaque payload bytes; the protocol's own codec decides how to read them.

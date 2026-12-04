@@ -1,5 +1,7 @@
-//! E2E handshake, multi-curve session-key binding, rotation, and streaming-decryption tests.
+//! Post-quantum hybrid E2E handshake, multi-scheme session-key binding, rotation, and
+//! stream-amortized decryption tests (`#928`, `#1402`).
 
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use rand::RngCore;
@@ -7,19 +9,28 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use rings_core::delegation::DelegateeKey;
 use rings_core::delegation::DelegationBuilder;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::signers;
 use rings_core::ecc::SecretKey;
 
 use super::*;
 
-/// The fixed session secret key the test streams are encrypted to.
-fn recipient_key() -> SecretKey {
-    SecretKey::try_from("65860affb4b570dba06db294aa7c676f68e04a5bf2721243ad3cbc05a79c68c0").unwrap()
+/// The fixed hybrid KEM secret key the test streams are encrypted to.
+fn recipient_key() -> Secp256k1MlKem768SecretKey {
+    let k256 =
+        SecretKey::try_from("65860affb4b570dba06db294aa7c676f68e04a5bf2721243ad3cbc05a79c68c0")
+            .unwrap();
+    Secp256k1MlKem768SecretKey::from_parts(k256, &[0x65; 64]).unwrap()
 }
 
 /// The fixed session secret key that signs and encrypts the test streams.
 fn sender_key() -> SecretKey {
     SecretKey::try_from("1f9275dbafdfba81942eb3330b07f38cbee4ebb86bdc2174af9648d5f5509a54").unwrap()
+}
+
+/// The fixed hybrid KEM secret key for the sender in handshake tests.
+fn sender_kem_key() -> Secp256k1MlKem768SecretKey {
+    Secp256k1MlKem768SecretKey::from_parts(sender_key(), &[0x1f; 64]).unwrap()
 }
 
 /// A fresh stream of `payload` from [`sender_key`] to [`recipient_key`] in frames of at most
@@ -30,7 +41,7 @@ fn encrypted(payload: &[u8], frame_len: usize, seed: u64) -> (E2eStreamId, Vec<E
         payload,
         stream_id,
         sender_key().pubkey(),
-        recipient_key().pubkey(),
+        recipient_key().public_key().unwrap(),
         frame_len,
         &mut ChaCha20Rng::seed_from_u64(seed),
     )
@@ -45,32 +56,37 @@ fn test_public_key_must_match_did() {
 
     assert!(ensure_public_key_matches_did(sender.pubkey(), sender.address().into()).is_ok());
     assert!(matches!(
-        ensure_public_key_matches_did(sender.pubkey(), recipient.address().into()),
+        ensure_public_key_matches_did(sender.pubkey(), recipient.secp256k1().address().into()),
         Err(E2eError::PublicKeyDidMismatch { .. })
     ));
 }
 
 #[test]
 fn test_handshake_messages_verify_signed_delegatee_owner() {
-    let sender = sender_key();
+    let sender = sender_kem_key();
     let recipient = recipient_key();
-    let request = E2eHandshakeRequest::new(sender.pubkey());
-    let response = E2eHandshakeResponse::new(recipient.pubkey());
+    let request = E2eHandshakeRequest::new(sender.public_key().unwrap());
+    let response = E2eHandshakeResponse::new(recipient.public_key().unwrap());
 
-    request.verify_requester(sender.address().into()).unwrap();
+    request
+        .verify_requester(sender.secp256k1().address().into())
+        .unwrap();
     response
-        .verify_responder(recipient.address().into())
+        .verify_responder(recipient.secp256k1().address().into())
         .unwrap();
     assert!(request
-        .verify_requester(recipient.address().into())
+        .verify_requester(recipient.secp256k1().address().into())
         .is_err());
-    assert!(response.verify_responder(sender.address().into()).is_err());
+    assert!(response
+        .verify_responder(sender.secp256k1().address().into())
+        .is_err());
 }
 
 #[test]
 fn test_round_trip_random_binary_payloads_and_frame_sizes() {
     let sender = sender_key();
     let recipient = recipient_key();
+    let recipient_pk = recipient.public_key().unwrap();
     let mut rng = ChaCha20Rng::seed_from_u64(608);
     let payload_lens = [0usize, 1, 15, 16, 17, 31, 32, 255, 1024, 4097];
     const SEVERAL_BLOCKS: usize = 64;
@@ -90,7 +106,7 @@ fn test_round_trip_random_binary_payloads_and_frame_sizes() {
                 &payload,
                 stream_id,
                 sender.pubkey(),
-                recipient.pubkey(),
+                recipient_pk.clone(),
                 frame_limit,
                 &mut rng,
             )
@@ -99,6 +115,8 @@ fn test_round_trip_random_binary_payloads_and_frame_sizes() {
                 frames.len(),
                 payload_len.div_ceil(frame_limit.max(1)).max(1)
             );
+            assert!(frames[0].kem_capsule().is_some());
+            assert!(frames[1..].iter().all(|f| f.kem_capsule().is_none()));
             assert_eq!(
                 decrypt_stream(
                     &frames,
@@ -122,7 +140,8 @@ fn test_empty_plaintext_sends_final_stream_frame() {
 
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].stream_id, stream_id);
-    assert_eq!(frames[0].sequence, 0);
+    assert_eq!(frames[0].sequence(), 0);
+    assert!(frames[0].kem_capsule().is_some());
     assert!(frames[0].is_final);
     assert_eq!(
         decrypt_stream(&frames, stream_id, sender.address().into(), recipient).unwrap(),
@@ -137,10 +156,14 @@ fn test_streaming_decryptor_accepts_ordered_final_frame() {
     let stream_id = uuid::Uuid::new_v4();
     let mut rng = ChaCha20Rng::seed_from_u64(42);
     let mut encryptor =
-        E2eStreamEncryptor::new(stream_id, sender.pubkey(), recipient.pubkey()).unwrap();
+        E2eStreamEncryptor::new(stream_id, sender.pubkey(), recipient.public_key().unwrap())
+            .unwrap();
 
     let first = encryptor.encrypt_next(b"\0hello", &mut rng).unwrap();
     let second = encryptor.encrypt_final(b"\xFFworld", &mut rng).unwrap();
+    assert!(first.kem_capsule().is_some());
+    assert!(second.kem_capsule().is_none());
+
     let mut decryptor = E2eStreamDecryptor::new(stream_id, sender.address().into(), recipient, 0);
 
     let mut plaintext = decryptor.decrypt_next(&first, 0).unwrap();
@@ -286,8 +309,10 @@ fn test_frame_after_buffered_final_is_rejected() {
     let recipient = recipient_key();
     let (stream_id, frames) = encrypted(&[15u8; 96], 16, 15);
     let final_frame = frames.last().unwrap();
-    let mut frame_after_final = frames.first().unwrap().clone();
-    frame_after_final.sequence = final_frame.sequence.checked_add(1).unwrap();
+    let mut frame_after_final = frames[1].clone();
+    frame_after_final.position = E2eFramePosition::Continuation {
+        sequence: NonZeroU64::new(final_frame.sequence().checked_add(1).unwrap()).unwrap(),
+    };
 
     let mut decryptor = E2eStreamDecryptor::new(stream_id, sender.address().into(), recipient, 0);
     assert_eq!(
@@ -318,7 +343,7 @@ fn test_forged_sender_public_key_is_rejected() {
     let sender = sender_key();
     let recipient = recipient_key();
     let (stream_id, mut frames) = encrypted(b"forged-sender", 16, 20);
-    frames[0].sender_public_key = recipient.pubkey();
+    frames[0].sender_public_key = recipient.secp256k1().pubkey();
 
     assert!(matches!(
         decrypt_stream(&frames, stream_id, sender.address().into(), recipient),
@@ -347,7 +372,7 @@ fn test_a_lost_frame_stalls_the_stream_after_its_prefix() {
     for lost in 0..5u64 {
         let (frames, mut decryptor) = stalling_stream(&payload);
         let mut plaintext = Vec::new();
-        for frame in frames.iter().filter(|frame| frame.sequence != lost) {
+        for frame in frames.iter().filter(|frame| frame.sequence() != lost) {
             plaintext.extend(decryptor.decrypt_next(frame, 10).unwrap());
         }
         let prefix_len = usize::try_from(lost).unwrap() * 16;
@@ -395,13 +420,13 @@ fn test_progress_restarts_the_stall_deadline_and_completion_ends_it() {
 }
 
 #[test]
-fn test_ecies_frame_rejects_ciphertext_bitflip_sequence_swap_and_stream_transplant() {
+fn test_pq_stream_frame_rejects_ciphertext_bitflip_sequence_swap_and_stream_transplant() {
     let sender = sender_key();
     let recipient = recipient_key();
     let sender_did: Did = sender.address().into();
     let payload = b"authenticated stream frames resist tampering";
     let (stream_id, frames) = encrypted(payload, 16, 77);
-    assert!(frames.len() >= 2);
+    assert!(frames.len() >= 3);
     assert!(frames.iter().all(|f| f.ciphertext_blocks() >= 1));
 
     let mut flipped = frames.clone();
@@ -412,10 +437,13 @@ fn test_ecies_frame_rejects_ciphertext_bitflip_sequence_swap_and_stream_transpla
     ));
 
     let mut swapped_sequence = frames.clone();
-    let seq0 = swapped_sequence[0].sequence;
-    let seq1 = swapped_sequence[1].sequence;
-    swapped_sequence[0].sequence = seq1;
-    swapped_sequence[1].sequence = seq0;
+    swapped_sequence.swap(1, 2);
+    let pos1 = swapped_sequence[1].position.clone();
+    let pos2 = swapped_sequence[2].position.clone();
+    swapped_sequence[1].position = pos2;
+    swapped_sequence[2].position = pos1;
+    swapped_sequence[1].is_final = false;
+    swapped_sequence[2].is_final = true;
     assert!(matches!(
         decrypt_stream(&swapped_sequence, stream_id, sender_did, recipient.clone()),
         Err(E2eError::DecryptionFailed(_))
@@ -453,17 +481,19 @@ fn test_e2e_protocol_accepts_non_secp256k1_delegator_account_and_rejects_delegat
     let sender_delegatee_did = sender_session.delegation().delegatee_did();
     assert_ne!(sender_account_did, sender_delegatee_did);
 
-    let receiver_did = Did::from(recipient_key().address());
+    let receiver_did = Did::from(recipient_key().secp256k1().address());
     let protocol = E2eProtocol;
 
+    let sender_kem_digest = sender_session.delegation().delegatee_kem_digest();
     let handshake_packet = E2ePacket::HandshakeRequest(E2eHandshakeRequest::new(
-        sender_session.delegatee_public_key(),
+        sender_session.kem_public_key().unwrap(),
     ));
     let wire_bytes = handshake_packet.encode().unwrap();
     let decoded = protocol
         .decode(Wire {
             from: sender_account_did,
             origin_delegatee: sender_delegatee_did,
+            origin_kem_digest: sender_kem_digest,
             me: receiver_did,
             payload: wire_bytes.as_ref(),
         })
@@ -478,7 +508,7 @@ fn test_e2e_protocol_accepts_non_secp256k1_delegator_account_and_rejects_delegat
     assert_eq!(transition.effects, vec![
         E2eEffect::RecordEvent {
             from: sender_account_did,
-            packet: handshake_packet.clone(),
+            packet: handshake_packet,
         },
         E2eEffect::ReplyHandshake {
             to: sender_account_did,
@@ -491,11 +521,39 @@ fn test_e2e_protocol_accepts_non_secp256k1_delegator_account_and_rejects_delegat
             .decode(Wire {
                 from: sender_account_did,
                 origin_delegatee: spoofed_delegatee,
+                origin_kem_digest: sender_kem_digest,
                 me: receiver_did,
                 payload: wire_bytes.as_ref(),
             })
             .is_err(),
         "packet carrying a public key that does not hash to wire.origin_delegatee must be rejected"
+    );
+
+    // Rogue ML-KEM-768 substitution under the exact same secp256k1 delegatee DID MUST fail!
+    let rogue_kem_pk = Secp256k1MlKem768PublicKey::new(
+        sender_session.delegatee_public_key(),
+        Secp256k1MlKem768SecretKey::random()
+            .unwrap()
+            .public_key()
+            .unwrap()
+            .ml_kem_768()
+            .clone(),
+    )
+    .unwrap();
+    let rogue_wire = E2ePacket::HandshakeRequest(E2eHandshakeRequest::new(rogue_kem_pk))
+        .encode()
+        .unwrap();
+    assert!(
+        protocol
+            .decode(Wire {
+                from: sender_account_did,
+                origin_delegatee: sender_delegatee_did,
+                origin_kem_digest: sender_kem_digest,
+                me: receiver_did,
+                payload: rogue_wire.as_ref(),
+            })
+            .is_err(),
+        "rogue ML-KEM-768 key under matching secp256k1 DID must fail Delegation KEM commitment"
     );
 }
 
@@ -518,7 +576,7 @@ fn test_session_key_rotation_decrypts_inflight_frames_with_retained_delegatee_ke
         body,
         stream_id,
         sender_session.delegatee_public_key(),
-        old_recipient_session.delegatee_public_key(),
+        old_recipient_session.kem_public_key().unwrap(),
         12,
         &mut rng,
     )
@@ -556,7 +614,7 @@ fn test_session_key_rotation_decrypts_inflight_frames_with_retained_delegatee_ke
 }
 
 #[test]
-fn test_e2e_inbox_byte_budget_and_host_event_decryption_across_rotation() {
+fn test_e2e_inbox_byte_budget_and_out_of_order_host_event_decryption_across_rotation() {
     let sender_account = SecretKey::random();
     let sender_session = DelegateeKey::new_with_seckey(&sender_account).unwrap();
     let recipient_account = SecretKey::random();
@@ -570,7 +628,7 @@ fn test_e2e_inbox_byte_budget_and_host_event_decryption_across_rotation() {
         b"host-decrypted across rotation",
         stream_id,
         sender_session.delegatee_public_key(),
-        old_recipient_session.delegatee_public_key(),
+        old_recipient_session.kem_public_key().unwrap(),
         10,
         &mut rng,
     )
@@ -593,36 +651,48 @@ fn test_e2e_inbox_byte_budget_and_host_event_decryption_across_rotation() {
         Err(E2eError::CiphertextSizeOutOfBounds { .. })
     ));
 
-    // F-04: `e2e_event_from_packet` decrypts stream frames against `[rotated, retained_old]` into
-    // Base64 `plaintext` + `recipient_public_key`, and drops tampered/unmatched frames (`None`).
+    // F-04 & PQ stream amortization: `E2eInboxStreams` decrypts even when continuation frames
+    // (`sequence >= 1`) arrive BEFORE initial frame `0`, emitting Base64 `plaintext`, `kem_capsule`
+    // on frame `0` (`None` on continuations), and dropping tampered frames!
     let key_ring = vec![
         rotated_recipient_session.clone(),
         old_recipient_session.clone(),
     ];
-    let mut reassembled = Vec::new();
-    for frame in &valid_frames {
-        let ev = e2e_event_from_packet(
-            sender_session.delegator_did(),
-            &E2ePacket::StreamFrame(frame.clone()),
-            &key_ring,
-        )
-        .unwrap()
-        .expect("retained session key must decrypt frame");
-        assert!(ev.recipient_public_key.is_some());
-        reassembled.extend_from_slice(&base64::decode(ev.plaintext.unwrap()).unwrap());
+    let mut stream_state = inbox_streams::E2eInboxStreams::default();
+    let mut emitted_events = Vec::new();
+    for frame in valid_frames.iter().rev() {
+        let batch = stream_state
+            .process_packet(
+                sender_session.delegator_did(),
+                &E2ePacket::StreamFrame(frame.clone()),
+                &key_ring,
+            )
+            .unwrap();
+        emitted_events.extend(batch);
     }
+    assert_eq!(emitted_events.len(), valid_frames.len());
+    emitted_events.sort_by_key(|ev| ev.sequence);
+    assert!(emitted_events[0].kem_capsule.is_some());
+    assert!(emitted_events[1..]
+        .iter()
+        .all(|ev| ev.kem_capsule.is_none()));
+    let reassembled: Vec<u8> = emitted_events
+        .into_iter()
+        .flat_map(|ev| base64::decode(ev.plaintext.unwrap()).unwrap())
+        .collect();
     assert_eq!(reassembled, b"host-decrypted across rotation");
 
     let mut tampered = valid_frames[0].clone();
     tampered.ciphertext[0] ^= 0xFF;
     assert!(
-        e2e_event_from_packet(
-            sender_session.delegator_did(),
-            &E2ePacket::StreamFrame(tampered),
-            &key_ring,
-        )
-        .unwrap()
-        .is_none(),
+        stream_state
+            .process_packet(
+                sender_session.delegator_did(),
+                &E2ePacket::StreamFrame(tampered),
+                &key_ring,
+            )
+            .unwrap()
+            .is_empty(),
         "tampered AEAD frame must never enter E2eInbox"
     );
 
@@ -637,7 +707,7 @@ fn test_e2e_inbox_byte_budget_and_host_event_decryption_across_rotation() {
                 from: sender_session.delegator_did().to_string(),
                 public_key: None,
                 recipient_public_key: None,
-                ephemeral_public_key: None,
+                kem_capsule: None,
                 stream_id: Some(stream_id.to_string()),
                 sequence: Some(seq),
                 is_final: Some(false),
@@ -658,7 +728,7 @@ fn test_e2e_inbox_byte_budget_and_host_event_decryption_across_rotation() {
             from: sender_session.delegator_did().to_string(),
             public_key: None,
             recipient_public_key: None,
-            ephemeral_public_key: None,
+            kem_capsule: None,
             stream_id: None,
             sequence: None,
             is_final: None,
@@ -679,7 +749,7 @@ fn test_e2e_step_records_before_reply_skips_self_and_bounds_raw_wire_decode() {
     let peer_session = DelegateeKey::new_with_seckey(&peer_account).unwrap();
     let peer_did = peer_session.delegator_did();
     let req_packet = E2ePacket::HandshakeRequest(E2eHandshakeRequest::new(
-        peer_session.delegatee_public_key(),
+        peer_session.kem_public_key().unwrap(),
     ));
 
     // 1. Remote HandshakeRequest emits `[RecordEvent, ReplyHandshake]` so inbox delivery precedes egress.
@@ -724,4 +794,161 @@ fn test_e2e_step_records_before_reply_skips_self_and_bounds_raw_wire_decode() {
         E2ePacket::decode(&huge_wire),
         Err(E2eError::CiphertextSizeOutOfBounds { .. })
     ));
+}
+
+#[test]
+fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization() {
+    let sender_account = SecretKey::random();
+    let sender_session = DelegateeKey::new_with_seckey(&sender_account).unwrap();
+    let from = sender_session.delegator_did();
+    let recipient_account = SecretKey::random();
+    let recipient_session = DelegateeKey::new_with_seckey(&recipient_account).unwrap();
+    let recipient_kem_pk = recipient_session.kem_public_key().unwrap();
+    let keys = vec![recipient_session];
+    let mut rng = ChaCha20Rng::seed_from_u64(140_299);
+
+    // 1. Staged continuation (`seq >= 1`) before a single-frame `seq == 0 (is_final = true)` stream
+    // MUST be discarded (`FrameAfterFinal`), and `root_secret` MUST be zeroized immediately.
+    let single_id = uuid::Uuid::new_v4();
+    let single_frames = encrypt_stream_with_rng(
+        b"one-shot",
+        single_id,
+        sender_session.delegatee_public_key(),
+        recipient_kem_pk.clone(),
+        64,
+        &mut rng,
+    )
+    .unwrap();
+    assert_eq!(single_frames.len(), 1);
+    assert!(single_frames[0].is_final);
+
+    // Craft a synthetic `seq = 1` frame on `single_id` staged before frame `0` arrives.
+    let mut bogus_enc = E2eStreamEncryptor::new(
+        single_id,
+        sender_session.delegatee_public_key(),
+        recipient_kem_pk.clone(),
+    )
+    .unwrap();
+    let _ = bogus_enc.encrypt_next(b"ignored-0", &mut rng).unwrap();
+    let staged_seq1 = bogus_enc.encrypt_final(b"post-final", &mut rng).unwrap();
+
+    let mut inbox_streams = inbox_streams::E2eInboxStreams::default();
+    assert!(inbox_streams
+        .process_packet(from, &E2ePacket::StreamFrame(staged_seq1), &keys)
+        .unwrap()
+        .is_empty());
+    let single_events = inbox_streams
+        .process_packet(
+            from,
+            &E2ePacket::StreamFrame(single_frames[0].clone()),
+            &keys,
+        )
+        .unwrap();
+    assert_eq!(single_events.len(), 1);
+    assert_eq!(single_events[0].sequence, Some(0));
+    assert!(!inbox_streams.has_live_root_secret(from, single_id));
+
+    // 2. Multi-frame stream: duplicate frames are suppressed, a second `Initial` frame on the same
+    // `(from, stream_id)` cannot overwrite `root_secret` mid-stream, `root_secret` stays live while
+    // a gap exists, and wipes immediately once `0..=final_sequence` completes!
+    let multi_id = uuid::Uuid::new_v4();
+    let multi_frames = encrypt_stream_with_rng(
+        b"0123456789abcdef01234567",
+        multi_id,
+        sender_session.delegatee_public_key(),
+        recipient_kem_pk.clone(),
+        8,
+        &mut rng,
+    )
+    .unwrap();
+    assert_eq!(multi_frames.len(), 3);
+
+    // Open frame `0` (`is_final = false`).
+    assert_eq!(
+        inbox_streams
+            .process_packet(
+                from,
+                &E2ePacket::StreamFrame(multi_frames[0].clone()),
+                &keys
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(inbox_streams.has_live_root_secret(from, multi_id));
+
+    // Attempt mid-stream re-key via a second `Initial` frame on the same `(from, multi_id)`.
+    let rekey_frames = encrypt_stream_with_rng(
+        b"attacker-rekey-attempt",
+        multi_id,
+        sender_session.delegatee_public_key(),
+        recipient_kem_pk,
+        8,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(inbox_streams
+        .process_packet(
+            from,
+            &E2ePacket::StreamFrame(rekey_frames[0].clone()),
+            &keys
+        )
+        .unwrap()
+        .is_empty());
+    assert!(inbox_streams
+        .process_packet(
+            from,
+            &E2ePacket::StreamFrame(rekey_frames[1].clone()),
+            &keys
+        )
+        .unwrap()
+        .is_empty());
+
+    // Deliver final frame `2` out-of-order before frame `1`: `root_secret` remains live until `1` arrives!
+    assert_eq!(
+        inbox_streams
+            .process_packet(
+                from,
+                &E2ePacket::StreamFrame(multi_frames[2].clone()),
+                &keys
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(inbox_streams.has_live_root_secret(from, multi_id));
+
+    // Duplicate of frame `2` in a new transaction is suppressed.
+    assert!(inbox_streams
+        .process_packet(
+            from,
+            &E2ePacket::StreamFrame(multi_frames[2].clone()),
+            &keys
+        )
+        .unwrap()
+        .is_empty());
+
+    // Deliver missing frame `1`: `0..=2` is now contiguous, so `root_secret` wipes immediately!
+    assert_eq!(
+        inbox_streams
+            .process_packet(
+                from,
+                &E2ePacket::StreamFrame(multi_frames[1].clone()),
+                &keys
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!inbox_streams.has_live_root_secret(from, multi_id));
+
+    // Duplicate of frame `1` after completion is also suppressed.
+    assert!(inbox_streams
+        .process_packet(
+            from,
+            &E2ePacket::StreamFrame(multi_frames[1].clone()),
+            &keys
+        )
+        .unwrap()
+        .is_empty());
 }

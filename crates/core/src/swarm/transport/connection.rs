@@ -31,6 +31,7 @@ use crate::message::EntrySyncPush;
 use crate::message::Leave;
 use crate::message::Message;
 use crate::message::PayloadSender;
+use crate::swarm::link_crypto::LinkSessionKeys;
 use crate::utils::sleep;
 
 /// Maximum wait for the data channel to open after the peer connection is usable.
@@ -76,6 +77,11 @@ pub(in crate::swarm::transport) enum DhtPeerRemoval {
 pub(crate) struct AdmittedConnection {
     /// Generation token that must still own the active slot before sends proceed.
     attempt: PendingConnectionAttempt,
+    /// Overlay network identifier for hop-MAC domain separation.
+    network_id: u32,
+    /// Directional AEAD and hop-MAC session keys established for `attempt` (`None` only on
+    /// synthetic unkeyed test connections or 0/1-step transports).
+    link_keys: Option<Arc<LinkSessionKeys>>,
     /// Physical transport connection associated with `attempt`.
     connection: SwarmConnection,
     /// Shared gate preventing send admission from crossing retirement.
@@ -88,12 +94,16 @@ impl AdmittedConnection {
     /// Wrap an active connection generation with its lifecycle boundary and registry handle.
     fn new(
         attempt: PendingConnectionAttempt,
+        network_id: u32,
+        link_keys: Option<Arc<LinkSessionKeys>>,
         connection: SwarmConnection,
         lifecycle_boundary: ConnectionLifecycleBoundary,
         lifecycles: SharedConnectionLifecycles,
     ) -> Self {
         Self {
             attempt,
+            network_id,
+            link_keys,
             connection,
             lifecycle_boundary,
             lifecycles,
@@ -103,6 +113,16 @@ impl AdmittedConnection {
     /// Return the connection attempt token bound to this handle.
     pub(crate) const fn attempt(&self) -> PendingConnectionAttempt {
         self.attempt
+    }
+
+    /// Return the overlay `network_id` of this connection.
+    pub(crate) const fn network_id(&self) -> u32 {
+        self.network_id
+    }
+
+    /// Return the established [`LinkSessionKeys`] for this connection generation, if keyed.
+    pub(crate) const fn link_keys(&self) -> Option<&Arc<LinkSessionKeys>> {
+        self.link_keys.as_ref()
     }
 
     /// Return the underlying raw transport connection.
@@ -255,6 +275,8 @@ impl SwarmTransport {
             };
             Ok(Some(AdmittedConnection::new(
                 attempt,
+                self.network_id,
+                self.link_keys.session(attempt),
                 connection,
                 self.connection_lifecycle.clone(),
                 Arc::clone(&self.peer_lifecycles),

@@ -97,7 +97,7 @@ impl OfferReplyKind {
             .data::<Message>()
             .map_err(|_| Error::DecodeError)?
         {
-            Message::Connect(msg) if msg.step.is_responder_step() => Ok(Self::Answer),
+            Message::Connect(msg) if msg.step().is_responder_step() => Ok(Self::Answer),
             Message::Connect(_) => Ok(Self::CounterOffer),
             _ => Err(Error::DecodeError),
         }
@@ -306,7 +306,7 @@ impl Processor {
             .transaction
             .data::<Message>()
             .ok()
-            .is_some_and(|m| matches!(m, Message::Connect(ref s) if s.step.is_final()))
+            .is_some_and(|m| matches!(m, Message::Connect(ref s) if s.step().is_final()))
         {
             self.swarm.abandon_connection_attempt(attempt).await;
             return Err(HandshakeFailure::from_stage(
