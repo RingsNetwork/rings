@@ -38,15 +38,18 @@ use crate::onion::session::OnionSessionId;
 use crate::onion::session::OnionTargetDigest;
 use crate::onion::sphinx::builder::build_loop;
 use crate::onion::sphinx::builder::build_surb;
+use crate::onion::sphinx::cell::OnionCreditSurb;
 use crate::onion::sphinx::cell::OnionSurb;
 use crate::onion::sphinx::class::OnionLoopClass;
 use crate::onion::sphinx::header::OnionHeaderMac;
+use crate::onion::sphinx::header::ONION_COMPACT_HEADER_BYTES;
 use crate::onion::sphinx::layer::OnionApplication;
 use crate::onion::sphinx::layer::OnionLayer;
 use crate::onion::sphinx::layer::OnionLayerApplication;
 use crate::onion::sphinx::layer::OnionLayerHead;
 use crate::onion::sphinx::seed::OnionCarrySeed;
 use crate::onion::sphinx::seed::OnionSegmentSeed;
+use crate::onion::tests::fixture::fixture_kem_secret;
 use crate::onion::tests::fixture::fixture_secret;
 use crate::onion::tests::fixture::grid_expiry;
 use crate::onion::tests::fixture::session_loop;
@@ -73,19 +76,19 @@ const GOLDEN_FIN_WITH_TARGET: &str = "010000000801000f6578616d706c652e636f6d3a34
 const GOLDEN_ABORT: &str = "0300000009";
 /// Pinned `H(enc(credit(m, υ)))` of the fixture reply block, `m = 0x01020304`.
 const GOLDEN_CREDIT_DIGEST: &str =
-    "f48d4af3690620c269caa1890cddebde6bba7d4d3500e696a672966516ee036f";
+    "cfa17e7c9a2aa88f9006c6074011ac618915cda23efa2849ad683280923c498f";
 /// Pinned `ā = ς ‖ SHA-256(t) ‖ 0^16` of the fixture session.
 const GOLDEN_SESSION_ARGUMENTS: &str =
     "515151515151515151515151515151512d92752e69614799ea8467c10d252c76f79c85845cf23d54406ef49ab463ff0c00000000000000000000000000000000";
 /// Pinned `H(χ₁ ‖ y₀)` of the fixture loop's first cell.
 const GOLDEN_LOOP_CELL_DIGEST: &str =
-    "b2fdc8b09802e66a5cc752603e876cc3535fc9189d669a1dc2a4c0c8de74f369";
+    "490374f59b9c77a6e825a1d70f22a288879d97a36085695d8767a290ad788c73";
 /// Pinned `t_⋄` of the fixture loop.
 const GOLDEN_LOOP_REPLY_TAG: &str = "64542fdd8b597b71e4d95d989f31d1d0";
 /// Pinned signing data of [`exit_descriptor_body`]: a lease, signing its freshness window and
 /// end and no heartbeat (#918).
 const GOLDEN_EXIT_DESCRIPTOR_SIGNING_DATA: &str =
-    "000000000000000000000000000000000a0b0c0d00060606060606060606060606060606060606060606060606060606060606060606070707070707070707070707070707070707070707070707070707070707070707313131313131313131313131313131310101056874747073020f6578616d706c652e636f6d3a343433052a3a343433010b31302e302e302e313a32321080804080d095ffbc3190bf05a0dd9bffbc310c302e302e302d676f6c64656e";
+    "000000000000000000000000000000000a0b0c0d0006060606060606060606060606060606060606060606060606060606060606060607070707070707070707070707070707070707070707070707070707070707070702989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6fa009cd8740165a706128a56332a8cd9a0daeb4322dd11e3214cf9b255d470cb3d5773d4cc12a5474643446395060a9ca602fd1a2221869ab3e4ab5effc4fa9443de37b716647bde64b4e59313d8941a9364289bb611e4c727f7d2919ba78245e0bc14dab402f75cd2a2a892ba9b9f5cc5217b3cc0d831bbba2a6140c827da644dd472e60f81fb05b7f981cad89c8ca5a68a0bd12b196286c617286d99176981ca817232c09a452a5fa3e2a52389c14899dc56930675e22658e93509aaea52ca4ec586bb4833fc338a2e272b57951007483680a071027a53c3726782b2841a13d156441bc01b6c22254a640731a392e1d492d7c9a71e7e25e146b9e2d3a32c782b1dad3c5f14ab8e0a25a6f07bd31209bd1933a42c6cbb1d88338644bec736733d1a70e9a42447248aa2063b6a8c046334e290856acc4c33f30cd65d4a816c57787e2c2fbb0c336a3a0d691b5fc5002e21985f1140c22d380897967373a9dea37c3f74472e828334fa3a666742cadf319c9d8c0c2d4cae8f602a9a89c7922bfe3570c28a417d430c3ad3327322a3528f0706d15199e335ba856664ce5ceff56279105a5a642696616bd207ca354994d6e9a1795e034f6553ecb05268d4a657b55a277a93f4b55ba324462a71687b757aa61088454d51978a405c87c2e5a0b8bd7f007014c364cf915815b7c14539bca1321df14cc7c72ce76284f93f5641374255ec1bb2d8b6432e496ba1b24b149ce99607f9a044e290691b42667420a52e93878af2472dbc49fb0339cf64925622c44d7d35ec83ca4193894fa059b0b7c2f08344a3ddc41114bca939332adf8cdddb79171b55d8bc15a72448236f52ec52b89078a0fdf14127deb725afb7931677405d13e15790f16e111435783af5cb2c7e8a44c690594488c4891be8699507cba1116a74e00e199a0908ce7a72f2d3c0a9d5b9f01a46d211a2bf80b05031290c0d54abbc18d6239447ed36cfcb863cf415e3771002300761d42a8c9d63af6fa206a8a73b9505c81724d04187046923094138b6d5654bd8840500794f3d87c122653f7d5c7a05641d89001886b922513adc71378c385a4a2f73e3b0c71228a23fca688f45255ff77b75bc6b04825c208f832f28291c2b87318ab052da64780864278925924f0944e6c51bbf4bfe0f14d9538b756b58413040704f51892941a60cc9ae40680b8b0c31c1a9a9bc592f6709d604513ad61b4115901ff607daa980b4cfa6d534697d8cb0a99aa914bc6cc0dc7658cc93a5689bf3840803f605a45ab79f3c12fcfa85e3bd3be8aa43d7f31a706e71c98489253b10f4b58b54601bdf37a9453e30a947c28f8743220da8f7aeab646198f73a69b0342ab3737668614200dbca301650164e003afd023dc827adb205af2178fef293326e5c9b107cdd8faa8e2f983229240de2839f44a7b75d00575bb641ec05ee2e11663402a17170a4a6214127abc8d1a45cc9947997b8b7c147ec9b871ebc99987e62707ecb37388796740bc419aad85d035307bc305303333b34c3f85065b6b9a1d8608cb774eb01a118ac76c3ec79ea8aabe33097761e44c2de140fd61363d77475adc36e9c31c7a909e9bc499b0537dc5e37cc94c359f832552aa008581681c0444cdb5681739e735db538726a54c9fd91389cbcc2a06a98132902e313131313131313131313131313131310101056874747073020f6578616d706c652e636f6d3a343433052a3a343433010b31302e302e302e313a32321080804080d095ffbc3190bf05a0dd9bffbc310c302e302e302d676f6c64656e";
 
 /// The generator seed of every seeded golden.
 const GOLDEN_SEED: [u8; 32] = [0x43; 32];
@@ -97,7 +100,7 @@ const GOLDEN_SYMBOL_LAYER: &str =
     "a9515151515151515151515151515151512d92752e69614799ea8467c10d252c76f79c85845cf23d54406ef49ab463ff0c0000000000000000000000000000000000000000000000000000000000000000010203043131313131313131313131313131313100000000000249f0232323232323232323232323232323232424242424242424242424242424242424242424242424242424242424242424252525252525252525252525252525252525252525252525252525252525252526262626262626262626262626262626";
 /// Pinned `H(reply cell)` of the fixture reply block producing `golden reply`.
 const GOLDEN_SURB_REPLY_DIGEST: &str =
-    "3a314348bfb2f75467dcc5e2df8101b6f4694ed02c4938bde599cc3eda0601cf";
+    "13be05eb7e74e9cae868f997001a52b960824a012d2fb5cc545091deecaac55a";
 
 /// Frozen signing domain of onion-exit descriptors.
 const EXIT_DESCRIPTOR_DOMAIN_TAG: &[u8] = b"rings-node:onion-exit-descriptor";
@@ -116,11 +119,14 @@ fn digest(bytes: &[u8]) -> String {
     hex(Sha256::digest(bytes).as_slice())
 }
 
-/// The route hop `seed`: DID and session key both fixed by `seed`.
+/// The route hop `seed`: DID, session key, and hybrid KEM key all fixed by `seed`.
 fn hop(seed: u8) -> OnionRouteHop {
     OnionRouteHop::new(
         Did::from(u32::from(seed)),
         fixture_secret(seed).pubkey(),
+        fixture_kem_secret(seed)
+            .public_key()
+            .expect("fixture kem pk"),
         FIXTURE_EPOCH,
     )
 }
@@ -232,15 +238,16 @@ fn test_uniform_layers_are_pinned() {
 /// The reply cell a reply block produces from a fixed value.
 #[test]
 fn test_surb_reply_cell_is_pinned() {
-    // υ = next ‖ χ_υ ‖ σ_υ ‖ x_υ from constants: the reply cell is a function of wire inputs only.
+    // υ = next ‖ χ_compact ‖ σ_υ ‖ x_υ from constants: the reply cell is a function of wire inputs only.
     let block = [
         [0x11; 20].as_slice(),
-        vec![0x22; 2919].as_slice(),
+        vec![0x22; ONION_COMPACT_HEADER_BYTES].as_slice(),
         [0x33; 32].as_slice(),
         fixture_expiry().to_wire_ms().to_be_bytes().as_slice(),
     ]
     .concat();
-    let surb = OnionSurb::decode(OnionLoopClass::DEFAULT, &block).expect("a reply block");
+    let credit = OnionCreditSurb::decode(OnionLoopClass::DEFAULT, &block).expect("a reply block");
+    let surb = OnionSurb::from(credit);
     let (next, cell) = surb.produce(b"golden reply").expect("produce");
 
     assert_eq!(next.to_string(), format!("0x{}", "11".repeat(20)));
@@ -326,6 +333,7 @@ fn exit_descriptor_body() -> OnionExitDescriptorBody {
         did: Did::from(0x0a0b_0c0d_u32),
         public_key: VerificationPublicKey::Secp256k1(PublicKey([0x06; 33])),
         delegatee_public_key: PublicKey([0x07; 33]),
+        kem_public_key: fixture_kem_secret(7).public_key().expect("fixture kem pk"),
         process_epoch: FIXTURE_EPOCH,
         node_type: OnlineNodeType::Native,
         network_id: TEST_NETWORK_ID,

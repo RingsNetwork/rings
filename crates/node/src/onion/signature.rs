@@ -48,7 +48,7 @@ pub const ONION_BACKEND_NAME_MAX_BYTES: usize = 32;
 ///
 /// Every fixed-width `invoke` result is encoded to `W(f)` bytes before sealing, independent of its
 /// runtime value. Including `16 KiB` alongside sub-KiB widths exercises L3's loop-class selection
-/// (`W + τ < C_b` requires `KiB64` once `W = 16 KiB` exceeds `KiB16`'s `C₀ = 13,449` bytes).
+/// (`W + τ < C_b` requires `KiB64` once `W = 16 KiB` exceeds `KiB32`'s `C₀ = 14,172` bytes).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum OnionWidthClass {

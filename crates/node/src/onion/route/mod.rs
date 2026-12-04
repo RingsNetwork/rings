@@ -83,35 +83,40 @@ impl OnionRouteRequest {
 }
 
 /// One hop selected for an onion loop: a node process registering a symbol.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OnionRouteHop {
     /// Hop DID.
     pub did: Did,
-    /// Hop session public key, which the loop's header blinds its layer to.
+    /// Hop session signing public key.
     pub delegatee_public_key: PublicKey<33>,
+    /// Hop ephemeral post-quantum hybrid KEM public key (`1,217` bytes) for KEM-Sphinx routing (#1404).
+    pub kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
     /// Process epoch `e_n` of the hop's registration (#834 D2).
     pub process_epoch: OnionProcessEpoch,
 }
 
 impl OnionRouteHop {
-    /// Build a route hop from its DID, session public key and process epoch.
+    /// Build a route hop from its DID, session public key, hybrid KEM public key, and process epoch.
     pub const fn new(
         did: Did,
         delegatee_public_key: PublicKey<33>,
+        kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
         process_epoch: OnionProcessEpoch,
     ) -> Self {
         Self {
             did,
             delegatee_public_key,
+            kem_public_key,
             process_epoch,
         }
     }
 
     /// Return the hop that registers the symbol of `descriptor`.
-    pub const fn of_symbol(descriptor: &OnionExitDescriptor) -> Self {
+    pub fn of_symbol(descriptor: &OnionExitDescriptor) -> Self {
         Self::new(
             descriptor.did,
             descriptor.delegatee_public_key,
+            descriptor.kem_public_key.clone(),
             descriptor.process_epoch,
         )
     }
@@ -285,7 +290,7 @@ pub(crate) fn select_onion_route_from_candidates(
     // `SESSION` shape and draws every DID once (its `taken` set), the symbol hop is the hop
     // `admit` projected from `exit`, and every candidate exit offers `service`
     // (`OnionRouteCandidates::from_validated_descriptors`).
-    let (hops, (_, exit)) = drawn.project_symbols(|(hop, _)| *hop);
+    let (hops, (_, exit)) = drawn.project_symbols(|(hop, _)| hop.clone());
     Ok(OnionRoute::new(service.clone(), hops, exit.clone()))
 }
 
@@ -429,7 +434,7 @@ fn select_loop<'x, X>(
     let mut taken = BTreeSet::new();
     let (intermediate, terminal) = symbols.try_map_with_later(|registrants, later| {
         let pending = PendingPositions::new(later, &guard_dids);
-        let drawn = *draw_weighted(
+        let drawn = draw_weighted(
             registrants.registrations.iter().filter(|(hop, _)| {
                 !taken.contains(&hop.did)
                     && admits_distinct_hops(pending, |did| *did == hop.did || taken.contains(did))
@@ -438,28 +443,31 @@ fn select_loop<'x, X>(
             quality_by_did,
             entropy,
         )
+        .cloned()
         .ok_or_else(invariant)?;
         taken.insert(drawn.0.did);
         Ok(drawn)
     })?;
-    let guard = **draw_weighted(
+    let guard = (*draw_weighted(
         guards.iter().filter(|hop| !taken.contains(&hop.did)),
         |hop| hop.did,
         quality_by_did,
         entropy,
     )
-    .ok_or_else(invariant)?;
+    .ok_or_else(invariant)?)
+    .clone();
     taken.insert(guard.did);
 
     OnionLoop::try_unfold(intermediate, terminal, |relay| match relay {
-        OnionLoopRelay::Guard => Ok(guard),
+        OnionLoopRelay::Guard => Ok(guard.clone()),
         OnionLoopRelay::Relay => {
-            let hop = *draw_weighted(
+            let hop = draw_weighted(
                 relays.0.iter().filter(|hop| !taken.contains(&hop.did)),
                 |hop| hop.did,
                 quality_by_did,
                 entropy,
             )
+            .cloned()
             .ok_or_else(invariant)?;
             taken.insert(hop.did);
             Ok(hop)
@@ -645,7 +653,12 @@ fn eligible_relays(
         .filter(|descriptor| descriptor.did != local)
         .filter_map(|descriptor| {
             descriptor.capabilities.onion_relay.map(|epoch| {
-                OnionRouteHop::new(descriptor.did, descriptor.delegatee_public_key, epoch)
+                OnionRouteHop::new(
+                    descriptor.did,
+                    descriptor.delegatee_public_key,
+                    descriptor.kem_public_key,
+                    epoch,
+                )
             })
         })
         .collect()

@@ -47,7 +47,7 @@ impl Protocol for OnionCircuitProtocol {
     }
 
     /// The onion data plane admits its own direct-edge traffic (#888): every cell is charged
-    /// `u(b) = b / 16 KiB` against the live link it arrived on, on receipt and before any
+    /// `u(b) = b / 32 KiB` against the live link it arrived on, on receipt and before any
     /// cryptography (#834 L9, see `circuit::admission`), so a sending neighbour is bounded by its
     /// link's unit budget. Core's per-origin message count would only throttle a link's
     /// constant-rate emission below `r`; the per-origin byte bucket still applies.

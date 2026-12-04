@@ -60,7 +60,7 @@ fn in_did_order(keys: &[DelegateeKey]) -> Vec<&DelegateeKey> {
 
 /// The relay hop of `key` at `epoch`.
 fn hop(key: &DelegateeKey, epoch: OnionProcessEpoch) -> OnionRouteHop {
-    OnionRouteHop::new(key.delegator_did(), key.delegatee_public_key(), epoch)
+    crate::onion::tests::fixture::fixture_route_hop(key, epoch)
 }
 
 /// A signed `tcp` registration of `key` at `epoch` on `network_id`, live until `expires_at_ms`.
@@ -97,6 +97,9 @@ fn online_descriptor(
                 .delegator_verification_pubkey()
                 .map_err(Error::CoreError)?,
             delegatee_public_key: key.delegatee_public_key(),
+            kem_public_key: crate::onion::tests::fixture::fixture_kem_for_delegatee(key)
+                .public_key()
+                .map_err(Error::CoreError)?,
             node_type: OnlineNodeType::Native,
             network_id,
             storage_redundancy: DATA_REDUNDANT,
@@ -432,7 +435,7 @@ fn draw_loop(
     let relays = RelayRegistrants::new(relays.to_vec());
     let admitted = symbols
         .iter()
-        .map(|registrants| relays.admit(registrants.iter(), |hop| **hop))
+        .map(|registrants| relays.admit(registrants.iter(), |hop| (*hop).clone()))
         .collect::<Vec<_>>();
     select_loop(
         OnionPipelineSymbols::new(&admitted).ok_or(Error::InvalidData)?,
@@ -441,7 +444,7 @@ fn draw_loop(
         entropy,
         |_| true,
     )
-    .map(|drawn| drawn.project_symbols(|(hop, _)| *hop).0)
+    .map(|drawn| drawn.project_symbols(|(hop, _)| hop.clone()).0)
 }
 
 /// The guard is drawn by quality weight, over the relays in DID order: after the exit's draw, a
@@ -512,8 +515,8 @@ fn test_hall_filter_keeps_the_sole_registrant_out_of_the_guard() -> Result<()> {
 
     let registrant_hop = relays
         .iter()
-        .copied()
         .find(|hop| hop.did == registrant)
+        .cloned()
         .ok_or(Error::InvalidData)?;
     let hops = draw_loop(
         &[vec![registrant_hop]],
@@ -658,13 +661,13 @@ fn test_select_loop_assigns_distinct_symbol_hops_when_possible() -> Result<()> {
         .map(|key| hop(key, TEST_PROCESS_EPOCH))
         .collect::<Vec<_>>();
     let (a, b) = match relays.as_slice() {
-        [first, second, ..] => (*first, *second),
+        [first, second, ..] => (first.clone(), second.clone()),
         _ => return Err(Error::InvalidData),
     };
 
     for draw in [0, 1, u64::MAX] {
         let hops = draw_loop(
-            &[vec![a], vec![a, b]],
+            &[vec![a.clone()], vec![a.clone(), b.clone()]],
             relays.as_slice(),
             &mut FixedEntropy::new([draw; 8]),
         )?;
@@ -675,7 +678,7 @@ fn test_select_loop_assigns_distinct_symbol_hops_when_possible() -> Result<()> {
     }
     assert!(matches!(
         draw_loop(
-            &[vec![a], vec![a]],
+            &[vec![a.clone()], vec![a]],
             relays.as_slice(),
             &mut FixedEntropy::new([]),
         ),
@@ -703,10 +706,10 @@ fn test_hall_filter_ignores_registrants_outside_the_relays() -> Result<()> {
         ),
         None => return Err(Error::InvalidData),
     };
-    let first = *relays.first().ok_or(Error::InvalidData)?;
+    let first = relays.first().cloned().ok_or(Error::InvalidData)?;
 
     let hops = draw_loop(
-        &[vec![phantom, first]],
+        &[vec![phantom.clone(), first.clone()]],
         relays.as_slice(),
         &mut FixedEntropy::new([]),
     )?;
@@ -835,16 +838,19 @@ fn test_registrants_keep_one_registration_per_did() -> Result<()> {
     };
     let relay = hop(first, TEST_PROCESS_EPOCH);
     let other = hop(second, TEST_PROCESS_EPOCH);
-    let relays = RelayRegistrants::new(vec![relay, other, relay]);
+    let relays = RelayRegistrants::new(vec![relay.clone(), other.clone(), relay.clone()]);
     assert_eq!(relays.0.len(), 2);
 
     let stale = hop(second, STALE_PROCESS_EPOCH);
-    let admitted = relays.admit([(relay, 'a'), (relay, 'b'), (stale, 'c')], |(hop, _)| *hop);
+    let admitted = relays.admit(
+        [(relay.clone(), 'a'), (relay.clone(), 'b'), (stale, 'c')],
+        |(hop, _)| hop.clone(),
+    );
 
     assert_eq!(admitted.dids(), [relay.did].as_slice());
     assert_eq!(
         admitted.registrations,
-        vec![(relay, (relay, 'a'))],
+        vec![(relay.clone(), (relay, 'a'))],
         "the first registration of a DID is kept, a stale hop is not admitted"
     );
     Ok(())
@@ -896,6 +902,9 @@ fn test_pipeline_route_selection_places_multi_stage_invoke_symbols() -> Result<(
                     .delegator_verification_pubkey()
                     .map_err(Error::CoreError)?,
                 delegatee_public_key: key.delegatee_public_key(),
+                kem_public_key: crate::onion::tests::fixture::fixture_kem_for_delegatee(key)
+                    .public_key()
+                    .map_err(Error::CoreError)?,
                 process_epoch: epoch,
                 node_type: OnlineNodeType::Native,
                 network_id: TEST_NETWORK_ID,

@@ -300,6 +300,8 @@ pub struct OnlineNodeDescriptorInfo {
     pub public_key: Value,
     /// Delegation encryption public key encoded with the core serde shape.
     pub delegatee_public_key: Value,
+    /// Hybrid post-quantum KEM encapsulation key encoded with the core serde shape.
+    pub kem_public_key: Value,
     /// Runtime class of the advertised node.
     pub node_type: OnlineNodeTypeInfo,
     /// Overlay network identifier the descriptor belongs to.
@@ -357,6 +359,8 @@ pub struct OnionExitDescriptorInfo {
     pub public_key: Value,
     /// Delegation encryption public key encoded with the core serde shape.
     pub delegatee_public_key: Value,
+    /// Hybrid post-quantum KEM encapsulation key encoded with the core serde shape.
+    pub kem_public_key: Value,
     /// Random process epoch encoded with the node serde shape.
     pub process_epoch: Value,
     /// Runtime class of the exit node.

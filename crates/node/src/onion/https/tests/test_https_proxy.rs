@@ -62,9 +62,9 @@ fn test_client_request_deserializes_optional_loop_class_and_aliases() {
     assert_eq!(default_req.class, None);
 
     for (raw, expected) in [
-        ("KiB16", OnionLoopClass::KiB16),
-        ("16KiB", OnionLoopClass::KiB16),
-        ("16 KiB", OnionLoopClass::KiB16),
+        ("KiB32", OnionLoopClass::KiB32),
+        ("32KiB", OnionLoopClass::KiB32),
+        ("32 KiB", OnionLoopClass::KiB32),
         ("KiB64", OnionLoopClass::KiB64),
         ("64KiB", OnionLoopClass::KiB64),
         ("64 KiB", OnionLoopClass::KiB64),

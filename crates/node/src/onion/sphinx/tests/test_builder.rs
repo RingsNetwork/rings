@@ -17,7 +17,7 @@ use rings_core::dht::Did;
 use super::admitted;
 use super::fixture_expiry;
 use super::fixture_rng;
-use super::hop_key;
+use super::hop_delegatee_key;
 use super::FIXTURE_EPOCH;
 use crate::onion::sphinx::builder::build_loop;
 use crate::onion::sphinx::builder::build_surb;
@@ -28,6 +28,7 @@ use crate::onion::sphinx::class::OnionLoopClass;
 use crate::onion::sphinx::layer::OnionApplication;
 use crate::onion::sphinx::layer::OnionArguments;
 use crate::onion::sphinx::layer::OnionLayerApplication;
+use crate::onion::tests::fixture::fixture_kem_for_delegatee;
 use crate::onion::tests::fixture::fixture_route_hop;
 use crate::onion::tests::fixture::session_loop;
 use crate::onion::OnionLoop;
@@ -41,10 +42,9 @@ fn client() -> Did {
     Did::from(99_u32)
 }
 
-/// The four hop keys of the fixture loop. A key's session half is drawn per call of `hop_key`,
-/// so each test holds one set and uses it for both the route and the peels.
+/// The four hop keys of the fixture loop.
 fn keys() -> [DelegateeKey; 4] {
-    [0, 1, 2, 3].map(hop_key)
+    [0, 1, 2, 3].map(hop_delegatee_key)
 }
 
 /// The route hop of `key`.
@@ -52,10 +52,18 @@ fn route_hop(key: &DelegateeKey) -> OnionRouteHop {
     fixture_route_hop(key, FIXTURE_EPOCH)
 }
 
+/// Admit `bytes` under the deterministic hybrid KEM key bound to `key`.
+fn admitted_for(
+    bytes: Vec<u8>,
+    key: &DelegateeKey,
+) -> crate::onion::sphinx::cell::OnionAdmittedCell {
+    admitted(bytes, &fixture_kem_for_delegatee(key))
+}
+
 /// Relay a cell through `key`, checking the relay's layer; return the cell and the DID it goes
 /// to.
 fn relay(bytes: Vec<u8>, key: &DelegateeKey) -> (Did, Vec<u8>) {
-    let admitted = admitted(bytes, key);
+    let admitted = admitted_for(bytes, key);
     assert_eq!(admitted.head().epoch, FIXTURE_EPOCH);
     assert_eq!(admitted.head().expiry, fixture_expiry(0));
     assert_eq!(admitted.head().application, OnionLayerApplication::Relay);
@@ -105,7 +113,7 @@ fn test_built_loop_runs_through_paid_hops() {
         arguments: consumed,
         value,
         surb,
-    } = admitted(cell, &keys[2]).step().expect("strong key")
+    } = admitted_for(cell, &keys[2]).step().expect("strong key")
     else {
         panic!("the symbol position");
     };
@@ -197,7 +205,7 @@ fn test_applications_must_match_the_symbol_positions() {
 
 /// The seven hop keys of the two-symbol fixture loop.
 fn keys_of_two() -> [DelegateeKey; 7] {
-    [0, 1, 2, 3, 4, 5, 6].map(hop_key)
+    [0, 1, 2, 3, 4, 5, 6].map(hop_delegatee_key)
 }
 
 /// The loop `g = 0, r = 1, h₁ = 2, r = 3, r = 4, h₂ = 5, r = 6, g = 0` of `keys` (n = 2, H = 8).
@@ -254,7 +262,7 @@ fn consume(
         arguments,
         value,
         surb,
-    } = admitted(bytes, key).step().expect("strong key")
+    } = admitted_for(bytes, key).step().expect("strong key")
     else {
         panic!("a symbol position");
     };
@@ -274,7 +282,7 @@ fn test_a_two_symbol_loop_hands_each_segment_to_its_consumer() {
     assert_eq!(next, did(1));
     let (next, cell) = relay(cell, &keys[1]);
     assert_eq!(next, did(2));
-    let admitted_h1 = admitted(cell, &keys[2]);
+    let admitted_h1 = admitted_for(cell, &keys[2]);
     let segment = *admitted_h1.layer().outbound.as_bytes();
     let OnionStep::Consumed {
         arguments: first,
@@ -296,7 +304,7 @@ fn test_a_two_symbol_loop_hands_each_segment_to_its_consumer() {
     let (next, cell) = surb.produce(b"v1").expect("h1 produces");
     assert_eq!(next, did(3));
     let cell = cell.into_bytes();
-    let at_relay = admitted(cell.clone(), &keys[3]);
+    let at_relay = admitted_for(cell.clone(), &keys[3]);
     assert_ne!(
         at_relay.layer().outbound.as_bytes(),
         &segment,
@@ -361,7 +369,7 @@ fn view_at(keys: &[DelegateeKey; 7], cell: Vec<u8>, outputs: [&[u8]; 2], stop: u
         let width = cell.len();
         let received = OnionCell::parse(&cell).expect("a cell");
         let class = received.class();
-        let admitted = admitted(cell, key);
+        let admitted = admitted_for(cell, key);
         let layer = admitted.layer().encode(&mac).to_vec();
         match admitted.step().expect("strong key") {
             OnionStep::Relayed { cell: next, .. } => {

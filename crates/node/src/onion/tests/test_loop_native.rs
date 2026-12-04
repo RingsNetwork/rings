@@ -23,7 +23,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
-use rings_core::ecc::PublicKey;
+use rings_core::dht::Did;
 use rings_test_support::with_hang_guard;
 
 use super::loop_network::open_policy;
@@ -32,6 +32,7 @@ use super::loop_network::LoopNetwork;
 use super::loop_network::SourceWorld;
 use super::loop_network::EVENT_BOUND;
 use crate::error::Error;
+use crate::error::OnionQueueAdmissionReason;
 use crate::error::Result;
 use crate::onion::circuit::OnionAlgebra;
 use crate::onion::https::OnionHttpsCall;
@@ -167,13 +168,13 @@ async fn test_a_denied_target_is_refused_at_the_open() -> Result<()> {
 }
 
 /// A session whose driver ends before `h` answers its open reports the driver's own error,
-/// never `ExitRefused` (#1118): with `r₀₂`'s session key off the curve, the client cannot build
-/// the open's loop, so the driver ends at its first send and `h` hears nothing.
+/// never `ExitRefused` (#1118): with an unconnected guard `g`, the open loop cannot leave on an
+/// up link, so the driver ends at its first send and `h` hears nothing.
 #[tokio::test]
 async fn test_a_session_ended_before_the_answer_is_not_refused() -> Result<()> {
     let network = network(OnionServiceName::tcp(), EchoWorld, open_policy()).await?;
-    let [g, mut r02, h, r11] = network.route_hops();
-    r02.delegatee_public_key = PublicKey([0xff; 33]);
+    let [mut g, r02, h, r11] = network.route_hops();
+    g.did = Did::from(0xdead_beef_u32);
     let route = network.route_over(OnionServiceName::tcp(), [g, r02, h, r11])?;
 
     let opened = network
@@ -187,7 +188,10 @@ async fn test_a_session_ended_before_the_answer_is_not_refused() -> Result<()> {
 
     assert!(matches!(
         opened,
-        Err(Error::OnionRouteError(OnionRouteError::LoopBuild(_)))
+        Err(Error::OnionQueueAdmission {
+            reason: OnionQueueAdmissionReason::LinkDown,
+            ..
+        })
     ));
     Ok(())
 }
@@ -269,8 +273,8 @@ async fn test_https_loop_fetches_through_the_session_target() -> Result<()> {
 /// Caller-selected loop class `b = 64 KiB` on the native handle: a `tcp` stream opened via
 /// [`NativeOnionCircuitHandle::open_tcp_stream_with_class`] and an `https` fetch sent via
 /// [`NativeOnionCircuitHandle::request_https`] (with [`OnionHttpsClientRequest::class`]) carry a
-/// 20 KiB payload (> `OnionFrame::data_capacity(KiB16) = 13,442`, ≤
-/// `OnionFrame::data_capacity(KiB64) = 62,594`) end to end over a `KiB64` loop.
+/// 20 KiB payload (> `OnionFrame::data_capacity(KiB32) = 14,165`, <=
+/// `OnionFrame::data_capacity(KiB64) = 46,933`) end to end over a `KiB64` loop.
 #[tokio::test]
 async fn test_caller_apis_open_tcp_and_https_sessions_at_chosen_loop_class() -> Result<()> {
     let class = OnionLoopClass::KiB64;

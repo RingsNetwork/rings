@@ -35,7 +35,7 @@
 //!
 //! # Laws
 //!
-//! * **Charging.** A cell is charged `u(b) = b / 16 KiB` by [`OnionAdmissionState::charge`] on
+//! * **Charging.** A cell is charged `u(b) = b / 32 KiB` by [`OnionAdmissionState::charge`] on
 //!   receipt, against the live link it arrived on, before its group element `α` is checked or its
 //!   key computed. The charge returns an [`OnionAdmissionCharge`]: an *affine* token (neither
 //!   `Clone` nor `Copy`, built only by `charge`) that records the arrival `arr` and the process
@@ -196,13 +196,13 @@ const ADMISSION_WINDOW_QUANTA: usize = 5;
 /// `N = V / Q` in the quantum domain.
 const ADMISSION_WINDOW_QUANTA_WIDE: u128 = ONION_ADMISSION_WINDOW_MS / ONION_EXPIRY_QUANTUM_MS;
 
-/// Per-sender (per-slot) budget `B`: units of 16 KiB per connection slot per aligned window of `N`
+/// Per-sender (per-slot) budget `B`: units of 32 KiB per connection slot per aligned window of `N`
 /// quanta.
 pub(crate) const ONION_ADMISSION_SENDER_UNITS: u32 = 16_384;
 
-/// Default per-slot floor `f`: units of 16 KiB reserved per connection slot in the global budget
-/// when `2·R·f ≤ G / 2`. At `1_024` units (`16 MiB`), one slot's floor covers at least one cell of
-/// the largest loop class (`MiB12`, `768` units) and divides `B` and `G` evenly.
+/// Default per-slot floor `f`: units of 32 KiB reserved per connection slot in the global budget
+/// when `2·R·f ≤ G / 2`. At `1_024` units (`32 MiB`), one slot's floor covers at least two cells of
+/// the largest loop class (`MiB12`, `384` units) and divides `B` and `G` evenly.
 pub(crate) const ONION_ADMISSION_SLOT_FLOOR_UNITS: u32 = 1_024;
 
 /// Global budget `G = 64·B` units per aligned window of `N` quanta. It is independent of the number
@@ -218,7 +218,7 @@ const _: () = assert!(
         && ONION_ADMISSION_SLOT_FLOOR_UNITS <= ONION_ADMISSION_SENDER_UNITS
 );
 
-/// Units of 16 KiB charged for one cell. A class-`b` cell costs `b / 16 KiB ≥ 1` units.
+/// Units of 32 KiB charged for one cell. A class-`b` cell costs `b / 32 KiB ≥ 1` units.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct OnionAdmissionUnits(NonZeroU32);
 
@@ -351,7 +351,7 @@ pub(crate) struct OnionAdmissionState {
     capacity: usize,
     /// Number of connection slots `0..slot_capacity`, aligned with `slot_roster.capacity()`.
     slot_capacity: usize,
-    /// Reserved per-slot floor `f` in units of 16 KiB.
+    /// Reserved per-slot floor `f` in units of 32 KiB.
     floor_units: u32,
     /// Shared pool `P = G − slot_capacity · f` for over-floor charges.
     pool_units: u32,
@@ -661,7 +661,7 @@ impl OnionAdmissionState {
         }
     }
 
-    /// The step `δ` on `Charge(link, u(b))` for a received cell: charge it `u(b) = b / 16 KiB`
+    /// The step `δ` on `Charge(link, u(b))` for a received cell: charge it `u(b) = b / 32 KiB`
     /// units, the units of its own class, and pair it with the token (#843). This is the only
     /// source of tokens outside this module, so a peel is always paid for, with its cell's units
     /// (see `sphinx::cell`).

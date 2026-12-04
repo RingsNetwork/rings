@@ -48,6 +48,8 @@ use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::ecc::elgamal::impls::secp256k1::encrypt_aead_with_rng;
 use rings_core::ecc::keccak256;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::PublicKey;
 use rings_core::ecc::SecretKey;
 use rings_core::ecc::VerificationPublicKey;
@@ -131,7 +133,7 @@ use crate::online::ONLINE_NODES_TOPIC;
 /// Both parts are one literal so a diff shows the version and the hash moving together.
 const PINNED: (u16, &str) = (
     8,
-    "045b6f10edbe575cab4e97e05295942c887b15ea1ca8edc5777256e5d8a87685",
+    "aece2fc11e845bb0ff0bbe62d07761965ea2d204d6085d55fe3d38d5dfa216c5",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -152,12 +154,17 @@ struct GoldenActor {
     did: Did,
     public_key: VerificationPublicKey,
     delegatee_key: DelegateeKey,
+    kem_public_key: Secp256k1MlKem768PublicKey,
 }
 
 impl GoldenActor {
     fn new(account_seed: u8, delegatee_seed: u8) -> Self {
         let account_key: SecretKey = fixture_secret(account_seed);
         let delegatee_secret_key: SecretKey = fixture_secret(delegatee_seed);
+        let kem_public_key = Secp256k1MlKem768SecretKey::from_seed(&[delegatee_seed; 96])
+            .unwrap()
+            .public_key()
+            .unwrap();
         let did = Did::from(account_key.address());
         let public_key = VerificationPublicKey::Secp256k1(account_key.pubkey());
         let delegatee_did = Did::from(delegatee_secret_key.address());
@@ -198,6 +205,7 @@ impl GoldenActor {
             did,
             public_key,
             delegatee_key,
+            kem_public_key,
         }
     }
 
@@ -311,6 +319,9 @@ fn format_goldens() -> (String, Vec<u8>) {
     tracer
         .trace_value(&mut samples, &alice.delegatee_key.delegation())
         .unwrap();
+    tracer
+        .trace_value(&mut samples, &alice.kem_public_key)
+        .unwrap();
     let mldsa_pk = rings_core::ecc::BoxedPublicKey::from_boxed(Box::new([0x44; 1312]));
     let slhdsa_pk = rings_core::ecc::PublicKey::<32>::from_exact_u8(&[0x53; 32]).unwrap();
     trace_enum_samples(&mut tracer, &mut samples, vec![
@@ -344,6 +355,7 @@ fn format_goldens() -> (String, Vec<u8>) {
         did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: pk33,
+        kem_public_key: alice.kem_public_key.clone(),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,
         storage_redundancy: 3,
@@ -366,6 +378,7 @@ fn format_goldens() -> (String, Vec<u8>) {
         did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: pk33,
+        kem_public_key: alice.kem_public_key.clone(),
         process_epoch: OnionProcessEpoch::new([0x42; 16]),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,
@@ -390,6 +403,7 @@ fn format_goldens() -> (String, Vec<u8>) {
         did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: pk33,
+        kem_public_key: alice.kem_public_key.clone(),
         process_epoch: OnionProcessEpoch::new([0x43; 16]),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,
@@ -596,6 +610,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
         did: alice.did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: alice.delegatee_key.delegatee_public_key(),
+        kem_public_key: alice.kem_public_key.clone(),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,
         storage_redundancy: 3,
@@ -621,6 +636,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
         did: alice.did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: alice.delegatee_key.delegatee_public_key(),
+        kem_public_key: alice.kem_public_key.clone(),
         process_epoch: OnionProcessEpoch::new([0x42; 16]),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,
@@ -654,6 +670,7 @@ fn descriptor_goldens() -> Vec<(String, Vec<u8>)> {
         did: alice.did,
         public_key: alice.public_key.clone(),
         delegatee_public_key: alice.delegatee_key.delegatee_public_key(),
+        kem_public_key: alice.kem_public_key.clone(),
         process_epoch: OnionProcessEpoch::new([0x43; 16]),
         node_type: OnlineNodeType::Native,
         network_id: GOLDEN_NETWORK_ID,

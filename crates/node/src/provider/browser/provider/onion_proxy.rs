@@ -306,8 +306,8 @@ impl BrowserOnionProxy {
     ///
     /// `url` is an absolute `https://` URL. `request` is an object with optional `method`,
     /// `headers`, `body`, `path` override, and `class` ([`OnionLoopClass`], defaulting to
-    /// [`OnionLoopClass::DEFAULT`], `16 KiB`; every hop on the loop sees `b` and each cell costs
-    /// `b / 16 KiB` admission units) fields. The returned Promise resolves to
+    /// [`OnionLoopClass::DEFAULT`], `32 KiB`; every hop on the loop sees `b` and each cell costs
+    /// `b / 32 KiB` admission units) fields. The returned Promise resolves to
     /// `{ status, headers, body, route }`.
     pub fn request(&self, url: String, request: JsValue) -> js_sys::Promise {
         let proxy = self.clone();
@@ -366,10 +366,10 @@ impl BrowserOnionProxy {
     }
 
     /// Send one typed HTTPS request through this proxy at `request.class` (or
-    /// [`OnionLoopClass::DEFAULT`], `16 KiB`, when `None`).
+    /// [`OnionLoopClass::DEFAULT`], `32 KiB`, when `None`).
     ///
     /// Every hop on the loop sees the selected class `b` (#834 leakage table), and each cell of
-    /// the loop costs `b / 16 KiB` admission units ([`OnionLoopClass::units`]).
+    /// the loop costs `b / 32 KiB` admission units ([`OnionLoopClass::units`]).
     /// Dropping the returned future ends its session immediately. Browser frontends
     /// should use this method when their own request lifecycle can be cancelled.
     pub async fn request_http(
@@ -386,7 +386,7 @@ impl BrowserOnionProxy {
     /// Send one typed HTTPS request through this proxy in a session of loop class `class` (`b`).
     ///
     /// Every hop on the loop sees `b` (#834 leakage table), and each cell of the loop costs
-    /// `b / 16 KiB` admission units ([`OnionLoopClass::units`]).
+    /// `b / 32 KiB` admission units ([`OnionLoopClass::units`]).
     /// Dropping the returned future ends its session immediately.
     pub async fn request_http_with_class(
         &self,

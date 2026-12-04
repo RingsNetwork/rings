@@ -89,7 +89,7 @@ use super::order::OnionSequenceGap;
 use super::pool::ONION_SURB_POOL_CAPACITY;
 use crate::onion::circuit::OnionExpiry;
 use crate::onion::circuit::ONION_ADMISSION_WINDOW_MS;
-use crate::onion::sphinx::cell::OnionSurb;
+use crate::onion::sphinx::cell::OnionCreditSurb;
 use crate::onion::sphinx::class::OnionLoopClass;
 
 /// `Δ = 2V`: the longest a session's reply direction may stay silent before the client fails
@@ -225,7 +225,7 @@ impl OnionClientSession {
     /// [`OnionSequenceExhausted`] once the sequence space is spent, since no `m` names it.
     pub(crate) fn credit(
         &self,
-        surbs: Vec<OnionSurb>,
+        surbs: Vec<OnionCreditSurb>,
     ) -> Result<OnionFrame, OnionSequenceExhausted> {
         self.forward
             .ok_or(OnionSequenceExhausted)

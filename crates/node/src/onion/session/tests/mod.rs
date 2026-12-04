@@ -38,8 +38,10 @@ use super::OnionTargetDigest;
 use crate::onion::circuit::OnionExpiry;
 use crate::onion::circuit::ONION_ADMISSION_WINDOW_MS;
 use crate::onion::sphinx::builder::build_surb;
+use crate::onion::sphinx::cell::OnionCreditSurb;
 use crate::onion::sphinx::cell::OnionSurb;
 use crate::onion::sphinx::class::OnionLoopClass;
+use crate::onion::tests::fixture::fixture_kem_for_delegatee;
 use crate::onion::OnionProcessEpoch;
 use crate::onion::OnionRouteHop;
 
@@ -61,15 +63,48 @@ fn return_path() -> [OnionRouteHop; 2] {
         let secret =
             SecretKey::try_from(format!("{byte:02x}").repeat(32).as_str()).expect("fixture scalar");
         let key = DelegateeKey::new_with_seckey(&secret).expect("fixture delegation");
+        let kem_pk = fixture_kem_for_delegatee(&key)
+            .public_key()
+            .expect("fixture kem pk");
         OnionRouteHop::new(
             key.delegator_did(),
             key.delegatee_public_key(),
+            kem_pk,
             OnionProcessEpoch::new([1; 16]),
         )
     })
 }
 
-/// `count` reply blocks expiring at `(3 + offset)·Q`, from a seeded RNG.
+/// `count` wire credit reply blocks of class `class` expiring at `(3 + offset)·Q`, from a seeded RNG.
+fn credit_surbs_of(
+    class: OnionLoopClass,
+    seed: u64,
+    count: usize,
+    offset: u128,
+) -> Vec<OnionCreditSurb> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let expiry = OnionExpiry::from_ms((3 + offset) * QUANTUM_MS).expect("on the grid");
+    (0..count)
+        .map(|_| {
+            build_surb(
+                return_path().iter(),
+                Did::from(9_u32),
+                class,
+                expiry,
+                &mut rng,
+            )
+            .expect("a reply block")
+            .0
+        })
+        .collect()
+}
+
+/// `count` wire credit reply blocks expiring at `(3 + offset)·Q`, from a seeded RNG.
+fn credit_surbs(seed: u64, count: usize, offset: u128) -> Vec<OnionCreditSurb> {
+    credit_surbs_of(CLASS, seed, count, offset)
+}
+
+/// `count` pooled reply blocks expiring at `(3 + offset)·Q`, from a seeded RNG.
 fn surbs(seed: u64, count: usize, offset: u128) -> Vec<OnionSurb> {
     surbs_of(CLASS, seed, count, offset)
 }
@@ -100,7 +135,7 @@ fn round_trip(frame: &OnionFrame) -> Vec<u8> {
 }
 
 /// `credit(m, υ…)` with the forward high-water mark `m`.
-fn credit(mark: u32, blocks: Vec<OnionSurb>) -> OnionFrame {
+fn credit(mark: u32, blocks: Vec<OnionCreditSurb>) -> OnionFrame {
     OnionFrame::Credit {
         mark: OnionSequence::new(mark),
         surbs: blocks,
@@ -137,8 +172,11 @@ fn test_frames_round_trip_at_their_width_bounds() {
         sequence: OnionSequence::FIRST,
         target: Some(Bytes::from_static(TARGET)),
     });
-    let widest_credit = credit(u32::MAX, surbs(10, OnionFrame::credit_capacity(CLASS), 0));
-    assert_eq!(OnionFrame::credit_capacity(CLASS), 4);
+    let widest_credit = credit(
+        u32::MAX,
+        credit_surbs(10, OnionFrame::credit_capacity(CLASS), 0),
+    );
+    assert_eq!(OnionFrame::credit_capacity(CLASS), 5);
     round_trip(&widest_credit);
 
     let overwide = OnionFrame::Data {
@@ -147,7 +185,7 @@ fn test_frames_round_trip_at_their_width_bounds() {
         payload: Bytes::from(vec![0; capacity + 1]),
     };
     assert!(overwide.encode(CLASS).is_err());
-    assert!(credit(0, surbs(11, 5, 0)).encode(CLASS).is_err());
+    assert!(credit(0, credit_surbs(11, 6, 0)).encode(CLASS).is_err());
     assert!(credit(0, Vec::new()).encode(CLASS).is_err());
 }
 
@@ -166,7 +204,7 @@ fn test_malformed_frames_are_rejected() {
     }
     .encode(CLASS)
     .expect("fits");
-    let mut partial = credit(7, surbs(12, 1, 0))
+    let mut partial = credit(7, credit_surbs(12, 1, 0))
         .encode(CLASS)
         .expect("fits")
         .to_vec();
@@ -339,16 +377,16 @@ fn opening(sequence: u32, payload: &'static [u8]) -> OnionFrame {
 /// block each, and `fin` both ways closes the session.
 #[test]
 fn test_exit_session_opens_acks_replies_and_closes() {
-    let mut blocks = surbs(40, 6, 0).into_iter();
+    let mut blocks = credit_surbs(40, 6, 0).into_iter();
     let mut session = OnionExitSession::new(arguments().digest, NOW_MS);
-    let mut next = || blocks.next().expect("a fixture block");
+    let mut next_credit = || blocks.next().expect("a fixture block");
 
     assert_eq!(
-        kinds(&session.forward(NOW_MS, opening(0, b"hello"), next())),
+        kinds(&session.forward(NOW_MS, opening(0, b"hello"), next_credit().into())),
         ["open example.com:443", "write hello"]
     );
-    let refill = credit(1, vec![next()]);
-    assert!(kinds(&session.forward(NOW_MS, refill, next())).is_empty());
+    let refill = credit(1, vec![next_credit()]);
+    assert!(kinds(&session.forward(NOW_MS, refill, next_credit().into())).is_empty());
     assert_eq!(
         session.reply_capacity(NOW_MS),
         None,
@@ -375,7 +413,10 @@ fn test_exit_session_opens_acks_replies_and_closes() {
         sequence: OnionSequence::new(1),
         target: None,
     };
-    assert_eq!(kinds(&session.forward(NOW_MS, fin, next())), ["shutdown"]);
+    assert_eq!(
+        kinds(&session.forward(NOW_MS, fin, next_credit().into())),
+        ["shutdown"]
+    );
     assert_eq!(
         kinds(&session.world(NOW_MS, OnionWorldRead::Eof)),
         ["fin 3", "close"],
@@ -439,8 +480,9 @@ fn test_exit_session_closes_immediately_on_client_fin_after_world_eof_and_ignore
 fn acked(blocks: &mut impl Iterator<Item = OnionSurb>) -> OnionExitSession {
     let mut session = OnionExitSession::new(arguments().digest, NOW_MS);
     let mut next = || blocks.next().expect("a fixture block");
+    let _ = next();
     session.forward(NOW_MS, opening(0, b""), next());
-    session.forward(NOW_MS, credit(1, vec![next()]), next());
+    session.forward(NOW_MS, credit(1, credit_surbs(999, 1, 0)), next());
     assert_eq!(kinds(&session.opened(NOW_MS, true)), ["data 0 0"]);
     session
 }
@@ -467,10 +509,10 @@ fn test_exit_session_holds_world_bytes_until_credit_returns() {
         "held bytes pause reads"
     );
 
-    let mut fresh = surbs(46, 2, 2).into_iter();
+    let mut fresh = credit_surbs(46, 2, 2).into_iter();
     let refill = credit(1, vec![fresh.next().expect("a block")]);
     assert_eq!(
-        kinds(&session.forward(expired_ms, refill, fresh.next().expect("a block"))),
+        kinds(&session.forward(expired_ms, refill, fresh.next().expect("a block").into())),
         ["data 1 4"]
     );
     assert!(session.reply_capacity(expired_ms).is_some());
@@ -640,6 +682,7 @@ fn surbs_of(class: OnionLoopClass, seed: u64, count: usize, offset: u128) -> Vec
             )
             .expect("a reply block")
             .0
+            .into()
         })
         .collect()
 }
@@ -662,13 +705,13 @@ fn test_held_bytes_are_cut_to_each_blocks_capacity_then_fin() {
     assert!(OnionFrame::data_capacity(large) > small + 5);
     // The loop's own 16 KiB block arrives first and carries one 16 KiB cut; the 64 KiB block of
     // its credit carries the rest, which exceeds a 16 KiB block; the held fin waits for a block.
-    let mut fresh = surbs(56, 2, 2).into_iter();
-    let mut wider = surbs_of(large, 57, 1, 2).into_iter();
+    let mut fresh = credit_surbs(56, 2, 2).into_iter();
+    let mut wider = credit_surbs_of(large, 57, 1, 2).into_iter();
     assert_eq!(
         kinds(&session.forward(
             expired_ms,
             credit(1, vec![wider.next().expect("a wide block")]),
-            fresh.next().expect("a block"),
+            fresh.next().expect("a block").into(),
         )),
         [format!("data 1 {small}"), format!("data 2 {}", small + 5)]
     );
@@ -741,7 +784,7 @@ fn test_exit_session_refusal_and_credit_resumption() {
     // The open ack spends the session's only block.
     assert_eq!(kinds(&starved.opened(NOW_MS, true)), ["data 0 0"]);
     assert_eq!(starved.reply_capacity(NOW_MS), None);
-    let refill = credit(1, surbs(46, 4, 0));
+    let refill = credit(1, credit_surbs(46, 4, 0));
     assert!(kinds(&starved.forward(NOW_MS, refill, surb(47))).is_empty());
     assert_eq!(
         starved.reply_capacity(NOW_MS),
@@ -924,14 +967,14 @@ fn test_client_session_reads_a_first_abort_as_a_refusal() {
 fn test_credit_window_fills_to_its_target() {
     let window = OnionCreditWindow::DEFAULT;
 
-    assert_eq!(window.credit_loops(0, CLASS), 12);
-    assert_eq!(window.credit_loops(59, CLASS), 1);
-    assert_eq!(window.credit_loops(60, CLASS), 0);
+    assert_eq!(window.credit_loops(0, CLASS), 10);
+    assert_eq!(window.credit_loops(58, CLASS), 1);
+    assert_eq!(window.credit_loops(59, CLASS), 0);
     assert_eq!(window.credit_loops(64, CLASS), 0);
     assert_eq!(window.credit_loops(300, CLASS), 0);
     assert_eq!(
         OnionCreditWindow::new(10_000).credit_loops(0, CLASS),
-        ONION_SURB_POOL_CAPACITY / 5
+        ONION_SURB_POOL_CAPACITY / 6
     );
 }
 
@@ -982,7 +1025,7 @@ fn test_an_idle_session_sends_one_loop_per_half_window() {
     };
     let opened = window.control_loops(OnionControlStep::Refill, 0, CLASS, 0, 0);
     send(&mut credit, 0, opened);
-    assert_eq!(opened, 12, "the open fills the window");
+    assert_eq!(opened, 10, "the open fills the window");
 
     let mut last_forward_ms = 0;
     let mut loops = 0;
@@ -1040,7 +1083,7 @@ fn test_credit_window_caps_blocks_and_refills_every_loop_class() {
     let x = OnionExpiry::from_ms(150_000).expect("on the grid");
 
     for class in [
-        OnionLoopClass::KiB16,
+        OnionLoopClass::KiB32,
         OnionLoopClass::KiB64,
         OnionLoopClass::KiB256,
         OnionLoopClass::MiB1,

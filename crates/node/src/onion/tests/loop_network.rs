@@ -82,6 +82,7 @@ impl LoopNode {
         OnionRouteHop::new(
             self.did(),
             self.processor.delegatee_key().delegatee_public_key(),
+            self.processor.onion_kem_public_key(),
             self.processor.onion_process_epoch().get(),
         )
     }

@@ -25,12 +25,18 @@
 //! This module classifies instants and guards in-memory key rotation ([`SessionKeyRing`]); the
 //! process shell (`native::horizon`) drives renewal and exit.
 
+use std::sync::Arc;
 use std::sync::PoisonError;
 use std::sync::RwLock;
 
+use rand::RngCore;
 use rings_core::delegation::DelegateeKey;
 use rings_core::delegation::Delegation;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::swarm::signing_horizon_ms;
+#[cfg(test)]
+use rings_core::utils::SystemEntropy;
 
 use crate::error::Error;
 use crate::error::Result;
@@ -179,14 +185,35 @@ fn validate_delegation_renewal(
         })
 }
 
+/// Generate a fresh in-memory [`Secp256k1MlKem768SecretKey`] from `rng` without panicking.
+fn generate_ephemeral_kem_key(
+    mut rng: &mut (impl RngCore + ?Sized),
+) -> Arc<Secp256k1MlKem768SecretKey> {
+    loop {
+        if let Ok(key) = Secp256k1MlKem768SecretKey::random_with_rng(&mut rng) {
+            return Arc::new(key);
+        }
+    }
+}
+
+/// One synchronized session generation: its persisted [`DelegateeKey`] paired with its
+/// strictly in-memory forward-secret [`Secp256k1MlKem768SecretKey`] (#1404).
+#[derive(Clone, Debug)]
+struct SessionGeneration {
+    /// Delegated session signing key.
+    delegatee: DelegateeKey,
+    /// Ephemeral RAM-only hybrid KEM decapsulation key, zeroized when the last `Arc` drops.
+    onion_kem_secret: Arc<Secp256k1MlKem768SecretKey>,
+}
+
 /// Mutable state behind [`SessionKeyRing`].
 #[derive(Debug)]
 struct SessionKeyRingState {
-    /// Active key used for all new signatures and descriptor publications.
-    current: DelegateeKey,
-    /// Previous keys retained until their delegation expiry `e` so mail or onion hops sealed to a
-    /// prior key before descriptor republication settles can still be opened.
-    retained: Vec<DelegateeKey>,
+    /// Active generation used for all new signatures and descriptor publications.
+    current: SessionGeneration,
+    /// Previous generations retained until their delegation expiry `e` so mail or onion hops
+    /// sealed to a prior key before descriptor republication settles can still be opened.
+    retained: Vec<SessionGeneration>,
     /// Successful runtime rotations in this process lifetime.
     rotation_succeeded_total: u64,
     /// Failed runtime rotation attempts in this process lifetime.
@@ -195,8 +222,8 @@ struct SessionKeyRingState {
 
 /// Shared live session key and retained unexpired previous keys for a [`super::Processor`].
 ///
-/// Enforces the **Monotone horizon** (`h' > h`) and **No unsigned gap** laws across every clone
-/// of the processor.
+/// Enforces the **Monotone horizon** (`h' > h`), **No unsigned gap**, and **RAM-only forward-secret
+/// KEM rotation** laws across every clone of the processor (#1153, #1404).
 #[derive(Debug)]
 pub(crate) struct SessionKeyRing {
     /// Synchronized active and retained session key state.
@@ -204,11 +231,21 @@ pub(crate) struct SessionKeyRing {
 }
 
 impl SessionKeyRing {
-    /// Construct a key ring starting with `current`.
-    pub(crate) const fn new(current: DelegateeKey) -> Self {
+    /// Construct a key ring starting with `current` and a fresh KEM key drawn from [`SystemEntropy`].
+    #[cfg(test)]
+    pub(crate) fn new(current: DelegateeKey) -> Self {
+        Self::new_with_rng(current, &mut SystemEntropy)
+    }
+
+    /// Construct a key ring starting with `current` and a fresh KEM key drawn from `rng`.
+    pub(crate) fn new_with_rng(current: DelegateeKey, rng: &mut impl RngCore) -> Self {
+        let onion_kem_secret = generate_ephemeral_kem_key(rng);
         Self {
             state: RwLock::new(SessionKeyRingState {
-                current,
+                current: SessionGeneration {
+                    delegatee: current,
+                    onion_kem_secret,
+                },
                 retained: Vec::new(),
                 rotation_succeeded_total: 0,
                 rotation_failed_total: 0,
@@ -222,27 +259,55 @@ impl SessionKeyRing {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .current
+            .delegatee
+            .clone()
+    }
+
+    /// Return the active [`Secp256k1MlKem768PublicKey`] advertised in descriptors (#1404).
+    pub(crate) fn onion_kem_public_key(&self) -> Secp256k1MlKem768PublicKey {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current
+            .onion_kem_secret
+            .public_key_ref()
             .clone()
     }
 
     /// Return the [`DelegationHorizon`] of the active key.
     pub(crate) fn horizon(&self) -> DelegationHorizon {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        DelegationHorizon::of(&state.current.delegation())
+        DelegationHorizon::of(&state.current.delegatee.delegation())
     }
 
-    /// Return the active key followed by any retained previous keys that have not yet expired at
-    /// `now_ms` (`t < e`).
+    /// Return the active [`DelegateeKey`] followed by any retained previous keys that have not yet
+    /// expired at `now_ms` (`t < e`).
     pub(crate) fn decryption_keys_at(&self, now_ms: u128) -> Vec<DelegateeKey> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        std::iter::once(state.current.clone())
+        std::iter::once(state.current.delegatee.clone())
             .chain(
                 state
                     .retained
                     .iter()
                     .rev()
-                    .filter(|key| !key.delegation().is_expired_at(now_ms))
-                    .cloned(),
+                    .filter(|gen| !gen.delegatee.delegation().is_expired_at(now_ms))
+                    .map(|gen| gen.delegatee.clone()),
+            )
+            .collect()
+    }
+
+    /// Return the active [`Secp256k1MlKem768SecretKey`] followed by any retained previous KEM keys
+    /// whose delegations have not yet expired at `now_ms` (`t < e`, #1404).
+    pub(crate) fn onion_kem_keys_at(&self, now_ms: u128) -> Vec<Arc<Secp256k1MlKem768SecretKey>> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        std::iter::once(Arc::clone(&state.current.onion_kem_secret))
+            .chain(
+                state
+                    .retained
+                    .iter()
+                    .rev()
+                    .filter(|gen| !gen.delegatee.delegation().is_expired_at(now_ms))
+                    .map(|gen| Arc::clone(&gen.onion_kem_secret)),
             )
             .collect()
     }
@@ -253,20 +318,8 @@ impl SessionKeyRing {
         (state.rotation_succeeded_total, state.rotation_failed_total)
     }
 
-    /// Monadic `Result` Kleisli pipeline (`mint >=> validate_delegation_renewal >=> persist`) that
-    /// installs `next` while retaining the displaced unexpired key; any error from `mint`, pure
-    /// law validation, or `persist` short-circuits, increments `rotation_failed_total`, and leaves
-    /// the active key and retained list untouched.
-    ///
-    /// `persist` receives `(&current, &next)` **while the write lock is held**, so callers that
-    /// synchronize auxiliary components (such as transport session credentials) always roll back to
-    /// the exact committed `current` key even under concurrent renewal races.
-    ///
-    /// Laws:
-    /// - **Same delegator**: `next.delegator_did() == current.delegator_did()`.
-    /// - **No unsigned gap**: `next`'s delegation verifies at `now_ms` and `now_ms < h'`.
-    /// - **Monotone horizon**: `h' > h`. A renewal never shortens the signing horizon.
-    /// - **Transactional failure**: `Err(_)` preserves `state.current` and `state.retained`.
+    /// Convenience wrapper over [`Self::renew_with_rng`] using [`SystemEntropy`].
+    #[cfg(test)]
     pub(crate) fn renew_with<M, P>(
         &self,
         now_ms: u128,
@@ -277,20 +330,43 @@ impl SessionKeyRing {
         M: FnOnce(&DelegateeKey) -> Result<DelegateeKey>,
         P: FnOnce(&DelegateeKey, &DelegateeKey) -> Result<()>,
     {
+        self.renew_with_rng(now_ms, &mut SystemEntropy, mint, persist)
+    }
+
+    /// Monadic `Result` Kleisli pipeline (`mint >=> validate_delegation_renewal >=> persist`) that
+    /// installs `next` alongside a fresh in-memory [`Secp256k1MlKem768SecretKey`] while retaining
+    /// the displaced unexpired generation; any error short-circuits and leaves `state` untouched.
+    pub(crate) fn renew_with_rng<R, M, P>(
+        &self,
+        now_ms: u128,
+        rng: &mut R,
+        mint: M,
+        persist: P,
+    ) -> Result<(DelegateeKey, DelegationHorizon)>
+    where
+        R: RngCore + ?Sized,
+        M: FnOnce(&DelegateeKey) -> Result<DelegateeKey>,
+        P: FnOnce(&DelegateeKey, &DelegateeKey) -> Result<()>,
+    {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let outcome = mint(&state.current)
-            .and_then(|next| validate_delegation_renewal(&state.current, next, now_ms))
+        let outcome = mint(&state.current.delegatee)
+            .and_then(|next| validate_delegation_renewal(&state.current.delegatee, next, now_ms))
             .and_then(|(next, next_horizon)| {
-                persist(&state.current, &next).map(|()| (next, next_horizon))
+                persist(&state.current.delegatee, &next).map(|()| (next, next_horizon))
             });
         match outcome {
             Ok((next, next_horizon)) => {
+                let next_kem = generate_ephemeral_kem_key(rng);
                 state
                     .retained
-                    .retain(|key| !key.delegation().is_expired_at(now_ms));
-                let previous = std::mem::replace(&mut state.current, next.clone());
-                if !previous.delegation().is_expired_at(now_ms)
-                    && previous.delegatee_public_key() != state.current.delegatee_public_key()
+                    .retain(|gen| !gen.delegatee.delegation().is_expired_at(now_ms));
+                let previous = std::mem::replace(&mut state.current, SessionGeneration {
+                    delegatee: next.clone(),
+                    onion_kem_secret: next_kem,
+                });
+                if !previous.delegatee.delegation().is_expired_at(now_ms)
+                    && previous.delegatee.delegatee_public_key()
+                        != state.current.delegatee.delegatee_public_key()
                 {
                     state.retained.push(previous);
                 }
@@ -382,6 +458,7 @@ mod tests {
         let initial_pubkey = initial.delegatee_public_key();
         let initial_expires = initial.delegation().expires_at_ms();
         let ring = SessionKeyRing::new(initial);
+        let initial_kem_pubkey = ring.onion_kem_public_key();
         let h0 = ring.horizon().horizon_ms();
         let renew_ms = h0 - SIGNING_HORIZON_LEAD_MS;
 
@@ -396,6 +473,7 @@ mod tests {
         ));
         assert_eq!(ring.rotation_counts(), (0, 1));
         assert_eq!(ring.current().delegatee_public_key(), initial_pubkey);
+        assert_eq!(ring.onion_kem_public_key(), initial_kem_pubkey);
 
         // Wrong delegator DID is rejected.
         let wrong_did_key =
@@ -408,6 +486,7 @@ mod tests {
             Err(Error::VerifyError(_))
         ));
         assert_eq!(ring.rotation_counts(), (0, 2));
+        assert_eq!(ring.onion_kem_public_key(), initial_kem_pubkey);
 
         // Valid renewal at `h0 - R` advances `h1 > h0` and retains the previous key until `e0`.
         let renewed = match DelegateeKey::new_with_seckey_at(&delegator, ttl_ms, renew_ms) {
@@ -419,6 +498,8 @@ mod tests {
             Ok((_, horizon)) => horizon.horizon_ms(),
             Err(error) => panic!("valid renewal must succeed: {error}"),
         };
+        let renewed_kem_pubkey = ring.onion_kem_public_key();
+        assert_ne!(renewed_kem_pubkey, initial_kem_pubkey);
         assert!(h1 > h0);
         assert_eq!(ring.rotation_counts(), (1, 2));
 
@@ -434,6 +515,15 @@ mod tests {
                 .map(|key| key.delegatee_public_key())
                 .collect();
             assert_eq!(keys, vec![renewed_pubkey, initial_pubkey]);
+            let kem_keys: Vec<_> = ring
+                .onion_kem_keys_at(instant)
+                .into_iter()
+                .map(|key| key.public_key_ref().clone())
+                .collect();
+            assert_eq!(kem_keys, vec![
+                renewed_kem_pubkey.clone(),
+                initial_kem_pubkey.clone()
+            ]);
         }
 
         // Once the previous delegation expires (`t > e0`), only the active key remains.
@@ -443,6 +533,12 @@ mod tests {
             .map(|key| key.delegatee_public_key())
             .collect();
         assert_eq!(keys_after_expiry, vec![renewed_pubkey]);
+        let kem_keys_after_expiry: Vec<_> = ring
+            .onion_kem_keys_at(initial_expires + 1)
+            .into_iter()
+            .map(|key| key.public_key_ref().clone())
+            .collect();
+        assert_eq!(kem_keys_after_expiry, vec![renewed_kem_pubkey]);
     }
 
     /// Law (**Renewal instant**, #1153): `renew_at_ms(c) = max(h − lead, c + ⌊(h − c) / 2⌋)`,
