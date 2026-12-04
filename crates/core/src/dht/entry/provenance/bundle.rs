@@ -505,7 +505,7 @@ mod tests {
                 delegation,
                 ttl_ms: 600_000,
                 ts_ms: 1_700_000_000_000 + u64::from(index),
-                sig: vec![0x42; 65],
+                sig: vec![0x42; crate::ecc::signers::hybrid::HYBRID_SIGNATURE_BYTES],
             },
         }
     }
@@ -521,7 +521,7 @@ mod tests {
         let many_wire = encode_proof_bundle(&many).expect("encode 32 batches");
 
         assert!(
-            many_wire.len() < single_wire.len() + 8_192,
+            many_wire.len() < single_wire.len() + 90_000,
             "expected shared delegation deduplication: single={} B, 32-batch={} B",
             single_wire.len(),
             many_wire.len()

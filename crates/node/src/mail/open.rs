@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
-use rings_core::ecc::elgamal::impls::secp256k1::AeadCiphertext;
+use rings_core::ecc::kem::KemAeadCiphertext;
 use rings_core::ecc::PublicKey;
 
 use super::envelope::mail_aad;
@@ -179,11 +179,11 @@ fn open_manifest(
         return None;
     }
     let aad = mail_aad(recipient);
-    let message = rings_codec::deserialize::<AeadCiphertext>(&ciphertext)
+    let message = rings_codec::deserialize::<KemAeadCiphertext>(&ciphertext)
         .ok()
         .and_then(|sealed| {
             keys.iter().find_map(|key| {
-                key.decrypt_elgamal_aead(&sealed, &aad)
+                key.decrypt_kem_aead(&sealed, &aad)
                     .ok()
                     .map(|plaintext| (plaintext, key.delegatee_public_key()))
             })

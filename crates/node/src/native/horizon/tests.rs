@@ -170,7 +170,9 @@ async fn test_run_signing_horizon_renews_in_process_across_multiple_horizons_and
     // Seal mail to the initial key before renewal so we can verify decryption after rotation.
     let recipient_before_renewal = MailRecipient {
         did: processor.did(),
-        encryption_key: initial_pubkey,
+        encryption_key: initial_key
+            .kem_public_key()
+            .expect("initial delegatee kem pubkey"),
     };
     let mail_bytes = b"Message-ID: <across-renewal@example.org>\r\n\r\nStill readable.\r\n";
     let sealed_to_initial =

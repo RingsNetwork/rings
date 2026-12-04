@@ -67,7 +67,7 @@ fn memory_recipient(processor: Arc<Processor>) -> MemoryRecipient {
 fn sealed_for(processor: &Processor) -> SealedMail {
     let target = MailRecipient {
         did: processor.did(),
-        encryption_key: processor.delegatee_key().delegatee_public_key(),
+        encryption_key: processor.delegatee_key().kem_public_key().unwrap(),
     };
     seal(MESSAGE, &target, &mut OsRng).unwrap()
 }

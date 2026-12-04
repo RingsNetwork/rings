@@ -72,7 +72,7 @@ fn test_seeded_rng_and_manual_clock_replay_session_ids_surbs_and_mail_seals() {
     let recipient_key = DelegateeKey::new_with_seckey(&fixture_secret(9)).expect("recipient key");
     let recipient = MailRecipient {
         did: recipient_key.delegator_did(),
-        encryption_key: recipient_key.delegatee_public_key(),
+        encryption_key: recipient_key.kem_public_key().expect("recipient kem key"),
     };
 
     let run_trace = |seed: u64| {

@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::pq::compute_delegatee_did;
+use super::pq::compute_session_keys_digest;
 use super::Account;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
 use crate::dht::Did;
@@ -8,55 +10,26 @@ use crate::ecc::keys::AccountVerifier;
 #[cfg(test)]
 use crate::ecc::keys::SignatureAlgorithm;
 use crate::ecc::keys::VerificationPublicKey;
-use crate::ecc::signers;
+use crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey;
 use crate::ecc::PublicKey;
 use crate::error::Error;
 use crate::error::Result;
 use crate::utils;
 
-/// Format canonical v1 delegation fields (where `delegatee_did` already commits to all session
-/// keys, as in [`super::HybridDelegation`]) into the signable payload string.
-pub(super) fn pack_delegation_v1_parts(
-    algorithm: &str,
-    delegator_did: Did,
-    delegatee_did: Did,
-    ts_ms: u64,
-    ttl_ms: u64,
-) -> String {
-    format!("rings-delegation-v1\n{algorithm}\n{delegator_did}\n{delegatee_did}\n{ts_ms}\n{ttl_ms}")
-}
-
-/// Format a delegator [`Account`] and v1 delegation parameters into the signable payload string.
-pub(super) fn pack_delegation_v1(
-    delegator: &Account,
-    delegatee_did: Did,
-    ts_ms: u64,
-    ttl_ms: u64,
-) -> String {
-    let verifier = delegator.account_verifier();
-    pack_delegation_v1_parts(
-        verifier.algorithm().as_str(),
-        verifier.did(),
-        delegatee_did,
-        ts_ms,
-        ttl_ms,
-    )
-}
-
 /// Format canonical v2 delegation fields (binding both `delegatee_did` and the `256`-bit
-/// `delegatee_kem_digest` commitment over `Secp256k1MlKem768PublicKey`) into the signable payload
-/// string.
+/// `session_keys_digest` commitment over `(Secp256k1MlDsa44PublicKey, delegatee_kem_digest)`) into
+/// the signable ASCII payload string (#1402, #1410).
 pub(super) fn pack_delegation_parts(
     algorithm: &str,
     delegator_did: Did,
     delegatee_did: Did,
-    delegatee_kem_digest: &[u8; 32],
+    session_keys_digest: &[u8; 32],
     ts_ms: u64,
     ttl_ms: u64,
 ) -> String {
     format!(
         "rings-delegation-v2\n{algorithm}\n{delegator_did}\n{delegatee_did}\n0x{}\n{ts_ms}\n{ttl_ms}",
-        hex::encode(delegatee_kem_digest),
+        hex::encode(session_keys_digest),
     )
 }
 
@@ -64,7 +37,7 @@ pub(super) fn pack_delegation_parts(
 pub(super) fn pack_delegation(
     delegator: &Account,
     delegatee_did: Did,
-    delegatee_kem_digest: &[u8; 32],
+    session_keys_digest: &[u8; 32],
     ts_ms: u64,
     ttl_ms: u64,
 ) -> String {
@@ -73,48 +46,99 @@ pub(super) fn pack_delegation(
         verifier.algorithm().as_str(),
         verifier.did(),
         delegatee_did,
-        delegatee_kem_digest,
+        session_keys_digest,
         ts_ms,
         ttl_ms,
     )
 }
 
 /// How a verification treats a delegation's delegator authorization: the delegator's signature
-/// over the delegation, the costly part of verifying it (an ECDSA public-key recovery for a
-/// secp256k1 delegator).
+/// over the delegation, the costly part of verifying it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DelegatorAuthorization {
     /// Verify the delegator's signature.
     Verify,
     /// The delegator's signature over this exact delegation was verified earlier: a delegation a
-    /// link resolved from its lessor table (#1089). Only its expiry and the delegatee's
+    /// link resolved from its lessor table (#1089). Only its expiry and the delegatee's hybrid
     /// signature remain to check. Crate-private, so that it comes only from
     /// `SlotEncoding::delegator_authorization`.
     Established,
 }
 
-/// A serializable authorization proof signed by a delegator for a delegatee key.
+/// Post-quantum hybrid session authorization signed by an [`Account`] delegator (#928, #1401,
+/// #1402, #1410).
 ///
-/// Physical wire-size constraint (`#1402`): browser WebRTC data channels enforce a `16,384`-byte
-/// message floor alongside `7,856`-byte `SLH-DSA-SHA2-128s` root signatures and `5,332`-byte
-/// `ConnectNode` offers. [`Delegation`] therefore binds the session's `1,217`-byte
-/// `Secp256k1MlKem768PublicKey` via its `32`-byte `Keccak-256` [`Self::delegatee_kem_digest`]
-/// signed directly by `delegator` (`MIN_MAX_MESSAGE_SIZE = 14,874 < 16,384`), while
-/// [`super::HybridDelegation`] provides the full inline `Secp256k1MlDsa44` carrier.
+/// Basis & Wire Invariants:
+/// - Embeds the explicit [`Secp256k1MlDsa44PublicKey`] (`1,345` bytes) for non-recoverable
+///   conjunctive `secp256k1` + `ML-DSA-44` session signature verification.
+/// - Commits the session's `1,217`-byte [`crate::ecc::kem::Secp256k1MlKem768PublicKey`] via its
+///   `32`-byte `Keccak-256` [`Self::delegatee_kem_digest`] so `MIN_MAX_MESSAGE_SIZE` (`16,346 B`)
+///   remains strictly below the `16,384`-byte browser WebRTC data-channel floor even under
+///   `7,856`-byte `SLH-DSA-SHA2-128s` root signatures.
+/// - `delegator_signature` signs [`Self::pack`] (`rings-delegation-v2`), binding both
+///   `delegatee_signing_pubkey` and `delegatee_kem_digest` with `256`-bit `Keccak-256` commitment
+///   strength across all 8 classical and post-quantum [`Account`] schemes.
 #[derive(Deserialize, Serialize, PartialEq, Eq, Debug, Clone)]
+#[serde(try_from = "UncheckedDelegation")]
 pub struct Delegation {
-    /// DID derived from the delegatee public signing key.
+    /// Derived 20-byte delegatee DID committing to `(delegatee_signing_pubkey, delegatee_kem_digest)`.
     pub(super) delegatee_did: Did,
+    /// Explicit hybrid session signing verification key (`1,345` bytes).
+    pub(super) delegatee_signing_pubkey: Secp256k1MlDsa44PublicKey,
     /// `32`-byte `Keccak-256` commitment over the session's `Secp256k1MlKem768PublicKey`.
     pub(super) delegatee_kem_digest: [u8; 32],
     /// Account identity that authorized this delegation.
     pub(super) delegator: Account,
-    /// Delegation lifetime.
+    /// Delegation lifetime in milliseconds.
     pub(super) ttl_ms: u64,
     /// Timestamp when the delegation was created in Unix epoch milliseconds.
     pub(super) ts_ms: u64,
     /// Delegator signature authorizing the delegatee key.
     pub(super) delegator_signature: Vec<u8>,
+}
+
+/// Raw deserialization mirror validated by [`Delegation::try_from`].
+#[derive(Deserialize)]
+#[serde(rename = "Delegation")]
+struct UncheckedDelegation {
+    /// Claimed delegatee DID checked against `(delegatee_signing_pubkey, delegatee_kem_digest)`.
+    delegatee_did: Did,
+    /// Embedded hybrid signing public key candidate.
+    delegatee_signing_pubkey: Secp256k1MlDsa44PublicKey,
+    /// Claimed `32`-byte KEM commitment digest.
+    delegatee_kem_digest: [u8; 32],
+    /// Claimed authorizing [`Account`].
+    delegator: Account,
+    /// Claimed TTL in milliseconds.
+    ttl_ms: u64,
+    /// Claimed creation timestamp in milliseconds.
+    ts_ms: u64,
+    /// Claimed delegator signature bytes.
+    delegator_signature: Vec<u8>,
+}
+
+impl TryFrom<UncheckedDelegation> for Delegation {
+    type Error = Error;
+
+    fn try_from(raw: UncheckedDelegation) -> Result<Self> {
+        Self::new(
+            raw.delegatee_signing_pubkey,
+            raw.delegatee_kem_digest,
+            raw.delegator,
+            raw.ttl_ms,
+            raw.ts_ms,
+            raw.delegator_signature,
+        )
+        .and_then(|delegation| {
+            if delegation.delegatee_did != raw.delegatee_did {
+                return Err(Error::DelegateeKeyMismatch {
+                    expected: raw.delegatee_did,
+                    actual: delegation.delegatee_did,
+                });
+            }
+            Ok(delegation)
+        })
+    }
 }
 
 /// Saturating expiration instant `ts_ms + ttl_ms` in Unix epoch milliseconds.
@@ -145,13 +169,41 @@ pub(super) const fn check_delegation_window_at(ts_ms: u64, ttl_ms: u64, at_ms: u
 }
 
 impl Delegation {
-    /// Pack the domain-separated delegator identity, delegatee DID, KEM commitment digest, and
-    /// validity period for signature verification.
+    /// Construct a structurally validated [`Delegation`] whose `delegatee_did` is deterministically
+    /// derived from `(delegatee_signing_pubkey, delegatee_kem_digest)`.
+    pub fn new(
+        delegatee_signing_pubkey: Secp256k1MlDsa44PublicKey,
+        delegatee_kem_digest: [u8; 32],
+        delegator: Account,
+        ttl_ms: u64,
+        ts_ms: u64,
+        delegator_signature: Vec<u8>,
+    ) -> Result<Self> {
+        let expected_sig_len = delegator.account_verifier().algorithm().signature_len();
+        if delegator_signature.len() != expected_sig_len {
+            return Err(Error::VerifySignatureFailed);
+        }
+        let delegatee_did = compute_delegatee_did(&delegatee_signing_pubkey, &delegatee_kem_digest);
+        Ok(Self {
+            delegatee_did,
+            delegatee_signing_pubkey,
+            delegatee_kem_digest,
+            delegator,
+            ttl_ms,
+            ts_ms,
+            delegator_signature,
+        })
+    }
+
+    /// Pack the domain-separated delegator identity, delegatee DID, `256`-bit session-keys
+    /// commitment digest, and validity period for signature verification.
     pub fn pack(&self) -> Vec<u8> {
+        let session_digest =
+            compute_session_keys_digest(&self.delegatee_signing_pubkey, &self.delegatee_kem_digest);
         pack_delegation(
             &self.delegator,
             self.delegatee_did,
-            &self.delegatee_kem_digest,
+            &session_digest,
             self.ts_ms,
             self.ttl_ms,
         )
@@ -161,15 +213,25 @@ impl Delegation {
     /// Allocation-free strict upper bound on the Postcard-encoded byte length of `self`, valid
     /// even before `delegator_signature` length verification.
     pub(crate) fn encoded_upper_bound_bytes(&self) -> usize {
-        // `delegatee_did` (20) + `delegatee_kem_digest` (32) + widest `Account::MlDsa44`
-        // (`1 + 2 + 1312 = 1315`) + `ttl_ms` (<= 10) + `ts_ms` (<= 10) + `delegator_signature`
-        // varint (<= 10) = 1397 <= 1432.
-        1_432usize.saturating_add(self.delegator_signature.len())
+        // `delegatee_did` (20) + `delegatee_signing_pubkey` (`33 + 2 + 1312 = 1347`) +
+        // `delegatee_kem_digest` (32) + widest `Account::MlDsa44` (`1 + 2 + 1312 = 1315`) +
+        // `ttl_ms` (<= 10) + `ts_ms` (<= 10) + `delegator_signature` varint (<= 10) = 2744 <= 2800.
+        2_800usize.saturating_add(self.delegator_signature.len())
     }
 
-    /// Return the DID derived from the delegatee public signing key.
-    pub fn delegatee_did(&self) -> Did {
+    /// Return the DID derived from the delegatee session keys.
+    pub const fn delegatee_did(&self) -> Did {
         self.delegatee_did
+    }
+
+    /// Borrow the explicit hybrid delegatee signing public key (`1,345` bytes).
+    pub const fn delegatee_signing_pubkey(&self) -> &Secp256k1MlDsa44PublicKey {
+        &self.delegatee_signing_pubkey
+    }
+
+    /// Return the classical `secp256k1` component (`33` bytes) of [`Self::delegatee_signing_pubkey`].
+    pub const fn delegatee_public_key(&self) -> PublicKey<33> {
+        self.delegatee_signing_pubkey.secp256k1()
     }
 
     /// Return the `32`-byte `Keccak-256` commitment digest over the session's
@@ -209,9 +271,17 @@ impl Delegation {
         delegation_expired_at(self.ts_ms, self.ttl_ms, at_ms)
     }
 
-    /// Verify the delegator's cryptographic signature over this delegation's packed transcript,
-    /// independent of wall-clock time.
+    /// Verify the delegator's cryptographic signature over this delegation's packed transcript and
+    /// check `delegatee_did` binding, independent of wall-clock time.
     pub(super) fn verify_delegator_signature(&self) -> Result<()> {
+        let expected_did =
+            compute_delegatee_did(&self.delegatee_signing_pubkey, &self.delegatee_kem_digest);
+        if self.delegatee_did != expected_did {
+            return Err(Error::DelegateeKeyMismatch {
+                expected: self.delegatee_did,
+                actual: expected_did,
+            });
+        }
         let auth_bytes = self.pack();
         if !self
             .delegator
@@ -240,24 +310,24 @@ impl Delegation {
         self.verify_delegator_signature()
     }
 
-    /// Verify a message signed by the delegatee key under this delegation.
+    /// Verify a `2,485`-byte hybrid message signature signed by the delegatee key under this
+    /// delegation.
     pub fn verify(&self, msg: &[u8], sig: impl AsRef<[u8]>) -> Result<()> {
         self.verify_at(msg, sig, utils::get_epoch_ms())
     }
 
-    /// Verify a message signed by the delegatee key at `at_ms`: the delegation must
-    /// have been live then, whatever it is now.
+    /// Verify a `2,485`-byte hybrid message signature signed by the delegatee key at `at_ms`.
     pub fn verify_at(&self, msg: &[u8], sig: impl AsRef<[u8]>, at_ms: u128) -> Result<()> {
         self.verify_under(msg, sig, at_ms, DelegatorAuthorization::Verify)
     }
 
-    /// Verify a message signed by the delegatee key at `at_ms` under `authorization`: the
-    /// delegation must have been live then, and its delegator's signature is verified unless
-    /// `authorization` is [`DelegatorAuthorization::Established`].
+    /// Verify a `2,485`-byte hybrid message signature signed by the delegatee key at `at_ms` under
+    /// `authorization`.
     ///
     /// Law: `verify_under(m, s, t, Established) = verify_at(m, s, t)` for every delegation whose
     /// delegator signature verifies; the validity window (`[ts_ms - TS_OFFSET_TOLERANCE_MS,
-    /// ts_ms + ttl_ms]`) and the delegatee's signature are checked under both.
+    /// ts_ms + ttl_ms]`) and both `secp256k1` + `ML-DSA-44` session signature halves are checked
+    /// under both.
     pub(crate) fn verify_under(
         &self,
         msg: &[u8],
@@ -265,14 +335,18 @@ impl Delegation {
         at_ms: u128,
         authorization: DelegatorAuthorization,
     ) -> Result<()> {
-        self.signer_under(msg, sig, at_ms, authorization).map(drop)
+        match authorization {
+            DelegatorAuthorization::Verify => self.verify_delegator_authorization_at(at_ms)?,
+            DelegatorAuthorization::Established => self.check_validity_window_at(at_ms)?,
+        }
+        if !self.delegatee_signing_pubkey.verify(msg, sig.as_ref()) {
+            return Err(Error::VerifySignatureFailed);
+        }
+        Ok(())
     }
 
-    /// The delegatee key that signed `msg` with `sig` at `at_ms` under `authorization`: the key
-    /// `sig` recovers to, once [`Self::verify_under`]'s checks pass, recovered once.
-    ///
-    /// Law: `verify_under(m, s, t, a) = signer_under(m, s, t, a).map(drop)`, and `Ok(k)` implies
-    /// `Did::from(k.address()) = self.delegatee_did`.
+    /// Verify `sig` over `msg` at `at_ms` under `authorization` and return the session's
+    /// classical `secp256k1` [`PublicKey<33>`].
     pub(crate) fn signer_under(
         &self,
         msg: &[u8],
@@ -280,37 +354,8 @@ impl Delegation {
         at_ms: u128,
         authorization: DelegatorAuthorization,
     ) -> Result<PublicKey<33>> {
-        match authorization {
-            DelegatorAuthorization::Verify => self.verify_delegator_authorization_at(at_ms)?,
-            DelegatorAuthorization::Established => self.check_validity_window_at(at_ms)?,
-        }
-        signers::secp256k1::recover(msg, sig)
-            .ok()
-            .filter(|key| Did::from(key.address()) == self.delegatee_did)
-            .ok_or(Error::VerifySignatureFailed)
-    }
-
-    /// Verify both the delegator authorization (and validity window at `at_ms`) and the delegatee
-    /// signature `sig` over `msg`, returning the recovered delegatee secp256k1 [`PublicKey<33>`].
-    pub fn recover_signer_at(
-        &self,
-        msg: &[u8],
-        sig: impl AsRef<[u8]>,
-        at_ms: u128,
-    ) -> Result<PublicKey<33>> {
-        self.signer_under(msg, sig, at_ms, DelegatorAuthorization::Verify)
-    }
-
-    /// Verify the delegation validity window at `at_ms` (assuming delegator authorization was
-    /// already verified and cached) and the delegatee signature `sig` over `msg`, returning the
-    /// recovered delegatee secp256k1 [`PublicKey<33>`].
-    pub fn recover_established_signer_at(
-        &self,
-        msg: &[u8],
-        sig: impl AsRef<[u8]>,
-        at_ms: u128,
-    ) -> Result<PublicKey<33>> {
-        self.signer_under(msg, sig, at_ms, DelegatorAuthorization::Established)
+        self.verify_under(msg, sig, at_ms, authorization)?;
+        Ok(self.delegatee_public_key())
     }
 
     /// Get the legacy secp256k1-compatible delegator public key.
@@ -354,17 +399,28 @@ impl Delegation {
 
 #[cfg(test)]
 impl Delegation {
+    /// Construct a valid widest-width [`Secp256k1MlDsa44PublicKey`] for envelope supremum tests.
+    fn widest_test_signing_pubkey() -> Secp256k1MlDsa44PublicKey {
+        let k256 = crate::ecc::SecretKey::from_bytes([1u8; 32])
+            .expect("scalar 1 is valid")
+            .pubkey();
+        let mldsa =
+            crate::ecc::signers::ml_dsa::MlDsa44PublicKey::from_boxed(Box::new([0u8; 1312]));
+        Secp256k1MlDsa44PublicKey::new(k256, mldsa).expect("zero ML-DSA-44 pk decodes")
+    }
+
     /// The delegation of the widest wire encoding: the widest account + signature pair
-    /// (`Account::SlhDsaSha2_128s`, `32` public-key bytes + `7,856` signature bytes) and every
-    /// varint field at its maximum.
-    ///
-    /// It authorizes nothing; it witnesses the envelope bounds of `consts`, which take its
-    /// encoded size in both delegation slots. That it is the widest is itself witnessed by
-    /// `test_the_widest_delegation_bounds_every_account`.
+    /// (`Account::SlhDsaSha2_128s`, `32` public-key bytes + `7,856` signature bytes), a full
+    /// `1,345`-byte `Secp256k1MlDsa44PublicKey`, `32`-byte `delegatee_kem_digest`, and every varint
+    /// field at its maximum.
     pub(crate) fn widest_for_test() -> Self {
+        let delegatee_signing_pubkey = Self::widest_test_signing_pubkey();
+        let delegatee_kem_digest = [u8::MAX; 32];
+        let delegatee_did = compute_delegatee_did(&delegatee_signing_pubkey, &delegatee_kem_digest);
         Self {
-            delegatee_did: Did::from(u32::MAX),
-            delegatee_kem_digest: [u8::MAX; 32],
+            delegatee_did,
+            delegatee_signing_pubkey,
+            delegatee_kem_digest,
             delegator: Account::SlhDsaSha2_128s(PublicKey([u8::MAX; 32])),
             ttl_ms: u64::MAX,
             ts_ms: u64::MAX,
@@ -373,10 +429,14 @@ impl Delegation {
     }
 
     /// A second widest delegation distinct from [`Self::widest_for_test`], so non-diagonal
-    /// (`origin != hop`) envelope supremum tests exercise `PacketRoute::Forwarded`.
+    /// (`origin != hop`) envelope supremum and proof-bundle tests exercise distinct delegations.
     pub(crate) fn widest_distinct_for_test() -> Self {
+        let delegatee_signing_pubkey = Self::widest_test_signing_pubkey();
+        let delegatee_kem_digest = [u8::MAX - 1; 32];
+        let delegatee_did = compute_delegatee_did(&delegatee_signing_pubkey, &delegatee_kem_digest);
         Self {
-            delegatee_did: Did::from(u32::MAX - 1),
+            delegatee_did,
+            delegatee_kem_digest,
             ..Self::widest_for_test()
         }
     }
@@ -385,12 +445,9 @@ impl Delegation {
     /// signature bytes).
     pub(crate) fn widest_classical_for_test() -> Self {
         Self {
-            delegatee_did: Did::from(u32::MAX),
-            delegatee_kem_digest: [u8::MAX; 32],
             delegator: Account::Bls12381(PublicKey([u8::MAX; 48])),
-            ttl_ms: u64::MAX,
-            ts_ms: u64::MAX,
             delegator_signature: vec![u8::MAX; SignatureAlgorithm::Bls12381.signature_len()],
+            ..Self::widest_for_test()
         }
     }
 

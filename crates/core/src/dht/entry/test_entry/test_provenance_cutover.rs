@@ -240,7 +240,7 @@ fn test_floor_bounds_proof_supremum_conflicting_retract_and_restart_floor() -> R
             delegation: Delegation::widest_for_test(),
             ttl_ms: u64::MAX,
             ts_ms: u64::MAX,
-            sig: vec![0xff; 65],
+            sig: vec![0xff; crate::ecc::signers::hybrid::HYBRID_SIGNATURE_BYTES],
         },
     };
     let one_encoded = super::super::provenance::encode_proof_bundle_bounded(
@@ -248,8 +248,8 @@ fn test_floor_bounds_proof_supremum_conflicting_retract_and_restart_floor() -> R
         MAX_PROOF_BUNDLE_BYTES,
     )
     .ok_or_else(|| Error::InvalidMessage("single widest proof must encode".into()))?;
-    // Single widest SLH-DSA-128s proof item includes 32 B `delegatee_kem_digest` (`8,611 B < 8,640`).
-    assert!(one_encoded.len() < 8_640);
+    // Single widest SLH-DSA-128s + Secp256k1MlDsa44 proof item (`12,379 B < 12,500`).
+    assert!(one_encoded.len() < 12_500);
     assert!(one_encoded.len() * crate::consts::ENTRY_DATA_MAX_LEN < MAX_PROOF_BUNDLE_BYTES);
     let shared_slh_batches: Vec<SignedDataMutation> = (0..ENTRY_PROOF_MAX_LEN)
         .map(|idx| {
@@ -269,7 +269,7 @@ fn test_floor_bounds_proof_supremum_conflicting_retract_and_restart_floor() -> R
         MAX_PROOF_BUNDLE_BYTES,
     )
     .ok_or_else(|| Error::InvalidMessage("single widest classical proof must encode".into()))?;
-    assert!(one_classical.len() * ENTRY_PROOF_MAX_LEN < MAX_PROOF_BUNDLE_BYTES);
+    assert!(one_classical.len() * crate::consts::ENTRY_DATA_MAX_LEN < MAX_PROOF_BUNDLE_BYTES);
 
     // Refusal law (#1401): when distinct `SLH-DSA-SHA2-128s` delegations exceed
     // `MAX_PROOF_BUNDLE_BYTES`, `check_tombstone_bound` refuses with `EntryElementsExceedMax`

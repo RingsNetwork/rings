@@ -467,7 +467,7 @@ fn test_e2e_protocol_accepts_non_secp256k1_delegator_account_and_rejects_delegat
         SecretKey::try_from("2544acda37415a476d42312969926dc48e529867036cec71922d4177ea9c1038")
             .unwrap();
     let mut builder = DelegationBuilder::new(delegator_entity.to_string(), "secp256r1".to_string());
-    let proof = builder.unsigned_proof();
+    let proof = builder.unsigned_proof().unwrap();
     let sig = signers::secp256r1::sign(&signing_key, &signers::secp256r1::hash(proof.as_bytes()))
         .unwrap();
     builder = builder.set_delegator_signature(sig.to_vec());
@@ -515,18 +515,43 @@ fn test_e2e_protocol_accepts_non_secp256k1_delegator_account_and_rejects_delegat
         },
     ]);
 
-    let spoofed_delegatee = Did::from(SecretKey::random().address());
+    let spoofed_session = DelegateeKey::new_with_seckey(&SecretKey::random()).unwrap();
     assert!(
         protocol
             .decode(Wire {
                 from: sender_account_did,
-                origin_delegatee: spoofed_delegatee,
-                origin_kem_digest: sender_kem_digest,
+                origin_delegatee: spoofed_session.delegation().delegatee_did(),
+                origin_kem_digest: spoofed_session.delegation().delegatee_kem_digest(),
                 me: receiver_did,
                 payload: wire_bytes.as_ref(),
             })
             .is_err(),
-        "packet carrying a public key that does not hash to wire.origin_delegatee must be rejected"
+        "handshake carrying a KEM key not committed to wire.origin_kem_digest must be rejected"
+    );
+
+    let stream_frames = encrypt_stream_with_rng(
+        b"delegatee-bound stream frame",
+        uuid::Uuid::new_v4(),
+        sender_session.delegatee_public_key(),
+        recipient_key().public_key().unwrap(),
+        32,
+        &mut ChaCha20Rng::seed_from_u64(518),
+    )
+    .unwrap();
+    let stream_wire = E2ePacket::StreamFrame(stream_frames[0].clone())
+        .encode()
+        .unwrap();
+    assert!(
+        protocol
+            .decode(Wire {
+                from: sender_account_did,
+                origin_delegatee: spoofed_session.delegation().delegatee_did(),
+                origin_kem_digest: spoofed_session.delegation().delegatee_kem_digest(),
+                me: receiver_did,
+                payload: stream_wire.as_ref(),
+            })
+            .is_err(),
+        "stream frame carrying a sender_public_key that does not hash to wire.origin_delegatee must be rejected"
     );
 
     // Rogue ML-KEM-768 substitution under the exact same secp256k1 delegatee DID MUST fail!

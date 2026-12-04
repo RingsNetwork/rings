@@ -14,7 +14,6 @@ use super::HybridDelegation;
 use super::HybridDelegationBuilder;
 use crate::consts::DEFAULT_DELEGATION_TTL_MS;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
-use crate::ecc::kem::Secp256k1MlKem768PublicKey;
 use crate::ecc::SecretKey;
 use crate::ecc::SigningSecretKey;
 use crate::ecc::VerificationPublicKey;
@@ -71,10 +70,8 @@ fn hybrid_delegatee_supports_all_eight_classical_and_pq_account_delegators() {
         .expect("mint hybrid delegatee key");
         assert_eq!(key.delegator_did(), expected_delegator_did);
         // Key-separation law: signing and KEM `secp256k1` curve points MUST differ.
-        assert_ne!(
-            key.signing_public_key().secp256k1(),
-            key.kem_public_key().secp256k1()
-        );
+        let kem_pk = key.kem_public_key().expect("kem pk");
+        assert_ne!(key.signing_public_key().secp256k1(), kem_pk.secp256k1());
         key.verify_at(FIXED_EPOCH_MS).expect("key verifies");
 
         let msg = b"hybrid session signed payload";
@@ -83,10 +80,9 @@ fn hybrid_delegatee_supports_all_eight_classical_and_pq_account_delegators() {
             .verify_at(msg, sig.as_slice(), FIXED_EPOCH_MS)
             .expect("delegation verifies hybrid session signature");
 
-        // KEM encapsulation to `delegation.delegatee_kem_pubkey()` decapsulates via `HybridDelegateeKey`.
+        // KEM encapsulation to `kem_pk` decapsulates via `HybridDelegateeKey`.
         let domain = b"rings-session-kem";
-        let (ct, ss_enc) = key
-            .kem_public_key()
+        let (ct, ss_enc) = kem_pk
             .encapsulate_with_rng(domain, &mut rng)
             .expect("kem encapsulate");
         let ss_dec = key.decapsulate_kem(domain, &ct).expect("kem decapsulate");
@@ -99,7 +95,7 @@ fn hybrid_delegatee_supports_all_eight_classical_and_pq_account_delegators() {
             .set_ttl(DEFAULT_DELEGATION_TTL_MS)
             .set_ts(FIXED_EPOCH_MS);
         let proof = builder.unsigned_proof().expect("unsigned proof");
-        assert!(proof.starts_with("rings-delegation-v1\n"));
+        assert!(proof.starts_with("rings-delegation-v2\n"));
         let ext_sig = account_secret
             .sign_raw(proof.as_bytes())
             .expect("external account sign");
@@ -173,29 +169,11 @@ fn hybrid_delegatee_compact_128_byte_seed_persistence_and_tightness_rejection() 
     assert!(serde_json::from_value::<HybridDelegation>(del_json).is_err());
 
     // Tightness laws:
-    // 1. Reusing the signing `secp256k1` curve point in `delegatee_kem_pubkey` MUST fail `HybridDelegation::new`.
-    let reused_kem_pk = Secp256k1MlKem768PublicKey::new(
-        del.delegatee_signing_pubkey().secp256k1(),
-        del.delegatee_kem_pubkey().ml_kem_768().clone(),
-    )
-    .expect("valid kem pk components");
+    // 1. Wrong-length `delegator_signature` MUST fail `HybridDelegation::new` and deserialization.
     assert!(matches!(
         HybridDelegation::new(
             del.delegatee_signing_pubkey().clone(),
-            reused_kem_pk,
-            del.delegator().clone(),
-            del.ttl_ms(),
-            1_700_000_000_000,
-            vec![0u8; 2420],
-        ),
-        Err(Error::InvalidPublicKey)
-    ));
-
-    // 2. Wrong-length `delegator_signature` MUST fail `HybridDelegation::new` and deserialization.
-    assert!(matches!(
-        HybridDelegation::new(
-            del.delegatee_signing_pubkey().clone(),
-            del.delegatee_kem_pubkey().clone(),
+            del.delegatee_kem_digest(),
             del.delegator().clone(),
             del.ttl_ms(),
             1_700_000_000_000,
@@ -264,6 +242,7 @@ fn hybrid_delegatee_and_kem_are_bit_identical_under_simulation_runtime_replay() 
         let sig = delegatee.sign(b"sim-replay").expect("deterministic sign");
         let (ct, ss) = delegatee
             .kem_public_key()
+            .expect("kem pk")
             .encapsulate(b"sim-kem")
             .expect("deterministic encapsulate");
         (delegatee.dump().expect("dump"), sig, ct.to_bytes(), *ss)
@@ -281,13 +260,12 @@ fn delegatee_key_binds_independent_kem_seed_to_delegation_and_round_trips() {
     let mut rng = Hc128Rng::seed_from_u64(1402);
     let root = SecretKey::random_with_rng(&mut rng);
     let first = DelegateeKey::new_with_seckey_at(&root, 600_000, FIXED_EPOCH_MS).expect("first");
-    let first_json = serde_json::to_value(&first).expect("json");
-    let first_k256_sk: SecretKey =
-        serde_json::from_value(first_json["delegatee_secret_key"].clone()).expect("sk");
+    let mut bad_seed = *first.to_seed();
+    bad_seed[80] ^= 0x01;
 
-    // Swapping the ML-KEM-768 seed under an existing Delegation MUST fail `DelegateeKemDigestMismatch` (#1402).
+    // Swapping the ML-KEM-768 portion of the 128 B seed under an existing Delegation MUST fail `DelegateeKemDigestMismatch` (#1402).
     assert!(matches!(
-        DelegateeKey::try_from_parts_with_kem_seed(first.delegation(), first_k256_sk, [0x99; 64]),
+        DelegateeKey::try_from_seed_and_delegation(bad_seed, first.delegation()),
         Err(crate::error::Error::DelegateeKemDigestMismatch)
     ));
 

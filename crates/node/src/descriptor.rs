@@ -115,6 +115,13 @@ pub trait SignedDescriptor: Sized {
     /// This descriptor as heard at `heartbeat_at_ms`, its element's dot: the one unsigned field.
     fn heard_at(self, heartbeat_at_ms: u128) -> Self;
 
+    /// Optional descriptor-specific body binding check evaluated after signature verification
+    /// (for example `MailDescriptor` checking that its advertised `kem_public_key` matches the
+    /// signing delegation's `delegatee_kem_digest`).
+    fn descriptor_verify_body_binding(&self) -> bool {
+        true
+    }
+
     /// Verify the signature under the receiver's overlay `network_id`, the DID/public-key
     /// binding of the signer, and that the body states that same overlay, so a verified
     /// descriptor's stated overlay is the overlay it was signed for.
@@ -146,7 +153,7 @@ pub trait SignedDescriptor: Sized {
         };
         let domain =
             SigningDomain::new(<Self::Body as SignedDescriptorBody>::DOMAIN_TAG, network_id);
-        signature.verify_at(domain, &data, at_ms)
+        signature.verify_at(domain, &data, at_ms) && self.descriptor_verify_body_binding()
     }
 
     /// The last instant a reader holds this descriptor live: `min(ℓ, τ* + T + σ)`.

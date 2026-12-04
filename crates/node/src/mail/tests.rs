@@ -59,7 +59,7 @@ fn key() -> DelegateeKey {
 fn recipient_of(key: &DelegateeKey) -> MailRecipient {
     MailRecipient {
         did: key.delegator_did(),
-        encryption_key: key.delegatee_public_key(),
+        encryption_key: key.kem_public_key().unwrap(),
     }
 }
 
@@ -118,11 +118,12 @@ fn test_a_descriptor_seals_mail_to_the_key_that_signed_it() {
     let body = MailDescriptorBody {
         did: key.delegator_did(),
         public_key: key.delegation().delegator_verification_pubkey().unwrap(),
+        kem_public_key: key.kem_public_key().unwrap(),
         network_id: NETWORK,
         fresh_for_ms: 90_000,
         expires_at_ms: u64::try_from(now_ms + 90_000).unwrap(),
     };
-    let descriptor = MailDescriptor::new_signed(body, MessageSigner::new(&key, NETWORK))
+    let descriptor = MailDescriptor::new_signed(body.clone(), MessageSigner::new(&key, NETWORK))
         .unwrap()
         .heard_at(now_ms);
     let did = key.delegator_did();
@@ -130,6 +131,10 @@ fn test_a_descriptor_seals_mail_to_the_key_that_signed_it() {
         MailDescriptor::live_recipient([descriptor.clone()], did, now_ms, network)
     };
     assert_eq!(live(&descriptor, did, NETWORK), Some(recipient_of(&key)));
+    // Mismatched KEM public key is refused both at signing and at verification.
+    let mut wrong_kem_body = body;
+    wrong_kem_body.kem_public_key = super::tests::key().kem_public_key().unwrap();
+    assert!(MailDescriptor::new_signed(wrong_kem_body, MessageSigner::new(&key, NETWORK)).is_err());
     let mut altered = descriptor.clone();
     altered.body.fresh_for_ms -= 1;
     assert_eq!(live(&altered, did, NETWORK), None);

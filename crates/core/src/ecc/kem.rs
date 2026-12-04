@@ -19,6 +19,9 @@
 
 #![deny(missing_docs)]
 
+/// Post-quantum hybrid `Secp256k1MlKem768` + `ChaCha20-Poly1305` sealed envelope.
+pub mod aead;
+pub use aead::*;
 use hkdf::Hkdf;
 use ml_kem::kem::Decapsulate;
 use ml_kem::kem::KeyExport;

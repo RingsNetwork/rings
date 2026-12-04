@@ -10,8 +10,6 @@ use rand::RngCore;
 use rings_core::delegation::Account;
 use rings_core::delegation::DelegateeKey;
 use rings_core::delegation::Delegation;
-use rings_core::delegation::HybridDelegateeKey;
-use rings_core::delegation::HybridDelegation;
 use rings_core::dht::Did;
 use rings_core::ecc::keccak256;
 use rings_core::ecc::kem::Secp256k1MlKem768Ciphertext;
@@ -67,18 +65,11 @@ pub fn pack_turn_ticket_auth(
 /// Cryptographic client identity proof carried in an authenticated control-plane ticket request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnClientProof {
-    /// Post-quantum hybrid session delegation (`Secp256k1MlDsa44`).
-    HybridDelegation {
-        /// Public hybrid delegation record.
-        delegation: HybridDelegation,
-        /// `2,485`-byte hybrid session signature over [`pack_turn_ticket_auth`].
-        signature: Vec<u8>,
-    },
-    /// Session delegation (`DelegateeKey`).
+    /// Post-quantum hybrid session delegation (`DelegateeKey`, `Secp256k1MlDsa44`).
     Delegation {
-        /// Public delegation record.
+        /// Public hybrid delegation record.
         delegation: Delegation,
-        /// `65`-byte delegatee signature over [`pack_turn_ticket_auth`].
+        /// `2,485`-byte hybrid session signature over [`pack_turn_ticket_auth`].
         signature: Vec<u8>,
     },
     /// Direct root `Account` signature (`Secp256k1`, `Eip191`, `Bip137`, `Secp256r1`, `Ed25519`,
@@ -95,14 +86,6 @@ impl TurnClientProof {
     /// Verify this client proof against `transcript` at `at_ms`, returning `(did, auth_expires_cap_ms)`.
     pub fn verify_at(&self, transcript: &[u8], at_ms: u128) -> Result<(Did, u64)> {
         match self {
-            Self::HybridDelegation {
-                delegation,
-                signature,
-            } => {
-                delegation.verify_at(transcript, signature, at_ms)?;
-                let cap_ms = u64::try_from(delegation.expires_at_ms()).unwrap_or(u64::MAX);
-                Ok((delegation.delegator_did(), cap_ms))
-            }
             Self::Delegation {
                 delegation,
                 signature,
@@ -390,7 +373,7 @@ pub trait TurnClientSigner {
     }
 }
 
-impl TurnClientSigner for HybridDelegateeKey {
+impl TurnClientSigner for DelegateeKey {
     fn sign_turn_client_proof(&self, transcript: &[u8]) -> Result<TurnClientProof> {
         self.sign_turn_client_proof_with_rng(transcript, &mut SystemEntropy)
     }
@@ -401,16 +384,6 @@ impl TurnClientSigner for HybridDelegateeKey {
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<TurnClientProof> {
         let sig = self.sign_with_rng(transcript, rng)?;
-        Ok(TurnClientProof::HybridDelegation {
-            delegation: self.delegation(),
-            signature: sig.to_vec(),
-        })
-    }
-}
-
-impl TurnClientSigner for DelegateeKey {
-    fn sign_turn_client_proof(&self, transcript: &[u8]) -> Result<TurnClientProof> {
-        let sig = self.sign(transcript)?;
         Ok(TurnClientProof::Delegation {
             delegation: self.delegation(),
             signature: sig.to_vec(),

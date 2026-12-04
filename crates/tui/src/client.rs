@@ -756,7 +756,7 @@ impl NodeClient for HttpNodeClient {
             }
             DhtQueryTarget::RawEntryDid { entry_did } => {
                 // Do not call `fetchTopicMessages` on a raw `0x...` Entry DID because the server's
-                // `fetch_text_elements` hashes its string parameter via SHA-1 (`Entry::gen_did`),
+                // `fetch_text_elements` hashes its string parameter via truncated SHA-256 (`Entry::gen_did`),
                 // which would double-hash the raw DID and query the wrong VNode address.
                 let info_req = NodeInfoRequest {};
                 let info = self.rpc.node_info(&info_req).await?;

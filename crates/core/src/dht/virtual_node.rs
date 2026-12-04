@@ -8,13 +8,13 @@
 use std::collections::BTreeSet;
 
 use ethereum_types::H160;
-use sha1::Digest;
-use sha1::Sha1;
+use sha2::Digest;
+use sha2::Sha256;
 
 use crate::dht::Did;
 use crate::dht::DEFAULT_FINGER_TABLE_SIZE;
 
-/// Domain separation prefix mixed into SHA-1 virtual-node derivation.
+/// Domain separation prefix mixed into 160-bit truncated SHA-256 virtual-node derivation.
 const VIRTUAL_NODE_DOMAIN: &[u8] = b"rings:vnode";
 
 /// Maximum virtual storage positions derived per physical owner.
@@ -104,14 +104,14 @@ pub struct VirtualNode {
 }
 
 impl VirtualNode {
-    /// Derive one virtual position.
+    /// Derive one virtual position via domain-separated 160-bit truncated SHA-256 (#1410).
     pub fn derive(network_id: u32, owner_did: Did, index: u16) -> Self {
-        let mut hasher = Sha1::new();
+        let mut hasher = Sha256::new();
         hasher.update(VIRTUAL_NODE_DOMAIN);
         hasher.update(network_id.to_be_bytes());
         hasher.update(owner_did.as_bytes());
         hasher.update(index.to_be_bytes());
-        let bytes: [u8; 20] = hasher.finalize().into();
+        let [bytes @ .., _, _, _, _, _, _, _, _, _, _, _, _]: [u8; 32] = hasher.finalize().into();
         Self {
             owner_did,
             vnode_did: Did::from(H160::from(bytes)),

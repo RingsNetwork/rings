@@ -82,7 +82,7 @@ const GOLDEN_SESSION_ARGUMENTS: &str =
     "515151515151515151515151515151512d92752e69614799ea8467c10d252c76f79c85845cf23d54406ef49ab463ff0c00000000000000000000000000000000";
 /// Pinned `H(χ₁ ‖ y₀)` of the fixture loop's first cell.
 const GOLDEN_LOOP_CELL_DIGEST: &str =
-    "490374f59b9c77a6e825a1d70f22a288879d97a36085695d8767a290ad788c73";
+    "e0f3bbfb7ea212a1a34a163c51073744a81dbf39d1049a06cd7ab1f3a1a7e427";
 /// Pinned `t_⋄` of the fixture loop.
 const GOLDEN_LOOP_REPLY_TAG: &str = "64542fdd8b597b71e4d95d989f31d1d0";
 /// Pinned signing data of [`exit_descriptor_body`]: a lease, signing its freshness window and

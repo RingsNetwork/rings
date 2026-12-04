@@ -15,8 +15,8 @@ use k256::SecretKey as K256SecretKey;
 use rand::RngCore;
 use serde::Deserialize;
 use serde::Serialize;
-use sha1::Digest;
-use sha1::Sha1;
+use sha2::Digest;
+use sha2::Sha256;
 use subtle::CtOption;
 use zeroize::Zeroizing;
 
@@ -87,11 +87,13 @@ impl HashStr {
         HashStr(s.into())
     }
 
-    /// Compute the SHA-1 digest of raw bytes and encode it as lowercase hex.
+    /// Compute the 160-bit (`20`-byte) truncated SHA-256 digest of raw bytes and encode it as
+    /// lowercase hex (`40` hex chars, matching Chord `Did` ring geometry, #1410).
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        let mut hasher = Sha1::new();
+        let mut hasher = Sha256::new();
         hasher.update(bytes);
-        HashStr(hex::encode(hasher.finalize()))
+        let [prefix @ .., _, _, _, _, _, _, _, _, _, _, _, _]: [u8; 32] = hasher.finalize().into();
+        HashStr(hex::encode(prefix))
     }
 
     /// Return the wrapped hash string.
@@ -374,25 +376,25 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn test_sha1_hashstr_matches_known_hex_input_vector() {
+    fn test_sha256_160_hashstr_matches_known_hex_input_vector() {
         let s = "65860affb4b570dba06db294aa7c676f68e04a5bf2721243ad3cbc05a79c68c0";
         let t: HashStr = s.into();
-        assert_eq!(t.0, "3e32a6d219dc2370ae3f35142eb9a411200aef0b");
+        assert_eq!(t.0, "f8d4caa9eaea7021e0bf99923f3db7f2d362bcd3");
     }
 
     #[test]
-    fn test_sha1_hashstr_matches_empty_ascii_and_binary_vectors() {
+    fn test_sha256_160_hashstr_matches_empty_ascii_and_binary_vectors() {
         assert_eq!(
             HashStr::from_bytes(b"").0,
-            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4"
         );
         assert_eq!(
             HashStr::from_bytes("hello".as_bytes()).0,
-            "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c"
         );
         assert_eq!(
             HashStr::from_bytes(&[0, 0xff, 0x80]).0,
-            "e4bc8a01806054986edd720593bc12f760eca5b9"
+            "f742b965f156c10374bc23aea96e3a8aff8facd6"
         );
     }
 

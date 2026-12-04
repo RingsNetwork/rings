@@ -11,8 +11,8 @@ use rings_rpc::protos::rings_node::PeerReliabilityInfo;
 use rings_rpc::protos::rings_node::SwarmInfo;
 use serde::Deserialize;
 use serde::Serialize;
-use sha1::Digest;
-use sha1::Sha1;
+use sha2::Digest;
+use sha2::Sha256;
 
 /// Maximum number of telemetry samples kept in the sparkline ring buffer.
 pub const TELEMETRY_HISTORY_CAPACITY: usize = 60;
@@ -589,7 +589,7 @@ pub struct HostedVNodeRow {
 /// Classification of a user-supplied DHT lookup query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DhtQueryTarget {
-    /// Human-readable topic or service name whose 160-bit Chord entry key is `SHA-1(topic)`.
+    /// Human-readable topic or service name whose 160-bit Chord entry key is `SHA-256(topic)[..20]`.
     TopicKey {
         /// Original topic or service name string.
         topic: String,
@@ -608,7 +608,7 @@ pub enum DhtQueryTarget {
 
 impl DhtQueryTarget {
     /// Parse a user query string into either a [`Self::RawEntryDid`] (when it is a 20-byte hex
-    /// identifier) or a [`Self::TopicKey`] (deriving its SHA-1 Chord ring key).
+    /// identifier) or a [`Self::TopicKey`] (deriving its 160-bit truncated SHA-256 Chord ring key).
     pub fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
         let hex_part = trimmed
@@ -621,12 +621,12 @@ impl DhtQueryTarget {
                 };
             }
         }
-        let mut hasher = Sha1::new();
+        let mut hasher = Sha256::new();
         hasher.update(trimmed.as_bytes());
-        let digest = hasher.finalize();
+        let [prefix @ .., _, _, _, _, _, _, _, _, _, _, _, _]: [u8; 32] = hasher.finalize().into();
         let mut hex_out = String::with_capacity(42);
         hex_out.push_str("0x");
-        for byte in digest {
+        for byte in prefix {
             use std::fmt::Write as _;
             let _ = write!(&mut hex_out, "{byte:02x}");
         }
@@ -874,7 +874,7 @@ mod tests {
         let topic = DhtQueryTarget::parse("rings-chat");
         assert_eq!(topic, DhtQueryTarget::TopicKey {
             topic: "rings-chat".to_string(),
-            derived_entry_did: "0x32b622ddf0f94698ac584873f52d05daebc39ee3".to_string(),
+            derived_entry_did: "0x333d8cb03b11836cb21ec1a555e8a9f80613a453".to_string(),
         });
     }
 

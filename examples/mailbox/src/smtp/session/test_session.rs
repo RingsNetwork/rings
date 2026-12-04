@@ -1,5 +1,4 @@
 use rings_node::prelude::rings_core::dht::Did;
-use rings_node::prelude::rings_core::ecc::SecretKey;
 use smtp_proto::MailFrom;
 use smtp_proto::RcptTo;
 
@@ -200,7 +199,11 @@ fn test_replies_encode_every_line_with_its_status() {
 fn test_a_directory_session_asks_its_shell_about_each_recipient() {
     let mailbox = |did: u32| MailRecipient {
         did: Did::from(did),
-        encryption_key: SecretKey::random().pubkey(),
+        encryption_key:
+            rings_node::prelude::rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random()
+                .unwrap()
+                .public_key()
+                .unwrap(),
     };
     let (d, e) = (mailbox(1), mailbox(2));
     let mut session = Session::new(Role::Directory, "gw.test", 100, 2);
@@ -216,12 +219,14 @@ fn test_a_directory_session_asks_its_shell_about_each_recipient() {
         (Lookup::Refused, 550),
         (Lookup::Offline, 451),
         (Lookup::Unavailable, 451),
-        (Lookup::Admitted(d), 250),
+        (Lookup::Admitted(d.clone()), 250),
     ] {
         assert_eq!(session.admit("d@a".to_owned(), lookup).code, reply);
     }
     assert_eq!(
-        session.admit("e@a".to_owned(), Lookup::Admitted(e)).code,
+        session
+            .admit("e@a".to_owned(), Lookup::Admitted(e.clone()))
+            .code,
         250
     );
     assert_eq!(
