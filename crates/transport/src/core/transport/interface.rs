@@ -57,23 +57,28 @@ pub fn custom_frame_wire(payload: Bytes) -> crate::error::Result<Bytes> {
 /// may resolve to less (for constrained media) so long as it meets [`MIN_MAX_MESSAGE_SIZE`].
 pub const MAX_CHANNEL_MESSAGE_SIZE: usize = 65536;
 
-/// Default and protocol-ceiling maximum byte size of a single handshake step payload (`4096`).
-pub const DEFAULT_MAX_HANDSHAKE_STEP_BYTES: usize = 4096;
+/// Default and protocol-ceiling maximum byte size of a single handshake step payload (`1800`).
+pub const DEFAULT_MAX_HANDSHAKE_STEP_BYTES: usize = 1800;
 
-/// Maximum number of signaling steps permitted in a multi-step transport handshake (`8`).
-pub const MAX_HANDSHAKE_STEPS: u8 = 8;
+/// Maximum number of signaling steps permitted in a multi-step transport handshake (`10`).
+pub const MAX_HANDSHAKE_STEPS: u8 = 10;
 
-/// Smallest `max_message_size` a transport connection may expose (`6105` bytes, #1130 / #1291 / #1367 / #1372).
+/// Smallest `max_message_size` a transport connection may expose (`16346` bytes, #1130 / #1291 / #1367 / #1372 / #1401 / #1402 / #1410).
 ///
-/// Every connection must fit the widest unchunked DHT control frame (`Message::Connect`) whole
-/// without chunk fragmentation:
-/// - Variant tag (`1`) + `ConnectStep::Continuation` (`1 + 1 + 1 + 16 = 19`) + `handshake` length
-///   varint (`2`) + `DEFAULT_MAX_HANDSHAKE_STEP_BYTES` (`4096`) + widest `DhtProtocolMode` (`11`)
-///   + `RelayCustody` (`1`) = `4130` message bytes;
-/// - Plus the widest `< 16 KiB` `MessagePayload` `LinkFrame` envelope (`1975` bytes, zero outer
-///   transport wrapper overhead): `4130 + 1975 = 6105`, witnessed with equality in `rings_core` by
+/// Every keyed connection must fit the widest unchunked DHT control frame (`Message::Connect`
+/// carrying `ConnectStep::InitialOffer` + `ConnectLinkKem::Offer`) whole without chunk
+/// fragmentation while staying strictly below the `16384`-byte browser WebRTC data-channel floor:
+/// - Variant tag (`1`) + `ConnectStep::InitialOffer` (`1`) + `handshake` length varint (`2`)
+///   + `DEFAULT_MAX_HANDSHAKE_STEP_BYTES` (`1800`) + widest `DhtProtocolMode` (`11`)
+///   + `RelayCustody` (`1`) + `ConnectLinkKem::Offer` (`1 + 1219 = 1220`) = `3036` message bytes;
+/// - Plus the widest `< 16 KiB` keyed-link `MessagePayload` envelope (`13284` bytes: one inline
+///   `SLH-DSA-SHA2-128s` origin delegation with `Secp256k1MlDsa44PublicKey` + `32`-byte KEM
+///   commitment, `2,485`-byte `Secp256k1MlDsa44` origin signature, and `37`-byte
+///   `WireForwarder::LinkMac`) and the `26`-byte `FrameKind::Encrypted` AEAD wrapper
+///   (`LINK_AEAD_OVERHEAD`):
+///   `3036 + 13284 + 26 = 16346`, witnessed with equality in `rings_core` by
 ///   `test_min_max_message_size_fits_widest_control_payloads_whole`.
-pub const MIN_MAX_MESSAGE_SIZE: usize = 6105;
+pub const MIN_MAX_MESSAGE_SIZE: usize = 16346;
 
 /// Decode the internal `0 = not negotiated` sentinel used by connection backends.
 #[cfg(any(

@@ -198,6 +198,7 @@ async fn test_a_refused_offer_is_logged_once_at_debug_and_answered() -> Result<(
         bytes::Bytes::from_static(b"never read: the slot refuses first"),
         node2.swarm.dht_protocol_mode(),
         node2.swarm.transport.dht.relay_custody(),
+        ConnectNode::test_kem_offer(),
     );
     let mut request = node2
         .swarm

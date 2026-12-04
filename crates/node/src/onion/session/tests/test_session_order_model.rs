@@ -322,7 +322,9 @@ fn synthetic_surb(id: u32, class: OnionLoopClass, expiry_ms: u128) -> OnionSurb 
     let expiry = OnionExpiry::from_ms(expiry_ms).expect("expiry lies on quantum grid");
     let expiry_u64 = u64::try_from(expiry.as_ms()).expect("expiry fits u64");
     raw[ONION_SURB_BYTES - 8..].copy_from_slice(&expiry_u64.to_be_bytes());
-    OnionSurb::decode(class, &raw).expect("canonical 2979-byte SURB decodes")
+    crate::onion::sphinx::cell::OnionCreditSurb::decode(class, &raw)
+        .expect("canonical 2760-byte SURB decodes")
+        .into()
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

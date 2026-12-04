@@ -456,7 +456,7 @@ impl RemoteHandshake for RestartableSeed {
         decode_handshake_payload(&Encoded::from(reply.answer))
     }
 
-    async fn accept_answer(&self, _answer: &MessagePayload) -> Result<()> {
+    async fn accept_answer(&self, _answer: &MessagePayload) -> Result<Option<MessagePayload>> {
         Err(Error::RemoteRpcError("401 Unauthorized".to_string()))
     }
 }

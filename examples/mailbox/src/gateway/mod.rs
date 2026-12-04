@@ -89,7 +89,7 @@ impl Gateway {
     pub async fn deliver(&self, to: &[Recipient], message: &[u8]) -> Result<(), MailGatewayError> {
         let mailboxes = to
             .iter()
-            .filter_map(|recipient| recipient.mailbox)
+            .filter_map(|recipient| recipient.mailbox.as_ref())
             .map(|mailbox| (mailbox.did, mailbox))
             .collect::<BTreeMap<_, _>>();
         let delivered = join_all(

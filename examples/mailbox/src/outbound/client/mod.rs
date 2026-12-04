@@ -323,7 +323,7 @@ fn server_name(exchanger: SocketAddr) -> rustls::pki_types::ServerName<'static> 
 
 /// A TLS client that accepts any certificate (the module doc).
 fn opportunistic_tls() -> Result<TlsConnector, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()?
         .dangerous()

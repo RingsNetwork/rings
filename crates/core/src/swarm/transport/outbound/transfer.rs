@@ -237,6 +237,11 @@ impl OutboundTransferRoute {
             permit,
         }
     }
+
+    /// Borrow the [`AdmittedConnection`] bound to this route.
+    pub(in crate::swarm::transport) const fn admitted(&self) -> &AdmittedConnection {
+        &self.admitted
+    }
 }
 
 impl OutboundTransfer {

@@ -920,6 +920,11 @@ pub enum Error {
         actual: crate::dht::Did,
     },
 
+    /// Delegatee `Secp256k1MlKem768` encapsulation key digest does not match the `32`-byte
+    /// commitment signed inside [`crate::delegation::Delegation`].
+    #[error("Delegatee ML-KEM-768 commitment digest does not match authorized delegation")]
+    DelegateeKemDigestMismatch,
+
     /// A frame was not sent: a delegation it carries expires within the lease margin, so it
     /// could expire in flight. Local: nothing reached the peer.
     #[error("Delegation expires within the lease margin; the frame is not sent")]

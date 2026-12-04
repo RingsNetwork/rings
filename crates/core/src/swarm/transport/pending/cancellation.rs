@@ -103,6 +103,7 @@ impl SwarmTransport {
                 return Ok(None);
             };
             self.rebind_pending_finger_updates(attempt, answering)?;
+            self.link_keys.remove_attempt(attempt);
             (answering, self.get_raw_connection(attempt.peer))
         };
         tracing::debug!(
@@ -187,6 +188,7 @@ impl SwarmTransport {
             return Ok(None);
         }
         self.cancel_pending_finger_updates(attempt)?;
+        self.link_keys.remove_attempt(attempt);
         Ok(Some(RetiredPendingConnection {
             was_offering,
             connection: self.get_raw_connection(attempt.peer),
@@ -242,6 +244,7 @@ impl SwarmTransport {
                 .into_iter()
                 .map(|expired| {
                     self.cancel_pending_finger_updates(expired.attempt)?;
+                    self.link_keys.remove_attempt(expired.attempt);
                     let connection = self.get_raw_connection(expired.attempt.peer);
                     Ok((expired, connection))
                 })

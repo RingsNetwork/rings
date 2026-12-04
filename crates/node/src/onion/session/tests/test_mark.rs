@@ -28,7 +28,7 @@ const V: u128 = ONION_ADMISSION_WINDOW_MS;
 /// the capacity is `k = ⌊(C₀ − 6) / |υ|⌋`, the most blocks whose frame fits `C₀ − 1` bytes.
 #[test]
 fn test_credit_frame_carries_its_mark() {
-    let bytes = round_trip(&credit(0x0102_0304, surbs(110, 1, 0)));
+    let bytes = round_trip(&credit(0x0102_0304, super::credit_surbs(110, 1, 0)));
     assert_eq!(bytes.len(), 5 + ONION_SURB_BYTES);
     assert_eq!(bytes[..5], [0x02, 0x01, 0x02, 0x03, 0x04], "02 ‖ m:u32");
     assert!(matches!(
@@ -123,14 +123,18 @@ fn test_exit_aborts_a_lost_last_frame_exposed_by_a_mark() {
     let mut blocks = surbs(120, 3, 0).into_iter();
     let mut session = acked(&mut blocks);
     let first = NOW_MS + 1;
+    let mut early_credit = super::credit_surbs(121, 1, 0);
     let mut early = surbs(121, 2, 0).into_iter();
-    let refill = credit(2, vec![early.next().expect("a block")]);
+    let _ = early.next();
+    let refill = credit(2, vec![early_credit.pop().expect("a block")]);
     assert!(kinds(&session.forward(first, refill, early.next().expect("a block"))).is_empty());
 
     // The keep-alive half a window later: it is echoed, and its blocks outlive `first + V`.
     let keep_alive = first + ONION_SESSION_ECHO_HORIZON_MS;
+    let mut late_credit = super::credit_surbs(122, 1, 5);
     let mut late = surbs(122, 2, 5).into_iter();
-    let refill = credit(2, vec![late.next().expect("a block")]);
+    let _ = late.next();
+    let refill = credit(2, vec![late_credit.pop().expect("a block")]);
     assert_eq!(
         kinds(&session.forward(keep_alive, refill, late.next().expect("a block"))),
         ["data 1 0"]
@@ -147,10 +151,14 @@ fn test_exit_aborts_a_lost_last_frame_exposed_by_a_mark() {
 fn test_exit_ignores_a_mark_at_or_below_the_next_sequence() {
     let mut blocks = surbs(130, 3, 0).into_iter();
     let mut session = acked(&mut blocks);
-    let mut fresh = surbs(131, 4, 2).into_iter();
-    let mut next = || fresh.next().expect("a block");
+    let mut fresh_credit = super::credit_surbs(131, 2, 2).into_iter();
+    let mut fresh = surbs(132, 2, 2).into_iter();
     for (at, mark) in [(NOW_MS + 1, 1), (NOW_MS + V / 2, 0)] {
-        session.forward(at, credit(mark, vec![next()]), next());
+        session.forward(
+            at,
+            credit(mark, vec![fresh_credit.next().expect("a credit block")]),
+            fresh.next().expect("a block"),
+        );
     }
     assert!(kinds(&session.tick(NOW_MS + 1 + V)).is_empty());
     assert!(!session.is_closed());

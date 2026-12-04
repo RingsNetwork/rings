@@ -3,7 +3,7 @@
 //! ```text
 //! enc(data(n, φ, w))       = 00 ‖ n:u32 ‖ φ ‖ w           |w| ≤ C₀ − 7
 //! enc(fin(n, φ))           = 01 ‖ n:u32 ‖ φ ‖ (|t|:u16 ‖ t  when T)
-//! enc(credit(m, υ₁ … υ_k)) = 02 ‖ m:u32 ‖ υ₁ ‖ … ‖ υ_k   |υ| = 2979, k ≥ 1
+//! enc(credit(m, υ₁ … υ_k)) = 02 ‖ m:u32 ‖ υ₁ ‖ … ‖ υ_k   |υ| = 2760, k ≥ 1
 //! enc(abort(n))            = 03 ‖ n:u32
 //! φ = T·2⁰,  T ⇒ w = |t|:u16 ‖ t ‖ w′                    the other bits of φ are 0
 //! ```
@@ -32,7 +32,7 @@
 //!   admits, is refused by `encode`, never truncated: [`OnionFrame::data_capacity`] is exactly
 //!   `C₀ − 7` for `data` without `T` (six bytes of frame, one of padding marker), and a `credit`
 //!   frame holds at most `k = ⌊(C₀ − 6) / |υ|⌋` blocks (the tag, `m` and the padding marker take
-//!   six bytes; `k = 4` at 16 KiB, Prop. SURB batching).
+//!   six bytes; `k = 5` at 32 KiB, Prop. SURB batching).
 //! - **Closure.** Every other tag byte, a reserved flag bit, a truncated field (`m` included), a
 //!   `credit` whose length after `m` is not a whole number of blocks, or is none, and trailing
 //!   bytes after `fin`'s target or after `abort` are rejected.
@@ -40,7 +40,7 @@
 use bytes::Bytes;
 use zeroize::Zeroizing;
 
-use crate::onion::sphinx::cell::OnionSurb;
+use crate::onion::sphinx::cell::OnionCreditSurb;
 use crate::onion::sphinx::cell::ONION_SURB_BYTES;
 use crate::onion::sphinx::class::OnionLoopClass;
 
@@ -119,7 +119,7 @@ pub(crate) enum OnionFrame {
         /// `m`, the sender's next forward sequence: every forward frame below it was sent.
         mark: OnionSequence,
         /// `υ₁ … υ_k`.
-        surbs: Vec<OnionSurb>,
+        surbs: Vec<OnionCreditSurb>,
     },
     /// `abort(n)`: the session failed at its sender; no reason is given, and `n` is
     /// informational (see the module documentation).
@@ -294,7 +294,7 @@ impl OnionFrame {
                 }
                 blocks
                     .iter()
-                    .map(|block| OnionSurb::decode(class, block).ok_or(OnionFrameError::Surb))
+                    .map(|block| OnionCreditSurb::decode(class, block).ok_or(OnionFrameError::Surb))
                     .collect::<Result<Vec<_>, _>>()
                     .map(|surbs| Self::Credit { mark, surbs })
             }
@@ -369,9 +369,9 @@ const _: () = assert!(
         && CREDIT_TAG != ABORT_TAG
 );
 
-// The D8 figure: four reply blocks fit a 16 KiB credit frame, and a data frame carries
-// `C₀ − 7 = 13442` bytes there (`C₀ = 13449`).
+// The D8 figure (#1404): five compressed-tail reply blocks (`2,760` B each) fit a `32 KiB`
+// `Credit` frame, and a `Data` frame carries `C₀ - 7 = 14,165` bytes there (`C₀ = 14,172`).
 const _: () = assert!(
-    OnionFrame::credit_capacity(OnionLoopClass::DEFAULT) == 4
-        && OnionFrame::data_capacity(OnionLoopClass::DEFAULT) == 13_442
+    OnionFrame::credit_capacity(OnionLoopClass::DEFAULT) == 5
+        && OnionFrame::data_capacity(OnionLoopClass::DEFAULT) == 14_165
 );

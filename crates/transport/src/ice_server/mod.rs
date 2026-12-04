@@ -180,7 +180,7 @@ impl FromStr for IceServer {
     }
 }
 
-/// Strip `pubkey` parameters and canonicalize `transport` query values on an ICE server URI.
+/// Strip `kem` discovery parameters and canonicalize `transport` query values on an ICE server URI.
 fn normalize_ice_query(raw_query: Option<&str>) -> String {
     let Some(raw_query) = raw_query else {
         return String::new();
@@ -191,7 +191,7 @@ fn normalize_ice_query(raw_query: Option<&str>) -> String {
             continue;
         }
         if let Some((key, value)) = pair.split_once('=') {
-            if key.eq_ignore_ascii_case("pubkey") {
+            if key.eq_ignore_ascii_case("kem") {
                 continue;
             }
             if key.eq_ignore_ascii_case("transport") {

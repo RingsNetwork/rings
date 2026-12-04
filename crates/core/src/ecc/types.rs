@@ -166,3 +166,126 @@ impl<'de, const SIZE: usize> Deserialize<'de> for PublicKey<SIZE> {
         }
     }
 }
+
+/// Heap-allocated fixed-width public-key representation (`Box<[u8; SIZE]>`) for wide
+/// post-quantum keys (`ML-DSA-44`, `ML-KEM-768`).
+///
+/// Law (Format-Indexed Heap Representation):
+/// - Stack footprint is a single pointer (`size_of::<usize>()`), avoiding `1 MiB` `wasm32` stack
+///   frames and accidental implicit `Copy` duplication.
+/// - Human-readable formats (`is_human_readable() == true`): Base58-check string (`base58_monero`).
+/// - Binary formats (`is_human_readable() == false`): length-checked byte slice (`serialize_bytes`
+///   / `deserialize_bytes` of exact length `SIZE`), traced as `BYTES` by `serde-reflection`.
+#[derive(PartialEq, Eq, Debug, Clone)]
+pub struct BoxedPublicKey<const SIZE: usize>(Box<[u8; SIZE]>);
+
+/// Serde visitor for deserializing [`BoxedPublicKey`] from Base58Check strings or byte slices.
+struct BoxedPublicKeyVisitor<const SIZE: usize>;
+
+impl<const SIZE: usize> BoxedPublicKey<SIZE> {
+    /// Wrap a heap-allocated fixed-size byte array.
+    pub const fn from_boxed(bytes: Box<[u8; SIZE]>) -> Self {
+        Self(bytes)
+    }
+
+    /// Copy `SIZE` exact public-key bytes onto the heap without staging a `[u8; SIZE]` array on
+    /// the caller's stack frame.
+    pub fn from_exact_u8(value: &[u8]) -> Result<Self> {
+        if value.len() != SIZE {
+            return Err(Error::PublicKeyBadFormat);
+        }
+        let boxed_slice: Box<[u8]> = value.to_vec().into_boxed_slice();
+        let boxed_array: Box<[u8; SIZE]> = boxed_slice
+            .try_into()
+            .map_err(|_| Error::PublicKeyBadFormat)?;
+        Ok(Self(boxed_array))
+    }
+
+    /// Borrow the canonical `SIZE`-byte slice.
+    pub fn as_bytes(&self) -> &[u8; SIZE] {
+        &self.0
+    }
+
+    /// Encode this public key as Base58-check (`base58_monero`).
+    pub fn to_base58_check(&self) -> Result<String> {
+        base58_monero::encode_check(self.0.as_slice()).map_err(|_| Error::Encode)
+    }
+}
+
+impl<const SIZE: usize> Serialize for BoxedPublicKey<SIZE> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where S: serde::ser::Serializer {
+        if serializer.is_human_readable() {
+            let encoded = base58_monero::encode_check(self.0.as_slice())
+                .map_err(serde::ser::Error::custom)?;
+            serializer.serialize_str(&encoded)
+        } else {
+            serializer.serialize_bytes(self.0.as_slice())
+        }
+    }
+}
+
+impl<'de, const SIZE: usize> serde::de::Visitor<'de> for BoxedPublicKeyVisitor<SIZE> {
+    type Value = BoxedPublicKey<SIZE>;
+
+    fn expecting(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(
+            formatter,
+            "a base58-check public key or {SIZE} canonical public-key bytes"
+        )
+    }
+
+    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+    where E: serde::de::Error {
+        let raw =
+            crate::base58_check::decode(value).map_err(|_| E::custom(Error::PublicKeyBadFormat))?;
+        BoxedPublicKey::from_exact_u8(&raw).map_err(E::custom)
+    }
+
+    fn visit_bytes<E>(self, value: &[u8]) -> std::result::Result<Self::Value, E>
+    where E: serde::de::Error {
+        BoxedPublicKey::from_exact_u8(value).map_err(E::custom)
+    }
+
+    fn visit_byte_buf<E>(self, value: Vec<u8>) -> std::result::Result<Self::Value, E>
+    where E: serde::de::Error {
+        if value.len() != SIZE {
+            return Err(E::custom(Error::PublicKeyBadFormat));
+        }
+        let boxed: Box<[u8; SIZE]> = value
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| E::custom(Error::PublicKeyBadFormat))?;
+        Ok(BoxedPublicKey(boxed))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where A: serde::de::SeqAccess<'de> {
+        let mut bytes = Vec::with_capacity(SIZE);
+        for index in 0..SIZE {
+            let byte: u8 = seq
+                .next_element()?
+                .ok_or_else(|| serde::de::Error::invalid_length(index, &self))?;
+            bytes.push(byte);
+        }
+        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+            return Err(serde::de::Error::invalid_length(SIZE + 1, &self));
+        }
+        let boxed: Box<[u8; SIZE]> = bytes
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| serde::de::Error::custom(Error::PublicKeyBadFormat))?;
+        Ok(BoxedPublicKey(boxed))
+    }
+}
+
+impl<'de, const SIZE: usize> Deserialize<'de> for BoxedPublicKey<SIZE> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where D: serde::de::Deserializer<'de> {
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_str(BoxedPublicKeyVisitor)
+        } else {
+            deserializer.deserialize_bytes(BoxedPublicKeyVisitor)
+        }
+    }
+}

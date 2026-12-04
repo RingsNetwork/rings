@@ -1101,8 +1101,8 @@ mod tests {
         assert!(matches!(queue.back(), Some(OnionExitEffect::Close)));
     }
 
-    /// A fixture reply block admissible at `60_000` (`2Q`), expiring at `90_000` (`3Q`).
-    fn fixture_surb(seed: u64) -> crate::onion::sphinx::cell::OnionSurb {
+    /// A fixture wire credit reply block admissible at `60_000` (`2Q`), expiring at `90_000` (`3Q`).
+    fn fixture_credit_surb(seed: u64) -> crate::onion::sphinx::cell::OnionCreditSurb {
         use rand::rngs::StdRng;
         use rand::SeedableRng;
         use rings_core::delegation::DelegateeKey;
@@ -1118,9 +1118,13 @@ mod tests {
             let secret = SecretKey::try_from(format!("{byte:02x}").repeat(32).as_str())
                 .expect("fixture scalar");
             let key = DelegateeKey::new_with_seckey(&secret).expect("fixture delegation");
+            let kem_pk = crate::onion::tests::fixture::fixture_kem_for_delegatee(&key)
+                .public_key()
+                .expect("fixture kem pk");
             OnionRouteHop::new(
                 key.delegator_did(),
                 key.delegatee_public_key(),
+                kem_pk,
                 OnionProcessEpoch::new([1; 16]),
             )
         });
@@ -1135,6 +1139,11 @@ mod tests {
         )
         .expect("a reply block")
         .0
+    }
+
+    /// A fixture pooled reply block admissible at `60_000` (`2Q`), expiring at `90_000` (`3Q`).
+    fn fixture_surb(seed: u64) -> crate::onion::sphinx::cell::OnionSurb {
+        fixture_credit_surb(seed).into()
     }
 
     /// A world whose writer enters `write` and stays `Poll::Pending` forever, recording when the
@@ -1652,7 +1661,7 @@ mod tests {
             .try_send(super::OnionExitInput {
                 frame: crate::onion::session::frame::OnionFrame::Credit {
                     mark: crate::onion::session::frame::OnionSequence::new(1),
-                    surbs: vec![fixture_surb(7)],
+                    surbs: vec![fixture_credit_surb(7)],
                 },
                 surb: Box::new(fixture_surb(8)),
                 received_at_ms: now_ms + 1_000,

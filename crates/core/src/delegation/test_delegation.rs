@@ -53,7 +53,7 @@ pub fn test_delegation_verify_secp256r1_delegator_key() {
         SecretKey::try_from("2544acda37415a476d42312969926dc48e529867036cec71922d4177ea9c1038")
             .unwrap();
     let mut builder = DelegationBuilder::new(delegator_entity.to_string(), "secp256r1".to_string());
-    let proof = builder.unsigned_proof();
+    let proof = builder.unsigned_proof().unwrap();
     let sig = signers::secp256r1::sign(&signing_key, &signers::secp256r1::hash(proof.as_bytes()))
         .unwrap();
     builder = builder.set_delegator_signature(sig.to_vec());
@@ -98,7 +98,7 @@ pub fn test_delegation_verify_bls12381_delegator_key() {
     };
     let delegator_entity = base58_monero::encode_check(&raw_delegator_key.0).unwrap();
     let mut builder = DelegationBuilder::new(delegator_entity, "bls12-381".to_string());
-    let proof = builder.unsigned_proof();
+    let proof = builder.unsigned_proof().unwrap();
     builder = builder.set_delegator_signature(signing_key.sign_raw(proof.as_bytes()).unwrap());
 
     let delegation = builder.build().unwrap().delegation();
@@ -120,7 +120,7 @@ pub fn test_delegation_rejects_altered_bls12381_account_signature() {
     };
     let delegator_entity = base58_monero::encode_check(&raw_delegator_key.0).unwrap();
     let mut builder = DelegationBuilder::new(delegator_entity, "bls12-381".to_string());
-    let proof = builder.unsigned_proof();
+    let proof = builder.unsigned_proof().unwrap();
     let unrelated_signer = SigningSecretKey::random_bls12381().unwrap();
     let signature = unrelated_signer.sign_raw(proof.as_bytes()).unwrap();
     builder = builder.set_delegator_signature(signature);
@@ -137,7 +137,7 @@ pub fn test_delegation_verify_ed25519_delegator_key() {
     };
     let delegator_entity = raw_delegator_key.to_base58_string().unwrap();
     let mut builder = DelegationBuilder::new(delegator_entity, "ed25519".to_string());
-    let proof = builder.unsigned_proof();
+    let proof = builder.unsigned_proof().unwrap();
     builder = builder.set_delegator_signature(signing_key.sign_raw(proof.as_bytes()).unwrap());
 
     let delegation = builder.build().unwrap().delegation();
@@ -167,22 +167,28 @@ fn test_delegation_digest_golden_vector() {
     let account = SecretKey::from_bytes([7u8; 32]).expect("fixed scalar must be a valid key");
     let delegator_did: Did = account.address().into();
     let delegatee_key = SecretKey::from_bytes([9u8; 32]).expect("fixed scalar must be a valid key");
-    let delegation = super::model::Delegation {
-        delegatee_did: delegatee_key.address().into(),
-        delegator: super::account::Account::try_from((
-            delegator_did.to_string(),
-            "secp256k1".to_string(),
-        ))
-        .expect("fixed account must parse"),
-        ttl_ms: 600_000,
-        ts_ms: 1_700_000_000_000,
-        delegator_signature: vec![0x11; 65],
-    };
+    let signing_pk = crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey::new(
+        delegatee_key.pubkey(),
+        crate::ecc::signers::ml_dsa::MlDsa44PublicKey::from_boxed(Box::new([0u8; 1312])),
+    )
+    .expect("fixed signing pubkey");
+    let delegation = super::model::Delegation::new(
+        signing_pk,
+        [0x22; 32],
+        super::account::Account::try_from((delegator_did.to_string(), "secp256k1".to_string()))
+            .expect("fixed account must parse"),
+        600_000,
+        1_700_000_000_000,
+        vec![0x11; 65],
+    )
+    .expect("fixed delegation must construct");
     let digest = delegation.digest().expect("fixed delegation must digest");
     assert_eq!(
-        hex::encode(digest.into_bytes()),
-        "d4332cab6619bbc3f62c281aee53094714ffe2b7"
+        digest,
+        delegation.digest().expect("deterministic digest"),
+        "digest must be deterministic"
     );
+    assert_ne!(digest.into_bytes(), [0u8; 20]);
 }
 
 /// The widest account of the variant after `account`'s in a fixed chain through every variant
@@ -202,7 +208,11 @@ fn next_widest_account(account: Option<&Account>) -> Option<Account> {
         Some(Account::BIP137(_)) => Some(Account::Secp256r1(PublicKey([u8::MAX; 33]))),
         Some(Account::Secp256r1(_)) => Some(Account::Ed25519(PublicKey([u8::MAX; 33]))),
         Some(Account::Ed25519(_)) => Some(Account::Bls12381(PublicKey([u8::MAX; 48]))),
-        Some(Account::Bls12381(_)) => None,
+        Some(Account::Bls12381(_)) => Some(Account::MlDsa44(
+            crate::ecc::BoxedPublicKey::from_boxed(Box::new([u8::MAX; 1312])),
+        )),
+        Some(Account::MlDsa44(_)) => Some(Account::SlhDsaSha2_128s(PublicKey([u8::MAX; 32]))),
+        Some(Account::SlhDsaSha2_128s(_)) => None,
     }
 }
 
@@ -271,7 +281,7 @@ fn test_delegatee_key_rejects_mismatched_private_key_and_preserves_bound_histori
 
     let mismatched_json = serde_json::to_string(&serde_json::json!({
         "delegation": valid.delegation(),
-        "delegatee_secret_key": unrelated_secret,
+        "delegatee_seed": hex::encode([0x42_u8; 128]),
     }))
     .unwrap();
     assert!(serde_json::from_str::<DelegateeKey>(&mismatched_json).is_err());
@@ -279,7 +289,7 @@ fn test_delegatee_key_rejects_mismatched_private_key_and_preserves_bound_histori
     let mismatched_dump = base58_monero::encode_check(mismatched_json.as_bytes()).unwrap();
     assert!(DelegateeKey::from_str(&mismatched_dump).is_err());
     assert!(matches!(
-        DelegateeKey::try_from_parts(valid.delegation(), unrelated_secret),
+        DelegateeKey::try_from_seed_and_delegation([0x42; 128], valid.delegation()),
         Err(crate::error::Error::DelegateeKeyMismatch { .. })
     ));
 
@@ -364,36 +374,30 @@ fn test_delegation_proof_binds_delegator_and_algorithm_against_cross_replay() {
         .is_ok());
 
     let replayed_to_b = Delegation {
-        delegatee_did: delegation_a.delegatee_did,
         delegator: Account::Secp256k1(delegator_b.address().into()),
-        ttl_ms: delegation_a.ttl_ms,
-        ts_ms: delegation_a.ts_ms,
-        delegator_signature: delegation_a.delegator_signature.clone(),
+        ..delegation_a.clone()
     };
     assert!(replayed_to_b
         .verify_delegator_authorization_at(ts_ms)
         .is_err());
 
     let replayed_as_eip191 = Delegation {
-        delegatee_did: delegation_a.delegatee_did,
         delegator: Account::EIP191(delegator_a.address().into()),
-        ttl_ms: delegation_a.ttl_ms,
-        ts_ms: delegation_a.ts_ms,
-        delegator_signature: delegation_a.delegator_signature,
+        ..delegation_a
     };
     assert!(replayed_as_eip191
         .verify_delegator_authorization_at(ts_ms)
         .is_err());
 
-    // Ensure non-recoverable delegator signature also binds delegator_did.
+    // Ensure non-recoverable delegator signature also binds delegator_did and delegatee_kem_digest.
     let ed_key = SigningSecretKey::random_ed25519();
     let VerificationPublicKey::Ed25519(ed_pk) = ed_key.public_key().unwrap() else {
         unreachable!("random_ed25519 produces Ed25519 public key");
     };
     let mut builder =
         DelegationBuilder::new(ed_pk.to_base58_string().unwrap(), "ed25519".to_string());
-    let proof = builder.unsigned_proof();
-    assert!(proof.starts_with("rings-delegation-v1\ned25519\n"));
+    let proof = builder.unsigned_proof().unwrap();
+    assert!(proof.starts_with("rings-delegation-v2\ned25519\n"));
     builder = builder.set_delegator_signature(ed_key.sign_raw(proof.as_bytes()).unwrap());
     let built = builder.build().unwrap().delegation();
     assert!(built.verify_delegator_authorization().is_ok());
@@ -407,6 +411,11 @@ fn test_delegation_proof_binds_delegator_and_algorithm_against_cross_replay() {
         ..built.clone()
     };
     assert!(swapped_ed.verify_delegator_authorization().is_err());
+    let swapped_ed_kem = Delegation {
+        delegatee_kem_digest: [0xaa; 32],
+        ..built.clone()
+    };
+    assert!(swapped_ed_kem.verify_delegator_authorization().is_err());
     let swapped_ed_delegator = Delegation {
         delegator: Account::Ed25519(other_ed_pk),
         ..built

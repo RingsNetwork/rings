@@ -2,8 +2,14 @@ pub mod bip137;
 pub mod bls;
 pub mod ed25519;
 pub mod eip191;
+/// Hybrid `secp256k1` + `ML-DSA-44` session signature scheme.
+pub mod hybrid;
+/// NIST FIPS 204 `ML-DSA-44` signature scheme.
+pub mod ml_dsa;
 pub mod secp256k1;
 pub mod secp256r1;
+/// NIST FIPS 205 `SLH-DSA-SHA2-128s` stateless hash-based signature scheme.
+pub mod slh_dsa;
 
 use ecdsa::EcdsaCurve;
 use elliptic_curve::scalar::IsHigh;

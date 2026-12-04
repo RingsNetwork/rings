@@ -489,22 +489,22 @@ async fn test_node_network_parameters_contract_is_complete_for_custom_transports
         Err(Error::InvalidConfig(_))
     ));
 
-    // Malformed ICE server URLs and malformed `?pubkey=` TURN URLs fail closed at build time
-    // instead of logging a warning and starting with zero traversal servers (Impl #3).
+    // Malformed ICE server URLs, unexchanged `?kem=` templates without a minter, and legacy `?pubkey=`
+    // TURN URLs fail closed at build time instead of logging a warning and starting with zero
+    // traversal servers (Impl #3, #1403).
+    let authority = Arc::new(rings_turn::TurnTicketAuthority::random());
+    let valid_kem_template =
+        rings_turn::format_turn_server_url("turn:203.0.113.10:3478", authority.server_kem_pubkey())
+            .unwrap();
     for bad_spec in [
         "not-a-valid-ice-url",
-        "turn://turn.rings.rs:3478?pubkey=NOT_VALID_BASE58",
-        "turn:turn.rings.rs:3478?pubkey=NOT_VALID_BASE58",
-        "turns:turn.rings.rs:5349?pubkey=",
-        "turn://turn.rings.rs:3478?\npubkey=NOT_VALID_BASE58",
-        &format!(
-            "{}&pubkey=BAD",
-            rings_turn::format_turn_server_url(
-                "turn:turn.rings.rs:3478",
-                SecretKey::random().pubkey()
-            )
-            .unwrap()
-        ),
+        "turn://turn.rings.rs:3478?kem=NOT_VALID_BASE58",
+        "turn:turn.rings.rs:3478?kem=NOT_VALID_BASE58",
+        "turns:turn.rings.rs:5349?kem=",
+        "turn://turn.rings.rs:3478?\nkem=NOT_VALID_BASE58",
+        "turn://turn.rings.rs:3478?pubkey=legacy",
+        valid_kem_template.as_str(),
+        &format!("{valid_kem_template}&kem=BAD"),
     ] {
         let bad_ice_cfg =
             ProcessorConfig::new(0, bad_spec.to_string(), adhoc_config.delegatee_key(), 3);
@@ -513,24 +513,29 @@ async fn test_node_network_parameters_contract_is_complete_for_custom_transports
                 test_processor_builder(&bad_ice_cfg).build(),
                 Err(Error::InvalidConfig(_))
             ),
-            "malformed ICE/TURN spec '{bad_spec}' must fail closed at build"
+            "malformed or unexchanged ICE/TURN spec '{bad_spec}' must fail closed at build"
         );
     }
 
-    // Standard RFC 7065 `turn:host:port?pubkey=<valid>` form validates and signs credentials cleanly!
-    let turn_server_pk = SecretKey::random().pubkey();
-    let rfc7065_valid =
-        rings_turn::format_turn_server_url("turn:203.0.113.10:3478", turn_server_pk).unwrap();
-    let rfc7065_cfg = ProcessorConfig::new(0, rfc7065_valid, adhoc_config.delegatee_key(), 3);
+    // Standard RFC 7065 `turn:host:port?kem=<valid>` form exchanges via `TurnCredentialMode::Delegatee`
+    // into canonical `turn://tkt-...:<pass>@host:port`!
+    let rfc7065_params = crate::processor::WebrtcNetworkParameters::new(
+        crate::processor::TransportNetworkConfig::new(valid_kem_template, None, None),
+    )
+    .with_credential_mode(crate::processor::TurnCredentialMode::Delegatee(
+        authority as Arc<dyn rings_turn::TurnTicketMinter>,
+    ));
+    let rfc7065_cfg = ProcessorConfig::new(0, String::new(), adhoc_config.delegatee_key(), 3)
+        .with_network_parameters(rfc7065_params);
     let rfc7065_proc = test_processor_builder(&rfc7065_cfg).build()?;
     let committed_rfc7065 = rfc7065_proc
         .session_transport_credentials()
         .expect("dummy transport records signed credentials");
     assert!(
-        committed_rfc7065.starts_with("turn://")
+        committed_rfc7065.starts_with("turn://tkt-")
             && committed_rfc7065.contains("@203.0.113.10:3478")
-            && !committed_rfc7065.contains("pubkey="),
-        "RFC 7065 turn: URL must be signed into canonical turn://user:pass@host:port, got {committed_rfc7065}"
+            && !committed_rfc7065.contains("kem="),
+        "RFC 7065 turn: URL must exchange into canonical turn://tkt-...:pass@host:port, got {committed_rfc7065}"
     );
 
     // Parse errors on serialized `ProcessorConfig` omit source snippets so secret `delegatee_key`

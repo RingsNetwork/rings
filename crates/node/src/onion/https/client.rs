@@ -70,10 +70,10 @@ pub struct OnionHttpsClientRequest {
     #[serde(default, deserialize_with = "deserialize_request_body")]
     pub body: Vec<u8>,
     /// Optional loop class `b` for the request's session. Defaults to
-    /// [`OnionLoopClass::DEFAULT`] (`16 KiB`) when `None`.
+    /// [`OnionLoopClass::DEFAULT`] (`32 KiB`) when `None`.
     ///
     /// Every hop on the loop sees `b` (#834 leakage table), and each cell of the loop costs
-    /// `b / 16 KiB` admission units ([`OnionLoopClass::units`]).
+    /// `b / 32 KiB` admission units ([`OnionLoopClass::units`]).
     #[serde(default)]
     pub class: Option<OnionLoopClass>,
 }
@@ -135,7 +135,7 @@ impl OnionHttpsCall {
     /// Split an absolute `https://` URL into the target to route to and the normalized call.
     ///
     /// The URL path is the default; `request.path` overrides it, and `request.class` selects the
-    /// session's loop class `b` (defaulting to [`OnionLoopClass::DEFAULT`], `16 KiB`).
+    /// session's loop class `b` (defaulting to [`OnionLoopClass::DEFAULT`], `32 KiB`).
     pub fn from_url(
         url: &str,
         request: OnionHttpsClientRequest,
@@ -147,7 +147,7 @@ impl OnionHttpsCall {
     /// Set the loop class `b` for the session that sends this call.
     ///
     /// Every hop on the loop sees `b` (#834 leakage table), and each cell of the loop costs
-    /// `b / 16 KiB` admission units ([`OnionLoopClass::units`]).
+    /// `b / 32 KiB` admission units ([`OnionLoopClass::units`]).
     pub const fn with_class(mut self, class: OnionLoopClass) -> Self {
         self.class = class;
         self
@@ -219,7 +219,7 @@ impl OnionHttpsClient {
     /// wait for the exit's response.
     ///
     /// Every hop on the loop sees `b` (#834 leakage table), and each cell of the loop costs
-    /// `b / 16 KiB` admission units ([`OnionLoopClass::units`]).
+    /// `b / 32 KiB` admission units ([`OnionLoopClass::units`]).
     /// Dropping the returned future ends the session; an exit that does not answer within
     /// [`ONION_HTTPS_RESPONSE_TIMEOUT`] of the open yields [`Error::OnionProxyRequestTimedOut`].
     ///

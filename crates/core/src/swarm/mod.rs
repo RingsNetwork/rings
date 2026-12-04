@@ -10,6 +10,8 @@ mod detached;
 /// The admitted edges of a node, read and awaited (#855).
 pub mod edges;
 pub(crate) mod inbox;
+/// Post-quantum hybrid KEM link encryption and symmetric forwarding-hop MACs (#1402).
+pub(crate) mod link_crypto;
 /// Non-blocking observation hooks for operator telemetry.
 pub mod observer;
 pub(crate) mod session_link;

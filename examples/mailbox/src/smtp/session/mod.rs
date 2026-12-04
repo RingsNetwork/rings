@@ -97,7 +97,7 @@ impl Role {
 }
 
 /// What a directory says of a recipient: the answer to [`Next::Lookup`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Lookup {
     /// The recipient takes mail here, where its mail goes: kept with it for DATA.
     Admitted(MailRecipient),

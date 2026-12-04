@@ -230,6 +230,20 @@ pub struct ActiveAllocationSpec {
     pub permissions: BTreeMap<IpAddr, u128>,
 }
 
+/// Return `Some(BeginAllocateOutcome)` when a single-use ticket reservation is missing or expired.
+const fn validate_reserved_ticket_expiry(
+    requested_ticket_expiry: Option<u128>,
+    now_ms: u128,
+) -> Option<BeginAllocateOutcome> {
+    match requested_ticket_expiry {
+        None => Some(BeginAllocateOutcome::RejectTicketUnknown),
+        Some(expires_at_ms) if now_ms > expires_at_ms => {
+            Some(BeginAllocateOutcome::RejectTicketExpired)
+        }
+        Some(_) => None,
+    }
+}
+
 /// Pure, deterministic state machine governing TURN ticket reservations, pending asynchronous
 /// `Allocate` opens, active allocations, permissions, expiry, and shutdown.
 ///
@@ -341,6 +355,22 @@ impl TurnAllocationCore {
         self.prune_expired_allocations(now_ms)
     }
 
+    /// Prune expired unclaimed reservations at `now_ms` and verify that the server is neither
+    /// shutting down nor at `max_reservations` capacity before performing control-plane KEM work.
+    pub fn can_reserve_ticket_at(
+        &mut self,
+        now_ms: u128,
+    ) -> std::result::Result<(), CoreReserveError> {
+        self.reservations.retain(|_, &mut exp_ms| now_ms <= exp_ms);
+        if self.shutting_down {
+            return Err(CoreReserveError::ShuttingDown);
+        }
+        if self.reservations.len() >= self.max_reservations {
+            return Err(CoreReserveError::CapacityReached);
+        }
+        Ok(())
+    }
+
     /// Record a newly issued single-use session ticket expiring at `expires_at_ms`.
     pub fn reserve_ticket(
         &mut self,
@@ -348,15 +378,9 @@ impl TurnAllocationCore {
         expires_at_ms: u128,
         now_ms: u128,
     ) -> std::result::Result<(), CoreReserveError> {
-        self.reservations.retain(|_, &mut exp_ms| now_ms <= exp_ms);
-        if self.shutting_down {
-            return Err(CoreReserveError::ShuttingDown);
-        }
+        self.can_reserve_ticket_at(now_ms)?;
         if self.reservations.contains_key(&session_id) {
             return Err(CoreReserveError::DuplicateSessionId);
-        }
-        if self.reservations.len() >= self.max_reservations {
-            return Err(CoreReserveError::CapacityReached);
         }
         self.reservations.insert(session_id, expires_at_ms);
         Ok(())
@@ -444,20 +468,13 @@ impl TurnAllocationCore {
         }
 
         if ticket_session_id.is_some() {
-            match requested_ticket_expiry {
-                None => {
-                    return BeginAllocateStep {
-                        outcome: BeginAllocateOutcome::RejectTicketUnknown,
-                        expired_open_ids,
-                    };
-                }
-                Some(expires_at_ms) if now_ms > expires_at_ms => {
-                    return BeginAllocateStep {
-                        outcome: BeginAllocateOutcome::RejectTicketExpired,
-                        expired_open_ids,
-                    };
-                }
-                Some(_) => {}
+            if let Some(rejection) =
+                validate_reserved_ticket_expiry(requested_ticket_expiry, now_ms)
+            {
+                return BeginAllocateStep {
+                    outcome: rejection,
+                    expired_open_ids,
+                };
             }
         }
 

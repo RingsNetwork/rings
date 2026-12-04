@@ -1,35 +1,5 @@
 //! The client's loop builder: a route's positions, one application per symbol hop and a value
-//! become the loop's first cell and the key its reply is opened with (#834 D4, D5, D6′, D7).
-//!
-//! The builder is the only owner of the segment seeds. For a loop of `n` symbol hops it draws
-//! `σ_0 … σ_n` and derives from each `σ_k`, by [`OnionSegmentSeed::seeds`], the seeds the layers of
-//! segment `k` carry, and from `σ_0` the keys it seals the first value with, so a layer's seed and
-//! the producer's key cannot disagree (#845 L3). The positions are read in loop order, and the
-//! seeds are assigned by the role of each position:
-//!
-//! ```text
-//! σ ← σ_0 (drawn);  j ← 1                                    segment 0, produced by the client
-//! for i = 1 … H, in loop order:
-//!   relay     λ_i = (relay, (), next_i, e_i, x, ν_i, σ_in = σ_{k,j}, σ_out uniform);  j ← j + 1
-//!   symbol k  σ_k ← drawn;
-//!             λ_i = (f_k, ā_k, next_i, e_i, x, ν_i, σ_in = σ_{k−1,c}, σ_out = σ_k)
-//!             σ ← σ_k;  j ← 1
-//! next_H = the client (D6′);  (χ_1, t_⋄) ← header over (pk_i, λ_i)_{i=1…H}
-//! cell = χ_1 ‖ seal_{keys(σ_0)}(v);  reply key k_{c_n} = KDF₄₈(σ_{n,c})
-//! ```
-//!
-//! Laws (tested in `sphinx::tests::test_builder`):
-//!
-//! - **Seeds.** Every relay of segment `k` carries `KDF₃₂(σ_k, j)`, its consumer `KDF₃₂(σ_k, c)`,
-//!   and the producer of segment `k` carries `σ_k` as `σ_out`; each relay's own `σ_out` is uniform.
-//! - **Loop.** The layer at position `i` names the DID of position `i + 1`, the last names the
-//!   client, and every layer carries the one expiry `x` and the epoch of its own hop.
-//! - **Reply.** The client opens the returning value under the key derived from `σ_n`, and the
-//!   loop returns with the tag `t_⋄` the builder hands back.
-//!
-//! A reply block for batched credit (D8) is the same construction over the return path alone:
-//! one fresh segment `σ_υ` whose relays are the positions after `hₙ` and whose consumer is the
-//! client, with its own fresh tag.
+//! become the loop's first cell and the key its reply is opened with (#834 D4, D5, D6', D7; #1404).
 
 use std::array;
 
@@ -41,9 +11,9 @@ use rings_core::dht::Did;
 
 use super::cell::OnionCell;
 use super::cell::OnionClientError;
-use super::cell::OnionSurb;
+use super::cell::OnionCreditSurb;
 use super::class::OnionLoopClass;
-use super::header::OnionHeader;
+use super::header::OnionCompactHeader;
 use super::header::OnionHeaderHop;
 use super::header::OnionHeaderRoute;
 use super::header::OnionHeaderRouteError;
@@ -62,7 +32,7 @@ use crate::onion::OnionLoopRole;
 use crate::onion::OnionRouteHop;
 use crate::onion::ONION_SEGMENT_RELAYS;
 
-/// What the client keeps for one returning cell (D6′): the tag it arrives with, the key its
+/// What the client keeps for one returning cell (D6'): the tag it arrives with, the key its
 /// value opens under, and the expiry after which it can no longer arrive.
 pub(crate) struct OnionReplyKey {
     /// `t_⋄`.
@@ -83,27 +53,24 @@ pub(crate) struct OnionBuiltLoop {
     pub(crate) reply: OnionReplyKey,
 }
 
-/// Why the builder produced no loop. Each failure has negligible probability or is a caller
-/// error; nothing partial escapes.
+/// Why the builder produced no loop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum OnionBuildError {
-    /// Every draw of a segment seed was weak (probability `≈ 2^−499`).
+    /// Every draw of a segment seed was weak (probability `~ 2^-499`).
     #[error(transparent)]
     Key(#[from] KeyError),
-    /// The positions are not a header route (a key off the curve, or a length out of range).
+    /// The positions are not a header route (length out of range).
     #[error(transparent)]
     Route(#[from] OnionHeaderRouteError),
-    /// The value is too wide, or a blinding factor was zero.
+    /// The value is too wide, or KEM encapsulation failed.
     #[error(transparent)]
     Client(#[from] OnionClientError),
-    /// The applications do not match the loop's symbol positions, or a segment has more relays
-    /// than `s`: the loop and the pipeline disagree.
+    /// The applications do not match the loop's symbol positions, or the SURB path is not `s = 2` relays.
     #[error("the applications do not match the loop's symbol positions")]
     Shape,
 }
 
-/// The seeds of the segment being built: `σ_k`'s relay seeds, still to be placed in visiting
-/// order, and its consumer seed.
+/// The seeds of the segment being built: `σ_k`'s relay seeds and its consumer seed.
 struct OnionOpenSegment {
     /// `σ_{k,j}` for the relays not yet placed, in visiting order.
     relays: array::IntoIter<OnionCarrySeed, ONION_SEGMENT_RELAYS>,
@@ -123,12 +90,7 @@ impl OnionOpenSegment {
 }
 
 /// Build the loop over `hops` that applies `applications` (one per symbol hop, in pipeline
-/// order) and carries `value` into segment 0, in class `class`, expiring at `expiry`; the last
-/// position hands the cell to `client`. See the module documentation for the construction.
-///
-/// # Errors
-///
-/// The [`OnionBuildError`] of the step that failed.
+/// order) and carries `value` into segment 0, in class `class`, expiring at `expiry`.
 pub(crate) fn build_loop(
     hops: &OnionLoop<OnionRouteHop>,
     applications: &[OnionApplication],
@@ -172,7 +134,7 @@ pub(crate) fn build_loop(
             }
         };
         positions.push(OnionHeaderHop {
-            public_key: hop.delegatee_public_key,
+            public_key: hop.kem_public_key.clone(),
             layer: layer(application, next, hop, expiry, inbound, outbound, rng),
         });
     }
@@ -192,62 +154,59 @@ pub(crate) fn build_loop(
     })
 }
 
-/// Build a reply block over the return path `path` (the positions after `hₙ`, the guard last)
-/// for batched credit (D8): one fresh segment `σ_υ` whose relays are `path` and whose consumer
-/// is `client`, with a fresh tag, in class `class`, expiring at `expiry`.
-///
-/// # Errors
-///
-/// The [`OnionBuildError`] of the step that failed.
+/// Build a compact `2`-hop reply block over `path` (`[r_{1,1}, g]`) for batched `Credit` (D8, #1404).
 pub(crate) fn build_surb<'h>(
     path: impl IntoIterator<Item = &'h OnionRouteHop>,
     client: Did,
     class: OnionLoopClass,
     expiry: OnionExpiry,
     rng: &mut (impl CryptoRng + RngCore),
-) -> Result<(OnionSurb, OnionReplyKey), OnionBuildError> {
+) -> Result<(OnionCreditSurb, OnionReplyKey), OnionBuildError> {
     let path = path.into_iter().collect::<Vec<_>>();
+    let [hop_1, hop_2]: [&OnionRouteHop; ONION_SEGMENT_RELAYS] = path
+        .as_slice()
+        .try_into()
+        .map_err(|_| OnionBuildError::Shape)?;
     let (seed, _) = OnionSegmentSeed::draw(rng)?;
     let mut segment = OnionOpenSegment::of(&seed);
-    let first = path
-        .first()
-        .map(|hop| hop.did)
-        .ok_or(OnionBuildError::Shape)?;
-    let nexts = path
-        .iter()
-        .skip(1)
-        .map(|hop| hop.did)
-        .chain(core::iter::once(client));
-    let positions = path
-        .iter()
-        .zip(nexts)
-        .map(|(hop, next)| {
-            let inbound = segment.relays.next().ok_or(OnionBuildError::Shape)?;
-            Ok(OnionHeaderHop {
-                public_key: hop.delegatee_public_key,
-                layer: layer(
-                    OnionLayerApplication::Relay,
-                    next,
-                    hop,
-                    expiry,
-                    inbound,
-                    OnionSegmentSeed::random(rng),
-                    rng,
-                ),
-            })
-        })
-        .collect::<Result<Vec<_>, OnionBuildError>>()?;
-    let (header, tag) = OnionHeader::build(&OnionHeaderRoute::new(positions)?, class, rng)
-        .map_err(OnionClientError::from)?;
+    let inbound_1 = segment.relays.next().ok_or(OnionBuildError::Shape)?;
+    let inbound_2 = segment.relays.next().ok_or(OnionBuildError::Shape)?;
+    let hops = [
+        OnionHeaderHop {
+            public_key: hop_1.kem_public_key.clone(),
+            layer: layer(
+                OnionLayerApplication::Relay,
+                hop_2.did,
+                hop_1,
+                expiry,
+                inbound_1,
+                OnionSegmentSeed::random(rng),
+                rng,
+            ),
+        },
+        OnionHeaderHop {
+            public_key: hop_2.kem_public_key.clone(),
+            layer: layer(
+                OnionLayerApplication::Relay,
+                client,
+                hop_2,
+                expiry,
+                inbound_2,
+                OnionSegmentSeed::random(rng),
+                rng,
+            ),
+        },
+    ];
+    let (header, tag) =
+        OnionCompactHeader::build(hops, class, rng).map_err(OnionClientError::from)?;
     let key = seed.seeds().consumer.key()?;
     Ok((
-        OnionSurb::new(class, first, header, seed, expiry),
+        OnionCreditSurb::new(class, hop_1.did, header, seed, expiry),
         OnionReplyKey { tag, key, expiry },
     ))
 }
 
-/// The layer of one position: its application, the next DID, its hop's epoch, the loop's
-/// expiry, a fresh replay nonce, and its two seeds.
+/// Build the uniform layer of one position.
 fn layer(
     application: OnionLayerApplication,
     next: Did,

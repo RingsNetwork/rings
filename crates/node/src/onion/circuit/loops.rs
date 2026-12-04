@@ -38,7 +38,7 @@ use crate::onion::route::OnionPipelineRoute;
 use crate::onion::sphinx::builder::build_loop;
 use crate::onion::sphinx::builder::build_surb;
 use crate::onion::sphinx::cell::OnionCell;
-use crate::onion::sphinx::cell::OnionSurb;
+use crate::onion::sphinx::cell::OnionCreditSurb;
 use crate::onion::sphinx::class::OnionLoopClass;
 use crate::onion::sphinx::header::OnionLoopTag;
 use crate::onion::sphinx::layer::OnionApplication;
@@ -243,7 +243,7 @@ impl OnionLoopClient {
         class: OnionLoopClass,
         count: usize,
         sink: &OnionReplySink,
-    ) -> Result<(Vec<OnionSurb>, Vec<OnionLoopTag>, OnionExpiry)> {
+    ) -> Result<(Vec<OnionCreditSurb>, Vec<OnionLoopTag>, OnionExpiry)> {
         let now_ms = self.clock.now_ms();
         let expiry = OnionExpiry::of_build(now_ms);
         let guard = route.hops().guard().did;

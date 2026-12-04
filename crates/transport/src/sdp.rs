@@ -420,6 +420,9 @@ pub fn split_sdp_remote_candidates(sdp: &str) -> (String, Vec<String>) {
     (stripped, candidates)
 }
 
+pub mod handshake;
+pub use handshake::*;
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod test_ice_gather_model;
 
@@ -932,6 +935,10 @@ mod tests {
         assert_eq!(
             effective_max_message_size(&sdp_with("16384")).unwrap(),
             16384
+        );
+        assert_eq!(
+            effective_max_message_size(&sdp_with("32768")).unwrap(),
+            32768
         );
         assert_eq!(
             effective_max_message_size(&sdp_with("1048576")).unwrap(),

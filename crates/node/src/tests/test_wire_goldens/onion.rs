@@ -33,15 +33,19 @@ use crate::onion::signature::OnionWidthClass;
 use crate::onion::sphinx::builder::build_loop;
 use crate::onion::sphinx::builder::build_surb;
 use crate::onion::sphinx::carry;
+use crate::onion::sphinx::cell::OnionCreditSurb;
 use crate::onion::sphinx::cell::OnionSurb;
 use crate::onion::sphinx::class::OnionLoopClass;
 use crate::onion::sphinx::header::OnionHeaderMac;
+use crate::onion::sphinx::header::ONION_COMPACT_HEADER_BYTES;
+use crate::onion::sphinx::header::ONION_KEM_DOMAIN;
 use crate::onion::sphinx::layer::OnionApplication;
 use crate::onion::sphinx::layer::OnionLayer;
 use crate::onion::sphinx::layer::OnionLayerApplication;
 use crate::onion::sphinx::layer::OnionLayerHead;
 use crate::onion::sphinx::seed::OnionCarrySeed;
 use crate::onion::sphinx::seed::OnionSegmentSeed;
+use crate::onion::tests::fixture::fixture_kem_secret;
 use crate::onion::tests::fixture::fixture_secret;
 use crate::onion::tests::fixture::grid_expiry;
 use crate::onion::tests::fixture::session_loop;
@@ -61,6 +65,7 @@ fn fixture_hop(seed: u8, epoch: OnionProcessEpoch) -> OnionRouteHop {
     OnionRouteHop::new(
         Did::from(u32::from(seed)),
         fixture_secret(seed).pubkey(),
+        fixture_kem_secret(seed).public_key().unwrap(),
         epoch,
     )
 }
@@ -80,12 +85,15 @@ pub(super) fn onion_goldens() -> Vec<(String, Vec<u8>)> {
 
     let mut out = vec![
         (
+            "onion/kdf/kem_domain".to_string(),
+            ONION_KEM_DOMAIN.to_vec(),
+        ),
+        (
             "onion/kdf/header_salt".to_string(),
-            b"rings-node:onion-sphinx-header".to_vec(),
+            b"rings-node:onion-kem-sphinx-header".to_vec(),
         ),
         ("onion/kdf/header_stream_info".to_string(), b"prg".to_vec()),
         ("onion/kdf/header_mac_info".to_string(), b"mac".to_vec()),
-        ("onion/kdf/header_blind_info".to_string(), b"blind".to_vec()),
         (
             "onion/kdf/seed_salt".to_string(),
             b"rings-node:onion-carry-seed".to_vec(),
@@ -124,7 +132,7 @@ pub(super) fn onion_goldens() -> Vec<(String, Vec<u8>)> {
         &mut sealed_carry,
     )
     .unwrap();
-    out.push(("onion/carry/slot/KiB16".to_string(), sealed_carry));
+    out.push(("onion/carry/slot/KiB32".to_string(), sealed_carry));
 
     // Loop classes and signature table.
     for class in OnionLoopClass::ALL {
@@ -258,15 +266,16 @@ pub(super) fn onion_goldens() -> Vec<(String, Vec<u8>)> {
         udp_layer_bytes.to_vec(),
     ));
 
-    // Reply block (`OnionSurb`): pure reply cell production and seeded `build_surb` + `Credit`.
+    // Reply block (`OnionCreditSurb` -> `OnionSurb`): pure reply cell production and seeded `build_surb` + `Credit`.
     let raw_surb_block = [
         [0x11_u8; 20].as_slice(),
-        vec![0x22_u8; 2919].as_slice(),
+        vec![0x22_u8; ONION_COMPACT_HEADER_BYTES].as_slice(),
         [0x33_u8; 32].as_slice(),
         fixture_expiry.to_wire_ms().to_be_bytes().as_slice(),
     ]
     .concat();
-    let decoded_surb = OnionSurb::decode(OnionLoopClass::DEFAULT, &raw_surb_block).unwrap();
+    let decoded_surb =
+        OnionSurb::from(OnionCreditSurb::decode(OnionLoopClass::DEFAULT, &raw_surb_block).unwrap());
     let (_, produced_reply_cell) = decoded_surb.produce(b"golden reply").unwrap();
     out.push((
         "onion/surb/produced_cell".to_string(),
@@ -340,11 +349,11 @@ pub(super) fn onion_goldens() -> Vec<(String, Vec<u8>)> {
     )
     .unwrap();
     out.push((
-        "onion/loop/KiB16/first_cell".to_string(),
+        "onion/loop/KiB32/first_cell".to_string(),
         built_loop.cell.into_bytes(),
     ));
     out.push((
-        "onion/loop/KiB16/reply_tag".to_string(),
+        "onion/loop/KiB32/reply_tag".to_string(),
         built_loop.reply.tag.as_bytes().to_vec(),
     ));
 

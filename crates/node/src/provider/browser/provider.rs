@@ -72,7 +72,7 @@ const DEFAULT_BROWSER_STORAGE_NAME: &str = "rings-node";
 /// AddressType enum contains `DEFAULT` and `ED25519`.
 #[wasm_export]
 pub enum AddressType {
-    /// Default address type, hex string of sha1(pubkey)
+    /// Default address type, hex string of 160-bit truncated SHA-256(pubkey)
     DEFAULT,
     /// Ed25519 style address type, hex string of pubkey
     Ed25519,

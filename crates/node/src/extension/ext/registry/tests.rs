@@ -229,7 +229,13 @@ async fn test_unknown_legacy_namespace_is_a_nonfatal_drop() -> Result<()> {
 
     extensions
         .core()
-        .dispatch(from, from, "snark", Bytes::from_static(b"legacy-task"))
+        .dispatch(
+            from,
+            from,
+            [0u8; 32],
+            "snark",
+            Bytes::from_static(b"legacy-task"),
+        )
         .await?;
 
     assert!(extensions.core().route("snark").is_none());
@@ -284,7 +290,13 @@ async fn test_committed_transitions_execute_effects_in_commit_order() -> Result<
     let first = TestTask::spawn(async move {
         first_extensions
             .core()
-            .dispatch(from, from, "ordered-effects", Bytes::from_static(&[1]))
+            .dispatch(
+                from,
+                from,
+                [0u8; 32],
+                "ordered-effects",
+                Bytes::from_static(&[1]),
+            )
             .await
     });
     interpreter.first_effect_started.notified().await;
@@ -294,7 +306,13 @@ async fn test_committed_transitions_execute_effects_in_commit_order() -> Result<
     let second = TestTask::spawn(async move {
         second_extensions
             .core()
-            .dispatch(from, from, "ordered-effects", Bytes::from_static(&[2]))
+            .dispatch(
+                from,
+                from,
+                [0u8; 32],
+                "ordered-effects",
+                Bytes::from_static(&[2]),
+            )
             .await
     });
     gate_wait.notified().await;
@@ -326,12 +344,24 @@ async fn test_failed_effect_releases_ordered_turn_for_later_transition() -> Resu
 
     let failed = extensions
         .core()
-        .dispatch(from, from, "ordered-effects", Bytes::from_static(&[1]))
+        .dispatch(
+            from,
+            from,
+            [0u8; 32],
+            "ordered-effects",
+            Bytes::from_static(&[1]),
+        )
         .await;
     assert!(matches!(failed, Err(Error::ExtensionError(_))));
     extensions
         .core()
-        .dispatch(from, from, "ordered-effects", Bytes::from_static(&[2]))
+        .dispatch(
+            from,
+            from,
+            [0u8; 32],
+            "ordered-effects",
+            Bytes::from_static(&[2]),
+        )
         .await?;
 
     assert_eq!(*lock(&interpreter.observed)?, vec![1, 2]);
@@ -395,7 +425,7 @@ async fn test_returned_feedback_precedes_a_waiting_transition() -> Result<()> {
     let first = TestTask::spawn(async move {
         first_extensions
             .core()
-            .dispatch(from, from, TCP, first_open)
+            .dispatch(from, from, [0u8; 32], TCP, first_open)
             .await
     });
     interpreter.first_effect_started.notified().await;
@@ -405,7 +435,7 @@ async fn test_returned_feedback_precedes_a_waiting_transition() -> Result<()> {
     let second = TestTask::spawn(async move {
         second_extensions
             .core()
-            .dispatch(from, from, TCP, open)
+            .dispatch(from, from, [0u8; 32], TCP, open)
             .await
     });
     decoded.notified().await;
@@ -516,6 +546,7 @@ async fn test_repeated_connect_preserves_reducer_state_without_close_feedback() 
             .decode(Wire {
                 from: did,
                 origin_delegatee: did,
+                origin_kem_digest: [0u8; 32],
                 me: did,
                 payload: payload.as_ref(),
             })
@@ -716,9 +747,13 @@ async fn test_reentrant_inject_from_effect_fails_fast_and_releases_gate() -> Res
 
     let direct = tokio::time::timeout(
         bound,
-        extensions
-            .core()
-            .dispatch(from, from, "ordered-effects", Bytes::from_static(&[1])),
+        extensions.core().dispatch(
+            from,
+            from,
+            [0u8; 32],
+            "ordered-effects",
+            Bytes::from_static(&[1]),
+        ),
     )
     .await
     .map_err(|_| Error::ExtensionError("direct re-entrant inject deadlocked".to_string()))?;
@@ -726,9 +761,13 @@ async fn test_reentrant_inject_from_effect_fails_fast_and_releases_gate() -> Res
 
     let after_yield = tokio::time::timeout(
         bound,
-        extensions
-            .core()
-            .dispatch(from, from, "ordered-effects", Bytes::from_static(&[2])),
+        extensions.core().dispatch(
+            from,
+            from,
+            [0u8; 32],
+            "ordered-effects",
+            Bytes::from_static(&[2]),
+        ),
     )
     .await
     .map_err(|_| Error::ExtensionError("post-yield re-entrant inject deadlocked".to_string()))?;
@@ -737,9 +776,13 @@ async fn test_reentrant_inject_from_effect_fails_fast_and_releases_gate() -> Res
     // Spawned task from effect 3 is NOT re-entrant: it waits on transition_gate and runs effect 4.
     tokio::time::timeout(
         bound,
-        extensions
-            .core()
-            .dispatch(from, from, "ordered-effects", Bytes::from_static(&[3])),
+        extensions.core().dispatch(
+            from,
+            from,
+            [0u8; 32],
+            "ordered-effects",
+            Bytes::from_static(&[3]),
+        ),
     )
     .await
     .map_err(|_| Error::ExtensionError("turn spawning lifecycle task timed out".to_string()))??;
@@ -843,13 +886,20 @@ async fn test_try_send_shell_does_not_hold_transition_gate_and_delivers_to_conne
         .dispatch(
             unreachable_peer,
             unreachable_peer,
+            [0u8; 32],
             "js-like",
             Bytes::from_static(b"unreachable"),
         )
         .await?;
     extensions
         .core()
-        .dispatch(p2.did(), p2.did(), "js-like", Bytes::from_static(b"fast"))
+        .dispatch(
+            p2.did(),
+            p2.did(),
+            [0u8; 32],
+            "js-like",
+            Bytes::from_static(b"fast"),
+        )
         .await?;
 
     assert_eq!(*lock(&shell.commits)?, 2);
@@ -947,7 +997,13 @@ async fn test_runner_state_mutex_is_unlocked_during_protocol_step() -> Result<()
     let from = extensions.core().did();
     extensions
         .core()
-        .dispatch(from, from, "step-unlock-witness", Bytes::from_static(&[5]))
+        .dispatch(
+            from,
+            from,
+            [0u8; 32],
+            "step-unlock-witness",
+            Bytes::from_static(&[5]),
+        )
         .await?;
     assert!(unlocked_during_step.load(std::sync::atomic::Ordering::Acquire));
     assert_eq!(*runner.state.lock().expect("state"), Some(15));

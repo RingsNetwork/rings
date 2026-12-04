@@ -26,10 +26,14 @@ Options:
       --realm <REALM>
           TURN authentication realm advertised in 401/438 challenges
           [env: RINGS_TURN_REALM=] [default: rings]
-      --server-key <SERVER_KEY>
-          Hex-encoded 32-byte secp256k1 secret key for TURN ECDH credential derivation.
-          When omitted, an ephemeral key is generated on startup and its public key is logged
-          [env: RINGS_TURN_SERVER_KEY=]
+      --server-kem-key <SERVER_KEM_KEY>
+          Hex-encoded 96-byte Secp256k1MlKem768SecretKey seed for control-plane TURN KEM decapsulation.
+          When omitted, a fresh key is generated on startup and its public key URL (?kem=...) is logged
+          [env: RINGS_TURN_SERVER_KEM_KEY=]
+      --ticket-key <TICKET_KEY>
+          Hex-encoded 32-byte ChaCha20-Poly1305 symmetric key for sealing stateless TURN tickets.
+          When omitted, a fresh key is generated on startup
+          [env: RINGS_TURN_TICKET_KEY=]
       --public-ip <PUBLIC_IP>
           Public IPv4/IPv6 address advertised in XOR-RELAYED-ADDRESS.
           Defaults to --relay-bind-ip (or localhost of --relay-bind-ip's address family when unspecified)
@@ -82,7 +86,7 @@ Options:
 
 ### Deployment examples
 
-1. **Public relay with bounded UDP port range** (open UDP **and TCP** `3478` plus relay UDP `49152-65535` in your firewall):
+1. **Public standalone relay with bounded UDP port range** (open UDP **and TCP** `3478` plus relay UDP `49152-65535` in your firewall, and mint client lease URLs via `rings-turn mint`):
 
    ```bash
    rings-turn \
@@ -91,7 +95,13 @@ Options:
      --relay-bind-ip 0.0.0.0 \
      --min-port 49152 \
      --max-port 65535 \
-     --server-key 0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318
+     --ticket-key 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+   rings-turn mint \
+     --ticket-key 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+     --url turn://203.0.113.10:3478 \
+     --did 0x1111111111111111111111111111111111111111 \
+     --ttl-secs 86400
    ```
 
 2. **Private relay restricted to an allowlist of DIDs**:
@@ -100,9 +110,26 @@ Options:
    rings-turn \
      --listen 0.0.0.0:3478 \
      --public-ip 203.0.113.10 \
-     --server-key 0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318 \
+     --ticket-key 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
      --allow-did 0x1111111111111111111111111111111111111111,0x2222222222222222222222222222222222222222
    ```
+
+### Ticket key rotation
+
+`--ticket-key-rotation-secs` periodically generates a new sealing key. Earlier generated keys
+remain available until every ticket they issued has expired and every pending request,
+established allocation, and cached deletion response has released its key lease. Expiry alone
+does not revoke an established allocation.
+
+The one-byte ticket key ID limits the ring to 256 keys. If all IDs are still needed, automatic
+rotation logs a warning and defers until a later interval; it keeps issuing with the current
+key. Long-lived tickets and allocations can therefore delay rotation. Explicit operator keys,
+including `--ticket-key` and keys installed through `rotate_ticket_key`, stay pinned because
+independent issuers may mint tickets whose expiration the server cannot observe. Manual
+rotation returns an error if the requested ID is still in use.
+
+Generated keys are held in memory. Restarting the server discards those keys and allocations;
+automatic rotation does not provide persistent ticket validity across restarts.
 
 ## TURN over TCP (`?transport=tcp`) and `turns://`
 
@@ -110,30 +137,26 @@ Options:
 concurrent TCP client connections using RFC 5766 / RFC 6062 STUN/ChannelData framing).
 
 - **TCP traversal (`?transport=tcp`)**: on UDP-blocked or strict corporate/mobile networks,
-  configure `ice_servers` with `turn://203.0.113.10:3478?transport=tcp&pubkey=<server_pubkey>`.
+  configure `ice_servers` with `turn://tkt-…:<pass>@203.0.113.10:3478?transport=tcp` (or exchange
+  `turn://203.0.113.10:3478?transport=tcp&kem=<server_kem_pubkey>` via `TurnTicketMinter`).
   On native hosts, `rings-transport`'s built-in TURN-over-TCP/TLS bridge (`turn_tcp`) opens the TCP/TLS control and
   ChannelData link to the TURN server even when local OS UDP egress is blocked.
 - **TLS termination (`turns://`)**: `rings-turn` does not terminate TLS inside the server binary.
-  To serve `turns://turn.example.org:5349?pubkey=<server_pubkey>`, place a TLS terminator (such
+  To serve `turns://turn.example.org:5349?kem=<server_kem_pubkey>`, place a TLS terminator (such
   as Caddy, Nginx stream, or HAProxy) on TCP port `5349` forwarding plaintext TCP to `rings-turn`'s
   `--listen` port.
 
 ## Configuring nodes to use `rings-turn`
 
-In a node's [`config.yaml`](advanced-topic/config.yaml.md) (or via `rings run --ice-servers`), list the `turn://` (or `turns://`, optionally with `?transport=tcp`) server with its `?pubkey=<base58(server_pubkey)>` query parameter (logged by `rings-turn` on startup) and without credentials:
-
-```yaml
-ice_servers: stun://stun.l.google.com:19302;turn://203.0.113.10:3478?transport=tcp&pubkey=249495738f7s7d8f7s8d7f8s7d8f7s8d7f8s7d8f7s8d
-```
-
-- The node signs `turn://...?pubkey=<server_pubkey>` (and `turns://` / RFC 7065 `turn:`/`turns:`) entries dynamically with its active `DelegateeKey` and ECDH shared secret, and automatically rotates TURN credentials in lockstep whenever `DelegateeKey` is renewed in process (for example when `delegator_key` is configured in `config.yaml`).
+- **Anonymous overlay ticket mode (`rings-turn-service`)**: acquire `turn://tkt-…:<pass>@host:port` over `turn.ticket` (`rings-turn-service ticket` or `request_turn_ticket`) and pass the resulting credential URL to `ice_servers`.
+- **Pre-issued operator lease (`TurnCredentialMode::PreIssued`, default)**: mint `turn://tkt-…:<pass>@host:port` with `rings-turn-service sign` (or `TurnTicketKeyring::mint_credentials`) and configure `ice_servers` directly; unexchanged `?kem=` templates fail closed until exchanged for a ticket.
+- **Programmatic `TurnTicketMinter` (`TurnCredentialMode::Delegatee` / `TurnCredentialMode::Account`)**: pass `turn://...?kem=<base58check>` templates with an `Arc<dyn TurnTicketMinter>` so `Processor` exchanges `?kem=` for `StatelessTurnTicket` credentials and rotates them in lockstep whenever `DelegateeKey` is renewed in process.
 - When multiple TURN servers are configured for high availability, native WebRTC selects at most one TURN server per `RTCPeerConnection` in round-robin order (`#1316`), preventing redundant multi-server relay allocations.
-- Non-expiring account-level DID credentials are available programmatically for embedded/SDK callers via `WebrtcNetworkParameters::with_credential_mode(TurnCredentialMode::Account(...))`.
 - Explicit `turn://user:pass@host:port` entries are left untouched for third-party TURN servers.
 
 ## DHT Service Discovery and Anonymous `turn.ticket` Issuance (`rings-turn-service`)
 
-Neither `rings-core` nor `rings-node` embeds TURN or WebRTC service primitives. Instead, the external `rings-turn-service` crate (`rings-turn-service`) runs a full foreground Rings node daemon (persistent `NodeStores` including authoritative replay storage, `BootstrapSupervisor`, HTTP JSON-RPC endpoints, and delegation horizon renewal) via `rings_node::native::daemon::run_foreground_node`, composing `rings-turn` over `rings-node`'s generic DHT lease registry and Sphinx `invoke` pipeline. It publishes a signed `TurnServiceDescriptor` (`(did, delegatee_public_key, process_epoch, server_pubkey, turn_url)`) onto the `turn_services` DHT topic and issues unlinkable `SessionTicket` credentials over the `turn.ticket` onion `invoke` backend (`invoke<64,1024,500ms>`), holding zero OS relay sockets until the client authenticates `Allocate`.
+Neither `rings-core` nor `rings-node` embeds TURN or WebRTC service primitives. Instead, the external `rings-turn-service` crate (`rings-turn-service`) runs a full foreground Rings node daemon (persistent `NodeStores` including authoritative replay storage, `BootstrapSupervisor`, HTTP JSON-RPC endpoints, and delegation horizon renewal) via `rings_node::native::daemon::run_foreground_node`, composing `rings-turn` over `rings-node`'s generic DHT lease registry and Sphinx `invoke` pipeline. It publishes a signed `TurnServiceDescriptor` (`(did, delegatee_public_key, process_epoch, server_kem_pubkey, turn_url)`) onto the `turn_services` DHT topic and issues unlinkable `StatelessTurnTicket` credentials over the `turn.ticket` onion `invoke` backend (`invoke<4096,1024,500ms>`), holding zero OS relay sockets until the client authenticates `Allocate`.
 
 ### Install and generate configuration
 
@@ -192,19 +215,19 @@ turn_service:
 
 `turn_service.allow_dids` is optional and defaults to omitted (`None`), which admits any valid live
 delegation or account signature (`AllowAnyDelegation`). Explicitly setting `allow_dids: []`
-configures **ticket-only mode** (rejecting non-ticket delegations/account credentials while still
-admitting server-issued `turn.ticket` `SessionTicket` credentials), whereas setting
-`allow_dids: ["0x..."]` restricts non-ticket authentication to the listed delegator DIDs while still
-admitting server-issued session tickets.
+configures **ticket-only mode** (rejecting principal delegations/account credentials while still
+admitting server-issued `turn.ticket` `AnonymousReservation` `StatelessTurnTicket` credentials), whereas setting
+`allow_dids: ["0x..."]` restricts principal tickets to the listed delegator DIDs while still
+admitting server-issued anonymous reservation tickets.
 
 `rings-turn-service run` also accepts `--storage-path`, `--storage-capacity`, `--bootstrap-seed`,
 `--api-token-path`, `--api-allowed-origin`, and `--allow-remote-external-api`.
 
 ### Client discovery & ticket acquisition
 
-Any client node can discover live `TurnServiceDescriptor` entries from `turn_services`, send `(ephemeral_client_pubkey, ttl_ms)` through a guard-closed Sphinx `invoke` loop matched to the exact `(did, process_epoch, delegatee_public_key)` stage, verify the returned `SignedTurnSessionTicket` against the descriptor's `server_pubkey`, and receive a ready `turn://tkt-…:<pass>@host:port` ICE URL:
+Any client node can discover live `TurnServiceDescriptor` entries from `turn_services`, encapsulate a `1,121`-byte `Secp256k1MlKem768` capsule to `server_kem_pubkey`, send `(kem_capsule, ttl_ms)` through a guard-closed Sphinx `invoke` loop matched to the exact `(did, process_epoch, delegatee_public_key)` stage, verify the returned `IssuedTurnTicket` against the descriptor's `server_kem_pubkey`, and receive a ready `turn://tkt-…:<pass>@host:port` ICE URL:
 
-- **CLI (`rings-turn-service`)** — works out of the box against any running `rings run` or `rings-turn-service run` node (accepting either `~/.rings/config.yaml` or `rings-turn-service.yaml` via `-c`):
+- **CLI (`rings-turn-service`)**, works out of the box against any running `rings run` or `rings-turn-service run` node (accepting either `~/.rings/config.yaml` or `rings-turn-service.yaml` via `-c`):
   ```sh
   # 1. Discover live advertised TURN services (or pass --ice-servers / --json)
   rings-turn-service lookup -c ~/.rings/config.yaml
@@ -215,11 +238,11 @@ Any client node can discover live `TurnServiceDescriptor` entries from `turn_ser
   rings-turn-service ticket -c ~/.rings/config.yaml --ttl-secs 60
   rings-turn-service ticket -c ~/.rings/config.yaml --json
 
-  # 3. Offline helper: sign `?pubkey=` TURN URLs with a local delegatee_key for external WebRTC stacks
-  rings-turn-service sign -c ~/.rings/config.yaml "turn://turn.example.org:3478?pubkey=<base58>" --json
+  # 3. Operator helper: mint stateless AEAD lease credentials from ticket_key for external WebRTC stacks
+  rings-turn-service sign -c rings-turn-service.yaml --ticket-key <64-hex-chars> "turn://turn.example.org:3478?kem=<base58>" --json
   ```
 - **Native Rust**: call `rings_turn_service::request_turn_ticket` in-process, `rings_turn_service::lookup_turn_services_via_rpc` / `rings_turn_service::request_turn_ticket_via_rpc` over `rings_rpc::jsonrpc::Client`, or install `"lookupTurnServices"` and `"requestTurnTicket"` local RPC handlers via `install_turn_client_rpc(provider)` (installed automatically by `rings-turn-service run` on its authenticated internal HTTP API).
-- **C FFI / Browser WASM (`rings-node`)**: call local RPC [`lookupRegistry`](jsonrpc.md#provider-local-rpc-methods) with `{"topic": "turn_services"}` followed by [`onionInvoke`](jsonrpc.md#provider-local-rpc-methods) on backend `"turn.ticket"` at shape `"invoke<64,1024,500ms>"`.
+- **C FFI / Browser WASM (`rings-node`)**: call local RPC [`lookupRegistry`](jsonrpc.md#provider-local-rpc-methods) with `{"topic": "turn_services"}` followed by [`onionInvoke`](jsonrpc.md#provider-local-rpc-methods) on backend `"turn.ticket"` at shape `"invoke<4096,1024,500ms>"`.
 - **Browser WASM (`rings-turn-service --features browser`)**: call the exported `lookupTurnServices` and `requestTurnTicket` helpers directly.
 
 ### Single-hop vs. multi-hop Onion TURN

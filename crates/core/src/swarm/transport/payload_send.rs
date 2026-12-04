@@ -918,7 +918,12 @@ impl SwarmTransport {
         };
         let handle = handle?;
         let max_message_size = admitted.connection().max_message_size();
-        let Some(plan) = WireReserves::PRODUCTION.plan(wire_bytes, max_message_size) else {
+        let (link_wire_bytes, reserves) = if admitted.link_keys().is_some() {
+            (payload.wire_size_on_keyed_link()?, WireReserves::PRODUCTION)
+        } else {
+            (wire_bytes, WireReserves::UNKEYED)
+        };
+        let Some(plan) = reserves.plan(link_wire_bytes, max_message_size) else {
             self.record_peer_message_send_failed(
                 did,
                 crate::measure::Authentication::Authenticated,
@@ -1033,8 +1038,12 @@ impl SwarmTransport {
             ),
             Framing::Chunked { chunk_size } => {
                 let tx_id = payload.transaction.tx_id;
+                let inner_wire = match route.admitted().link_keys() {
+                    Some(keys) => payload.to_wire_on_keyed_link(self.network_id, keys.as_ref())?,
+                    None => payload.to_wire()?,
+                };
                 let chunks: ChunkFrames = Box::new(Chunk::stream_with_id_at(
-                    payload.to_wire()?,
+                    inner_wire,
                     chunk_size,
                     tx_id,
                     self.now_ms(),

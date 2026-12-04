@@ -172,7 +172,7 @@ pub enum EntryOperation {
 /// membership.
 ///
 /// The [`Did`] of an [`Entry`] is in the following format:
-/// * If kind value is [EntryKind::Data], it's sha1 of data topic.
+/// * If kind value is [EntryKind::Data], it's the 160-bit truncated SHA-256 of data topic.
 /// * If kind value is [EntryKind::RelayMessage], it's the destination Did of the held
 ///   messages plus 1, the position just after the destination, which lies in the
 ///   destination's own storage interval once it is online (see the `inbox` module).

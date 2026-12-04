@@ -43,8 +43,8 @@ use crate::node::NodeConfig;
 use crate::online::OnlineNodeType;
 
 /// Byte capacity passed to FFI signer callbacks: the widest supported account signature
-/// (`SignatureAlgorithm::Bls12381`, 96 bytes).
-const FFI_MAX_SIGNATURE_LEN: usize = SignatureAlgorithm::Bls12381.signature_len();
+/// (`SignatureAlgorithm::SlhDsaSha2_128s`, 7,856 bytes).
+const FFI_MAX_SIGNATURE_LEN: usize = SignatureAlgorithm::SlhDsaSha2_128s.signature_len();
 
 /// Opaque provider handle owned by the C ABI caller.
 ///

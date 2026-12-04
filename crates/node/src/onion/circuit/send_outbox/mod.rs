@@ -1,14 +1,14 @@
 //! Constant-rate emission of onion cells on each link, with real cells substituted for cover
 //! (#880, #834 D6 and L9).
 //!
-//! Every received cell costs its receiver `u(b) = b / 16 KiB` units of the per-sender budget
-//! `B` per window `V`, cover included (L9 charges before `α` is decoded). A sender therefore
+//! Every received cell costs its receiver `u(b) = b / 32 KiB` units of the per-sender budget
+//! `B` per window `V`, cover included (L9 charges before `ct_1` is decapsulated). A sender therefore
 //! shapes each link to the budget, not above it: while a link is active it emits one cell per
 //! slot, the next queued real cell if there is one and a uniform cover cell of the link's class
 //! otherwise, and a slot for `u` units lasts
 //!
 //! ```text
-//! slot(u) = u / r,     r = ρ·B / V,     ρ = 9/10        (r ≈ 98.3 units/s, 10.17 ms at 16 KiB)
+//! slot(u) = u / r,     r = ρ·B / V,     ρ = 9/10        (r ≈ 98.3 units/s, 10.17 ms at 32 KiB)
 //! ```
 //!
 //! and while it is idle it emits uniform cover at the floor `r_idle ≤ r` (#880 option C):
@@ -33,11 +33,11 @@
 //!
 //! - **Budget safety.** An emission starts at least `slot(u)` after the start of the previous one
 //!   of `u` units, whatever the phase, so every interval of length `V` carries at most
-//!   `r·V + u_max = ρ·B + u_max` units, which is `< B` (`u_max = 768` at 12 MiB,
+//!   `r·V + u_max = ρ·B + u_max` units, which is `< B` (`u_max = 384` at 12 MiB,
 //!   `(1 − ρ)·B ≈ 1638`). An honest sender is therefore never refused by its receiver's L9
 //!   admission budget, assuming the receiver's arrival spacing follows the sender's start
-//!   spacing: the margin after `u_max`, `(1 − ρ)·B − 768 ≈ 870` units at 12 MiB and `≈ 1637`
-//!   units (`≈ 16.6 s` of `r`) at 16 KiB, absorbs transport jitter and window misalignment
+//!   spacing: the margin after `u_max`, `(1 − ρ)·B − 384 ≈ 1254` units at 12 MiB and `≈ 1637`
+//!   units (`≈ 16.6 s` of `r`) at 32 KiB, absorbs transport jitter and window misalignment
 //!   beyond that. Credit only delays an emission, so it keeps this bound.
 //! - **Rate.** Let `f(b)` be the transport frames of one class-`b` cell and `ρ_rel` the rate at
 //!   which `l`'s receiver releases Application-lane frames. A slot starts only while

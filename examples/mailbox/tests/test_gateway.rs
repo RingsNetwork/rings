@@ -80,7 +80,7 @@ impl StandIn {
             .map(|key| {
                 (key.delegator_did(), MailRecipient {
                     did: key.delegator_did(),
-                    encryption_key: key.delegatee_public_key(),
+                    encryption_key: key.kem_public_key().unwrap(),
                 })
             })
             .collect();
@@ -105,7 +105,7 @@ impl StandIn {
 #[async_trait]
 impl MailDrop for StandIn {
     async fn recipient(&self, did: Did) -> Result<Option<MailRecipient>, MailGatewayError> {
-        Ok(self.recipients.get(&did).copied())
+        Ok(self.recipients.get(&did).cloned())
     }
 
     async fn deliver(

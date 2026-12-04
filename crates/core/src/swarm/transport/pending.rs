@@ -666,6 +666,7 @@ impl SwarmTransport {
             });
         }
         self.announce(&lifecycle, SwarmEvent::PeerRetired { peer });
+        self.link_keys.remove_attempt(old);
         let replacement = lifecycles.reserve(peer, self.now_ms_i64())?;
         if !lifecycles.activate_for_test(replacement) {
             return Err(Error::ConnectionAttemptSuperseded {
@@ -790,6 +791,7 @@ impl SwarmTransport {
         let outcome = lifecycles.retire_active_if(attempt, action)?;
         if let RetirementOutcome::Retired(_) = &outcome {
             pending_finger_updates.retain(|pending, _| pending.peer != attempt.peer);
+            self.link_keys.remove_attempt(attempt);
             peer_liveness.remove(attempt.peer);
             measured_disconnects.remove(&attempt.peer);
             self.outbound_schedulers.shutdown(attempt.peer);

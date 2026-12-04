@@ -95,7 +95,7 @@ public `nodeDid`, and its crate version from the `x-node-version` header of ever
 | [`listPeers`](#listpeers) | — | `peers` |
 | [`createOffer`](#createoffer) | `did` | `offer` |
 | [`answerOffer`](#answeroffer) | `offer` | `answer` |
-| [`acceptAnswer`](#acceptanswer) | `answer` | — |
+| [`acceptAnswer`](#acceptanswer) | `answer` | `next_offer?` |
 | [`disconnect`](#disconnect) | `did` | — |
 | [`sendBackendMessage`](#sendbackendmessage) | `destination_did`, `namespace`, `data` | — |
 | [`sendE2eHandshake`](#sende2ehandshake) | `destination_did` | `tx_id` |
@@ -209,11 +209,10 @@ Answer an encoded offer. Public on the external listener.
 
 ### acceptAnswer
 
-Accept an encoded answer to an offer this node created, which opens the connection. Public on
-the external listener.
+Accept an encoded answer step for an offer this node created. Public on the external listener.
 
 * Params: `answer`, as returned by the peer's `answerOffer`.
-* Result: `{}`.
+* Result: `{}` when the final answer completes the handshake, or `{"next_offer": "<encoded>"}` when a chunked SDP exchange requires another `answerOffer` / `acceptAnswer` round trip.
 
 ### disconnect
 

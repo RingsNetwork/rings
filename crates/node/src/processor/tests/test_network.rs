@@ -609,8 +609,8 @@ async fn test_processor_e2e_handshake_exchanges_verified_public_keys() {
 
     let did1 = p1.did();
     let did2 = p2.did();
-    let requester_public_key = p1.delegatee_key().delegatee_public_key();
-    let responder_public_key = p2.delegatee_key().delegatee_public_key();
+    let requester_public_key = p1.delegatee_key().kem_public_key().unwrap();
+    let responder_public_key = p2.delegatee_key().kem_public_key().unwrap();
 
     p1.send_e2e_handshake(did2).await.unwrap();
 
@@ -632,12 +632,7 @@ async fn test_processor_e2e_handshake_exchanges_verified_public_keys() {
     assert_eq!(request_event.from, did1.to_string());
     assert_eq!(
         request_event.public_key.as_deref(),
-        Some(
-            serde_json::to_value(requester_public_key)
-                .unwrap()
-                .as_str()
-                .unwrap()
-        )
+        Some(requester_public_key.to_base58_check().unwrap().as_str())
     );
 
     let response_event = tokio::time::timeout(Duration::from_secs(5), async {
@@ -658,12 +653,7 @@ async fn test_processor_e2e_handshake_exchanges_verified_public_keys() {
     assert_eq!(response_event.from, did2.to_string());
     assert_eq!(
         response_event.public_key.as_deref(),
-        Some(
-            serde_json::to_value(responder_public_key)
-                .unwrap()
-                .as_str()
-                .unwrap()
-        )
+        Some(responder_public_key.to_base58_check().unwrap().as_str())
     );
 
     // F-04 & F-06 end-to-end witness: rotate p2's session key (so responder_public_key becomes a
@@ -722,13 +712,25 @@ const E2E_TEST_FRAME_SECRET: &str =
 /// A stream frame at `sequence` with no payload; only sequence and finality matter here, so the
 /// stream id and sender key are fixed.
 fn e2e_test_frame(sequence: u64, is_final: bool) -> E2eStreamFrame {
-    let public_key = SecretKey::try_from(E2E_TEST_FRAME_SECRET).unwrap().pubkey();
+    let secret = SecretKey::try_from(E2E_TEST_FRAME_SECRET).unwrap();
+    let public_key = secret.pubkey();
+    let position = if let Some(seq_nz) = std::num::NonZeroU64::new(sequence) {
+        crate::extension::protocols::e2e::E2eFramePosition::Continuation { sequence: seq_nz }
+    } else {
+        let kem_pk =
+            rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(secret, &[0x11; 64])
+                .unwrap()
+                .public_key()
+                .unwrap();
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1402);
+        let (kem_capsule, _) = kem_pk.encapsulate_with_rng(b"test", &mut rng).unwrap();
+        crate::extension::protocols::e2e::E2eFramePosition::Initial { kem_capsule }
+    };
     E2eStreamFrame {
         stream_id: uuid::Uuid::nil(),
         sender_public_key: public_key,
         recipient_public_key: public_key,
-        ephemeral_public_key: public_key,
-        sequence,
+        position,
         is_final,
         ciphertext: Vec::new(),
     }
@@ -838,7 +840,7 @@ async fn test_processor_e2e_message_streams_and_decrypts_with_receiver_identity_
 
     let did2 = p2.did();
     let sender_delegatee_did = p1.delegatee_key().delegation().delegatee_did();
-    let responder_public_key = p2.delegatee_key().delegatee_public_key();
+    let responder_public_key = p2.delegatee_key().kem_public_key().unwrap();
     network_guard.network.pause();
     let stream_id = p1
         .send_e2e_message_with_frame_len(
@@ -869,7 +871,7 @@ async fn test_processor_e2e_message_streams_and_decrypts_with_receiver_identity_
     );
     let arrival = frames
         .iter()
-        .map(|frame| frame.sequence)
+        .map(E2eStreamFrame::sequence)
         .collect::<Vec<_>>();
     let mut sequences = arrival.clone();
     sequences.sort_unstable();
@@ -897,7 +899,7 @@ async fn test_processor_e2e_message_streams_and_decrypts_with_receiver_identity_
     let mut mismatched = e2e::E2eStreamDecryptor::new(
         stream_id,
         sender_delegatee_did,
-        SecretKey::random(),
+        rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random().unwrap(),
         p2.clock().now_ms(),
     );
     assert!(matches!(

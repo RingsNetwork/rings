@@ -19,7 +19,13 @@ crate-type = ["rlib"]
 
 [features]
 default = ["std"]
-std = ["rings-core/default", "dep:reqwest", "reqwest/json", "reqwest/rustls-tls"]
+std = [
+    "rings-core/default",
+    "dep:reqwest",
+    "reqwest/json",
+    "reqwest/rustls-tls-webpki-roots-no-provider",
+    "dep:rustls",
+]
 wasm = ["rings-core/wasm", "dep:reqwest", "reqwest/json"]
 
 [dependencies]
@@ -43,9 +49,12 @@ wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 web-sys = { version = "0.3", features = ["AbortController", "AbortSignal", "Headers", "Request", "RequestInit", "RequestRedirect", "Response"] }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"], optional = true }
+
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 rcgen = "0.13"
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]

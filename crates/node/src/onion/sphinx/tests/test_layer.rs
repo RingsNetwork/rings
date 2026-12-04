@@ -19,14 +19,14 @@ use crate::onion::sphinx::layer::ONION_DID_BYTES;
 use crate::onion::sphinx::layer::ONION_EXPIRY_BYTES;
 use crate::onion::sphinx::layer::ONION_LAYER_BYTES;
 
-/// The widths are the specified ones (D5, D6″ with #834 H2): `Ĥ = 14`, `ℓ = 205`, `|β| = 2870`,
-/// `|χ| = 2919`.
+/// The widths are the specified ones (#834 D5, D6''; #1404): `Ĥ = 14`, `M = 205`,
+/// `|B| = 18,564`, `|χ| = 18,580`.
 #[test]
 fn test_widths_are_the_specified_constants() {
     assert_eq!(MAX_ONION_LOOP_HOPS, 14);
     assert_eq!(ONION_LAYER_BYTES, 205);
-    assert_eq!(ONION_HEADER_ROUTING_BYTES, 2870);
-    assert_eq!(ONION_HEADER_BYTES, 2919);
+    assert_eq!(ONION_HEADER_ROUTING_BYTES, 18_564);
+    assert_eq!(ONION_HEADER_BYTES, 18_580);
 }
 
 /// `decode ∘ encode = Right` for relay and symbol layers alike.
@@ -114,13 +114,13 @@ fn test_decode_rejects_non_canonical_strings() {
     }
 }
 
-/// Every class has `C_b = b − |χ| − F` (`C_16KiB = 13465`), the class is the cell
-/// length, a length of no class (4 KiB, below the header's reach) is no class, and distinct
+/// Every class has `C_b = b - |χ| - F` (`C_32KiB = 14,188`), the class is the cell
+/// length, a length of no class (16 KiB, below the header's reach) is no class, and distinct
 /// classes have distinct MAC labels.
 #[test]
 fn test_carry_width_per_class() {
     assert_eq!(ONION_CELL_FRAMING_BYTES, 0);
-    assert_eq!(OnionLoopClass::DEFAULT.carry_bytes(), 13_465);
+    assert_eq!(OnionLoopClass::DEFAULT.carry_bytes(), 14_188);
     let classes = OnionLoopClass::ALL;
 
     for class in classes.iter().copied() {
@@ -131,7 +131,7 @@ fn test_carry_width_per_class() {
             Some(class)
         );
     }
-    assert_eq!(OnionLoopClass::from_cell_bytes(4 * 1024), None);
+    assert_eq!(OnionLoopClass::from_cell_bytes(16 * 1024), None);
     for (index, class) in classes.iter().enumerate() {
         assert!(classes[index + 1..]
             .iter()

@@ -29,8 +29,6 @@ pub use auth::DelegationAuthHandler;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use auth::TurnAdmissionPolicy;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
-pub use auth::DEFAULT_VERIFIED_DELEGATION_CACHE_CAPACITY;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use config::RelayAddressConfig;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use config::RelayPeerPolicy;
@@ -52,24 +50,39 @@ pub use config::DEFAULT_PORT_RANGE_MAX_RETRIES;
 pub use config::DEFAULT_TURN_PORT;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use config::DEFAULT_TURN_REALM;
-pub use credentials::extract_turn_server_pubkey;
+pub use credentials::decode_turn_kem_pubkey;
+pub use credentials::derive_turn_credential_secret;
+pub use credentials::encode_turn_credential_secret;
+pub use credentials::encode_turn_kem_pubkey;
+pub use credentials::extract_turn_server_kem_pubkey;
 pub use credentials::format_turn_server_url;
-pub use credentials::has_turn_pubkey_query_param;
-pub use credentials::pack_turn_account_auth;
-pub use credentials::pack_turn_auth;
-pub use credentials::pack_turn_did_auth;
-pub use credentials::AccountSessionClaim;
-pub use credentials::DecodedTurnClaim;
-pub use credentials::DecodedTurnUsername;
-pub use credentials::SignedTurnSessionTicket;
-pub use credentials::TurnAuthIdentity;
-pub use credentials::TurnCredentialSigner;
+pub use credentials::generate_kem_secret_key;
+pub use credentials::has_legacy_turn_pubkey_query_param;
+pub use credentials::has_turn_kem_query_param;
+pub use credentials::pack_turn_ticket_auth;
+pub use credentials::IssuedTurnTicket;
+pub use credentials::PendingTurnKemClient;
+pub use credentials::StatelessTurnTicket;
+pub use credentials::TurnClientProof;
+pub use credentials::TurnClientSigner;
 pub use credentials::TurnCredentials;
-pub use credentials::TurnSessionTicket;
+pub use credentials::TurnTicketAuthority;
+pub use credentials::TurnTicketClaims;
+pub use credentials::TurnTicketControlRequest;
+pub use credentials::TurnTicketIntent;
+pub use credentials::TurnTicketKeyRotationError;
+pub use credentials::TurnTicketKeyring;
+pub use credentials::TurnTicketMinter;
+pub use credentials::TurnTicketSubject;
 pub use credentials::VerifiedTurnAuth;
 pub use credentials::MAX_STUN_USERNAME_BYTES;
-pub use credentials::TURN_AUTH_DOMAIN;
-pub use credentials::TURN_SESSION_TICKET_DOMAIN;
+pub use credentials::STATELESS_TURN_TICKET_BYTES;
+pub use credentials::STATELESS_TURN_TICKET_PLAINTEXT_BYTES;
+pub use credentials::TURN_CREDENTIAL_KDF_INFO;
+pub use credentials::TURN_KEM_DOMAIN;
+pub use credentials::TURN_TICKET_AUTH_DOMAIN;
+pub use credentials::TURN_TICKET_KEY_BYTES;
+pub use credentials::TURN_TICKET_USERNAME_PREFIX;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use error::Result;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
@@ -116,7 +129,9 @@ mod tests {
     use std::time::Duration;
 
     use rings_core::delegation::DelegateeKey;
+    use rings_core::delegation::HybridDelegateeKey;
     use rings_core::dht::Did;
+    use rings_core::ecc::keys::SigningSecretKey;
     use rings_core::ecc::SecretKey;
     use rings_core::utils::Clock;
     use rings_core::utils::ManualClock;
@@ -182,6 +197,17 @@ mod tests {
         }
     }
 
+    async fn reserve_anonymous_ticket_creds(
+        server: &TurnServer,
+        ttl: Duration,
+    ) -> Result<(TurnSessionReservation, TurnCredentials)> {
+        let (pending, capsule) =
+            PendingTurnKemClient::encapsulate_capsule(server.server_kem_pubkey())?;
+        let res = server.reserve_exit_session(&capsule, ttl).await?;
+        let creds = pending.into_turn_credentials(&res.grant)?;
+        Ok((res, creds))
+    }
+
     #[tokio::test]
     async fn turn_server_relays_udp_traffic_authenticated_by_delegatee_key() -> Result<()> {
         let clock = Arc::new(ManualClock::new(1_700_000_000_000));
@@ -190,13 +216,24 @@ mod tests {
 
         let server = TurnServer::start(config).await?;
         let server_addr = server.local_addr();
-        let server_pubkey = server.server_pubkey();
 
-        // Initialize a node's DelegateeKey at the clock's timestamp and derive TURN credentials.
+        // Initialize a node's DelegateeKey AND post-quantum SLH-DSA HybridDelegateeKey at the clock's timestamp.
         let account_key = SecretKey::random();
         let delegatee_key =
             DelegateeKey::new_with_seckey_at(&account_key, 60_000, clock.now_ms()).unwrap();
-        let creds = delegatee_key.turn_credentials(server_pubkey)?;
+        let creds = server.issue_lease_credentials(&delegatee_key)?;
+        assert!(creds.username.len() <= MAX_STUN_USERNAME_BYTES);
+
+        let slh_account = SigningSecretKey::random_slh_dsa_128s().unwrap();
+        let hybrid_delegatee = HybridDelegateeKey::new_with_signing_key_and_rng(
+            &slh_account,
+            60_000,
+            clock.now_ms(),
+            &mut rings_core::utils::SystemEntropy,
+        )
+        .unwrap();
+        let pq_creds = server.issue_lease_credentials(&hybrid_delegatee)?;
+        assert!(pq_creds.username.len() <= MAX_STUN_USERNAME_BYTES);
 
         let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let client = Client::new(ClientConfig {
@@ -261,11 +298,10 @@ mod tests {
 
         let server = TurnServer::start(config).await?;
         let server_addr = server.local_addr();
-        let server_pubkey = server.server_pubkey();
 
-        // Sign TURN credentials directly with the node's DID SecretKey (no Delegation TTL).
+        // Mint TURN lease credentials directly with the node's DID SecretKey (no Delegation TTL).
         let did_key = SecretKey::random();
-        let creds = did_key.turn_credentials(server_pubkey)?;
+        let creds = server.issue_lease_credentials(&did_key)?;
 
         // Advance the clock far into the future to prove direct DID credentials never expire.
         clock.set(1_700_000_000_000 + 365 * 86_400_000);
@@ -343,11 +379,10 @@ mod tests {
             TurnAdmissionPolicy::allowlist([allowed_did]),
             clock.clone(),
         );
-        let server_pubkey = handler.server_pubkey();
         let src_addr = SocketAddr::from_str("127.0.0.1:50000").unwrap();
 
-        // 1. Allowed delegator succeeds while live (and populates the verified digest cache).
-        let allowed_creds = allowed_delegatee.turn_credentials(server_pubkey)?;
+        // 1. Allowed delegator succeeds while live.
+        let allowed_creds = handler.issue_lease_credentials(&allowed_delegatee, None)?;
         assert!(turn::auth::AuthHandler::auth_handle(
             &handler,
             &allowed_creds.username,
@@ -356,25 +391,29 @@ mod tests {
         )
         .is_ok());
 
-        // 2. Unlisted delegator or unlisted direct DID is rejected by admission policy.
-        let unlisted_creds = unlisted_delegatee.turn_credentials(server_pubkey)?;
+        // 2. Unlisted delegator or unlisted direct DID is rejected by admission policy both at
+        //    control-plane issuance and if a sealed ticket is presented against an allowlist handler.
+        assert!(matches!(
+            handler.issue_lease_credentials(&unlisted_delegatee, None),
+            Err(TurnError::DelegatorNotAdmitted(_))
+        ));
+        assert!(matches!(
+            handler.issue_lease_credentials(&unlisted_account, None),
+            Err(TurnError::DelegatorNotAdmitted(_))
+        ));
+        let (_, unlisted_forged_creds) = handler.authority().mint_direct_credentials(
+            TurnTicketSubject::PrincipalLease(Did::from(unlisted_account.address())),
+            u64::MAX,
+        )?;
         assert!(turn::auth::AuthHandler::auth_handle(
             &handler,
-            &unlisted_creds.username,
-            DEFAULT_TURN_REALM,
-            src_addr,
-        )
-        .is_err());
-        let unlisted_direct_creds = unlisted_account.turn_credentials(server_pubkey)?;
-        assert!(turn::auth::AuthHandler::auth_handle(
-            &handler,
-            &unlisted_direct_creds.username,
+            &unlisted_forged_creds.username,
             DEFAULT_TURN_REALM,
             src_addr,
         )
         .is_err());
 
-        // 3. Advancing the clock past `ts_ms + ttl_ms` rejects a cached Delegation on new
+        // 3. Advancing the clock past `ts_ms + ttl_ms` rejects the delegation-capped ticket on new
         //    allocations, while direct DID credentials for the allowed DID continue to succeed.
         clock.set(ts_ms + u128::from(ttl_ms) + 1);
         assert!(turn::auth::AuthHandler::auth_handle(
@@ -385,7 +424,7 @@ mod tests {
         )
         .is_err());
 
-        let allowed_direct_creds = allowed_account.turn_credentials(server_pubkey)?;
+        let allowed_direct_creds = handler.issue_lease_credentials(&allowed_account, None)?;
         assert!(turn::auth::AuthHandler::auth_handle(
             &handler,
             &allowed_direct_creds.username,
@@ -398,8 +437,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turn_server_keeps_established_allocation_alive_across_delegation_expiry() -> Result<()>
-    {
+    async fn turn_server_keeps_established_allocation_alive_across_expiry_and_key_rotation(
+    ) -> Result<()> {
         let ts_ms = 1_700_000_000_000_u128;
         let ttl_ms = 30_000_u64;
         let clock = Arc::new(ManualClock::new(ts_ms));
@@ -408,11 +447,10 @@ mod tests {
 
         let server = TurnServer::start(config).await?;
         let server_addr = server.local_addr();
-        let server_pubkey = server.server_pubkey();
 
         let account_key = SecretKey::random();
         let delegatee_key = DelegateeKey::new_with_seckey_at(&account_key, ttl_ms, ts_ms).unwrap();
-        let creds = delegatee_key.turn_credentials(server_pubkey)?;
+        let creds = server.issue_lease_credentials(&delegatee_key)?;
 
         let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let client = Client::new(ClientConfig {
@@ -433,8 +471,15 @@ mod tests {
         let relay_conn = client.allocate().await?;
         let relay_addr = relay_conn.local_addr()?;
 
+        // Multiple rotations cannot revoke the still-valid ticket.
+        server.auth_handler().rotate_generated_ticket_key()?;
+        server.auth_handler().rotate_generated_ticket_key()?;
+
         // Advance clock past initial delegation expiry.
         clock.set(ts_ms + u128::from(ttl_ms) + 10_000);
+        // The allocation's key lease must outlive ticket expiry and subsequent rotations.
+        server.auth_handler().rotate_generated_ticket_key()?;
+        server.auth_handler().rotate_generated_ticket_key()?;
 
         // Creating a brand-new allocation with the expired delegation fails.
         let second_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
@@ -496,10 +541,9 @@ mod tests {
 
         let server = TurnServer::start(config).await?;
         let server_addr = server.local_addr();
-        let server_pubkey = server.server_pubkey();
 
         let did_key = SecretKey::random();
-        let creds = did_key.turn_credentials(server_pubkey)?;
+        let creds = server.issue_lease_credentials(&did_key)?;
 
         let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let client = Client::new(ClientConfig {
@@ -610,10 +654,9 @@ mod tests {
     ) -> Result<()> {
         let server = TurnServer::start(TurnServerConfig::loopback_ephemeral()).await?;
         let server_addr = server.local_addr();
-        let server_pubkey = server.server_pubkey();
 
         let client_key = SecretKey::random();
-        let creds = client_key.turn_credentials(server_pubkey)?;
+        let creds = server.issue_lease_credentials(&client_key)?;
 
         let client_a = UdpSocket::bind("127.0.0.1:0").await?;
         let client_b = UdpSocket::bind("127.0.0.1:0").await?;
@@ -711,12 +754,11 @@ mod tests {
         config.peer_policy = RelayPeerPolicy::PublicOnly;
         let server = TurnServer::start(config).await?;
         let server_addr = server.local_addr();
-        let server_pubkey = server.server_pubkey();
 
         let owner_key = SecretKey::random();
-        let owner_creds = owner_key.turn_credentials(server_pubkey)?;
+        let owner_creds = server.issue_lease_credentials(&owner_key)?;
         let attacker_key = SecretKey::random();
-        let attacker_creds = attacker_key.turn_credentials(server_pubkey)?;
+        let attacker_creds = server.issue_lease_credentials(&attacker_key)?;
 
         let client_socket = UdpSocket::bind("127.0.0.1:0").await?;
         let mut recv_buf = vec![0u8; 1500];
@@ -913,19 +955,19 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), bound_port)
         );
         let base_url = server.ice_server_base_url()?;
-        let pubkey_str = server.server_pubkey().to_base58_string().unwrap();
+        let kem_str = encode_turn_kem_pubkey(server.server_kem_pubkey()).unwrap();
         assert_eq!(
             base_url,
-            format!("turn://203.0.113.10:{bound_port}?pubkey={pubkey_str}")
+            format!("turn://203.0.113.10:{bound_port}?kem={kem_str}")
         );
         assert_eq!(
-            extract_turn_server_pubkey(&base_url),
-            Some(server.server_pubkey())
+            extract_turn_server_kem_pubkey(&base_url).as_ref(),
+            Some(server.server_kem_pubkey())
         );
 
         let local_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound_port);
         let client_key = SecretKey::random();
-        let creds = client_key.turn_credentials(server.server_pubkey())?;
+        let creds = server.issue_lease_credentials(&client_key)?;
         let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let client = Client::new(ClientConfig {
             stun_serv_addr: local_target.to_string(),
@@ -1005,7 +1047,6 @@ mod tests {
         let config = TurnServerConfig::loopback_ephemeral();
         let server = TurnServer::start(config).await?;
         let server_addr = server.local_addr();
-        let server_pubkey = server.server_pubkey();
 
         // 1. Sending an oversized UDP datagram (> 1500 bytes) must not stop the listener.
         let raw_sender = UdpSocket::bind("127.0.0.1:0").await?;
@@ -1013,7 +1054,7 @@ mod tests {
         raw_sender.send_to(&oversized_payload, server_addr).await?;
 
         let client_key = SecretKey::random();
-        let creds = client_key.turn_credentials(server_pubkey)?;
+        let creds = server.issue_lease_credentials(&client_key)?;
         let client_socket = UdpSocket::bind("127.0.0.1:0").await?;
         let mut recv_buf = vec![0u8; 2048];
 
@@ -1339,12 +1380,11 @@ mod tests {
         let mut config = TurnServerConfig::loopback_ephemeral();
         config.max_allocations = 1;
         config.max_permissions_per_allocation = 2;
-        let server_pubkey = config.server_key.pubkey();
         let server = TurnServer::start(config).await?;
         let server_addr = server.local_addr();
 
         let client_key = SecretKey::random();
-        let creds = client_key.turn_credentials(server_pubkey)?;
+        let creds = server.issue_lease_credentials(&client_key)?;
 
         let client_socket = UdpSocket::bind("127.0.0.1:0").await?;
         let mut recv_buf = vec![0u8; 4096];
@@ -1824,7 +1864,6 @@ mod tests {
             relay_ip: ipv6_localhost,
             bind_ip: ipv6_localhost,
         };
-        let v6_server_pubkey = v6_config.server_key.pubkey();
         let v6_server = TurnServer::start(v6_config).await?;
         let v6_server_addr = v6_server.local_addr();
         assert_eq!(
@@ -1832,7 +1871,7 @@ mod tests {
             v6_server_addr,
             "listener bound to 127.0.0.1 must advertise 127.0.0.1 even when relay is IPv6"
         );
-        let v6_creds = client_key.turn_credentials(v6_server_pubkey)?;
+        let v6_creds = v6_server.issue_lease_credentials(&client_key)?;
 
         let v6_client_socket = UdpSocket::bind("127.0.0.1:0").await?;
         v6_client_socket
@@ -1933,14 +1972,13 @@ mod tests {
 
         let server = TurnServer::start(config).await?;
         let server_addr = server.local_addr();
-        let server_pubkey = server.server_pubkey();
 
         let account_key = SecretKey::random();
         let delegatee_key =
             DelegateeKey::new_with_seckey_at(&account_key, 60_000, clock.now_ms()).unwrap();
         let signed_tcp_url = server.tcp_ice_server_url_for(&delegatee_key)?;
         assert!(signed_tcp_url.ends_with("?transport=tcp"));
-        let creds = delegatee_key.turn_credentials(server_pubkey)?;
+        let creds = server.issue_lease_credentials(&delegatee_key)?;
 
         let mut tcp_client = TcpStream::connect(server_addr).await?;
         tcp_client.set_nodelay(true)?;
@@ -2135,12 +2173,8 @@ mod tests {
         cfg.admission = TurnAdmissionPolicy::allowlist(std::iter::empty());
         let server = TurnServer::start(cfg).await?;
 
-        let eph_key = SecretKey::random();
         let ttl = Duration::from_secs(60);
-        let reservation = server.reserve_exit_session(eph_key.pubkey(), ttl).await?;
-        let creds = reservation
-            .ticket
-            .to_turn_credentials(&eph_key, server.server_pubkey())?;
+        let (_reservation, creds) = reserve_anonymous_ticket_creds(&server, ttl).await?;
 
         // Connect an unmodified standard TURN client using the unlinkable ticket credentials.
         let client_conn = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
@@ -2236,20 +2270,14 @@ mod tests {
         cfg.max_reservations = 2;
         let server = TurnServer::start(cfg).await?;
 
-        let key1 = SecretKey::random();
-        let res1 = server
-            .reserve_exit_session(key1.pubkey(), Duration::from_secs(3_600))
-            .await?;
+        let (res1, _) = reserve_anonymous_ticket_creds(&server, Duration::from_secs(3_600)).await?;
         assert_eq!(
-            u128::from(res1.ticket.ticket.expires_at_ms),
+            u128::from(res1.grant.expires_at_ms),
             t0 + DEFAULT_MAX_RESERVATION_TTL.as_millis(),
             "excessive reservation TTL must be clamped to max_reservation_ttl (60s)"
         );
 
-        let key2 = SecretKey::random();
-        let _res2 = server
-            .reserve_exit_session(key2.pubkey(), Duration::from_secs(30))
-            .await?;
+        let (_res2, _) = reserve_anonymous_ticket_creds(&server, Duration::from_secs(30)).await?;
         assert_eq!(server.active_reservation_count().await, 2);
         assert_eq!(
             server.allocations_info(None).await?.len(),
@@ -2259,9 +2287,10 @@ mod tests {
 
         // Unauthenticated reservation flood cannot exceed `max_reservations = 2`.
         for _ in 0..8 {
-            let flood_key = SecretKey::random();
+            let (_, flood_capsule) =
+                PendingTurnKemClient::encapsulate_capsule(server.server_kem_pubkey())?;
             let err = server
-                .reserve_exit_session(flood_key.pubkey(), Duration::from_secs(30))
+                .reserve_exit_session(&flood_capsule, Duration::from_secs(30))
                 .await
                 .expect_err("reservation flood must fail once max_reservations == 2 is reached");
             assert!(matches!(err, TurnError::ReservationCapacityReached {
@@ -2273,7 +2302,7 @@ mod tests {
         // Normal authenticated client allocation still succeeds using the single `max_allocations = 1`
         // slot while 2 unclaimed reservations are active.
         let did_key = SecretKey::random();
-        let creds = did_key.turn_credentials(server.server_pubkey())?;
+        let creds = server.issue_lease_credentials(&did_key)?;
         let client_conn = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let client = Client::new(ClientConfig {
             stun_serv_addr: server.local_addr().to_string(),
@@ -2293,11 +2322,8 @@ mod tests {
         // Advancing the injected ManualClock past 60s expires both unclaimed reservations.
         clock.set(t0 + 60_001);
         assert_eq!(server.active_reservation_count().await, 0);
-        let key3 = SecretKey::random();
-        let res3 = server
-            .reserve_exit_session(key3.pubkey(), Duration::from_secs(30))
-            .await?;
-        assert_eq!(u128::from(res3.ticket.ticket.expires_at_ms), t0 + 90_001);
+        let (res3, _) = reserve_anonymous_ticket_creds(&server, Duration::from_secs(30)).await?;
+        assert_eq!(u128::from(res3.grant.expires_at_ms), t0 + 90_001);
 
         alloc_conn.close().await?;
         client.close().await?;
@@ -2412,11 +2438,7 @@ mod tests {
         let server_addr = server.local_addr();
 
         // Issue a single-use session ticket and get a nonce challenge.
-        let eph_key = SecretKey::random();
-        let res = server
-            .reserve_exit_session(eph_key.pubkey(), Duration::from_secs(30))
-            .await?;
-        let creds = TurnCredentials::from_session_ticket(&res.ticket, &eph_key, res.server_pubkey)?;
+        let (_, creds) = reserve_anonymous_ticket_creds(&server, Duration::from_secs(30)).await?;
 
         let client_sock = UdpSocket::bind("127.0.0.1:0").await?;
         let mut unauth = Message::new();
@@ -2648,12 +2670,8 @@ mod tests {
             server: &TurnServer,
             server_addr: SocketAddr,
         ) -> Result<(UdpSocket, TurnCredentials, String, String, Vec<u8>)> {
-            let eph_key = SecretKey::random();
-            let res = server
-                .reserve_exit_session(eph_key.pubkey(), Duration::from_secs(30))
-                .await?;
-            let creds =
-                TurnCredentials::from_session_ticket(&res.ticket, &eph_key, res.server_pubkey)?;
+            let (_, creds) =
+                reserve_anonymous_ticket_creds(server, Duration::from_secs(30)).await?;
             let sock = UdpSocket::bind("127.0.0.1:0").await?;
             let mut unauth = Message::new();
             unauth
@@ -2924,12 +2942,8 @@ mod tests {
         let server_addr = server.local_addr();
 
         for _ in 0..4 {
-            let eph_key = SecretKey::random();
-            let res = server
-                .reserve_exit_session(eph_key.pubkey(), Duration::from_secs(30))
-                .await?;
-            let creds =
-                TurnCredentials::from_session_ticket(&res.ticket, &eph_key, res.server_pubkey)?;
+            let (_, creds) =
+                reserve_anonymous_ticket_creds(&server, Duration::from_secs(30)).await?;
 
             let mut tcp = TcpStream::connect(server_addr).await?;
             let mut unauth = Message::new();
@@ -2999,11 +3013,7 @@ mod tests {
         assert_eq!(factory.peak_in_flight.load(Ordering::SeqCst), 1);
 
         // And capacity is cleanly available for a subsequent completing client:
-        let eph_key = SecretKey::random();
-        let res = server
-            .reserve_exit_session(eph_key.pubkey(), Duration::from_secs(30))
-            .await?;
-        let creds = TurnCredentials::from_session_ticket(&res.ticket, &eph_key, res.server_pubkey)?;
+        let (_, creds) = reserve_anonymous_ticket_creds(&server, Duration::from_secs(30)).await?;
         let sock = UdpSocket::bind("127.0.0.1:0").await?;
         let mut unauth = Message::new();
         unauth
@@ -3204,11 +3214,7 @@ mod tests {
         let server = TurnServer::start(cfg).await?;
         let server_addr = server.local_addr();
 
-        let eph_key = SecretKey::random();
-        let res = server
-            .reserve_exit_session(eph_key.pubkey(), Duration::from_secs(30))
-            .await?;
-        let creds = TurnCredentials::from_session_ticket(&res.ticket, &eph_key, res.server_pubkey)?;
+        let (_, creds) = reserve_anonymous_ticket_creds(&server, Duration::from_secs(30)).await?;
 
         let sock = UdpSocket::bind("127.0.0.1:0").await?;
         let mut unauth = Message::new();
@@ -3438,22 +3444,18 @@ mod tests {
     fn test_delegation_auth_handler_authenticate_enforces_expected_owner_statelessly() {
         let now_ms = 1_700_000_000_000_u128;
         let clock: rings_core::utils::SharedClock = Arc::new(ManualClock::new(now_ms));
-        let server_key = SecretKey::random();
-        let handler = DelegationAuthHandler::with_server_key_and_clock(
-            TurnAdmissionPolicy::AllowAnyDelegation,
-            server_key,
-            clock,
-        );
+        let handler =
+            DelegationAuthHandler::with_clock(TurnAdmissionPolicy::AllowAnyDelegation, clock);
 
         let key1 = DelegateeKey::new_with_seckey_at(&SecretKey::random(), 60_000, now_ms).unwrap();
         let key2 = DelegateeKey::new_with_seckey_at(&SecretKey::random(), 60_000, now_ms).unwrap();
-        let creds1 = TurnCredentials::from_delegatee_key(&key1, handler.server_pubkey()).unwrap();
-        let creds2 = TurnCredentials::from_delegatee_key(&key2, handler.server_pubkey()).unwrap();
+        let creds1 = handler.issue_lease_credentials(&key1, None).unwrap();
+        let creds2 = handler.issue_lease_credentials(&key2, None).unwrap();
 
         let (verified1, _) = handler
             .authenticate(&creds1.username, "rings", Some(&creds1.username))
             .unwrap();
-        assert_eq!(verified1.did(), key1.delegator_did());
+        assert_eq!(verified1.did(), Some(key1.delegator_did()));
 
         let err = handler
             .authenticate(&creds2.username, "rings", Some(&creds1.username))
@@ -3464,7 +3466,7 @@ mod tests {
         let (verified2, _) = handler
             .authenticate(&creds2.username, "rings", None)
             .unwrap();
-        assert_eq!(verified2.did(), key2.delegator_did());
+        assert_eq!(verified2.did(), Some(key2.delegator_did()));
     }
 
     #[tokio::test]
@@ -3560,6 +3562,111 @@ mod tests {
         resp.decode().unwrap();
         assert_eq!(resp.transaction_id, tx_id);
         assert_eq!(resp.typ.class, CLASS_SUCCESS_RESPONSE);
+
+        server.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn turn_server_issues_single_use_principal_reservation_and_enforces_pre_decap_capacity(
+    ) -> Result<()> {
+        let ts_ms = 1_700_000_000_000_u128;
+        let clock = Arc::new(ManualClock::new(ts_ms));
+        let allowed_account = SecretKey::random();
+        let allowed_did = Did::from(allowed_account.address());
+        let allowed_delegatee =
+            DelegateeKey::new_with_seckey_at(&allowed_account, 60_000, ts_ms).unwrap();
+        let unlisted_account = SecretKey::random();
+        let unlisted_delegatee =
+            DelegateeKey::new_with_seckey_at(&unlisted_account, 60_000, ts_ms).unwrap();
+
+        let mut config = TurnServerConfig::loopback_ephemeral();
+        config.clock = clock.clone();
+        config.max_reservations = 1;
+        config.max_lease_ttl = Some(Duration::from_secs(120));
+        config.admission = TurnAdmissionPolicy::allowlist([allowed_did]);
+
+        let server = TurnServer::start(config).await?;
+        let server_addr = server.local_addr();
+
+        // 1. Unlisted principal reservation is rejected by allowlist without consuming capacity.
+        let (_bad_pending, bad_req) = unlisted_delegatee
+            .prepare_turn_reservation(server.server_kem_pubkey(), 30_000)
+            .unwrap();
+        assert!(matches!(
+            server.issue_control_ticket(&bad_req).await,
+            Err(TurnError::DelegatorNotAdmitted(_))
+        ));
+        assert_eq!(server.active_reservation_count().await, 0);
+
+        // 2. Allowed `AuthenticatedReservation` reserves the 1 slot, and a second reservation fails
+        //    at pre-decapsulation capacity check (`max_reservations = 1`).
+        let (pending_res, ok_req) = allowed_delegatee
+            .prepare_turn_reservation(server.server_kem_pubkey(), 30_000)
+            .unwrap();
+        let reserved = server.issue_control_ticket(&ok_req).await?;
+        assert_eq!(server.active_reservation_count().await, 1);
+
+        let (_overflow_p, overflow_req) = allowed_delegatee
+            .prepare_turn_reservation(server.server_kem_pubkey(), 30_000)
+            .unwrap();
+        assert!(matches!(
+            server.issue_control_ticket(&overflow_req).await,
+            Err(TurnError::ReservationCapacityReached {
+                max_reservations: 1
+            })
+        ));
+
+        // 3. First `Allocate` consumes the single-use `PrincipalReservation(allowed_did)` cleanly,
+        //    whereas replaying the same single-use ticket on a second socket fails `Allocate`.
+        let res_creds = pending_res.into_turn_credentials(&reserved.grant)?;
+        let client_1 = Client::new(ClientConfig {
+            stun_serv_addr: server_addr.to_string(),
+            turn_serv_addr: server_addr.to_string(),
+            username: res_creds.username.clone(),
+            password: res_creds.credential.clone(),
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 100,
+            conn: Arc::new(UdpSocket::bind("127.0.0.1:0").await?),
+            vnet: None,
+        })
+        .await?;
+        client_1.listen().await?;
+        let _relay_1 = client_1.allocate().await?;
+        assert_eq!(server.active_reservation_count().await, 0);
+
+        let client_2 = Client::new(ClientConfig {
+            stun_serv_addr: server_addr.to_string(),
+            turn_serv_addr: server_addr.to_string(),
+            username: res_creds.username,
+            password: res_creds.credential,
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 100,
+            conn: Arc::new(UdpSocket::bind("127.0.0.1:0").await?),
+            vnet: None,
+        })
+        .await?;
+        client_2.listen().await?;
+        assert!(
+            client_2.allocate().await.is_err(),
+            "single-use PrincipalReservation must reject second Allocate"
+        );
+        client_2.close().await?;
+        client_1.close().await?;
+
+        // 4. `TurnServer` implements `TurnTicketMinter` with `max_lease_ttl` enforced on Account leases,
+        //    while refusing reservation intents on `mint_turn_ticket`.
+        assert!(
+            TurnTicketMinter::mint_turn_ticket(&server, server.server_kem_pubkey(), &ok_req)
+                .is_err()
+        );
+        let account_lease = server.issue_lease_credentials(&allowed_account)?;
+        let opened_lease = server.auth_handler().authority().open_ticket(
+            &StatelessTurnTicket::from_stun_username(&account_lease.username)?,
+        )?;
+        assert_eq!(u128::from(opened_lease.expires_at_ms), ts_ms + 120_000);
 
         server.close().await?;
         Ok(())

@@ -108,14 +108,16 @@ impl MailRegistration {
         context: &RegistrationContext<'_>,
         terms: LeaseTerms,
     ) -> Result<MailDescriptor> {
+        let signer = context.message_signer();
         let body = MailDescriptorBody {
             did: context.did(),
             public_key: context.delegator_verification_pubkey()?,
+            kem_public_key: signer.kem_public_key().map_err(Error::CoreError)?,
             network_id: context.network_id(),
             fresh_for_ms: terms.fresh_for_ms,
             expires_at_ms: terms.expires_at_ms,
         };
-        MailDescriptor::new_signed(body, context.message_signer()).map_err(Error::CoreError)
+        MailDescriptor::new_signed(body, signer).map_err(Error::CoreError)
     }
 }
 

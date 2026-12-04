@@ -21,9 +21,9 @@ Every frame transmitted over a Rings connection begins with an exact 9-byte head
 ```text
 frame        = MAGIC ‖ wire_version ‖ tag ‖ body
 MAGIC        = "RINGS\0"          (6 bytes, fixed forever)
-wire_version = u16 big-endian     (WIRE_VERSION = 7 in Rings 1.0)
+wire_version = u16 big-endian     (WIRE_VERSION = 8 in the current prerelease)
 tag          = u8                 (0 = Payload, 1 = LinkControl, 2 = CompressedPayload,
-                                   3 = Fragment, 4 = CreditSignal, 5 = RawCustom)
+                                   3 = Fragment, 4 = CreditSignal, 5 = RawCustom, 6 = Encrypted)
 ```
 
 | `tag` byte | Variant | Meaning |
@@ -34,8 +34,9 @@ tag          = u8                 (0 = Payload, 1 = LinkControl, 2 = CompressedP
 | `3` | `FrameKind::Fragment` | Sub-signature link fragment (`Chunk` with `[u32; 2]` indices) reassembled prior to verification |
 | `4` | `CreditSignal` | Transport-private per-lane credit/shrink/return signal |
 | `5` | `RawCustom` | Standalone custom transport payload without a protocol header |
+| `6` | `FrameKind::Encrypted` | Inner protocol frame protected by the hybrid link KEM session's ChaCha20-Poly1305 keys |
 
-Canonical protocol frames (`tag` in `0..=3`) pass directly through `rings-transport` with zero
+Canonical protocol frames (`tag` in `0..=3` or `6`) pass directly through `rings-transport` with zero
 extra wrapper bytes and zero buffer copies.
 
 ### Compact `WirePayload`, `PacketRoute`, & sub-signature fragmentation
@@ -52,7 +53,9 @@ extra wrapper bytes and zero buffer copies.
 ### Version-cutover contract
 
 - **Zero multi-version negotiation**: a node admits a frame or out-of-band handshake payload **only**
-  when `wire_version == WIRE_VERSION` (`7`).
+  when `wire_version == WIRE_VERSION` (`8`). The cutover does not provide old wire, session-key,
+  or persistent-store compatibility; deploy all participants with fresh storage namespaces as
+  described in [Upgrading](https://github.com/RingsNetwork/rings/blob/develop/UPGRADING.md).
 - **Pre-versioning rejection**: legacy pre-versioning frames opening with `RINGS-PAYLOAD` or
   `RINGS-LINK` (which differ at byte 6: `'-'` instead of `'\0'`) are explicitly rejected before
   deserialization as `IncompatibleWireVersion { theirs: BeforeVersioning }` (JSON-RPC error `210`).

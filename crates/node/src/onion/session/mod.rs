@@ -86,7 +86,7 @@ impl OnionSessionId {
 /// Wait for `duration`, delegating to Tokio's timer wheel when a `dummy_simulation` guard is
 /// active on native `dummy` builds so session ticks and open timeouts can be driven deterministically
 /// without wall-clock sleeps.
-pub(super) async fn session_sleep(duration: std::time::Duration) {
+pub(crate) async fn session_sleep(duration: std::time::Duration) {
     #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
     if rings_core::dummy_simulation::epoch_ms_override().is_some() {
         tokio::time::sleep(duration).await;

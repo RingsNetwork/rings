@@ -1,5 +1,5 @@
-//! Canonical connect-signaling wire types (`ConnectNode`, `ConnectStep`, `ContinuationStep`,
-//! and `DhtProtocolMode`).
+//! Canonical connect-signaling wire types (`ConnectNode`, `ConnectLinkKem`, `ConnectStep`,
+//! `ContinuationStep`, and `DhtProtocolMode`).
 
 use bytes::Bytes;
 use rings_transport::core::transport::MAX_HANDSHAKE_STEPS;
@@ -8,6 +8,8 @@ use serde::Serialize;
 
 use crate::consts::MAX_HANDSHAKE_BYTES;
 use crate::dht::RelayCustody;
+use crate::ecc::kem::Secp256k1MlKem768Ciphertext;
+use crate::ecc::kem::Secp256k1MlKem768PublicKey;
 use crate::error::Error;
 use crate::error::Result;
 
@@ -56,7 +58,7 @@ fn deserialize_connect_handshake<'de, D: serde::Deserializer<'de>>(
 /// Validated multi-round handshake continuation header (`|Rep| == |Spec|`).
 ///
 /// Invariants enforced at construction and deserialization:
-/// 1. `1 <= step_index < MAX_HANDSHAKE_STEPS` (`1..=7`),
+/// 1. `1 <= step_index < MAX_HANDSHAKE_STEPS` (`1..=9`),
 /// 2. `!(step_index == 1 && final_step)` (canonically represented as [`ConnectStep::FinalAnswer`]),
 /// 3. `!(step_index + 1 == MAX_HANDSHAKE_STEPS && !final_step)` (the last permitted step must be final).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -222,73 +224,196 @@ impl ConnectStep {
     pub const fn is_responder_step(self) -> bool {
         !self.is_initiator_step()
     }
+
+    /// Tightness bijection predicate between [`ConnectStep`] and [`ConnectLinkKem`]:
+    /// - [`Self::InitialOffer`] carries [`ConnectLinkKem::Offer`],
+    /// - [`Self::FinalAnswer`] or step-`1` [`Self::Continuation`] carries [`ConnectLinkKem::Answer`],
+    /// - [`Self::OneStepOffer`] or [`Self::Continuation`] at `step_index >= 2` carries [`ConnectLinkKem::None`].
+    pub const fn matches_link_kem(self, link_kem: &ConnectLinkKem) -> bool {
+        match (self, link_kem) {
+            (Self::InitialOffer, ConnectLinkKem::Offer(_)) => true,
+            (Self::FinalAnswer, ConnectLinkKem::Answer(_)) => true,
+            (Self::Continuation(cont), ConnectLinkKem::Answer(_)) if cont.step_index() == 1 => true,
+            (Self::OneStepOffer, ConnectLinkKem::None) => true,
+            (Self::Continuation(cont), ConnectLinkKem::None) if cont.step_index() >= 2 => true,
+            _ => false,
+        }
+    }
+}
+
+/// 1-RTT post-quantum hybrid `Secp256k1MlKem768` key-encapsulation material carried inline inside
+/// [`ConnectNode`] (`#928`, `#1402`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ConnectLinkKem {
+    /// No KEM material (`ConnectStep::OneStepOffer` or continuation `step_index >= 2`).
+    None,
+    /// Step-`0` initiator ephemeral hybrid KEM public key (`ConnectStep::InitialOffer`).
+    Offer(Secp256k1MlKem768PublicKey),
+    /// Step-`1` responder hybrid KEM ciphertext (`ConnectStep::FinalAnswer` or step-`1` continuation).
+    Answer(Secp256k1MlKem768Ciphertext),
 }
 
 /// Unified connect-signaling message (`Message::Connect`) for both initiator offers/continuations
 /// (even `step.step_index()`) and responder answers/continuations (odd `step.step_index()`).
 ///
 /// Wire law: the codec writes a struct as its fields in declaration order with no framing, so
-/// `{step, handshake, dht_protocol_mode, relay_custody}` encodes byte-for-byte as
-/// `{step, handshake, network_id, storage_redundancy, dht_virtual_nodes, relay_custody}`.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+/// `{step, handshake, dht_protocol_mode, relay_custody, link_kem}` encodes byte-for-byte as
+/// `{step, handshake, network_id, storage_redundancy, dht_virtual_nodes, relay_custody, link_kem}`,
+/// and deserialization enforces `step.matches_link_kem(&link_kem)`.
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct ConnectNode {
     /// Canonical handshake step header.
-    pub step: ConnectStep,
+    pub(crate) step: ConnectStep,
     /// Opaque binary transport handshake payload (at most [`MAX_HANDSHAKE_BYTES`] bytes).
-    #[serde(deserialize_with = "deserialize_connect_handshake")]
-    pub handshake: Bytes,
+    pub(crate) handshake: Bytes,
     /// The DHT protocol the sender runs; the peer admits only a matching one.
-    pub dht_protocol_mode: DhtProtocolMode,
+    pub(crate) dht_protocol_mode: DhtProtocolMode,
     /// Whether the sender holds relay mail; relay custody moves past one that does not.
-    pub relay_custody: RelayCustody,
+    pub(crate) relay_custody: RelayCustody,
+    /// 1-RTT hybrid `Secp256k1MlKem768` link key-encapsulation material bound to `step`.
+    pub(crate) link_kem: ConnectLinkKem,
+}
+
+/// Serde wire mirror of [`ConnectNode`] validated on deserialization.
+#[derive(Deserialize)]
+#[serde(rename = "ConnectNode")]
+struct ConnectNodeWire {
+    /// Canonical handshake step header.
+    step: ConnectStep,
+    /// Bounded transport handshake bytes.
+    #[serde(deserialize_with = "deserialize_connect_handshake")]
+    handshake: Bytes,
+    /// Sender's DHT protocol mode.
+    dht_protocol_mode: DhtProtocolMode,
+    /// Sender's relay custody flag.
+    relay_custody: RelayCustody,
+    /// Hybrid link KEM material.
+    link_kem: ConnectLinkKem,
+}
+
+impl<'de> Deserialize<'de> for ConnectNode {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let wire = ConnectNodeWire::deserialize(deserializer)?;
+        let node = Self {
+            step: wire.step,
+            handshake: wire.handshake,
+            dht_protocol_mode: wire.dht_protocol_mode,
+            relay_custody: wire.relay_custody,
+            link_kem: wire.link_kem,
+        };
+        node.validate_link_kem().map_err(serde::de::Error::custom)?;
+        Ok(node)
+    }
 }
 
 impl ConnectNode {
-    /// Construct a [`ConnectNode`] after verifying `handshake.len() <= MAX_HANDSHAKE_BYTES`.
+    /// Construct a [`ConnectNode`] after verifying `handshake.len() <= MAX_HANDSHAKE_BYTES` and
+    /// `step.matches_link_kem(&link_kem)`.
     pub fn try_new(
         step: ConnectStep,
         handshake: impl Into<Bytes>,
         dht_protocol_mode: DhtProtocolMode,
         relay_custody: RelayCustody,
+        link_kem: ConnectLinkKem,
     ) -> Result<Self> {
         let handshake = handshake.into();
         if handshake.len() > MAX_HANDSHAKE_BYTES {
             return Err(Error::HandshakeAboveMax(handshake.len()));
         }
-        Ok(Self {
+        let node = Self {
             step,
             handshake,
             dht_protocol_mode,
             relay_custody,
-        })
+            link_kem,
+        };
+        node.validate_link_kem()?;
+        Ok(node)
     }
 
-    /// Construct a [`ConnectNode`] for an explicit [`ConnectStep`].
-    pub fn new(
+    /// Validate that `self.link_kem` satisfies the [`ConnectStep::matches_link_kem`] bijection.
+    pub fn validate_link_kem(&self) -> Result<()> {
+        if self.step.matches_link_kem(&self.link_kem) {
+            Ok(())
+        } else {
+            Err(Error::InvalidMessage(format!(
+                "ConnectNode step (index {}, final {}) mismatches link_kem variant",
+                self.step.step_index(),
+                self.step.is_final()
+            )))
+        }
+    }
+
+    /// Canonical handshake step header.
+    pub const fn step(&self) -> ConnectStep {
+        self.step
+    }
+
+    /// Borrow the binary transport handshake payload (`<= MAX_HANDSHAKE_BYTES`).
+    pub const fn handshake(&self) -> &Bytes {
+        &self.handshake
+    }
+
+    /// Return the sender's DHT protocol mode descriptor.
+    pub const fn dht_protocol_mode(&self) -> DhtProtocolMode {
+        self.dht_protocol_mode
+    }
+
+    /// Return the sender's relay custody capability flag.
+    pub const fn relay_custody(&self) -> RelayCustody {
+        self.relay_custody
+    }
+
+    /// Borrow the 1-RTT hybrid KEM payload bound to `self.step()`.
+    pub const fn link_kem(&self) -> &ConnectLinkKem {
+        &self.link_kem
+    }
+
+    /// Private raw constructor used only after invariants hold by construction or `try_new`.
+    fn from_raw(
         step: ConnectStep,
         handshake: impl Into<Bytes>,
         dht_protocol_mode: DhtProtocolMode,
         relay_custody: RelayCustody,
+        link_kem: ConnectLinkKem,
     ) -> Self {
         Self {
             step,
             handshake: handshake.into(),
             dht_protocol_mode,
             relay_custody,
+            link_kem,
         }
     }
 
-    /// Construct a standard 2+-step initial offer ([`ConnectStep::InitialOffer`]).
+    /// Construct an unvalidated [`ConnectNode`] exclusively for wire-rejection unit tests.
+    #[cfg(test)]
+    pub(crate) fn new_unchecked_for_test(
+        step: ConnectStep,
+        handshake: impl Into<Bytes>,
+        dht_protocol_mode: DhtProtocolMode,
+        relay_custody: RelayCustody,
+        link_kem: ConnectLinkKem,
+    ) -> Self {
+        Self::from_raw(step, handshake, dht_protocol_mode, relay_custody, link_kem)
+    }
+
+    /// Construct a standard 2+-step initial offer ([`ConnectStep::InitialOffer`]) carrying
+    /// `kem_offer`.
     pub fn initial_offer(
         handshake: impl Into<Bytes>,
         dht_protocol_mode: DhtProtocolMode,
         relay_custody: RelayCustody,
+        kem_offer: Secp256k1MlKem768PublicKey,
     ) -> Self {
-        Self::new(
+        Self::from_raw(
             ConnectStep::InitialOffer,
             handshake,
             dht_protocol_mode,
             relay_custody,
+            ConnectLinkKem::Offer(kem_offer),
         )
     }
 
@@ -298,25 +423,51 @@ impl ConnectNode {
         dht_protocol_mode: DhtProtocolMode,
         relay_custody: RelayCustody,
     ) -> Self {
-        Self::new(
+        Self::from_raw(
             ConnectStep::OneStepOffer,
             handshake,
             dht_protocol_mode,
             relay_custody,
+            ConnectLinkKem::None,
         )
     }
 
-    /// Construct a final 2-step answer ([`ConnectStep::FinalAnswer`]).
+    /// Construct a final 2-step answer ([`ConnectStep::FinalAnswer`]) carrying `kem_answer`.
     pub fn final_answer(
         handshake: impl Into<Bytes>,
         dht_protocol_mode: DhtProtocolMode,
         relay_custody: RelayCustody,
+        kem_answer: Secp256k1MlKem768Ciphertext,
     ) -> Self {
-        Self::new(
+        Self::from_raw(
             ConnectStep::FinalAnswer,
             handshake,
             dht_protocol_mode,
             relay_custody,
+            ConnectLinkKem::Answer(kem_answer),
         )
+    }
+
+    /// Deterministic valid [`Secp256k1MlKem768PublicKey`] fixture for unit and golden tests.
+    #[cfg(test)]
+    pub(crate) fn test_kem_offer() -> Secp256k1MlKem768PublicKey {
+        use rand::SeedableRng;
+        let mut rng = rand_hc::Hc128Rng::seed_from_u64(0x1402_0ffe);
+        crate::ecc::kem::Secp256k1MlKem768SecretKey::random_with_rng(&mut rng)
+            .expect("deterministic test KEM offer secret key")
+            .public_key()
+            .expect("deterministic test KEM offer public key")
+    }
+
+    /// Deterministic valid [`Secp256k1MlKem768Ciphertext`] fixture for unit and golden tests.
+    #[cfg(test)]
+    pub(crate) fn test_kem_answer() -> Secp256k1MlKem768Ciphertext {
+        use rand::SeedableRng;
+        let mut rng = rand_hc::Hc128Rng::seed_from_u64(0x1402_a55e);
+        let pk = Self::test_kem_offer();
+        let (ct, _) = pk
+            .encapsulate_with_rng(b"rings-core:test-kem-answer", &mut rng)
+            .expect("deterministic test KEM answer ciphertext");
+        ct
     }
 }

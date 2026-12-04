@@ -865,12 +865,17 @@ impl OutboundWorker {
             return Some(ActiveFrameStep::Stopped);
         }
         let before_first_frame = transfer.is_before_first_frame();
+        let next = transfer.next_frame();
         let generation = transfer.admitted.attempt().generation();
+        let link_keys = transfer
+            .admitted
+            .link_keys()
+            .map(|keys| (transfer.admitted.network_id(), keys.as_ref()));
         let lessee = &self.lessee;
         let now_ms = self.clock.now_ms();
-        let encoded = match transfer.next_frame() {
+        let encoded = match next {
             Some((OutboundFrame::Payload(payload), context)) => lessee
-                .encode(generation, payload.as_ref(), now_ms)
+                .encode_on_link(generation, payload.as_ref(), now_ms, link_keys)
                 .map(|bytes| Some((bytes, context))),
             Some((OutboundFrame::Fragment(chunk), context)) => {
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]

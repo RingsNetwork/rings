@@ -68,7 +68,7 @@ pub(crate) fn delegatee_key_with_ttl(ttl_ms: u64) -> Result<crate::delegation::D
         "secp256k1".to_string(),
     )
     .set_ttl(ttl_ms);
-    let sig = account.sign(&builder.unsigned_proof())?.to_vec();
+    let sig = account.sign(&builder.unsigned_proof()?)?.to_vec();
     builder.set_delegator_signature(sig).build()
 }
 

@@ -298,9 +298,25 @@ public final class RingsProvider {
     ) throws {
         let initiatorDid = try nodeDid()
         let responderDid = try responder.nodeDid()
-        let offer = try createOffer(remoteDid: responderDid)
-        let answer = try responder.answerOffer(offer)
-        _ = try acceptAnswer(answer)
+        var offer = try createOffer(remoteDid: responderDid)
+        var completed = false
+        for _ in 0..<5 {
+            let answer = try responder.answerOffer(offer)
+            let accepted = try acceptAnswer(answer)
+            if let object = accepted as? [String: Any],
+               let nextOffer = object["next_offer"] as? String,
+               !nextOffer.isEmpty {
+                offer = nextOffer
+            } else {
+                completed = true
+                break
+            }
+        }
+        guard completed else {
+            throw RingsFfiError.invalidResponse(
+                "manual handshake exceeded 5 offer/answer round-trips"
+            )
+        }
         try waitForConnectedPeer(
             responderDid,
             timeoutSeconds: timeoutSeconds,

@@ -43,12 +43,16 @@ use crate::message::verify_message_under;
 use crate::message::Message;
 use crate::message::MessageCategory;
 use crate::message::MessageKind;
+use crate::swarm::link_crypto::LinkSessionKeys;
 #[cfg(test)]
 use crate::utils::get_epoch_ms;
 
+mod forwarder;
 mod frame;
 mod wire;
 
+pub use self::forwarder::ForwarderProof;
+pub use self::forwarder::LinkMacProof;
 pub(crate) use self::frame::may_start_compressed_payload;
 pub use self::frame::PeerWireVersion;
 pub use self::frame::WireVersionMismatch;
@@ -185,9 +189,8 @@ pub struct MessagePayload {
     /// The relay carrier: the next hop, the destination, and the forwards left.
     pub relay: MessageRelay,
     /// Optional forwarding-hop proof (`None` when emitted by the transaction origin;
-    /// `Some` when re-signed by a distinct intermediate forwarding relay under
-    /// `PAYLOAD_DOMAIN_TAG`, #1369).
-    pub forwarder: Option<MessageVerification>,
+    /// `Some` when forwarded by a distinct intermediate relay, #1369 / #1402).
+    pub forwarder: Option<ForwarderProof>,
 }
 
 impl fmt::Debug for MessagePayload {
@@ -281,7 +284,7 @@ impl Transaction {
     }
 
     /// The digest both the origin's and each hop's signature cover.
-    fn signed_hash(&self) -> [u8; 32] {
+    pub(crate) fn signed_hash(&self) -> [u8; 32] {
         hash_transaction(
             self.origin(),
             self.destination,
@@ -347,7 +350,9 @@ impl MessagePayload {
             None
         } else {
             let signed_hash = transaction.signed_hash();
-            Some(signer.sign(PAYLOAD_DOMAIN_TAG, &signed_hash)?)
+            Some(ForwarderProof::Signature(
+                signer.sign(PAYLOAD_DOMAIN_TAG, &signed_hash)?,
+            ))
         };
         Ok(Self {
             transaction,
@@ -429,36 +434,57 @@ impl MessagePayload {
         })
     }
 
-    /// The active delegation slot(s) of this payload: `OriginOnly` when `forwarder` is `None`, or
-    /// `Forwarded { origin, hop }` when re-signed by an intermediate relay.
+    /// The active delegation slot(s) of this payload: `OriginOnly` when `forwarder` carries no
+    /// public delegation (`None` or [`ForwarderProof::LinkMac`]), or `Forwarded { origin, hop }`
+    /// when re-signed with [`ForwarderProof::Signature`].
     pub(crate) const fn delegations(&self) -> PacketSlots<&Delegation> {
         let origin = &self.transaction.verification.delegation;
         match &self.forwarder {
-            None => PacketSlots::OriginOnly(origin),
-            Some(forwarder) => PacketSlots::Forwarded {
+            None | Some(ForwarderProof::LinkMac(_)) => PacketSlots::OriginOnly(origin),
+            Some(ForwarderProof::Signature(forwarder)) => PacketSlots::Forwarded {
                 origin,
                 hop: &forwarder.delegation,
             },
         }
     }
 
-    /// Full [`DelegatorAuthorization::Verify`] across every active slot of this payload.
+    /// Full [`DelegatorAuthorization::Verify`] across every active delegation slot of this payload.
     pub(crate) const fn full_verification_slots(&self) -> PacketSlots<DelegatorAuthorization> {
         match &self.forwarder {
-            None => PacketSlots::OriginOnly(DelegatorAuthorization::Verify),
-            Some(_) => PacketSlots::Forwarded {
+            None | Some(ForwarderProof::LinkMac(_)) => {
+                PacketSlots::OriginOnly(DelegatorAuthorization::Verify)
+            }
+            Some(ForwarderProof::Signature(_)) => PacketSlots::Forwarded {
                 origin: DelegatorAuthorization::Verify,
                 hop: DelegatorAuthorization::Verify,
             },
         }
     }
 
+    /// Authenticate any [`ForwarderProof::LinkMac`] carried by this payload against `keys` under
+    /// `network_id`. No-op for `None` or [`ForwarderProof::Signature`].
+    pub(crate) fn authenticate_link_mac(&mut self, network_id: u32, keys: &LinkSessionKeys) {
+        let signed_hash = self.transaction.signed_hash();
+        if let Some(ForwarderProof::LinkMac(mac)) = self.forwarder.as_mut() {
+            let _ = mac.authenticate(network_id, &signed_hash, keys);
+        }
+    }
+
+    /// Strip a link-local [`ForwarderProof::LinkMac`] before persisting `self` inside a
+    /// third-party replicated [`crate::dht::entry::inbox::HeldMessage`] (where the holder's own
+    /// public signature attests custody).
+    pub(crate) fn strip_link_mac_for_storage(&mut self) {
+        if matches!(self.forwarder, Some(ForwarderProof::LinkMac(_))) {
+            self.forwarder = None;
+        }
+    }
+
     /// Deserializes a self-contained `MessagePayload` from the Rings wire encoding: a payload
     /// frame with both sessions inline.
     ///
-    /// A frame that references a session is meaningful only on the link that carried it inline,
-    /// and is refused here with [`Error::DelegationReferenceUnresolved`]; a link resolves such
-    /// frames before they reach a `MessagePayload`.
+    /// A frame that references a session or carries a link-MAC hop proof is meaningful only on the
+    /// link that carried it, and is refused here; a link resolves such frames before they reach a
+    /// `MessagePayload`.
     pub fn from_wire(data: &[u8]) -> Result<Self> {
         Self::from_wire_with_uncompressed_len(data).map(|(payload, _)| payload)
     }
@@ -473,9 +499,23 @@ impl MessagePayload {
         data: &[u8],
         max_uncompressed_wire_bytes: usize,
     ) -> Result<(Self, usize)> {
+        Self::from_wire_on_link_with_max_uncompressed_len(data, max_uncompressed_wire_bytes, None)
+    }
+
+    /// Decode a whole or reassembled payload frame, resolving [`ForwarderProof::LinkMac`] against
+    /// `link_peer` when bound to a connection generation.
+    pub(crate) fn from_wire_on_link_with_max_uncompressed_len(
+        data: &[u8],
+        max_uncompressed_wire_bytes: usize,
+        link_peer: Option<Did>,
+    ) -> Result<(Self, usize)> {
         match LinkFrame::from_wire_with_max_uncompressed_len(data, max_uncompressed_wire_bytes)? {
             (LinkFrame::Payload(frame), uncompressed_len) => {
-                Ok((frame.into_self_contained()?, uncompressed_len))
+                let payload = match link_peer {
+                    Some(peer) => frame.into_inline_on_link(peer)?,
+                    None => frame.into_self_contained()?,
+                };
+                Ok((payload, uncompressed_len))
             }
             (LinkFrame::Control(_), _) => Err(Error::LinkControlOutsideLink),
             (LinkFrame::Fragment(_), _) => Err(Error::InvalidChunkMessage),
@@ -488,12 +528,28 @@ impl MessagePayload {
         WirePayload::inline(self).to_wire()
     }
 
+    /// Serialize `self` for a keyed link (`origin` inline, any `forwarder` projected to a
+    /// `16`-byte `LinkMac` under `(network_id, keys)`), used by chunked transfers on keyed links.
+    pub(crate) fn to_wire_on_keyed_link(
+        &self,
+        network_id: u32,
+        keys: &LinkSessionKeys,
+    ) -> Result<Bytes> {
+        WirePayload::inline_with_link_mac(self, network_id, keys).to_wire()
+    }
+
     /// The uncompressed length of [`Self::to_wire`], without allocating the wire buffer. A link
     /// may send fewer bytes (a referenced session is shorter than an inline one, and a
     /// compressible `DhtControl` or `Storage` frame travels as `FrameKind::CompressedPayload`),
     /// never more.
     pub(crate) fn wire_size(&self) -> Result<usize> {
         WirePayload::inline(self).wire_size()
+    }
+
+    /// Exact uncompressed wire length of `self` when transmitted over a keyed link (where any
+    /// `forwarder` travels as `WireForwarder::LinkMac` with zero hop `Delegation`).
+    pub(crate) fn wire_size_on_keyed_link(&self) -> Result<usize> {
+        WirePayload::inline_keyed_link_sizing_view(self).wire_size()
     }
 
     /// Returns whether `local` is the relay destination of this payload.
@@ -540,22 +596,17 @@ impl MessagePayload {
         self.transaction.origin()
     }
 
-    /// The proof authenticating the current hop (`forwarder` when relayed, or
-    /// `transaction.verification` when emitted directly by the origin).
-    pub fn hop_verification(&self) -> &MessageVerification {
-        self.forwarder
-            .as_ref()
-            .unwrap_or(&self.transaction.verification)
-    }
-
-    /// The peer that signed the carrier envelope for the current hop (not necessarily the
-    /// transaction's [`Self::origin`]).
+    /// The peer that signed or MAC-authenticated the carrier envelope for the current hop (not
+    /// necessarily the transaction's [`Self::origin`]).
     pub fn last_hop_signer(&self) -> Did {
-        self.hop_verification().delegation.delegator_did()
+        match &self.forwarder {
+            Some(forwarder) => forwarder.hop_signer(),
+            None => self.transaction.origin(),
+        }
     }
 
-    /// Verify the current hop's proof (`PAYLOAD_DOMAIN_TAG` when `forwarder` is present, or the
-    /// origin's `TRANSACTION_DOMAIN_TAG` proof when `forwarder` is `None`) at `at_ms`.
+    /// Verify the current hop's proof (`forwarder` when relayed, or the origin's
+    /// `TRANSACTION_DOMAIN_TAG` proof when `forwarder` is `None`) at `at_ms`.
     pub fn verify_hop_at(&self, network_id: u32, at_ms: u128) -> bool {
         self.verify_hop_under_at(network_id, at_ms, DelegatorAuthorization::Verify)
     }
@@ -575,7 +626,7 @@ impl MessagePayload {
     ) -> bool {
         match &self.forwarder {
             None => verify_message_under(&self.transaction, network_id, at_ms, authorization),
-            Some(forwarder) => {
+            Some(ForwarderProof::Signature(forwarder)) => {
                 forwarder.delegation != self.transaction.verification.delegation
                     && forwarder.verify_live_under(
                         SigningDomain::new(PAYLOAD_DOMAIN_TAG, network_id),
@@ -584,13 +635,21 @@ impl MessagePayload {
                         authorization,
                     )
             }
+            Some(ForwarderProof::LinkMac(mac)) => {
+                mac.hop_did() != self.transaction.origin()
+                    && mac.verify_authenticated_at(
+                        network_id,
+                        &self.transaction.signed_hash(),
+                        at_ms,
+                    )
+            }
         }
     }
 
     /// [`Self::verify_transaction_and_payload_at`] with each active slot's delegator authorization
     /// treated as `authorization` says: when `forwarder` is `None`, only the origin transaction
     /// signature is verified; when `forwarder` is `Some`, both the origin transaction and the
-    /// distinct forwarding hop signature are verified.
+    /// distinct forwarding hop proof (`Signature` or authenticated `LinkMac`) are verified.
     pub(crate) fn verify_transaction_and_payload_under_at(
         &self,
         network_id: u32,
@@ -601,8 +660,17 @@ impl MessagePayload {
             (None, PacketSlots::OriginOnly(origin_auth)) => {
                 verify_message_under(&self.transaction, network_id, now_ms, origin_auth)
             }
+            (Some(ForwarderProof::LinkMac(mac)), PacketSlots::OriginOnly(origin_auth)) => {
+                mac.hop_did() != self.transaction.origin()
+                    && verify_message_under(&self.transaction, network_id, now_ms, origin_auth)
+                    && mac.verify_authenticated_at(
+                        network_id,
+                        &self.transaction.signed_hash(),
+                        now_ms,
+                    )
+            }
             (
-                Some(forwarder),
+                Some(ForwarderProof::Signature(forwarder)),
                 PacketSlots::Forwarded {
                     origin: origin_auth,
                     hop: hop_auth,
@@ -617,7 +685,7 @@ impl MessagePayload {
                         hop_auth,
                     )
             }
-            (None, PacketSlots::Forwarded { .. }) | (Some(_), PacketSlots::OriginOnly(_)) => false,
+            _ => false,
         };
         proofs_valid && self.relay_destination_matches_transaction()
     }

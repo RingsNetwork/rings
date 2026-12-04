@@ -9,6 +9,7 @@ use bytes::Bytes;
 use super::acked;
 use super::arguments;
 use super::credit;
+use super::credit_surbs;
 use super::kinds;
 use super::opening;
 use super::surbs;
@@ -26,6 +27,7 @@ use crate::onion::session::exit::OnionWorldRead;
 use crate::onion::session::exit::ONION_SESSION_ECHO_HORIZON_MS;
 use crate::onion::session::frame::OnionFrame;
 use crate::onion::session::frame::OnionSequence;
+use crate::onion::sphinx::cell::OnionCreditSurb;
 use crate::onion::sphinx::cell::OnionSurb;
 
 /// `V`, the forward validity.
@@ -36,10 +38,10 @@ fn block_at(seed: u64, at_ms: u128) -> OnionSurb {
     surbs(seed, 1, at_ms / QUANTUM_MS).pop().expect("one block")
 }
 
-/// One reply block built at `at`, as the client builds one: its expiry `⌈at / Q⌉·Q + X₀`
+/// One credit reply block built at `at`, as the client builds one: its expiry `⌈at / Q⌉·Q + X₀`
 /// ([`crate::onion::circuit::OnionExpiry::of_build`]) lies in `[at + V − Q, at + V)`.
-fn block_built_at(seed: u64, at_ms: u128) -> OnionSurb {
-    surbs(seed, 1, at_ms.div_ceil(QUANTUM_MS) + 1)
+fn credit_block_built_at(seed: u64, at_ms: u128) -> OnionCreditSurb {
+    credit_surbs(seed, 1, at_ms.div_ceil(QUANTUM_MS) + 1)
         .pop()
         .expect("one block")
 }
@@ -110,7 +112,7 @@ fn test_exit_echo_is_credit_neutral() {
     let mut session = acked(&mut blocks);
     // Past the horizon the ack's cohort has expired, so the pool is empty.
     let at = NOW_MS + V;
-    let carried = surbs(81, 3, at / QUANTUM_MS);
+    let carried = credit_surbs(81, 3, at / QUANTUM_MS);
     let count = carried.len();
     assert_eq!(
         kinds(&session.forward(at, credit(1, carried), block_at(82, at))),
@@ -382,7 +384,7 @@ impl OnionLivenessModel {
         match event {
             OnionModelEvent::KeepAlive if self.outcome.client_failed_ms.is_none() => {
                 let seed = u64::try_from(self.forwards).expect("few loops") + 2_000;
-                let carried = vec![block_built_at(seed, at)];
+                let carried = vec![credit_block_built_at(seed, at)];
                 let keep_alive = self.client.credit(carried).expect("a sequence");
                 self.forward(at, keep_alive);
                 self.schedule(at + V / 2, OnionModelEvent::KeepAlive);

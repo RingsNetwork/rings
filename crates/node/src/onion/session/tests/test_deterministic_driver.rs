@@ -72,7 +72,7 @@ fn test_seeded_rng_and_manual_clock_replay_session_ids_surbs_and_mail_seals() {
     let recipient_key = DelegateeKey::new_with_seckey(&fixture_secret(9)).expect("recipient key");
     let recipient = MailRecipient {
         did: recipient_key.delegator_did(),
-        encryption_key: recipient_key.delegatee_public_key(),
+        encryption_key: recipient_key.kem_public_key().expect("recipient kem key"),
     };
 
     let run_trace = |seed: u64| {
@@ -268,4 +268,141 @@ async fn test_session_driver_and_cross_crate_dummy_clock_advance_without_wall_cl
         "unanswered session open must fail deterministically without wall-clock sleeps"
     );
     assert_eq!(ctx.now_ms(), initial_ms + 50_000);
+}
+
+/// Regression test (#1404, #1410): `Scope::refresh_onion_route` reads updated `ONLINE_NODES_TOPIC`
+/// and `ONION_EXITS_TOPIC` descriptors from the node's DHT storage and updates a live route's hop
+/// KEM keys in place.
+#[cfg(all(feature = "dummy", not(target_family = "wasm")))]
+#[tokio::test(start_paused = true)]
+async fn test_scope_refresh_onion_route_updates_rotated_relay_and_exit_kem_keys() {
+    use rings_core::dummy_simulation::DummySimulationGuard;
+
+    use crate::descriptor::SignedDescriptor;
+    use crate::extension::ext::Scope;
+    use crate::onion::circuit::ONION_CIRCUIT_NAMESPACE;
+    use crate::onion::ONION_EXITS_TOPIC;
+    use crate::online::OnlineNodeCapabilities;
+    use crate::online::OnlineNodeDescriptor;
+    use crate::online::OnlineNodeDescriptorBody;
+    use crate::online::OnlineNodeType;
+    use crate::online::ONLINE_NODES_TOPIC;
+    use crate::processor::Processor;
+    use crate::provider::Provider;
+    use crate::tests::test_processor_builder;
+    use crate::tests::test_processor_config;
+    use crate::tests::TEST_NETWORK_ID;
+
+    let now_ms = 1_700_000_000_000_u128;
+    let guard = DummySimulationGuard::enter(1410, now_ms).expect("guard installs");
+    let clock = guard.shared_clock();
+    let client_sk = SecretKey::random();
+    let config = test_processor_config(&client_sk, 0);
+    let processor = Arc::new(
+        test_processor_builder(&config)
+            .clock(clock)
+            .build()
+            .expect("client processor"),
+    );
+    let provider = Provider::from_processor(Arc::clone(&processor));
+    let scope = Scope::new(
+        provider.extensions().core().clone(),
+        ONION_CIRCUIT_NAMESPACE.to_string(),
+    );
+
+    let accounts: [SecretKey; 4] = std::array::from_fn(|_| SecretKey::random());
+    let keys_v1: [DelegateeKey; 4] = std::array::from_fn(|i| {
+        DelegateeKey::new_with_seckey_at(&accounts[i], 3_600_000, now_ms).expect("v1 key")
+    });
+    let hops_v1 = session_loop([
+        fixture_route_hop(&keys_v1[0], EPOCH),
+        fixture_route_hop(&keys_v1[1], EPOCH),
+        fixture_route_hop(&keys_v1[2], EPOCH),
+        fixture_route_hop(&keys_v1[3], EPOCH),
+    ]);
+    let exit_v1 = ExitDescriptorFixture {
+        network_id: TEST_NETWORK_ID,
+        ..ExitDescriptorFixture::offline(&keys_v1[2], EPOCH, now_ms, now_ms + 300_000)
+            .expect("exit v1")
+    }
+    .sign()
+    .expect("sign exit v1");
+    let route_v1 = OnionRoute::new(OnionServiceName::tcp(), hops_v1, exit_v1);
+
+    // Rotate guard (`0`) and exit (`2`) at the same `EPOCH` and store refreshed descriptors.
+    let rotated_guard =
+        DelegateeKey::new_with_seckey_at(&accounts[0], 3_600_000, now_ms + 60_000).expect("g v2");
+    let rotated_exit =
+        DelegateeKey::new_with_seckey_at(&accounts[2], 3_600_000, now_ms + 60_000).expect("h v2");
+    let dht_mode = processor.swarm.dht_protocol_mode();
+    let sign_online = |key: &DelegateeKey| {
+        let kem_pk = crate::onion::tests::fixture::fixture_kem_for_delegatee(key)
+            .public_key()
+            .expect("kem pk");
+        OnlineNodeDescriptor::new_signed(
+            OnlineNodeDescriptorBody {
+                did: key.delegator_did(),
+                public_key: key.delegation().delegator_verification_pubkey().unwrap(),
+                delegatee_public_key: key.delegatee_public_key(),
+                kem_public_key: kem_pk,
+                node_type: OnlineNodeType::Native,
+                network_id: dht_mode.network_id,
+                storage_redundancy: dht_mode.storage_redundancy,
+                dht_virtual_nodes: dht_mode.dht_virtual_nodes,
+                capabilities: OnlineNodeCapabilities {
+                    onion_relay: Some(EPOCH),
+                    ..OnlineNodeCapabilities::default()
+                },
+                started_at_ms: 1,
+                fresh_for_ms: 90_000,
+                expires_at_ms: u64::try_from(now_ms + 300_000).unwrap(),
+                endpoint_hint: None,
+                version: "test".to_string(),
+            },
+            rings_core::message::MessageSigner::new(key, dht_mode.network_id),
+        )
+        .unwrap()
+        .heard_at(now_ms + 60_000)
+    };
+    let online_descs = vec![
+        sign_online(&rotated_guard),
+        sign_online(&keys_v1[1]),
+        sign_online(&rotated_exit),
+        sign_online(&keys_v1[3]),
+    ];
+    let exit_v2 = ExitDescriptorFixture {
+        network_id: dht_mode.network_id,
+        ..ExitDescriptorFixture::offline(&rotated_exit, EPOCH, now_ms + 60_000, now_ms + 360_000)
+            .expect("exit v2")
+    }
+    .sign()
+    .expect("sign exit v2");
+
+    guard
+        .advance(Duration::from_secs(60))
+        .await
+        .expect("advance to rotation instant");
+
+    processor
+        .storage_store(Processor::registry_entry(ONLINE_NODES_TOPIC, online_descs).unwrap())
+        .await
+        .expect("store online_nodes");
+    processor
+        .storage_store(Processor::registry_entry(ONION_EXITS_TOPIC, vec![exit_v2.clone()]).unwrap())
+        .await
+        .expect("store onion_exits");
+
+    let refreshed = scope
+        .refresh_onion_route(&route_v1)
+        .await
+        .expect("route refresh succeeds");
+    assert_eq!(
+        refreshed.hops().guard().delegatee_public_key,
+        rotated_guard.delegatee_public_key()
+    );
+    assert_eq!(
+        refreshed.hops().terminal().delegatee_public_key,
+        rotated_exit.delegatee_public_key()
+    );
+    assert_eq!(refreshed.exit(), &exit_v2);
 }

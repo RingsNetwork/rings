@@ -82,7 +82,7 @@ async fn test_a_released_chunked_control_message_stays_ahead_of_later_control() 
     let (first, later) = (Did::from(1_u32), Did::from(2_u32));
 
     let chunked = local_wire(noop_control_message(first), &pending.session, local)?;
-    let chunks = Chunk::stream(chunked, 64).collect::<Vec<_>>();
+    let chunks = Chunk::stream(chunked, 1024).collect::<Vec<_>>();
     assert!(chunks.len() > 1, "the control message spans several chunks");
     let later_frame = local_wire(noop_control_message(later), &pending.session, local)?;
     let frames = chunks

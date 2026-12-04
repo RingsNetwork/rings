@@ -465,6 +465,7 @@ async fn test_online_node_lookup_filters_expired_descriptors_by_default() -> Res
                 .delegator_verification_pubkey()
                 .map_err(Error::CoreError)?,
             delegatee_public_key: expired_key.delegatee_public_key(),
+            kem_public_key: expired_processor.onion_kem_public_key(),
             node_type: default_online_node_type(),
             network_id: expired_processor.swarm.network_id(),
             storage_redundancy: expired_processor.swarm.storage_redundancy(),
@@ -557,6 +558,7 @@ async fn test_online_node_lookup_filters_other_storage_redundancy_modes() -> Res
                 .delegator_verification_pubkey()
                 .map_err(Error::CoreError)?,
             delegatee_public_key: foreign_key.delegatee_public_key(),
+            kem_public_key: foreign.onion_kem_public_key(),
             node_type: default_online_node_type(),
             network_id: foreign.swarm.network_id(),
             storage_redundancy: mismatched_storage_redundancy(foreign.swarm.storage_redundancy()),

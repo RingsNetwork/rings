@@ -73,6 +73,8 @@ use crate::notifier::wait_for_data_channel_open;
 use crate::notifier::Notifier;
 use crate::sdp::effective_max_message_size;
 use crate::sdp::split_sdp_remote_candidates;
+use crate::sdp::validate_inbound_sdp_step;
+use crate::sdp::SdpHandshakeState;
 use crate::sync_utils::lock_recover;
 
 mod close_actor;
@@ -262,49 +264,6 @@ impl ChannelPool<TrackedChannel> {
 #[cfg(test)]
 mod test_send_cancellation;
 
-/// Handshake role before any offer or answer has been created or accepted.
-const HANDSHAKE_ROLE_FRESH: u8 = 0;
-/// Handshake role after creating a local offer while awaiting a remote answer.
-const HANDSHAKE_ROLE_INITIATOR_AWAITING_ANSWER: u8 = 1;
-/// Handshake role once the offer/answer exchange has completed.
-const HANDSHAKE_ROLE_ESTABLISHED: u8 = 2;
-/// Transient handshake role held while a handshake step is executing.
-const HANDSHAKE_ROLE_IN_PROGRESS: u8 = 3;
-/// Terminal handshake role entered if a handshake step fails or is cancelled mid-flight.
-const HANDSHAKE_ROLE_FAILED: u8 = 4;
-
-/// RAII guard that transitions a connection's `handshake_role` to [`HANDSHAKE_ROLE_FAILED`] on drop unless committed.
-struct HandshakeRoleGuard<'a> {
-    /// Atomic handshake role cell being guarded.
-    role: &'a AtomicU8,
-    /// Whether [`Self::commit`] has stored the next role.
-    committed: bool,
-}
-
-impl<'a> HandshakeRoleGuard<'a> {
-    /// Guard `role` until [`Self::commit`] is called.
-    fn new(role: &'a AtomicU8) -> Self {
-        Self {
-            role,
-            committed: false,
-        }
-    }
-
-    /// Store `next_role` and disarm the failure fallback on drop.
-    fn commit(mut self, next_role: u8) {
-        self.role.store(next_role, Ordering::Release);
-        self.committed = true;
-    }
-}
-
-impl Drop for HandshakeRoleGuard<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.role.store(HANDSHAKE_ROLE_FAILED, Ordering::Release);
-        }
-    }
-}
-
 /// A connection that implemented by webrtc-rs library.
 /// Used for native environment.
 pub struct WebrtcConnection {
@@ -320,8 +279,8 @@ pub struct WebrtcConnection {
     udp_port_range: Option<UdpPortRange>,
     /// Set once offer/answer negotiation starts, preventing further peer-connection swaps.
     negotiation_started: AtomicBool,
-    /// Atomic handshake state encoded using the `HANDSHAKE_ROLE_*` constants.
-    handshake_role: AtomicU8,
+    /// Shared single-step / LZ4 / multi-chunk SDP handshake state machine.
+    handshake_state: SdpHandshakeState,
     /// Async lock serializing ICE reconfiguration, negotiation start, and physical close.
     reconfigure_lock: Arc<Mutex<()>>,
     /// Pool of outbound SCTP data channels paired with delivery trackers.
@@ -592,7 +551,7 @@ impl WebrtcConnection {
             external_address,
             udp_port_range,
             negotiation_started: AtomicBool::new(false),
-            handshake_role: AtomicU8::new(HANDSHAKE_ROLE_FRESH),
+            handshake_state: SdpHandshakeState::new(),
             reconfigure_lock: Arc::new(Mutex::new(())),
             webrtc_data_channel,
             webrtc_data_channel_state_notifier,
@@ -863,6 +822,20 @@ impl WebrtcConnection {
     }
 }
 
+/// Install the `aws-lc-rs` `rustls` [`rustls::crypto::CryptoProvider`] if no process-wide
+/// provider has been configured yet.
+///
+/// `webrtc-rs` (`dtls 0.17`) calls `CryptoProvider::get_default_or_install_from_crate_features`
+/// inside `DTLSConn::new`; when Cargo unifies `dtls`'s `rustls/ring` feature with workspace
+/// `rustls/aws-lc-rs`, `rustls` requires an explicit process-wide default provider before the
+/// first DTLS handshake starts. Kept local to `rings-transport` so `rings-runtime` stays free of
+/// native TLS / C build dependencies.
+fn ensure_default_rustls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
+
 impl WebrtcTransport {
     /// Create a new [WebrtcTransport] instance, logging and ignoring invalid ICE configuration.
     pub fn new(
@@ -870,6 +843,7 @@ impl WebrtcTransport {
         external_address: Option<String>,
         udp_port_range: Option<UdpPortRange>,
     ) -> Self {
+        ensure_default_rustls_provider();
         let parsed_ice_servers = parse_ice_servers_or_warn(ice_servers, "native-webrtc");
 
         Self {
@@ -891,6 +865,7 @@ impl WebrtcTransport {
         external_address: Option<String>,
         udp_port_range: Option<UdpPortRange>,
     ) -> Result<Self> {
+        ensure_default_rustls_provider();
         let parsed_ice_servers = parse_ice_servers_strict(ice_servers)?;
         Ok(Self {
             ice_state: Arc::new(std::sync::RwLock::new((
@@ -1064,6 +1039,7 @@ async fn create_peer_connection_with_config(
         extra
     };
 
+    ensure_default_rustls_provider();
     let api = webrtc::api::APIBuilder::new()
         .with_setting_engine(setting)
         .build();
@@ -1196,81 +1172,14 @@ impl ConnectionInterface for WebrtcConnection {
     }
 
     async fn handshake_step(&self, inbound: Option<Bytes>) -> Result<HandshakeStep> {
-        match inbound {
-            None => {
-                self.handshake_role
-                    .compare_exchange(
-                        HANDSHAKE_ROLE_FRESH,
-                        HANDSHAKE_ROLE_IN_PROGRESS,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .map_err(|_| {
-                        Error::LocalHandshakeGenerationError(
-                            "unexpected initial handshake step on active WebRTC connection"
-                                .to_string(),
-                        )
-                    })?;
-                let role_guard = HandshakeRoleGuard::new(&self.handshake_role);
-                let sdp = self.create_offer_sdp().await?;
-                role_guard.commit(HANDSHAKE_ROLE_INITIATOR_AWAITING_ANSWER);
-                Ok(HandshakeStep::Send(Bytes::from(sdp.into_bytes())))
-            }
-            Some(inbound_bytes) => {
-                if self
-                    .handshake_role
-                    .compare_exchange(
-                        HANDSHAKE_ROLE_FRESH,
-                        HANDSHAKE_ROLE_IN_PROGRESS,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    let role_guard = HandshakeRoleGuard::new(&self.handshake_role);
-                    let offer = std::str::from_utf8(&inbound_bytes)
-                        .map_err(|err| {
-                            Error::RemoteHandshakeApplyError(format!(
-                                "invalid UTF-8 SDP offer payload: {err}"
-                            ))
-                        })?
-                        .to_owned();
-                    let local_sdp = self.answer_offer_sdp(offer).await?;
-                    role_guard.commit(HANDSHAKE_ROLE_ESTABLISHED);
-                    return Ok(HandshakeStep::SendFinal(Bytes::from(
-                        local_sdp.into_bytes(),
-                    )));
-                }
-
-                if self
-                    .handshake_role
-                    .compare_exchange(
-                        HANDSHAKE_ROLE_INITIATOR_AWAITING_ANSWER,
-                        HANDSHAKE_ROLE_IN_PROGRESS,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    let role_guard = HandshakeRoleGuard::new(&self.handshake_role);
-                    let answer = std::str::from_utf8(&inbound_bytes)
-                        .map_err(|err| {
-                            Error::RemoteHandshakeApplyError(format!(
-                                "invalid UTF-8 SDP answer payload: {err}"
-                            ))
-                        })?
-                        .to_owned();
-                    self.accept_answer_sdp(answer).await?;
-                    role_guard.commit(HANDSHAKE_ROLE_ESTABLISHED);
-                    return Ok(HandshakeStep::Done);
-                }
-
-                Err(Error::RemoteHandshakeApplyError(
-                    "unexpected inbound handshake step on established WebRTC connection"
-                        .to_string(),
-                ))
-            }
-        }
+        self.handshake_state
+            .step(
+                inbound,
+                || self.create_offer_sdp(),
+                |offer| self.answer_offer_sdp(offer),
+                |answer| self.accept_answer_sdp(answer),
+            )
+            .await
     }
 
     async fn wait_for_channel_open(&self) -> Result<()> {
@@ -1717,11 +1626,8 @@ impl TransportInterface for WebrtcTransport {
         self.pool.connection_ids()
     }
 
-    fn validate_inbound_handshake(&self, _step_index: u8, payload: &[u8]) -> Result<()> {
-        let text = std::str::from_utf8(payload).map_err(|err| {
-            Error::RemoteHandshakeApplyError(format!("invalid UTF-8 SDP handshake payload: {err}"))
-        })?;
-        effective_max_message_size(text).map(|_| ())
+    fn validate_inbound_handshake(&self, step_index: u8, payload: &[u8]) -> Result<()> {
+        validate_inbound_sdp_step(step_index, payload)
     }
 }
 

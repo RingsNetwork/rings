@@ -1,46 +1,29 @@
-//! The fixed-length Sphinx header `χ = (α, β, γ)` (#834 L5′, D6″; paper Def. fixed-length header).
+//! The fixed-length hybrid post-quantum KEM-Sphinx header `χ = (B, γ)` (#834 L5', D6''; #1404).
 //!
-//! Key transport is one blinded secp256k1 element per cell. Hop `i` holds the delegatee key
-//! `d_i` with `pk_i = d_i·G`; the client draws `x ∈ Z_n^*` and, over `G ∖ {O}` and `Z_n^*` (so no
-//! step can meet `O`, see `rings_core::ecc::prime_order`),
+//! Basis: `(Secp256k1MlKem768, SlotBlock = ct_i ‖ enc(λ_i), OnionHeader = B ‖ γ, OnionCompactHeader)`
+//! Span: Covers position-blinded `1..=14`-hop forward loops and `2`-hop `Credit` SURBs with
+//! IND-CCA2 post-quantum confidentiality against harvest-now-decrypt-later adversaries.
+//! Minimality: Every hop receives an independent `1,121`-byte `Secp256k1MlKem768` capsule,
+//! eliminating classical group scalar blinding while preserving exact constant-width slot shifting
+//! (`L = K + M = 1,121 + 205 = 1,326` bytes per slot, `|B| = 14 * 1,326 = 18,564` bytes,
+//! `|χ| = 18,580` bytes).
 //!
-//! ```text
-//! x_1 = x,  α_i = x_i·G,  K_i = x(x_i·pk_i) = x(d_i·α_i)     (ECDH; the hop computes d_i·α_i)
-//! (ρ-key, μ-key, blind) = HKDF-SHA256(salt = D, ikm = SEC1(α_i) ‖ K_i; "prg", "mac", "blind")
-//! z_i = blind mod n ∈ Z_n^*     (the blinding factor; 64-byte wide reduction; 0 rejected)
-//! x_{i+1} = x_i·z_i,  α_{i+1} = z_i·α_i
-//! ρ_i = ChaCha20_{ρ-key}(0^{(Ĥ+1)ℓ}),   γ_i = HMAC-SHA256_{μ-key}(b ‖ β_i)[0, 16)
-//! ```
-//!
-//! where `b` is the loop class, bound as its one-byte label (#834 H1: a cell relabelled to another
-//! class fails `γ` at the next honest hop); `b` denotes the class only. `SEC1(α_i)` in the key
-//! schedule binds the sign of `α_i`: `−α_i` has the same `K_i` but other keys. With `β` as `Ĥ`
-//! blocks of `ℓ` bytes and `ρ[a, b)` the blocks `a … b − 1`, the routing information is
+//! At position `i`:
 //!
 //! ```text
-//! φ_0 = ε,   φ_i = (φ_{i−1} ‖ 0^ℓ) ⊕ ρ_i[Ĥ−i+1, Ĥ+1)                               1 ≤ i < H
-//! β_H = ((λ_H ‖ R) ⊕ ρ_H[0, Ĥ−H+1)) ‖ φ_{H−1}                                     R uniform
-//! β_i = (λ_i ‖ β_{i+1}[0, Ĥ−1)) ⊕ ρ_i[0, Ĥ)                                       1 ≤ i < H
+//! ct_i = B_i[0 .. K],   enc_λ_i = B_i[K .. L]                    (K = 1121, M = 205, L = 1326)
+//! ss_i = Decaps(sk_i, ONION_KEM_DOMAIN, ct_i)
+//! (ρ-key, μ-key) = HKDF-SHA256(salt = D, ikm = ct_i ‖ ss_i; "prg", "mac")
+//! γ_i ?= HMAC-SHA256_{μ-key}(b ‖ B_i)[0 .. 16]                   (verified in constant time first)
+//! ρ_i = (ρ_layer: 205 B) ‖ (ρ_slots: 14 * 1326 B) = ChaCha20_{ρ-key}(0^{M + Ĥ·L})
+//! (λ_i, γ_{i+1}) = decode(enc_λ_i xor ρ_layer)
+//! B_{i+1} = (B_i[L .. Ĥ·L] ‖ 0^L) xor ρ_slots
 //! ```
 //!
-//! and hop `i` peels `(β_i ‖ 0^ℓ) ⊕ ρ_i = λ_i ‖ β_{i+1}`, where `λ_i` carries `γ_{i+1}`. At
-//! `i = H` the next header goes to the client, position `H + 1` (D6′): `γ_{H+1} = t_⋄` is the
-//! client's loop tag, drawn by the client and forwarded by the guard ([`OnionHeader::loop_tag`]).
-//!
-//! Laws:
-//!
-//! - **Correctness** (Prop. header correctness). For `H ≤ Ĥ` and `1 ≤ i ≤ H`,
-//!   [`OnionHeader::peel`] of `χ_i` under `d_i` yields `λ_i` and `χ_{i+1}`, every `γ_i` verifies,
-//!   and `χ_{H+1}` carries `t_⋄`. By induction down from `H`, the last `i − 1` blocks of `β_i` are
-//!   `φ_{i−1}`, so the block that peeling appends, `ρ_i[Ĥ, Ĥ+1)`, is the last block of `φ_i`,
-//!   hence of `β_{i+1}`.
-//! - **Length** (L5′). `|χ| = 33 + Ĥℓ + 16` for every `H` and `i`: the header type has fixed
-//!   width.
-//! - **Rejection.** `peel` rejects an `α` that is not a curve point before any ECDH (a uniformly
-//!   random 33-byte string, e.g. link cover under F = 0, is rejected there with probability
-//!   `≈ 99.6 %`), and verifies `γ` before any layer is decoded. Both are one outcome,
-//!   [`OnionPeelError::Invalid`]: the admission step charges a cell rejected at either point
-//!   the same `u(b)` (#834), so a flood of invalid `α` is not free.
+//! All `18.5 KiB` routing and stream buffers are heap-boxed (`Box<Routing>` / `Zeroizing<Box<Routing>>`)
+//! so `wasm32`'s `1 MiB` linear stack never holds wide header arrays.
+
+use std::borrow::Borrow;
 
 use arrayref::array_ref;
 use arrayref::array_refs;
@@ -53,16 +36,15 @@ use hmac::KeyInit;
 use hmac::Mac;
 use rand::CryptoRng;
 use rand::RngCore;
-use rings_core::delegation::DelegateeKey;
-use rings_core::ecc::prime_order::NonIdentityPoint;
-use rings_core::ecc::prime_order::NonZeroScalar;
-use rings_core::ecc::prime_order::SHARED_SECRET_BYTES;
-use rings_core::ecc::prime_order::WIDE_SCALAR_BYTES;
-use rings_core::ecc::PublicKey;
-use rings_core::ecc::Secp256k1;
+use rings_core::ecc::kem::Secp256k1MlKem768Ciphertext;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
+use rings_core::ecc::kem::HYBRID_KEM_CIPHERTEXT_BYTES;
+use rings_core::ecc::kem::HYBRID_KEM_SHARED_SECRET_BYTES;
 use sha2::Sha256;
 use subtle::Choice;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 use zeroize::Zeroizing;
 
 use super::class::OnionLoopClass;
@@ -73,32 +55,49 @@ use super::layer::OnionLayerError;
 use super::layer::ONION_LAYER_BYTES;
 use super::xor_in_place;
 use crate::onion::loop_shape::MAX_ONION_LOOP_HOPS;
+use crate::onion::loop_shape::ONION_SEGMENT_RELAYS;
 
-/// `|α|`, a compressed SEC1 secp256k1 point.
-const ONION_GROUP_ELEMENT_BYTES: usize = 33;
+/// Domain-separation label passed to `Secp256k1MlKem768` encapsulation and decapsulation (#1404).
+pub(crate) const ONION_KEM_DOMAIN: &[u8] = b"rings-node:onion-kem-sphinx-v1";
+
+/// `K = |ct_i| = 1,121` bytes (`33 B` SEC1 `secp256k1` + `1,088 B` `ML-KEM-768`).
+pub(crate) const ONION_KEM_CIPHERTEXT_BYTES: usize = HYBRID_KEM_CIPHERTEXT_BYTES;
+
+/// `L = K + M = 1,121 + 205 = 1,326` bytes: one per-hop KEM + uniform-layer routing slot.
+pub(crate) const ONION_SLOT_BYTES: usize = ONION_KEM_CIPHERTEXT_BYTES + ONION_LAYER_BYTES;
 
 /// `|γ|`, the truncated header MAC.
 pub(crate) const ONION_HEADER_MAC_BYTES: usize = 16;
 
-/// `|β| = Ĥ·ℓ`, the routing information: exactly `Ĥ` layer slots whatever the loop's own `H`
-/// (L5′).
-pub(crate) const ONION_HEADER_ROUTING_BYTES: usize = MAX_ONION_LOOP_HOPS * ONION_LAYER_BYTES;
+/// `|B| = Ĥ·L = 14 * 1,326 = 18,564` bytes: `Ĥ` fixed-width slots regardless of loop length `H` (L5').
+pub(crate) const ONION_HEADER_ROUTING_BYTES: usize = MAX_ONION_LOOP_HOPS * ONION_SLOT_BYTES;
 
-/// `|χ| = |α| + |β| + |γ|`.
-pub(crate) const ONION_HEADER_BYTES: usize =
-    ONION_GROUP_ELEMENT_BYTES + ONION_HEADER_ROUTING_BYTES + ONION_HEADER_MAC_BYTES;
+/// `|χ| = |B| + |γ| = 18,580` bytes.
+pub(crate) const ONION_HEADER_BYTES: usize = ONION_HEADER_ROUTING_BYTES + ONION_HEADER_MAC_BYTES;
 
-/// HKDF salt `D` of the per-hop key schedule.
-const HEADER_KDF_SALT: &[u8] = b"rings-node:onion-sphinx-header";
+/// Seed width expanding the `12` trailing pseudorandom slots of a `2`-hop `Credit` SURB (#1404).
+pub(crate) const ONION_COMPACT_HEADER_SEED_BYTES: usize = 32;
+
+/// Number of trailing slots expanded from `pad_seed` in a `2`-hop `Credit` SURB (`14 - 2 = 12`).
+const COMPACT_TAIL_SLOTS: usize = MAX_ONION_LOOP_HOPS - ONION_SEGMENT_RELAYS;
+
+/// Wire byte width of [`OnionCompactHeader`]: `2 * 1,326 + 32 + 16 = 2,700` bytes.
+pub(crate) const ONION_COMPACT_HEADER_BYTES: usize = ONION_SEGMENT_RELAYS * ONION_SLOT_BYTES
+    + ONION_COMPACT_HEADER_SEED_BYTES
+    + ONION_HEADER_MAC_BYTES;
+
+/// Public domain-separation salt `D` of the per-hop KEM-Sphinx key schedule.
+///
+/// Freshness comes from each position's independently encapsulated `ct_i || ss_i`, not this
+/// label. HKDF permits a fixed, reusable salt; this is not a password-hashing salt or secret
+/// key (RFC 5869 §3.1). Changing it changes the protocol's derived keys.
+pub(crate) const HEADER_KDF_SALT: &[u8] = b"rings-node:onion-kem-sphinx-header";
 
 /// HKDF info label of the stream-cipher key.
-const STREAM_INFO: &[u8] = b"prg";
+pub(crate) const STREAM_INFO: &[u8] = b"prg";
 
 /// HKDF info label of the MAC key.
-const MAC_INFO: &[u8] = b"mac";
-
-/// HKDF info label of the blinding factor.
-const BLIND_INFO: &[u8] = b"blind";
+pub(crate) const MAC_INFO: &[u8] = b"mac";
 
 /// Width of the stream-cipher key.
 const STREAM_KEY_BYTES: usize = 32;
@@ -106,25 +105,84 @@ const STREAM_KEY_BYTES: usize = 32;
 /// Width of the MAC key: one SHA-256 block, so HMAC uses it without hashing.
 const MAC_KEY_BYTES: usize = 64;
 
-/// One `ℓ`-byte block of `β` or `ρ`: one layer slot.
-type Block = [u8; ONION_LAYER_BYTES];
+/// One `L`-byte slot `ct_i ‖ enc(λ_i)` inside `B` or `ρ_slots`.
+pub(crate) type SlotBlock = [u8; ONION_SLOT_BYTES];
 
-/// `β`, `Ĥ` layer slots.
-type Routing = [Block; MAX_ONION_LOOP_HOPS];
+/// `B`, `Ĥ` routing slots of `L = 1,326` bytes (`18,564` bytes total, heap-allocated).
+type Routing = [SlotBlock; MAX_ONION_LOOP_HOPS];
 
-/// `ρ`, the pad of `β ‖ 0^ℓ`: `Ĥ + 1` blocks.
-type Stream = [Block; MAX_ONION_LOOP_HOPS + 1];
+/// Allocate a zero-initialized [`Routing`] directly on the heap without touching the `wasm32` stack.
+fn zeroed_boxed_routing() -> Box<Routing> {
+    match vec![[0_u8; ONION_SLOT_BYTES]; MAX_ONION_LOOP_HOPS]
+        .into_boxed_slice()
+        .try_into()
+    {
+        Ok(boxed) => boxed,
+        Err(_) => Box::new([[0_u8; ONION_SLOT_BYTES]; MAX_ONION_LOOP_HOPS]),
+    }
+}
+
+/// Heap-boxed [`Routing`] buffer that zeroizes all `18,564` bytes on drop.
+struct ZeroizingRouting(Box<Routing>);
+
+impl ZeroizingRouting {
+    /// Allocate a zero-initialized heap routing buffer.
+    fn zeroed() -> Self {
+        Self(zeroed_boxed_routing())
+    }
+}
+
+impl core::ops::Deref for ZeroizingRouting {
+    type Target = Routing;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for ZeroizingRouting {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingRouting {
+    fn drop(&mut self) {
+        self.0.as_flattened_mut().zeroize();
+    }
+}
+
+/// Expand `pad_seed` via `ChaCha20` into `dest`.
+///
+/// This is a deterministic padding PRG, not encryption of a message. Each compact header draws
+/// a fresh 32-byte seed and carries that seed so its decoder can reproduce these exact bytes.
+/// A fixed zero IV is intentional: repeated expansion of one seed must yield the same padding.
+fn expand_compact_tail(pad_seed: &[u8; ONION_COMPACT_HEADER_SEED_BYTES], dest: &mut [u8]) {
+    dest.fill(0);
+    ChaCha20::new(pad_seed.into(), &[0_u8; 12].into()).apply_keystream(dest);
+}
+
+/// Write slot `0` (`ct_bytes (1,121 B) ‖ (plain_layer xor layer_mask) (205 B)`) in place.
+fn write_slot_zero(
+    slot: &mut SlotBlock,
+    ct_bytes: &[u8; ONION_KEM_CIPHERTEXT_BYTES],
+    plain_layer: &[u8; ONION_LAYER_BYTES],
+    layer_mask: &[u8; ONION_LAYER_BYTES],
+) {
+    if let Some((ct_dst, layer_dst)) = slot.split_first_chunk_mut::<ONION_KEM_CIPHERTEXT_BYTES>() {
+        *ct_dst = *ct_bytes;
+        layer_dst
+            .iter_mut()
+            .zip(plain_layer.iter().zip(layer_mask.iter()))
+            .for_each(|(dst, (plain, mask))| *dst = plain ^ mask);
+    }
+}
 
 /// `γ`, a truncated HMAC-SHA256; compared only in constant time.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OnionHeaderMac([u8; ONION_HEADER_MAC_BYTES]);
 
-/// The client's loop tag `t_⋄ = γ_{H+1}` (#834 D6′, H2), uniform, drawn by
-/// [`OnionHeader::build`].
-///
-/// `Eq` and `Hash` are sound here although `γ` compares in constant time: the client must map
-/// `t_⋄` to its loop state (D6′), and the only other party that sees `γ_{H+1}` is the guard,
-/// which already knows it, so variable-time equality reveals it to nobody.
+/// The client's loop tag `t_⋄ = γ_{H+1}` (#834 D6', H2), uniform, drawn by [`OnionHeader::build`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct OnionLoopTag([u8; ONION_HEADER_MAC_BYTES]);
 
@@ -141,43 +199,47 @@ impl OnionLoopTag {
     }
 }
 
-/// The Sphinx header `χ = (α, β, γ)`, exactly `|χ|` bytes whatever the loop length.
+/// The hybrid KEM-Sphinx header `χ = (B, γ)`, exactly `|χ| = 18,580` bytes on the wire.
 #[derive(Clone, Debug)]
 pub(crate) struct OnionHeader {
-    /// `α`, SEC1 compressed; decoded when peeled.
-    alpha: PublicKey<ONION_GROUP_ELEMENT_BYTES>,
-    /// `β`.
-    routing: Routing,
-    /// `γ = MAC(b ‖ β)`.
+    /// Heap-boxed `Ĥ` routing slots `B`.
+    routing: Box<Routing>,
+    /// `γ = MAC(b ‖ B)`.
     mac: OnionHeaderMac,
 }
 
-/// One position of a loop as the client builds it: the hop's key and its layer.
+/// Compressed-tail `2`-hop KEM-Sphinx header carried inside `OnionFrame::Credit` (#1404).
+///
+/// Stores the two active return-path slots `B_1[0..2]` (`2,652` B), the `32`-byte `ChaCha20`
+/// `pad_seed` generating `B_1[2..14]`, and `γ_1` (`16` B), expanding deterministically to the
+/// exact `18,580`-byte [`OnionHeader`] when spent at the exit.
+#[derive(Clone, Debug)]
+pub(crate) struct OnionCompactHeader {
+    /// First two slots `B_1[0..2]` for `r_{1,1}` and `g`.
+    head_slots: [SlotBlock; ONION_SEGMENT_RELAYS],
+    /// One-time `ChaCha20` seed generating `B_1[2..14]` (`12 * 1,326` bytes).
+    pad_seed: Zeroizing<[u8; ONION_COMPACT_HEADER_SEED_BYTES]>,
+    /// `γ_1 = MAC_1(b ‖ B_1)`.
+    mac: OnionHeaderMac,
+}
+
+/// One position of a loop as the client builds it: the hop's hybrid KEM public key and its layer.
 pub(crate) struct OnionHeaderHop {
-    /// `pk_i`, the delegatee key of the hop at this position.
-    pub(crate) public_key: PublicKey<33>,
+    /// `pk_i`, the hybrid `Secp256k1MlKem768PublicKey` of the hop at this position.
+    pub(crate) public_key: Secp256k1MlKem768PublicKey,
     /// `λ_i` without `γ_{i+1}`, which the builder computes.
     pub(crate) layer: OnionLayer,
 }
 
-/// One validated position: `pk_i ∈ G ∖ {O}` and `λ_i`.
-struct OnionRoutePosition {
-    /// `pk_i`.
-    recipient: NonIdentityPoint<Secp256k1>,
-    /// `λ_i` without `γ_{i+1}`.
-    layer: OnionLayer,
-}
-
-/// The positions `1 … H` of a loop, `1 ≤ H ≤ Ĥ`, every key a point: the outer positions and the
-/// last one.
+/// The positions `1 ... H` of a loop, `1 <= H <= Ĥ`: the outer positions and the last one.
 pub(crate) struct OnionHeaderRoute {
-    /// Positions `1 … H − 1`, in visiting order.
-    outer: Vec<OnionRoutePosition>,
+    /// Positions `1 ... H - 1`, in visiting order.
+    outer: Vec<OnionHeaderHop>,
     /// Position `H`, the guard facing the client.
-    last: OnionRoutePosition,
+    last: OnionHeaderHop,
 }
 
-/// The result of peeling one header value: this hop's layer and the header it forwards.
+/// The result of peeling one header value in tests: this hop's layer and the header it forwards.
 #[cfg(test)]
 pub(crate) struct OnionPeeledHeader {
     /// `λ_i`.
@@ -186,44 +248,76 @@ pub(crate) struct OnionPeeledHeader {
     pub(crate) next: OnionHeader,
 }
 
-/// Why a loop's positions are not a route.
+/// Why a loop's positions are not a valid header route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum OnionHeaderRouteError {
     /// The loop has no position or more than `Ĥ`.
     #[error("loop of {0} positions is outside 1..={MAX_ONION_LOOP_HOPS}")]
     HopCount(usize),
-    /// A hop's public key is not a secp256k1 point.
-    #[error("onion hop public key is not a secp256k1 point")]
-    PublicKey,
 }
 
-/// The blinding factor `z_i` derived for a position is `0 mod n` (probability `2^−256`).
+/// Hybrid KEM encapsulation failed when constructing a header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("onion header blinding factor is zero")]
-pub(crate) struct OnionBlindingError;
+#[error("onion header KEM encapsulation failed")]
+pub(crate) struct OnionKemError;
 
 /// Why a hop did not peel a header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum OnionPeelError {
-    /// `α` is not a secp256k1 point, or `γ` does not verify: one outcome, charged alike.
+    /// `ct_i`'s `secp256k1` curve point is invalid or `γ_i` does not verify: one outcome, charged alike.
     #[error("onion header is invalid")]
     Invalid,
-    /// The derived blinding factor is zero.
-    #[error(transparent)]
-    Blinding(#[from] OnionBlindingError),
-    /// The peeled layer is not a layer encoding.
+    /// The peeled layer is not a canonical layer encoding.
     #[error(transparent)]
     Layer(#[from] OnionLayerError),
 }
 
-/// The per-hop secrets derived from `(α_i, K_i)`, zeroized on drop.
+/// Per-hop symmetric stream and MAC secrets derived from `(ct_i, ss_i)`, zeroized on drop.
 struct OnionHopSecrets {
-    /// `ρ_i`.
-    stream: Zeroizing<Stream>,
-    /// The HMAC key of `γ_i`.
+    /// `205`-byte mask `ρ_layer` for `enc(λ_i)`.
+    layer_mask: Zeroizing<[u8; ONION_LAYER_BYTES]>,
+    /// Heap-boxed `18,564`-byte mask `ρ_slots` for `(B_i[L..Ĥ·L] ‖ 0^L)`.
+    slot_masks: ZeroizingRouting,
+    /// `64`-byte HMAC-SHA256 key `μ_i` for `γ_i`.
     mac_key: Zeroizing<[u8; MAC_KEY_BYTES]>,
-    /// `z_i`.
-    blinding: NonZeroScalar<Secp256k1>,
+}
+
+/// Compute `γ = HMAC-SHA256_{mac_key}(b ‖ routing_bytes)[0..16]`.
+fn compute_header_mac(
+    mac_key: &[u8; MAC_KEY_BYTES],
+    class: OnionLoopClass,
+    routing_bytes: &[u8],
+) -> OnionHeaderMac {
+    let mut key = Zeroizing::new(Key::<Hmac<Sha256>>::default());
+    key.iter_mut()
+        .zip(mac_key.iter())
+        .for_each(|(slot, byte)| *slot = *byte);
+    let mut mac = <Hmac<Sha256> as KeyInit>::new(&key);
+    mac.update(&class.mac_label());
+    mac.update(routing_bytes);
+    let mut truncated = [0_u8; ONION_HEADER_MAC_BYTES];
+    truncated
+        .iter_mut()
+        .zip(mac.finalize().into_bytes())
+        .for_each(|(slot, byte)| *slot = byte);
+    OnionHeaderMac(truncated)
+}
+
+/// Expand `(layer_mask, slot_masks)` on the heap from `stream_key`.
+///
+/// Each header position derives a fresh key from its own KEM capsule/shared secret, even when
+/// several positions use the same relay public key. Zero is the single IV for that key's PRG
+/// stream (RFC 8439 §2.3 requires nonce uniqueness per key). Both masks consume one continuous
+/// stream here; peeling regenerates that same stream, never a second plaintext under the key.
+fn expand_stream_masks(
+    stream_key: &[u8; STREAM_KEY_BYTES],
+) -> (Zeroizing<[u8; ONION_LAYER_BYTES]>, ZeroizingRouting) {
+    let mut cipher = ChaCha20::new(stream_key.into(), &[0_u8; 12].into());
+    let mut layer_mask = Zeroizing::new([0_u8; ONION_LAYER_BYTES]);
+    let mut slot_masks = ZeroizingRouting::zeroed();
+    cipher.apply_keystream(layer_mask.as_mut_slice());
+    cipher.apply_keystream(slot_masks.as_flattened_mut());
+    (layer_mask, slot_masks)
 }
 
 impl OnionHeaderMac {
@@ -239,126 +333,81 @@ impl OnionHeaderMac {
 }
 
 impl ConstantTimeEq for OnionHeaderMac {
-    /// Equality in time independent of the MAC bytes.
     fn ct_eq(&self, other: &Self) -> Choice {
         self.0.ct_eq(&other.0)
     }
 }
 
 impl OnionHeaderRoute {
-    /// Accept the positions `hops = (pk_i, λ_i)_{i=1…H}` of a loop, validating every key once.
-    ///
-    /// # Errors
-    ///
-    /// [`OnionHeaderRouteError::HopCount`] unless `1 ≤ H ≤ Ĥ`, and
-    /// [`OnionHeaderRouteError::PublicKey`] for a key that is not a curve point.
-    pub(crate) fn new(hops: Vec<OnionHeaderHop>) -> Result<Self, OnionHeaderRouteError> {
+    /// Accept the positions `hops = (pk_i, λ_i)_{i=1...H}` of a loop (`1 <= H <= Ĥ`).
+    pub(crate) fn new(mut hops: Vec<OnionHeaderHop>) -> Result<Self, OnionHeaderRouteError> {
         let count = hops.len();
-        let mut positions = hops
-            .into_iter()
-            .map(|hop| {
-                NonIdentityPoint::try_from(hop.public_key)
-                    .map(|recipient| OnionRoutePosition {
-                        recipient,
-                        layer: hop.layer,
-                    })
-                    .map_err(|_| OnionHeaderRouteError::PublicKey)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        positions
-            .pop()
+        hops.pop()
             .filter(|_| count <= MAX_ONION_LOOP_HOPS)
-            .map(|last| Self {
-                outer: positions,
-                last,
-            })
+            .map(|last| Self { outer: hops, last })
             .ok_or(OnionHeaderRouteError::HopCount(count))
     }
 }
 
 impl OnionHopSecrets {
-    /// The key schedule of one position from `α_i` (encoded) and `K_i`.
-    ///
-    /// # Errors
-    ///
-    /// [`OnionBlindingError`] if the blinding material reduces to `0 mod n`; the client then
-    /// builds again with fresh randomness, a hop drops the cell.
+    /// Derive `(layer_mask, slot_masks, mac_key)` from `ct_i` bytes and `ss_i`.
     fn derive(
-        alpha: &PublicKey<ONION_GROUP_ELEMENT_BYTES>,
-        shared: &[u8; SHARED_SECRET_BYTES],
-    ) -> Result<Self, OnionBlindingError> {
-        let kdf = hkdf_extract(HEADER_KDF_SALT, &[alpha.0.as_slice(), shared.as_slice()]);
-        let blinding =
-            NonZeroScalar::from_wide_bytes(&hkdf_expand::<WIDE_SCALAR_BYTES>(&kdf, &[BLIND_INFO]))
-                .ok_or(OnionBlindingError)?;
-        let mut stream = Zeroizing::new([[0; ONION_LAYER_BYTES]; MAX_ONION_LOOP_HOPS + 1]);
-        ChaCha20::new(
-            &(*hkdf_expand::<STREAM_KEY_BYTES>(&kdf, &[STREAM_INFO])).into(),
-            &[0; 12].into(),
-        )
-        .apply_keystream(stream.as_flattened_mut());
-        Ok(Self {
-            stream,
+        ct_bytes: &[u8; ONION_KEM_CIPHERTEXT_BYTES],
+        shared: &[u8; HYBRID_KEM_SHARED_SECRET_BYTES],
+    ) -> Self {
+        let kdf = hkdf_extract(HEADER_KDF_SALT, &[ct_bytes.as_slice(), shared.as_slice()]);
+        let stream_key: Zeroizing<[u8; STREAM_KEY_BYTES]> = hkdf_expand(&kdf, &[STREAM_INFO]);
+        let (layer_mask, slot_masks) = expand_stream_masks(&stream_key);
+        Self {
+            layer_mask,
+            slot_masks,
             mac_key: hkdf_expand(&kdf, &[MAC_INFO]),
-            blinding,
-        })
+        }
     }
 
-    /// `γ = HMAC-SHA256_μ(b ‖ β)[0, 16)`: truncation keeps the leftmost 16 of the 32 bytes.
-    fn mac(&self, class: OnionLoopClass, routing: &[Block]) -> OnionHeaderMac {
-        let mut key = Zeroizing::new(Key::<Hmac<Sha256>>::default());
-        key.iter_mut()
-            .zip(self.mac_key.iter())
-            .for_each(|(slot, byte)| *slot = *byte);
-        let mut mac = <Hmac<Sha256> as KeyInit>::new(&key);
-        mac.update(&class.mac_label());
-        mac.update(routing.as_flattened());
-        let mut truncated = [0; ONION_HEADER_MAC_BYTES];
-        truncated
-            .iter_mut()
-            .zip(mac.finalize().into_bytes())
-            .for_each(|(slot, byte)| *slot = byte);
-        OnionHeaderMac(truncated)
+    /// Encapsulate to `pk` and derive `(ct_bytes, secrets)` for one client-built position.
+    fn encapsulate_position(
+        pk: &Secp256k1MlKem768PublicKey,
+        rng: &mut (impl CryptoRng + RngCore),
+    ) -> Result<([u8; ONION_KEM_CIPHERTEXT_BYTES], Self), OnionKemError> {
+        let (ct, ss) = pk
+            .encapsulate_with_rng(ONION_KEM_DOMAIN, rng)
+            .map_err(|_| OnionKemError)?;
+        let ct_vec = ct.to_bytes();
+        let ct_bytes: [u8; ONION_KEM_CIPHERTEXT_BYTES] =
+            ct_vec.as_slice().try_into().map_err(|_| OnionKemError)?;
+        let secrets = Self::derive(&ct_bytes, &ss);
+        Ok((ct_bytes, secrets))
     }
 
-    /// `(β ‖ 0^ℓ) ⊕ ρ` for the hop, or `(λ ‖ β′) ⊕ ρ[0, Ĥ)` for the client: `blocks ⊕ ρ` over
-    /// the common prefix.
-    fn mask(&self, blocks: &mut [Block]) {
-        blocks
-            .iter_mut()
-            .zip(self.stream.iter())
-            .for_each(|(block, mask)| xor_in_place(block.iter_mut(), mask.iter()));
+    /// `γ = HMAC-SHA256_{μ}(b ‖ B)[0..16]`.
+    fn mac(&self, class: OnionLoopClass, routing_bytes: &[u8]) -> OnionHeaderMac {
+        compute_header_mac(&self.mac_key, class, routing_bytes)
     }
 }
 
 impl OnionHeader {
-    /// The fields `α ‖ β ‖ γ` of an `|χ|`-byte string, total: the width is the type. `α` is
-    /// decoded as a point only when the header is peeled. The callers are a symbol hop's step,
-    /// which keeps the next header for its reply block, and the reply block's decoder.
+    /// Decode `B ‖ γ` from an exact `|χ|`-byte reference onto the heap.
     pub(super) fn of(bytes: &[u8; ONION_HEADER_BYTES]) -> Self {
-        let (alpha, routing, mac) = array_refs![
-            bytes,
-            ONION_GROUP_ELEMENT_BYTES,
-            ONION_HEADER_ROUTING_BYTES,
-            ONION_HEADER_MAC_BYTES
-        ];
+        let (routing_raw, mac_raw) =
+            array_refs![bytes, ONION_HEADER_ROUTING_BYTES, ONION_HEADER_MAC_BYTES];
+        let mut routing = zeroed_boxed_routing();
+        routing.iter_mut().enumerate().for_each(|(slot_idx, dst)| {
+            *dst = *array_ref![routing_raw, slot_idx * ONION_SLOT_BYTES, ONION_SLOT_BYTES];
+        });
         Self {
-            alpha: PublicKey(*alpha),
-            routing: std::array::from_fn(|slot| {
-                *array_ref![routing, slot * ONION_LAYER_BYTES, ONION_LAYER_BYTES]
-            }),
-            mac: OnionHeaderMac(*mac),
+            routing,
+            mac: OnionHeaderMac(*mac_raw),
         }
     }
 
-    /// Append the header's encoding `α ‖ β ‖ γ`, exactly `|χ|` bytes, to `bytes`.
+    /// Append `B ‖ γ`, exactly `|χ| = 18,580` bytes, to `bytes`.
     pub(super) fn encode_into(&self, bytes: &mut Vec<u8>) {
-        bytes.extend_from_slice(self.alpha.0.as_slice());
         bytes.extend_from_slice(self.routing.as_flattened());
         bytes.extend_from_slice(self.mac.0.as_slice());
     }
 
-    /// The header's encoding `α ‖ β ‖ γ`, exactly `|χ|` bytes.
+    /// Return `B ‖ γ` as a freshly allocated `Vec<u8>`.
     #[cfg(test)]
     pub(super) fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(ONION_HEADER_BYTES);
@@ -366,189 +415,273 @@ impl OnionHeader {
         bytes
     }
 
-    /// `t_⋄ = γ_{H+1}`: the loop tag, read by the client from the header the guard forwards.
+    /// `t_⋄ = γ_{H+1}`: the loop tag read by the client from the header the guard forwards.
     #[cfg(test)]
     pub(super) const fn loop_tag(&self) -> OnionLoopTag {
         OnionLoopTag(self.mac.0)
     }
 
-    /// Build `χ_1` for a loop of class `b`, drawing `x`, `R` and the client tag `t_⋄` from
-    /// `rng`; returns the header and `t_⋄`.
-    ///
-    /// ```text
-    /// x ← Z_n^*,  t_⋄ ← {0,1}^128
-    /// for i = 1 … H:     α_i = x_i·G,  K_i = x(x_i·pk_i),  secrets_i,  x_{i+1} = x_i·z_i
-    /// for i = 1 … H−1:   φ_i = (φ_{i−1} ‖ 0^ℓ) ⊕ ρ_i[Ĥ−i+1, Ĥ+1)      (tail-aligned blocks)
-    /// β_H = ((λ_H(γ_{H+1} = t_⋄) ‖ R) ⊕ ρ_H[0, Ĥ)), then its last H−1 blocks := φ_{H−1}
-    /// γ_H = MAC_H(b ‖ β_H)
-    /// for i = H−1 … 1:   β_i = (λ_i(γ_{i+1}) ‖ β_{i+1}[0, Ĥ−1)) ⊕ ρ_i[0, Ĥ),  γ_i = MAC_i(b ‖ β_i)
-    /// return ((α_1, β_1, γ_1), t_⋄)
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`OnionBlindingError`] for a zero blinding factor (probability `2^−256`), after which the
-    /// client builds again with fresh randomness.
+    /// Build `χ_1` for a loop of class `b` over `route`, returning `(header, t_⋄)`.
     pub(super) fn build(
         route: &OnionHeaderRoute,
         class: OnionLoopClass,
         rng: &mut (impl CryptoRng + RngCore),
-    ) -> Result<(Self, OnionLoopTag), OnionBlindingError> {
-        let mut tag = OnionLoopTag([0; ONION_HEADER_MAC_BYTES]);
+    ) -> Result<(Self, OnionLoopTag), OnionKemError> {
+        let mut tag = OnionLoopTag([0_u8; ONION_HEADER_MAC_BYTES]);
         rng.fill_bytes(&mut tag.0);
-        let (exponent, outer) = route.outer.iter().try_fold(
-            (
-                NonZeroScalar::random_with_rng(&mut *rng),
-                Vec::with_capacity(route.outer.len()),
-            ),
-            |(exponent, mut schedule), position| {
-                let (alpha, secrets) = Self::position(position, &exponent)?;
-                let next = &exponent * &secrets.blinding;
-                schedule.push((alpha, secrets));
-                Ok::<_, OnionBlindingError>((next, schedule))
-            },
-        )?;
-        let (alpha, secrets) = Self::position(&route.last, &exponent)?;
-        let filler = outer
+        let outer = route
+            .outer
             .iter()
-            .fold(Vec::<Block>::new(), |mut filler, (_, secrets)| {
-                filler.push([0; ONION_LAYER_BYTES]);
+            .map(|hop| OnionHopSecrets::encapsulate_position(&hop.public_key, rng))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (last_ct, last_secrets) =
+            OnionHopSecrets::encapsulate_position(&route.last.public_key, rng)?;
+
+        let filler = outer.iter().fold(
+            Vec::<SlotBlock>::with_capacity(outer.len()),
+            |mut filler, (_, secrets)| {
+                filler.push([0_u8; ONION_SLOT_BYTES]);
                 filler
                     .iter_mut()
                     .rev()
-                    .zip(secrets.stream.iter().rev())
+                    .zip(secrets.slot_masks.iter().rev())
                     .for_each(|(block, mask)| xor_in_place(block.iter_mut(), mask.iter()));
                 filler
-            });
-        let mut routing: Routing = [[0; ONION_LAYER_BYTES]; MAX_ONION_LOOP_HOPS];
-        rng.fill_bytes(routing.as_flattened_mut());
-        let [first, ..] = &mut routing;
-        *first = *route.last.layer.encode(&OnionHeaderMac(tag.0));
-        secrets.mask(&mut routing);
+            },
+        );
+
+        let mut routing = zeroed_boxed_routing();
+        let random_slots_end = MAX_ONION_LOOP_HOPS.saturating_sub(filler.len());
+        if let Some(random_tail) = routing.get_mut(1..random_slots_end) {
+            rng.fill_bytes(random_tail.as_flattened_mut());
+        }
         routing
             .iter_mut()
             .rev()
             .zip(filler.iter().rev())
-            .for_each(|(block, filler)| *block = *filler);
+            .for_each(|(slot, phi)| *slot = *phi);
+        {
+            let [first, ..] = &mut *routing;
+            write_slot_zero(
+                first,
+                &last_ct,
+                &route.last.layer.encode(&OnionHeaderMac(tag.0)),
+                &last_secrets.layer_mask,
+            );
+        }
         let innermost = Self {
-            alpha,
-            mac: secrets.mac(class, &routing),
+            mac: last_secrets.mac(class, routing.as_flattened()),
             routing,
         };
+
         let header = route.outer.iter().zip(outer.iter()).rev().fold(
             innermost,
-            |next, (position, (alpha, secrets))| {
-                let mut routing = next.routing;
-                routing.rotate_right(1);
-                let [first, ..] = &mut routing;
-                *first = *position.layer.encode(&next.mac);
-                secrets.mask(&mut routing);
+            |mut next, (position, (ct_bytes, secrets))| {
+                next.routing.rotate_right(1);
+                let [first, shifted @ ..] = &mut *next.routing;
+                shifted
+                    .iter_mut()
+                    .zip(secrets.slot_masks.iter())
+                    .for_each(|(slot, mask)| xor_in_place(slot.iter_mut(), mask.iter()));
+                write_slot_zero(
+                    first,
+                    ct_bytes,
+                    &position.layer.encode(&next.mac),
+                    &secrets.layer_mask,
+                );
+                let mac = secrets.mac(class, next.routing.as_flattened());
                 Self {
-                    alpha: *alpha,
-                    mac: secrets.mac(class, &routing),
-                    routing,
+                    routing: next.routing,
+                    mac,
                 }
             },
         );
         Ok((header, tag))
     }
 
-    /// The client's view of one position under exponent `x_i`: `α_i` and the secrets of
-    /// `K_i = x(x_i·pk_i)`.
-    fn position(
-        position: &OnionRoutePosition,
-        exponent: &NonZeroScalar<Secp256k1>,
-    ) -> Result<(PublicKey<ONION_GROUP_ELEMENT_BYTES>, OnionHopSecrets), OnionBlindingError> {
-        let alpha = PublicKey::from(&NonIdentityPoint::generator_mul(exponent));
-        let secrets = OnionHopSecrets::derive(&alpha, &position.recipient.shared_secret(exponent))?;
-        Ok((alpha, secrets))
-    }
-
-    /// Peel `χ_i` of a class-`b` cell under the hop's delegatee key: `(λ_i, χ_{i+1})`, on an
-    /// owned copy. A cell peels its header in place with [`peel_in_place`]; this is the same
-    /// transition on the header value.
-    ///
-    /// # Errors
-    ///
-    /// The [`OnionPeelError`] of [`peel_in_place`].
+    /// Peel `χ_i` of a class-`b` cell in tests on an owned heap copy.
     #[cfg(test)]
     pub(super) fn peel(
         &self,
         class: OnionLoopClass,
-        key: &DelegateeKey,
+        key: &Secp256k1MlKem768SecretKey,
     ) -> Result<OnionPeeledHeader, OnionPeelError> {
-        let mut bytes = [0; ONION_HEADER_BYTES];
-        bytes
-            .iter_mut()
-            .zip(self.to_bytes())
-            .for_each(|(slot, byte)| *slot = byte);
-        let layer = peel_in_place(&mut bytes, class, std::slice::from_ref(key))?;
-        let next = Self::of(&bytes);
+        let mut bytes = self.to_bytes();
+        let arr = bytes
+            .first_chunk_mut::<ONION_HEADER_BYTES>()
+            .ok_or(OnionPeelError::Invalid)?;
+        let layer = peel_in_place(arr, class, std::slice::from_ref(&key))?;
+        let next = Self::of(arr);
         Ok(OnionPeeledHeader { layer, next })
     }
 }
 
-/// Peel the header `χ_i` held in `bytes`, replacing it by `χ_{i+1}` in the same bytes, and
-/// return `λ_i`. The class is the observed cell length, supplied by the cell parser alone;
-/// `keys` lists the hop's active key followed by any retained unexpired previous keys (#1223).
+impl OnionCompactHeader {
+    /// Decode `head_slots (2,652 B) ‖ pad_seed (32 B) ‖ mac (16 B)` from an exact `2,700`-byte array.
+    pub(super) fn of(bytes: &[u8; ONION_COMPACT_HEADER_BYTES]) -> Self {
+        let (slots_raw, seed_raw, mac_raw) = array_refs![
+            bytes,
+            ONION_SEGMENT_RELAYS * ONION_SLOT_BYTES,
+            ONION_COMPACT_HEADER_SEED_BYTES,
+            ONION_HEADER_MAC_BYTES
+        ];
+        Self {
+            head_slots: std::array::from_fn(|idx| {
+                *array_ref![slots_raw, idx * ONION_SLOT_BYTES, ONION_SLOT_BYTES]
+            }),
+            pad_seed: Zeroizing::new(*seed_raw),
+            mac: OnionHeaderMac(*mac_raw),
+        }
+    }
+
+    /// Encode `head_slots ‖ pad_seed ‖ mac` (`2,700` bytes) into `bytes`.
+    pub(super) fn encode_into(&self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(self.head_slots.as_flattened());
+        bytes.extend_from_slice(self.pad_seed.as_slice());
+        bytes.extend_from_slice(self.mac.0.as_slice());
+    }
+
+    /// Expand this compact header directly into its `18,580`-byte [`OnionHeader`] wire layout inside `bytes`.
+    pub(super) fn expand_header_into(&self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(self.head_slots.as_flattened());
+        let tail_start = bytes.len();
+        let tail_bytes = COMPACT_TAIL_SLOTS * ONION_SLOT_BYTES;
+        bytes.resize(tail_start + tail_bytes, 0);
+        if let Some(tail_dst) = bytes.get_mut(tail_start..tail_start + tail_bytes) {
+            expand_compact_tail(&self.pad_seed, tail_dst);
+        }
+        bytes.extend_from_slice(self.mac.0.as_slice());
+    }
+
+    /// Build a compact `2`-hop `Credit` SURB header over `[hop_1, hop_2]`, returning `(header, t_⋄)`.
+    pub(super) fn build(
+        hops: [OnionHeaderHop; ONION_SEGMENT_RELAYS],
+        class: OnionLoopClass,
+        rng: &mut (impl CryptoRng + RngCore),
+    ) -> Result<(Self, OnionLoopTag), OnionKemError> {
+        let [hop_1, hop_2] = hops;
+        let mut tag = OnionLoopTag([0_u8; ONION_HEADER_MAC_BYTES]);
+        rng.fill_bytes(&mut tag.0);
+        let mut pad_seed = Zeroizing::new([0_u8; ONION_COMPACT_HEADER_SEED_BYTES]);
+        rng.fill_bytes(pad_seed.as_mut_slice());
+
+        let (ct_1, secrets_1) = OnionHopSecrets::encapsulate_position(&hop_1.public_key, rng)?;
+        let (ct_2, secrets_2) = OnionHopSecrets::encapsulate_position(&hop_2.public_key, rng)?;
+
+        let mut b1 = zeroed_boxed_routing();
+        if let Some(tail_slots) = b1.get_mut(ONION_SEGMENT_RELAYS..) {
+            expand_compact_tail(&pad_seed, tail_slots.as_flattened_mut());
+        }
+
+        // Compute `B_2` as `r_{1,1}` will forward it (`B_2[1..13] = tail xor ρ_1[1..13]`, `B_2[13] = ρ_1[13]`).
+        let mut b2 = zeroed_boxed_routing();
+        {
+            let [b2_slot0, b2_rest @ ..] = &mut *b2;
+            write_slot_zero(
+                b2_slot0,
+                &ct_2,
+                &hop_2.layer.encode(&OnionHeaderMac(tag.0)),
+                &secrets_2.layer_mask,
+            );
+            if let Some(b1_tail) = b1.get(ONION_SEGMENT_RELAYS..) {
+                b2_rest
+                    .iter_mut()
+                    .zip(b1_tail.iter())
+                    .for_each(|(dst, src)| *dst = *src);
+            }
+            if let Some(masks_after_0) = secrets_1.slot_masks.get(1..) {
+                b2_rest
+                    .iter_mut()
+                    .zip(masks_after_0.iter())
+                    .for_each(|(dst, mask)| xor_in_place(dst.iter_mut(), mask.iter()));
+            }
+        }
+        let gamma_2 = secrets_2.mac(class, b2.as_flattened());
+
+        // Assemble `B_1[0]` and `B_1[1] = B_2[0] xor ρ_1[0]`, then compute `γ_1 = MAC_1(b ‖ B_1)`.
+        let head_slots = {
+            let [b2_slot0, ..] = &*b2;
+            let [mask_0, ..] = &*secrets_1.slot_masks;
+            let [b1_slot0, b1_slot1, ..] = &mut *b1;
+            *b1_slot1 = *b2_slot0;
+            xor_in_place(b1_slot1.iter_mut(), mask_0.iter());
+            write_slot_zero(
+                b1_slot0,
+                &ct_1,
+                &hop_1.layer.encode(&gamma_2),
+                &secrets_1.layer_mask,
+            );
+            [*b1_slot0, *b1_slot1]
+        };
+        let gamma_1 = secrets_1.mac(class, b1.as_flattened());
+
+        Ok((
+            Self {
+                head_slots,
+                pad_seed,
+                mac: gamma_1,
+            },
+            tag,
+        ))
+    }
+}
+
+/// Peel `χ_i` in place inside `bytes`, replacing it by `χ_{i+1}` only after `ct_i`, `γ_i`, and
+/// `OnionLayer::decode` all succeed.
 ///
-/// ```text
-/// bytes = α_i ‖ β_i ‖ γ_i
-/// α_i ∈ G ∖ {O} ?                        else Invalid   (decoded before any ECDH)
-/// K_i = x(d_i·α_i);  secrets_i            else Blinding  (z_i ≡ 0, probability 2^−256)
-/// γ_i = MAC_i(b ‖ β_i) ?                 else Invalid   (constant time, before decoding)
-/// λ_i ‖ β_{i+1} = (β_i ‖ 0^ℓ) ⊕ ρ_i;  decode λ_i = (layer, γ_{i+1})   else Layer
-/// bytes ← z_i·α_i ‖ β_{i+1} ‖ γ_{i+1}      (α_{i+1} ∈ G ∖ {O} by type)
-/// ```
-///
-/// The bytes are rewritten only once every check has passed, so a rejected header leaves them
-/// as they arrived. `λ_i` and the pad `ρ_i` live in zeroizing buffers only.
-///
-/// # Errors
-///
-/// [`OnionPeelError::Invalid`], [`OnionPeelError::Blinding`] and [`OnionPeelError::Layer`], in
-/// that order of checking.
-pub(super) fn peel_in_place(
+/// `keys` lists the hop's active `Secp256k1MlKem768SecretKey` followed by any retained unexpired
+/// previous keys across rotation.
+pub(super) fn peel_in_place<K: Borrow<Secp256k1MlKem768SecretKey>>(
     bytes: &mut [u8; ONION_HEADER_BYTES],
     class: OnionLoopClass,
-    keys: &[DelegateeKey],
+    keys: &[K],
 ) -> Result<OnionLayer, OnionPeelError> {
-    let (alpha_bytes, rest) = bytes
-        .split_first_chunk_mut::<ONION_GROUP_ELEMENT_BYTES>()
-        .ok_or(OnionPeelError::Invalid)?;
-    let (routing, mac) = rest
+    let (routing_bytes, mac_bytes) = bytes
         .split_last_chunk_mut::<ONION_HEADER_MAC_BYTES>()
         .ok_or(OnionPeelError::Invalid)?;
-    let encoded_alpha = PublicKey(*alpha_bytes);
-    let alpha = NonIdentityPoint::<Secp256k1>::try_from(encoded_alpha)
-        .map_err(|_| OnionPeelError::Invalid)?;
-    let (blocks, []) = routing.as_chunks_mut::<ONION_LAYER_BYTES>() else {
-        return Err(OnionPeelError::Invalid);
-    };
-    let expected_mac = OnionHeaderMac(*mac);
-    let secrets = keys
+    let first_slot = routing_bytes
+        .first_chunk::<ONION_SLOT_BYTES>()
+        .ok_or(OnionPeelError::Invalid)?;
+    let (ct_raw, enc_layer) = first_slot
+        .split_first_chunk::<ONION_KEM_CIPHERTEXT_BYTES>()
+        .ok_or(OnionPeelError::Invalid)?;
+
+    // Reject random link cover at the 33-byte SEC1 curve-point check (`~99.6%` probability)
+    // before running ML-KEM-768 decapsulation.
+    let ciphertext =
+        Secp256k1MlKem768Ciphertext::from_bytes(ct_raw).map_err(|_| OnionPeelError::Invalid)?;
+    let expected_mac = OnionHeaderMac(*mac_bytes);
+
+    let kdf = keys
         .iter()
         .find_map(|key| {
-            match OnionHopSecrets::derive(&encoded_alpha, &key.diffie_hellman(&alpha)) {
-                Ok(secrets) => bool::from(secrets.mac(class, blocks).ct_eq(&expected_mac))
-                    .then_some(Ok(secrets)),
-                Err(error) => Some(Err(OnionPeelError::from(error))),
-            }
+            let ss = key
+                .borrow()
+                .decapsulate(ONION_KEM_DOMAIN, &ciphertext)
+                .ok()?;
+            let kdf = hkdf_extract(HEADER_KDF_SALT, &[ct_raw.as_slice(), ss.as_slice()]);
+            let mac_key: Zeroizing<[u8; MAC_KEY_BYTES]> = hkdf_expand(&kdf, &[MAC_INFO]);
+            bool::from(compute_header_mac(&mac_key, class, routing_bytes).ct_eq(&expected_mac))
+                .then_some(kdf)
         })
-        .ok_or(OnionPeelError::Invalid)??;
-    let mut padded = Zeroizing::new([[0; ONION_LAYER_BYTES]; MAX_ONION_LOOP_HOPS + 1]);
-    padded
+        .ok_or(OnionPeelError::Invalid)?;
+
+    let stream_key: Zeroizing<[u8; STREAM_KEY_BYTES]> = hkdf_expand(&kdf, &[STREAM_INFO]);
+    let (layer_mask, slot_masks) = expand_stream_masks(&stream_key);
+
+    let mut plain_layer = Zeroizing::new([0_u8; ONION_LAYER_BYTES]);
+    plain_layer
         .iter_mut()
-        .zip(blocks.iter())
-        .for_each(|(block, routing)| *block = *routing);
-    secrets.mask(padded.as_mut_slice());
-    let [layer, next_routing @ ..] = &*padded;
-    let (layer, next_mac) = OnionLayer::decode(layer.as_slice())?;
-    *alpha_bytes = PublicKey::<ONION_GROUP_ELEMENT_BYTES>::from(&(&alpha * &secrets.blinding)).0;
-    blocks
-        .iter_mut()
-        .zip(next_routing.iter())
-        .for_each(|(block, next)| *block = *next);
-    *mac = next_mac.to_bytes();
+        .zip(enc_layer.iter().zip(layer_mask.iter()))
+        .for_each(|(dst, (enc, mask))| *dst = enc ^ mask);
+    let (layer, next_mac) = OnionLayer::decode(plain_layer.as_slice())?;
+
+    routing_bytes.copy_within(ONION_SLOT_BYTES.., 0);
+    if let Some(last_slot) = routing_bytes.get_mut(ONION_HEADER_ROUTING_BYTES - ONION_SLOT_BYTES..)
+    {
+        last_slot.fill(0);
+    }
+    xor_in_place(routing_bytes.iter_mut(), slot_masks.as_flattened().iter());
+    *mac_bytes = next_mac.to_bytes();
     Ok(layer)
 }
