@@ -6,13 +6,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rings_core::ecc::SecretKey;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::utils::SharedClock;
 use rings_core::utils::SystemClock;
 use rings_network_policy::is_public_ip;
 use rings_network_policy::is_valid_local_or_public_ip;
 
 use crate::auth::TurnAdmissionPolicy;
+use crate::credentials::TurnTicketKeyring;
 use crate::error::Result;
 use crate::error::TurnError;
 use crate::relay_backend::TurnDatagramRelayFactory;
@@ -32,11 +33,11 @@ pub const DEFAULT_MAX_NONCES: usize = 4096;
 /// Default maximum number of active TURN relay allocations stored concurrently.
 pub const DEFAULT_MAX_ALLOCATIONS: usize = 1024;
 
-/// Default maximum number of unclaimed [`crate::SignedTurnSessionTicket`] reservations stored
-/// concurrently per server (#1292).
+/// Default maximum number of unclaimed [`crate::StatelessTurnTicket`] reservations stored
+/// concurrently per server (#1292, #1403).
 pub const DEFAULT_MAX_RESERVATIONS: usize = 256;
 
-/// Default maximum lifetime of an unclaimed [`crate::SignedTurnSessionTicket`] reservation (`60s`).
+/// Default maximum lifetime of an unclaimed [`crate::StatelessTurnTicket`] reservation (`60s`).
 ///
 /// Bounding unclaimed ticket lifetime independently of `MAXIMUM_ALLOCATION_LIFETIME` (`3600s`)
 /// ensures anonymous `turn.ticket` requests cannot hold reservation slots past a brief handshake
@@ -50,18 +51,10 @@ pub const DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION: usize = 64;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RelayPeerPolicy {
     /// Only allow relaying to globally routable public unicast IP addresses (default).
-    ///
-    /// Denies loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`), private RFC 1918
-    /// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), shared CGNAT RFC 6598 (`100.64.0.0/10`),
-    /// link-local (`169.254.0.0/16`, `fe80::/10`), IPv6 Unique Local (`fc00::/7`), multicast,
-    /// broadcast, documentation/benchmarking/reserved blocks, IPv4-mapped/translated IPv6
-    /// addresses wrapping any non-public IPv4 address, and port `0`.
     #[default]
     PublicOnly,
     /// Allow relaying to loopback, link-local, and private network addresses in addition to public
     /// unicast addresses (for local development and LAN testing).
-    ///
-    /// Still denies unspecified (`0.0.0.0/8`, `::`), multicast, broadcast, and port `0`.
     AllowLocalAndPrivate,
 }
 
@@ -132,10 +125,6 @@ impl RelayAddressConfig {
     }
 
     /// Validate address-family and port-range invariants before starting the TURN server.
-    ///
-    /// A configured range must satisfy `0 < min_port < max_port` so `[min_port, max_port]`
-    /// contains at least one even and one odd port (required to service `EVEN-PORT` requests
-    /// without stalling), and `relay_ip` must match the IP version of `bind_ip`.
     pub fn validate(&self) -> Result<()> {
         match *self {
             Self::None { .. } => Ok(()),
@@ -167,19 +156,16 @@ impl RelayAddressConfig {
 /// Configuration for [`crate::TurnServer`].
 #[derive(Clone)]
 pub struct TurnServerConfig {
-    /// UDP socket address the TURN server listens on.
+    /// UDP/TCP socket address the TURN server listens on.
     pub listen_addr: SocketAddr,
-    /// Optional external/public IP advertised for the TURN listener in [`crate::TurnServer::advertised_addr`]
-    /// and [`crate::TurnServer::ice_server_base_url`].
-    ///
-    /// When `None`, the listener's concrete bound IP is used if non-unspecified; if `listen_addr`
-    /// is unspecified (`0.0.0.0` or `::`), the relay's advertised IP is used when it shares the
-    /// listener's address family, falling back to loopback of the listener's family.
+    /// Optional external/public IP advertised for the TURN listener.
     pub advertised_ip: Option<IpAddr>,
     /// Realm advertised in TURN 401/438 challenges.
     pub realm: String,
-    /// Secp256k1 server keypair used for Diffie-Hellman TURN credential derivation.
-    pub server_key: SecretKey,
+    /// Post-quantum hybrid `Secp256k1MlKem768` server keypair used for control-plane ticket encapsulation.
+    pub server_kem_key: Secp256k1MlKem768SecretKey,
+    /// Symmetric `ChaCha20-Poly1305` keyring used to seal and open [`crate::StatelessTurnTicket`]s.
+    pub ticket_keyring: TurnTicketKeyring,
     /// Relay socket allocation strategy.
     pub relay: RelayAddressConfig,
     /// Destination IP policy enforced on relay sockets (`PublicOnly` by default).
@@ -188,21 +174,23 @@ pub struct TurnServerConfig {
     pub max_nonces: usize,
     /// Maximum number of active TURN relay allocations retained concurrently.
     pub max_allocations: usize,
-    /// Maximum number of unclaimed [`crate::SignedTurnSessionTicket`] reservations retained
-    /// concurrently (#1292). `0` disables ticket reservations.
+    /// Maximum number of unclaimed [`crate::StatelessTurnTicket`] reservations retained concurrently.
     pub max_reservations: usize,
-    /// Upper bound applied to unclaimed [`crate::SignedTurnSessionTicket`] reservation TTLs.
+    /// Upper bound applied to unclaimed [`crate::StatelessTurnTicket`] reservation TTLs.
     pub max_reservation_ttl: Duration,
+    /// Optional upper bound applied to multi-allocation `PrincipalLease` ticket TTLs (`None` = uncapped).
+    pub max_lease_ttl: Option<Duration>,
+    /// Optional interval at which `TurnServer` automatically rotates its active symmetric AEAD ticket key.
+    pub ticket_key_rotation: Option<Duration>,
     /// Maximum number of active peer IP permissions retained concurrently per allocation.
     pub max_permissions_per_allocation: usize,
     /// ChannelBind lifetime (`Duration::ZERO` uses the RFC 5766 default of 10 minutes).
     pub channel_bind_timeout: Duration,
-    /// Admission policy for verified delegator DIDs.
+    /// Admission policy for verified principal DIDs.
     pub admission: TurnAdmissionPolicy,
-    /// Injectable clock used to validate [`Delegation`](rings_core::delegation::Delegation) windows.
+    /// Injectable clock used to validate delegation windows and ticket expiration.
     pub clock: SharedClock,
     /// Optional pluggable datagram relay factory (e.g. a multi-hop `onion::udp` session bridge).
-    /// When `None`, [`crate::TurnServer`] binds local OS UDP relay sockets according to `relay`.
     pub custom_relay_factory: Option<Arc<dyn TurnDatagramRelayFactory>>,
 }
 
@@ -212,13 +200,16 @@ impl std::fmt::Debug for TurnServerConfig {
             .field("listen_addr", &self.listen_addr)
             .field("advertised_ip", &self.advertised_ip)
             .field("realm", &self.realm)
-            .field("server_pubkey", &self.server_key.pubkey())
+            .field("server_kem_key", &"<redacted>")
+            .field("ticket_keyring", &self.ticket_keyring)
             .field("relay", &self.relay)
             .field("peer_policy", &self.peer_policy)
             .field("max_nonces", &self.max_nonces)
             .field("max_allocations", &self.max_allocations)
             .field("max_reservations", &self.max_reservations)
             .field("max_reservation_ttl", &self.max_reservation_ttl)
+            .field("max_lease_ttl", &self.max_lease_ttl)
+            .field("ticket_key_rotation", &self.ticket_key_rotation)
             .field(
                 "max_permissions_per_allocation",
                 &self.max_permissions_per_allocation,
@@ -239,13 +230,18 @@ impl Default for TurnServerConfig {
             listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_TURN_PORT),
             advertised_ip: None,
             realm: DEFAULT_TURN_REALM.to_string(),
-            server_key: SecretKey::random(),
+            server_kem_key: crate::credentials::generate_kem_secret_key(
+                &mut rings_core::utils::SystemEntropy,
+            ),
+            ticket_keyring: TurnTicketKeyring::random(),
             relay: RelayAddressConfig::default(),
             peer_policy: RelayPeerPolicy::PublicOnly,
             max_nonces: DEFAULT_MAX_NONCES,
             max_allocations: DEFAULT_MAX_ALLOCATIONS,
             max_reservations: DEFAULT_MAX_RESERVATIONS,
             max_reservation_ttl: DEFAULT_MAX_RESERVATION_TTL,
+            max_lease_ttl: None,
+            ticket_key_rotation: None,
             max_permissions_per_allocation: DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION,
             channel_bind_timeout: Duration::ZERO,
             admission: TurnAdmissionPolicy::default(),
@@ -264,7 +260,10 @@ impl TurnServerConfig {
             listen_addr: SocketAddr::new(localhost, 0),
             advertised_ip: None,
             realm: DEFAULT_TURN_REALM.to_string(),
-            server_key: SecretKey::random(),
+            server_kem_key: crate::credentials::generate_kem_secret_key(
+                &mut rings_core::utils::SystemEntropy,
+            ),
+            ticket_keyring: TurnTicketKeyring::random(),
             relay: RelayAddressConfig::Static {
                 relay_ip: localhost,
                 bind_ip: localhost,
@@ -274,6 +273,8 @@ impl TurnServerConfig {
             max_allocations: DEFAULT_MAX_ALLOCATIONS,
             max_reservations: DEFAULT_MAX_RESERVATIONS,
             max_reservation_ttl: DEFAULT_MAX_RESERVATION_TTL,
+            max_lease_ttl: None,
+            ticket_key_rotation: None,
             max_permissions_per_allocation: DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION,
             channel_bind_timeout: Duration::ZERO,
             admission: TurnAdmissionPolicy::AllowAnyDelegation,

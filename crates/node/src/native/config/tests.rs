@@ -514,7 +514,11 @@ fn test_config_preserves_turn_pubkey_template_and_rotates_delegatee_turn_credent
     use std::sync::Arc;
 
     use rings_core::ecc::keys::SigningSecretKey;
-    use rings_turn::TurnCredentialSigner;
+    use rings_core::utils::ManualClock;
+    use rings_turn::StatelessTurnTicket;
+    use rings_turn::TurnTicketAuthority;
+    use rings_turn::TurnTicketMinter;
+    use rings_turn::TurnTicketSubject;
 
     use crate::processor::ProcessorBuilder;
     use crate::processor::TransportNetworkConfig;
@@ -528,6 +532,7 @@ fn test_config_preserves_turn_pubkey_template_and_rotates_delegatee_turn_credent
     let delegator = SecretKey::random();
     let did = crate::prelude::rings_core::dht::Did::from(delegator.address());
     let t0: u128 = 1_800_000_000_000;
+    let clock = Arc::new(ManualClock::new(t0));
     let ttl_ms = u64::try_from(4 * SIGNING_HORIZON_LEAD_MS).unwrap_or(u64::MAX);
     let delegatee_k0 = DelegateeKey::new_with_seckey_at(&delegator, ttl_ms, t0).unwrap();
 
@@ -538,14 +543,16 @@ fn test_config_preserves_turn_pubkey_template_and_rotates_delegatee_turn_credent
 
     let mut config = Config::new(&delegatee_path);
     config.delegator_key = Some(delegator_path.to_string_lossy().into_owned());
-    let turn_server_pubkey = SecretKey::random().pubkey();
-    let turn_url =
-        rings_turn::format_turn_server_url("turn://turn.rings.rs:3478", turn_server_pubkey)
-            .expect("format turn server url");
+    let authority = Arc::new(TurnTicketAuthority::with_clock(clock.clone()));
+    let turn_url = rings_turn::format_turn_server_url(
+        "turn://turn.rings.rs:3478",
+        authority.server_kem_pubkey(),
+    )
+    .expect("format turn server url");
     let raw_template = format!("stun://stun.l.google.com:19302;{turn_url}");
     config.ice_servers = raw_template.clone();
 
-    // 1. `ProcessorConfigSerialized::try_from(config)` preserves the raw `?pubkey=` template
+    // 1. `ProcessorConfigSerialized::try_from(config)` preserves the raw `?kem=` template
     //    instead of pre-signing with `delegator_key`, so `NodeNetworkParameters` remains the
     //    single owner of session credential derivation and live key rotation works.
     let serialized =
@@ -553,72 +560,81 @@ fn test_config_preserves_turn_pubkey_template_and_rotates_delegatee_turn_credent
     let _ = fs::remove_dir_all(&root);
     assert_eq!(serialized.ice_servers, raw_template);
 
-    // 2. Building `Processor` signs TURN credentials with `delegatee_k0`, and `renew_delegatee_key`
-    //    rotates the live transport's TURN credentials to `delegatee_k1` in lockstep.
-    let proc_cfg = ProcessorConfig::try_from(serialized).expect("build processor config");
+    // 2. Building `Processor` with `TurnCredentialMode::Delegatee` exchanges `?kem=` into a
+    //    `StatelessTurnTicket` for `delegatee_k0`, and `renew_delegatee_key` rotates the live
+    //    transport's ticket to `delegatee_k1` in lockstep.
+    let delegatee_params = WebrtcNetworkParameters::new(TransportNetworkConfig::new(
+        serialized.ice_servers.clone(),
+        None,
+        None,
+    ))
+    .with_credential_mode(TurnCredentialMode::Delegatee(
+        Arc::clone(&authority) as Arc<dyn TurnTicketMinter>
+    ));
+    let proc_cfg = ProcessorConfig::new(1, String::new(), delegatee_k0.clone(), 15)
+        .with_clock(clock.clone())
+        .with_network_parameters(delegatee_params);
     let processor = ProcessorBuilder::from_config(&proc_cfg)
         .expect("processor builder")
         .advertise_presence(false)
         .build_at(t0)
         .expect("build processor at t0");
+    let creds_k0 = processor
+        .session_transport_credentials()
+        .expect("k0 transport credentials");
+    let parsed_k0 = rings_transport::ice_server::parse_ice_servers_strict(&creds_k0).unwrap();
+    let opened_k0 = authority
+        .open_ticket(&StatelessTurnTicket::from_stun_username(&parsed_k0[1].username).unwrap())
+        .unwrap();
     assert_eq!(
-        processor.session_transport_credentials().as_deref(),
-        Some(
-            delegatee_k0
-                .sign_ice_servers(&raw_template)
-                .unwrap()
-                .as_str()
-        )
+        u128::from(opened_k0.expires_at_ms),
+        delegatee_k0.delegation().expires_at_ms()
     );
 
     let renew_ms = processor.signing_horizon().horizon_ms() - SIGNING_HORIZON_LEAD_MS;
+    clock.set(renew_ms);
     let delegatee_k1 = DelegateeKey::new_with_seckey_at(&delegator, ttl_ms, renew_ms).unwrap();
     processor
         .renew_delegatee_key(delegatee_k1.clone(), renew_ms)
         .expect("live delegatee rotation");
+    let creds_k1 = processor
+        .session_transport_credentials()
+        .expect("k1 transport credentials");
+    assert_ne!(creds_k0, creds_k1);
+    let parsed_k1 = rings_transport::ice_server::parse_ice_servers_strict(&creds_k1).unwrap();
+    let opened_k1 = authority
+        .open_ticket(&StatelessTurnTicket::from_stun_username(&parsed_k1[1].username).unwrap())
+        .unwrap();
     assert_eq!(
-        processor.session_transport_credentials().as_deref(),
-        Some(
-            delegatee_k1
-                .sign_ice_servers(&raw_template)
-                .unwrap()
-                .as_str()
-        )
+        u128::from(opened_k1.expires_at_ms),
+        delegatee_k1.delegation().expires_at_ms()
     );
 
     // 3. Explicit `TurnCredentialMode::Account` remains available for callers opting into static
-    //    account-signed TURN credentials.
-    let account_params = WebrtcNetworkParameters::new(TransportNetworkConfig::new(
-        raw_template.clone(),
-        None,
-        None,
-    ))
-    .with_credential_mode(TurnCredentialMode::Account(Arc::new(
-        SigningSecretKey::Secp256k1(delegator.clone()),
-    )));
+    //    non-expiring account-authorized TURN tickets (including PQ SLH-DSA / ML-DSA accounts).
+    let account_params =
+        WebrtcNetworkParameters::new(TransportNetworkConfig::new(raw_template, None, None))
+            .with_credential_mode(TurnCredentialMode::Account {
+                minter: Arc::clone(&authority) as Arc<dyn TurnTicketMinter>,
+                account_key: Arc::new(SigningSecretKey::Secp256k1(delegator)),
+            });
     let account_cfg = ProcessorConfig::new(1, String::new(), delegatee_k0, 15)
+        .with_clock(clock)
         .with_network_parameters(account_params);
     let account_proc = ProcessorBuilder::from_config(&account_cfg)
         .expect("account builder")
         .advertise_presence(false)
         .build_at(t0)
         .expect("account processor");
-    let expected_account_creds = delegator
-        .turn_credentials(turn_server_pubkey)
-        .expect("direct DID turn credentials");
-    assert_eq!(
-        account_proc.session_transport_credentials().as_deref(),
-        Some(
-            format!(
-                "stun://stun.l.google.com:19302;turn://{}:{}@turn.rings.rs:3478",
-                expected_account_creds.username, expected_account_creds.credential
-            )
-            .as_str()
-        )
-    );
-    assert!(expected_account_creds
-        .username
-        .starts_with(&format!("{did}.")));
+    let account_creds = account_proc
+        .session_transport_credentials()
+        .expect("account transport credentials");
+    let parsed_acc = rings_transport::ice_server::parse_ice_servers_strict(&account_creds).unwrap();
+    let opened_acc = authority
+        .open_ticket(&StatelessTurnTicket::from_stun_username(&parsed_acc[1].username).unwrap())
+        .unwrap();
+    assert_eq!(opened_acc.subject, TurnTicketSubject::PrincipalLease(did));
+    assert_eq!(opened_acc.expires_at_ms, u64::MAX);
 }
 
 #[test]

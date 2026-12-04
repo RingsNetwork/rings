@@ -306,7 +306,10 @@ async fn multi_hop_turn_over_onion_udp_preserves_middle_hop_blindness_and_tears_
     );
     let entry_listen_addr = turn_server.local_addr();
     let advertised_turn_url = format!("turn://1.1.1.1:{}", entry_listen_addr.port());
-    let turn_offer = TurnServiceOffer::new(&advertised_turn_url, turn_server.server_pubkey())?;
+    let turn_offer = TurnServiceOffer::new(
+        &advertised_turn_url,
+        turn_server.server_kem_pubkey().clone(),
+    )?;
 
     let client_node = PhaseBNode::spawn(OnionRole::Client, None, None, None).await?;
     let entry_node = PhaseBNode::spawn(

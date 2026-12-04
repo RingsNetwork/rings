@@ -50,7 +50,8 @@ const ONION_INVOKE_ARG_HEADER_BYTES: usize = 2;
 pub const ONION_INVOKE_MAX_CONSTANTS_BYTES: usize =
     ONION_ARGUMENT_BYTES - ONION_INVOKE_ARG_HEADER_BYTES - 1;
 
-// Every fixed width class in `𝒲` fits inside `KiB64`'s padded carry slot (#834 L3).
+// Every fixed width class up to `KiB4` fits inside `KiB16` (`DEFAULT`), and `KiB16` fits inside `KiB64` (#834 L3).
+const _: () = assert!(OnionWidthClass::KiB4.bytes() <= OnionLoopClass::KiB16.value_capacity());
 const _: () = assert!(OnionWidthClass::KiB16.bytes() <= OnionLoopClass::KiB64.value_capacity());
 // Even a 32-byte backend name leaves 30 bytes of inline constants inside `A = 64` (#834 D3).
 const _: () =

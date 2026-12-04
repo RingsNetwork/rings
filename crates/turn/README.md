@@ -1,85 +1,72 @@
 # rings-turn
 
-Stateless RFC 5766 TURN server for Rings Network using **"signature as password"** authentication instead of traditional username/password databases or shared HMAC secrets.
+Stateless RFC 5766 TURN server for Rings Network using hybrid post-quantum `Secp256k1MlKem768` control-plane ticket encapsulation and symmetric `ChaCha20-Poly1305` stateless session tickets (`StatelessTurnTicket`) instead of per-client password databases.
 
 <!-- ANCHOR: model -->
 ## When to Use `rings-turn`
 
-WebRTC peers normally establish direct UDP datachannels via STUN hole-punching (`typ host` / `typ srflx`), while pairwise non-transitive NAT gaps on the overlay are bridged automatically via multi-predecessors and passive 1-hop `TopoInfo` hints. Use `rings-turn` to establish direct WebRTC links across strict NATs/firewalls or enforce zero-secret relay access control:
+WebRTC peers normally establish direct UDP datachannels via STUN hole-punching (`typ host` / `typ srflx`), while pairwise non-transitive NAT gaps on the overlay are bridged automatically via multi-predecessors and passive 1-hop `TopoInfo` hints. Use `rings-turn` to establish direct WebRTC links across strict NATs/firewalls or enforce zero-database relay access control:
 
 1. **Symmetric NAT & Carrier-Grade NAT (CGNAT)**:
    When both peers are behind Symmetric NATs (common on 4G/5G mobile networks, residential CGNAT, or strict cloud NAT gateways) where external UDP port mappings change per destination, STUN cannot punch a direct path and a TURN relay (`typ relay`) completes the WebRTC edge.
 2. **Restricted-UDP & Completely UDP-Blocked Firewalls**:
-   Environments that block arbitrary peer-to-peer UDP traffic—either permitting UDP only to infrastructure ports (`3478` and `--min-port` / `--max-port`) or blocking outbound UDP altogether, where `rings-turn`'s dual UDP+TCP listener paired with `rings-transport`'s `TurnTcpBridge` (`?transport=tcp` and `turns://`) establishes full WebRTC datachannels over TCP/TLS.
-3. **Zero-Database, Zero-Shared-Secret Operations**:
-   Traditional TURN deployments (`coturn`, etc.) require maintaining either a static `username:password` table or a shared REST HMAC secret (`use-auth-secret`) synchronized across auth servers and TURN instances. `rings-turn` requires **no database, no user registration, and no shared secret**—any node holding a valid Rings `DelegateeKey` or `Did` private key self-signs its own TURN credentials locally, and any `rings-turn` instance verifies them statelessly.
+   Environments that block arbitrary peer-to-peer UDP traffic, either permitting UDP only to infrastructure ports (`3478` and `--min-port` / `--max-port`) or blocking outbound UDP altogether, where `rings-turn`'s dual UDP+TCP listener paired with `rings-transport`'s `TurnTcpBridge` (`?transport=tcp` and `turns://`) establishes full WebRTC datachannels over TCP/TLS.
+3. **Zero-Database Post-Quantum Control Plane + O(1) Symmetric STUN Plane**:
+   Because RFC 5389 caps STUN `USERNAME` at `512` bytes while hybrid post-quantum KEM capsules (`1,121` B) and PQ signatures (`ML-DSA-44` `2,420` B, `SLH-DSA-SHA2-128s` `7,856` B) exceed a single STUN attribute, `rings-turn` performs `Secp256k1MlKem768` encapsulation and signature verification once in the control plane (`TurnTicketAuthority` / `turn.ticket` onion invoke) and seals a `90`-byte `ChaCha20-Poly1305` `StatelessTurnTicket` (`tkt-<base58>`, ~127 bytes). Every subsequent STUN/TURN packet verifies in O(1) symmetric AEAD time with zero public-key operations and zero per-client password storage.
 4. **Private / Permissioned Overlay Relays**:
-   Operators running private or consortium Rings overlays can pass `--allow-did <did1,did2,...>` (`RINGS_TURN_ALLOW_DIDS`) so only authorized DIDs (or session delegations issued by those DIDs) may allocate TURN relay sockets.
+   Operators running private or consortium Rings overlays can pass `--allow-did <did1,did2,...>` (`RINGS_TURN_ALLOW_DIDS`) so only authorized DIDs (or session delegations issued by those DIDs) may acquire principal TURN tickets.
 
-## How Signature + ECDH Authentication Works
+## How PQ Control-Plane + Stateless AEAD Ticket Authentication Works
 
-Standard WebRTC clients (both browser `RTCPeerConnection` and native `webrtc-rs`) authenticate to TURN servers using the RFC 5389 / RFC 5766 long-term credential mechanism. Because STUN/TURN `USERNAME` attributes are transmitted in cleartext over UDP, `rings-turn` combines a public identity signature in `USERNAME` with a **secp256k1 Diffie-Hellman (ECDH) derived password** in `credential`:
+Standard WebRTC clients (both browser `RTCPeerConnection` and native `webrtc-rs`) authenticate to TURN servers using the RFC 5389 / RFC 5766 long-term credential mechanism:
 
 ```text
-  Client (Native / Browser)                                   rings-turn Server (server_sk, server_pk)
-  ─────────────────────────                                   ────────────────────────────────────────
-  1. Sign TURN transcript bound to server_pk & derive ECDH password:
-     - Direct DID:   username   = "<0x_did>.<base58(sig)>"
-                     credential = base58(keccak256("rings-turn-credential-v1\n" || ECDH(did_sk, server_pk) || sig))
-     - Delegation:   username   = "<base58(delegation)>.<base58(sig)>"
-                     credential = base58(keccak256("rings-turn-credential-v1\n" || ECDH(delegatee_sk, server_pk) || sig))
-     - Account:      username   = "<base58(codec(AccountSessionClaim))>.<base58(sig)>"
-                     credential = base58(keccak256("rings-turn-credential-v1\n" || ECDH(session_sk, server_pk) || sig))
+  Client (Native / Browser)                                   rings-turn Authority (server_kem_sk, ticket_keyring)
+  -------------------------                                   ----------------------------------------------------
+  1. Control-plane ticket issuance (turn.ticket / TurnTicketMinter):
+     - Encapsulate (kem_capsule, ss_turn) = Encap(server_kem_pk)
+     - Optional client proof signing pack_turn_ticket_auth:
+       HybridDelegateeKey | DelegateeKey | Account (all 8 schemes)
+     - Send TurnTicketControlRequest -----------------------> 2. Verify client proof & policy (if non-anonymous)
+                                                                 Decapsulate ss_turn = Decap(server_kem_sk, kem_capsule)
+                                                                 Sample session_id (16 B) & credential_seed (16 B)
+                                                                 credential_secret = HKDF-SHA256(ss_turn, credential_seed)
+                                                                 Seal 90 B ChaCha20-Poly1305 StatelessTurnTicket
+                                     <----------------------- Return IssuedTurnTicket { ticket, session_id, credential_seed, expires_at_ms }
+     - username   = "tkt-" || base58(ticket) (~127 B <= 512 B)
+     - credential = base58(HKDF-SHA256(ss_turn, credential_seed))
 
-  2. Send STUN/TURN Allocate Request ───────────────────────▶ 3. DelegationAuthHandler::auth_handle(username, realm):
-     - USERNAME = username (cleartext)                           - Decode identity & sig from USERNAME
-     - MESSAGE-INTEGRITY =                                       - Verify DID/Account signature OR Delegation
-         HMAC-SHA1(MD5(username : realm : credential), pkt)        (bound to server_pk) & recover client secp256k1 pubkey
-                                                                 - Check TurnAdmissionPolicy (AllowAny / Allowlist)
-                                                                 - Compute ECDH(server_sk, client_pk) -> credential
-                                                                 - Derive MD5(username : realm : credential)
-                                                                 - Verify MESSAGE-INTEGRITY & allocate relay
+  3. Send STUN/TURN Allocate Request -----------------------> 4. DelegationAuthHandler::authenticate(username, realm):
+     - USERNAME = "tkt-<base58>"                                 - Open 90 B StatelessTurnTicket via TurnTicketKeyring (O(1) AEAD)
+     - MESSAGE-INTEGRITY =                                       - Verify ticket expiry & TurnAdmissionPolicy (for Principal subjects)
+         HMAC-SHA1(MD5(username : realm : credential), pkt)      - Recover credential_secret -> MD5(username : realm : credential)
+                                                                 - Consume single-use reservation on Allocate when required
 ```
 
-Because `credential` depends on the ECDH shared secret `x(client_sk · server_pk) == x(server_sk · client_pk)`, passive on-path UDP observers who see `USERNAME` in cleartext cannot recover `credential` or impersonate the client on a new TURN allocation.
+Three orthogonal `TurnTicketSubject` variants are supported inside `StatelessTurnTicket`:
 
-Two long-term identity signing modes and one unlinkable ephemeral ticket mode are supported via `TurnCredentials`:
-
-- **Direct DID / Account Signature (Non-Expiring)**:
-  - **Secp256k1 `SecretKey` / `Did`**:
-    - `username`: `<0x_did>.<base58(did_sig)>`
-    - `credential`: `base58(keccak256("rings-turn-credential-v1\n" || shared_secret || did_sig))`
-    - Signed transcript: `"rings-turn-auth-v1\nsecp256k1\n<0x_did>\n<hex(server_pubkey)>"` (`pack_turn_did_auth`)
-  - **Any `Account` (`EIP191`, `BIP137`, `Secp256r1`, `Ed25519`, `Bls12381`)**:
-    - `username`: `<base58(codec(AccountSessionClaim))>.<base58(account_sig)>`
-    - `credential`: `base58(keccak256("rings-turn-credential-v1\n" || shared_secret || account_sig))`
-    - Signed transcript: `"rings-turn-auth-v1\n<algorithm>\n<did>\n<hex(session_pubkey)>\n<hex(server_pubkey)>"` (`pack_turn_account_auth`)
-  - Carries no delegation TTL and **never expires** when a node's session `DelegateeKey` rotates.
-- **Session `DelegateeKey` Signature (Bounded by Delegation TTL)**:
-  - `username`: `<base58(codec(delegation))>.<base58(delegatee_sig)>`
-  - `credential`: `base58(keccak256("rings-turn-credential-v1\n" || shared_secret || delegatee_sig))`
-  - Signed transcript: `"rings-turn-auth-v1\n<hex(delegation.digest())>\n<hex(server_pubkey)>"` (`pack_turn_auth`)
-  - Ideal for browser tabs and nodes that keep their root `delegator_key` offline; when a running node renews its `DelegateeKey`, `SwarmTransport` automatically refreshes its TURN credentials and updates active peer connections while `rings-turn` keeps existing established 5-tuple allocations alive across renewal.
-- **Unlinkable `SessionTicket` (`tkt-` Prefix, Single-Use)**:
-  - `username`: `tkt-<base58(codec(SignedTurnSessionTicket))>.<base58(ephemeral_client_sig)>`
-  - `credential`: `base58(keccak256("rings-turn-credential-v1\n" || ECDH(ephemeral_client_sk, server_pk) || ephemeral_client_sig))`
-  - Acquired anonymously over an onion `invoke` loop (`turn.ticket` at `invoke<64,1024,500ms>`), exposing **zero `Did` or `Delegation` bytes** in the cleartext STUN `USERNAME` attribute. Each ticket is bound to a single reservation slot (capped by `max_reservations`) and consumed at most once on `Allocate`.
+- **`AnonymousReservation` (Single-Use, Unlinkable)**:
+  - Acquired anonymously over an onion `invoke` loop (`turn.ticket` at `invoke<4096,1024,500ms>`), exposing **zero `Did` or `Delegation` bytes** to the TURN server or on the wire. Consumes a single reservation slot in `TurnAllocationCore` on `Allocate`.
+- **`PrincipalReservation(Did)` (Single-Use, Admitted Principal)**:
+  - Enforces `TurnAdmissionPolicy::is_admitted(did)` and consumes a single reservation slot on `Allocate`.
+- **`PrincipalLease(Did)` (Multi-Allocation Session / Account Lease)**:
+  - Issued from `HybridDelegateeKey`, `DelegateeKey`, any of the 8 root `Account` signature schemes (`Secp256k1`, `EIP191`, `BIP137`, `Ed25519`, `Secp256r1`, `Bls12381`, `MlDsa44`, `SlhDsaSha2_128s`), or operator `TurnTicketKeyring::mint_credentials`. Valid across WebRTC peer connections until `expires_at_ms`, and rotated in lockstep by `Processor::renew_delegatee_key`.
 
 ### Single-Hop Threat Model
 
 | Party | Learns | Does NOT Learn |
 | --- | --- | --- |
-| TURN server (`SessionTicket` mode) | Client IP, remote peer IP (`XOR-PEER-ADDRESS`), relayed bytes (DTLS/SRTP ciphertext) | Client `Did`, client `Delegation`, client overlay address during `turn.ticket` issuance |
-| TURN server (`Did` / `Delegation` mode) | Client IP, remote peer IP, client `Did` | Root private key or TURN `credential` from passive capture |
+| TURN server (`AnonymousReservation`) | Client IP, remote peer IP (`XOR-PEER-ADDRESS`), relayed bytes (DTLS/SRTP ciphertext) | Client `Did`, client `Delegation`, client overlay address during `turn.ticket` issuance |
+| TURN server (`PrincipalLease` / `PrincipalReservation`) | Client IP, remote peer IP, client `Did` | Root private key |
 | Remote WebRTC peer (relay-only policy) | TURN server public relay address (`XOR-RELAYED-ADDRESS`) | Client IP (when ICE uses relay candidates only) |
-| Passive UDP observer | Cleartext STUN `USERNAME` (`tkt-…` or identity claim) and packet sizes/timing | TURN `credential` password; client `Did` in `SessionTicket` mode |
+| Passive UDP observer | Opaque AEAD-sealed STUN `USERNAME` (`tkt-…`, ~127 B) and packet sizes/timing | Client `Did`, `credential_secret` password, or `ss_turn` |
 <!-- ANCHOR_END: model -->
 
 ## Cargo Features
 
 | Feature | Default | Provides |
 | --- | --- | --- |
-| `credentials` | always compiled | TURN credential signing and verification (`TurnCredentials`, `TurnCredentialSigner`, `SignedTurnSessionTicket`, `format_turn_server_url`, `extract_turn_server_pubkey`). No `turn`/`stun`/`webrtc-util` server dependencies; builds for `wasm32`. This is the feature `rings-node` depends on. |
+| `credentials` | always compiled | Stateless AEAD tickets and PQ KEM credential types (`TurnCredentials`, `StatelessTurnTicket`, `TurnTicketKeyring`, `TurnTicketAuthority`, `TurnTicketMinter`, `PendingTurnKemClient`, `format_turn_server_url`, `extract_turn_server_kem_pubkey`). No `turn`/`stun`/`webrtc-util` server dependencies; builds for `wasm32`. This is the feature `rings-node` depends on. |
 | `server` | yes | Native RFC 5766 TURN server runtime: `TurnServer`, `TurnServerConfig`, `DelegationAuthHandler`, and the transport-agnostic relay backend API (`TurnDatagramRelay`, `TurnDatagramRelayFactory`, `TurnAllocationCore`) used by `rings-turn-service`'s `onion::udp` bridge. Native targets only. |
 | `cli` | yes | The standalone `rings-turn` binary (implies `server`). |
 
@@ -132,10 +119,14 @@ Options:
       --channel-bind-timeout-secs <CHANNEL_BIND_TIMEOUT_SECS>
           ChannelBind timeout in seconds (0 uses the RFC 5766 default of 600s)
           [env: RINGS_TURN_CHANNEL_BIND_TIMEOUT_SECS=] [default: 0]
-      --server-key <SERVER_KEY>
-          Hex-encoded 32-byte secp256k1 secret key for TURN ECDH credential derivation.
-          When omitted, an ephemeral key is generated on startup and its public key is logged
-          [env: RINGS_TURN_SERVER_KEY=]
+      --server-kem-key <SERVER_KEM_KEY>
+          Hex-encoded 96-byte Secp256k1MlKem768SecretKey seed for control-plane TURN KEM decapsulation.
+          When omitted, a fresh key is generated on startup and its public key URL (?kem=...) is logged
+          [env: RINGS_TURN_SERVER_KEM_KEY=]
+      --ticket-key <TICKET_KEY>
+          Hex-encoded 32-byte ChaCha20-Poly1305 symmetric key for sealing stateless TURN tickets.
+          When omitted, a fresh key is generated on startup
+          [env: RINGS_TURN_TICKET_KEY=]
       --allow-did <ALLOW_DIDS>
           Optional comma-separated allowlist of DIDs allowed to allocate TURN relays.
           When omitted, any cryptographically valid Rings signature is admitted
@@ -156,6 +147,12 @@ Options:
       --max-reservation-ttl-secs <MAX_RESERVATION_TTL_SECS>
           Maximum lifetime in seconds of an unclaimed session-ticket reservation
           [env: RINGS_TURN_MAX_RESERVATION_TTL_SECS=] [default: 60]
+      --max-lease-ttl-secs <MAX_LEASE_TTL_SECS>
+          Optional maximum PrincipalLease ticket lifetime in seconds
+          [env: RINGS_TURN_MAX_LEASE_TTL_SECS=]
+      --ticket-key-rotation-secs <TICKET_KEY_ROTATION_SECS>
+          Optional interval in seconds at which the symmetric ticket key rotates automatically
+          [env: RINGS_TURN_TICKET_KEY_ROTATION_SECS=]
       --max-permissions-per-allocation <MAX_PERMISSIONS_PER_ALLOCATION>
           Maximum number of active peer IP permissions per TURN allocation
           [env: RINGS_TURN_MAX_PERMISSIONS_PER_ALLOCATION=] [default: 64]
@@ -167,7 +164,7 @@ Options:
 
 ### Example Commands
 
-1. **Public TURN server on a cloud VM (with 1:1 public IP `203.0.113.10` and firewall port range `49152..=65535`)**:
+1. **Public standalone TURN server on a cloud VM (with persistent `--ticket-key` and firewall port range `49152..=65535`)**:
    ```sh
    rings-turn \
      --listen 0.0.0.0:3478 \
@@ -175,27 +172,29 @@ Options:
      --relay-bind-ip 0.0.0.0 \
      --min-port 49152 \
      --max-port 65535 \
-     --server-key 0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318
+     --ticket-key 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
    ```
-   On startup, `rings-turn` prints its compressed secp256k1 public key (`pubkey=<base58(server_pubkey)>`) and ready-to-use `turn://...?pubkey=<base58(server_pubkey)>` URL.
+   Mint a ready-to-use `turn://tkt-...:<pass>@203.0.113.10:3478` lease credential directly with `rings-turn mint`:
+   ```sh
+   rings-turn mint \
+     --ticket-key 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+     --url turn://203.0.113.10:3478 \
+     --did 0x1111111111111111111111111111111111111111 \
+     --ttl-secs 86400
+   ```
 
 2. **Private TURN server restricted to specific DIDs**:
    ```sh
    rings-turn \
      --listen 0.0.0.0:3478 \
      --public-ip 203.0.113.10 \
-     --server-key 0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318 \
+     --ticket-key 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
      --allow-did 0x1111111111111111111111111111111111111111,0x2222222222222222222222222222222222222222
    ```
 
 ## Configuring Rings Nodes to Use `rings-turn`
 
-In a Rings node's `config.yaml` (or `--ice-servers` CLI flag), add the `turn://` or `turns://` URL with its `?pubkey=<base58(server_pubkey)>` query parameter (and no username or password):
-
-```yaml
-ice_servers: stun://stun.l.google.com:19302;turn://203.0.113.10:3478?pubkey=249495738f7s7d8f7s8d7f8s7d8f7s8d7f8s7d8f7s8d
-```
-
-- Nodes sign `turn://...?pubkey=<server_pubkey>`, TURN-over-TCP (`turn://...?transport=tcp&pubkey=<server_pubkey>`), and TURN-over-TLS (`turns://...?pubkey=<server_pubkey>`) URLs dynamically with their active `DelegateeKey` (`Delegation` + ECDH shared secret), strip `?pubkey=...` before passing the canonical URI to WebRTC, and rotate TURN credentials automatically in lockstep whenever `DelegateeKey` is renewed in process. (`rings-turn` binds both UDP and TCP on `--listen` with up to 512 concurrent TCP clients; terminate TLS in front of `--listen` when advertising `turns://` endpoints.)
-- Non-expiring direct account-level DID credentials are available programmatically via `WebrtcNetworkParameters::with_credential_mode(TurnCredentialMode::Account(...))`.
+- **Anonymous overlay ticket mode (`rings-turn-service`)**: acquire `turn://tkt-…:<pass>@host:port` over `turn.ticket` (`rings-turn-service ticket` or `request_turn_ticket`) and pass the resulting pre-issued credential URL to `ice_servers`.
+- **Pre-issued operator lease (`TurnCredentialMode::PreIssued`, default)**: mint `turn://tkt-…:<pass>@host:port` with `rings-turn mint`, `rings-turn-service sign`, or `TurnTicketKeyring::mint_credentials` and configure `ice_servers` directly; unexchanged `?kem=` templates fail closed until exchanged for a ticket.
+- **Programmatic `TurnTicketMinter` (`TurnCredentialMode::Delegatee` / `TurnCredentialMode::Account`)**: pass `turn://...?kem=<base58check>` templates with an `Arc<dyn TurnTicketMinter>` so `Processor` exchanges `?kem=` for `StatelessTurnTicket` credentials and rotates them in lockstep whenever `DelegateeKey` is renewed in process.
 - Explicit credentials (`turn://user:pass@other-turn.example.org:3478`) are preserved as-is for compatibility with third-party TURN servers.

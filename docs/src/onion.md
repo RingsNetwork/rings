@@ -83,16 +83,17 @@ list):
 Whereas `Σ_W` opens stateful sessions to external Internet hosts, `Σ_I` executes one-shot,
 fixed-width pure or service operations directly inside the loop:
 
-- **120 typed shapes (`invoke<In, Out, L>`)**:
-  - Input size `In ∈ {0, 32, 64, 256, 1024, 16384}` bytes
-  - Output size `Out ∈ {32, 64, 256, 1024, 16384}` bytes
+- **168 typed shapes (`invoke<In, Out, L>`)**:
+  - Input size `In ∈ {0, 32, 64, 256, 1024, 4096, 16384}` bytes
+  - Output size `Out ∈ {32, 64, 256, 1024, 4096, 16384}` bytes
   - Constant-time release delay `L ∈ {10ms, 100ms, 500ms, 2000ms}` (`arr + L(f)`)
 - **Open backend names (`Ω`)**: each `invoke` hop matches a backend string
   `ω ∈ [a-z0-9._-]⁺` (`|ω| ≤ 32`) plus up to `61` bytes of inline sealed arguments inside the
   64-byte layer payload. Sequential stages require matching boundary widths (`Out_k = In_{k+1}`).
 - **Shipped example (`turn.ticket`)**: `rings-turn-service` registers backend `"turn.ticket"` at
-  shape `invoke<64,1024,500ms>` so clients obtain unlinkable `SessionTicket` TURN credentials
-  without revealing their DID or IP address to the TURN operator.
+  shape `invoke<4096,1024,500ms>` so clients encapsulate a post-quantum `Secp256k1MlKem768` capsule
+  and obtain unlinkable `StatelessTurnTicket` TURN credentials without revealing their DID or IP
+  address to the TURN operator.
 - **Generic invocation**: embedded callers can query `onion_invokes` / custom registries with local
   RPC `lookupRegistry` and execute single-stage `invoke` loops with `onionInvoke` (or
   `provider.onion_invoke(...)` in Browser WASM).

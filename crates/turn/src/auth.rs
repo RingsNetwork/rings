@@ -1,44 +1,39 @@
-//! TURN admission policies and cryptographic authentication handler.
+//! TURN admission policies and symmetric AEAD ticket authentication handler (#1403).
 
 use std::collections::BTreeSet;
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::PoisonError;
 
-use rings_core::delegation::DelegationDigest;
 use rings_core::dht::Did;
-use rings_core::ecc::keccak256;
-use rings_core::ecc::PublicKey;
-use rings_core::ecc::SecretKey;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::utils::SharedClock;
 use rings_core::utils::SystemClock;
 use turn::auth::generate_auth_key;
 use turn::auth::AuthHandler;
 
-use crate::credentials::DecodedTurnClaim;
-use crate::credentials::TurnAuthIdentity;
+use crate::credentials::encode_turn_credential_secret;
+use crate::credentials::IssuedTurnTicket;
+use crate::credentials::StatelessTurnTicket;
+use crate::credentials::TurnClientSigner;
 use crate::credentials::TurnCredentials;
+use crate::credentials::TurnTicketAuthority;
+use crate::credentials::TurnTicketControlRequest;
+use crate::credentials::TurnTicketKeyring;
+use crate::credentials::TurnTicketMinter;
+use crate::credentials::TurnTicketSubject;
 use crate::credentials::VerifiedTurnAuth;
 use crate::error::Result;
 use crate::error::TurnError;
 
-/// Default maximum number of verified TURN authentication entries retained in memory so
-/// subsequent TURN requests (`Refresh`, `CreatePermission`, `ChannelBind`) skip redundant
-/// public-key recovery while still enforcing delegation expiry and delegatee signatures.
-pub const DEFAULT_VERIFIED_DELEGATION_CACHE_CAPACITY: usize = 4096;
-
-/// Admission policy controlling which verified Rings [`Did`] identities (either via a
-/// [`Delegation`](rings_core::delegation::Delegation) or a direct [`Account`](rings_core::delegation::Account) / [`Did`] signature)
-/// may allocate TURN relays.
+/// Admission policy controlling which verified Rings [`Did`] principals may mint authenticated
+/// tickets and allocate TURN relays.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TurnAdmissionPolicy {
-    /// Admit any cryptographically valid, currently live [`Delegation`](rings_core::delegation::Delegation)
-    /// or direct [`Account`](rings_core::delegation::Account) / [`Did`] signature.
+    /// Admit any cryptographically valid Rings delegation or direct account signature.
     #[default]
     AllowAnyDelegation,
-    /// Admit only requests signed or authorized by a [`Did`] in the allowlist.
+    /// Admit only principals whose [`Did`] appears in the allowlist.
     Allowlist(BTreeSet<Did>),
 }
 
@@ -57,74 +52,22 @@ impl TurnAdmissionPolicy {
     }
 }
 
-/// Key identifying a previously verified TURN authentication claim in the cache.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum CacheEntry {
-    /// Verified delegation digest.
-    Delegation(DelegationDigest),
-    /// Keccak-256 digest of a verified direct-account username claim.
-    DirectAccount([u8; 32]),
-}
-
-/// Bounded FIFO cache of previously verified TURN authentication claims.
-#[derive(Debug)]
-struct VerifiedAuthCache {
-    /// Maximum number of cached entries retained before oldest eviction.
-    capacity: usize,
-    /// Insertion order queue used to evict the oldest entry at capacity.
-    order: VecDeque<CacheEntry>,
-    /// Lookup set of currently cached verified entries.
-    set: BTreeSet<CacheEntry>,
-}
-
-impl VerifiedAuthCache {
-    /// Constructs an empty cache bounded to `capacity` entries.
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            order: VecDeque::new(),
-            set: BTreeSet::new(),
-        }
-    }
-
-    /// Returns whether `entry` is currently present in the cache.
-    fn contains(&self, entry: &CacheEntry) -> bool {
-        self.set.contains(entry)
-    }
-
-    /// Inserts `entry`, evicting the oldest entry if the cache is at capacity.
-    fn insert(&mut self, entry: CacheEntry) {
-        if self.capacity == 0 || self.set.contains(&entry) {
-            return;
-        }
-        if self.set.len() >= self.capacity {
-            if let Some(evicted) = self.order.pop_front() {
-                self.set.remove(&evicted);
-            }
-        }
-        self.set.insert(entry);
-        self.order.push_back(entry);
-    }
-}
-
-/// Stateless signature- and ECDH-verifying [`AuthHandler`] backed by Rings
-/// [`DelegateeKey`](rings_core::delegation::DelegateeKey) and direct [`Did`] /
-/// [`Account`](rings_core::delegation::Account) credentials.
+/// Stateless symmetric-AEAD [`AuthHandler`] paired with a control-plane [`TurnTicketAuthority`] (#1403).
 ///
-/// For every incoming TURN request (`Allocate`, `Refresh`, `CreatePermission`, `ChannelBind`),
-/// [`DelegationAuthHandler`] extracts the [`TurnAuthIdentity`] and signature from `username`,
-/// verifies signatures against `server_key.pubkey()`, computes the Diffie-Hellman shared secret
-/// using `server_key` to derive `credential`, checks [`TurnAdmissionPolicy`], and derives the
-/// RFC 5389 long-term key `MD5(username : realm : credential)`.
+/// - **Control plane**: [`Self::issue_ticket`] and [`TurnTicketMinter`] verify client PQ/account
+///   proofs, enforce [`TurnAdmissionPolicy`], decapsulate `Secp256k1MlKem768`, and seal a 90-byte
+///   [`StatelessTurnTicket`].
+/// - **Data/STUN plane**: [`Self::authenticate`] opens [`StatelessTurnTicket`] in $O(1)$ symmetric
+///   `ChaCha20-Poly1305` time with zero public-key operations, zero classical ECDH, and zero
+///   per-client password storage.
+#[derive(Debug)]
 pub struct DelegationAuthHandler {
-    /// Admission policy governing which verified identities may allocate relays.
+    /// Admission policy governing authenticated principal DIDs.
     policy: TurnAdmissionPolicy,
-    /// Server secp256k1 secret key used for ECDH credential derivation and ticket signing.
-    server_key: SecretKey,
-    /// Clock used to validate delegation and session-ticket expiry.
+    /// Control-plane PQ KEM decapsulator and symmetric AEAD ticket keyring.
+    authority: TurnTicketAuthority,
+    /// Shared clock used to validate delegation windows and ticket expiration.
     clock: SharedClock,
-    /// Bounded cache skipping redundant signature recovery for known claims.
-    cache: Mutex<VerifiedAuthCache>,
 }
 
 impl Default for DelegationAuthHandler {
@@ -134,47 +77,116 @@ impl Default for DelegationAuthHandler {
 }
 
 impl DelegationAuthHandler {
-    /// Create a new [`DelegationAuthHandler`] with `policy`, a random server [`SecretKey`], and
-    /// the system clock.
+    /// Create a [`DelegationAuthHandler`] with `policy`, fresh random keys, and the system clock.
     pub fn new(policy: TurnAdmissionPolicy) -> Self {
         Self::with_clock(policy, Arc::new(SystemClock))
     }
 
-    /// Create a new [`DelegationAuthHandler`] with `policy`, a random server [`SecretKey`], and
-    /// an explicit [`SharedClock`].
+    /// Create a [`DelegationAuthHandler`] with `policy`, fresh random keys, and an explicit `clock`.
     pub fn with_clock(policy: TurnAdmissionPolicy, clock: SharedClock) -> Self {
-        Self::with_server_key_and_clock(policy, SecretKey::random(), clock)
+        Self::with_authority_and_clock(policy, TurnTicketAuthority::random(), clock)
     }
 
-    /// Create a new [`DelegationAuthHandler`] with an explicit `server_key` and [`SharedClock`].
-    pub fn with_server_key_and_clock(
+    /// Create a [`DelegationAuthHandler`] from an explicit [`TurnTicketAuthority`] and `clock`.
+    pub fn with_authority_and_clock(
         policy: TurnAdmissionPolicy,
-        server_key: SecretKey,
+        authority: TurnTicketAuthority,
         clock: SharedClock,
     ) -> Self {
         Self {
             policy,
-            server_key,
+            authority,
             clock,
-            cache: Mutex::new(VerifiedAuthCache::new(
-                DEFAULT_VERIFIED_DELEGATION_CACHE_CAPACITY,
-            )),
         }
     }
 
+    /// Create a [`DelegationAuthHandler`] from explicit `server_kem_key`, `keyring`, and `clock`.
+    pub fn with_keys_and_clock(
+        policy: TurnAdmissionPolicy,
+        server_kem_key: Secp256k1MlKem768SecretKey,
+        keyring: TurnTicketKeyring,
+        clock: SharedClock,
+    ) -> Result<Self> {
+        let authority = TurnTicketAuthority::new(server_kem_key, keyring)?;
+        Ok(Self::with_authority_and_clock(policy, authority, clock))
+    }
+
+    /// Configure an upper bound in milliseconds applied to issued `PrincipalLease` tickets.
+    pub fn with_max_lease_ttl_ms(mut self, max_lease_ttl_ms: Option<u64>) -> Self {
+        self.authority = self.authority.with_max_lease_ttl_ms(max_lease_ttl_ms);
+        self
+    }
+
     /// Return the configured [`TurnAdmissionPolicy`].
-    pub fn policy(&self) -> &TurnAdmissionPolicy {
+    pub const fn policy(&self) -> &TurnAdmissionPolicy {
         &self.policy
     }
 
-    /// Borrow the server's secp256k1 [`SecretKey`].
-    pub const fn server_key(&self) -> &SecretKey {
-        &self.server_key
+    /// Borrow the underlying [`TurnTicketAuthority`].
+    pub const fn authority(&self) -> &TurnTicketAuthority {
+        &self.authority
     }
 
-    /// Return the server's compressed secp256k1 [`PublicKey<33>`].
-    pub fn server_pubkey(&self) -> PublicKey<33> {
-        self.server_key.pubkey()
+    /// Borrow the server's `Secp256k1MlKem768PublicKey` (`1,217` bytes).
+    pub fn server_kem_pubkey(&self) -> &Secp256k1MlKem768PublicKey {
+        self.authority.server_kem_pubkey()
+    }
+
+    /// Rotate the active symmetric AEAD ticket key to `(next_key_id, next_key)`.
+    pub fn rotate_ticket_key(&self, next_key_id: u8, next_key: [u8; 32]) -> Result<()> {
+        Ok(self.authority.rotate_ticket_key(next_key_id, next_key)?)
+    }
+
+    /// Validate a control-plane [`TurnTicketControlRequest`] against `self.policy` at `now_ms`,
+    /// decapsulate `kem_capsule`, and seal a [`StatelessTurnTicket`].
+    pub fn issue_ticket_at(
+        &self,
+        request: &TurnTicketControlRequest,
+        max_reservation_ttl_ms: Option<u64>,
+        now_ms: u128,
+    ) -> Result<(IssuedTurnTicket, TurnTicketSubject)> {
+        let mut rejected_did: Option<Did> = None;
+        let res = self.authority.issue_with_policy_at(
+            request,
+            |did| {
+                if self.policy.is_admitted(did) {
+                    true
+                } else {
+                    rejected_did = Some(did);
+                    false
+                }
+            },
+            max_reservation_ttl_ms,
+            now_ms,
+        );
+        match res {
+            Ok(pair) => Ok(pair),
+            Err(_) if rejected_did.is_some() => Err(TurnError::DelegatorNotAdmitted(
+                rejected_did.unwrap_or_default(),
+            )),
+            Err(err) => Err(TurnError::Core(err)),
+        }
+    }
+
+    /// Validate a control-plane [`TurnTicketControlRequest`] against `self.policy` and `self.clock`,
+    /// decapsulate `kem_capsule`, and seal a [`StatelessTurnTicket`].
+    pub fn issue_ticket(
+        &self,
+        request: &TurnTicketControlRequest,
+        max_reservation_ttl_ms: Option<u64>,
+    ) -> Result<(IssuedTurnTicket, TurnTicketSubject)> {
+        self.issue_ticket_at(request, max_reservation_ttl_ms, self.clock.now_ms())
+    }
+
+    /// Mint ready-to-use lease [`TurnCredentials`] for `signer` under `self.policy` and `self.clock`.
+    pub fn issue_lease_credentials(
+        &self,
+        signer: &dyn TurnClientSigner,
+        ttl_ms: Option<u64>,
+    ) -> Result<TurnCredentials> {
+        let (pending, request) = signer.prepare_turn_lease(self.server_kem_pubkey(), ttl_ms)?;
+        let (issued, _) = self.issue_ticket(&request, None)?;
+        Ok(pending.into_turn_credentials(&issued)?)
     }
 
     /// Verify a TURN `username` and `realm` at the handler's current clock instant and compute
@@ -187,9 +199,9 @@ impl DelegationAuthHandler {
         self.authenticate(username, realm, None)
     }
 
-    /// Authenticate a TURN `username` and `realm` against this handler's policy and clock,
-    /// optionally enforcing an established allocation owner `expected_owner` cleanly without
-    /// mutable handler state.
+    /// Symmetrically open and authenticate a [`StatelessTurnTicket`] STUN `username` against
+    /// `self.policy` and `self.clock` in $O(1)$ CPU time, optionally enforcing an established
+    /// allocation owner `expected_owner`.
     pub fn authenticate(
         &self,
         username: &str,
@@ -201,57 +213,51 @@ impl DelegationAuthHandler {
             Some(_) => return Err(TurnError::AllocationOwnerMismatch),
             None => false,
         };
+        let ticket = StatelessTurnTicket::from_stun_username(username)?;
+        let claims = self.authority.open_ticket(&ticket)?;
         let now_ms = self.clock.now_ms();
-        let decoded = TurnCredentials::decode_username(username)?;
-        let verification_ts_ms = match (&decoded.claim, established_allocation) {
-            (DecodedTurnClaim::Delegation(delegation), true) => delegation.created_at_ms(),
-            (DecodedTurnClaim::SessionTicket(signed), true) => {
-                u128::from(signed.ticket.expires_at_ms)
-            }
-            _ => now_ms,
-        };
-        let cache_entry = match &decoded.claim {
-            DecodedTurnClaim::Delegation(delegation) => {
-                CacheEntry::Delegation(delegation.digest()?)
-            }
-            DecodedTurnClaim::DirectDid(_)
-            | DecodedTurnClaim::AccountSession(_)
-            | DecodedTurnClaim::SessionTicket(_) => {
-                CacheEntry::DirectAccount(keccak256(username.as_bytes()))
-            }
-        };
-
-        let is_cached = self
-            .cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&cache_entry);
-
-        let verified = if is_cached {
-            TurnCredentials::verify_decoded_established_at(
-                decoded,
-                &self.server_key,
-                verification_ts_ms,
-            )?
-        } else {
-            let verified =
-                TurnCredentials::verify_decoded_at(decoded, &self.server_key, verification_ts_ms)?;
-            self.cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(cache_entry);
-            verified
-        };
-
-        if !matches!(verified.identity, TurnAuthIdentity::SessionTicket(_)) {
-            let did = verified.did();
+        if !established_allocation && claims.is_expired_at(now_ms) {
+            return Err(TurnError::Core(rings_core::error::Error::DelegationExpired));
+        }
+        if let Some(did) = claims.subject.did() {
             if !self.policy.is_admitted(did) {
                 return Err(TurnError::DelegatorNotAdmitted(did));
             }
         }
+        let credential = encode_turn_credential_secret(&claims.credential_secret)?;
+        let key = generate_auth_key(username, realm, &credential);
+        Ok((
+            VerifiedTurnAuth {
+                session_id: claims.session_id,
+                subject: claims.subject,
+                expires_at_ms: claims.expires_at_ms,
+                credential,
+            },
+            key,
+        ))
+    }
+}
 
-        let key = generate_auth_key(username, realm, &verified.credential);
-        Ok((verified, key))
+impl TurnTicketMinter for DelegationAuthHandler {
+    fn mint_turn_ticket(
+        &self,
+        server_kem_pubkey: &Secp256k1MlKem768PublicKey,
+        request: &TurnTicketControlRequest,
+    ) -> rings_core::error::Result<IssuedTurnTicket> {
+        if server_kem_pubkey != self.server_kem_pubkey() {
+            return Err(rings_core::error::Error::InvalidPublicKey);
+        }
+        if request.intent.requires_reservation() {
+            return Err(rings_core::error::Error::InvalidMessage(
+                "TurnTicketMinter only issues PrincipalLease tickets; use TurnServer::issue_control_ticket for single-use reservations"
+                    .to_string(),
+            ));
+        }
+        let (issued, _) = self.issue_ticket(request, None).map_err(|err| match err {
+            TurnError::Core(core_err) => core_err,
+            other => rings_core::error::Error::InvalidMessage(other.to_string()),
+        })?;
+        Ok(issued)
     }
 }
 
@@ -264,30 +270,21 @@ impl AuthHandler for DelegationAuthHandler {
     ) -> std::result::Result<Vec<u8>, turn::Error> {
         match self.authenticate(username, realm, None) {
             Ok((verified, key)) => {
-                match &verified.identity {
-                    TurnAuthIdentity::Delegation(delegation) => {
+                match verified.subject {
+                    TurnTicketSubject::AnonymousReservation => {
                         tracing::debug!(
-                            delegator = %delegation.delegator_did(),
-                            delegatee = %delegation.delegatee_did(),
                             %src_addr,
                             %realm,
-                            "admitted TURN request via Delegation signature"
+                            "admitted TURN request via unlinkable anonymous StatelessTurnTicket"
                         );
                     }
-                    TurnAuthIdentity::Account(account) => {
+                    TurnTicketSubject::PrincipalReservation(did)
+                    | TurnTicketSubject::PrincipalLease(did) => {
                         tracing::debug!(
-                            did = %account.did(),
+                            %did,
                             %src_addr,
                             %realm,
-                            "admitted TURN request via direct DID/Account signature"
-                        );
-                    }
-                    TurnAuthIdentity::SessionTicket(signed) => {
-                        tracing::debug!(
-                            ephemeral_did = %signed.ticket.ephemeral_did(),
-                            %src_addr,
-                            %realm,
-                            "admitted TURN request via unlinkable SessionTicket"
+                            "admitted TURN request via principal StatelessTurnTicket"
                         );
                     }
                 }
