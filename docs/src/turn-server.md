@@ -86,7 +86,7 @@ Options:
 
 ### Deployment examples
 
-1. **Public relay with bounded UDP port range** (open UDP **and TCP** `3478` plus relay UDP `49152-65535` in your firewall):
+1. **Public standalone relay with bounded UDP port range** (open UDP **and TCP** `3478` plus relay UDP `49152-65535` in your firewall, and mint client lease URLs via `rings-turn mint`):
 
    ```bash
    rings-turn \
@@ -94,7 +94,14 @@ Options:
      --public-ip 203.0.113.10 \
      --relay-bind-ip 0.0.0.0 \
      --min-port 49152 \
-     --max-port 65535
+     --max-port 65535 \
+     --ticket-key 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+   rings-turn mint \
+     --ticket-key 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+     --url turn://203.0.113.10:3478 \
+     --did 0x1111111111111111111111111111111111111111 \
+     --ttl-secs 86400
    ```
 
 2. **Private relay restricted to an allowlist of DIDs**:
@@ -191,10 +198,10 @@ turn_service:
 
 `turn_service.allow_dids` is optional and defaults to omitted (`None`), which admits any valid live
 delegation or account signature (`AllowAnyDelegation`). Explicitly setting `allow_dids: []`
-configures **ticket-only mode** (rejecting non-ticket delegations/account credentials while still
-admitting server-issued `turn.ticket` `SessionTicket` credentials), whereas setting
-`allow_dids: ["0x..."]` restricts non-ticket authentication to the listed delegator DIDs while still
-admitting server-issued session tickets.
+configures **ticket-only mode** (rejecting principal delegations/account credentials while still
+admitting server-issued `turn.ticket` `AnonymousReservation` `StatelessTurnTicket` credentials), whereas setting
+`allow_dids: ["0x..."]` restricts principal tickets to the listed delegator DIDs while still
+admitting server-issued anonymous reservation tickets.
 
 `rings-turn-service run` also accepts `--storage-path`, `--storage-capacity`, `--bootstrap-seed`,
 `--api-token-path`, `--api-allowed-origin`, and `--allow-remote-external-api`.

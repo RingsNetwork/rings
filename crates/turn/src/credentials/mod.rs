@@ -21,6 +21,10 @@ mod url;
 #[cfg(test)]
 mod tests;
 
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
 pub use authority::generate_kem_secret_key;
 pub use authority::pack_turn_ticket_auth;
 pub use authority::IssuedTurnTicket;
@@ -342,6 +346,10 @@ fn ticket_aad_for_key_id(key_id: u8) -> [u8; TURN_STATELESS_TICKET_AAD_PREFIX.le
 }
 
 /// Rotating symmetric `ChaCha20-Poly1305` keyring for sealing and opening [`StatelessTurnTicket`]s.
+///
+/// Cloning a keyring shares its monotonic per-key `seal_counter` across clones so concurrent seals
+/// under the same in-process key never reuse a counter value; calling [`Self::rotate`] installs a
+/// fresh counter for the new `active_key`.
 #[derive(Clone)]
 pub struct TurnTicketKeyring {
     /// Identifier of the active sealing key.
@@ -350,6 +358,8 @@ pub struct TurnTicketKeyring {
     active_key: Zeroizing<[u8; TURN_TICKET_KEY_BYTES]>,
     /// Optional previous `(key_id, key)` retained across rotation so recently minted tickets open cleanly.
     previous_key: Option<(u8, Zeroizing<[u8; TURN_TICKET_KEY_BYTES]>)>,
+    /// Monotonic counter XORed into the trailing 64 bits of each 96-bit AEAD nonce.
+    seal_counter: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for TurnTicketKeyring {
@@ -385,6 +395,7 @@ impl TurnTicketKeyring {
             active_key_id: 0,
             active_key: key,
             previous_key: None,
+            seal_counter: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -394,6 +405,7 @@ impl TurnTicketKeyring {
             active_key_id: key_id,
             active_key: Zeroizing::new(key),
             previous_key: None,
+            seal_counter: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -414,6 +426,7 @@ impl TurnTicketKeyring {
             active_key_id: key_id,
             active_key: key,
             previous_key: None,
+            seal_counter: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -434,10 +447,12 @@ impl TurnTicketKeyring {
         let prev_id = self.active_key_id;
         self.active_key_id = next_key_id;
         self.previous_key = Some((prev_id, prev));
+        self.seal_counter = Arc::new(AtomicU64::new(0));
         Ok(())
     }
 
-    /// Seal `claims` under the active symmetric key using `rng` for the 96-bit AEAD nonce.
+    /// Seal `claims` under the active symmetric key using `rng` mixed with a monotonic 64-bit
+    /// counter for the 96-bit AEAD nonce.
     pub fn seal_with_rng(
         &self,
         claims: &TurnTicketClaims,
@@ -445,6 +460,12 @@ impl TurnTicketKeyring {
     ) -> Result<StatelessTurnTicket> {
         let mut nonce_bytes = [0u8; 12];
         rng.fill_bytes(&mut nonce_bytes);
+        let seq = self.seal_counter.fetch_add(1, Ordering::Relaxed);
+        if let Some(tail) = nonce_bytes.get_mut(4..12) {
+            for (dst, src) in tail.iter_mut().zip(seq.to_be_bytes()) {
+                *dst ^= src;
+            }
+        }
         let cipher = ChaCha20Poly1305::new(Key::from_slice(self.active_key.as_slice()));
         let plaintext = claims.encode_bytes();
         let aad = ticket_aad_for_key_id(self.active_key_id);

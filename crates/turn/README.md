@@ -147,6 +147,12 @@ Options:
       --max-reservation-ttl-secs <MAX_RESERVATION_TTL_SECS>
           Maximum lifetime in seconds of an unclaimed session-ticket reservation
           [env: RINGS_TURN_MAX_RESERVATION_TTL_SECS=] [default: 60]
+      --max-lease-ttl-secs <MAX_LEASE_TTL_SECS>
+          Optional maximum PrincipalLease ticket lifetime in seconds
+          [env: RINGS_TURN_MAX_LEASE_TTL_SECS=]
+      --ticket-key-rotation-secs <TICKET_KEY_ROTATION_SECS>
+          Optional interval in seconds at which the symmetric ticket key rotates automatically
+          [env: RINGS_TURN_TICKET_KEY_ROTATION_SECS=]
       --max-permissions-per-allocation <MAX_PERMISSIONS_PER_ALLOCATION>
           Maximum number of active peer IP permissions per TURN allocation
           [env: RINGS_TURN_MAX_PERMISSIONS_PER_ALLOCATION=] [default: 64]
@@ -158,18 +164,26 @@ Options:
 
 ### Example Commands
 
-1. **Public TURN server on a cloud VM (with 1:1 public IP `203.0.113.10` and firewall port range `49152..=65535`)**:
+1. **Public standalone TURN server on a cloud VM (with persistent `--ticket-key` and firewall port range `49152..=65535`)**:
    ```sh
    rings-turn \
      --listen 0.0.0.0:3478 \
      --public-ip 203.0.113.10 \
      --relay-bind-ip 0.0.0.0 \
      --min-port 49152 \
-     --max-port 65535
+     --max-port 65535 \
+     --ticket-key 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
    ```
-   On startup, `rings-turn` prints its `Secp256k1MlKem768PublicKey` fingerprint and ready-to-use `turn://...?kem=<base58check>` URL.
+   Mint a ready-to-use `turn://tkt-...:<pass>@203.0.113.10:3478` lease credential directly with `rings-turn mint`:
+   ```sh
+   rings-turn mint \
+     --ticket-key 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+     --url turn://203.0.113.10:3478 \
+     --did 0x1111111111111111111111111111111111111111 \
+     --ttl-secs 86400
+   ```
 
-2. **Private TURN server with persistent ticket key restricted to specific DIDs**:
+2. **Private TURN server restricted to specific DIDs**:
    ```sh
    rings-turn \
      --listen 0.0.0.0:3478 \
@@ -181,6 +195,6 @@ Options:
 ## Configuring Rings Nodes to Use `rings-turn`
 
 - **Anonymous overlay ticket mode (`rings-turn-service`)**: acquire `turn://tkt-…:<pass>@host:port` over `turn.ticket` (`rings-turn-service ticket` or `request_turn_ticket`) and pass the resulting pre-issued credential URL to `ice_servers`.
-- **Pre-issued operator lease (`TurnCredentialMode::PreIssued`, default)**: mint `turn://tkt-…:<pass>@host:port` with `rings-turn-service sign` (or `TurnTicketKeyring::mint_credentials`) and configure `ice_servers` directly; unexchanged `?kem=` templates fail closed until exchanged for a ticket.
+- **Pre-issued operator lease (`TurnCredentialMode::PreIssued`, default)**: mint `turn://tkt-…:<pass>@host:port` with `rings-turn mint`, `rings-turn-service sign`, or `TurnTicketKeyring::mint_credentials` and configure `ice_servers` directly; unexchanged `?kem=` templates fail closed until exchanged for a ticket.
 - **Programmatic `TurnTicketMinter` (`TurnCredentialMode::Delegatee` / `TurnCredentialMode::Account`)**: pass `turn://...?kem=<base58check>` templates with an `Arc<dyn TurnTicketMinter>` so `Processor` exchanges `?kem=` for `StatelessTurnTicket` credentials and rotates them in lockstep whenever `DelegateeKey` is renewed in process.
 - Explicit credentials (`turn://user:pass@other-turn.example.org:3478`) are preserved as-is for compatibility with third-party TURN servers.

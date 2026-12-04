@@ -296,3 +296,82 @@ fn turn_kem_url_formatting_and_minter_ice_servers_round_trip() {
         .issue_ice_servers(&delegatee_key, "turn://198.51.100.10:3478?pubkey=legacy")
         .is_err());
 }
+
+struct ZeroRng;
+
+impl rand::RngCore for ZeroRng {
+    fn next_u32(&mut self) -> u32 {
+        0
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        0
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        dest.fill(0);
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand::Error> {
+        dest.fill(0);
+        Ok(())
+    }
+}
+
+#[test]
+fn keyring_monotonic_nonce_counter_max_lease_cap_and_minter_reservation_guard_hold() {
+    let keyring = TurnTicketKeyring::from_active_key(3, [0x77; 32]);
+    let cloned = keyring.clone();
+    let claims = TurnTicketClaims {
+        session_id: [0x22; 16],
+        subject: TurnTicketSubject::AnonymousReservation,
+        credential_secret: Zeroizing::new([0x33; 16]),
+        expires_at_ms: 1_900_000_000_000,
+    };
+
+    // Even under a degenerate all-zero RNG across cloned handles, consecutive seals produce
+    // strictly distinct AEAD nonces via the shared monotonic 64-bit counter.
+    let t0 = keyring.seal_with_rng(&claims, &mut ZeroRng).unwrap();
+    let t1 = cloned.seal_with_rng(&claims, &mut ZeroRng).unwrap();
+    let t2 = keyring.seal_with_rng(&claims, &mut ZeroRng).unwrap();
+    assert_ne!(t0.as_bytes()[1..13], t1.as_bytes()[1..13]);
+    assert_ne!(t1.as_bytes()[1..13], t2.as_bytes()[1..13]);
+    assert_eq!(keyring.open(&t0).unwrap(), claims);
+    assert_eq!(keyring.open(&t1).unwrap(), claims);
+    assert_eq!(keyring.open(&t2).unwrap(), claims);
+
+    // Server `max_lease_ttl_ms` bounds root `Account` leases (`ttl_ms: None`), and zero server
+    // reservation cap rejects both anonymous and authenticated reservations symmetrically.
+    let ts_ms: u128 = 1_750_000_000_000;
+    let authority = TurnTicketAuthority::random().with_max_lease_ttl_ms(Some(86_400_000));
+    let account = SecretKey::random();
+    let capped_creds = authority
+        .issue_lease_credentials_at(&account, None, ts_ms)
+        .unwrap();
+    let capped_opened = authority
+        .open_ticket(&StatelessTurnTicket::from_stun_username(&capped_creds.username).unwrap())
+        .unwrap();
+    assert_eq!(u128::from(capped_opened.expires_at_ms), ts_ms + 86_400_000);
+
+    let delegatee = DelegateeKey::new_with_seckey_at(&account, 60_000, ts_ms).unwrap();
+    let (_p_anon, anon_req) =
+        PendingTurnKemClient::prepare_anonymous_reservation(authority.server_kem_pubkey(), 10_000)
+            .unwrap();
+    let (_p_auth, auth_res_req) = delegatee
+        .prepare_turn_reservation(authority.server_kem_pubkey(), 10_000)
+        .unwrap();
+    assert!(authority
+        .issue_with_policy_at(&anon_req, |_| true, Some(0), ts_ms)
+        .is_err());
+    assert!(authority
+        .issue_with_policy_at(&auth_res_req, |_| true, Some(0), ts_ms)
+        .is_err());
+
+    // `TurnTicketMinter::mint_turn_ticket` refuses single-use reservation intents fail-closed.
+    assert!(authority
+        .mint_turn_ticket(authority.server_kem_pubkey(), &anon_req)
+        .is_err());
+    assert!(authority
+        .mint_turn_ticket(authority.server_kem_pubkey(), &auth_res_req)
+        .is_err());
+}

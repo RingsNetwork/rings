@@ -192,9 +192,9 @@ topic (such as `online_nodes`, `onion_exits`, `onion_invokes`, or external servi
 a guard-closed Sphinx circuit, printing the base64 output frame on `stdout` (with the selected
 stage DID and process epoch on `stderr`) or the full response object under `--json`.
 
-For higher-level TURN discovery, anonymous `turn.ticket` acquisition, and offline `?pubkey=`
-credential signing, use the companion [`rings-turn-service` CLI](turn-server.md#client-discovery--ticket-acquisition)
-(`rings-turn-service lookup`, `rings-turn-service ticket`, `rings-turn-service sign`).
+For higher-level TURN discovery, anonymous `turn.ticket` acquisition, and operator `StatelessTurnTicket`
+lease minting, use the companion [`rings-turn-service` CLI](turn-server.md#client-discovery--ticket-acquisition)
+(`rings-turn-service lookup`, `rings-turn-service ticket`, `rings-turn-service sign`) or `rings-turn mint`.
 
 ## Inspect
 

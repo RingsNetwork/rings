@@ -3558,4 +3558,109 @@ mod tests {
         server.close().await?;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn turn_server_issues_single_use_principal_reservation_and_enforces_pre_decap_capacity(
+    ) -> Result<()> {
+        let ts_ms = 1_700_000_000_000_u128;
+        let clock = Arc::new(ManualClock::new(ts_ms));
+        let allowed_account = SecretKey::random();
+        let allowed_did = Did::from(allowed_account.address());
+        let allowed_delegatee =
+            DelegateeKey::new_with_seckey_at(&allowed_account, 60_000, ts_ms).unwrap();
+        let unlisted_account = SecretKey::random();
+        let unlisted_delegatee =
+            DelegateeKey::new_with_seckey_at(&unlisted_account, 60_000, ts_ms).unwrap();
+
+        let mut config = TurnServerConfig::loopback_ephemeral();
+        config.clock = clock.clone();
+        config.max_reservations = 1;
+        config.max_lease_ttl = Some(Duration::from_secs(120));
+        config.admission = TurnAdmissionPolicy::allowlist([allowed_did]);
+
+        let server = TurnServer::start(config).await?;
+        let server_addr = server.local_addr();
+
+        // 1. Unlisted principal reservation is rejected by allowlist without consuming capacity.
+        let (_bad_pending, bad_req) = unlisted_delegatee
+            .prepare_turn_reservation(server.server_kem_pubkey(), 30_000)
+            .unwrap();
+        assert!(matches!(
+            server.issue_control_ticket(&bad_req).await,
+            Err(TurnError::DelegatorNotAdmitted(_))
+        ));
+        assert_eq!(server.active_reservation_count().await, 0);
+
+        // 2. Allowed `AuthenticatedReservation` reserves the 1 slot, and a second reservation fails
+        //    at pre-decapsulation capacity check (`max_reservations = 1`).
+        let (pending_res, ok_req) = allowed_delegatee
+            .prepare_turn_reservation(server.server_kem_pubkey(), 30_000)
+            .unwrap();
+        let reserved = server.issue_control_ticket(&ok_req).await?;
+        assert_eq!(server.active_reservation_count().await, 1);
+
+        let (_overflow_p, overflow_req) = allowed_delegatee
+            .prepare_turn_reservation(server.server_kem_pubkey(), 30_000)
+            .unwrap();
+        assert!(matches!(
+            server.issue_control_ticket(&overflow_req).await,
+            Err(TurnError::ReservationCapacityReached {
+                max_reservations: 1
+            })
+        ));
+
+        // 3. First `Allocate` consumes the single-use `PrincipalReservation(allowed_did)` cleanly,
+        //    whereas replaying the same single-use ticket on a second socket fails `Allocate`.
+        let res_creds = pending_res.into_turn_credentials(&reserved.grant)?;
+        let client_1 = Client::new(ClientConfig {
+            stun_serv_addr: server_addr.to_string(),
+            turn_serv_addr: server_addr.to_string(),
+            username: res_creds.username.clone(),
+            password: res_creds.credential.clone(),
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 100,
+            conn: Arc::new(UdpSocket::bind("127.0.0.1:0").await?),
+            vnet: None,
+        })
+        .await?;
+        client_1.listen().await?;
+        let _relay_1 = client_1.allocate().await?;
+        assert_eq!(server.active_reservation_count().await, 0);
+
+        let client_2 = Client::new(ClientConfig {
+            stun_serv_addr: server_addr.to_string(),
+            turn_serv_addr: server_addr.to_string(),
+            username: res_creds.username,
+            password: res_creds.credential,
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 100,
+            conn: Arc::new(UdpSocket::bind("127.0.0.1:0").await?),
+            vnet: None,
+        })
+        .await?;
+        client_2.listen().await?;
+        assert!(
+            client_2.allocate().await.is_err(),
+            "single-use PrincipalReservation must reject second Allocate"
+        );
+        client_2.close().await?;
+        client_1.close().await?;
+
+        // 4. `TurnServer` implements `TurnTicketMinter` with `max_lease_ttl` enforced on Account leases,
+        //    while refusing reservation intents on `mint_turn_ticket`.
+        assert!(
+            TurnTicketMinter::mint_turn_ticket(&server, server.server_kem_pubkey(), &ok_req)
+                .is_err()
+        );
+        let account_lease = server.issue_lease_credentials(&allowed_account)?;
+        let opened_lease = server.auth_handler().authority().open_ticket(
+            &StatelessTurnTicket::from_stun_username(&account_lease.username)?,
+        )?;
+        assert_eq!(u128::from(opened_lease.expires_at_ms), ts_ms + 120_000);
+
+        server.close().await?;
+        Ok(())
+    }
 }

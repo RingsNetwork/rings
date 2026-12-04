@@ -1,6 +1,6 @@
 # rings-turn-service
 
-External overlay glue connecting `rings-turn` (`RFC 5766` TURN server and unlinkable `SessionTicket` credentials) to `rings-node`'s generic foreground daemon, DHT lease registry, Sphinx `invoke` pipeline, and generic `onion::udp` exit sessions without introducing WebRTC, STUN, ICE, or TURN primitives into `rings-core` or `rings-node`.
+External overlay glue connecting `rings-turn` (`RFC 5766` TURN server and stateless AEAD `StatelessTurnTicket` credentials) to `rings-node`'s generic foreground daemon, DHT lease registry, Sphinx `invoke` pipeline, and generic `onion::udp` exit sessions without introducing WebRTC, STUN, ICE, or TURN primitives into `rings-core` or `rings-node`.
 
 ## Privacy Modes & Threat Model
 

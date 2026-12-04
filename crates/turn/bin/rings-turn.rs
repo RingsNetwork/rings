@@ -7,16 +7,21 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use clap::Args;
 use clap::Parser;
+use clap::Subcommand;
 use rings_core::dht::Did;
 use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
+use rings_core::utils::get_epoch_ms;
 use rings_core::utils::SystemClock;
+use rings_turn::has_legacy_turn_pubkey_query_param;
 use rings_turn::RelayAddressConfig;
 use rings_turn::RelayPeerPolicy;
 use rings_turn::TurnAdmissionPolicy;
 use rings_turn::TurnServer;
 use rings_turn::TurnServerConfig;
 use rings_turn::TurnTicketKeyring;
+use rings_turn::TurnTicketSubject;
 use rings_turn::DEFAULT_MAX_ALLOCATIONS;
 use rings_turn::DEFAULT_MAX_NONCES;
 use rings_turn::DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION;
@@ -27,13 +32,55 @@ use rings_turn::DEFAULT_TURN_REALM;
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
+/// Standalone RFC 5766 TURN server and operator ticket utility.
 #[derive(Debug, Parser)]
 #[command(
     name = "rings-turn",
     version,
-    about = "Post-quantum KEM and stateless AEAD ticket-authenticated RFC 5766 TURN server for Rings Network"
+    about = "Post-quantum KEM and stateless AEAD ticket-authenticated RFC 5766 TURN server for Rings Network",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
+    /// Optional utility subcommand (defaults to starting the TURN server when omitted).
+    #[command(subcommand)]
+    command: Option<TurnCommand>,
+
+    /// Server configuration flags used when starting `rings-turn` directly.
+    #[command(flatten)]
+    server: ServerArgs,
+}
+
+/// Subcommands supported by `rings-turn`.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+enum TurnCommand {
+    /// Mint a `turn://tkt-...:<credential>@host:port` stateless AEAD lease URL from `--ticket-key`.
+    Mint(MintArgs),
+}
+
+/// CLI flags for `rings-turn mint`.
+#[derive(Args, Debug)]
+struct MintArgs {
+    /// Semicolon-delimited TURN/STUN endpoint specification (e.g. `turn://203.0.113.10:3478`).
+    #[arg(long)]
+    url: String,
+
+    /// Hex-encoded 32-byte `ChaCha20-Poly1305` symmetric ticket key (`key_id = 0`).
+    #[arg(long, env = "RINGS_TURN_TICKET_KEY")]
+    ticket_key: String,
+
+    /// Principal DID encoded inside `PrincipalLease(did)`.
+    #[arg(long)]
+    did: Did,
+
+    /// Lease lifetime in seconds (`> 0`).
+    #[arg(long, default_value_t = 3_600)]
+    ttl_secs: u64,
+}
+
+/// CLI flags for running the standalone `rings-turn` server.
+#[derive(Args, Debug)]
+struct ServerArgs {
     /// UDP/TCP socket address to listen on for STUN/TURN requests.
     #[arg(long, env = "RINGS_TURN_LISTEN", default_value = "0.0.0.0:3478")]
     listen: SocketAddr,
@@ -43,12 +90,10 @@ struct Cli {
     realm: String,
 
     /// Optional hex-encoded 96-byte `Secp256k1MlKem768SecretKey` seed (`k256_scalar || mlkem768_seed`).
-    /// When omitted, a fresh hybrid KEM keypair is generated on startup.
     #[arg(long, env = "RINGS_TURN_SERVER_KEM_KEY")]
     server_kem_key: Option<String>,
 
     /// Optional hex-encoded 32-byte `ChaCha20-Poly1305` symmetric ticket key (`key_id = 0`).
-    /// When omitted, a fresh random symmetric ticket key is generated on startup.
     #[arg(long, env = "RINGS_TURN_TICKET_KEY")]
     ticket_key: Option<String>,
 
@@ -109,6 +154,14 @@ struct Cli {
     )]
     max_reservation_ttl_secs: u64,
 
+    /// Optional maximum `PrincipalLease` ticket lifetime in seconds.
+    #[arg(long, env = "RINGS_TURN_MAX_LEASE_TTL_SECS")]
+    max_lease_ttl_secs: Option<u64>,
+
+    /// Optional interval in seconds at which the symmetric ticket key rotates automatically.
+    #[arg(long, env = "RINGS_TURN_TICKET_KEY_ROTATION_SECS")]
+    ticket_key_rotation_secs: Option<u64>,
+
     /// Maximum number of active peer IP permissions per TURN allocation.
     #[arg(
         long,
@@ -134,106 +187,188 @@ struct Cli {
     allow_dids: Vec<Did>,
 }
 
-impl Cli {
-    fn into_config(self) -> Result<TurnServerConfig, String> {
-        let server_kem_key = match self.server_kem_key {
-            Some(ref raw) => {
-                let trimmed = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
-                let seed_bytes = Zeroizing::new(
-                    hex::decode(trimmed)
-                        .map_err(|e| format!("invalid --server-kem-key hex seed: {e}"))?,
-                );
-                Secp256k1MlKem768SecretKey::from_seed_slice(&seed_bytes)
-                    .map_err(|e| format!("invalid --server-kem-key 96-byte seed: {e}"))?
-            }
-            None => Secp256k1MlKem768SecretKey::random()
-                .map_err(|e| format!("failed to generate random server KEM key: {e}"))?,
-        };
-
+impl ServerArgs {
+    /// Validate CLI flags and convert into a [`TurnServerConfig`].
+    fn into_config(self) -> Result<(TurnServerConfig, bool), String> {
+        let server_kem_key = parse_optional_kem_key(self.server_kem_key.as_deref())?;
+        let has_static_ticket_key = self.ticket_key.is_some();
         let ticket_keyring = match self.ticket_key {
             Some(ref raw) => TurnTicketKeyring::from_hex_key(0, raw)
                 .map_err(|e| format!("invalid --ticket-key 32-byte hex key: {e}"))?,
             None => TurnTicketKeyring::random(),
         };
-
-        let bind_ip = self.relay_bind_ip.unwrap_or_else(|| self.listen.ip());
-        let relay_ip = self.public_ip.unwrap_or(match bind_ip {
-            ip if !ip.is_unspecified() => ip,
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        });
-        if let Some(advertised_ip) = self.advertised_ip {
-            if advertised_ip.is_ipv4() != self.listen.ip().is_ipv4() {
-                return Err(format!(
-                    "--advertised-ip ({advertised_ip}) must match the address family of --listen ({})",
-                    self.listen.ip()
-                ));
-            }
+        if self.max_lease_ttl_secs == Some(0) {
+            return Err("--max-lease-ttl-secs must be greater than 0 when specified".to_string());
         }
-        let advertised_ip = self.advertised_ip.or_else(|| {
-            self.public_ip
-                .filter(|ip| ip.is_ipv4() == self.listen.ip().is_ipv4())
-        });
-
-        let relay = match (self.min_port, self.max_port) {
-            (None, None) => RelayAddressConfig::Static { relay_ip, bind_ip },
-            (Some(min_port), Some(max_port)) => RelayAddressConfig::Range {
-                relay_ip,
-                bind_ip,
-                min_port,
-                max_port,
-                max_retries: DEFAULT_PORT_RANGE_MAX_RETRIES,
-            },
-            (Some(_), None) | (None, Some(_)) => {
-                return Err(
-                    "--min-port and --max-port must be specified together when constraining relay ports"
-                        .to_string(),
-                );
-            }
-        };
-        relay.validate().map_err(|e| e.to_string())?;
-
+        let (relay, advertised_ip) = resolve_relay_and_advertised(
+            self.listen,
+            self.relay_bind_ip,
+            self.public_ip,
+            self.advertised_ip,
+            self.min_port,
+            self.max_port,
+        )?;
         let peer_policy = if self.allow_private_peers {
             RelayPeerPolicy::AllowLocalAndPrivate
         } else {
             RelayPeerPolicy::PublicOnly
         };
-
         let admission = if self.allow_dids.is_empty() {
             TurnAdmissionPolicy::AllowAnyDelegation
         } else {
             TurnAdmissionPolicy::allowlist(self.allow_dids)
         };
 
-        Ok(TurnServerConfig {
-            listen_addr: self.listen,
-            advertised_ip,
-            realm: self.realm,
-            server_kem_key,
-            ticket_keyring,
-            relay,
-            peer_policy,
-            max_nonces: self.max_nonces.max(1),
-            max_allocations: self.max_allocations.max(1),
-            max_reservations: self.max_reservations,
-            max_reservation_ttl: Duration::from_secs(self.max_reservation_ttl_secs),
-            max_permissions_per_allocation: self.max_permissions_per_allocation.max(1),
-            channel_bind_timeout: Duration::from_secs(self.channel_bind_timeout_secs),
-            admission,
-            clock: Arc::new(SystemClock),
-            custom_relay_factory: None,
-        })
+        Ok((
+            TurnServerConfig {
+                listen_addr: self.listen,
+                advertised_ip,
+                realm: self.realm,
+                server_kem_key,
+                ticket_keyring,
+                relay,
+                peer_policy,
+                max_nonces: self.max_nonces.max(1),
+                max_allocations: self.max_allocations.max(1),
+                max_reservations: self.max_reservations,
+                max_reservation_ttl: Duration::from_secs(self.max_reservation_ttl_secs),
+                max_lease_ttl: self.max_lease_ttl_secs.map(Duration::from_secs),
+                ticket_key_rotation: self
+                    .ticket_key_rotation_secs
+                    .filter(|&s| s > 0)
+                    .map(Duration::from_secs),
+                max_permissions_per_allocation: self.max_permissions_per_allocation.max(1),
+                channel_bind_timeout: Duration::from_secs(self.channel_bind_timeout_secs),
+                admission,
+                clock: Arc::new(SystemClock),
+                custom_relay_factory: None,
+            },
+            has_static_ticket_key,
+        ))
     }
+}
+
+/// Parse an optional hex-encoded 96-byte `Secp256k1MlKem768SecretKey` seed.
+fn parse_optional_kem_key(raw_opt: Option<&str>) -> Result<Secp256k1MlKem768SecretKey, String> {
+    match raw_opt {
+        Some(raw) => {
+            let trimmed = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+            let seed_bytes = Zeroizing::new(
+                hex::decode(trimmed)
+                    .map_err(|e| format!("invalid --server-kem-key hex seed: {e}"))?,
+            );
+            Secp256k1MlKem768SecretKey::from_seed_slice(&seed_bytes)
+                .map_err(|e| format!("invalid --server-kem-key 96-byte seed: {e}"))
+        }
+        None => Secp256k1MlKem768SecretKey::random()
+            .map_err(|e| format!("failed to generate server KEM key: {e}")),
+    }
+}
+
+/// Validate relay bind/public/advertised address families and port bounds.
+fn resolve_relay_and_advertised(
+    listen: SocketAddr,
+    relay_bind_ip: Option<IpAddr>,
+    public_ip: Option<IpAddr>,
+    advertised_ip_opt: Option<IpAddr>,
+    min_port: Option<u16>,
+    max_port: Option<u16>,
+) -> Result<(RelayAddressConfig, Option<IpAddr>), String> {
+    let bind_ip = relay_bind_ip.unwrap_or_else(|| listen.ip());
+    let relay_ip = public_ip.unwrap_or(match bind_ip {
+        ip if !ip.is_unspecified() => ip,
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    });
+    if let Some(advertised_ip) = advertised_ip_opt {
+        if advertised_ip.is_ipv4() != listen.ip().is_ipv4() {
+            return Err(format!(
+                "--advertised-ip ({advertised_ip}) must match the address family of --listen ({})",
+                listen.ip()
+            ));
+        }
+    }
+    let advertised_ip =
+        advertised_ip_opt.or_else(|| public_ip.filter(|ip| ip.is_ipv4() == listen.ip().is_ipv4()));
+
+    let relay = match (min_port, max_port) {
+        (None, None) => RelayAddressConfig::Static { relay_ip, bind_ip },
+        (Some(min_port), Some(max_port)) => RelayAddressConfig::Range {
+            relay_ip,
+            bind_ip,
+            min_port,
+            max_port,
+            max_retries: DEFAULT_PORT_RANGE_MAX_RETRIES,
+        },
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(
+                "--min-port and --max-port must be specified together when constraining relay ports"
+                    .to_string(),
+            );
+        }
+    };
+    relay.validate().map_err(|e| e.to_string())?;
+    Ok((relay, advertised_ip))
+}
+
+/// Execute `rings-turn mint`, returning the signed `;`-delimited ICE server specification.
+fn execute_mint(args: &MintArgs) -> Result<String, String> {
+    if args.ttl_secs == 0 {
+        return Err("--ttl-secs must be greater than 0".to_string());
+    }
+    let spec = args.url.trim();
+    if spec.is_empty() {
+        return Err("--url must not be empty".to_string());
+    }
+    for entry in spec.split(';') {
+        let entry = entry.trim();
+        if has_legacy_turn_pubkey_query_param(entry) {
+            return Err(format!(
+                "legacy classical ?pubkey= query parameter is unsupported in '{entry}'"
+            ));
+        }
+    }
+    let keyring = TurnTicketKeyring::from_hex_key(0, &args.ticket_key)
+        .map_err(|e| format!("invalid --ticket-key 32-byte hex key: {e}"))?;
+    let now_ms = get_epoch_ms();
+    let expires_ms = now_ms.saturating_add(u128::from(args.ttl_secs).saturating_mul(1_000));
+    let expires_u64 = u64::try_from(expires_ms).unwrap_or(u64::MAX);
+    let (_ticket, creds) = keyring
+        .mint_credentials(TurnTicketSubject::PrincipalLease(args.did), expires_u64)
+        .map_err(|e| format!("failed to mint TURN lease credentials: {e}"))?;
+    Ok(creds.apply_to_ice_servers(spec))
 }
 
 #[tokio::main]
 async fn main() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-
     let cli = Cli::parse();
-    let config = match cli.into_config() {
-        Ok(config) => config,
+    let default_level = if cli.command.is_some() {
+        "error"
+    } else {
+        "info"
+    };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .init();
+
+    if let Some(TurnCommand::Mint(mint_args)) = cli.command {
+        match execute_mint(&mint_args) {
+            Ok(signed) => {
+                println!("{signed}");
+                return;
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to mint standalone TURN credentials");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let (config, has_static_ticket_key) = match cli.server.into_config() {
+        Ok(pair) => pair,
         Err(error) => {
             tracing::error!(%error, "invalid rings-turn configuration");
             std::process::exit(2);
@@ -248,17 +383,18 @@ async fn main() {
         }
     };
 
-    let ice_url = server
-        .ice_server_base_url()
-        .unwrap_or_else(|_| format!("turn://{}", server.advertised_addr()));
-    let server_kem_pubkey =
-        rings_turn::encode_turn_kem_pubkey(server.server_kem_pubkey()).unwrap_or_default();
+    let turn_endpoint = format!("turn://{}", server.advertised_addr());
+    if !has_static_ticket_key {
+        tracing::warn!(
+            "started standalone rings-turn without --ticket-key; pass --ticket-key <64-hex> and use `rings-turn mint` (or run `rings-turn-service` for overlay `turn.ticket` discovery)"
+        );
+    }
     tracing::info!(
         listen_addr = %server.local_addr(),
         advertised_addr = %server.advertised_addr(),
         realm = %server.realm(),
-        %server_kem_pubkey,
-        %ice_url,
+        %turn_endpoint,
+        has_static_ticket_key,
         "rings-turn server started; waiting for Ctrl-C"
     );
 
@@ -276,6 +412,9 @@ async fn main() {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use rings_core::ecc::SecretKey;
+    use rings_turn::StatelessTurnTicket;
+
     use super::*;
 
     #[test]
@@ -290,10 +429,15 @@ mod tests {
             &kem_hex,
             "--ticket-key",
             &tkt_hex,
+            "--max-lease-ttl-secs",
+            "86400",
         ]);
-        let v6_config = v6_cli
+        let (v6_config, has_static_key) = v6_cli
+            .server
             .into_config()
             .expect("IPv6 wildcard listener config should be valid");
+        assert!(has_static_key);
+        assert_eq!(v6_config.max_lease_ttl, Some(Duration::from_secs(86_400)));
         assert_eq!(v6_config.relay, RelayAddressConfig::Static {
             relay_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
             bind_ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -306,6 +450,34 @@ mod tests {
             "--public-ip",
             "127.0.0.1",
         ]);
-        assert!(mismatched_cli.into_config().is_err());
+        assert!(mismatched_cli.server.into_config().is_err());
+
+        let did = Did::from(SecretKey::random().address());
+        let mint_cli = Cli::parse_from([
+            "rings-turn",
+            "mint",
+            "--ticket-key",
+            &tkt_hex,
+            "--url",
+            "turn://203.0.113.10:3478?transport=tcp",
+            "--did",
+            &did.to_string(),
+            "--ttl-secs",
+            "600",
+        ]);
+        let TurnCommand::Mint(mint_args) = mint_cli.command.expect("expected mint subcommand");
+        let minted = execute_mint(&mint_args).expect("mint credentials");
+        assert!(minted.starts_with("turn://tkt-"));
+        assert!(minted.ends_with("@203.0.113.10:3478?transport=tcp"));
+        let user_part = minted
+            .strip_prefix("turn://")
+            .and_then(|s| s.split_once(':'))
+            .map(|(u, _)| u)
+            .expect("extract username");
+        let keyring = TurnTicketKeyring::from_hex_key(0, &tkt_hex).expect("keyring");
+        let opened = keyring
+            .open(&StatelessTurnTicket::from_stun_username(user_part).expect("parse ticket"))
+            .expect("open minted ticket");
+        assert_eq!(opened.subject, TurnTicketSubject::PrincipalLease(did));
     }
 }

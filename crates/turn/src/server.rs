@@ -3677,6 +3677,30 @@ pub struct TurnServer {
     done_rx: watch::Receiver<bool>,
 }
 
+impl std::fmt::Debug for TurnServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnServer")
+            .field("local_addr", &self.local_addr)
+            .field("advertised_addr", &self.advertised_addr)
+            .field("realm", &self.realm)
+            .field("auth_handler", &self.auth_handler)
+            .field("max_reservations", &self.max_reservations)
+            .field("max_reservation_ttl", &self.max_reservation_ttl)
+            .finish()
+    }
+}
+
+impl TurnTicketMinter for TurnServer {
+    fn mint_turn_ticket(
+        &self,
+        server_kem_pubkey: &Secp256k1MlKem768PublicKey,
+        request: &TurnTicketControlRequest,
+    ) -> rings_core::error::Result<IssuedTurnTicket> {
+        self.auth_handler
+            .mint_turn_ticket(server_kem_pubkey, request)
+    }
+}
+
 impl TurnServer {
     /// Bind the UDP listener socket and start the TURN server with [`DelegationAuthHandler`].
     pub async fn start(config: TurnServerConfig) -> Result<Self> {
@@ -3743,12 +3767,22 @@ impl TurnServer {
         let advertised_addr = SocketAddr::new(advertised_ip, local_addr.port());
 
         let clock = Arc::clone(&config.clock);
-        let auth_handler = Arc::new(DelegationAuthHandler::with_keys_and_clock(
-            config.admission,
-            config.server_kem_key,
-            config.ticket_keyring,
-            config.clock,
-        )?);
+        let max_lease_ttl_ms = match config.max_lease_ttl {
+            Some(ttl) if ttl.is_zero() => {
+                return Err(crate::error::TurnError::InvalidReservationTtl)
+            }
+            Some(ttl) => Some(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)),
+            None => None,
+        };
+        let auth_handler = Arc::new(
+            DelegationAuthHandler::with_keys_and_clock(
+                config.admission,
+                config.server_kem_key,
+                config.ticket_keyring,
+                config.clock,
+            )?
+            .with_max_lease_ttl_ms(max_lease_ttl_ms),
+        );
         let relay_factory: Arc<dyn TurnDatagramRelayFactory> = match config.custom_relay_factory {
             Some(factory) => factory,
             None => Arc::new(PolicyRelayAddressGenerator::new(
@@ -3773,6 +3807,26 @@ impl TurnServer {
         } else {
             config.channel_bind_timeout
         };
+        if let Some(rotation_interval) = config.ticket_key_rotation.filter(|d| !d.is_zero()) {
+            let rot_auth = Arc::clone(&auth_handler);
+            let mut rot_shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    if *rot_shutdown_rx.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = rot_shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(rotation_interval) => {
+                            let next_id = rot_auth.authority().active_ticket_key_id().wrapping_add(1);
+                            let mut next_key = zeroize::Zeroizing::new([0u8; 32]);
+                            rings_core::utils::SystemEntropy.fill(next_key.as_mut_slice());
+                            let _ = rot_auth.rotate_ticket_key(next_id, *next_key);
+                        }
+                    }
+                }
+            });
+        }
 
         tokio::spawn(Self::read_loop(
             listeners,
@@ -4277,6 +4331,12 @@ impl TurnServer {
         &self.auth_handler
     }
 
+    /// Rotate the server's active symmetric AEAD ticket key to `(next_key_id, next_key)`,
+    /// retaining the prior active key so in-flight tickets continue to verify until expiry.
+    pub fn rotate_ticket_key(&self, next_key_id: u8, next_key: [u8; 32]) -> Result<()> {
+        self.auth_handler.rotate_ticket_key(next_key_id, next_key)
+    }
+
     /// Return the unsigned `turn://<advertised_addr>?kem=<base58check(server_kem_pubkey)>` URL for
     /// this server, suitable for passing to [`TurnTicketMinter::issue_ice_servers`].
     pub fn ice_server_base_url(&self) -> Result<String> {
@@ -4388,6 +4448,69 @@ impl TurnServer {
         count
     }
 
+    /// Validate and fulfill any control-plane [`TurnTicketControlRequest`] (`AnonymousReservation`,
+    /// `AuthenticatedReservation`, or `AuthenticatedLease`) against this server's admission policy,
+    /// reservation capacity, and clock (#1403).
+    ///
+    /// For single-use reservation intents, checks `max_reservations` and shutdown status **before**
+    /// performing post-quantum KEM decapsulation or signature verification, uses a single clock
+    /// sample across ticket sealing and reservation insertion, and atomically records `session_id`
+    /// in `TurnAllocationCore`.
+    pub async fn issue_control_ticket(
+        &self,
+        request: &TurnTicketControlRequest,
+    ) -> Result<TurnSessionReservation> {
+        let now_ms = self.clock.now_ms();
+        let max_res_ttl_ms = if request.intent.requires_reservation() {
+            let ms = u64::try_from(self.max_reservation_ttl.as_millis()).unwrap_or(u64::MAX);
+            if ms == 0 {
+                return Err(crate::error::TurnError::InvalidReservationTtl);
+            }
+            let precheck = {
+                let mut guard = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.core.can_reserve_ticket_at(now_ms)
+            };
+            if precheck.is_err() {
+                return Err(crate::error::TurnError::ReservationCapacityReached {
+                    max_reservations: self.max_reservations,
+                });
+            }
+            Some(ms)
+        } else {
+            None
+        };
+
+        let (grant, subject) =
+            self.auth_handler
+                .issue_ticket_at(request, max_res_ttl_ms, now_ms)?;
+        if subject.requires_reservation() {
+            let expires_at_ms = u128::from(grant.expires_at_ms);
+            let reserve_res = {
+                let mut guard = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .core
+                    .reserve_ticket(grant.session_id, expires_at_ms, now_ms)
+            };
+            if let Err(err) = reserve_res {
+                return match err {
+                    CoreReserveError::CapacityReached
+                    | CoreReserveError::DuplicateSessionId
+                    | CoreReserveError::ShuttingDown => {
+                        Err(crate::error::TurnError::ReservationCapacityReached {
+                            max_reservations: self.max_reservations,
+                        })
+                    }
+                };
+            }
+        }
+
+        Ok(TurnSessionReservation {
+            grant,
+            server_addr: self.advertised_addr,
+            server_kem_pubkey: self.server_kem_pubkey().clone(),
+        })
+    }
+
     /// Reserve a TURN session on this server with an unlinkable symmetric AEAD [`crate::StatelessTurnTicket`] (#1403).
     ///
     /// Enforces `max_reservations` and clamps the unclaimed reservation window to
@@ -4402,41 +4525,11 @@ impl TurnServer {
             return Err(crate::error::TurnError::InvalidReservationTtl);
         }
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
-        let max_ttl_ms = u64::try_from(self.max_reservation_ttl.as_millis()).unwrap_or(u64::MAX);
-        if max_ttl_ms == 0 {
-            return Err(crate::error::TurnError::InvalidReservationTtl);
-        }
         let req = TurnTicketControlRequest {
             kem_capsule: kem_capsule.clone(),
             intent: TurnTicketIntent::AnonymousReservation { ttl_ms },
         };
-        let (grant, _subject) = self.auth_handler.issue_ticket(&req, Some(max_ttl_ms))?;
-        let now_ms = self.clock.now_ms();
-        let expires_at_ms = u128::from(grant.expires_at_ms);
-
-        let reserve_res = {
-            let mut guard = self.book.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
-                .core
-                .reserve_ticket(grant.session_id, expires_at_ms, now_ms)
-        };
-        if let Err(err) = reserve_res {
-            return match err {
-                CoreReserveError::CapacityReached
-                | CoreReserveError::DuplicateSessionId
-                | CoreReserveError::ShuttingDown => {
-                    Err(crate::error::TurnError::ReservationCapacityReached {
-                        max_reservations: self.max_reservations,
-                    })
-                }
-            };
-        }
-
-        Ok(TurnSessionReservation {
-            grant,
-            server_addr: self.advertised_addr,
-            server_kem_pubkey: self.server_kem_pubkey().clone(),
-        })
+        self.issue_control_ticket(&req).await
     }
 
     /// Gracefully stop the TURN server and close all managed connections and relay allocations.

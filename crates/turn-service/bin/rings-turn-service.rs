@@ -455,6 +455,128 @@ fn format_ticket_output(
     }
 }
 
+/// Execute `rings-turn-service init`.
+fn run_init_command(
+    output: PathBuf,
+    delegatee_key: PathBuf,
+    public_ip: IpAddr,
+) -> anyhow::Result<()> {
+    let expanded_output = expand_home(&output)
+        .with_context(|| format!("expanding output path {}", output.display()))?;
+    if let Some(parent) = expanded_output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating config parent directory {}", parent.display()))?;
+    }
+    let stored_key = NodeConfig::key_path_for_config(&delegatee_key, &expanded_output)
+        .with_context(|| {
+            format!(
+                "normalizing delegatee_key {} against {}",
+                delegatee_key.display(),
+                expanded_output.display()
+            )
+        })?;
+    let daemon_cfg = build_init_daemon_config(PathBuf::from(stored_key), public_ip);
+    let yaml = serde_saphyr::to_string(&daemon_cfg)
+        .context("serializing TurnServiceDaemonConfig to YAML")?;
+    fs::write(&expanded_output, yaml)
+        .with_context(|| format!("writing config to {}", expanded_output.display()))?;
+    load_or_create_api_token(&expanded_output, daemon_cfg.node.api_token_path.as_deref())?;
+    tracing::info!(
+        path = %expanded_output.display(),
+        "wrote sample rings-turn-service configuration and initialized API token file"
+    );
+    Ok(())
+}
+
+/// Execute `rings-turn-service run`.
+#[allow(clippy::too_many_arguments)]
+async fn run_daemon_command(
+    config: PathBuf,
+    storage_path: Option<String>,
+    storage_capacity: Option<u32>,
+    bootstrap_seed: Option<String>,
+    api_token_path: Option<String>,
+    api_allowed_origins: Vec<String>,
+    allow_remote_external_api: bool,
+) -> anyhow::Result<()> {
+    let expanded_config = expand_home(&config)
+        .with_context(|| format!("expanding config path {}", config.display()))?;
+    let config_path_str = expanded_config.to_string_lossy().to_string();
+    let raw = fs::read_to_string(&expanded_config)
+        .with_context(|| format!("reading config from {}", expanded_config.display()))?;
+    let mut daemon_cfg: TurnServiceDaemonConfig = serde_saphyr::from_str(&raw)
+        .with_context(|| format!("parsing YAML config {}", expanded_config.display()))?;
+    daemon_cfg
+        .node
+        .resolve_paths_relative_to(&expanded_config)
+        .with_context(|| {
+            format!(
+                "resolving config-relative paths in {}",
+                expanded_config.display()
+            )
+        })?;
+    if let Some(source) = bootstrap_seed {
+        let seed = Seed::load(source.as_str())
+            .await
+            .with_context(|| format!("loading bootstrap seed {source}"))?;
+        daemon_cfg.node.bootstrap.peers.extend(seed.peers);
+    }
+    let mut options = NativeNodeRunOptions::new(config_path_str, daemon_cfg.node);
+    options.storage_path = storage_path;
+    options.storage_capacity = storage_capacity;
+    options.api_token_path_override = api_token_path;
+    options.api_allowed_origins_override = api_allowed_origins;
+    options.allow_remote_external_api_override = allow_remote_external_api;
+    run_turn_service_daemon(options, daemon_cfg.turn_service).await
+}
+
+/// Execute `rings-turn-service sign`.
+fn run_sign_command(args: SignArgs) -> anyhow::Result<()> {
+    if args.ttl_secs == 0 {
+        anyhow::bail!("--ttl-secs must be greater than 0");
+    }
+    let raw_spec = arg_or_stdin(&args.ice_servers)?;
+    let keyring = load_ticket_keyring_from_args(&args)?;
+    let now_ms = rings_core::utils::get_epoch_ms();
+    let requested_expires_ms =
+        now_ms.saturating_add(u128::from(args.ttl_secs).saturating_mul(1_000));
+    let (principal_did, effective_expires_ms) = match args.did {
+        Some(did) => (did, requested_expires_ms),
+        None => {
+            let delegatee_key = load_delegatee_key_from_args(&args)?;
+            let delegation = delegatee_key.delegation();
+            delegation
+                .verify_delegator_authorization_at(now_ms)
+                .context("validating delegatee_key authorization")?;
+            DelegationHorizon::of(&delegation)
+                .admitted_at(now_ms)
+                .context("delegatee_key expires too soon to mint TURN credentials safely")?;
+            let deleg_exp_ms = delegation.expires_at_ms();
+            (
+                delegatee_key.delegator_did(),
+                requested_expires_ms.min(deleg_exp_ms),
+            )
+        }
+    };
+    let expires_at_u64 = u64::try_from(effective_expires_ms).unwrap_or(u64::MAX);
+    let signed = mint_ice_servers_with_ticket_keyring(
+        &raw_spec,
+        &keyring,
+        TurnTicketSubject::PrincipalLease(principal_did),
+        expires_at_u64,
+    )
+    .context("minting stateless TURN lease credentials")?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&signed)?);
+    } else {
+        println!("{}", signed.ice_servers);
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -474,37 +596,7 @@ async fn main() -> anyhow::Result<()> {
             output,
             delegatee_key,
             public_ip,
-        } => {
-            let expanded_output = expand_home(&output)
-                .with_context(|| format!("expanding output path {}", output.display()))?;
-            if let Some(parent) = expanded_output
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-            {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("creating config parent directory {}", parent.display())
-                })?;
-            }
-            let stored_key = NodeConfig::key_path_for_config(&delegatee_key, &expanded_output)
-                .with_context(|| {
-                    format!(
-                        "normalizing delegatee_key {} against {}",
-                        delegatee_key.display(),
-                        expanded_output.display()
-                    )
-                })?;
-            let daemon_cfg = build_init_daemon_config(PathBuf::from(stored_key), public_ip);
-            let yaml = serde_saphyr::to_string(&daemon_cfg)
-                .context("serializing TurnServiceDaemonConfig to YAML")?;
-            fs::write(&expanded_output, yaml)
-                .with_context(|| format!("writing config to {}", expanded_output.display()))?;
-            load_or_create_api_token(&expanded_output, daemon_cfg.node.api_token_path.as_deref())?;
-            tracing::info!(
-                path = %expanded_output.display(),
-                "wrote sample rings-turn-service configuration and initialized API token file"
-            );
-            Ok(())
-        }
+        } => run_init_command(output, delegatee_key, public_ip),
         Commands::Run {
             config,
             storage_path,
@@ -514,35 +606,16 @@ async fn main() -> anyhow::Result<()> {
             api_allowed_origins,
             allow_remote_external_api,
         } => {
-            let expanded_config = expand_home(&config)
-                .with_context(|| format!("expanding config path {}", config.display()))?;
-            let config_path_str = expanded_config.to_string_lossy().to_string();
-            let raw = fs::read_to_string(&expanded_config)
-                .with_context(|| format!("reading config from {}", expanded_config.display()))?;
-            let mut daemon_cfg: TurnServiceDaemonConfig = serde_saphyr::from_str(&raw)
-                .with_context(|| format!("parsing YAML config {}", expanded_config.display()))?;
-            daemon_cfg
-                .node
-                .resolve_paths_relative_to(&expanded_config)
-                .with_context(|| {
-                    format!(
-                        "resolving config-relative paths in {}",
-                        expanded_config.display()
-                    )
-                })?;
-            if let Some(source) = bootstrap_seed {
-                let seed = Seed::load(source.as_str())
-                    .await
-                    .with_context(|| format!("loading bootstrap seed {source}"))?;
-                daemon_cfg.node.bootstrap.peers.extend(seed.peers);
-            }
-            let mut options = NativeNodeRunOptions::new(config_path_str, daemon_cfg.node);
-            options.storage_path = storage_path;
-            options.storage_capacity = storage_capacity;
-            options.api_token_path_override = api_token_path;
-            options.api_allowed_origins_override = api_allowed_origins;
-            options.allow_remote_external_api_override = allow_remote_external_api;
-            run_turn_service_daemon(options, daemon_cfg.turn_service).await
+            run_daemon_command(
+                config,
+                storage_path,
+                storage_capacity,
+                bootstrap_seed,
+                api_token_path,
+                api_allowed_origins,
+                allow_remote_external_api,
+            )
+            .await
         }
         Commands::Lookup(args) => {
             let client = build_rpc_client(&args.client)?;
@@ -572,50 +645,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{stdout_text}");
             Ok(())
         }
-        Commands::Sign(args) => {
-            if args.ttl_secs == 0 {
-                anyhow::bail!("--ttl-secs must be greater than 0");
-            }
-            let raw_spec = arg_or_stdin(&args.ice_servers)?;
-            let keyring = load_ticket_keyring_from_args(&args)?;
-            let now_ms = rings_core::utils::get_epoch_ms();
-            let requested_expires_ms =
-                now_ms.saturating_add(u128::from(args.ttl_secs).saturating_mul(1_000));
-            let (principal_did, effective_expires_ms) = match args.did {
-                Some(did) => (did, requested_expires_ms),
-                None => {
-                    let delegatee_key = load_delegatee_key_from_args(&args)?;
-                    let delegation = delegatee_key.delegation();
-                    delegation
-                        .verify_delegator_authorization_at(now_ms)
-                        .context("validating delegatee_key authorization")?;
-                    DelegationHorizon::of(&delegation)
-                        .admitted_at(now_ms)
-                        .context(
-                            "delegatee_key expires too soon to mint TURN credentials safely",
-                        )?;
-                    let deleg_exp_ms = delegation.expires_at_ms();
-                    (
-                        delegatee_key.delegator_did(),
-                        requested_expires_ms.min(deleg_exp_ms),
-                    )
-                }
-            };
-            let expires_at_u64 = u64::try_from(effective_expires_ms).unwrap_or(u64::MAX);
-            let signed = mint_ice_servers_with_ticket_keyring(
-                &raw_spec,
-                &keyring,
-                TurnTicketSubject::PrincipalLease(principal_did),
-                expires_at_u64,
-            )
-            .context("minting stateless TURN lease credentials")?;
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&signed)?);
-            } else {
-                println!("{}", signed.ice_servers);
-            }
-            Ok(())
-        }
+        Commands::Sign(args) => run_sign_command(args),
     }
 }
 
@@ -716,8 +746,8 @@ mod tests {
         let now_ms = 1_700_000_000_000_u128;
         let delegatee_key =
             DelegateeKey::new_with_seckey_at(&account_key, 3_600_000, now_ms).expect("delegatee");
-        let server_kem_key =
-            rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random().expect("random kem key");
+        let server_kem_key = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random()
+            .expect("generate server kem key");
         let server_kem_pubkey = server_kem_key.public_key().expect("server kem pubkey");
         let body = TurnServiceDescriptorBody {
             did: account_key.address().into(),

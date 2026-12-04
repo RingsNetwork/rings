@@ -41,15 +41,6 @@ use super::TurnTicketSubject;
 use super::TURN_KEM_DOMAIN;
 use super::TURN_TICKET_AUTH_DOMAIN;
 
-/// Domain-separated mode tag distinguishing single-use reservations from session/account leases.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TranscriptGrantKind {
-    /// Single-use reservation (`ttl_ms` required).
-    Reservation(u64),
-    /// Multi-allocation lease (`ttl_ms` optional).
-    Lease(Option<u64>),
-}
-
 /// Pack the domain-separated control-plane transcript signed by a client identity (`HybridDelegateeKey`,
 /// `DelegateeKey`, or `Account`) when requesting an authenticated [`StatelessTurnTicket`].
 ///
@@ -155,6 +146,17 @@ pub enum TurnTicketIntent {
     },
 }
 
+impl TurnTicketIntent {
+    /// Return `true` when this intent mints a single-use ticket whose `session_id` must be
+    /// registered in `TurnAllocationCore::reserve_ticket` before `Allocate`.
+    pub const fn requires_reservation(&self) -> bool {
+        matches!(
+            self,
+            Self::AnonymousReservation { .. } | Self::AuthenticatedReservation { .. }
+        )
+    }
+}
+
 /// Control-plane request encapsulating a hybrid post-quantum shared secret to a TURN server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnTicketControlRequest {
@@ -249,6 +251,48 @@ impl PendingTurnKemClient {
     }
 }
 
+/// Build an authenticated single-use reservation request from an encapsulation + signing step.
+fn build_authenticated_reservation(
+    server_kem_pubkey: &Secp256k1MlKem768PublicKey,
+    ttl_ms: u64,
+    encapsulate: impl FnOnce() -> Result<(PendingTurnKemClient, Secp256k1MlKem768Ciphertext)>,
+    sign_proof: impl FnOnce(&[u8]) -> Result<TurnClientProof>,
+) -> Result<(PendingTurnKemClient, TurnTicketControlRequest)> {
+    if ttl_ms == 0 {
+        return Err(Error::InvalidMessage(
+            "TURN ticket reservation ttl_ms must be non-zero".to_string(),
+        ));
+    }
+    let (pending, kem_capsule) = encapsulate()?;
+    let transcript = pack_turn_ticket_auth(&kem_capsule, server_kem_pubkey, false, Some(ttl_ms));
+    let auth = sign_proof(&transcript)?;
+    Ok((pending, TurnTicketControlRequest {
+        kem_capsule,
+        intent: TurnTicketIntent::AuthenticatedReservation { ttl_ms, auth },
+    }))
+}
+
+/// Build an authenticated session/account lease request from an encapsulation + signing step.
+fn build_authenticated_lease(
+    server_kem_pubkey: &Secp256k1MlKem768PublicKey,
+    ttl_ms: Option<u64>,
+    encapsulate: impl FnOnce() -> Result<(PendingTurnKemClient, Secp256k1MlKem768Ciphertext)>,
+    sign_proof: impl FnOnce(&[u8]) -> Result<TurnClientProof>,
+) -> Result<(PendingTurnKemClient, TurnTicketControlRequest)> {
+    if ttl_ms == Some(0) {
+        return Err(Error::InvalidMessage(
+            "TURN ticket lease ttl_ms must be non-zero when specified".to_string(),
+        ));
+    }
+    let (pending, kem_capsule) = encapsulate()?;
+    let transcript = pack_turn_ticket_auth(&kem_capsule, server_kem_pubkey, true, ttl_ms);
+    let auth = sign_proof(&transcript)?;
+    Ok((pending, TurnTicketControlRequest {
+        kem_capsule,
+        intent: TurnTicketIntent::AuthenticatedLease { ttl_ms, auth },
+    }))
+}
+
 /// Client identity capable of signing authenticated control-plane TURN ticket requests.
 pub trait TurnClientSigner {
     /// Sign `transcript` using [`SystemEntropy`] and return a [`TurnClientProof`].
@@ -277,20 +321,19 @@ pub trait TurnClientSigner {
     where
         Self: Sized,
     {
-        if ttl_ms == 0 {
+        let (pending, kem_capsule) = if ttl_ms == 0 {
             return Err(Error::InvalidMessage(
                 "TURN ticket reservation ttl_ms must be non-zero".to_string(),
             ));
-        }
-        let (pending, kem_capsule) =
-            PendingTurnKemClient::encapsulate_capsule_with_rng(server_kem_pubkey, rng)?;
-        let transcript =
-            pack_turn_ticket_auth(&kem_capsule, server_kem_pubkey, false, Some(ttl_ms));
-        let auth = self.sign_turn_client_proof_with_rng(&transcript, rng)?;
-        Ok((pending, TurnTicketControlRequest {
-            kem_capsule,
-            intent: TurnTicketIntent::AuthenticatedReservation { ttl_ms, auth },
-        }))
+        } else {
+            PendingTurnKemClient::encapsulate_capsule_with_rng(server_kem_pubkey, rng)?
+        };
+        build_authenticated_reservation(
+            server_kem_pubkey,
+            ttl_ms,
+            || Ok((pending, kem_capsule)),
+            |transcript| self.sign_turn_client_proof_with_rng(transcript, rng),
+        )
     }
 
     /// Prepare an authenticated single-use reservation request using [`SystemEntropy`].
@@ -299,19 +342,12 @@ pub trait TurnClientSigner {
         server_kem_pubkey: &Secp256k1MlKem768PublicKey,
         ttl_ms: u64,
     ) -> Result<(PendingTurnKemClient, TurnTicketControlRequest)> {
-        if ttl_ms == 0 {
-            return Err(Error::InvalidMessage(
-                "TURN ticket reservation ttl_ms must be non-zero".to_string(),
-            ));
-        }
-        let (pending, kem_capsule) = PendingTurnKemClient::encapsulate_capsule(server_kem_pubkey)?;
-        let transcript =
-            pack_turn_ticket_auth(&kem_capsule, server_kem_pubkey, false, Some(ttl_ms));
-        let auth = self.sign_turn_client_proof(&transcript)?;
-        Ok((pending, TurnTicketControlRequest {
-            kem_capsule,
-            intent: TurnTicketIntent::AuthenticatedReservation { ttl_ms, auth },
-        }))
+        build_authenticated_reservation(
+            server_kem_pubkey,
+            ttl_ms,
+            || PendingTurnKemClient::encapsulate_capsule(server_kem_pubkey),
+            |transcript| self.sign_turn_client_proof(transcript),
+        )
     }
 
     /// Prepare an authenticated session/account lease request for `server_kem_pubkey` using `rng`.
@@ -324,19 +360,19 @@ pub trait TurnClientSigner {
     where
         Self: Sized,
     {
-        if ttl_ms == Some(0) {
+        let (pending, kem_capsule) = if ttl_ms == Some(0) {
             return Err(Error::InvalidMessage(
                 "TURN ticket lease ttl_ms must be non-zero when specified".to_string(),
             ));
-        }
-        let (pending, kem_capsule) =
-            PendingTurnKemClient::encapsulate_capsule_with_rng(server_kem_pubkey, rng)?;
-        let transcript = pack_turn_ticket_auth(&kem_capsule, server_kem_pubkey, true, ttl_ms);
-        let auth = self.sign_turn_client_proof_with_rng(&transcript, rng)?;
-        Ok((pending, TurnTicketControlRequest {
-            kem_capsule,
-            intent: TurnTicketIntent::AuthenticatedLease { ttl_ms, auth },
-        }))
+        } else {
+            PendingTurnKemClient::encapsulate_capsule_with_rng(server_kem_pubkey, rng)?
+        };
+        build_authenticated_lease(
+            server_kem_pubkey,
+            ttl_ms,
+            || Ok((pending, kem_capsule)),
+            |transcript| self.sign_turn_client_proof_with_rng(transcript, rng),
+        )
     }
 
     /// Prepare an authenticated session/account lease request using [`SystemEntropy`].
@@ -345,18 +381,12 @@ pub trait TurnClientSigner {
         server_kem_pubkey: &Secp256k1MlKem768PublicKey,
         ttl_ms: Option<u64>,
     ) -> Result<(PendingTurnKemClient, TurnTicketControlRequest)> {
-        if ttl_ms == Some(0) {
-            return Err(Error::InvalidMessage(
-                "TURN ticket lease ttl_ms must be non-zero when specified".to_string(),
-            ));
-        }
-        let (pending, kem_capsule) = PendingTurnKemClient::encapsulate_capsule(server_kem_pubkey)?;
-        let transcript = pack_turn_ticket_auth(&kem_capsule, server_kem_pubkey, true, ttl_ms);
-        let auth = self.sign_turn_client_proof(&transcript)?;
-        Ok((pending, TurnTicketControlRequest {
-            kem_capsule,
-            intent: TurnTicketIntent::AuthenticatedLease { ttl_ms, auth },
-        }))
+        build_authenticated_lease(
+            server_kem_pubkey,
+            ttl_ms,
+            || PendingTurnKemClient::encapsulate_capsule(server_kem_pubkey),
+            |transcript| self.sign_turn_client_proof(transcript),
+        )
     }
 }
 
@@ -419,9 +449,15 @@ impl TurnClientSigner for SigningSecretKey {
     }
 }
 
-/// Control-plane minter exchanging a [`TurnTicketControlRequest`] for an [`IssuedTurnTicket`].
+/// Control-plane lease minter exchanging [`TurnTicketIntent::AuthenticatedLease`] requests for
+/// [`IssuedTurnTicket`] grants.
+///
+/// Single-use reservations (`AnonymousReservation` and `AuthenticatedReservation`) must be issued
+/// through `TurnServer::issue_control_ticket` (or `TurnServer::reserve_exit_session`) so their
+/// `session_id` is registered atomically in `TurnAllocationCore`.
 pub trait TurnTicketMinter: std::fmt::Debug + Send + Sync {
-    /// Validate `request` and mint an [`IssuedTurnTicket`] for the target `server_kem_pubkey`.
+    /// Validate an `AuthenticatedLease` `request` and mint an [`IssuedTurnTicket`] for
+    /// `server_kem_pubkey`.
     fn mint_turn_ticket(
         &self,
         server_kem_pubkey: &Secp256k1MlKem768PublicKey,
@@ -460,15 +496,16 @@ pub trait TurnTicketMinter: std::fmt::Debug + Send + Sync {
                     "legacy classical ?pubkey= TURN query parameter is not supported in '{entry}'; use ?kem="
                 )));
             }
-            if has_turn_kem_query_param(entry) {
-                let server_kem_pk = extract_turn_server_kem_pubkey(entry).ok_or_else(|| {
+            let maybe_kem_pk = if has_turn_kem_query_param(entry) {
+                Some(extract_turn_server_kem_pubkey(entry).ok_or_else(|| {
                     Error::InvalidMessage(format!(
                         "invalid TURN server ?kem= public key in '{entry}'"
                     ))
-                })?;
-                let creds = self.issue_lease_credentials_for(signer, &server_kem_pk, None)?;
-                out.push(creds.apply_to_ice_server_url(entry));
-            } else if let Some(server_kem_pk) = extract_turn_server_kem_pubkey(entry) {
+                })?)
+            } else {
+                extract_turn_server_kem_pubkey(entry)
+            };
+            if let Some(server_kem_pk) = maybe_kem_pk {
                 let creds = self.issue_lease_credentials_for(signer, &server_kem_pk, None)?;
                 out.push(creds.apply_to_ice_server_url(entry));
             } else {
@@ -499,15 +536,28 @@ impl<T: TurnTicketMinter + ?Sized> TurnTicketMinter for std::sync::Arc<T> {
     }
 }
 
+/// Generate a fresh [`Secp256k1MlKem768SecretKey`] from `rng` without panicking.
+pub fn generate_kem_secret_key(rng: &mut impl RngCore) -> Secp256k1MlKem768SecretKey {
+    loop {
+        if let Ok(key) = Secp256k1MlKem768SecretKey::random_with_rng(rng) {
+            return key;
+        }
+    }
+}
+
 /// Control-plane TURN ticket authority holding the server's `Secp256k1MlKem768SecretKey` and
 /// rotating symmetric [`TurnTicketKeyring`].
+///
+/// Note: `TurnTicketAuthority` is the policy-free cryptographic primitive compiled on both native
+/// and `wasm32` targets; production TURN servers wrap it inside `DelegationAuthHandler` /
+/// `TurnServer` to enforce `TurnAdmissionPolicy` and `TurnAllocationCore` reservation state.
 pub struct TurnTicketAuthority {
-    /// Server's hybrid post-quantum KEM decapsulation secret key.
+    /// Server's hybrid post-quantum KEM decapsulation secret key (which caches its validated public key).
     server_kem_key: Secp256k1MlKem768SecretKey,
-    /// Cached public encapsulation key derived from `server_kem_key`.
-    server_kem_pubkey: Secp256k1MlKem768PublicKey,
     /// Rotating `ChaCha20-Poly1305` keyring sealing and opening [`StatelessTurnTicket`]s.
     keyring: RwLock<TurnTicketKeyring>,
+    /// Optional upper bound in milliseconds applied to `PrincipalLease` tickets (`None` = uncapped).
+    max_lease_ttl_ms: Option<u64>,
     /// Shared clock sampled when minting tickets via [`TurnTicketMinter`].
     clock: SharedClock,
 }
@@ -516,8 +566,9 @@ impl std::fmt::Debug for TurnTicketAuthority {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let keyring_dbg = self.keyring.read().unwrap_or_else(PoisonError::into_inner);
         f.debug_struct("TurnTicketAuthority")
-            .field("server_kem_pubkey", &self.server_kem_pubkey)
+            .field("server_kem_pubkey", self.server_kem_key.public_key_ref())
             .field("keyring", &*keyring_dbg)
+            .field("max_lease_ttl_ms", &self.max_lease_ttl_ms)
             .finish()
     }
 }
@@ -541,11 +592,27 @@ impl TurnTicketAuthority {
         auth
     }
 
+    /// Configure an upper bound in milliseconds applied to issued `PrincipalLease` tickets.
+    pub const fn with_max_lease_ttl_ms(mut self, max_lease_ttl_ms: Option<u64>) -> Self {
+        self.max_lease_ttl_ms = max_lease_ttl_ms;
+        self
+    }
+
+    /// Return the configured upper bound in milliseconds for `PrincipalLease` tickets, if any.
+    pub const fn max_lease_ttl_ms(&self) -> Option<u64> {
+        self.max_lease_ttl_ms
+    }
+
     /// Construct a [`TurnTicketAuthority`] from `rng`.
     pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
         let server_kem_key = generate_kem_secret_key(rng);
         let keyring = TurnTicketKeyring::random_with_rng(rng);
-        Self::from_parts_infallible(server_kem_key, keyring)
+        Self {
+            server_kem_key,
+            keyring: RwLock::new(keyring),
+            max_lease_ttl_ms: None,
+            clock: Arc::new(SystemClock),
+        }
     }
 
     /// Construct a [`TurnTicketAuthority`] from an explicit `server_kem_key` and `keyring`.
@@ -553,38 +620,30 @@ impl TurnTicketAuthority {
         server_kem_key: Secp256k1MlKem768SecretKey,
         keyring: TurnTicketKeyring,
     ) -> Result<Self> {
-        let server_kem_pubkey = server_kem_key.public_key_ref().clone();
         Ok(Self {
             server_kem_key,
-            server_kem_pubkey,
             keyring: RwLock::new(keyring),
+            max_lease_ttl_ms: None,
             clock: Arc::new(SystemClock),
         })
     }
 
-    /// Construct from validated key parts (`Secp256k1MlKem768SecretKey` caches its validated
-    /// public key at construction).
-    fn from_parts_infallible(
-        server_kem_key: Secp256k1MlKem768SecretKey,
-        keyring: TurnTicketKeyring,
-    ) -> Self {
-        let server_kem_pubkey = server_kem_key.public_key_ref().clone();
-        Self {
-            server_kem_key,
-            server_kem_pubkey,
-            keyring: RwLock::new(keyring),
-            clock: Arc::new(SystemClock),
-        }
-    }
-
     /// Borrow the server's `Secp256k1MlKem768PublicKey` (`1,217` bytes).
-    pub const fn server_kem_pubkey(&self) -> &Secp256k1MlKem768PublicKey {
-        &self.server_kem_pubkey
+    pub fn server_kem_pubkey(&self) -> &Secp256k1MlKem768PublicKey {
+        self.server_kem_key.public_key_ref()
     }
 
     /// Borrow the server's `Secp256k1MlKem768SecretKey`.
     pub const fn server_kem_key(&self) -> &Secp256k1MlKem768SecretKey {
         &self.server_kem_key
+    }
+
+    /// Return the active symmetric `key_id` in the underlying [`TurnTicketKeyring`].
+    pub fn active_ticket_key_id(&self) -> u8 {
+        self.keyring
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_key_id()
     }
 
     /// Rotate the active symmetric AEAD ticket key to `(next_key_id, next_key)`.
@@ -615,13 +674,15 @@ impl TurnTicketAuthority {
             .mint_credentials(subject, expires_at_ms)
     }
 
-    /// Validate `request`, check `is_admitted` on any authenticated [`Did`], decapsulate
-    /// `kem_capsule`, and seal a [`StatelessTurnTicket`] at `now_ms` using `rng`.
-    pub fn issue_with_policy_at_with_rng(
+    /// Validate `request`, check `is_admitted` on any authenticated [`Did`], enforce
+    /// `max_reservation_ttl_ms` and `max_lease_ttl_ms`, decapsulate `kem_capsule`, and seal a
+    /// [`StatelessTurnTicket`] at `now_ms` using `rng`.
+    pub fn issue_with_limits_at_with_rng(
         &self,
         request: &TurnTicketControlRequest,
         is_admitted: impl FnOnce(Did) -> bool,
         max_reservation_ttl_ms: Option<u64>,
+        max_lease_ttl_ms: Option<u64>,
         now_ms: u128,
         rng: &mut impl RngCore,
     ) -> Result<(IssuedTurnTicket, TurnTicketSubject)> {
@@ -630,6 +691,7 @@ impl TurnTicketAuthority {
             &request.intent,
             is_admitted,
             max_reservation_ttl_ms,
+            max_lease_ttl_ms,
             now_ms,
         )?;
         let ss_turn = self
@@ -662,6 +724,26 @@ impl TurnTicketAuthority {
         ))
     }
 
+    /// Validate `request`, check `is_admitted`, decapsulate `kem_capsule`, and seal a
+    /// [`StatelessTurnTicket`] at `now_ms` using `rng` (inheriting `self.max_lease_ttl_ms`).
+    pub fn issue_with_policy_at_with_rng(
+        &self,
+        request: &TurnTicketControlRequest,
+        is_admitted: impl FnOnce(Did) -> bool,
+        max_reservation_ttl_ms: Option<u64>,
+        now_ms: u128,
+        rng: &mut impl RngCore,
+    ) -> Result<(IssuedTurnTicket, TurnTicketSubject)> {
+        self.issue_with_limits_at_with_rng(
+            request,
+            is_admitted,
+            max_reservation_ttl_ms,
+            self.max_lease_ttl_ms,
+            now_ms,
+            rng,
+        )
+    }
+
     /// Validate `request` and seal a [`StatelessTurnTicket`] at `now_ms` using [`SystemEntropy`].
     pub fn issue_with_policy_at(
         &self,
@@ -686,108 +768,137 @@ impl TurnTicketAuthority {
         ttl_ms: Option<u64>,
         now_ms: u128,
     ) -> Result<TurnCredentials> {
-        let (pending, request) = signer.prepare_turn_lease(&self.server_kem_pubkey, ttl_ms)?;
+        let (pending, request) = signer.prepare_turn_lease(self.server_kem_pubkey(), ttl_ms)?;
         let (issued, _) = self.issue_with_policy_at(&request, |_| true, None, now_ms)?;
         pending.into_turn_credentials(&issued)
     }
 
-    /// Resolve `(subject, expires_at_ms)` from `intent`, verifying any client proof and policy check.
+    /// Resolve `(subject, expires_at_ms)` exhaustively across [`TurnTicketIntent`].
     fn resolve_intent(
         &self,
         kem_capsule: &Secp256k1MlKem768Ciphertext,
         intent: &TurnTicketIntent,
         is_admitted: impl FnOnce(Did) -> bool,
         max_reservation_ttl_ms: Option<u64>,
+        max_lease_ttl_ms: Option<u64>,
         now_ms: u128,
     ) -> Result<(TurnTicketSubject, u64)> {
-        let grant_kind = match intent {
+        match intent {
             TurnTicketIntent::AnonymousReservation { ttl_ms } => {
-                TranscriptGrantKind::Reservation(*ttl_ms)
+                resolve_anonymous_reservation(*ttl_ms, max_reservation_ttl_ms, now_ms)
             }
-            TurnTicketIntent::AuthenticatedReservation { ttl_ms, .. } => {
-                TranscriptGrantKind::Reservation(*ttl_ms)
-            }
-            TurnTicketIntent::AuthenticatedLease { ttl_ms, .. } => {
-                TranscriptGrantKind::Lease(*ttl_ms)
-            }
-        };
-        match (intent, grant_kind) {
-            (
-                TurnTicketIntent::AnonymousReservation { .. },
-                TranscriptGrantKind::Reservation(ttl_ms),
-            ) => {
-                if ttl_ms == 0 {
-                    return Err(Error::InvalidMessage(
-                        "TURN reservation ttl_ms must be non-zero".to_string(),
-                    ));
-                }
-                let clamped = max_reservation_ttl_ms.map_or(ttl_ms, |cap| ttl_ms.min(cap));
-                if clamped == 0 {
-                    return Err(Error::InvalidMessage(
-                        "TURN server reservation TTL cap is zero".to_string(),
-                    ));
-                }
-                let exp =
-                    u64::try_from(now_ms.saturating_add(u128::from(clamped))).unwrap_or(u64::MAX);
-                Ok((TurnTicketSubject::AnonymousReservation, exp))
-            }
-            (
-                TurnTicketIntent::AuthenticatedReservation { auth, .. },
-                TranscriptGrantKind::Reservation(ttl_ms),
-            ) => {
-                if ttl_ms == 0 {
-                    return Err(Error::InvalidMessage(
-                        "TURN reservation ttl_ms must be non-zero".to_string(),
-                    ));
-                }
-                let transcript = pack_turn_ticket_auth(
+            TurnTicketIntent::AuthenticatedReservation { ttl_ms, auth } => self
+                .resolve_authenticated_reservation(
                     kem_capsule,
-                    &self.server_kem_pubkey,
-                    false,
-                    Some(ttl_ms),
-                );
-                let (did, auth_cap_ms) = auth.verify_at(&transcript, now_ms)?;
-                if !is_admitted(did) {
-                    return Err(Error::VerifySignatureFailed);
-                }
-                let clamped = max_reservation_ttl_ms.map_or(ttl_ms, |cap| ttl_ms.min(cap));
-                let requested_exp =
-                    u64::try_from(now_ms.saturating_add(u128::from(clamped))).unwrap_or(u64::MAX);
-                Ok((
-                    TurnTicketSubject::PrincipalReservation(did),
-                    requested_exp.min(auth_cap_ms),
-                ))
-            }
-            (
-                TurnTicketIntent::AuthenticatedLease { auth, .. },
-                TranscriptGrantKind::Lease(ttl_ms),
-            ) => {
-                if ttl_ms == Some(0) {
-                    return Err(Error::InvalidMessage(
-                        "TURN lease ttl_ms must be non-zero when specified".to_string(),
-                    ));
-                }
-                let transcript =
-                    pack_turn_ticket_auth(kem_capsule, &self.server_kem_pubkey, true, ttl_ms);
-                let (did, auth_cap_ms) = auth.verify_at(&transcript, now_ms)?;
-                if !is_admitted(did) {
-                    return Err(Error::VerifySignatureFailed);
-                }
-                let exp = match ttl_ms {
-                    Some(ms) => {
-                        let req = u64::try_from(now_ms.saturating_add(u128::from(ms)))
-                            .unwrap_or(u64::MAX);
-                        req.min(auth_cap_ms)
-                    }
-                    None => auth_cap_ms,
-                };
-                Ok((TurnTicketSubject::PrincipalLease(did), exp))
-            }
-            _ => Err(Error::InvalidMessage(
-                "mismatched TURN ticket intent".to_string(),
-            )),
+                    *ttl_ms,
+                    auth,
+                    is_admitted,
+                    max_reservation_ttl_ms,
+                    now_ms,
+                ),
+            TurnTicketIntent::AuthenticatedLease { ttl_ms, auth } => self
+                .resolve_authenticated_lease(
+                    kem_capsule,
+                    *ttl_ms,
+                    auth,
+                    is_admitted,
+                    max_lease_ttl_ms,
+                    now_ms,
+                ),
         }
     }
+
+    /// Verify client proof, admission policy, and reservation TTL bounds for an authenticated reservation.
+    fn resolve_authenticated_reservation(
+        &self,
+        kem_capsule: &Secp256k1MlKem768Ciphertext,
+        ttl_ms: u64,
+        auth: &TurnClientProof,
+        is_admitted: impl FnOnce(Did) -> bool,
+        max_reservation_ttl_ms: Option<u64>,
+        now_ms: u128,
+    ) -> Result<(TurnTicketSubject, u64)> {
+        let clamped = clamp_nonzero_reservation_ttl(ttl_ms, max_reservation_ttl_ms)?;
+        let transcript =
+            pack_turn_ticket_auth(kem_capsule, self.server_kem_pubkey(), false, Some(ttl_ms));
+        let (did, auth_cap_ms) = auth.verify_at(&transcript, now_ms)?;
+        if !is_admitted(did) {
+            return Err(Error::VerifySignatureFailed);
+        }
+        let requested_exp =
+            u64::try_from(now_ms.saturating_add(u128::from(clamped))).unwrap_or(u64::MAX);
+        Ok((
+            TurnTicketSubject::PrincipalReservation(did),
+            requested_exp.min(auth_cap_ms),
+        ))
+    }
+
+    /// Verify client proof, admission policy, and optional server lease cap for an authenticated lease.
+    fn resolve_authenticated_lease(
+        &self,
+        kem_capsule: &Secp256k1MlKem768Ciphertext,
+        ttl_ms: Option<u64>,
+        auth: &TurnClientProof,
+        is_admitted: impl FnOnce(Did) -> bool,
+        max_lease_ttl_ms: Option<u64>,
+        now_ms: u128,
+    ) -> Result<(TurnTicketSubject, u64)> {
+        if ttl_ms == Some(0) {
+            return Err(Error::InvalidMessage(
+                "TURN lease ttl_ms must be non-zero when specified".to_string(),
+            ));
+        }
+        if max_lease_ttl_ms == Some(0) {
+            return Err(Error::InvalidMessage(
+                "TURN server max_lease_ttl_ms cap must be non-zero".to_string(),
+            ));
+        }
+        let transcript = pack_turn_ticket_auth(kem_capsule, self.server_kem_pubkey(), true, ttl_ms);
+        let (did, auth_cap_ms) = auth.verify_at(&transcript, now_ms)?;
+        if !is_admitted(did) {
+            return Err(Error::VerifySignatureFailed);
+        }
+        let mut exp = match ttl_ms {
+            Some(ms) => {
+                let req = u64::try_from(now_ms.saturating_add(u128::from(ms))).unwrap_or(u64::MAX);
+                req.min(auth_cap_ms)
+            }
+            None => auth_cap_ms,
+        };
+        if let Some(cap_ms) = max_lease_ttl_ms {
+            let server_cap_exp =
+                u64::try_from(now_ms.saturating_add(u128::from(cap_ms))).unwrap_or(u64::MAX);
+            exp = exp.min(server_cap_exp);
+        }
+        Ok((TurnTicketSubject::PrincipalLease(did), exp))
+    }
+}
+
+/// Validate `ttl_ms > 0` and clamp against `max_reservation_ttl_ms`, rejecting a zero server cap.
+fn clamp_nonzero_reservation_ttl(ttl_ms: u64, max_reservation_ttl_ms: Option<u64>) -> Result<u64> {
+    if ttl_ms == 0 {
+        return Err(Error::InvalidMessage(
+            "TURN reservation ttl_ms must be non-zero".to_string(),
+        ));
+    }
+    let clamped = max_reservation_ttl_ms.map_or(ttl_ms, |cap| ttl_ms.min(cap));
+    if clamped == 0 {
+        return Err(Error::InvalidMessage(
+            "TURN server reservation TTL cap is zero".to_string(),
+        ));
+    }
+    Ok(clamped)
+}
+
+/// Resolve an unlinkable anonymous reservation intent against `max_reservation_ttl_ms`.
+fn resolve_anonymous_reservation(
+    ttl_ms: u64,
+    max_reservation_ttl_ms: Option<u64>,
+    now_ms: u128,
+) -> Result<(TurnTicketSubject, u64)> {
+    let clamped = clamp_nonzero_reservation_ttl(ttl_ms, max_reservation_ttl_ms)?;
+    let exp = u64::try_from(now_ms.saturating_add(u128::from(clamped))).unwrap_or(u64::MAX);
+    Ok((TurnTicketSubject::AnonymousReservation, exp))
 }
 
 impl TurnTicketMinter for TurnTicketAuthority {
@@ -796,20 +907,17 @@ impl TurnTicketMinter for TurnTicketAuthority {
         server_kem_pubkey: &Secp256k1MlKem768PublicKey,
         request: &TurnTicketControlRequest,
     ) -> Result<IssuedTurnTicket> {
-        if server_kem_pubkey != &self.server_kem_pubkey {
+        if server_kem_pubkey != self.server_kem_pubkey() {
             return Err(Error::InvalidPublicKey);
+        }
+        if request.intent.requires_reservation() {
+            return Err(Error::InvalidMessage(
+                "TurnTicketMinter only issues PrincipalLease tickets; use TurnServer::issue_control_ticket for single-use reservations"
+                    .to_string(),
+            ));
         }
         let (issued, _) =
             self.issue_with_policy_at(request, |_| true, None, self.clock.now_ms())?;
         Ok(issued)
-    }
-}
-
-/// Generate a fresh [`Secp256k1MlKem768SecretKey`] from `rng` without panicking.
-pub fn generate_kem_secret_key(rng: &mut impl RngCore) -> Secp256k1MlKem768SecretKey {
-    loop {
-        if let Ok(sk) = Secp256k1MlKem768SecretKey::random_with_rng(rng) {
-            return sk;
-        }
     }
 }

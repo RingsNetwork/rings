@@ -111,6 +111,12 @@ impl DelegationAuthHandler {
         Ok(Self::with_authority_and_clock(policy, authority, clock))
     }
 
+    /// Configure an upper bound in milliseconds applied to issued `PrincipalLease` tickets.
+    pub fn with_max_lease_ttl_ms(mut self, max_lease_ttl_ms: Option<u64>) -> Self {
+        self.authority = self.authority.with_max_lease_ttl_ms(max_lease_ttl_ms);
+        self
+    }
+
     /// Return the configured [`TurnAdmissionPolicy`].
     pub const fn policy(&self) -> &TurnAdmissionPolicy {
         &self.policy
@@ -122,7 +128,7 @@ impl DelegationAuthHandler {
     }
 
     /// Borrow the server's `Secp256k1MlKem768PublicKey` (`1,217` bytes).
-    pub const fn server_kem_pubkey(&self) -> &Secp256k1MlKem768PublicKey {
+    pub fn server_kem_pubkey(&self) -> &Secp256k1MlKem768PublicKey {
         self.authority.server_kem_pubkey()
     }
 
@@ -131,14 +137,14 @@ impl DelegationAuthHandler {
         Ok(self.authority.rotate_ticket_key(next_key_id, next_key)?)
     }
 
-    /// Validate a control-plane [`TurnTicketControlRequest`] against `self.policy` and `self.clock`,
+    /// Validate a control-plane [`TurnTicketControlRequest`] against `self.policy` at `now_ms`,
     /// decapsulate `kem_capsule`, and seal a [`StatelessTurnTicket`].
-    pub fn issue_ticket(
+    pub fn issue_ticket_at(
         &self,
         request: &TurnTicketControlRequest,
         max_reservation_ttl_ms: Option<u64>,
+        now_ms: u128,
     ) -> Result<(IssuedTurnTicket, TurnTicketSubject)> {
-        let now_ms = self.clock.now_ms();
         let mut rejected_did: Option<Did> = None;
         let res = self.authority.issue_with_policy_at(
             request,
@@ -160,6 +166,16 @@ impl DelegationAuthHandler {
             )),
             Err(err) => Err(TurnError::Core(err)),
         }
+    }
+
+    /// Validate a control-plane [`TurnTicketControlRequest`] against `self.policy` and `self.clock`,
+    /// decapsulate `kem_capsule`, and seal a [`StatelessTurnTicket`].
+    pub fn issue_ticket(
+        &self,
+        request: &TurnTicketControlRequest,
+        max_reservation_ttl_ms: Option<u64>,
+    ) -> Result<(IssuedTurnTicket, TurnTicketSubject)> {
+        self.issue_ticket_at(request, max_reservation_ttl_ms, self.clock.now_ms())
     }
 
     /// Mint ready-to-use lease [`TurnCredentials`] for `signer` under `self.policy` and `self.clock`.
@@ -230,6 +246,12 @@ impl TurnTicketMinter for DelegationAuthHandler {
     ) -> rings_core::error::Result<IssuedTurnTicket> {
         if server_kem_pubkey != self.server_kem_pubkey() {
             return Err(rings_core::error::Error::InvalidPublicKey);
+        }
+        if request.intent.requires_reservation() {
+            return Err(rings_core::error::Error::InvalidMessage(
+                "TurnTicketMinter only issues PrincipalLease tickets; use TurnServer::issue_control_ticket for single-use reservations"
+                    .to_string(),
+            ));
         }
         let (issued, _) = self.issue_ticket(request, None).map_err(|err| match err {
             TurnError::Core(core_err) => core_err,

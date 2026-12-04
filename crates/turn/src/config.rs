@@ -178,6 +178,10 @@ pub struct TurnServerConfig {
     pub max_reservations: usize,
     /// Upper bound applied to unclaimed [`crate::StatelessTurnTicket`] reservation TTLs.
     pub max_reservation_ttl: Duration,
+    /// Optional upper bound applied to multi-allocation `PrincipalLease` ticket TTLs (`None` = uncapped).
+    pub max_lease_ttl: Option<Duration>,
+    /// Optional interval at which `TurnServer` automatically rotates its active symmetric AEAD ticket key.
+    pub ticket_key_rotation: Option<Duration>,
     /// Maximum number of active peer IP permissions retained concurrently per allocation.
     pub max_permissions_per_allocation: usize,
     /// ChannelBind lifetime (`Duration::ZERO` uses the RFC 5766 default of 10 minutes).
@@ -204,6 +208,8 @@ impl std::fmt::Debug for TurnServerConfig {
             .field("max_allocations", &self.max_allocations)
             .field("max_reservations", &self.max_reservations)
             .field("max_reservation_ttl", &self.max_reservation_ttl)
+            .field("max_lease_ttl", &self.max_lease_ttl)
+            .field("ticket_key_rotation", &self.ticket_key_rotation)
             .field(
                 "max_permissions_per_allocation",
                 &self.max_permissions_per_allocation,
@@ -234,6 +240,8 @@ impl Default for TurnServerConfig {
             max_allocations: DEFAULT_MAX_ALLOCATIONS,
             max_reservations: DEFAULT_MAX_RESERVATIONS,
             max_reservation_ttl: DEFAULT_MAX_RESERVATION_TTL,
+            max_lease_ttl: None,
+            ticket_key_rotation: None,
             max_permissions_per_allocation: DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION,
             channel_bind_timeout: Duration::ZERO,
             admission: TurnAdmissionPolicy::default(),
@@ -265,6 +273,8 @@ impl TurnServerConfig {
             max_allocations: DEFAULT_MAX_ALLOCATIONS,
             max_reservations: DEFAULT_MAX_RESERVATIONS,
             max_reservation_ttl: DEFAULT_MAX_RESERVATION_TTL,
+            max_lease_ttl: None,
+            ticket_key_rotation: None,
             max_permissions_per_allocation: DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION,
             channel_bind_timeout: Duration::ZERO,
             admission: TurnAdmissionPolicy::AllowAnyDelegation,

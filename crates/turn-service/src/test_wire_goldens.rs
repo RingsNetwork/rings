@@ -41,7 +41,7 @@ use crate::TURN_TICKET_INVOKE_SHAPE;
 
 const PINNED: (u16, &str) = (
     8,
-    "bf3fce616d1eb6806ae31855a41e8228158dbdc9d01cecc0b88cd5e55abe8e90",
+    "d818900be2ce5fb31a0d6e832562047e55a08fe380643e95a0438eba69b48b05",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
