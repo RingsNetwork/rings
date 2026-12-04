@@ -108,12 +108,35 @@ pub(super) enum RecipientDecryptionKey {
 }
 
 impl RecipientDecryptionKey {
-    /// Return the compressed `secp256k1` KEM public key identifying this key slot.
-    pub(super) fn public_key(&self) -> PublicKey<33> {
+    /// Borrow a decapsulation capability without duplicating its secret material.
+    fn borrowed(&self) -> RecipientDecryptionKeyRef<'_> {
         match self {
-            Self::Delegatee(key) => key.kem_public_key_ref().secp256k1(),
-            Self::HybridSecret(secret) => secret.secp256k1().pubkey(),
+            Self::Delegatee(key) => RecipientDecryptionKeyRef::Delegatee(key),
+            Self::HybridSecret(secret) => RecipientDecryptionKeyRef::HybridSecret(secret),
         }
+    }
+}
+
+/// Borrowed recipient capability used while authenticating the finite supplied key ring.
+enum RecipientDecryptionKeyRef<'a> {
+    /// Borrowed active or retained session key.
+    Delegatee(&'a DelegateeKey),
+    /// Borrowed explicit hybrid secret key.
+    HybridSecret(&'a Secp256k1MlKem768SecretKey),
+}
+
+impl RecipientDecryptionKeyRef<'_> {
+    /// Full hybrid public identity; the classical component alone only filters candidates.
+    fn public_key(&self) -> &Secp256k1MlKem768PublicKey {
+        match self {
+            Self::Delegatee(key) => key.kem_public_key_ref(),
+            Self::HybridSecret(secret) => secret.public_key_ref(),
+        }
+    }
+
+    /// Whether the frame's classical recipient component permits trying this candidate.
+    fn matches_recipient(&self, recipient_public_key: PublicKey<33>) -> bool {
+        self.public_key().secp256k1() == recipient_public_key
     }
 
     /// Decapsulate `kem_capsule` under `domain` into the `32`-byte stream root secret.
@@ -131,6 +154,16 @@ impl RecipientDecryptionKey {
                 .map_err(|err| E2eError::DecryptionFailed(err.to_string())),
         }
     }
+}
+
+/// Initial plaintext and the exact recipient identity established by its AEAD authentication.
+pub(super) struct OpenedInitialFrame {
+    /// Authenticated stream root secret, zeroized when dropped.
+    pub(super) root_secret: Zeroizing<[u8; 32]>,
+    /// Plaintext authenticated under `root_secret`.
+    pub(super) plaintext: Vec<u8>,
+    /// Full hybrid key that successfully opened the initial frame.
+    pub(super) recipient_public_key: Secp256k1MlKem768PublicKey,
 }
 
 /// Cached stream root secret and key-pair binding established when frame `0` opens.
@@ -483,7 +516,11 @@ impl E2eStreamDecryptor {
         }
 
         frame.verify_sender(self.expected_sender_delegatee)?;
-        let _ = self.matching_recipient_key(frame.recipient_public_key)?;
+        if !self.has_recipient_candidate(frame.recipient_public_key) {
+            return Err(E2eError::RecipientKeyUnavailable {
+                recipient_public_key: frame.recipient_public_key,
+            });
+        }
 
         if self.is_consumed_duplicate(frame) {
             return Ok(FrameAcceptance::Duplicate);
@@ -531,17 +568,11 @@ impl E2eStreamDecryptor {
         Ok(FrameAcceptance::New)
     }
 
-    /// Resolve the recipient decryption key matching `recipient_public_key`.
-    fn matching_recipient_key(
-        &self,
-        recipient_public_key: PublicKey<33>,
-    ) -> Result<&RecipientDecryptionKey> {
+    /// Whether any retained key matches the frame's classical recipient component.
+    fn has_recipient_candidate(&self, recipient_public_key: PublicKey<33>) -> bool {
         self.recipient_keys
             .iter()
-            .find(|key| key.public_key() == recipient_public_key)
-            .ok_or(E2eError::RecipientKeyUnavailable {
-                recipient_public_key,
-            })
+            .any(|key| key.borrowed().matches_recipient(recipient_public_key))
     }
 
     /// Decrypt and drain all contiguous pending frames starting from `self.next_sequence`.
@@ -551,17 +582,21 @@ impl E2eStreamDecryptor {
         while let Some(frame) = self.pending_frames.get(&self.next_sequence).cloned() {
             let frame_plaintext = match &frame.position {
                 E2eFramePosition::Initial { kem_capsule } => {
-                    let recipient_key = self.matching_recipient_key(frame.recipient_public_key)?;
-                    let (root_secret, opened) =
-                        decrypt_initial_frame(&frame, kem_capsule, recipient_key)?;
+                    let opened = decrypt_initial_frame_with_keys(
+                        &frame,
+                        kem_capsule,
+                        self.recipient_keys
+                            .iter()
+                            .map(RecipientDecryptionKey::borrowed),
+                    )?;
                     if !frame.is_final {
                         self.established_root = Some(EstablishedStreamRoot {
                             sender_public_key: frame.sender_public_key,
                             recipient_public_key: frame.recipient_public_key,
-                            secret: root_secret,
+                            secret: opened.root_secret,
                         });
                     }
-                    opened
+                    opened.plaintext
                 }
                 E2eFramePosition::Continuation { .. } => {
                     let established = self.established_root.as_ref().ok_or_else(|| {
@@ -621,40 +656,61 @@ impl E2eStreamDecryptor {
     }
 }
 
-/// Match `frame.recipient_public_key` against `delegatee_keys`, decapsulate `kem_capsule`, and
-/// AEAD-open frame `0`, returning `(stream_root_secret, plaintext)`.
+/// Authenticate frame `0` against active and retained session keys, returning the successful
+/// hybrid recipient identity together with its plaintext and stream root.
 pub(super) fn decrypt_initial_frame_with_delegatee_keys(
     frame: &E2eStreamFrame,
     kem_capsule: &Secp256k1MlKem768Ciphertext,
     delegatee_keys: &[DelegateeKey],
-) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>)> {
-    let matched = delegatee_keys
-        .iter()
-        .find(|key| key.kem_public_key_ref().secp256k1() == frame.recipient_public_key)
-        .ok_or(E2eError::RecipientKeyUnavailable {
-            recipient_public_key: frame.recipient_public_key,
-        })?;
-    decrypt_initial_frame(
+) -> Result<OpenedInitialFrame> {
+    decrypt_initial_frame_with_keys(
         frame,
         kem_capsule,
-        &RecipientDecryptionKey::Delegatee(matched.clone()),
+        delegatee_keys
+            .iter()
+            .map(RecipientDecryptionKeyRef::Delegatee),
     )
 }
 
-/// Decapsulate `kem_capsule` with `recipient_key` and AEAD-open frame `0`.
-fn decrypt_initial_frame(
+/// Try each matching candidate until initial-frame authentication identifies the full KEM key.
+///
+/// A rotation may retain the same secp256k1 component while replacing ML-KEM. Decapsulation's
+/// implicit rejection yields a secret even for the wrong ML-KEM key; only AEAD success selects
+/// a candidate. Failed candidate secrets are dropped and zeroized before trying the next key.
+fn decrypt_initial_frame_with_keys<'a>(
     frame: &E2eStreamFrame,
     kem_capsule: &Secp256k1MlKem768Ciphertext,
-    recipient_key: &RecipientDecryptionKey,
-) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>)> {
+    recipient_keys: impl IntoIterator<Item = RecipientDecryptionKeyRef<'a>>,
+) -> Result<OpenedInitialFrame> {
+    frame.verify_ciphertext_bounds()?;
     let domain = build_e2e_kem_domain(
         frame.stream_id,
         frame.sender_public_key,
         frame.recipient_public_key,
     );
-    let root_secret = recipient_key.decapsulate(&domain, kem_capsule)?;
-    let plaintext = decrypt_frame_with_root_secret(frame, &root_secret)?;
-    Ok((root_secret, plaintext))
+    let mut failure = E2eError::RecipientKeyUnavailable {
+        recipient_public_key: frame.recipient_public_key,
+    };
+    for key in recipient_keys {
+        if !key.matches_recipient(frame.recipient_public_key) {
+            continue;
+        }
+        let opened = key
+            .decapsulate(&domain, kem_capsule)
+            .and_then(|root_secret| {
+                let plaintext = decrypt_frame_with_root_secret(frame, &root_secret)?;
+                Ok(OpenedInitialFrame {
+                    root_secret,
+                    plaintext,
+                    recipient_public_key: key.public_key().clone(),
+                })
+            });
+        match opened {
+            Ok(opened) => return Ok(opened),
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
 }
 
 /// Open any [`E2eStreamFrame`] (`Initial` or `Continuation`) given its `32`-byte `root_secret`.

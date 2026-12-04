@@ -55,6 +55,8 @@ struct ActiveInboxStream {
     sender_public_key: PublicKey<33>,
     /// Target recipient session public key from frame `0`.
     recipient_public_key: PublicKey<33>,
+    /// Full hybrid recipient identity selected by frame `0`'s successful AEAD authentication.
+    recipient_kem_b58: String,
     /// Decapsulated `32`-byte hybrid KEM shared secret (`None` once `0..=final_sequence` complete).
     root_secret: Option<Zeroizing<[u8; 32]>>,
     /// Authenticated final sequence number once an `is_final` frame opens.
@@ -68,7 +70,11 @@ struct ActiveInboxStream {
 impl ActiveInboxStream {
     /// Construct an established stream after frame `0` opens, immediately zeroizing `root_secret`
     /// when frame `0` itself is final.
-    fn from_initial(frame: &E2eStreamFrame, root_secret: Zeroizing<[u8; 32]>) -> Self {
+    fn from_initial(
+        frame: &E2eStreamFrame,
+        root_secret: Zeroizing<[u8; 32]>,
+        recipient_kem_b58: String,
+    ) -> Self {
         let (secret, final_sequence) = if frame.is_final {
             drop(root_secret);
             (None, Some(0))
@@ -78,6 +84,7 @@ impl ActiveInboxStream {
         Self {
             sender_public_key: frame.sender_public_key,
             recipient_public_key: frame.recipient_public_key,
+            recipient_kem_b58,
             root_secret: secret,
             final_sequence,
             contiguous_opened: 1,
@@ -219,35 +226,19 @@ impl E2eInboxStreams {
         frame: &E2eStreamFrame,
         decryption_keys: &[DelegateeKey],
     ) -> crate::error::Result<Vec<E2eEvent>> {
-        let Some(matched) = decryption_keys
-            .iter()
-            .find(|dk| dk.kem_public_key_ref().secp256k1() == frame.recipient_public_key)
-        else {
-            return Ok(Vec::new());
-        };
-        let recipient_kem_b58 = matched
-            .kem_public_key()?
-            .to_base58_check()
-            .map_err(|_| crate::error::Error::InvalidData)?;
         let key = (from, frame.stream_id);
         match &frame.position {
-            E2eFramePosition::Initial { kem_capsule } => self.process_initial_frame(
-                from,
-                key,
-                frame,
-                kem_capsule,
-                decryption_keys,
-                recipient_kem_b58,
-            ),
+            E2eFramePosition::Initial { kem_capsule } => {
+                self.process_initial_frame(from, key, frame, kem_capsule, decryption_keys)
+            }
             E2eFramePosition::Continuation { sequence } => {
-                self.process_continuation_frame(from, key, frame, sequence.get(), recipient_kem_b58)
+                self.process_continuation_frame(from, key, frame, sequence.get(), decryption_keys)
             }
         }
     }
 
     /// Decapsulate frame `0`, reject duplicate/re-keying `Initial` frames, enforce final-frame
     /// closure on staged continuations, and drain valid staged continuation frames in order.
-    #[allow(clippy::too_many_arguments)]
     fn process_initial_frame(
         &mut self,
         from: Did,
@@ -255,12 +246,11 @@ impl E2eInboxStreams {
         frame: &E2eStreamFrame,
         kem_capsule: &rings_core::ecc::kem::Secp256k1MlKem768Ciphertext,
         decryption_keys: &[DelegateeKey],
-        recipient_kem_b58: String,
     ) -> crate::error::Result<Vec<E2eEvent>> {
         if self.active.contains_key(&key) {
             return Ok(Vec::new());
         }
-        let (root_secret, plaintext) = match stream::decrypt_initial_frame_with_delegatee_keys(
+        let opened = match stream::decrypt_initial_frame_with_delegatee_keys(
             frame,
             kem_capsule,
             decryption_keys,
@@ -277,21 +267,26 @@ impl E2eInboxStreams {
                 return Ok(Vec::new());
             }
         };
+        let recipient_kem_b58 = opened
+            .recipient_public_key
+            .to_base58_check()
+            .map_err(|_| crate::error::Error::InvalidData)?;
         let mut events = vec![stream_frame_event(
             from,
             frame,
             recipient_kem_b58.clone(),
-            &plaintext,
+            &opened.plaintext,
         )?];
         let staged = self.take_pending_stream(&key);
-        let mut stream_state = ActiveInboxStream::from_initial(frame, root_secret);
+        let mut stream_state =
+            ActiveInboxStream::from_initial(frame, opened.root_secret, recipient_kem_b58);
         if !frame.is_final {
             for (seq, cont_frame) in staged {
                 if let Some(pt) = stream_state.try_open_continuation(&cont_frame, seq) {
                     events.push(stream_frame_event(
                         from,
                         &cont_frame,
-                        recipient_kem_b58.clone(),
+                        stream_state.recipient_kem_b58.clone(),
                         &pt,
                     )?);
                 }
@@ -309,7 +304,7 @@ impl E2eInboxStreams {
         key: InboxStreamKey,
         frame: &E2eStreamFrame,
         sequence: u64,
-        recipient_kem_b58: String,
+        decryption_keys: &[DelegateeKey],
     ) -> crate::error::Result<Vec<E2eEvent>> {
         if let Some(stream_state) = self.active.get_mut(&key) {
             let Some(pt) = stream_state.try_open_continuation(frame, sequence) else {
@@ -318,11 +313,14 @@ impl E2eInboxStreams {
             return Ok(vec![stream_frame_event(
                 from,
                 frame,
-                recipient_kem_b58,
+                stream_state.recipient_kem_b58.clone(),
                 &pt,
             )?]);
         }
-        if sequence <= REORDER_WINDOW {
+        let has_recipient_candidate = decryption_keys
+            .iter()
+            .any(|key| key.kem_public_key_ref().secp256k1() == frame.recipient_public_key);
+        if has_recipient_candidate && sequence <= REORDER_WINDOW {
             self.stage_pending_continuation(key, sequence, frame);
         }
         Ok(Vec::new())

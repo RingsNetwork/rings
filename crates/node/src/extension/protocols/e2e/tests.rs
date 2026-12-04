@@ -15,6 +15,8 @@ use rings_core::ecc::SecretKey;
 
 use super::*;
 
+mod kem_rotation;
+
 /// The fixed hybrid KEM secret key the test streams are encrypted to.
 fn recipient_key() -> Secp256k1MlKem768SecretKey {
     let k256 =
