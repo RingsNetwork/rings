@@ -681,6 +681,24 @@ impl OnionAdmissionState {
             .map(|charge| Charged::new(cell, charge))
     }
 
+    /// Charge `u(b)` for an additional hybrid KEM decapsulation attempt (for example, trying a
+    /// retained pre-rotation key during the rotation grace window after the active key's MAC did
+    /// not match), so every decapsulation is paid for before it runs.
+    ///
+    /// # Errors
+    ///
+    /// The [`OnionChargeRejection`] if the link is no longer live or lacks budget; nothing is
+    /// charged and the caller must not attempt the next decapsulation.
+    pub(crate) fn charge_peel_attempt(
+        &mut self,
+        now_ms: u128,
+        link: OnionAdmissionLink,
+        class: crate::onion::sphinx::class::OnionLoopClass,
+    ) -> Result<(), OnionChargeRejection> {
+        let units = OnionAdmissionUnits(class.units());
+        self.charge_units(now_ms, link, units).map(drop)
+    }
+
     /// The step `δ` on `Charge(link, u)`: charge a cell received on `link` to its connection
     /// slot's ledger (using its reserved floor `f` first and the shared pool `P` for any overflow)
     /// and to the global ledger, both or neither, before its key is computed. Only a live link is
