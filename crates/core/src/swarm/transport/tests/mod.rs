@@ -594,8 +594,33 @@ async fn pending_peer_with_key(
 
 /// [`pending_peer_with_key`], with the callback's inbound clock injected when `clock` is
 /// given, so a test drives the session leases' and reassembly's time itself.
+///
+/// Synthetic inbound unit tests inject plaintext frames directly without running step-1 KEM
+/// answer decapsulation, so this helper explicitly clears the keyed-link marker after reserving
+/// the attempt. Tests exercising encrypted link frames use [`pending_keyed_peer`].
 #[cfg(feature = "dummy")]
 async fn pending_peer_with(
+    transport: &Arc<SwarmTransport>,
+    peer_key: SecretKey,
+    clock: Option<Arc<Mutex<u128>>>,
+) -> Result<PendingPeer> {
+    let pending = pending_keyed_peer_with(transport, peer_key, clock).await?;
+    if let Some(attempt) = pending.attempt {
+        transport.link_keys.remove_attempt(attempt);
+    }
+    Ok(pending)
+}
+
+/// Like [`pending_peer`], but retains the step-0 KEM offer and keyed-attempt marker so tests can
+/// complete the 1-RTT KEM handshake and exercise `FrameKind::Encrypted` and fail-closed checks.
+#[cfg(feature = "dummy")]
+async fn pending_keyed_peer(transport: &Arc<SwarmTransport>) -> Result<PendingPeer> {
+    pending_keyed_peer_with(transport, SecretKey::random(), None).await
+}
+
+/// Shared implementation of [`pending_peer_with`] and [`pending_keyed_peer`].
+#[cfg(feature = "dummy")]
+async fn pending_keyed_peer_with(
     transport: &Arc<SwarmTransport>,
     peer_key: SecretKey,
     clock: Option<Arc<Mutex<u128>>>,

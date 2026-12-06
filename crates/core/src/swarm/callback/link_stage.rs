@@ -133,13 +133,20 @@ impl BoundCallback {
                 }
             },
             None => {
-                if bound_link.is_some()
-                    && matches!(
+                if let Some(attempt) = bound_link {
+                    if matches!(
                         self.processor.pending_connection_gate(peer).await?,
                         InboundGate::Superseded | InboundGate::Refused
-                    )
-                {
-                    return Ok(OpenedLinkFrame::SupersededOrRefused);
+                    ) {
+                        return Ok(OpenedLinkFrame::SupersededOrRefused);
+                    }
+                    if self.processor.logical.transport.link_keys.is_keyed(attempt) {
+                        self.processor.record_receive_failure_now(peer).await;
+                        return Err(crate::error::Error::InvalidMessage(
+                            "missing link session keys on keyed connection".to_owned(),
+                        )
+                        .into());
+                    }
                 }
                 msg.clone()
             }

@@ -426,23 +426,36 @@ impl SwarmTransport {
                 Ok(InitialOfferStep::Completed)
             }
             HandshakeStep::SendFinal(bytes) => {
-                self.ensure_outbound_step_size(
-                    attempt,
-                    bytes.len(),
-                    "checking initial final handshake size",
-                )
-                .await?;
-                self.ensure_negotiated_max_message_size_or_abandon(
-                    attempt,
-                    pending.connection(),
-                    "completing 1-step handshake",
-                )
-                .await?;
-                Ok(InitialOfferStep::Send(ConnectNode::one_step_offer(
-                    bytes,
-                    self.dht_protocol_mode(),
-                    self.dht.relay_custody(),
-                )))
+                #[cfg(not(any(test, feature = "dummy")))]
+                {
+                    let _ = bytes;
+                    let err = Error::InvalidMessage(
+                        "unkeyed OneStepOffer is disabled in production builds".to_owned(),
+                    );
+                    return Err(self
+                        .classify_step_failure(attempt, err, "rejecting unkeyed 1-step offer")
+                        .await?);
+                }
+                #[cfg(any(test, feature = "dummy"))]
+                {
+                    self.ensure_outbound_step_size(
+                        attempt,
+                        bytes.len(),
+                        "checking initial final handshake size",
+                    )
+                    .await?;
+                    self.ensure_negotiated_max_message_size_or_abandon(
+                        attempt,
+                        pending.connection(),
+                        "completing 1-step handshake",
+                    )
+                    .await?;
+                    Ok(InitialOfferStep::Send(ConnectNode::one_step_offer(
+                        bytes,
+                        self.dht_protocol_mode(),
+                        self.dht.relay_custody(),
+                    )))
+                }
             }
             HandshakeStep::Send(bytes) => {
                 self.ensure_outbound_step_size(
@@ -664,6 +677,12 @@ impl SwarmTransport {
                 "initial connection offer expected step_index 0, got {}",
                 offer_msg.step.step_index()
             )));
+        }
+        #[cfg(not(any(test, feature = "dummy")))]
+        if offer_msg.step == ConnectStep::OneStepOffer {
+            return Err(Error::InvalidMessage(
+                "unkeyed OneStepOffer is disabled in production builds".to_owned(),
+            ));
         }
         offer_msg.validate_link_kem()?;
         if !self.accepts_connection_node(offer_msg) {

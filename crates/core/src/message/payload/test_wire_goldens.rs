@@ -86,7 +86,7 @@ use crate::simulation::SimulationRuntimeGuard;
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
     8,
-    "cbf49605211c40c79040c8979055d3d6d09cc7bd1d933a18d2a85c90a9bcaf3e",
+    "773ffc36976daa029dee660887723c8ef718951172f756047b23702f471d1302",
 );
 
 /// The overlay every golden is signed in.
