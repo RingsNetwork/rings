@@ -801,7 +801,7 @@ mod tests {
 
     #[test]
     fn initiator_decapsulate_rejects_wrong_public_key_and_tampered_confirm_tag() {
-        let mut rng = Hc128Rng::seed_from_u64(1411_16);
+        let mut rng = Hc128Rng::seed_from_u64(141_116);
         let init_did = Did::from(ethereum_types::H160::from([0x11; 20]));
         let resp_did = Did::from(ethereum_types::H160::from([0x22; 20]));
         let network_id = 1_u32;

@@ -150,7 +150,7 @@ pub(crate) fn hop_admit(
 
 /// Run `Hop_i` on one cell received from `from` at `now`; see the module diagram. `relays` is
 /// whether this node registers `relay`, and `is_client_tag` recognises the tags of its own loops.
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn hop<K: Borrow<Secp256k1MlKem768SecretKey>>(
     admission: &mut OnionAdmissionState,
     keys: &[K],

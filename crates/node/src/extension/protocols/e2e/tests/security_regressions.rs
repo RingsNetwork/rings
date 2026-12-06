@@ -163,7 +163,7 @@ fn test_noisy_sender_cannot_evict_another_senders_in_progress_stream() {
     let victim_frames = encrypt_stream_with_rng(
         victim_payload,
         victim_stream_id,
-        victim_session.delegatee_public_key(),
+        victim_session.delegatee_did(),
         recipient_kem_pk.clone(),
         10,
         &mut rng,
@@ -192,7 +192,7 @@ fn test_noisy_sender_cannot_evict_another_senders_in_progress_stream() {
         let flood_frames = encrypt_stream_with_rng(
             b"flood",
             flood_id,
-            noisy_session.delegatee_public_key(),
+            noisy_session.delegatee_did(),
             recipient_kem_pk.clone(),
             64,
             &mut rng,
@@ -212,7 +212,7 @@ fn test_noisy_sender_cannot_evict_another_senders_in_progress_stream() {
         let flood_frames = encrypt_stream_with_rng(
             b"flood-live-multi-frame",
             flood_id,
-            noisy_session.delegatee_public_key(),
+            noisy_session.delegatee_did(),
             recipient_kem_pk.clone(),
             8,
             &mut rng,
@@ -266,7 +266,7 @@ fn test_noisy_sender_cannot_evict_another_senders_pending_unkeyed_stream() {
     let victim_frames = encrypt_stream_with_rng(
         victim_payload,
         victim_stream_id,
-        victim_session.delegatee_public_key(),
+        victim_session.delegatee_did(),
         recipient_kem_pk.clone(),
         12,
         &mut rng,
@@ -294,7 +294,7 @@ fn test_noisy_sender_cannot_evict_another_senders_pending_unkeyed_stream() {
         let flood_frames = encrypt_stream_with_rng(
             b"flood-pending-stream",
             flood_id,
-            noisy_session.delegatee_public_key(),
+            noisy_session.delegatee_did(),
             recipient_kem_pk.clone(),
             8,
             &mut rng,
@@ -340,7 +340,7 @@ fn test_inbox_streams_expire_after_reorder_deadline_and_zeroize_root_secret() {
     let live_frames = encrypt_stream_with_rng(
         b"expires-if-stalled",
         live_id,
-        sender_session.delegatee_public_key(),
+        sender_session.delegatee_did(),
         recipient_kem_pk.clone(),
         8,
         &mut rng,
@@ -352,7 +352,7 @@ fn test_inbox_streams_expire_after_reorder_deadline_and_zeroize_root_secret() {
     let pending_frames = encrypt_stream_with_rng(
         b"pending-expires-too",
         pending_id,
-        sender_session.delegatee_public_key(),
+        sender_session.delegatee_did(),
         recipient_kem_pk,
         8,
         &mut rng,
@@ -415,7 +415,7 @@ fn test_global_eviction_prefers_tombstones_over_other_senders_live_streams() {
     let victim_frames = encrypt_stream_with_rng(
         victim_payload,
         victim_id,
-        victim_session.delegatee_public_key(),
+        victim_session.delegatee_did(),
         recipient_kem_pk.clone(),
         10,
         &mut rng,
@@ -447,7 +447,7 @@ fn test_global_eviction_prefers_tombstones_over_other_senders_live_streams() {
             let frames = encrypt_stream_with_rng(
                 b"done",
                 sid,
-                sender.delegatee_public_key(),
+                sender.delegatee_did(),
                 recipient_kem_pk.clone(),
                 64,
                 &mut rng,

@@ -331,45 +331,45 @@ impl OnionCircuitShell {
         let now_ms = self.clock.now_ms();
         self.renew_if_rolled_back(now_ms)?;
         let keys = scope.lifecycle().onion_kem_keys_at(now_ms);
-        let (link, charged) = {
+        let charged_result = {
             let mut admission = lock(&self.admission)?;
-            match hop_charge(&mut admission, from, now_ms, cell) {
-                Ok(pair) => pair,
-                Err(rejection) => {
-                    tracing::debug!(%from, ?rejection, "refuse an onion cell uncharged");
-                    return Ok(());
-                }
-            }
+            hop_charge(&mut admission, from, now_ms, cell)
         };
-        let tag = charged.value().loop_tag();
-        let outcome = if self.tags.expects(from, &tag) {
-            OnionHopOutcome::Returned {
-                tag,
-                cell: charged.settle(),
-            }
-        } else {
-            // Hybrid KEM decapsulation and AEZ carry decipherment run outside `self.admission` so
-            // link facts and witnesses never block behind cryptographic work; additional key
-            // attempts during rotation grace briefly re-lock to charge `u(b)` before decapsulating.
-            match hop_peel(charged, &keys, |class| {
-                let mut admission =
-                    lock(&self.admission).map_err(|_| OnionChargeRejection::LinkNotLive)?;
-                admission.charge_peel_attempt(now_ms, link, class)
-            }) {
-                Ok(peeled) => {
-                    let admitted = {
-                        let mut admission = lock(&self.admission)?;
-                        hop_admit(&mut admission, peeled, self.relays, now_ms)
-                    };
-                    match admitted {
-                        Ok(admitted) => admitted.step().map_or_else(
-                            |error| OnionHopOutcome::Dropped(error.into()),
-                            OnionHopOutcome::Stepped,
-                        ),
+        let outcome = match charged_result {
+            Err(rejection) => OnionHopOutcome::Refused(rejection),
+            Ok((link, charged)) => {
+                let tag = charged.value().loop_tag();
+                if self.tags.expects(from, &tag) {
+                    OnionHopOutcome::Returned {
+                        tag,
+                        cell: charged.settle(),
+                    }
+                } else {
+                    // Hybrid KEM decapsulation and AEZ carry decipherment run outside
+                    // `self.admission` so link facts and witnesses never block behind
+                    // cryptographic work; additional key attempts during rotation grace briefly
+                    // re-lock to charge `u(b)` before decapsulating.
+                    match hop_peel(charged, &keys, |class| {
+                        let mut admission =
+                            lock(&self.admission).map_err(|_| OnionChargeRejection::LinkNotLive)?;
+                        admission.charge_peel_attempt(now_ms, link, class)
+                    }) {
+                        Ok(peeled) => {
+                            let admitted = {
+                                let mut admission = lock(&self.admission)?;
+                                hop_admit(&mut admission, peeled, self.relays, now_ms)
+                            };
+                            match admitted {
+                                Ok(admitted) => admitted.step().map_or_else(
+                                    |error| OnionHopOutcome::Dropped(error.into()),
+                                    OnionHopOutcome::Stepped,
+                                ),
+                                Err(drop) => OnionHopOutcome::Dropped(drop),
+                            }
+                        }
                         Err(drop) => OnionHopOutcome::Dropped(drop),
                     }
                 }
-                Err(drop) => OnionHopOutcome::Dropped(drop),
             }
         };
         if matches!(

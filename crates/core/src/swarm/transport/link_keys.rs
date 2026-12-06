@@ -129,7 +129,7 @@ impl LinkKeyStore {
 
     /// Remove only the installed session keys for `attempt`, keeping its keyed-attempt marker
     /// intact to witness fail-closed rejection in unit tests.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "dummy"))]
     pub(crate) fn remove_session_for_test(&self, attempt: PendingConnectionAttempt) {
         self.sessions
             .write()
