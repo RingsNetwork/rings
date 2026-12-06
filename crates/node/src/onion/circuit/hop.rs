@@ -23,8 +23,9 @@
 //!
 //! Laws (tested in `circuit::tests::test_hop`):
 //!
-//! - **Paid.** Every outcome but `Refused` charged `u(b)` exactly once, before any ECDH; a
-//!   `Refused` cell was neither charged nor peeled.
+//! - **Paid.** Every outcome but `Refused` charged `u(b)` before the first decapsulation, and
+//!   each additional decapsulation attempt against a retained key during rotation grace charges
+//!   another `u(b)` before running; a `Refused` cell was neither charged nor peeled.
 //! - **At most once** (L9). A layer `(x, ν)` reaches `Relayed` or `Consumed` at most once per
 //!   epoch; its replay is `Dropped(Admission(Replayed))`.
 //! - **Identity** (L1). A `Relayed` cell has the received class and length, and its carry is the
@@ -39,12 +40,17 @@ use std::borrow::Borrow;
 use rings_core::dht::Did;
 use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 
+use super::admission::OnionAdmissionLink;
 use super::admission::OnionAdmissionRejection;
 use super::admission::OnionAdmissionState;
 use super::admission::OnionChargeRejection;
+use crate::onion::sphinx::cell::Charged;
+use crate::onion::sphinx::cell::OnionAdmittedCell;
 use crate::onion::sphinx::cell::OnionCell;
+use crate::onion::sphinx::cell::OnionPeeledCell;
 use crate::onion::sphinx::cell::OnionStep;
 use crate::onion::sphinx::cell::OnionStepError;
+use crate::onion::sphinx::class::OnionLoopClass;
 use crate::onion::sphinx::header::OnionLoopTag;
 use crate::onion::sphinx::header::OnionPeelError;
 use crate::onion::sphinx::layer::OnionLayerApplication;
@@ -88,8 +94,63 @@ pub(crate) enum OnionHopDrop {
     Step(#[from] OnionStepError),
 }
 
+/// Phase 1 of `Hop_i` (under admission lock): verify `from` is live and charge `u(b)` before any
+/// header inspection or decapsulation.
+pub(crate) fn hop_charge(
+    admission: &mut OnionAdmissionState,
+    from: Did,
+    now_ms: u128,
+    cell: OnionCell,
+) -> Result<(OnionAdmissionLink, Charged<OnionCell>), OnionChargeRejection> {
+    let link = admission
+        .live_link(from)
+        .ok_or(OnionChargeRejection::LinkNotLive)?;
+    let charged = admission.charge(now_ms, link, cell)?;
+    Ok((link, charged))
+}
+
+/// Phase 2 of `Hop_i` (outside admission lock): peel the charged cell's header, invoking
+/// `charge_retry` before each additional decapsulation attempt beyond the first key.
+pub(crate) fn hop_peel<K, F>(
+    charged: Charged<OnionCell>,
+    keys: &[K],
+    mut charge_retry: F,
+) -> Result<Charged<OnionPeeledCell>, OnionHopDrop>
+where
+    K: Borrow<Secp256k1MlKem768SecretKey>,
+    F: FnMut(OnionLoopClass) -> Result<(), OnionChargeRejection>,
+{
+    charged
+        .peel_with_charge(keys, |class| charge_retry(class).is_ok())
+        .map_err(OnionHopDrop::from)
+}
+
+/// Phase 3 of `Hop_i` (under admission lock): check relay policy and next-hop liveness, then
+/// admit the peeled layer (epoch, validity window, replay).
+pub(crate) fn hop_admit(
+    admission: &mut OnionAdmissionState,
+    peeled: Charged<OnionPeeledCell>,
+    relays: bool,
+    now_ms: u128,
+) -> Result<OnionAdmittedCell, OnionHopDrop> {
+    if peeled.value().head().application == OnionLayerApplication::Relay {
+        if !relays {
+            return Err(OnionHopDrop::NotRelay);
+        }
+        // Decided on the head before replay admission and carry decipherment so an unforwardable
+        // relay cell neither burns `(x, ν)` in the replay filter nor deciphers the slot.
+        if admission.live_link(peeled.value().head().next).is_none() {
+            return Err(OnionHopDrop::NextNotLive);
+        }
+    }
+    peeled
+        .admit(admission, now_ms)
+        .map_err(OnionHopDrop::Admission)
+}
+
 /// Run `Hop_i` on one cell received from `from` at `now`; see the module diagram. `relays` is
 /// whether this node registers `relay`, and `is_client_tag` recognises the tags of its own loops.
+#[cfg(test)]
 pub(crate) fn hop<K: Borrow<Secp256k1MlKem768SecretKey>>(
     admission: &mut OnionAdmissionState,
     keys: &[K],
@@ -99,11 +160,8 @@ pub(crate) fn hop<K: Borrow<Secp256k1MlKem768SecretKey>>(
     now_ms: u128,
     cell: OnionCell,
 ) -> OnionHopOutcome {
-    let Some(link) = admission.live_link(from) else {
-        return OnionHopOutcome::Refused(OnionChargeRejection::LinkNotLive);
-    };
-    let charged = match admission.charge(now_ms, link, cell) {
-        Ok(charged) => charged,
+    let (link, charged) = match hop_charge(admission, from, now_ms, cell) {
+        Ok(pair) => pair,
         Err(rejection) => return OnionHopOutcome::Refused(rejection),
     };
     let tag = charged.value().loop_tag();
@@ -113,23 +171,15 @@ pub(crate) fn hop<K: Borrow<Secp256k1MlKem768SecretKey>>(
             cell: charged.settle(),
         };
     }
-    let peeled = match charged.peel(keys) {
+    let peeled = match hop_peel(charged, keys, |class| {
+        admission.charge_peel_attempt(now_ms, link, class)
+    }) {
         Ok(peeled) => peeled,
-        Err(error) => return OnionHopOutcome::Dropped(error.into()),
+        Err(drop) => return OnionHopOutcome::Dropped(drop),
     };
-    if peeled.value().head().application == OnionLayerApplication::Relay {
-        if !relays {
-            return OnionHopOutcome::Dropped(OnionHopDrop::NotRelay);
-        }
-        // Decided on the head before replay admission and carry decipherment so an unforwardable
-        // relay cell neither burns `(x, ν)` in the replay filter nor deciphers the slot.
-        if admission.live_link(peeled.value().head().next).is_none() {
-            return OnionHopOutcome::Dropped(OnionHopDrop::NextNotLive);
-        }
-    }
-    let admitted = match peeled.admit(admission, now_ms) {
+    let admitted = match hop_admit(admission, peeled, relays, now_ms) {
         Ok(admitted) => admitted,
-        Err(rejection) => return OnionHopOutcome::Dropped(OnionHopDrop::Admission(rejection)),
+        Err(drop) => return OnionHopOutcome::Dropped(drop),
     };
     admitted.step().map_or_else(
         |error| OnionHopOutcome::Dropped(error.into()),

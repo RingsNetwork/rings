@@ -631,11 +631,31 @@ impl OnionCompactHeader {
 ///
 /// `keys` lists the hop's active `Secp256k1MlKem768SecretKey` followed by any retained unexpired
 /// previous keys across rotation.
+#[cfg(test)]
 pub(super) fn peel_in_place<K: Borrow<Secp256k1MlKem768SecretKey>>(
     bytes: &mut [u8; ONION_HEADER_BYTES],
     class: OnionLoopClass,
     keys: &[K],
 ) -> Result<OnionLayer, OnionPeelError> {
+    peel_in_place_with(bytes, class, keys, || true)
+}
+
+/// Peel `χ_i` in place inside `bytes`, invoking `authorize_retry` before each additional
+/// decapsulation attempt beyond the first key in `keys`.
+///
+/// Random link cover fails at the 33-byte SEC1 curve-point check before any decapsulation or
+/// retry authorization occurs. If `authorize_retry` returns `false`, peeling stops immediately
+/// without decapsulating under the next key.
+pub(super) fn peel_in_place_with<K, F>(
+    bytes: &mut [u8; ONION_HEADER_BYTES],
+    class: OnionLoopClass,
+    keys: &[K],
+    mut authorize_retry: F,
+) -> Result<OnionLayer, OnionPeelError>
+where
+    K: Borrow<Secp256k1MlKem768SecretKey>,
+    F: FnMut() -> bool,
+{
     let (routing_bytes, mac_bytes) = bytes
         .split_last_chunk_mut::<ONION_HEADER_MAC_BYTES>()
         .ok_or(OnionPeelError::Invalid)?;
@@ -652,19 +672,22 @@ pub(super) fn peel_in_place<K: Borrow<Secp256k1MlKem768SecretKey>>(
         Secp256k1MlKem768Ciphertext::from_bytes(ct_raw).map_err(|_| OnionPeelError::Invalid)?;
     let expected_mac = OnionHeaderMac(*mac_bytes);
 
-    let kdf = keys
-        .iter()
-        .find_map(|key| {
-            let ss = key
-                .borrow()
-                .decapsulate(ONION_KEM_DOMAIN, &ciphertext)
-                .ok()?;
-            let kdf = hkdf_extract(HEADER_KDF_SALT, &[ct_raw.as_slice(), ss.as_slice()]);
-            let mac_key: Zeroizing<[u8; MAC_KEY_BYTES]> = hkdf_expand(&kdf, &[MAC_INFO]);
-            bool::from(compute_header_mac(&mac_key, class, routing_bytes).ct_eq(&expected_mac))
-                .then_some(kdf)
-        })
-        .ok_or(OnionPeelError::Invalid)?;
+    let mut matched_kdf = None;
+    for (attempt, key) in keys.iter().enumerate() {
+        if attempt > 0 && !authorize_retry() {
+            break;
+        }
+        let Ok(ss) = key.borrow().decapsulate(ONION_KEM_DOMAIN, &ciphertext) else {
+            continue;
+        };
+        let kdf = hkdf_extract(HEADER_KDF_SALT, &[ct_raw.as_slice(), ss.as_slice()]);
+        let mac_key: Zeroizing<[u8; MAC_KEY_BYTES]> = hkdf_expand(&kdf, &[MAC_INFO]);
+        if bool::from(compute_header_mac(&mac_key, class, routing_bytes).ct_eq(&expected_mac)) {
+            matched_kdf = Some(kdf);
+            break;
+        }
+    }
+    let kdf = matched_kdf.ok_or(OnionPeelError::Invalid)?;
 
     let stream_key: Zeroizing<[u8; STREAM_KEY_BYTES]> = hkdf_expand(&kdf, &[STREAM_INFO]);
     let (layer_mask, slot_masks) = expand_stream_masks(&stream_key);

@@ -11,8 +11,9 @@
 //! in place and deciphers the slot in place, so the buffer it received is the buffer it forwards.
 //!
 //! **Paid peeling** (#834 L9, #843, #1404). [`Charged`] pairs a cell with the affine token of the
-//! one charge admission took for it, so every hybrid KEM decapsulation is paid for, exactly once,
-//! with the units of the cell's own class.
+//! initial charge admission took for it, and each additional decapsulation attempt against a
+//! retained rotation key charges another `u(b)` before decapsulating, so every hybrid KEM
+//! decapsulation is paid for with the units of the cell's own class.
 
 use core::fmt;
 use std::borrow::Borrow;
@@ -28,7 +29,7 @@ use super::carry::OnionCarryValue;
 use super::carry::OnionOpenError;
 use super::carry::OnionValueTooWide;
 use super::class::OnionLoopClass;
-use super::header::peel_in_place;
+use super::header::peel_in_place_with;
 use super::header::OnionCompactHeader;
 use super::header::OnionHeader;
 use super::header::OnionHeaderRoute;
@@ -65,8 +66,14 @@ use crate::onion::signature::OnionShape;
 pub(crate) const ONION_SURB_BYTES: usize =
     ONION_DID_BYTES + ONION_COMPACT_HEADER_BYTES + ONION_CARRY_SEED_BYTES + ONION_EXPIRY_BYTES;
 
+/// `|υ_full| = |next| + |χ| + |σ| + |x| = 20 + 18,580 + 32 + 8 = 18,640`, the logical byte
+/// footprint of a full peeled reply block created at a symbol hop.
+pub(crate) const ONION_FULL_SURB_BYTES: usize =
+    ONION_DID_BYTES + ONION_HEADER_BYTES + ONION_CARRY_SEED_BYTES + ONION_EXPIRY_BYTES;
+
 // At `KiB32` (`C₀ - 1 = 14,171` B), a `Credit` frame holds `floor(14,166 / 2,760) = 5` SURBs.
 const _: () = assert!(ONION_SURB_BYTES == 2760);
+const _: () = assert!(ONION_FULL_SURB_BYTES == 18_640);
 
 /// One cell `(b, w)` of a loop edge, `w = χ ‖ y`.
 pub(crate) struct OnionCell {
@@ -300,16 +307,22 @@ impl OnionCell {
         carry::open(key, self.bytes, ONION_HEADER_BYTES..end)
     }
 
-    /// Peel `χ_i` in place under the hop's hybrid KEM keys.
-    fn peel<K: Borrow<Secp256k1MlKem768SecretKey>>(
+    /// Peel `χ_i` in place under the hop's hybrid KEM keys, calling `authorize_retry` before
+    /// each decapsulation attempt beyond the first key.
+    fn peel_with_charge<K, F>(
         mut self,
         keys: &[K],
-    ) -> Result<OnionPeeledCell, OnionPeelError> {
+        authorize_retry: F,
+    ) -> Result<OnionPeeledCell, OnionPeelError>
+    where
+        K: Borrow<Secp256k1MlKem768SecretKey>,
+        F: FnMut() -> bool,
+    {
         let header = self
             .bytes
             .first_chunk_mut::<ONION_HEADER_BYTES>()
             .ok_or(OnionPeelError::Invalid)?;
-        let layer = peel_in_place(header, self.class, keys)?;
+        let layer = peel_in_place_with(header, self.class, keys, authorize_retry)?;
         Ok(OnionPeeledCell {
             class: self.class,
             layer,
@@ -346,13 +359,31 @@ impl Charged<OnionCell> {
     }
 
     /// Peel the charged cell's header under the hop's hybrid KEM keys (`current` followed by
-    /// unexpired `retained` keys).
+    /// unexpired `retained` keys), calling `authorize_retry` before each additional decapsulation
+    /// attempt beyond the first key.
+    pub(crate) fn peel_with_charge<K, F>(
+        self,
+        keys: &[K],
+        mut authorize_retry: F,
+    ) -> Result<Charged<OnionPeeledCell>, OnionPeelError>
+    where
+        K: Borrow<Secp256k1MlKem768SecretKey>,
+        F: FnMut(OnionLoopClass) -> bool,
+    {
+        let Self { value, charge } = self;
+        let class = value.class();
+        value
+            .peel_with_charge(keys, || authorize_retry(class))
+            .map(|peeled| Charged::new(peeled, charge))
+    }
+
+    /// Peel the charged cell's header in tests without additional retry charging.
+    #[cfg(test)]
     pub(crate) fn peel<K: Borrow<Secp256k1MlKem768SecretKey>>(
         self,
         keys: &[K],
     ) -> Result<Charged<OnionPeeledCell>, OnionPeelError> {
-        let Self { value, charge } = self;
-        value.peel(keys).map(|peeled| Charged::new(peeled, charge))
+        self.peel_with_charge(keys, |_| true)
     }
 }
 
@@ -471,6 +502,27 @@ impl OnionSurb {
         self.next
     }
 
+    /// Logical byte footprint of this reply block (`18,640` B for a full peeled header, `2,760` B
+    /// for a compact `Credit` reply block), used to enforce SURB pool memory budgets.
+    pub(crate) const fn footprint_bytes(&self) -> usize {
+        match self.header {
+            SurbHeader::Full(_) => ONION_FULL_SURB_BYTES,
+            SurbHeader::Compact(_) => ONION_SURB_BYTES,
+        }
+    }
+
+    /// Construct a synthetic full-header reply block for SURB pool byte-budget unit tests.
+    #[cfg(test)]
+    pub(crate) fn full_for_test(class: OnionLoopClass, next: Did, expiry: OnionExpiry) -> Self {
+        Self {
+            class,
+            next,
+            header: SurbHeader::Full(OnionHeader::of(&[0x5a; ONION_HEADER_BYTES])),
+            outbound: OnionSegmentSeed::new([0x33; ONION_CARRY_SEED_BYTES]),
+            expiry,
+        }
+    }
+
     /// `σ_υ`, for the seed law.
     #[cfg(test)]
     pub(crate) const fn outbound(&self) -> &OnionSegmentSeed {
@@ -530,6 +582,11 @@ impl OnionCreditSurb {
         }
     }
 
+    /// `next_υ`, the first relay of this compact credit reply block's return path.
+    pub(crate) const fn next(&self) -> Did {
+        self.next
+    }
+
     /// Encode `next (20 B) ‖ χ_compact (2,700 B) ‖ σ_υ (32 B) ‖ x_υ (8 B)` (`2,760` bytes) into `bytes`.
     pub(crate) fn encode_into(&self, bytes: &mut Vec<u8>) {
         bytes.extend_from_slice(&encode_next(self.next));
@@ -538,15 +595,20 @@ impl OnionCreditSurb {
         bytes.extend_from_slice(&encode_expiry(self.expiry));
     }
 
-    /// Decode a `2,760`-byte `Credit` reply block for `class`, rejecting off-grid expiries.
+    /// Decode a `2,760`-byte `Credit` reply block for `class`, rejecting off-grid expiries and
+    /// the zero/default DID as `next`.
     pub(crate) fn decode(class: OnionLoopClass, bytes: &[u8]) -> Option<Self> {
         let (next, rest) = bytes.split_first_chunk::<ONION_DID_BYTES>()?;
+        let next = decode_next(*next);
+        if next == Did::default() {
+            return None;
+        }
         let (header, rest) = rest.split_first_chunk::<ONION_COMPACT_HEADER_BYTES>()?;
         let (outbound, rest) = rest.split_first_chunk::<ONION_CARRY_SEED_BYTES>()?;
         let expiry = <[u8; ONION_EXPIRY_BYTES]>::try_from(rest).ok()?;
         Some(Self {
             class,
-            next: decode_next(*next),
+            next,
             header: Box::new(OnionCompactHeader::of(header)),
             outbound: OnionSegmentSeed::new(*outbound),
             expiry: decode_expiry(expiry)?,

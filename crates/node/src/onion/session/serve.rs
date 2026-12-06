@@ -81,6 +81,8 @@ use super::exit::OnionExitEffect;
 use super::exit::OnionExitSession;
 use super::exit::OnionWorldRead;
 use super::frame::OnionFrame;
+use super::pool::OnionSurbBudget;
+use super::pool::ONION_EXIT_SURB_BUDGET_BYTES;
 use super::session_sleep;
 use super::OnionSessionArguments;
 use super::OnionSessionId;
@@ -280,6 +282,8 @@ struct OnionExitShared<W> {
     clock: SharedClock,
     /// The sessions.
     sessions: Mutex<OnionExitTable>,
+    /// Shared per-exit SURB byte budget across all live sessions of this symbol.
+    surb_budget: Arc<OnionSurbBudget>,
     /// Test-only clock override (milliseconds since epoch) for deterministic expiry tests.
     #[cfg(all(test, rings_native))]
     clock_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
@@ -333,6 +337,7 @@ impl<W: OnionWorld> OnionExitSessions<W> {
                 link_sender,
                 clock,
                 sessions: Mutex::new(OnionExitTable::default()),
+                surb_budget: Arc::new(OnionSurbBudget::new(ONION_EXIT_SURB_BUDGET_BYTES)),
                 #[cfg(all(test, rings_native))]
                 clock_ms: None,
                 #[cfg(all(test, rings_native))]
@@ -358,6 +363,9 @@ impl<W: OnionWorld> OnionInterpretation for OnionExitSessions<W> {
         let arguments = OnionSessionArguments::decode(&arguments).ok_or(Error::InvalidData)?;
         let frame =
             OnionFrame::decode(surb.class(), value.as_slice()).map_err(|_| Error::InvalidData)?;
+        if !credit_frame_admissible_for_local(&frame, scope.did()) {
+            return Err(Error::InvalidData);
+        }
         let loop_input = OnionExitInput {
             frame,
             surb,
@@ -439,6 +447,17 @@ impl<W: OnionWorld> OnionInterpretation for OnionExitSessions<W> {
     }
 }
 
+/// Reject `Credit` frames containing any reply block whose `next` hop is the local exit DID or
+/// the default (zero) DID.
+fn credit_frame_admissible_for_local(frame: &OnionFrame, local_did: Did) -> bool {
+    match frame {
+        OnionFrame::Credit { surbs, .. } => surbs
+            .iter()
+            .all(|credit| credit.next() != local_did && credit.next() != Did::default()),
+        OnionFrame::Data { .. } | OnionFrame::Fin { .. } | OnionFrame::Abort { .. } => true,
+    }
+}
+
 impl<W: OnionWorld> OnionExitSessions<W> {
     /// Answer a loop of a session this exit does not hold ([`reply_to_unheld`]), queued on the
     /// link without waiting, as a relay would: the evaluation never blocks on a dead session.
@@ -511,7 +530,11 @@ async fn drive<W: OnionWorld>(
     mut inbound: mpsc::Receiver<OnionExitInput>,
     created_at_ms: u128,
 ) {
-    let mut machine = OnionExitSession::new(arguments.digest, created_at_ms);
+    let mut machine = OnionExitSession::new_with_budget(
+        arguments.digest,
+        created_at_ms,
+        Arc::clone(&shared.surb_budget),
+    );
     let mut world: Option<OnionOpenWorld<W>> = None;
     let mut reading: Fuse<WorldRead<W::Reader>> = Fuse::terminated();
     let mut writing: Fuse<WorldWrite<W::Writer>> = Fuse::terminated();
@@ -922,6 +945,9 @@ mod tests {
             link_sender: OnionLinkSender::default(),
             clock: std::sync::Arc::new(rings_core::utils::SystemClock),
             sessions: Mutex::new(OnionExitTable::default()),
+            surb_budget: std::sync::Arc::new(super::OnionSurbBudget::new(
+                super::ONION_EXIT_SURB_BUDGET_BYTES,
+            )),
             clock_ms: None,
             tick_period: super::ONION_EXIT_SESSION_TICK,
             write_timeout: super::ONION_EXIT_WRITE_TIMEOUT,
@@ -1216,6 +1242,9 @@ mod tests {
             link_sender: OnionLinkSender::default(),
             clock: std::sync::Arc::new(rings_core::utils::SystemClock),
             sessions: Mutex::new(OnionExitTable::default()),
+            surb_budget: std::sync::Arc::new(super::OnionSurbBudget::new(
+                super::ONION_EXIT_SURB_BUDGET_BYTES,
+            )),
             clock_ms: Some(clock),
             tick_period: std::time::Duration::from_millis(5),
             write_timeout: super::ONION_EXIT_WRITE_TIMEOUT,
@@ -1313,6 +1342,9 @@ mod tests {
             link_sender: OnionLinkSender::default(),
             clock: std::sync::Arc::new(rings_core::utils::SystemClock),
             sessions: Mutex::new(OnionExitTable::default()),
+            surb_budget: std::sync::Arc::new(super::OnionSurbBudget::new(
+                super::ONION_EXIT_SURB_BUDGET_BYTES,
+            )),
             clock_ms: Some(clock),
             tick_period: std::time::Duration::from_millis(5),
             write_timeout: super::ONION_EXIT_WRITE_TIMEOUT,
@@ -1404,6 +1436,9 @@ mod tests {
             link_sender: OnionLinkSender::default(),
             clock: std::sync::Arc::new(rings_core::utils::SystemClock),
             sessions: Mutex::new(OnionExitTable::default()),
+            surb_budget: std::sync::Arc::new(super::OnionSurbBudget::new(
+                super::ONION_EXIT_SURB_BUDGET_BYTES,
+            )),
             clock_ms: Some(std::sync::Arc::clone(&clock)),
             tick_period: std::time::Duration::from_millis(5),
             write_timeout: super::ONION_EXIT_WRITE_TIMEOUT,
@@ -1534,6 +1569,9 @@ mod tests {
             link_sender: OnionLinkSender::default(),
             clock: std::sync::Arc::new(rings_core::utils::SystemClock),
             sessions: Mutex::new(OnionExitTable::default()),
+            surb_budget: std::sync::Arc::new(super::OnionSurbBudget::new(
+                super::ONION_EXIT_SURB_BUDGET_BYTES,
+            )),
             clock_ms: Some(std::sync::Arc::clone(&clock)),
             tick_period: std::time::Duration::from_millis(5),
             write_timeout: super::ONION_EXIT_WRITE_TIMEOUT,
@@ -1615,6 +1653,9 @@ mod tests {
             link_sender: OnionLinkSender::default(),
             clock: std::sync::Arc::new(rings_core::utils::SystemClock),
             sessions: Mutex::new(OnionExitTable::default()),
+            surb_budget: std::sync::Arc::new(super::OnionSurbBudget::new(
+                super::ONION_EXIT_SURB_BUDGET_BYTES,
+            )),
             clock_ms: Some(std::sync::Arc::clone(&clock)),
             tick_period: std::time::Duration::from_secs(10),
             write_timeout: std::time::Duration::from_millis(25),
@@ -1677,6 +1718,26 @@ mod tests {
         assert!(
             shared.accounting.admit(&policy, peer).is_ok(),
             "lease released after write timeout"
+        );
+    }
+
+    /// Optional hardening #4: `Credit` frames whose reply block targets the local exit DID are
+    /// rejected, while reply blocks targeting another relay DID are accepted.
+    #[test]
+    fn test_credit_frame_rejects_local_next_did() {
+        let surb = fixture_credit_surb(9);
+        let surb_next = surb.next();
+        let frame = crate::onion::session::frame::OnionFrame::Credit {
+            mark: crate::onion::session::frame::OnionSequence::FIRST,
+            surbs: vec![surb],
+        };
+        assert!(
+            !super::credit_frame_admissible_for_local(&frame, surb_next),
+            "credit SURB pointing to local exit DID is rejected"
+        );
+        assert!(
+            super::credit_frame_admissible_for_local(&frame, Did::from(42_u32)),
+            "credit SURB pointing to a remote relay DID is accepted"
         );
     }
 }
