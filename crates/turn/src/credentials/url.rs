@@ -31,7 +31,7 @@ pub fn decode_turn_kem_pubkey(encoded: &str) -> Result<Secp256k1MlKem768PublicKe
     } else {
         base58_monero::decode_check(trimmed).map_err(|_| Error::PublicKeyBadFormat)?
     };
-    Secp256k1MlKem768PublicKey::from_bytes(&raw)
+    Ok(Secp256k1MlKem768PublicKey::from_bytes(&raw)?)
 }
 
 /// Attach `?kem=<base58check(server_kem_pubkey)>` (or `&kem=...`) to a `turn://`, `turns://`,

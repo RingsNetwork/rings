@@ -585,7 +585,7 @@ mod tests {
         let delegatee_key = DelegateeKey::new_with_seckey(&SecretKey::random())?;
         let kem_pk = crate::onion::tests::fixture::fixture_kem_for_delegatee(&delegatee_key)
             .public_key()
-            .map_err(Error::CoreError)?;
+            .map_err(|e| Error::CoreError(e.into()))?;
         Ok(OnionRouteHop::new(
             delegatee_key.delegator_did(),
             delegatee_key.delegatee_public_key(),

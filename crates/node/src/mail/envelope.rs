@@ -168,7 +168,8 @@ pub fn seal(
         &mail_aad(recipient.did),
         &recipient.encryption_key,
         rng,
-    )?;
+    )
+    .map_err(rings_core::error::Error::from)?;
     let ciphertext = rings_codec::serialize(&sealed)?;
     let slices = ciphertext.chunks(MAIL_CHUNK_SLICE_MAX);
     let chunks = slices.len();

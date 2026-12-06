@@ -1014,9 +1014,8 @@ pub fn ensure_public_key_matches_did(public_key: PublicKey<33>, expected: Did) -
 
 /// Validate that `public_key` decodes to a valid non-identity secp256k1 curve point.
 pub fn ensure_valid_public_key(public_key: PublicKey<33>) -> Result<()> {
-    let _: NonIdentityPoint<Secp256k1> = public_key
-        .try_into()
-        .map_err(|err: rings_core::error::Error| E2eError::InvalidPublicKey(err.to_string()))?;
+    let _ = NonIdentityPoint::<Secp256k1>::try_from(public_key)
+        .map_err(|err| E2eError::InvalidPublicKey(err.to_string()))?;
     Ok(())
 }
 

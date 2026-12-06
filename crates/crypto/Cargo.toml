@@ -52,6 +52,9 @@ tiny-keccak = { version = "2.0.1", features = ["keccak"] }
 tracing = "0.1.37"
 zeroize = { workspace = true }
 
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom = { version = "0.2.16", features = ["js"] }
+
 [dev-dependencies]
 rand_hc = "0.3.1"
 serde_json = "1.0.70"
