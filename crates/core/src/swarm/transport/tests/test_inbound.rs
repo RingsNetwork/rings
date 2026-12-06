@@ -541,7 +541,7 @@ async fn test_keyed_link_rejects_unencrypted_frames_and_verifies_slh_dsa_relayed
     let local_did = resp_transport.dht.did;
 
     // 1. Key `pending`'s connection generation via the 1-RTT `Secp256k1MlKem768` handshake.
-    let pending = pending_peer(&resp_transport).await?;
+    let pending = pending_keyed_peer(&resp_transport).await?;
     let attempt = pending.attempt()?;
     let peer_did = pending.peer;
     let ConnectLinkKem::Offer(offer_pk) = resp_transport.counter_offer_link_kem(attempt, false)?
@@ -651,17 +651,45 @@ async fn test_keyed_link_rejects_unencrypted_frames_and_verifies_slh_dsa_relayed
         .map_err(|err| Error::InvalidMessage(err.to_string()))?;
     assert_eq!(recorder.observed(), 1);
 
+    // 3c. Fail-closed keyed link: removing the installed session while `attempt` remains admitted
+    // must reject a plaintext frame instead of falling back to plaintext, and outbound send must
+    // also fail closed.
+    resp_transport.link_keys.remove_session_for_test(attempt);
+    assert!(resp_transport.link_keys.is_keyed(attempt));
+    assert!(resp_transport.link_keys.session(attempt).is_none());
+    let plaintext_res = pending
+        .callback
+        .on_admitted_message_for_test(&peer_did.to_string(), &honest_inner)
+        .await;
+    assert!(
+        matches!(
+            plaintext_res.as_ref().map_err(|e| e.downcast_ref::<Error>()),
+            Err(Some(Error::InvalidMessage(msg))) if msg.contains("missing link session keys")
+        ),
+        "plaintext frame on admitted keyed attempt after session removal must fail closed, got {plaintext_res:?}"
+    );
+    assert_eq!(failed_receive_count(&resp_measure, peer_did)?, 3);
+    assert_eq!(recorder.observed(), 1);
+
+    // Outbound send path must also fail closed when `AdmittedConnection` is keyed without keys.
+    let admitted = resp_transport
+        .admitted_send_connection(peer_did)?
+        .expect("attempt remains admitted");
+    assert!(admitted.is_keyed());
+    assert!(admitted.link_keys().is_none());
+
     // 4. Late `FrameKind::Encrypted` arriving on a retired/superseded generation after
     // `link_keys.remove_attempt` is dropped silently without charging `FailedToReceive`.
     let late_sealed = peer_keys.seal_frame(&honest_inner, None)?;
     resp_transport.disconnect(peer_did).await?;
     assert!(resp_transport.link_keys.session(attempt).is_none());
+    assert!(!resp_transport.link_keys.is_keyed(attempt));
     pending
         .callback
         .on_admitted_message_for_test(&peer_did.to_string(), &late_sealed)
         .await
         .map_err(|err| Error::InvalidMessage(err.to_string()))?;
-    assert_eq!(failed_receive_count(&resp_measure, peer_did)?, 2);
+    assert_eq!(failed_receive_count(&resp_measure, peer_did)?, 3);
     assert_eq!(recorder.observed(), 1);
     Ok(())
 }

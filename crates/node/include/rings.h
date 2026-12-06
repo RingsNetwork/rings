@@ -81,14 +81,14 @@ void rings_node_provider_destroy(struct ProviderHandle *provider_ptr);
  *
  * String pointers, `storage_path` included, must be valid null-terminated
  * UTF-8 strings, and `signer` must be non-NULL. `signer` receives `(proof,
- * out, out_cap)` where `out_cap` is the byte capacity of `out` (96 bytes, the
- * widest supported signature). It must write at most `out_cap` signature bytes
- * matching `account_type` (65 for `eip191`/`secp256k1`/`bip137`, 64 for
- * `ed25519`/`secp256r1`, 96 for `bls12-381`) into `out` and return the number
- * of bytes written, or `0` on failure. Returns NULL when provider creation
- * fails, a store that cannot be opened or an invalid signature length
- * included. The returned handle must be released exactly once with
- * `rings_node_provider_destroy`.
+ * out, out_cap)` where `out_cap` is the byte capacity of `out` (7856 bytes,
+ * the widest supported signature). It must write at most `out_cap` signature
+ * bytes matching `account_type` (65 for `eip191`/`secp256k1`/`bip137`, 64 for
+ * `ed25519`/`secp256r1`, 96 for `bls12-381`, 2420 for `ml-dsa-44`, 7856 for
+ * `slh-dsa-sha2-128s`) into `out` and return the number of bytes written, or
+ * `0` on failure. Returns NULL when provider creation fails, a store that
+ * cannot be opened or an invalid signature length included. The returned handle
+ * must be released exactly once with `rings_node_provider_destroy`.
  */
 struct ProviderHandle *rings_node_new_provider_with_callback(uint32_t network_id,
                                                              const char *ice_server,

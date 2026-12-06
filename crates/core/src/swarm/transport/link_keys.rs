@@ -12,6 +12,7 @@
 #![deny(missing_docs)]
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -38,12 +39,15 @@ pub(super) struct PendingLinkKemOffer {
     pub(super) public: Secp256k1MlKem768PublicKey,
 }
 
-/// Synchronized leaf side-table mapping connection generations to their pending KEM offers and
-/// established [`LinkSessionKeys`].
+/// Synchronized leaf side-table mapping connection generations to their pending KEM offers,
+/// keyed-link markers, and established [`LinkSessionKeys`].
 #[derive(Default)]
 pub(crate) struct LinkKeyStore {
     /// Initiator ephemeral KEM offers awaiting step-`1` responder encapsulation.
     offers: Mutex<BTreeMap<PendingConnectionAttempt, PendingLinkKemOffer>>,
+    /// Connection generations that negotiated a multi-step KEM handshake and must fail closed
+    /// (never fall back to plaintext) whenever their session keys are absent.
+    keyed_attempts: RwLock<BTreeSet<PendingConnectionAttempt>>,
     /// Established directional AEAD + hop-MAC session keys per connection generation.
     sessions: RwLock<BTreeMap<PendingConnectionAttempt, Arc<LinkSessionKeys>>>,
 }
@@ -86,6 +90,23 @@ impl LinkKeyStore {
             .remove(&attempt)
     }
 
+    /// Mark `attempt` as requiring link-layer encryption (fail-closed if session keys are absent).
+    fn mark_keyed(&self, attempt: PendingConnectionAttempt) {
+        self.keyed_attempts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(attempt);
+    }
+
+    /// Return whether `attempt` entered a keyed KEM handshake and therefore requires link
+    /// encryption on both send and receive paths.
+    pub(crate) fn is_keyed(&self, attempt: PendingConnectionAttempt) -> bool {
+        self.keyed_attempts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&attempt)
+    }
+
     /// Install established [`LinkSessionKeys`] for `attempt`.
     fn insert_session(&self, attempt: PendingConnectionAttempt, keys: Arc<LinkSessionKeys>) {
         self.sessions
@@ -106,11 +127,25 @@ impl LinkKeyStore {
             .cloned()
     }
 
-    /// Scrub both any pending KEM offer and any established session keys for `attempt` (zeroizing
-    /// secret material once the last reference drops).
+    /// Remove only the installed session keys for `attempt`, keeping its keyed-attempt marker
+    /// intact to witness fail-closed rejection in unit tests.
+    #[cfg(test)]
+    pub(crate) fn remove_session_for_test(&self, attempt: PendingConnectionAttempt) {
+        self.sessions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&attempt);
+    }
+
+    /// Scrub any pending KEM offer, keyed-attempt marker, and established session keys for
+    /// `attempt` (zeroizing secret material once the last reference drops).
     pub(crate) fn remove_attempt(&self, attempt: PendingConnectionAttempt) {
         self.offers
             .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&attempt);
+        self.keyed_attempts
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&attempt);
         self.sessions
@@ -157,6 +192,7 @@ impl SwarmTransport {
             sk.public_key().map(|pk| (sk, pk))
         })?;
         self.install_link_keys(attempt, |store| {
+            store.mark_keyed(attempt);
             store.insert_offer(attempt, PendingLinkKemOffer {
                 secret,
                 public: public.clone(),
@@ -195,7 +231,7 @@ impl SwarmTransport {
         offer_msg.validate_link_kem()?;
         match &offer_msg.link_kem {
             ConnectLinkKem::Offer(peer_pk) => {
-                let (ct, keys) = self.rng.with_rng(|rng| {
+                let (answer, keys) = self.rng.with_rng(|rng| {
                     LinkSessionKeys::responder_encapsulate(
                         self.network_id,
                         peer,
@@ -205,9 +241,10 @@ impl SwarmTransport {
                     )
                 })?;
                 self.install_link_keys(attempt, |store| {
+                    store.mark_keyed(attempt);
                     store.insert_session(attempt, Arc::new(keys));
                 })?;
-                Ok(ConnectLinkKem::Answer(ct))
+                Ok(ConnectLinkKem::Answer(answer))
             }
             ConnectLinkKem::None => Ok(ConnectLinkKem::None),
             ConnectLinkKem::Answer(_) => Err(Error::InvalidMessage(
@@ -229,7 +266,7 @@ impl SwarmTransport {
         if answer_msg.step.step_index() != 1 {
             return Ok(());
         }
-        let ConnectLinkKem::Answer(ref ct) = answer_msg.link_kem else {
+        let ConnectLinkKem::Answer(ref answer) = answer_msg.link_kem else {
             return Err(Error::InvalidMessage(
                 "step-1 ConnectNode answer missing ConnectLinkKem::Answer".to_owned(),
             ));
@@ -244,7 +281,7 @@ impl SwarmTransport {
             self.dht.did,
             peer,
             &offer.secret,
-            ct,
+            answer,
         )?;
         self.install_link_keys(attempt, |store| {
             store.insert_session(attempt, Arc::new(keys));

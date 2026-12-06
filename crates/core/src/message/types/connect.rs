@@ -12,6 +12,7 @@ use crate::ecc::kem::Secp256k1MlKem768Ciphertext;
 use crate::ecc::kem::Secp256k1MlKem768PublicKey;
 use crate::error::Error;
 use crate::error::Result;
+use crate::swarm::link_crypto::LINK_KEY_CONFIRM_BYTES;
 
 /// DHT protocol mode that must match before two peers join the same DHT.
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, Eq, PartialEq)]
@@ -241,6 +242,17 @@ impl ConnectStep {
     }
 }
 
+/// Step-`1` responder hybrid KEM answer carrying the encapsulation ciphertext and its `32`-byte
+/// key-confirmation tag (`#1402`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LinkKemAnswer {
+    /// Hybrid `Secp256k1MlKem768` encapsulation ciphertext.
+    pub ciphertext: Secp256k1MlKem768Ciphertext,
+    /// `32`-byte HKDF-derived key-confirmation tag proving the responder derived the same link
+    /// root secret over `(network_id, initiator_did, responder_did, offer_pk, ciphertext)`.
+    pub confirm_tag: [u8; LINK_KEY_CONFIRM_BYTES],
+}
+
 /// 1-RTT post-quantum hybrid `Secp256k1MlKem768` key-encapsulation material carried inline inside
 /// [`ConnectNode`] (`#928`, `#1402`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -249,8 +261,9 @@ pub enum ConnectLinkKem {
     None,
     /// Step-`0` initiator ephemeral hybrid KEM public key (`ConnectStep::InitialOffer`).
     Offer(Secp256k1MlKem768PublicKey),
-    /// Step-`1` responder hybrid KEM ciphertext (`ConnectStep::FinalAnswer` or step-`1` continuation).
-    Answer(Secp256k1MlKem768Ciphertext),
+    /// Step-`1` responder hybrid KEM ciphertext and key-confirmation tag (`ConnectStep::FinalAnswer`
+    /// or step-`1` continuation).
+    Answer(LinkKemAnswer),
 }
 
 /// Unified connect-signaling message (`Message::Connect`) for both initiator offers/continuations
@@ -437,7 +450,7 @@ impl ConnectNode {
         handshake: impl Into<Bytes>,
         dht_protocol_mode: DhtProtocolMode,
         relay_custody: RelayCustody,
-        kem_answer: Secp256k1MlKem768Ciphertext,
+        kem_answer: LinkKemAnswer,
     ) -> Self {
         Self::from_raw(
             ConnectStep::FinalAnswer,
@@ -459,15 +472,22 @@ impl ConnectNode {
             .expect("deterministic test KEM offer public key")
     }
 
-    /// Deterministic valid [`Secp256k1MlKem768Ciphertext`] fixture for unit and golden tests.
+    /// Deterministic valid [`LinkKemAnswer`] fixture for unit and golden tests.
     #[cfg(test)]
-    pub(crate) fn test_kem_answer() -> Secp256k1MlKem768Ciphertext {
+    pub(crate) fn test_kem_answer() -> LinkKemAnswer {
         use rand::SeedableRng;
         let mut rng = rand_hc::Hc128Rng::seed_from_u64(0x1402_a55e);
         let pk = Self::test_kem_offer();
-        let (ct, _) = pk
+        let (ciphertext, root_secret) = pk
             .encapsulate_with_rng(b"rings-core:test-kem-answer", &mut rng)
             .expect("deterministic test KEM answer ciphertext");
-        ct
+        let confirm_tag = crate::swarm::link_crypto::derive_key_confirm_tag_for_test(
+            b"rings-core:test-kem-answer",
+            &root_secret,
+        );
+        LinkKemAnswer {
+            ciphertext,
+            confirm_tag,
+        }
     }
 }

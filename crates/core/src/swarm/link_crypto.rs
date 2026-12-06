@@ -46,11 +46,11 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::dht::Did;
-use crate::ecc::kem::Secp256k1MlKem768Ciphertext;
 use crate::ecc::kem::Secp256k1MlKem768PublicKey;
 use crate::ecc::kem::Secp256k1MlKem768SecretKey;
 use crate::error::Error;
 use crate::error::Result;
+use crate::message::LinkKemAnswer;
 
 /// Sentinel lane tag carried by [`FrameKind::Encrypted`] frames emitted outside a numbered
 /// [`ChannelLane`] (for example direct callback unit tests).
@@ -74,6 +74,9 @@ pub const LINK_AEAD_OVERHEAD: usize = ENCRYPTED_FRAME_PREFIX_LEN + 1 + POLY1305_
 /// Truncated `HMAC-SHA256-128` tag width in bytes for [`crate::message::ForwarderProof::LinkMac`].
 pub const LINK_HOP_MAC_BYTES: usize = 16;
 
+/// Byte length of the step-`1` responder key-confirmation tag carried in [`LinkKemAnswer`].
+pub const LINK_KEY_CONFIRM_BYTES: usize = 32;
+
 /// Domain-separation prefix for the hybrid KEM link handshake encapsulation.
 const LINK_KEM_DOMAIN_PREFIX: &[u8] = b"rings-core:link-kem:secp256k1-mlkem768:v1\0";
 
@@ -88,6 +91,8 @@ const INFO_AEAD_R2I: &[u8] = b"rings-core:link-aead:r2i:v1";
 const INFO_HOP_MAC_I2R: &[u8] = b"rings-core:link-hop-mac:i2r:v1";
 /// HKDF info label for responder-to-initiator `HMAC-SHA256-128` hop MAC key.
 const INFO_HOP_MAC_R2I: &[u8] = b"rings-core:link-hop-mac:r2i:v1";
+/// HKDF info label for the step-`1` responder key-confirmation tag.
+const INFO_KEY_CONFIRM_R2I: &[u8] = b"rings-core:link-key-confirm:r2i:v1";
 
 /// Domain-separation prefix for `HMAC-SHA256-128` forwarding-hop MAC transcripts.
 const HOP_MAC_TRANSCRIPT_PREFIX: &[u8] = b"rings-core:link-hop-mac-msg:v1\0";
@@ -334,6 +339,7 @@ fn compute_hop_mac_tag(
     // By RFC 5869 §2.2, `Hkdf::extract(Some(key), msg)` is `HMAC-SHA256(key, msg)` and wipes its
     // internal SHA-256 block state on drop via `sha2`'s `zeroize` feature.
     let (prk, _) = Hkdf::<Sha256>::extract(Some(key), &msg);
+    let prk = Zeroizing::new(prk);
     let mut tag = [0_u8; LINK_HOP_MAC_BYTES];
     if let Some(prefix) = prk.as_slice().get(..LINK_HOP_MAC_BYTES) {
         tag.copy_from_slice(prefix);
@@ -341,73 +347,116 @@ fn compute_hop_mac_tag(
     tag
 }
 
+/// Derive the step-`1` key-confirmation tag for deterministic test fixtures.
+#[cfg(test)]
+pub(crate) fn derive_key_confirm_tag_for_test(
+    domain: &[u8],
+    root_secret: &[u8; 32],
+) -> [u8; LINK_KEY_CONFIRM_BYTES] {
+    let (_, confirm_tag) = LinkSessionKeys::derive_session_and_confirm(
+        domain,
+        root_secret,
+        LinkHandshakeRole::Responder,
+    );
+    *confirm_tag
+}
+
 impl LinkSessionKeys {
     /// Responder-side KEM encapsulation: encapsulate to `initiator_pk` under `(network_id,
-    /// initiator, responder)` and return `(ciphertext, responder_session_keys)`.
+    /// initiator, responder)` and return `(LinkKemAnswer { ciphertext, confirm_tag }, responder_session_keys)`.
     pub(crate) fn responder_encapsulate(
         network_id: u32,
         initiator: Did,
         responder: Did,
         initiator_pk: &Secp256k1MlKem768PublicKey,
         rng: &mut (impl RngCore + CryptoRng),
-    ) -> Result<(Secp256k1MlKem768Ciphertext, Self)> {
+    ) -> Result<(LinkKemAnswer, Self)> {
         let domain = build_kem_domain(network_id, initiator, responder);
-        let (ct, root_secret) = initiator_pk.encapsulate_with_rng(&domain, rng)?;
-        let keys = Self::from_root_secret(&domain, &root_secret, LinkHandshakeRole::Responder);
-        Ok((ct, keys))
+        let (ciphertext, root_secret) = initiator_pk.encapsulate_with_rng(&domain, rng)?;
+        let (keys, confirm_tag) =
+            Self::derive_session_and_confirm(&domain, &root_secret, LinkHandshakeRole::Responder);
+        Ok((
+            LinkKemAnswer {
+                ciphertext,
+                confirm_tag: *confirm_tag,
+            },
+            keys,
+        ))
     }
 
-    /// Initiator-side KEM decapsulation: decapsulate `responder_ct` with `initiator_sk` under
-    /// `(network_id, initiator, responder)` and derive matching initiator session keys.
+    /// Initiator-side KEM decapsulation: decapsulate `responder_answer.ciphertext` with
+    /// `initiator_sk` under `(network_id, initiator, responder)`, verify
+    /// `responder_answer.confirm_tag` in constant time to catch ML-KEM implicit rejection, and
+    /// return matching initiator session keys.
     pub(crate) fn initiator_decapsulate(
         network_id: u32,
         initiator: Did,
         responder: Did,
         initiator_sk: &Secp256k1MlKem768SecretKey,
-        responder_ct: &Secp256k1MlKem768Ciphertext,
+        responder_answer: &LinkKemAnswer,
     ) -> Result<Self> {
         let domain = build_kem_domain(network_id, initiator, responder);
-        let root_secret = initiator_sk.decapsulate(&domain, responder_ct)?;
-        Ok(Self::from_root_secret(
-            &domain,
-            &root_secret,
-            LinkHandshakeRole::Initiator,
-        ))
+        let root_secret = initiator_sk.decapsulate(&domain, &responder_answer.ciphertext)?;
+        let (keys, expected_confirm_tag) =
+            Self::derive_session_and_confirm(&domain, &root_secret, LinkHandshakeRole::Initiator);
+        if !bool::from(expected_confirm_tag.ct_eq(&responder_answer.confirm_tag)) {
+            return Err(Error::InvalidMessage(
+                "link KEM key confirmation failed".to_owned(),
+            ));
+        }
+        Ok(keys)
     }
 
     /// Deterministically derive directional AEAD and hop-MAC keys from `root_secret`.
+    #[cfg(test)]
     pub(crate) fn from_root_secret(
         domain: &[u8],
         root_secret: &[u8; 32],
         role: LinkHandshakeRole,
     ) -> Self {
+        Self::derive_session_and_confirm(domain, root_secret, role).0
+    }
+
+    /// Deterministically derive directional AEAD keys, hop-MAC keys, and the step-`1`
+    /// responder key-confirmation tag from `root_secret`, zeroizing intermediate PRK material.
+    fn derive_session_and_confirm(
+        domain: &[u8],
+        root_secret: &[u8; 32],
+        role: LinkHandshakeRole,
+    ) -> (Self, Zeroizing<[u8; LINK_KEY_CONFIRM_BYTES]>) {
         let mut salt = Vec::with_capacity(LINK_KDF_SALT.len() + domain.len());
         salt.extend_from_slice(LINK_KDF_SALT);
         salt.extend_from_slice(domain);
-        let hkdf = Hkdf::<Sha256>::new(Some(&salt), root_secret);
+        let (prk, hkdf) = Hkdf::<Sha256>::extract(Some(&salt), root_secret);
+        let _prk = Zeroizing::new(prk);
 
         let mut i2r_aead = Zeroizing::new([0_u8; 32]);
         let mut r2i_aead = Zeroizing::new([0_u8; 32]);
         let mut i2r_mac = Zeroizing::new([0_u8; 32]);
         let mut r2i_mac = Zeroizing::new([0_u8; 32]);
+        let mut confirm_tag = Zeroizing::new([0_u8; LINK_KEY_CONFIRM_BYTES]);
         let _ = hkdf.expand(INFO_AEAD_I2R, &mut *i2r_aead);
         let _ = hkdf.expand(INFO_AEAD_R2I, &mut *r2i_aead);
         let _ = hkdf.expand(INFO_HOP_MAC_I2R, &mut *i2r_mac);
         let _ = hkdf.expand(INFO_HOP_MAC_R2I, &mut *r2i_mac);
+        let _ = hkdf.expand(INFO_KEY_CONFIRM_R2I, &mut *confirm_tag);
 
         let (aead_send_key, aead_recv_key, hop_mac_send_key, hop_mac_recv_key) = match role {
             LinkHandshakeRole::Initiator => (i2r_aead, r2i_aead, i2r_mac, r2i_mac),
             LinkHandshakeRole::Responder => (r2i_aead, i2r_aead, r2i_mac, i2r_mac),
         };
 
-        Self {
-            aead_send_key,
-            aead_recv_key,
-            hop_mac_send_key,
-            hop_mac_recv_key,
-            send_sequences: std::array::from_fn(|_| AtomicU64::new(0)),
-            recv_windows: std::array::from_fn(|_| Mutex::new(LaneReplayWindow::default())),
-        }
+        (
+            Self {
+                aead_send_key,
+                aead_recv_key,
+                hop_mac_send_key,
+                hop_mac_recv_key,
+                send_sequences: std::array::from_fn(|_| AtomicU64::new(0)),
+                recv_windows: std::array::from_fn(|_| Mutex::new(LaneReplayWindow::default())),
+            },
+            confirm_tag,
+        )
     }
 
     /// Seal a canonical protocol frame (`Payload`, `CompressedPayload`, `LinkControl`, or
@@ -437,14 +486,14 @@ impl LinkSessionKeys {
         let nonce = build_aead_nonce(lane_tag, seq);
         let aad = build_aead_aad(lane_tag, &seq_bytes);
 
-        let mut plaintext = Vec::with_capacity(1 + inner_body.len());
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(1 + inner_body.len()));
         plaintext.push(inner_kind.byte());
         plaintext.extend_from_slice(inner_body);
 
         let cipher = ChaCha20Poly1305::new(Key::from_slice(self.aead_send_key.as_slice()));
         let sealed = cipher
             .encrypt(Nonce::from_slice(&nonce), Payload {
-                msg: &plaintext,
+                msg: plaintext.as_slice(),
                 aad: &aad,
             })
             .map_err(|_| Error::InvalidMessage("link AEAD encryption failed".to_owned()))?;
@@ -590,7 +639,7 @@ fn decrypt_encrypted_body(
     lane_tag: u8,
     seq_bytes: &[u8; 8],
     ciphertext: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     let seq = u64::from_be_bytes(*seq_bytes);
     let nonce = build_aead_nonce(lane_tag, seq);
     let aad = build_aead_aad(lane_tag, seq_bytes);
@@ -600,6 +649,7 @@ fn decrypt_encrypted_body(
             msg: ciphertext,
             aad: &aad,
         })
+        .map(Zeroizing::new)
         .map_err(|_| Error::InvalidMessage("link AEAD authentication failed".to_owned()))
 }
 
@@ -747,5 +797,64 @@ mod tests {
             &tx_hash,
             &tag
         ));
+    }
+
+    #[test]
+    fn initiator_decapsulate_rejects_wrong_public_key_and_tampered_confirm_tag() {
+        let mut rng = Hc128Rng::seed_from_u64(1411_16);
+        let init_did = Did::from(ethereum_types::H160::from([0x11; 20]));
+        let resp_did = Did::from(ethereum_types::H160::from([0x22; 20]));
+        let network_id = 1_u32;
+
+        let init_kem_sk = Secp256k1MlKem768SecretKey::random_with_rng(&mut rng).expect("init sk");
+        let init_kem_pk = init_kem_sk.public_key().expect("init pk");
+        let other_kem_sk = Secp256k1MlKem768SecretKey::random_with_rng(&mut rng).expect("other sk");
+        let other_kem_pk = other_kem_sk.public_key().expect("other pk");
+
+        // Encapsulate to a different public key: ML-KEM implicit rejection yields a distinct root
+        // secret and explicit key confirmation must fail closed.
+        let (wrong_pk_answer, _) = LinkSessionKeys::responder_encapsulate(
+            network_id,
+            init_did,
+            resp_did,
+            &other_kem_pk,
+            &mut rng,
+        )
+        .expect("responder encapsulate to other pk");
+        let err = LinkSessionKeys::initiator_decapsulate(
+            network_id,
+            init_did,
+            resp_did,
+            &init_kem_sk,
+            &wrong_pk_answer,
+        )
+        .expect_err("wrong public key must fail key confirmation");
+        assert!(
+            matches!(err, Error::InvalidMessage(ref msg) if msg.contains("key confirmation")),
+            "unexpected error: {err:?}"
+        );
+
+        // Tampering with confirm_tag on an otherwise valid ciphertext must also fail.
+        let (mut tampered_answer, _) = LinkSessionKeys::responder_encapsulate(
+            network_id,
+            init_did,
+            resp_did,
+            &init_kem_pk,
+            &mut rng,
+        )
+        .expect("responder encapsulate to init pk");
+        tampered_answer.confirm_tag[0] ^= 0x01;
+        let err = LinkSessionKeys::initiator_decapsulate(
+            network_id,
+            init_did,
+            resp_did,
+            &init_kem_sk,
+            &tampered_answer,
+        )
+        .expect_err("tampered confirm_tag must fail key confirmation");
+        assert!(
+            matches!(err, Error::InvalidMessage(ref msg) if msg.contains("key confirmation")),
+            "unexpected error: {err:?}"
+        );
     }
 }

@@ -588,7 +588,10 @@ mod credential_transport_tests {
             bytes::Bytes::from_static(b"{\"type\":\"answer\"}"),
             DhtProtocolMode::new(1, 1, 1),
             RelayCustody::Holds,
-            ct,
+            rings_core::message::LinkKemAnswer {
+                ciphertext: ct,
+                confirm_tag: [0_u8; 32],
+            },
         )))
     }
 

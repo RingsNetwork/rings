@@ -39,6 +39,26 @@ tag          = u8                 (0 = Payload, 1 = LinkControl, 2 = CompressedP
 Canonical protocol frames (`tag` in `0..=3` or `6`) pass directly through `rings-transport` with zero
 extra wrapper bytes and zero buffer copies.
 
+### Link KEM handshake & explicit key confirmation (`ConnectLinkKem`)
+
+Every multi-step connection handshake (`ConnectStep::InitialOffer` + `ConnectStep::FinalAnswer` or
+step-1 `ConnectStep::Continuation`) establishes per-generation directional `ChaCha20-Poly1305` and
+`HMAC-SHA256-128` hop-MAC keys using an ephemeral `Secp256k1MlKem768` hybrid KEM exchange:
+
+- **Step 0 (`ConnectLinkKem::Offer`)**: carries the initiator's ephemeral `Secp256k1MlKem768PublicKey`
+  (`1,217` bytes) and marks the connection attempt as keyed.
+- **Step 1 (`ConnectLinkKem::Answer(LinkKemAnswer)`)**: carries the responder's
+  `Secp256k1MlKem768Ciphertext` (`1,121` bytes) paired with a `32`-byte HKDF-SHA256 key-confirmation
+  tag (`confirm_tag`, expanded with info `rings-core:link-key-confirm:r2i:v1`) derived from the
+  hybrid KEM root secret bound to `(network_id, initiator_did, responder_did, offer_pk, ciphertext)`.
+- **Explicit key confirmation**: before installing session keys or admitting the connection, the
+  initiator decapsulates `ciphertext`, derives the expected `confirm_tag`, and verifies it in
+  constant time. Any mismatch (including ML-KEM implicit rejection on an encapsulation to a wrong
+  public key or corrupted ciphertext) aborts the handshake cleanly.
+- **Fail-closed keyed links**: once an attempt is marked keyed, both the outbound send path and the
+  inbound receive path reject missing session keys rather than falling back to plaintext frames.
+  Unkeyed `ConnectStep::OneStepOffer` handshakes are restricted to test/dummy builds.
+
 ### Compact `WirePayload`, `PacketRoute`, & sub-signature fragmentation
 
 `WirePayload` factors routing and forwarding-hop proofs into `PacketRoute`, and link fragmentation runs below signatures:

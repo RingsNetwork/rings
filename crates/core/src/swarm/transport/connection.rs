@@ -79,6 +79,8 @@ pub(crate) struct AdmittedConnection {
     attempt: PendingConnectionAttempt,
     /// Overlay network identifier for hop-MAC domain separation.
     network_id: u32,
+    /// Whether `attempt` entered a keyed KEM handshake and must fail closed if `link_keys` is absent.
+    keyed: bool,
     /// Directional AEAD and hop-MAC session keys established for `attempt` (`None` only on
     /// synthetic unkeyed test connections or 0/1-step transports).
     link_keys: Option<Arc<LinkSessionKeys>>,
@@ -95,6 +97,7 @@ impl AdmittedConnection {
     fn new(
         attempt: PendingConnectionAttempt,
         network_id: u32,
+        keyed: bool,
         link_keys: Option<Arc<LinkSessionKeys>>,
         connection: SwarmConnection,
         lifecycle_boundary: ConnectionLifecycleBoundary,
@@ -103,6 +106,7 @@ impl AdmittedConnection {
         Self {
             attempt,
             network_id,
+            keyed,
             link_keys,
             connection,
             lifecycle_boundary,
@@ -118,6 +122,12 @@ impl AdmittedConnection {
     /// Return the overlay `network_id` of this connection.
     pub(crate) const fn network_id(&self) -> u32 {
         self.network_id
+    }
+
+    /// Return whether this connection generation negotiated a keyed KEM handshake and therefore
+    /// must fail closed rather than emit plaintext if its session keys are absent.
+    pub(crate) const fn is_keyed(&self) -> bool {
+        self.keyed
     }
 
     /// Return the established [`LinkSessionKeys`] for this connection generation, if keyed.
@@ -276,6 +286,7 @@ impl SwarmTransport {
             Ok(Some(AdmittedConnection::new(
                 attempt,
                 self.network_id,
+                self.link_keys.is_keyed(attempt),
                 self.link_keys.session(attempt),
                 connection,
                 self.connection_lifecycle.clone(),

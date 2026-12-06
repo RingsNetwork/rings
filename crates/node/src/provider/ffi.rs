@@ -437,11 +437,12 @@ fn wrapped_signer(
 /// # Safety
 ///
 /// String pointers, `storage_path` included, must be valid null-terminated UTF-8 strings, and
-/// `signer` must be non-null. `signer` receives `(proof, out, out_cap)` where `out_cap` is 96
-/// bytes, must write at most `out_cap` signature bytes matching `account_type` (65 for
-/// `eip191`/`secp256k1`/`bip137`, 64 for `ed25519`/`secp256r1`, 96 for `bls12-381`) into `out`,
-/// and must return the written byte count (`0` on failure). Returns NULL when creation fails. The
-/// returned handle must be released exactly once with [`rings_node_provider_destroy`].
+/// `signer` must be non-null. `signer` receives `(proof, out, out_cap)` where `out_cap` is 7856
+/// bytes ([`FFI_MAX_SIGNATURE_LEN`], the widest supported signature), must write at most `out_cap`
+/// signature bytes matching `account_type` (65 for `eip191`/`secp256k1`/`bip137`, 64 for
+/// `ed25519`/`secp256r1`, 96 for `bls12-381`, 2420 for `ml-dsa-44`, 7856 for `slh-dsa-sha2-128s`)
+/// into `out`, and must return the written byte count (`0` on failure). Returns NULL when creation
+/// fails. The returned handle must be released exactly once with [`rings_node_provider_destroy`].
 #[no_mangle]
 pub unsafe extern "C" fn rings_node_new_provider_with_callback(
     network_id: u32,

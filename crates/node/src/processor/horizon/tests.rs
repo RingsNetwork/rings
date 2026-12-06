@@ -594,14 +594,19 @@ fn test_processor_renew_delegatee_key_preserves_three_component_lockstep_invaria
         let entered_b_tx = Arc::clone(&entered_b);
         let release_b_rx = Arc::clone(&release_b);
         let handle_b = std::thread::spawn(move || {
+            use rand::RngCore;
             proc_b.renew_delegatee_key_with(
                 renew_ms_2,
                 |_| {
+                    // Swarm RNG mutex must not be held across `mint`.
+                    let _ = proc_b.rng().lock_rng().next_u64();
                     entered_b_tx.wait();
                     release_b_rx.wait();
                     Ok(k2_for_b)
                 },
                 |next| {
+                    // Swarm RNG mutex must not be held across `persist` (disk I/O).
+                    let _ = proc_b.rng().lock_rng().next_u64();
                     *disk_b.lock().unwrap() = next.clone();
                     Ok(())
                 },

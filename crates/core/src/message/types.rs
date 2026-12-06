@@ -24,6 +24,7 @@ pub use connect::ConnectNode;
 pub use connect::ConnectStep;
 pub use connect::ContinuationStep;
 pub use connect::DhtProtocolMode;
+pub use connect::LinkKemAnswer;
 pub use reconcile::BoundedVec;
 pub use reconcile::EntryReconcileRequest;
 pub use reconcile::EntryReconcileSketch;
