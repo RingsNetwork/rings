@@ -284,8 +284,12 @@ impl Node {
     }
 
     /// Mint, validate, persist, and install a replacement session key at `now_ms` through
-    /// [`SessionKeyRing::renew_with_rng`], updating the swarm transport and session-bound transport
+    /// [`SessionKeyRing::renew_with_kem`], updating the swarm transport and session-bound transport
     /// credentials via a strict two-phase commit (#1153, #1291, #1404).
+    ///
+    /// Pre-generates the replacement onion KEM keypair under a short RNG lock scope so neither
+    /// `mint` nor `persist` (which may perform disk I/O or acquire the swarm RNG) executes while
+    /// holding the RNG mutex.
     pub(crate) fn renew_delegatee_key_with<M, P>(
         &self,
         now_ms: u128,
@@ -296,24 +300,25 @@ impl Node {
         M: FnOnce(&DelegateeKey) -> Result<DelegateeKey>,
         P: FnOnce(&DelegateeKey) -> Result<()>,
     {
-        let (_next, horizon) = self.session_keys.renew_with_rng(
-            now_ms,
-            &mut self.rng().lock_rng(),
-            mint,
-            |_current, next| {
-                let commit_swarm = self
-                    .swarm
-                    .prepare_delegatee_key_rotation(next)
-                    .map_err(Error::CoreError)?;
-                let commit_transport = self
-                    .network_parameters
-                    .prepare_session_key_rotation(self.swarm.transport(), next)?;
-                persist(next)?;
-                commit_swarm.commit();
-                commit_transport();
-                Ok(())
-            },
-        )?;
+        let next_onion_kem = {
+            let mut rng = self.rng().lock_rng();
+            horizon::SessionKeyRing::generate_onion_kem_key(&mut rng)
+        };
+        let (_next, horizon) =
+            self.session_keys
+                .renew_with_kem(now_ms, next_onion_kem, mint, |_current, next| {
+                    let commit_swarm = self
+                        .swarm
+                        .prepare_delegatee_key_rotation(next)
+                        .map_err(Error::CoreError)?;
+                    let commit_transport = self
+                        .network_parameters
+                        .prepare_session_key_rotation(self.swarm.transport(), next)?;
+                    persist(next)?;
+                    commit_swarm.commit();
+                    commit_transport();
+                    Ok(())
+                })?;
         self.registration_readiness.notify_renewal();
         if self.listener_lifecycle_lock.try_lock().is_some() && self.swarm.admitted_edges() > 0 {
             let node = self.clone();
