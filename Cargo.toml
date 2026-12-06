@@ -24,8 +24,10 @@ js-sys = "0.3.98"
 jsonrpc-core = "18.0.0"
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 rings-aez = { path = "crates/aez", version = "1.0.0-pre.15" }
+rings-algebra = { path = "crates/algebra", version = "1.0.0-pre.15" }
 rings-codec = { path = "crates/codec", version = "1.0.0-pre.15" }
 rings-core = { path = "crates/core", version = "1.0.0-pre.15", default-features = false }
+rings-crypto = { path = "crates/crypto", version = "1.0.0-pre.15", default-features = false }
 rings-derive = { path = "crates/derive", version = "1.0.0-pre.15", default-features = false }
 rings-dns-relay = { path = "crates/dns-relay", version = "1.0.0-pre.15" }
 rings-gateway = { path = "crates/gateway", version = "1.0.0-pre.15" }

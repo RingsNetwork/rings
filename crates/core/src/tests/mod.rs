@@ -710,7 +710,7 @@ pub fn fixed_secret_keys<const N: usize>() -> Result<[SecretKey; N]> {
     let mut keys = FIXED_SECRET_KEY_HEX
         .iter()
         .take(N)
-        .map(|hex| SecretKey::try_from(*hex))
+        .map(|hex| SecretKey::try_from(*hex).map_err(crate::error::Error::from))
         .collect::<Result<Vec<_>>>()?;
     keys.sort_by_key(|key| key.address());
     keys.try_into().map_err(|_| {

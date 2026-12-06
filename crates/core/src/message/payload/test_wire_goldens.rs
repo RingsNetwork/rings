@@ -109,7 +109,7 @@ type Golden = (String, Vec<u8>);
 
 /// The fixed key of the 64-digit hex scalar `n`.
 fn key(n: u8) -> Result<SecretKey> {
-    SecretKey::try_from(format!("{n:064x}").as_str())
+    Ok(SecretKey::try_from(format!("{n:064x}").as_str())?)
 }
 
 /// The session every golden is signed with: account key 0x11 over delegatee key 0x12.

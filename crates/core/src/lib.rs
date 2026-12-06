@@ -71,8 +71,8 @@
 )]
 
 pub mod algebra;
-/// Base58Check encoding and decoding helpers.
-mod base58_check;
+pub use rings_crypto as crypto;
+pub use rings_crypto::base58_check;
 pub mod delegation;
 pub mod dht;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]

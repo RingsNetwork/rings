@@ -938,3 +938,49 @@ pub enum Error {
     #[error("External Javascript error: {0}")]
     JsError(String),
 }
+
+impl From<rings_crypto::error::CryptoError> for Error {
+    fn from(err: rings_crypto::error::CryptoError) -> Self {
+        use rings_crypto::error::CryptoError;
+        match err {
+            CryptoError::BlsInputLengthMismatch => Self::BlsInputLengthMismatch,
+            CryptoError::EccSerializeFailed => Self::EccSerializeFailed,
+            CryptoError::EccDeserializeFailed => Self::EccDeserializeFailed,
+            CryptoError::CurveHasherInitFailed => Self::CurveHasherInitFailed,
+            CryptoError::CurveHasherFailed => Self::CurveHasherFailed,
+            CryptoError::EdDSAPublicKeyBadFormat => Self::EdDSAPublicKeyBadFormat,
+            CryptoError::ECDSAPublicKeyBadFormat => Self::ECDSAPublicKeyBadFormat,
+            CryptoError::Secp256k1PointLiftFailed => Self::Secp256k1PointLiftFailed,
+            CryptoError::ECDSAError(e) => Self::ECDSAError(e),
+            CryptoError::PublicKeyBadFormat => Self::PublicKeyBadFormat,
+            CryptoError::PrivateKeyBadFormat => Self::PrivateKeyBadFormat,
+            CryptoError::InvalidPublicKey => Self::InvalidPublicKey,
+            CryptoError::IdentityElement => Self::IdentityElement,
+            CryptoError::ZeroScalar => Self::ZeroScalar,
+            CryptoError::Encode => Self::Encode,
+            CryptoError::Decode => Self::Decode,
+            CryptoError::BadHexInCache(e) => Self::BadHexInCache(e),
+            CryptoError::BadArrayInCache(e) => Self::BadArrayInCache(e),
+            CryptoError::CodecSerialize(e) => Self::CodecSerialize(e),
+            CryptoError::CodecDeserialize(e) => Self::CodecDeserialize(e),
+            CryptoError::VerifySignatureFailed => Self::VerifySignatureFailed,
+            CryptoError::InvalidRecoverId(id) => Self::InvalidRecoverId(id),
+            CryptoError::InvalidSignatureLength {
+                algorithm,
+                expected,
+                actual,
+            } => Self::InvalidSignatureLength {
+                algorithm,
+                expected,
+                actual,
+            },
+            CryptoError::NonCanonicalSignature => Self::NonCanonicalSignature,
+            CryptoError::MessageEncryptionFailed(msg) => Self::MessageEncryptionFailed(msg),
+            CryptoError::MessageDecryptionFailed(msg) => Self::MessageDecryptionFailed(msg),
+            CryptoError::AeadWrappedKeyBlockCount { expected, actual } => {
+                Self::AeadWrappedKeyBlockCount { expected, actual }
+            }
+            other => Self::InvalidMessage(other.to_string()),
+        }
+    }
+}

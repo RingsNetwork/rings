@@ -400,6 +400,7 @@ pub(crate) enum SimulationRuntimeError {
 /// guard clears both the core effect overrides and the dummy delivery queue.
 pub(crate) struct SimulationRuntimeGuard {
     _exclusive: MutexGuard<'static, ()>,
+    _entropy: rings_crypto::entropy::EntropyOverrideGuard,
     _current_thread: PhantomData<Rc<()>>,
 }
 
@@ -426,8 +427,10 @@ impl SimulationRuntimeGuard {
         RUNTIME.with(|runtime| {
             *runtime.borrow_mut() = Some(SimulationRuntimeState::new(seed, epoch_ms, protection));
         });
+        let entropy = rings_crypto::entropy::EntropyOverrideGuard::install(try_fill_entropy_bytes);
         Ok(Self {
             _exclusive: exclusive,
+            _entropy: entropy,
             _current_thread: PhantomData,
         })
     }

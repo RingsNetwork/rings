@@ -1,0 +1,57 @@
+[package]
+name = "rings-crypto"
+description = "Elliptic-curve, post-quantum lattice, and stateless hash-based cryptography for Rings"
+keywords = ["cryptography", "ecc", "post-quantum", "ml-kem", "ml-dsa"]
+categories = ["cryptography", "wasm"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["curve-ristretto255"]
+curve-ristretto255 = ["dep:curve25519-dalek"]
+entropy-override = []
+
+[dependencies]
+ark-bls12-381 = "0.6.0"
+ark-ec = "0.6.0"
+ark-ff = "0.6.0"
+ark-serialize = "0.6.0"
+ark-std = "0.6.0"
+base58 = "0.2.0"
+base58-monero = { version = "0.3", default-features = false, features = ["check"] }
+chacha20poly1305 = "0.10.1"
+curve25519-dalek = { version = "4.1.3", features = ["zeroize"], optional = true }
+digest = "0.10.7"
+ecdsa = { version = "0.17.0", features = ["algorithm"] }
+ed25519-dalek = "2.2.0"
+elliptic-curve = "0.14.1"
+ethereum-types = "0.14.1"
+fips205 = { version = "0.5.0", default-features = false, features = ["slh-dsa-sha2-128s"] }
+hex = "0.4.3"
+hkdf = "0.13.0"
+k256 = { version = "0.14.0", default-features = false, features = ["alloc", "ecdsa", "precomputed-tables"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"] }
+p256 = { version = "0.14.0", default-features = false, features = ["alloc", "ecdsa", "precomputed-tables"] }
+primeorder = { version = "0.14.0", features = ["std"] }
+rand = { version = "0.8.5", features = ["getrandom"] }
+rings-algebra = { workspace = true }
+rings-codec = { workspace = true }
+serde = { version = "1.0.130", features = ["derive"] }
+sha2 = { version = "0.11.1", features = ["zeroize"] }
+subtle = "2.4.1"
+thiserror = "1"
+tiny-keccak = { version = "2.0.1", features = ["keccak"] }
+tracing = "0.1.37"
+zeroize = { workspace = true }
+
+[dev-dependencies]
+rand_hc = "0.3.1"
+serde_json = "1.0.70"

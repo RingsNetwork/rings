@@ -6,7 +6,7 @@ set -euo pipefail
 # `rings-aez`, `rings-network-policy`, `rings-dns-relay`, and `rings-gateway` must ship
 # before their dependents; `rings-webview` depends on `rings-network-policy` and has no
 # workspace dependents.
-DEFAULT_CRATES="rings-derive rings-codec rings-measure rings-runtime rings-aez rings-network-policy rings-dns-relay rings-gateway rings-webview rings-transport rings-core rings-turn rings-rpc rings-node rings-turn-service rings-tui"
+DEFAULT_CRATES="rings-derive rings-algebra rings-codec rings-crypto rings-measure rings-runtime rings-aez rings-network-policy rings-dns-relay rings-gateway rings-webview rings-transport rings-core rings-turn rings-rpc rings-node rings-turn-service rings-tui"
 CRATES="${RINGS_PUBLISH_CRATES:-$DEFAULT_CRATES}"
 
 # Internal crates that appear as `{ workspace = true }` dependencies of a publishable
@@ -14,7 +14,7 @@ CRATES="${RINGS_PUBLISH_CRATES:-$DEFAULT_CRATES}"
 # crates.io indexing. `rings-webview` and `rings-tui` are omitted: they are published
 # leaf crates and never depended on, so they have no `[workspace.dependencies]` entry to
 # validate.
-DEFAULT_INTERNAL_CRATES="rings-aez rings-codec rings-core rings-derive rings-dns-relay rings-gateway rings-measure rings-network-policy rings-node rings-rpc rings-runtime rings-transport rings-turn"
+DEFAULT_INTERNAL_CRATES="rings-aez rings-algebra rings-codec rings-core rings-crypto rings-derive rings-dns-relay rings-gateway rings-measure rings-network-policy rings-node rings-rpc rings-runtime rings-transport rings-turn"
 INTERNAL_CRATES="${RINGS_INTERNAL_CRATES:-$DEFAULT_INTERNAL_CRATES}"
 ROOT_MANIFEST="Cargo.toml"
 
@@ -31,8 +31,10 @@ USAGE
 manifest_for() {
   case "$1" in
     rings-aez) echo "crates/aez/Cargo.toml" ;;
+    rings-algebra) echo "crates/algebra/Cargo.toml" ;;
     rings-codec) echo "crates/codec/Cargo.toml" ;;
     rings-core) echo "crates/core/Cargo.toml" ;;
+    rings-crypto) echo "crates/crypto/Cargo.toml" ;;
     rings-derive) echo "crates/derive/Cargo.toml" ;;
     rings-dns-relay) echo "crates/dns-relay/Cargo.toml" ;;
     rings-gateway) echo "crates/gateway/Cargo.toml" ;;

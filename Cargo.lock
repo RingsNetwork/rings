@@ -4524,6 +4524,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rings-algebra"
+version = "1.0.0-pre.15"
+
+[[package]]
 name = "rings-codec"
 version = "1.0.0-pre.15"
 dependencies = [
@@ -4547,7 +4551,6 @@ dependencies = [
  "base58-monero",
  "bytes",
  "chacha20poly1305",
- "curve25519-dalek",
  "dashmap 5.5.3",
  "digest 0.10.7",
  "ecdsa 0.17.0",
@@ -4571,7 +4574,9 @@ dependencies = [
  "primeorder 0.14.0",
  "rand 0.8.6",
  "rand_hc",
+ "rings-algebra",
  "rings-codec",
+ "rings-crypto",
  "rings-derive",
  "rings-measure",
  "rings-runtime",
@@ -4598,6 +4603,46 @@ dependencies = [
  "web-sys",
  "web-time",
  "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "rings-crypto"
+version = "1.0.0-pre.15"
+dependencies = [
+ "ark-bls12-381",
+ "ark-ec",
+ "ark-ff",
+ "ark-serialize",
+ "ark-std",
+ "base58",
+ "base58-monero",
+ "chacha20poly1305",
+ "curve25519-dalek",
+ "digest 0.10.7",
+ "ecdsa 0.17.0",
+ "ed25519-dalek",
+ "elliptic-curve 0.14.1",
+ "ethereum-types",
+ "fips205",
+ "hex",
+ "hkdf 0.13.0",
+ "k256",
+ "ml-dsa",
+ "ml-kem",
+ "p256 0.14.0",
+ "primeorder 0.14.0",
+ "rand 0.8.6",
+ "rand_hc",
+ "rings-algebra",
+ "rings-codec",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "thiserror 1.0.69",
+ "tiny-keccak",
+ "tracing",
  "zeroize",
 ]
 

@@ -6,11 +6,11 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 
-use rand::rngs::OsRng;
 use rand::rngs::StdRng;
 use rand::CryptoRng;
 use rand::RngCore;
 use rand::SeedableRng;
+pub use rings_crypto::entropy::SystemEntropy;
 
 /// Version-4 nibble bits for generated UUIDs.
 const UUID_VERSION_4: u8 = 0x40;
@@ -21,51 +21,6 @@ const UUID_RFC4122_VARIANT: u8 = 0x80;
 pub trait CryptoRngCore: RngCore + CryptoRng + Send {}
 
 impl<T: RngCore + CryptoRng + Send> CryptoRngCore for T {}
-
-/// Default entropy source backed by the operating system CSPRNG (or the active thread-local
-/// `dummy_simulation` override during deterministic `dummy` tests).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemEntropy;
-
-impl RngCore for SystemEntropy {
-    fn next_u32(&mut self) -> u32 {
-        let mut bytes = [0_u8; 4];
-        self.fill_bytes(&mut bytes);
-        u32::from_le_bytes(bytes)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0_u8; 8];
-        self.fill_bytes(&mut bytes);
-        u64::from_le_bytes(bytes)
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-        if crate::simulation::try_fill_entropy_bytes(dest) {
-            return;
-        }
-        #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
-        if crate::dummy_simulation::try_fill_entropy_bytes(dest) {
-            return;
-        }
-        OsRng.fill_bytes(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
-        #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-        if crate::simulation::try_fill_entropy_bytes(dest) {
-            return Ok(());
-        }
-        #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
-        if crate::dummy_simulation::try_fill_entropy_bytes(dest) {
-            return Ok(());
-        }
-        OsRng.try_fill_bytes(dest)
-    }
-}
-
-impl CryptoRng for SystemEntropy {}
 
 /// Exclusive lock guard over a [`SharedRng`] stream.
 ///

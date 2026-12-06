@@ -205,17 +205,6 @@ impl SignatureAlgorithm {
         Err(self.signature_length_error(sig.len()))
     }
 
-    /// `sig` as a recoverable signature `r ‖ s ‖ v` of this algorithm, refused with
-    /// [`Error::InvalidSignatureLength`] at any other length: the gate and the conversion in one
-    /// step, for the recovering signers.
-    pub(crate) fn recoverable_signature(
-        self,
-        sig: &[u8],
-    ) -> Result<[u8; RECOVERABLE_SIGNATURE_LEN]> {
-        sig.try_into()
-            .map_err(|_| self.signature_length_error(sig.len()))
-    }
-
     /// The refusal of a signature of `actual` bytes.
     fn signature_length_error(self, actual: usize) -> Error {
         Error::InvalidSignatureLength {
@@ -472,12 +461,12 @@ impl Ed25519SecretKey {
 
     /// Derive the Ed25519 public verification key.
     pub fn public_key(&self) -> Result<PublicKey<33>> {
-        signers::ed25519::public_key(&self.0)
+        Ok(signers::ed25519::public_key(&self.0)?)
     }
 
     /// Sign raw message bytes with this Ed25519 seed.
     pub fn sign_raw(&self, msg: &[u8]) -> Result<[u8; 64]> {
-        signers::ed25519::sign(&self.0, msg)
+        Ok(signers::ed25519::sign(&self.0, msg)?)
     }
 }
 
@@ -518,12 +507,12 @@ impl SigningSecretKey {
     pub fn random_slh_dsa_128s_with_rng(
         rng: &mut (impl RngCore + rand::CryptoRng),
     ) -> Result<Self> {
-        SlhDsa128sSecretKey::random_with_rng(rng).map(Self::SlhDsaSha2_128s)
+        Ok(SlhDsa128sSecretKey::random_with_rng(rng).map(Self::SlhDsaSha2_128s)?)
     }
 
     /// Generate an `SLH-DSA-SHA2-128s` signing secret key using [`SystemEntropy`].
     pub fn random_slh_dsa_128s() -> Result<Self> {
-        SlhDsa128sSecretKey::random().map(Self::SlhDsaSha2_128s)
+        Ok(SlhDsa128sSecretKey::random().map(Self::SlhDsaSha2_128s)?)
     }
 
     /// Generate an Ed25519 signing secret key from an explicit cryptographic RNG.
@@ -538,7 +527,7 @@ impl SigningSecretKey {
 
     /// Generate a BLS12-381 signing secret key from an explicit cryptographic RNG.
     pub fn random_bls12381_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self> {
-        signers::bls::random_sk_with_rng(rng).map(Self::Bls12381)
+        Ok(signers::bls::random_sk_with_rng(rng).map(Self::Bls12381)?)
     }
 
     /// Generate a BLS12-381 signing secret key.
@@ -592,13 +581,13 @@ fn secp256r1_public_key(secret_key: &SecretKey) -> Result<PublicKey<33>> {
         .as_bytes()
         .get(1..)
         .ok_or(Error::PublicKeyBadFormat)?;
-    PublicKey::from_u8(uncompressed)
+    Ok(PublicKey::from_u8(uncompressed)?)
 }
 
 /// Decode a Base58Check-encoded public key requiring an exact `SIZE`-byte payload.
 fn public_key_from_b58m_exact<const SIZE: usize>(value: &str) -> Result<PublicKey<SIZE>> {
     let bytes = crate::base58_check::decode(value).map_err(|_| Error::PublicKeyBadFormat)?;
-    PublicKey::from_exact_u8(&bytes)
+    Ok(PublicKey::from_exact_u8(&bytes)?)
 }
 
 #[cfg(test)]

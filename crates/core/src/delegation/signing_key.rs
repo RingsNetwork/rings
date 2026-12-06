@@ -390,7 +390,7 @@ impl DelegateeKey {
 
     /// Clone the hybrid session `Secp256k1MlKem768PublicKey` (`1,217` bytes) bound to this key.
     pub fn kem_public_key(&self) -> Result<Secp256k1MlKem768PublicKey> {
-        self.kem_secret.public_key()
+        Ok(self.kem_secret.public_key()?)
     }
 
     /// Decapsulate a [`Secp256k1MlKem768Ciphertext`] under `domain` using this delegatee key.
@@ -399,7 +399,7 @@ impl DelegateeKey {
         domain: &[u8],
         ciphertext: &Secp256k1MlKem768Ciphertext,
     ) -> Result<Zeroizing<[u8; HYBRID_KEM_SHARED_SECRET_BYTES]>> {
-        self.kem_secret.decapsulate(domain, ciphertext)
+        Ok(self.kem_secret.decapsulate(domain, ciphertext)?)
     }
 
     /// Decrypt a post-quantum hybrid [`crate::ecc::kem::KemAeadCiphertext`] envelope with this
@@ -409,7 +409,11 @@ impl DelegateeKey {
         sealed: &crate::ecc::kem::KemAeadCiphertext,
         aad: &[u8],
     ) -> Result<Vec<u8>> {
-        crate::ecc::kem::decrypt_kem_aead(sealed, aad, &self.kem_secret)
+        Ok(crate::ecc::kem::decrypt_kem_aead(
+            sealed,
+            aad,
+            &self.kem_secret,
+        )?)
     }
 
     /// Sign `msg` with this hybrid delegatee key using `rng`, returning `2,485` signature bytes on
@@ -419,7 +423,7 @@ impl DelegateeKey {
         msg: &[u8],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Box<[u8; HYBRID_SIGNATURE_BYTES]>> {
-        self.signing_secret.sign_with_rng(msg, rng)
+        Ok(self.signing_secret.sign_with_rng(msg, rng)?)
     }
 
     /// Sign `msg` with this hybrid delegatee key using [`SystemEntropy`].

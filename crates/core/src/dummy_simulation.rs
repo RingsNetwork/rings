@@ -71,6 +71,8 @@ pub struct DummySimulationGuard {
     clock: ManualClock,
     /// Seeded shared RNG installed for this guard's lifetime.
     rng: SharedRng,
+    /// Thread-local [`rings_crypto::entropy::SystemEntropy`] override guard.
+    _entropy: rings_crypto::entropy::EntropyOverrideGuard,
     /// Marker preventing the guard from being sent across threads (`!Send`, `!Sync`).
     _current_thread: PhantomData<Rc<()>>,
 }
@@ -87,9 +89,12 @@ impl DummySimulationGuard {
             let clock = state.clock.clone();
             let rng = state.rng.clone();
             *borrow = Some(state);
+            let entropy =
+                rings_crypto::entropy::EntropyOverrideGuard::install(try_fill_entropy_bytes);
             Ok(Self {
                 clock,
                 rng,
+                _entropy: entropy,
                 _current_thread: PhantomData,
             })
         })
