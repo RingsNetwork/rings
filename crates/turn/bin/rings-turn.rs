@@ -23,6 +23,8 @@ use rings_turn::TurnServerConfig;
 use rings_turn::TurnTicketKeyring;
 use rings_turn::TurnTicketSubject;
 use rings_turn::DEFAULT_MAX_ALLOCATIONS;
+use rings_turn::DEFAULT_MAX_ALLOCATION_SESSION_LIFETIME;
+use rings_turn::DEFAULT_MAX_LEASE_TTL;
 use rings_turn::DEFAULT_MAX_NONCES;
 use rings_turn::DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION;
 use rings_turn::DEFAULT_MAX_RESERVATIONS;
@@ -154,9 +156,21 @@ struct ServerArgs {
     )]
     max_reservation_ttl_secs: u64,
 
-    /// Optional maximum `PrincipalLease` ticket lifetime in seconds.
-    #[arg(long, env = "RINGS_TURN_MAX_LEASE_TTL_SECS")]
-    max_lease_ttl_secs: Option<u64>,
+    /// Maximum `PrincipalLease` ticket lifetime in seconds (`86400s` / 24h default).
+    #[arg(
+        long,
+        env = "RINGS_TURN_MAX_LEASE_TTL_SECS",
+        default_value_t = DEFAULT_MAX_LEASE_TTL.as_secs()
+    )]
+    max_lease_ttl_secs: u64,
+
+    /// Maximum total session lifetime in seconds for a claimed reservation allocation (`86400s` / 24h default).
+    #[arg(
+        long,
+        env = "RINGS_TURN_MAX_ALLOCATION_SESSION_LIFETIME_SECS",
+        default_value_t = DEFAULT_MAX_ALLOCATION_SESSION_LIFETIME.as_secs()
+    )]
+    max_allocation_session_lifetime_secs: u64,
 
     /// Optional interval in seconds at which the symmetric ticket key rotates automatically.
     #[arg(long, env = "RINGS_TURN_TICKET_KEY_ROTATION_SECS")]
@@ -197,8 +211,13 @@ impl ServerArgs {
                 .map_err(|e| format!("invalid --ticket-key 32-byte hex key: {e}"))?,
             None => TurnTicketKeyring::random(),
         };
-        if self.max_lease_ttl_secs == Some(0) {
-            return Err("--max-lease-ttl-secs must be greater than 0 when specified".to_string());
+        if self.max_lease_ttl_secs == 0 {
+            return Err("--max-lease-ttl-secs must be greater than 0".to_string());
+        }
+        if self.max_allocation_session_lifetime_secs == 0 {
+            return Err(
+                "--max-allocation-session-lifetime-secs must be greater than 0".to_string(),
+            );
         }
         let (relay, advertised_ip) = resolve_relay_and_advertised(
             self.listen,
@@ -232,7 +251,10 @@ impl ServerArgs {
                 max_allocations: self.max_allocations.max(1),
                 max_reservations: self.max_reservations,
                 max_reservation_ttl: Duration::from_secs(self.max_reservation_ttl_secs),
-                max_lease_ttl: self.max_lease_ttl_secs.map(Duration::from_secs),
+                max_lease_ttl: Some(Duration::from_secs(self.max_lease_ttl_secs)),
+                max_allocation_session_lifetime: Duration::from_secs(
+                    self.max_allocation_session_lifetime_secs,
+                ),
                 ticket_key_rotation: self
                     .ticket_key_rotation_secs
                     .filter(|&s| s > 0)
@@ -336,7 +358,11 @@ fn execute_mint(args: &MintArgs) -> Result<String, String> {
     let (_ticket, creds) = keyring
         .mint_credentials(TurnTicketSubject::PrincipalLease(args.did), expires_u64)
         .map_err(|e| format!("failed to mint TURN lease credentials: {e}"))?;
-    Ok(creds.apply_to_ice_servers(spec))
+    if spec.contains(';') {
+        Ok(creds.apply_to_ice_servers(spec))
+    } else {
+        Ok(creds.apply_to_ice_server_url(spec))
+    }
 }
 
 #[tokio::main]

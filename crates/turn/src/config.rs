@@ -44,6 +44,18 @@ pub const DEFAULT_MAX_RESERVATIONS: usize = 256;
 /// window.
 pub const DEFAULT_MAX_RESERVATION_TTL: Duration = Duration::from_secs(60);
 
+/// Default upper bound applied to multi-allocation `PrincipalLease` ticket TTLs (`24h`).
+///
+/// Prevents root `Account`-proof leases from receiving unbounded expiry timestamps that would
+/// permanently pin symmetric ticket keys.
+pub const DEFAULT_MAX_LEASE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Default maximum total session duration for a claimed single-use reservation allocation (`24h`).
+///
+/// Clamps cumulative RFC 5766 `Refresh` extensions so an established allocation cannot stay alive
+/// indefinitely and block symmetric ticket key rotation.
+pub const DEFAULT_MAX_ALLOCATION_SESSION_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Default maximum number of active peer IP permissions per TURN allocation.
 pub const DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION: usize = 64;
 
@@ -178,8 +190,12 @@ pub struct TurnServerConfig {
     pub max_reservations: usize,
     /// Upper bound applied to unclaimed [`crate::StatelessTurnTicket`] reservation TTLs.
     pub max_reservation_ttl: Duration,
-    /// Optional upper bound applied to multi-allocation `PrincipalLease` ticket TTLs (`None` = uncapped).
+    /// Optional upper bound applied to multi-allocation `PrincipalLease` ticket TTLs
+    /// (defaults to `Some(DEFAULT_MAX_LEASE_TTL)` = `24h`).
     pub max_lease_ttl: Option<Duration>,
+    /// Hard maximum total session lifetime for a claimed single-use reservation allocation
+    /// (defaults to [`DEFAULT_MAX_ALLOCATION_SESSION_LIFETIME`] = `24h`).
+    pub max_allocation_session_lifetime: Duration,
     /// Optional interval at which `TurnServer` automatically rotates its active symmetric AEAD ticket key.
     /// Retains keys through ticket expiry and live allocations; defers rotation when all 256 IDs
     /// are retained. Explicit operator keys remain pinned for independently issued tickets.
@@ -211,6 +227,10 @@ impl std::fmt::Debug for TurnServerConfig {
             .field("max_reservations", &self.max_reservations)
             .field("max_reservation_ttl", &self.max_reservation_ttl)
             .field("max_lease_ttl", &self.max_lease_ttl)
+            .field(
+                "max_allocation_session_lifetime",
+                &self.max_allocation_session_lifetime,
+            )
             .field("ticket_key_rotation", &self.ticket_key_rotation)
             .field(
                 "max_permissions_per_allocation",
@@ -232,7 +252,7 @@ impl Default for TurnServerConfig {
             listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_TURN_PORT),
             advertised_ip: None,
             realm: DEFAULT_TURN_REALM.to_string(),
-            server_kem_key: crate::credentials::generate_kem_secret_key(
+            server_kem_key: crate::credentials::generate_kem_secret_key_infallible(
                 &mut rings_core::utils::SystemEntropy,
             ),
             ticket_keyring: TurnTicketKeyring::random(),
@@ -242,7 +262,8 @@ impl Default for TurnServerConfig {
             max_allocations: DEFAULT_MAX_ALLOCATIONS,
             max_reservations: DEFAULT_MAX_RESERVATIONS,
             max_reservation_ttl: DEFAULT_MAX_RESERVATION_TTL,
-            max_lease_ttl: None,
+            max_lease_ttl: Some(DEFAULT_MAX_LEASE_TTL),
+            max_allocation_session_lifetime: DEFAULT_MAX_ALLOCATION_SESSION_LIFETIME,
             ticket_key_rotation: None,
             max_permissions_per_allocation: DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION,
             channel_bind_timeout: Duration::ZERO,
@@ -262,7 +283,7 @@ impl TurnServerConfig {
             listen_addr: SocketAddr::new(localhost, 0),
             advertised_ip: None,
             realm: DEFAULT_TURN_REALM.to_string(),
-            server_kem_key: crate::credentials::generate_kem_secret_key(
+            server_kem_key: crate::credentials::generate_kem_secret_key_infallible(
                 &mut rings_core::utils::SystemEntropy,
             ),
             ticket_keyring: TurnTicketKeyring::random(),
@@ -275,7 +296,8 @@ impl TurnServerConfig {
             max_allocations: DEFAULT_MAX_ALLOCATIONS,
             max_reservations: DEFAULT_MAX_RESERVATIONS,
             max_reservation_ttl: DEFAULT_MAX_RESERVATION_TTL,
-            max_lease_ttl: None,
+            max_lease_ttl: Some(DEFAULT_MAX_LEASE_TTL),
+            max_allocation_session_lifetime: DEFAULT_MAX_ALLOCATION_SESSION_LIFETIME,
             ticket_key_rotation: None,
             max_permissions_per_allocation: DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION,
             channel_bind_timeout: Duration::ZERO,

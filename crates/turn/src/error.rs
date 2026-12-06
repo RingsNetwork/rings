@@ -39,6 +39,10 @@ pub enum TurnError {
     #[error("TURN session reservation TTL must be greater than zero")]
     InvalidReservationTtl,
 
+    /// Maximum claimed allocation session lifetime must be non-zero.
+    #[error("TURN maximum allocation session lifetime must be greater than zero")]
+    InvalidAllocationSessionLifetime,
+
     /// Underlying `webrtc-util` connection error.
     #[error("WebRTC util connection error: {0}")]
     Util(#[from] webrtc_util::Error),

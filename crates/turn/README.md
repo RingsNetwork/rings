@@ -148,8 +148,13 @@ Options:
           Maximum lifetime in seconds of an unclaimed session-ticket reservation
           [env: RINGS_TURN_MAX_RESERVATION_TTL_SECS=] [default: 60]
       --max-lease-ttl-secs <MAX_LEASE_TTL_SECS>
-          Optional maximum PrincipalLease ticket lifetime in seconds
-          [env: RINGS_TURN_MAX_LEASE_TTL_SECS=]
+          Maximum PrincipalLease ticket lifetime in seconds (24h default; prevents unbounded
+          Account-proof leases from pinning ticket keys)
+          [env: RINGS_TURN_MAX_LEASE_TTL_SECS=] [default: 86400]
+      --max-allocation-session-lifetime-secs <MAX_ALLOCATION_SESSION_LIFETIME_SECS>
+          Maximum total session lifetime in seconds for a claimed reservation allocation (24h
+          default; clamps cumulative Refresh extensions so ticket keys can always retire)
+          [env: RINGS_TURN_MAX_ALLOCATION_SESSION_LIFETIME_SECS=] [default: 86400]
       --ticket-key-rotation-secs <TICKET_KEY_ROTATION_SECS>
           Optional interval in seconds at which the symmetric ticket key rotates automatically
           [env: RINGS_TURN_TICKET_KEY_ROTATION_SECS=]

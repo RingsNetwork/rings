@@ -83,9 +83,16 @@ pub struct TurnServiceConfig {
     /// Maximum lifetime in seconds of an unclaimed `StatelessTurnTicket` reservation (`60s` default).
     #[serde(default = "default_turn_max_reservation_ttl_secs")]
     pub max_reservation_ttl_secs: u64,
-    /// Optional maximum lifetime in seconds of a multi-allocation `PrincipalLease` ticket.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Maximum lifetime in seconds of a multi-allocation `PrincipalLease` ticket (`86400s` / 24h default).
+    #[serde(
+        default = "default_turn_max_lease_ttl_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_lease_ttl_secs: Option<u64>,
+    /// Maximum total session lifetime in seconds for a claimed single-use reservation allocation
+    /// (`86400s` / 24h default).
+    #[serde(default = "default_turn_max_allocation_session_lifetime_secs")]
+    pub max_allocation_session_lifetime_secs: u64,
     /// Optional interval in seconds at which the symmetric ticket key rotates automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_key_rotation_secs: Option<u64>,
@@ -105,9 +112,13 @@ pub struct TurnServiceConfig {
     /// Descriptor freshness window (TTL) in seconds.
     #[serde(default = "default_turn_ttl_secs")]
     pub ttl_secs: u64,
-    /// Whether to register and advertise the `turn.ticket` onion `invoke` backend (`true` by default).
-    #[serde(default = "default_turn_issue_tickets")]
-    pub issue_tickets: bool,
+    /// Whether to register and advertise the `turn.ticket` onion `invoke` backend.
+    ///
+    /// When omitted (`None`), defaults to `false` if a non-empty `allow_dids` allowlist is set
+    /// (preventing anonymous tickets from bypassing private DID allowlisting), and `true`
+    /// otherwise (including open mode `allow_dids: None` and ticket-only mode `allow_dids: Some([])`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_tickets: Option<bool>,
     /// Quota policy for the `turn.ticket` onion `invoke` backend.
     #[serde(default = "default_turn_ticket_invoke_policy")]
     pub ticket_invoke_policy: OnionInvokePolicy,
@@ -146,6 +157,10 @@ impl std::fmt::Debug for TurnServiceConfig {
             .field("max_reservations", &self.max_reservations)
             .field("max_reservation_ttl_secs", &self.max_reservation_ttl_secs)
             .field("max_lease_ttl_secs", &self.max_lease_ttl_secs)
+            .field(
+                "max_allocation_session_lifetime_secs",
+                &self.max_allocation_session_lifetime_secs,
+            )
             .field("ticket_key_rotation_secs", &self.ticket_key_rotation_secs)
             .field(
                 "max_permissions_per_allocation",
@@ -246,13 +261,22 @@ const fn default_turn_ttl_secs() -> u64 {
     90
 }
 
-/// Default setting for whether the TURN service issues anonymous tickets over `turn.ticket`.
+/// Default maximum lifetime in seconds for `PrincipalLease` TURN tickets (`86400s` / 24h).
 #[cfg(all(
     any(feature = "native", feature = "dummy"),
     not(target_family = "wasm")
 ))]
-const fn default_turn_issue_tickets() -> bool {
-    true
+const fn default_turn_max_lease_ttl_secs() -> Option<u64> {
+    Some(rings_turn::DEFAULT_MAX_LEASE_TTL.as_secs())
+}
+
+/// Default maximum total session lifetime in seconds for a claimed reservation allocation (`86400s` / 24h).
+#[cfg(all(
+    any(feature = "native", feature = "dummy"),
+    not(target_family = "wasm")
+))]
+const fn default_turn_max_allocation_session_lifetime_secs() -> u64 {
+    rings_turn::DEFAULT_MAX_ALLOCATION_SESSION_LIFETIME.as_secs()
 }
 
 #[cfg(all(
@@ -277,14 +301,16 @@ impl Default for TurnServiceConfig {
             max_allocations: default_turn_max_allocations(),
             max_reservations: default_turn_max_reservations(),
             max_reservation_ttl_secs: default_turn_max_reservation_ttl_secs(),
-            max_lease_ttl_secs: None,
+            max_lease_ttl_secs: default_turn_max_lease_ttl_secs(),
+            max_allocation_session_lifetime_secs: default_turn_max_allocation_session_lifetime_secs(
+            ),
             ticket_key_rotation_secs: None,
             max_permissions_per_allocation: default_turn_max_permissions_per_allocation(),
             channel_bind_timeout_secs: 0,
             allow_dids: None,
             heartbeat_interval_secs: default_turn_heartbeat_interval_secs(),
             ttl_secs: default_turn_ttl_secs(),
-            issue_tickets: default_turn_issue_tickets(),
+            issue_tickets: None,
             ticket_invoke_policy: default_turn_ticket_invoke_policy(),
             multi_hop_onion_udp: false,
         }
@@ -296,14 +322,38 @@ impl Default for TurnServiceConfig {
     not(target_family = "wasm")
 ))]
 impl TurnServiceConfig {
-    /// Return the [`OnionInvokeOffer`] advertised when `self.issue_tickets` is enabled,
-    /// validating that `advertise_onion_relay` is enabled on the node.
+    /// Return whether anonymous `turn.ticket` issuance is effectively enabled.
+    ///
+    /// When `self.issue_tickets` is `None`, defaults to `false` if a non-empty `allow_dids`
+    /// allowlist is configured, and `true` otherwise (including open mode `allow_dids: None`
+    /// and explicit ticket-only mode `allow_dids: Some(vec![])`).
+    pub fn effective_issue_tickets(&self) -> bool {
+        match self.issue_tickets {
+            Some(explicit) => explicit,
+            None => !self
+                .allow_dids
+                .as_ref()
+                .is_some_and(|dids| !dids.is_empty()),
+        }
+    }
+
+    /// Return the [`OnionInvokeOffer`] advertised when [`Self::effective_issue_tickets`] is
+    /// enabled, validating that `advertise_onion_relay` is enabled on the node.
     pub fn onion_invoke_offer(
         &self,
         advertise_onion_relay: bool,
     ) -> Result<Option<OnionInvokeOffer>> {
-        if !self.issue_tickets {
+        if !self.effective_issue_tickets() {
             return Ok(None);
+        }
+        if self
+            .allow_dids
+            .as_ref()
+            .is_some_and(|dids| !dids.is_empty())
+        {
+            tracing::warn!(
+                "turn_service.issue_tickets is explicitly enabled alongside a non-empty allow_dids allowlist; anonymous turn.ticket reservations bypass DID allowlisting"
+            );
         }
         if !advertise_onion_relay {
             return Err(Error::InvalidConfig(
@@ -362,6 +412,11 @@ impl TurnServiceConfig {
         if self.max_lease_ttl_secs == Some(0) {
             return Err(Error::InvalidConfig(
                 "turn_service.max_lease_ttl_secs must be > 0 when specified".to_string(),
+            ));
+        }
+        if self.max_allocation_session_lifetime_secs == 0 {
+            return Err(Error::InvalidConfig(
+                "turn_service.max_allocation_session_lifetime_secs must be > 0".to_string(),
             ));
         }
         let (server_kem_key, ticket_keyring) = self.parse_keys()?;
@@ -428,6 +483,9 @@ impl TurnServiceConfig {
             max_reservations: self.max_reservations,
             max_reservation_ttl: Duration::from_secs(self.max_reservation_ttl_secs),
             max_lease_ttl: self.max_lease_ttl_secs.map(Duration::from_secs),
+            max_allocation_session_lifetime: Duration::from_secs(
+                self.max_allocation_session_lifetime_secs,
+            ),
             ticket_key_rotation: self
                 .ticket_key_rotation_secs
                 .filter(|&s| s > 0)

@@ -2446,11 +2446,16 @@ async fn complete_async_allocate_open(
             open_id,
             relayed_addr,
             tx_id,
+            granted_lifetime_ms,
         } => {
             let Some(relay_conn) = maybe_relay else {
                 drop(relay_permit);
                 return;
             };
+            let granted_secs = u64::try_from(granted_lifetime_ms / 1_000)
+                .unwrap_or(u64::MAX)
+                .max(1);
+            let granted_duration = lifetime_duration.min(Duration::from_secs(granted_secs));
             let built = {
                 let mut resp = Message::new();
                 let setters: Vec<Box<dyn Setter>> = vec![
@@ -2463,7 +2468,7 @@ async fn complete_async_allocate_open(
                         ip: relayed_addr.ip(),
                         port: relayed_addr.port(),
                     }),
-                    Box::new(Lifetime(lifetime_duration)),
+                    Box::new(Lifetime(granted_duration)),
                     Box::new(XorMappedAddress {
                         ip: src_addr.ip(),
                         port: src_addr.port(),
@@ -2482,7 +2487,7 @@ async fn complete_async_allocate_open(
                 relayed_addr,
                 Arc::clone(&relay_turn_socket),
                 relay_conn,
-                lifetime_duration,
+                granted_duration,
                 tcp_authenticated_tx,
                 relay_permit,
             );
@@ -2546,6 +2551,7 @@ async fn handle_authenticated_allocate(
     clock: &SharedClock,
     shutdown_rx: &watch::Receiver<bool>,
     relay_factory: &Arc<dyn TurnDatagramRelayFactory>,
+    max_allocation_session_lifetime: Duration,
     five_tuple: FiveTuple,
     src_addr: SocketAddr,
     m: &Message,
@@ -2768,6 +2774,34 @@ async fn handle_authenticated_allocate(
         now_ms = clock.now_ms();
     }
 
+    let hard_deadline_ms = if verified_auth.subject.requires_reservation() {
+        now_ms.saturating_add(max_allocation_session_lifetime.as_millis())
+    } else {
+        u128::from(verified_auth.expires_at_ms)
+    };
+    let remaining_secs =
+        u64::try_from(hard_deadline_ms.saturating_sub(now_ms) / 1_000).unwrap_or(u64::MAX);
+    let lifetime_duration = lifetime_duration.min(Duration::from_secs(remaining_secs));
+
+    let is_existing_tuple = {
+        let guard = book.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.core.active_allocations().contains_key(&tuple_key)
+            || guard.core.pending_opens().contains_key(&tuple_key)
+    };
+    if lifetime_duration.is_zero() && !is_existing_tuple {
+        send_authenticated_error(
+            conn,
+            src_addr,
+            m,
+            CODE_UNAUTHORIZED,
+            b"Session Ticket Expired",
+            None,
+            mi_key,
+        )
+        .await;
+        return;
+    }
+
     let should_yield_for_cancel = {
         let guard = book.lock().unwrap_or_else(PoisonError::into_inner);
         !guard.cancelling_open_ids.is_empty()
@@ -2799,6 +2833,7 @@ async fn handle_authenticated_allocate(
             username_attr.text.clone(),
             ticket_session_id,
             lifetime_duration.as_millis(),
+            hard_deadline_ms,
             now_ms,
             extra_busy_slots,
         );
@@ -2937,10 +2972,24 @@ async fn handle_authenticated_refresh(
     completed_deletions: &Mutex<HashMap<FiveTuple, VecDeque<CompletedDeletionEntry>>>,
     max_allocations: usize,
     alloc: Arc<ManagedAllocation>,
+    username: &str,
     m: &Message,
     mi_key: Vec<u8>,
 ) {
     let src_addr = alloc.five_tuple.src_addr;
+    if alloc.username != username {
+        send_authenticated_error(
+            conn,
+            src_addr,
+            m,
+            CODE_UNAUTHORIZED,
+            b"Unauthorized",
+            None,
+            mi_key,
+        )
+        .await;
+        return;
+    }
     let mut lifetime_duration = DEFAULT_LIFETIME;
     if m.contains(ATTR_LIFETIME) {
         let mut lifetime = Lifetime::default();
@@ -2965,28 +3014,88 @@ async fn handle_authenticated_refresh(
     }
 
     let now_ms = clock.now_ms();
-    let (decision, to_close) = {
+    let (decision, response_lifetime, deadline_rejected, to_close) = {
         let mut guard = book.lock().unwrap_or_else(PoisonError::into_inner);
         let is_current = guard
             .by_tuple
             .get(&alloc.five_tuple)
-            .is_some_and(|cur| cur.open_id == alloc.open_id);
+            .is_some_and(|cur| cur.open_id == alloc.open_id && cur.username == username);
         if !is_current {
             (
                 RefreshDecision::Mismatch {
                     expired_open_id: None,
                 },
+                Duration::ZERO,
+                false,
                 Vec::new(),
             )
-        } else {
-            let dec = guard
+        } else if !lifetime_duration.is_zero() {
+            let hard_deadline_ms = guard
                 .core
-                .refresh(&alloc.tuple_key, lifetime_duration.as_millis(), now_ms);
-            let removed = match dec {
-                RefreshDecision::Refreshed { .. } => {
-                    alloc.refresh_timer(lifetime_duration);
-                    Vec::new()
+                .active_allocations()
+                .get(&alloc.tuple_key)
+                .map(|a| a.hard_deadline_ms);
+            let clamped_duration = match hard_deadline_ms {
+                Some(deadline) if now_ms < deadline => {
+                    let rem_secs =
+                        u64::try_from(deadline.saturating_sub(now_ms) / 1_000).unwrap_or(u64::MAX);
+                    if rem_secs == 0 {
+                        None
+                    } else {
+                        Some(lifetime_duration.min(Duration::from_secs(rem_secs)))
+                    }
                 }
+                _ => Some(lifetime_duration),
+            };
+            match clamped_duration {
+                None => (
+                    RefreshDecision::Mismatch {
+                        expired_open_id: None,
+                    },
+                    Duration::ZERO,
+                    true,
+                    Vec::new(),
+                ),
+                Some(req_duration) => {
+                    let dec =
+                        guard
+                            .core
+                            .refresh(&alloc.tuple_key, req_duration.as_millis(), now_ms);
+                    match dec {
+                        RefreshDecision::Refreshed {
+                            granted_lifetime_ms,
+                            ..
+                        } => {
+                            let granted_secs = u64::try_from(granted_lifetime_ms / 1_000)
+                                .unwrap_or(u64::MAX)
+                                .max(1);
+                            let granted = req_duration.min(Duration::from_secs(granted_secs));
+                            alloc.refresh_timer(granted);
+                            (dec, granted, false, Vec::new())
+                        }
+                        RefreshDecision::Deleted { open_id } => {
+                            let removed = guard.take_open_ids(&[open_id]);
+                            (dec, Duration::ZERO, false, removed)
+                        }
+                        RefreshDecision::Mismatch {
+                            expired_open_id: Some(open_id),
+                        } => {
+                            let removed = guard.take_open_ids(&[open_id]);
+                            (dec, Duration::ZERO, false, removed)
+                        }
+                        RefreshDecision::Mismatch {
+                            expired_open_id: None,
+                        } => {
+                            guard.allocate_responses.remove(&alloc.five_tuple);
+                            (dec, Duration::ZERO, false, Vec::new())
+                        }
+                    }
+                }
+            }
+        } else {
+            let dec = guard.core.refresh(&alloc.tuple_key, 0, now_ms);
+            let removed = match dec {
+                RefreshDecision::Refreshed { .. } => Vec::new(),
                 RefreshDecision::Deleted { open_id } => guard.take_open_ids(&[open_id]),
                 RefreshDecision::Mismatch {
                     expired_open_id: Some(open_id),
@@ -2998,10 +3107,24 @@ async fn handle_authenticated_refresh(
                     Vec::new()
                 }
             };
-            (dec, removed)
+            (dec, Duration::ZERO, false, removed)
         }
     };
     close_allocations(to_close).await;
+
+    if deadline_rejected {
+        send_authenticated_error(
+            conn,
+            src_addr,
+            m,
+            CODE_UNAUTHORIZED,
+            b"Allocation Session Deadline Reached",
+            None,
+            mi_key,
+        )
+        .await;
+        return;
+    }
 
     if matches!(decision, RefreshDecision::Mismatch { .. }) {
         send_authenticated_error(
@@ -3025,14 +3148,14 @@ async fn handle_authenticated_refresh(
                 ..Default::default()
             }),
             Box::new(MessageType::new(METHOD_REFRESH, CLASS_SUCCESS_RESPONSE)),
-            Box::new(Lifetime(lifetime_duration)),
+            Box::new(Lifetime(response_lifetime)),
             Box::new(MessageIntegrity(mi_key)),
             Box::new(FINGERPRINT),
         ];
         resp.build(&setters).is_ok().then_some(resp.raw)
     };
     if let Some(raw) = built {
-        if lifetime_duration.is_zero() {
+        if response_lifetime.is_zero() {
             record_completed_deletion(
                 completed_deletions,
                 nonces,
@@ -3050,16 +3173,31 @@ async fn handle_authenticated_refresh(
 }
 
 /// Processes an authenticated RFC 5766 `CreatePermission` request for one or more peer IPs.
+#[allow(clippy::too_many_arguments)]
 async fn handle_authenticated_create_permission(
     conn: &Arc<dyn Conn + Send + Sync>,
     book: &SyncMutex<ServerAllocationBook>,
     clock: &SharedClock,
     alloc: &Arc<ManagedAllocation>,
+    username: &str,
     m: &Message,
     peer_policy: RelayPeerPolicy,
     mi_key: Vec<u8>,
 ) {
     let src_addr = alloc.five_tuple.src_addr;
+    if alloc.username != username {
+        send_authenticated_error(
+            conn,
+            src_addr,
+            m,
+            CODE_UNAUTHORIZED,
+            b"Unauthorized",
+            None,
+            mi_key,
+        )
+        .await;
+        return;
+    }
     let relay_addr = alloc.relay_addr;
 
     let mut peer_addrs = Vec::new();
@@ -3251,12 +3389,26 @@ async fn handle_authenticated_channel_bind(
     book: &SyncMutex<ServerAllocationBook>,
     clock: &SharedClock,
     alloc: &Arc<ManagedAllocation>,
+    username: &str,
     m: &Message,
     peer_policy: RelayPeerPolicy,
     channel_bind_timeout: Duration,
     mi_key: Vec<u8>,
 ) {
     let src_addr = alloc.five_tuple.src_addr;
+    if alloc.username != username {
+        send_authenticated_error(
+            conn,
+            src_addr,
+            m,
+            CODE_UNAUTHORIZED,
+            b"Unauthorized",
+            None,
+            mi_key,
+        )
+        .await;
+        return;
+    }
     let relay_addr = alloc.relay_addr;
 
     let mut channel = ChannelNumber::default();
@@ -3781,6 +3933,10 @@ impl TurnServer {
         let advertised_addr = SocketAddr::new(advertised_ip, local_addr.port());
 
         let clock = Arc::clone(&config.clock);
+        if config.max_allocation_session_lifetime.is_zero() {
+            return Err(crate::error::TurnError::InvalidAllocationSessionLifetime);
+        }
+        let max_allocation_session_lifetime = config.max_allocation_session_lifetime;
         let max_lease_ttl_ms = match config.max_lease_ttl {
             Some(ttl) if ttl.is_zero() => {
                 return Err(crate::error::TurnError::InvalidReservationTtl)
@@ -3814,6 +3970,7 @@ impl TurnServer {
             max_permissions,
         )));
         let nonces = Arc::new(Mutex::new(HashMap::new()));
+        let completed_deletions: CompletedDeletionCache = Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
         let channel_bind_timeout = if config.channel_bind_timeout.is_zero() {
@@ -3823,6 +3980,10 @@ impl TurnServer {
         };
         if let Some(rotation_interval) = config.ticket_key_rotation.filter(|d| !d.is_zero()) {
             let rot_auth = Arc::clone(&auth_handler);
+            let rot_book = Arc::clone(&book);
+            let rot_clock = Arc::clone(&clock);
+            let rot_deletions = Arc::clone(&completed_deletions);
+            let rot_nonces = Arc::clone(&nonces);
             let mut rot_shutdown_rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 loop {
@@ -3832,6 +3993,12 @@ impl TurnServer {
                     tokio::select! {
                         _ = rot_shutdown_rx.changed() => break,
                         _ = tokio::time::sleep(rotation_interval) => {
+                            let expired = {
+                                let mut guard = rot_book.lock().unwrap_or_else(PoisonError::into_inner);
+                                guard.prune_expired_allocations_and_take(rot_clock.now_ms())
+                            };
+                            close_allocations(expired).await;
+                            prune_completed_deletions(&rot_deletions, &rot_nonces, max_allocations).await;
                             if let Err(error) = rot_auth.rotate_generated_ticket_key() {
                                 tracing::warn!(%error, "deferred TURN ticket key rotation");
                             }
@@ -3847,9 +4014,11 @@ impl TurnServer {
             Arc::clone(&clock),
             relay_factory,
             Arc::clone(&nonces),
+            Arc::clone(&completed_deletions),
             Arc::clone(&auth_handler),
             config.realm.clone(),
             channel_bind_timeout,
+            max_allocation_session_lifetime,
             config.peer_policy,
             config.max_nonces.max(1),
             max_allocations,
@@ -3882,9 +4051,11 @@ impl TurnServer {
         clock: SharedClock,
         relay_factory: Arc<dyn TurnDatagramRelayFactory>,
         nonces: Arc<Mutex<HashMap<String, (FiveTuple, Instant)>>>,
+        completed_deletions: CompletedDeletionCache,
         auth_handler: Arc<DelegationAuthHandler>,
         realm: String,
         channel_bind_timeout: Duration,
+        max_allocation_session_lifetime: Duration,
         peer_policy: RelayPeerPolicy,
         max_nonces: usize,
         max_allocations: usize,
@@ -3979,8 +4150,10 @@ impl TurnServer {
         }
         drop(pkt_tx);
 
-        let completed_deletions: CompletedDeletionCache = Arc::new(Mutex::new(HashMap::new()));
         let mut open_tasks: JoinSet<()> = JoinSet::new();
+        let mut deletion_prune_interval = tokio::time::interval(NONCE_LIFETIME);
+        deletion_prune_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        deletion_prune_interval.tick().await;
 
         loop {
             if *shutdown_rx.borrow_and_update() {
@@ -3994,6 +4167,10 @@ impl TurnServer {
                     pkt
                 }
                 Some(_) = open_tasks.join_next(), if !open_tasks.is_empty() => {
+                    continue;
+                }
+                _ = deletion_prune_interval.tick() => {
+                    prune_completed_deletions(&completed_deletions, &nonces, max_allocations).await;
                     continue;
                 }
                 res = shutdown_rx.changed() => {
@@ -4157,6 +4334,7 @@ impl TurnServer {
             let existing_alloc = get_active_allocation(&book, &five_tuple, now_ms).await;
 
             let deletion_owner = if is_zero_lifetime_refresh(&decoded_msg) {
+                prune_completed_deletions(&completed_deletions, &nonces, max_allocations).await;
                 completed_deletions
                     .lock()
                     .await
@@ -4208,6 +4386,7 @@ impl TurnServer {
                         &clock,
                         &shutdown_rx,
                         &relay_factory,
+                        max_allocation_session_lifetime,
                         five_tuple,
                         addr,
                         &decoded_msg,
@@ -4254,6 +4433,7 @@ impl TurnServer {
                         &completed_deletions,
                         max_allocations,
                         alloc,
+                        &username_attr.text,
                         &decoded_msg,
                         mi_key,
                     )
@@ -4278,6 +4458,7 @@ impl TurnServer {
                         &book,
                         &clock,
                         &alloc,
+                        &username_attr.text,
                         &decoded_msg,
                         peer_policy,
                         mi_key,
@@ -4303,6 +4484,7 @@ impl TurnServer {
                         &book,
                         &clock,
                         &alloc,
+                        &username_attr.text,
                         &decoded_msg,
                         peer_policy,
                         channel_bind_timeout,
@@ -4686,8 +4868,84 @@ mod tests {
             "ticket-user".to_string(),
             Some(sid),
             1_000,
+            10_000,
             1_501,
         );
         assert_eq!(step.outcome, BeginAllocateOutcome::RejectTicketExpired);
+    }
+
+    #[tokio::test]
+    async fn refresh_create_permission_channel_bind_reject_mismatched_owner_and_prune_releases_deletion_lease(
+    ) {
+        use std::collections::HashMap;
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use rings_core::delegation::DelegateeKey;
+        use rings_core::ecc::SecretKey;
+        use rings_core::utils::ManualClock;
+        use rings_core::utils::SharedClock;
+        use stun::agent::TransactionId;
+        use tokio::sync::Mutex;
+        use tokio::time::Instant;
+
+        use super::prune_completed_deletions;
+        use super::CompletedDeletionCache;
+        use super::CompletedDeletionEntry;
+        use super::NONCE_LIFETIME;
+        use crate::credentials::StatelessTurnTicket;
+        use crate::DelegationAuthHandler;
+        use crate::TurnAdmissionPolicy;
+
+        let now_ms = 1_700_000_000_000_u128;
+        let clock = Arc::new(ManualClock::new(now_ms));
+        let handler = DelegationAuthHandler::with_clock(
+            TurnAdmissionPolicy::AllowAnyDelegation,
+            Arc::clone(&clock) as SharedClock,
+        );
+        let account = SecretKey::random();
+        let delegatee = DelegateeKey::new_with_seckey_at(&account, 5_000, now_ms).unwrap();
+        let creds = handler.issue_lease_credentials(&delegatee, None).unwrap();
+        let ticket = StatelessTurnTicket::from_stun_username(&creds.username).unwrap();
+        let (verified, _) = handler
+            .authenticate(&creds.username, "realm", None)
+            .unwrap();
+
+        let five_tuple = FiveTuple {
+            src_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 45_000),
+            dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3_478),
+            protocol: PROTO_UDP,
+        };
+        let deletions: CompletedDeletionCache = Arc::new(Mutex::new(HashMap::new()));
+        let nonces = Arc::new(Mutex::new(HashMap::new()));
+        // Insert an already-expired completed deletion entry holding the ticket key lease.
+        {
+            let mut guard = deletions.lock().await;
+            let mut queue = VecDeque::new();
+            queue.push_back(CompletedDeletionEntry {
+                key_lease: verified.key_lease.clone(),
+                username: creds.username.clone(),
+                transaction_id: TransactionId([0x77; 12]),
+                response_raw: vec![1, 2, 3],
+                completed_at: Instant::now() - NONCE_LIFETIME - Duration::from_secs(1),
+            });
+            guard.insert(five_tuple, queue);
+        }
+        drop(verified);
+
+        // Advance past ticket expiry and rotate once: stale deletion entry pins key 0 until pruned.
+        clock.set(now_ms + 10_000);
+        handler.rotate_generated_ticket_key().unwrap();
+        assert!(handler.authority().open_ticket(&ticket).is_ok());
+
+        // Pruning drops the expired deletion entry and releases its key lease, allowing retirement.
+        prune_completed_deletions(&deletions, &nonces, 16).await;
+        assert!(deletions.lock().await.is_empty());
+        handler.rotate_generated_ticket_key().unwrap();
+        assert!(
+            handler.authority().open_ticket(&ticket).is_err(),
+            "pruning expired completed_deletions entry must release its key lease"
+        );
     }
 }

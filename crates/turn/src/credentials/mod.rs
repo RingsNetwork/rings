@@ -23,21 +23,27 @@ mod url;
 mod tests;
 
 pub use authority::generate_kem_secret_key;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub(crate) use authority::generate_kem_secret_key_infallible;
 pub use authority::pack_turn_ticket_auth;
 pub use authority::IssuedTurnTicket;
 pub use authority::PendingTurnKemClient;
 pub use authority::TurnClientProof;
 pub use authority::TurnClientSigner;
+pub use authority::TurnKemKeygenError;
 pub use authority::TurnTicketAuthority;
 pub use authority::TurnTicketControlRequest;
 pub use authority::TurnTicketIntent;
 pub use authority::TurnTicketMinter;
+pub use authority::DEFAULT_MAX_LEASE_TTL_MS;
+pub use authority::MAX_KEM_KEYGEN_ATTEMPTS;
 use hkdf::Hkdf;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) use keyring::TurnTicketKeyLease;
 pub use keyring::TurnTicketKeyRotationError;
 pub use keyring::TurnTicketKeyring;
 use rings_core::dht::Did;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::error::Error;
 use rings_core::error::Result;
 use serde::Deserialize;
@@ -352,8 +358,9 @@ impl TurnCredentials {
         url::apply_credentials_to_ice_server_url(self, raw_url)
     }
 
-    /// Apply these TURN credentials to every bare `turn://` or `turns://` entry in a
-    /// `;`-separated ICE server configuration string.
+    /// Apply these TURN credentials only to `turn://` / `turns://` entries carrying a valid
+    /// `?kem=` (or `<kem>@`) server public key in a `;`-separated ICE server list, leaving bare
+    /// third-party `turn://` entries and `stun://` entries untouched.
     pub fn apply_to_ice_servers(&self, ice_servers: &str) -> String {
         let trimmed = ice_servers.trim();
         if trimmed.is_empty() {
@@ -361,7 +368,39 @@ impl TurnCredentials {
         }
         trimmed
             .split(';')
-            .map(|entry| self.apply_to_ice_server_url(entry))
+            .map(|entry| {
+                let entry = entry.trim();
+                if extract_turn_server_kem_pubkey(entry).is_some() {
+                    self.apply_to_ice_server_url(entry)
+                } else {
+                    entry.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    /// Apply these TURN credentials only to `turn://` / `turns://` entries whose `?kem=` (or
+    /// `<kem>@`) public key matches `server_kem_pubkey`, leaving all other entries untouched.
+    pub fn apply_to_ice_servers_for_server(
+        &self,
+        ice_servers: &str,
+        server_kem_pubkey: &Secp256k1MlKem768PublicKey,
+    ) -> String {
+        let trimmed = ice_servers.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        trimmed
+            .split(';')
+            .map(|entry| {
+                let entry = entry.trim();
+                if extract_turn_server_kem_pubkey(entry).as_ref() == Some(server_kem_pubkey) {
+                    self.apply_to_ice_server_url(entry)
+                } else {
+                    entry.to_string()
+                }
+            })
             .collect::<Vec<_>>()
             .join(";")
     }
