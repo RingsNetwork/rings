@@ -72,7 +72,12 @@ fn test_kem_only_rotation_inbox_pins_authenticated_recipient() {
     let mut inbox = inbox_streams::E2eInboxStreams::default();
     let mut process = |index: usize, keys: &[DelegateeKey]| {
         inbox
-            .process_packet(sender, &E2ePacket::StreamFrame(frames[index].clone()), keys)
+            .process_packet(
+                sender,
+                &E2ePacket::StreamFrame(frames[index].clone()),
+                keys,
+                0,
+            )
             .unwrap()
     };
 

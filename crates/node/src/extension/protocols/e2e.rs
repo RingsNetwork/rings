@@ -14,9 +14,10 @@
 //! (`Secp256k1`, `Eip191`, `Bip137`, `Ed25519`, `Secp256r1`, `Bls12381`, `MlDsa44`, and
 //! `SlhDsaSha2_128s`).
 //!
-//! [`E2eProtocol::decode`] binds every handshake public key (`pk.secp256k1()`) and stream
-//! `sender_public_key` directly to `wire.origin_delegatee`
-//! (`Did::from(pk.address()) == wire.origin_delegatee`) and bounds each frame's ciphertext to
+//! [`E2eProtocol::decode`] verifies every handshake public key against the 32-byte KEM commitment
+//! digest (`wire.origin_kem_digest`) signed inside the sender's `Delegation`, binds each stream
+//! frame's `sender_public_key` to `wire.origin_delegatee`
+//! (`Did::from(pk.address()) == wire.origin_delegatee`), and bounds each frame's ciphertext to
 //! [`MAX_E2E_FRAME_CIPHERTEXT_BYTES`]. Only frame `0` ([`E2eFramePosition::Initial`]) carries the
 //! `1,121`-byte `Secp256k1MlKem768Ciphertext` capsule; continuation frames (`sequence >= 1`) derive
 //! per-frame AEAD keys from frame `0`'s stream root secret with zero KEM overhead.
@@ -669,14 +670,15 @@ impl Interpret for E2eInterpret {
                 scope.try_send_with_delegatee_best_effort(to, payload, &delegatee)?;
             }
             E2eEffect::RecordEvent { from, packet } => {
+                let now_ms = scope.now_ms();
                 let keys = if matches!(packet, E2ePacket::StreamFrame(_)) {
-                    scope.decryption_keys_at(scope.now_ms())
+                    scope.decryption_keys_at(now_ms)
                 } else {
                     Vec::new()
                 };
                 let events = {
                     let mut streams = self.streams.lock().map_err(|_| Error::Lock)?;
-                    streams.process_packet(from, &packet, &keys)?
+                    streams.process_packet(from, &packet, &keys, now_ms)?
                 };
                 for event in events {
                     self.inbox.push(event)?;

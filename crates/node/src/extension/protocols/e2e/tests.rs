@@ -16,6 +16,7 @@ use rings_core::ecc::SecretKey;
 use super::*;
 
 mod kem_rotation;
+mod security_regressions;
 
 /// The fixed hybrid KEM secret key the test streams are encrypted to.
 fn recipient_key() -> Secp256k1MlKem768SecretKey {
@@ -317,6 +318,7 @@ fn test_frame_after_buffered_final_is_rejected() {
     };
 
     let mut decryptor = E2eStreamDecryptor::new(stream_id, sender.address().into(), recipient, 0);
+    assert_eq!(decryptor.decrypt_next(&frames[0], 0).unwrap().len(), 16);
     assert_eq!(
         decryptor.decrypt_next(final_frame, 0).unwrap(),
         Vec::<u8>::new()
@@ -693,6 +695,7 @@ fn test_e2e_inbox_byte_budget_and_out_of_order_host_event_decryption_across_rota
                 sender_session.delegator_did(),
                 &E2ePacket::StreamFrame(frame.clone()),
                 &key_ring,
+                0,
             )
             .unwrap();
         emitted_events.extend(batch);
@@ -717,6 +720,7 @@ fn test_e2e_inbox_byte_budget_and_out_of_order_host_event_decryption_across_rota
                 sender_session.delegator_did(),
                 &E2ePacket::StreamFrame(tampered),
                 &key_ring,
+                0,
             )
             .unwrap()
             .is_empty(),
@@ -861,7 +865,7 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
 
     let mut inbox_streams = inbox_streams::E2eInboxStreams::default();
     assert!(inbox_streams
-        .process_packet(from, &E2ePacket::StreamFrame(staged_seq1), &keys)
+        .process_packet(from, &E2ePacket::StreamFrame(staged_seq1), &keys, 0)
         .unwrap()
         .is_empty());
     let single_events = inbox_streams
@@ -869,6 +873,7 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
             from,
             &E2ePacket::StreamFrame(single_frames[0].clone()),
             &keys,
+            0,
         )
         .unwrap();
     assert_eq!(single_events.len(), 1);
@@ -896,7 +901,8 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
             .process_packet(
                 from,
                 &E2ePacket::StreamFrame(multi_frames[0].clone()),
-                &keys
+                &keys,
+                0,
             )
             .unwrap()
             .len(),
@@ -918,7 +924,8 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
         .process_packet(
             from,
             &E2ePacket::StreamFrame(rekey_frames[0].clone()),
-            &keys
+            &keys,
+            0,
         )
         .unwrap()
         .is_empty());
@@ -926,7 +933,8 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
         .process_packet(
             from,
             &E2ePacket::StreamFrame(rekey_frames[1].clone()),
-            &keys
+            &keys,
+            0,
         )
         .unwrap()
         .is_empty());
@@ -937,7 +945,8 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
             .process_packet(
                 from,
                 &E2ePacket::StreamFrame(multi_frames[2].clone()),
-                &keys
+                &keys,
+                0,
             )
             .unwrap()
             .len(),
@@ -950,7 +959,8 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
         .process_packet(
             from,
             &E2ePacket::StreamFrame(multi_frames[2].clone()),
-            &keys
+            &keys,
+            0,
         )
         .unwrap()
         .is_empty());
@@ -961,7 +971,8 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
             .process_packet(
                 from,
                 &E2ePacket::StreamFrame(multi_frames[1].clone()),
-                &keys
+                &keys,
+                0,
             )
             .unwrap()
             .len(),
@@ -974,7 +985,8 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
         .process_packet(
             from,
             &E2ePacket::StreamFrame(multi_frames[1].clone()),
-            &keys
+            &keys,
+            0,
         )
         .unwrap()
         .is_empty());
