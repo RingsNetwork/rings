@@ -13,6 +13,7 @@ use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::Key;
 use chacha20poly1305::Nonce;
 use hkdf::Hkdf;
+use rand::CryptoRng;
 use rand::RngCore;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
@@ -50,7 +51,7 @@ const E2E_STREAM_INFO_PREFIX: &[u8] = b"rings-node:e2e-stream-v3:frame\0";
 /// Domain tag prefix bound into E2E v3 associated authenticated data.
 const E2E_STREAM_AAD_TAG: &[u8] = b"rings-node:e2e-stream-v3:aad\0";
 /// Fixed byte length of the serialized E2E v3 AAD buffer.
-const E2E_STREAM_AAD_LEN: usize = E2E_STREAM_AAD_TAG.len() + 16 + 33 + 33 + 8 + 1 + 32;
+const E2E_STREAM_AAD_LEN: usize = E2E_STREAM_AAD_TAG.len() + 16 + 20 + 33 + 8 + 1 + 32;
 
 /// Borrowed slice of plaintext paired with its end-of-stream flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +74,7 @@ struct E2ePlaintextFrames<'a> {
 }
 
 /// Lazy iterator that encrypts one E2E stream frame per iteration.
-pub struct E2eStreamFrames<'a, R: RngCore> {
+pub struct E2eStreamFrames<'a, R: RngCore + CryptoRng> {
     /// Source iterator yielding plaintext slices and final markers.
     plaintext_frames: E2ePlaintextFrames<'a>,
     /// Stateful stream encryptor tracking sequence numbers and stream root secret.
@@ -86,8 +87,8 @@ pub struct E2eStreamFrames<'a, R: RngCore> {
 pub struct E2eStreamEncryptor {
     /// Stream identifier bound into every emitted frame.
     stream_id: E2eStreamId,
-    /// Sender's compressed secp256k1 session public key.
-    sender_public_key: PublicKey<33>,
+    /// Sender's hybrid session delegatee DID (`origin_delegatee`).
+    sender_delegatee: Did,
     /// Recipient's hybrid `Secp256k1MlKem768` session encapsulation key.
     recipient_public_key: Secp256k1MlKem768PublicKey,
     /// Stream root secret encapsulated on frame `0` and reused across continuation frames.
@@ -168,8 +169,8 @@ pub(super) struct OpenedInitialFrame {
 
 /// Cached stream root secret and key-pair binding established when frame `0` opens.
 struct EstablishedStreamRoot {
-    /// Sender session public key authenticated on frame `0`.
-    sender_public_key: PublicKey<33>,
+    /// Sender hybrid session delegatee DID authenticated on frame `0`.
+    sender_delegatee: Did,
     /// Recipient session public key matched on frame `0`.
     recipient_public_key: PublicKey<33>,
     /// `32`-byte hybrid KEM shared secret (`ZeroizeOnDrop`).
@@ -230,7 +231,7 @@ impl<'a> E2ePlaintextFrames<'a> {
     }
 }
 
-impl<R: RngCore> Iterator for E2eStreamFrames<'_, R> {
+impl<R: RngCore + CryptoRng> Iterator for E2eStreamFrames<'_, R> {
     type Item = Result<E2eStreamFrame>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -267,14 +268,18 @@ impl E2eStreamEncryptor {
     /// Create a stream-amortized post-quantum hybrid KEM encryptor for `recipient_public_key`.
     pub fn new(
         stream_id: E2eStreamId,
-        sender_public_key: PublicKey<33>,
+        sender_delegatee: Did,
         recipient_public_key: Secp256k1MlKem768PublicKey,
     ) -> Result<Self> {
-        ensure_valid_public_key(sender_public_key)?;
+        if sender_delegatee == Did::default() {
+            return Err(E2eError::InvalidPublicKey(
+                "sender delegatee DID must be non-zero".to_owned(),
+            ));
+        }
         ensure_valid_public_key(recipient_public_key.secp256k1())?;
         Ok(Self {
             stream_id,
-            sender_public_key,
+            sender_delegatee,
             recipient_public_key,
             stream_root_secret: None,
             next_sequence: 0,
@@ -286,7 +291,7 @@ impl E2eStreamEncryptor {
     pub fn encrypt_next(
         &mut self,
         plaintext: &[u8],
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<E2eStreamFrame> {
         self.encrypt_frame(plaintext, false, rng)
     }
@@ -295,7 +300,7 @@ impl E2eStreamEncryptor {
     pub fn encrypt_final(
         &mut self,
         plaintext: &[u8],
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<E2eStreamFrame> {
         self.encrypt_frame(plaintext, true, rng)
     }
@@ -304,7 +309,7 @@ impl E2eStreamEncryptor {
     fn encrypt_plaintext_frame(
         &mut self,
         frame: E2ePlaintextFrame<'_>,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<E2eStreamFrame> {
         if frame.is_final {
             self.encrypt_final(frame.plaintext, rng)
@@ -319,7 +324,7 @@ impl E2eStreamEncryptor {
         &mut self,
         plaintext: &[u8],
         is_final: bool,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<E2eStreamFrame> {
         if plaintext.len() > MAX_E2E_FRAME_PLAINTEXT_BYTES {
             return Err(E2eError::PlaintextFrameTooLarge {
@@ -340,7 +345,7 @@ impl E2eStreamEncryptor {
             (E2eFramePosition::Continuation { sequence: seq_nz }, root)
         } else {
             let domain =
-                build_e2e_kem_domain(self.stream_id, self.sender_public_key, recipient_k256);
+                build_e2e_kem_domain(self.stream_id, self.sender_delegatee, recipient_k256);
             let (kem_capsule, root) = self
                 .recipient_public_key
                 .encapsulate_with_rng(&domain, rng)
@@ -361,7 +366,7 @@ impl E2eStreamEncryptor {
         let derived = derive_e2e_frame_key_and_nonce(self.stream_id, &root_secret, sequence, true)?;
         let aad = e2e_stream_aad(
             self.stream_id,
-            self.sender_public_key,
+            self.sender_delegatee,
             recipient_k256,
             &position,
             is_final,
@@ -377,7 +382,7 @@ impl E2eStreamEncryptor {
 
         Ok(E2eStreamFrame {
             stream_id: self.stream_id,
-            sender_public_key: self.sender_public_key,
+            sender_delegatee: self.sender_delegatee,
             recipient_public_key: recipient_k256,
             position,
             is_final,
@@ -591,7 +596,7 @@ impl E2eStreamDecryptor {
                     )?;
                     if !frame.is_final {
                         self.established_root = Some(EstablishedStreamRoot {
-                            sender_public_key: frame.sender_public_key,
+                            sender_delegatee: frame.sender_delegatee,
                             recipient_public_key: frame.recipient_public_key,
                             secret: opened.root_secret,
                         });
@@ -604,7 +609,7 @@ impl E2eStreamDecryptor {
                             "continuation frame missing established stream root".to_owned(),
                         )
                     })?;
-                    if established.sender_public_key != frame.sender_public_key
+                    if established.sender_delegatee != frame.sender_delegatee
                         || established.recipient_public_key != frame.recipient_public_key
                     {
                         return Err(E2eError::DecryptionFailed(
@@ -685,7 +690,7 @@ fn decrypt_initial_frame_with_keys<'a>(
     frame.verify_ciphertext_bounds()?;
     let domain = build_e2e_kem_domain(
         frame.stream_id,
-        frame.sender_public_key,
+        frame.sender_delegatee,
         frame.recipient_public_key,
     );
     let mut failure = E2eError::RecipientKeyUnavailable {
@@ -723,7 +728,7 @@ pub(super) fn decrypt_frame_with_root_secret(
         derive_e2e_frame_key_and_nonce(frame.stream_id, root_secret, frame.sequence(), false)?;
     let aad = e2e_stream_aad(
         frame.stream_id,
-        frame.sender_public_key,
+        frame.sender_delegatee,
         frame.recipient_public_key,
         &frame.position,
         frame.is_final,
@@ -737,16 +742,16 @@ pub(super) fn decrypt_frame_with_root_secret(
         .map_err(|_| E2eError::DecryptionFailed("E2E AEAD open failed".to_owned()))
 }
 
-/// Construct the canonical `104`-byte KEM domain binding `(stream_id, sender_pk, recipient_pk)`.
+/// Construct the canonical `91`-byte KEM domain binding `(stream_id, sender_delegatee, recipient_pk)`.
 fn build_e2e_kem_domain(
     stream_id: E2eStreamId,
-    sender_public_key: PublicKey<33>,
+    sender_delegatee: Did,
     recipient_public_key: PublicKey<33>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(E2E_KEM_DOMAIN_PREFIX.len() + 16 + 33 + 33);
+    let mut out = Vec::with_capacity(E2E_KEM_DOMAIN_PREFIX.len() + 16 + 20 + 33);
     out.extend_from_slice(E2E_KEM_DOMAIN_PREFIX);
     out.extend_from_slice(stream_id.as_bytes());
-    out.extend_from_slice(&sender_public_key.0);
+    out.extend_from_slice(sender_delegatee.as_bytes());
     out.extend_from_slice(&recipient_public_key.0);
     out
 }
@@ -798,7 +803,7 @@ fn derive_e2e_frame_key_and_nonce(
 /// initial KEM capsule digest to a frame.
 fn e2e_stream_aad(
     stream_id: E2eStreamId,
-    sender_public_key: PublicKey<33>,
+    sender_delegatee: Did,
     recipient_public_key: PublicKey<33>,
     position: &E2eFramePosition,
     is_final: bool,
@@ -814,7 +819,7 @@ fn e2e_stream_aad(
     for part in [
         E2E_STREAM_AAD_TAG,
         stream_id.as_bytes().as_slice(),
-        sender_public_key.0.as_slice(),
+        sender_delegatee.as_bytes(),
         recipient_public_key.0.as_slice(),
         seq_bytes.as_slice(),
         final_byte.as_slice(),
@@ -831,17 +836,17 @@ fn e2e_stream_aad(
 }
 
 /// Encrypt a byte slice lazily into post-quantum hybrid KEM-authenticated E2E stream frames.
-pub fn encrypt_stream_frames_with_rng<R: RngCore>(
+pub fn encrypt_stream_frames_with_rng<R: RngCore + CryptoRng>(
     plaintext: &[u8],
     stream_id: E2eStreamId,
-    sender_public_key: PublicKey<33>,
+    sender_delegatee: Did,
     recipient_public_key: Secp256k1MlKem768PublicKey,
     max_plaintext_frame_len: usize,
     rng: R,
 ) -> Result<E2eStreamFrames<'_, R>> {
     Ok(E2eStreamFrames {
         plaintext_frames: E2ePlaintextFrames::new(plaintext, max_plaintext_frame_len)?,
-        encryptor: E2eStreamEncryptor::new(stream_id, sender_public_key, recipient_public_key)?,
+        encryptor: E2eStreamEncryptor::new(stream_id, sender_delegatee, recipient_public_key)?,
         rng,
     })
 }
@@ -850,14 +855,14 @@ pub fn encrypt_stream_frames_with_rng<R: RngCore>(
 pub fn encrypt_stream_frames(
     plaintext: &[u8],
     stream_id: E2eStreamId,
-    sender_public_key: PublicKey<33>,
+    sender_delegatee: Did,
     recipient_public_key: Secp256k1MlKem768PublicKey,
     max_plaintext_frame_len: usize,
 ) -> Result<E2eStreamFrames<'_, SystemEntropy>> {
     encrypt_stream_frames_with_rng(
         plaintext,
         stream_id,
-        sender_public_key,
+        sender_delegatee,
         recipient_public_key,
         max_plaintext_frame_len,
         SystemEntropy,
@@ -868,15 +873,15 @@ pub fn encrypt_stream_frames(
 pub fn encrypt_stream_with_rng(
     plaintext: &[u8],
     stream_id: E2eStreamId,
-    sender_public_key: PublicKey<33>,
+    sender_delegatee: Did,
     recipient_public_key: Secp256k1MlKem768PublicKey,
     max_plaintext_frame_len: usize,
-    rng: &mut impl RngCore,
+    rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<Vec<E2eStreamFrame>> {
     encrypt_stream_frames_with_rng(
         plaintext,
         stream_id,
-        sender_public_key,
+        sender_delegatee,
         recipient_public_key,
         max_plaintext_frame_len,
         rng,

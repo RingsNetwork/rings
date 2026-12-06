@@ -42,7 +42,7 @@ fn encrypted(payload: &[u8], frame_len: usize, seed: u64) -> (E2eStreamId, Vec<E
     let frames = encrypt_stream_with_rng(
         payload,
         stream_id,
-        sender_key().pubkey(),
+        sender_key().address().into(),
         recipient_key().public_key().unwrap(),
         frame_len,
         &mut ChaCha20Rng::seed_from_u64(seed),
@@ -107,7 +107,7 @@ fn test_round_trip_random_binary_payloads_and_frame_sizes() {
             let frames = encrypt_stream_with_rng(
                 &payload,
                 stream_id,
-                sender.pubkey(),
+                sender.address().into(),
                 recipient_pk.clone(),
                 frame_limit,
                 &mut rng,
@@ -157,9 +157,12 @@ fn test_streaming_decryptor_accepts_ordered_final_frame() {
     let recipient = recipient_key();
     let stream_id = uuid::Uuid::new_v4();
     let mut rng = ChaCha20Rng::seed_from_u64(42);
-    let mut encryptor =
-        E2eStreamEncryptor::new(stream_id, sender.pubkey(), recipient.public_key().unwrap())
-            .unwrap();
+    let mut encryptor = E2eStreamEncryptor::new(
+        stream_id,
+        sender.address().into(),
+        recipient.public_key().unwrap(),
+    )
+    .unwrap();
 
     let first = encryptor.encrypt_next(b"\0hello", &mut rng).unwrap();
     let second = encryptor.encrypt_final(b"\xFFworld", &mut rng).unwrap();
@@ -345,7 +348,7 @@ fn test_forged_sender_public_key_is_rejected() {
     let sender = sender_key();
     let recipient = recipient_key();
     let (stream_id, mut frames) = encrypted(b"forged-sender", 16, 20);
-    frames[0].sender_public_key = recipient.secp256k1().pubkey();
+    frames[0].sender_delegatee = recipient.secp256k1().address().into();
 
     assert!(matches!(
         decrypt_stream(&frames, stream_id, sender.address().into(), recipient),
@@ -534,7 +537,7 @@ fn test_e2e_protocol_accepts_non_secp256k1_delegator_account_and_rejects_delegat
     let stream_frames = encrypt_stream_with_rng(
         b"delegatee-bound stream frame",
         uuid::Uuid::new_v4(),
-        sender_session.delegatee_public_key(),
+        sender_session.delegatee_did(),
         recipient_key().public_key().unwrap(),
         32,
         &mut ChaCha20Rng::seed_from_u64(518),
@@ -602,7 +605,7 @@ fn test_session_key_rotation_decrypts_inflight_frames_with_retained_delegatee_ke
     let frames = encrypt_stream_with_rng(
         body,
         stream_id,
-        sender_session.delegatee_public_key(),
+        sender_session.delegatee_did(),
         old_recipient_session.kem_public_key().unwrap(),
         12,
         &mut rng,
@@ -654,7 +657,7 @@ fn test_e2e_inbox_byte_budget_and_out_of_order_host_event_decryption_across_rota
     let valid_frames = encrypt_stream_with_rng(
         b"host-decrypted across rotation",
         stream_id,
-        sender_session.delegatee_public_key(),
+        sender_session.delegatee_did(),
         old_recipient_session.kem_public_key().unwrap(),
         10,
         &mut rng,
@@ -840,7 +843,7 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
     let single_frames = encrypt_stream_with_rng(
         b"one-shot",
         single_id,
-        sender_session.delegatee_public_key(),
+        sender_session.delegatee_did(),
         recipient_kem_pk.clone(),
         64,
         &mut rng,
@@ -852,7 +855,7 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
     // Craft a synthetic `seq = 1` frame on `single_id` staged before frame `0` arrives.
     let mut bogus_enc = E2eStreamEncryptor::new(
         single_id,
-        sender_session.delegatee_public_key(),
+        sender_session.delegatee_did(),
         recipient_kem_pk.clone(),
     )
     .unwrap();
@@ -882,7 +885,7 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
     let multi_frames = encrypt_stream_with_rng(
         b"0123456789abcdef01234567",
         multi_id,
-        sender_session.delegatee_public_key(),
+        sender_session.delegatee_did(),
         recipient_kem_pk.clone(),
         8,
         &mut rng,
@@ -908,7 +911,7 @@ fn test_e2e_inbox_streams_enforces_finality_immutability_dedup_and_zeroization()
     let rekey_frames = encrypt_stream_with_rng(
         b"attacker-rekey-attempt",
         multi_id,
-        sender_session.delegatee_public_key(),
+        sender_session.delegatee_did(),
         recipient_kem_pk,
         8,
         &mut rng,

@@ -184,7 +184,7 @@ pub fn e2e_example_round_trip(
     let frames = e2e::encrypt_stream_frames(
         plaintext,
         stream_id,
-        sender.pubkey(),
+        Did::from(sender.address()),
         recipient_pk,
         max_plaintext_frame_len,
     )?

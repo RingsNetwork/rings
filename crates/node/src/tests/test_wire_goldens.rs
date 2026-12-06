@@ -133,7 +133,7 @@ use crate::online::ONLINE_NODES_TOPIC;
 /// Both parts are one literal so a diff shows the version and the hash moving together.
 const PINNED: (u16, &str) = (
     8,
-    "6364f7c7cc7abbd6693a8d2f1d457b862ce225948bc929d162713675139bf101",
+    "5c4e7da1f5786f9237968964a364db3a36175fddb3cdb0844169b9ec9034c132",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -808,7 +808,7 @@ fn extension_goldens() -> Vec<(String, Vec<u8>)> {
     let stream_frame = e2e::encrypt_stream_with_rng(
         b"golden-e2e-payload",
         stream_id,
-        alice_secret.pubkey(),
+        alice_did,
         bob_kem_pk.clone(),
         32,
         &mut e2e_rng,

@@ -18,6 +18,7 @@
 //! `algorithm || 0x00 || raw_public_key`. This prevents equal raw bytes under
 //! different algorithms from resolving to the same account DID.
 
+use rand::CryptoRng;
 use rand::RngCore;
 use serde::Deserialize;
 use serde::Serialize;
@@ -442,8 +443,8 @@ impl AccountVerifier {
 }
 
 impl Ed25519SecretKey {
-    /// Generate a random Ed25519 signing seed from an explicit RNG.
-    pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
+    /// Generate a random Ed25519 signing seed from an explicit cryptographic RNG.
+    pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Self {
         let mut seed = [0u8; 32];
         rng.fill_bytes(&mut seed);
         Self(seed)
@@ -503,8 +504,8 @@ impl SigningSecretKey {
         })
     }
 
-    /// Generate an `ML-DSA-44` signing secret key from an explicit RNG.
-    pub fn random_ml_dsa_44_with_rng(rng: &mut impl RngCore) -> Self {
+    /// Generate an `ML-DSA-44` signing secret key from an explicit cryptographic RNG.
+    pub fn random_ml_dsa_44_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Self {
         Self::MlDsa44(MlDsa44SecretKey::random_with_rng(rng))
     }
 
@@ -525,8 +526,8 @@ impl SigningSecretKey {
         SlhDsa128sSecretKey::random().map(Self::SlhDsaSha2_128s)
     }
 
-    /// Generate an Ed25519 signing secret key.
-    pub fn random_ed25519_with_rng(rng: &mut impl RngCore) -> Self {
+    /// Generate an Ed25519 signing secret key from an explicit cryptographic RNG.
+    pub fn random_ed25519_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Self {
         Self::Ed25519(Ed25519SecretKey::random_with_rng(rng))
     }
 
@@ -535,8 +536,8 @@ impl SigningSecretKey {
         Self::Ed25519(Ed25519SecretKey::random())
     }
 
-    /// Generate a BLS12-381 signing secret key from an explicit RNG.
-    pub fn random_bls12381_with_rng(rng: &mut impl RngCore) -> Result<Self> {
+    /// Generate a BLS12-381 signing secret key from an explicit cryptographic RNG.
+    pub fn random_bls12381_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self> {
         signers::bls::random_sk_with_rng(rng).map(Self::Bls12381)
     }
 

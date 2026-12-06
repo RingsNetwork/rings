@@ -185,7 +185,7 @@ impl PendingTurnKemClient {
     /// `server_kem_pubkey` using `rng`.
     pub fn encapsulate_capsule_with_rng(
         server_kem_pubkey: &Secp256k1MlKem768PublicKey,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, Secp256k1MlKem768Ciphertext)> {
         let (capsule, ss_turn) = server_kem_pubkey.encapsulate_with_rng(TURN_KEM_DOMAIN, rng)?;
         Ok((Self { ss_turn }, capsule))
@@ -203,7 +203,7 @@ impl PendingTurnKemClient {
     pub fn prepare_anonymous_reservation_with_rng(
         server_kem_pubkey: &Secp256k1MlKem768PublicKey,
         ttl_ms: u64,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, TurnTicketControlRequest)> {
         if ttl_ms == 0 {
             return Err(Error::InvalidMessage(
@@ -513,7 +513,7 @@ impl<T: TurnTicketMinter + ?Sized> TurnTicketMinter for std::sync::Arc<T> {
 }
 
 /// Generate a fresh [`Secp256k1MlKem768SecretKey`] from `rng` without panicking.
-pub fn generate_kem_secret_key(rng: &mut impl RngCore) -> Secp256k1MlKem768SecretKey {
+pub fn generate_kem_secret_key(rng: &mut (impl RngCore + CryptoRng)) -> Secp256k1MlKem768SecretKey {
     loop {
         if let Ok(key) = Secp256k1MlKem768SecretKey::random_with_rng(rng) {
             return key;
@@ -587,7 +587,7 @@ impl TurnTicketAuthority {
     }
 
     /// Construct a [`TurnTicketAuthority`] from `rng`.
-    pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
+    pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Self {
         let server_kem_key = generate_kem_secret_key(rng);
         let keyring = TurnTicketKeyring::random_with_rng(rng);
         Self {

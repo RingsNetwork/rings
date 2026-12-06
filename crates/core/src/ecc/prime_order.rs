@@ -276,12 +276,10 @@ mod tests {
     use super::NonIdentityPoint;
     use super::NonZeroScalar;
     use crate::algebra::Zero;
-    use crate::delegation::DelegateeKey;
     use crate::ecc::group::Point;
     use crate::ecc::group::Scalar;
     use crate::ecc::group::Secp256k1;
     use crate::ecc::PublicKey;
-    use crate::ecc::SecretKey;
 
     /// The secp256k1 group order `n`, big-endian.
     const ORDER: [u8; 32] = [
@@ -290,28 +288,23 @@ mod tests {
         0x41, 0x41,
     ];
 
-    /// A fixed delegatee key, so the test is deterministic.
-    fn fixture_key() -> DelegateeKey {
-        let secret = SecretKey::try_from("07".repeat(32).as_str()).expect("fixture scalar");
-        DelegateeKey::new_with_seckey(&secret).expect("fixture delegation")
-    }
-
     /// The point `k·G` for the wide encoding of `k`, compared by its SEC1 encoding.
     fn sec1_of(scalar: &NonZeroScalar<Secp256k1>) -> PublicKey<33> {
         PublicKey::from(&NonIdentityPoint::generator_mul(scalar))
     }
 
-    /// `x(d·(x·G)) = x(x·(d·G))`: the delegatee and the sender derive one secret.
+    /// `x(d·(x·G)) = x(x·(d·G))`: ECDH shared-secret derivation commutes.
     #[test]
     fn test_diffie_hellman_commutes() {
-        let key = fixture_key();
-        let sender = NonZeroScalar::<Secp256k1>::random_with_rng(&mut StdRng::seed_from_u64(1));
-        let recipient = NonIdentityPoint::<Secp256k1>::try_from(key.delegatee_public_key())
-            .expect("delegatee key is a point");
+        let mut rng = StdRng::seed_from_u64(1);
+        let sender = NonZeroScalar::<Secp256k1>::random_with_rng(&mut rng);
+        let recipient = NonZeroScalar::<Secp256k1>::random_with_rng(&mut rng);
+        let sender_pub = NonIdentityPoint::generator_mul(&sender);
+        let recipient_pub = NonIdentityPoint::generator_mul(&recipient);
 
         assert_eq!(
-            *key.diffie_hellman(&NonIdentityPoint::generator_mul(&sender)),
-            *recipient.shared_secret(&sender)
+            *sender_pub.shared_secret(&recipient),
+            *recipient_pub.shared_secret(&sender)
         );
     }
 

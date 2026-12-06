@@ -1,3 +1,4 @@
+use rand::CryptoRng;
 use rand::RngCore;
 use rings_derive::wasm_export;
 use zeroize::Zeroizing;
@@ -103,7 +104,10 @@ impl DelegationBuilder {
 impl DelegationBuilder {
     /// Sample a fresh `128`-byte seed from `rng` and construct a [`DelegationBuilder`] over
     /// `delegator`.
-    fn with_delegator_and_rng(delegator: DelegatorInput, rng: &mut impl RngCore) -> Result<Self> {
+    fn with_delegator_and_rng(
+        delegator: DelegatorInput,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Self> {
         let mut seed = Zeroizing::new([0u8; HYBRID_DELEGATEE_SEED_BYTES]);
         rng.fill_bytes(&mut *seed);
         let (classical_seed, signing_secret, kem_secret) = expand_seed_128(&seed)?;
@@ -118,11 +122,11 @@ impl DelegationBuilder {
         })
     }
 
-    /// Create a new [`DelegationBuilder`] using an explicit RNG.
+    /// Create a new [`DelegationBuilder`] using an explicit cryptographic RNG.
     pub fn new_with_rng(
         delegator_entity: String,
         delegator_type: String,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Self> {
         Self::with_delegator_and_rng(
             DelegatorInput::Raw {
@@ -133,8 +137,12 @@ impl DelegationBuilder {
         )
     }
 
-    /// Create a new [`DelegationBuilder`] directly for an already-typed [`Account`].
-    pub fn from_account_with_rng(delegator: Account, rng: &mut impl RngCore) -> Result<Self> {
+    /// Create a new [`DelegationBuilder`] directly for an already-typed [`Account`] using an
+    /// explicit cryptographic RNG.
+    pub fn from_account_with_rng(
+        delegator: Account,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Self> {
         Self::with_delegator_and_rng(DelegatorInput::Account(delegator), rng)
     }
 

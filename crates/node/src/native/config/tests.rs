@@ -10,7 +10,7 @@ fn dumped_delegatee_key() -> String {
         Err(error) => panic!("delegatee key construction failed: {error}"),
     };
     match session.dump() {
-        Ok(dump) => dump,
+        Ok(dump) => dump.to_string(),
         Err(error) => panic!("delegatee key dump failed: {error}"),
     }
 }
@@ -538,7 +538,8 @@ fn test_config_preserves_turn_pubkey_template_and_rotates_delegatee_turn_credent
 
     let delegatee_path = root.join("delegatee_key");
     let delegator_path = root.join("ecdsa_key");
-    fs::write(&delegatee_path, delegatee_k0.dump().unwrap()).expect("write delegatee key");
+    fs::write(&delegatee_path, delegatee_k0.dump().unwrap().as_bytes())
+        .expect("write delegatee key");
     fs::write(&delegator_path, delegator.to_string()).expect("write delegator key");
 
     let mut config = Config::new(&delegatee_path);

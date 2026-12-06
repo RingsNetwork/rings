@@ -305,3 +305,41 @@ fn delegatee_key_binds_independent_kem_seed_to_delegation_and_round_trips() {
         .expect("decapsulate");
     assert_eq!(*ss, *ss_dec);
 }
+
+#[test]
+fn compute_delegatee_did_commits_to_full_hybrid_signing_and_kem_keys() {
+    use super::pq::compute_delegatee_did;
+    use crate::dht::Did;
+    use crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey;
+    use crate::ecc::signers::ml_dsa::MlDsa44SecretKey;
+
+    let mut rng = Hc128Rng::seed_from_u64(1411);
+    let shared_k256_pk = SecretKey::random_with_rng(&mut rng).pubkey();
+    let mldsa_pk_a = MlDsa44SecretKey::random_with_rng(&mut rng)
+        .public_key()
+        .expect("mldsa_pk_a");
+    let mldsa_pk_b = MlDsa44SecretKey::random_with_rng(&mut rng)
+        .public_key()
+        .expect("mldsa_pk_b");
+
+    let hybrid_pk_a =
+        Secp256k1MlDsa44PublicKey::new(shared_k256_pk, mldsa_pk_a).expect("hybrid_pk_a");
+    let hybrid_pk_b =
+        Secp256k1MlDsa44PublicKey::new(shared_k256_pk, mldsa_pk_b).expect("hybrid_pk_b");
+
+    let kem_digest_a = [0xAAu8; 32];
+    let kem_digest_b = [0xBBu8; 32];
+
+    let did_a_a = compute_delegatee_did(&hybrid_pk_a, &kem_digest_a);
+    let did_b_a = compute_delegatee_did(&hybrid_pk_b, &kem_digest_a);
+    let did_a_b = compute_delegatee_did(&hybrid_pk_a, &kem_digest_b);
+
+    // Must not collapse to the classical secp256k1 address alone.
+    assert_ne!(did_a_a, Did::from(shared_k256_pk.address()));
+    // Same secp256k1 key + different ML-DSA-44 key => different delegatee DID.
+    assert_ne!(did_a_a, did_b_a);
+    // Same secp256k1 + ML-DSA-44 key + different KEM digest => different delegatee DID.
+    assert_ne!(did_a_a, did_a_b);
+    // Deterministic for identical inputs.
+    assert_eq!(did_a_a, compute_delegatee_did(&hybrid_pk_a, &kem_digest_a));
+}

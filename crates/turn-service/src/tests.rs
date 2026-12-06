@@ -151,7 +151,7 @@ fn validate_turn_service_endpoint_rejects_loopback_private_link_local_ula_and_un
 fn daemon_config_validates_relay_requirement_and_redacts_server_key() {
     let key = DelegateeKey::new_with_seckey(&SecretKey::random()).unwrap();
     let key_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(key_file.path(), key.dump().unwrap()).unwrap();
+    std::fs::write(key_file.path(), key.dump().unwrap().as_bytes()).unwrap();
     let mut node_cfg = rings_node::native::config::Config::new(key_file.path());
     node_cfg.advertise_onion_relay = false;
     let kem_hex = "11".repeat(96);

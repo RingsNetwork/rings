@@ -255,6 +255,67 @@ fn hybrid_secp256k1_ml_dsa_44_enforces_conjunctive_soundness() {
 }
 
 #[test]
+fn hybrid_secp256k1_ml_dsa_44_rejects_component_rewrapping_and_standalone_lifting() {
+    let mut rng_victim = Hc128Rng::seed_from_u64(2001);
+    let mut rng_attacker = Hc128Rng::seed_from_u64(2002);
+    let victim_sk = Secp256k1MlDsa44SecretKey::random_with_rng(&mut rng_victim);
+    let attacker_sk = Secp256k1MlDsa44SecretKey::random_with_rng(&mut rng_attacker);
+    let victim_pk = victim_sk.public_key().expect("victim_pk");
+    let attacker_pk = attacker_sk.public_key().expect("attacker_pk");
+
+    let msg = b"bound-composite-hybrid-signature-test";
+    let victim_sig = victim_sk.sign_deterministic(msg).expect("victim_sig");
+    assert!(victim_pk.verify(msg, victim_sig.as_slice()));
+
+    // 1. Re-wrapping victim's ECDSA half under `(victim_k256, attacker_mldsa)` MUST fail
+    //    because the ECDSA half commits to `H(victim_k256 ‖ victim_mldsa)`, not `attacker_mldsa`.
+    let rewrapped_pk_ecdsa =
+        Secp256k1MlDsa44PublicKey::new(victim_pk.secp256k1(), attacker_pk.ml_dsa_44().clone())
+            .expect("composite pk with victim k256 + attacker mldsa");
+    let attacker_sig = attacker_sk.sign_deterministic(msg).expect("attacker_sig");
+    let mut rewrapped_ecdsa_sig = Vec::with_capacity(HYBRID_SIGNATURE_BYTES);
+    rewrapped_ecdsa_sig.extend_from_slice(&victim_sig[..65]);
+    rewrapped_ecdsa_sig.extend_from_slice(&attacker_sig[65..]);
+    assert!(!rewrapped_pk_ecdsa.verify(msg, &rewrapped_ecdsa_sig));
+
+    // Even if the attacker signs with a key constructed from `(victim_k256_pk, attacker_mldsa_sk)`
+    // by forging the ML-DSA half over the exact composite transcript, the victim's ECDSA half
+    // still commits to `victim_mldsa`, so verification MUST fail.
+    let mut attacker_rewrap_standalone = Vec::with_capacity(HYBRID_SIGNATURE_BYTES);
+    attacker_rewrap_standalone.extend_from_slice(&victim_sig[..65]);
+    let standalone_mldsa = attacker_sk
+        .ml_dsa_44()
+        .sign_deterministic(msg)
+        .expect("standalone mldsa");
+    attacker_rewrap_standalone.extend_from_slice(standalone_mldsa.as_slice());
+    assert!(!rewrapped_pk_ecdsa.verify(msg, &attacker_rewrap_standalone));
+
+    // 2. Symmetric case: re-wrapping victim's ML-DSA half under `(attacker_k256, victim_mldsa)`
+    //    MUST fail because the ML-DSA half commits to `H(victim_k256 ‖ victim_mldsa)`.
+    let rewrapped_pk_mldsa =
+        Secp256k1MlDsa44PublicKey::new(attacker_pk.secp256k1(), victim_pk.ml_dsa_44().clone())
+            .expect("composite pk with attacker k256 + victim mldsa");
+    let mut rewrapped_mldsa_sig = Vec::with_capacity(HYBRID_SIGNATURE_BYTES);
+    rewrapped_mldsa_sig.extend_from_slice(&attacker_sig[..65]);
+    rewrapped_mldsa_sig.extend_from_slice(&victim_sig[65..]);
+    assert!(!rewrapped_pk_mldsa.verify(msg, &rewrapped_mldsa_sig));
+
+    // 3. Standalone component signatures over raw `msg` CANNOT be lifted into a hybrid signature
+    //    because both halves require `HYBRID_SIG_DOMAIN ‖ H(pk_hybrid) ‖ msg` and ML-DSA requires
+    //    the non-empty hybrid context string.
+    let standalone_k256 =
+        crate::ecc::signers::secp256k1::sign_raw(victim_sk.secp256k1(), msg).expect("k256 raw");
+    let victim_standalone_mldsa = victim_sk
+        .ml_dsa_44()
+        .sign_deterministic(msg)
+        .expect("victim standalone mldsa");
+    let mut lifted = Vec::with_capacity(HYBRID_SIGNATURE_BYTES);
+    lifted.extend_from_slice(&standalone_k256);
+    lifted.extend_from_slice(victim_standalone_mldsa.as_slice());
+    assert!(!victim_pk.verify(msg, &lifted));
+}
+
+#[test]
 fn hybrid_secp256k1_ml_kem_768_ietf_fips_203_kat_and_modulus_tightness() {
     // Official IETF LAMPS / FIPS 203 ML-KEM-768 seed `0x00..=0x3f` (`ML-KEM-768-seed.priv`
     // -> `ML-KEM-768.pub`).

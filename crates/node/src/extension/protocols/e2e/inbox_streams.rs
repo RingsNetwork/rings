@@ -51,8 +51,8 @@ type InboxStreamKey = (Did, E2eStreamId);
 
 /// Authenticated stream state established once frame `0` opens.
 struct ActiveInboxStream {
-    /// Authenticated sender session public key from frame `0`.
-    sender_public_key: PublicKey<33>,
+    /// Authenticated sender hybrid session delegatee DID from frame `0`.
+    sender_delegatee: Did,
     /// Target recipient session public key from frame `0`.
     recipient_public_key: PublicKey<33>,
     /// Full hybrid recipient identity selected by frame `0`'s successful AEAD authentication.
@@ -82,7 +82,7 @@ impl ActiveInboxStream {
             (Some(root_secret), None)
         };
         Self {
-            sender_public_key: frame.sender_public_key,
+            sender_delegatee: frame.sender_delegatee,
             recipient_public_key: frame.recipient_public_key,
             recipient_kem_b58,
             root_secret: secret,
@@ -108,7 +108,7 @@ impl ActiveInboxStream {
     /// Validate sequence/finality bounds, AEAD-open `frame` against `self.root_secret`, advance the
     /// seen-sequence window, and zeroize `self.root_secret` once `0..=final_sequence` completes.
     fn try_open_continuation(&mut self, frame: &E2eStreamFrame, seq: u64) -> Option<Vec<u8>> {
-        if self.sender_public_key != frame.sender_public_key
+        if self.sender_delegatee != frame.sender_delegatee
             || self.recipient_public_key != frame.recipient_public_key
             || self.has_opened(seq)
         {
@@ -434,7 +434,7 @@ fn stream_frame_event(
     Ok(E2eEvent {
         kind: "streamFrame".to_owned(),
         from: from.to_string(),
-        public_key: Some(super::public_key_json_string(frame.sender_public_key)?),
+        public_key: Some(frame.sender_delegatee.to_string()),
         recipient_public_key: Some(recipient_public_key),
         kem_capsule,
         stream_id: Some(frame.stream_id.to_string()),

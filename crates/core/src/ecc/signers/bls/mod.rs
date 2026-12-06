@@ -79,8 +79,8 @@ impl digest::FixedOutputReset for BlsSha256 {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Signature(pub [u8; 96]);
 
-/// Generate a random BLS secret key from an explicit RNG.
-pub fn random_sk_with_rng(rng: &mut impl RngCore) -> Result<SecretKey> {
+/// Generate a random BLS secret key from an explicit cryptographic RNG.
+pub fn random_sk_with_rng(rng: &mut (impl RngCore + rand::CryptoRng)) -> Result<SecretKey> {
     Ok(SecretKey::random_with_rng(rng))
 }
 

@@ -728,7 +728,7 @@ fn e2e_test_frame(sequence: u64, is_final: bool) -> E2eStreamFrame {
     };
     E2eStreamFrame {
         stream_id: uuid::Uuid::nil(),
-        sender_public_key: public_key,
+        sender_delegatee: public_key.address().into(),
         recipient_public_key: public_key,
         position,
         is_final,

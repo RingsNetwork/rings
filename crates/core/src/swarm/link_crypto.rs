@@ -31,6 +31,7 @@ use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::Key;
 use chacha20poly1305::Nonce;
 use hkdf::Hkdf;
+use rand::CryptoRng;
 use rand::RngCore;
 use rings_transport::core::frame::encode_frame_bytes;
 use rings_transport::core::frame::split_protocol_frame;
@@ -348,7 +349,7 @@ impl LinkSessionKeys {
         initiator: Did,
         responder: Did,
         initiator_pk: &Secp256k1MlKem768PublicKey,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Secp256k1MlKem768Ciphertext, Self)> {
         let domain = build_kem_domain(network_id, initiator, responder);
         let (ct, root_secret) = initiator_pk.encapsulate_with_rng(&domain, rng)?;

@@ -25,7 +25,7 @@ fn encrypted_to(recipient: &DelegateeKey) -> (E2eStreamId, Vec<E2eStreamFrame>, 
     let frames = encrypt_stream_with_rng(
         &plaintext,
         stream_id,
-        sender_key().pubkey(),
+        sender_key().address().into(),
         recipient.kem_public_key().unwrap(),
         8,
         &mut ChaCha20Rng::seed_from_u64(1411),

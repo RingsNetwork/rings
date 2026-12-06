@@ -192,7 +192,7 @@ fn validate_delegation_renewal(
 
 /// Generate a fresh in-memory [`Secp256k1MlKem768SecretKey`] from `rng` without panicking.
 fn generate_ephemeral_kem_key(
-    mut rng: &mut (impl RngCore + ?Sized),
+    mut rng: &mut (impl RngCore + rand::CryptoRng + ?Sized),
 ) -> Arc<Secp256k1MlKem768SecretKey> {
     loop {
         if let Ok(key) = Secp256k1MlKem768SecretKey::random_with_rng(&mut rng) {
@@ -257,7 +257,10 @@ impl SessionKeyRing {
     }
 
     /// Construct a key ring starting with `current` and a fresh KEM key drawn from `rng`.
-    pub(crate) fn new_with_rng(current: DelegateeKey, rng: &mut impl RngCore) -> Self {
+    pub(crate) fn new_with_rng(
+        current: DelegateeKey,
+        rng: &mut (impl RngCore + rand::CryptoRng),
+    ) -> Self {
         let current_onion_kem = generate_ephemeral_kem_key(rng);
         Self {
             state: RwLock::new(SessionKeyRingState {
@@ -383,7 +386,7 @@ impl SessionKeyRing {
         persist: P,
     ) -> Result<(DelegateeKey, DelegationHorizon)>
     where
-        R: RngCore + ?Sized,
+        R: RngCore + rand::CryptoRng + ?Sized,
         M: FnOnce(&DelegateeKey) -> Result<DelegateeKey>,
         P: FnOnce(&DelegateeKey, &DelegateeKey) -> Result<()>,
     {

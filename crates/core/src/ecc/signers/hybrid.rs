@@ -4,13 +4,18 @@
 //! - Public key is `(secp256k1: PublicKey<33>, ml_dsa_44: MlDsa44PublicKey)` (`1,345` canonical
 //!   bytes), validated on construction so `secp256k1` is a valid non-identity curve point.
 //! - Signature is `sig_k256 (65 B) ‖ sig_mldsa44 (2,420 B)` (`2,485` bytes).
-//! - [`Secp256k1MlDsa44PublicKey::verify`](crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey::verify) returns `true` iff **both** the classical `secp256k1`
-//!   signature over `keccak256(msg)` AND the post-quantum FIPS 204 `ML-DSA-44` signature over
-//!   `msg` verify against their respective component public keys. Forging a session signature
-//!   therefore requires breaking **both** ECDLP and Module-SIS/LWE (#928, #1401).
+//! - [`Secp256k1MlDsa44PublicKey::verify`](crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey::verify)
+//!   returns `true` iff **both** the classical `secp256k1` signature over
+//!   `keccak256(HYBRID_SIG_DOMAIN ‖ H(pk_hybrid) ‖ msg)` AND the post-quantum FIPS 204 `ML-DSA-44`
+//!   signature over `HYBRID_SIG_DOMAIN ‖ H(pk_hybrid) ‖ msg` (with non-empty hybrid context
+//!   `HYBRID_ML_DSA_CONTEXT`) verify against their respective component public keys. Binding the
+//!   composite public-key digest into both halves prevents stripping or re-wrapping either component
+//!   signature under a different peer half; forging a session signature requires breaking **both**
+//!   ECDLP and Module-SIS/LWE (#928, #1401).
 
 #![deny(missing_docs)]
 
+use rand::CryptoRng;
 use rand::RngCore;
 use serde::Deserialize;
 use serde::Serialize;
@@ -43,6 +48,41 @@ pub const HYBRID_SIG_PUBLIC_KEY_BYTES: usize = 33 + ML_DSA_44_PUBLIC_KEY_BYTES;
 /// Canonical hybrid signature byte length (`65 B` `secp256k1` + `2,420 B` `ML-DSA-44`).
 pub const HYBRID_SIGNATURE_BYTES: usize = RECOVERABLE_SIGNATURE_LEN + ML_DSA_44_SIGNATURE_BYTES;
 
+/// Domain-separation prefix bound into both the `secp256k1` and `ML-DSA-44` signing transcripts
+/// alongside the composite public-key digest `H(pk_k256 ‖ pk_mldsa44)`.
+const HYBRID_SIG_DOMAIN: &[u8] = b"rings-core:hybrid-sig:secp256k1-mldsa44:v2\0";
+
+/// Non-empty FIPS 204 context string for the `ML-DSA-44` half of a composite hybrid signature,
+/// separating it from standalone `ML-DSA-44` account signatures (`ctx = b""`).
+const HYBRID_ML_DSA_CONTEXT: &[u8] = b"rings-core:hybrid-sig:secp256k1-mldsa44:v2";
+
+/// Compute the `32`-byte `Keccak-256` digest of the canonical `1,345`-byte composite public key
+/// `secp256k1 (33 B) ‖ ml_dsa_44 (1,312 B)`.
+fn composite_pubkey_digest(secp256k1: &PublicKey<33>, ml_dsa_44: &MlDsa44PublicKey) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(HYBRID_SIG_PUBLIC_KEY_BYTES);
+    buf.extend_from_slice(&secp256k1.0);
+    buf.extend_from_slice(ml_dsa_44.as_bytes());
+    keccak256(&buf)
+}
+
+/// Construct the bound composite signing transcript `HYBRID_SIG_DOMAIN ‖ pk_digest ‖ msg`.
+fn composite_signing_transcript(pk_digest: &[u8; 32], msg: &[u8]) -> Vec<u8> {
+    let mut transcript = Vec::with_capacity(HYBRID_SIG_DOMAIN.len() + 32 + msg.len());
+    transcript.extend_from_slice(HYBRID_SIG_DOMAIN);
+    transcript.extend_from_slice(pk_digest);
+    transcript.extend_from_slice(msg);
+    transcript
+}
+
+/// Heap-boxed pre-decoded verification state for [`Secp256k1MlDsa44PublicKey`].
+#[derive(Clone)]
+struct ParsedHybridVerifier {
+    /// Pre-decoded `ML-DSA-44` verifying key (`Â` and `tr` expanded once).
+    vk: MlDsa44VerifyingKey,
+    /// Precomputed `Keccak-256` digest over `secp256k1 (33 B) ‖ ml_dsa_44 (1,312 B)`.
+    pubkey_digest: [u8; 32],
+}
+
 /// Validated hybrid `secp256k1` + `ML-DSA-44` verification key (`1,345` raw bytes; heap-backed).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedHybridSigPublicKey")]
@@ -51,9 +91,9 @@ pub struct Secp256k1MlDsa44PublicKey {
     secp256k1: PublicKey<33>,
     /// Post-quantum FIPS 204 `ML-DSA-44` public key (`1,312` bytes, heap-boxed).
     ml_dsa_44: MlDsa44PublicKey,
-    /// Pre-decoded heap-boxed `ML-DSA-44` verifying key (`Â` and `tr` expanded once).
+    /// Pre-decoded heap-boxed `ML-DSA-44` verifying key and composite public-key digest.
     #[serde(skip)]
-    parsed_vk: Box<MlDsa44VerifyingKey>,
+    parsed: Box<ParsedHybridVerifier>,
 }
 
 impl std::fmt::Debug for Secp256k1MlDsa44PublicKey {
@@ -96,11 +136,12 @@ impl Secp256k1MlDsa44PublicKey {
     /// non-identity SEC1 compressed `secp256k1` curve point and pre-decoding `ml_dsa_44`.
     pub fn new(secp256k1: PublicKey<33>, ml_dsa_44: MlDsa44PublicKey) -> Result<Self> {
         let _ = NonIdentityPoint::<Secp256k1>::try_from(secp256k1)?;
-        let parsed_vk = ml_dsa::decode_verifying_key(&ml_dsa_44)?;
+        let vk = *ml_dsa::decode_verifying_key(&ml_dsa_44)?;
+        let pubkey_digest = composite_pubkey_digest(&secp256k1, &ml_dsa_44);
         Ok(Self {
             secp256k1,
             ml_dsa_44,
-            parsed_vk,
+            parsed: Box::new(ParsedHybridVerifier { vk, pubkey_digest }),
         })
     }
 
@@ -133,10 +174,11 @@ impl Secp256k1MlDsa44PublicKey {
         &self.ml_dsa_44
     }
 
-    /// Verify a `2,485`-byte hybrid signature over `msg`.
+    /// Verify a `2,485`-byte bound composite hybrid signature over `msg`.
     ///
-    /// Law (Conjunctive Soundness): returns `true` iff `sig` has exact length
-    /// [`HYBRID_SIGNATURE_BYTES`] and **both** `secp256k1` and `ML-DSA-44` halves verify.
+    /// Law (Conjunctive Bound Soundness): returns `true` iff `sig` has exact length
+    /// [`HYBRID_SIGNATURE_BYTES`] and **both** `secp256k1` and `ML-DSA-44` (under
+    /// `HYBRID_ML_DSA_CONTEXT`) verify over `HYBRID_SIG_DOMAIN ‖ H(pk_hybrid) ‖ msg`.
     pub fn verify(&self, msg: &[u8], sig: &[u8]) -> bool {
         if sig.len() != HYBRID_SIGNATURE_BYTES {
             return false;
@@ -144,8 +186,14 @@ impl Secp256k1MlDsa44PublicKey {
         let Some((k256_sig, mldsa_sig)) = sig.split_at_checked(RECOVERABLE_SIGNATURE_LEN) else {
             return false;
         };
-        secp256k1::verify(msg, &self.secp256k1.address(), k256_sig)
-            && ml_dsa::verify_decoded(msg, mldsa_sig, &self.parsed_vk)
+        let transcript = composite_signing_transcript(&self.parsed.pubkey_digest, msg);
+        secp256k1::verify(&transcript, &self.secp256k1.address(), k256_sig)
+            && ml_dsa::verify_decoded_with_context(
+                &transcript,
+                HYBRID_ML_DSA_CONTEXT,
+                mldsa_sig,
+                &self.parsed.vk,
+            )
     }
 }
 
@@ -198,8 +246,8 @@ impl Secp256k1MlDsa44SecretKey {
         })
     }
 
-    /// Generate a fresh hybrid signing key from an explicit RNG.
-    pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
+    /// Generate a fresh hybrid signing key from an explicit cryptographic RNG.
+    pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Self {
         let secp256k1 = SecretKey::random_with_rng(rng);
         let ml_dsa_44 = MlDsa44SecretKey::random_with_rng(rng);
         Self {
@@ -242,15 +290,21 @@ impl Secp256k1MlDsa44SecretKey {
         Secp256k1MlDsa44PublicKey::new(self.secp256k1.pubkey(), self.ml_dsa_44.public_key()?)
     }
 
-    /// Sign `msg` with both `secp256k1` (RFC 6979 over `keccak256(msg)`) and hedged `ML-DSA-44`
+    /// Sign `msg` as a bound composite signature over `HYBRID_SIG_DOMAIN ‖ H(pk_hybrid) ‖ msg`
+    /// with both `secp256k1` (RFC 6979) and hedged `ML-DSA-44` (under `HYBRID_ML_DSA_CONTEXT`)
     /// using `rng`, returning the `2,485`-byte signature on the heap.
     pub fn sign_with_rng(
         &self,
         msg: &[u8],
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Box<[u8; HYBRID_SIGNATURE_BYTES]>> {
-        let k256_sig = secp256k1::sign(&self.secp256k1, &keccak256(msg))?;
-        let mldsa_sig = self.ml_dsa_44.sign_with_rng(msg, rng)?;
+        let pk_digest =
+            composite_pubkey_digest(&self.secp256k1.pubkey(), &self.ml_dsa_44.public_key()?);
+        let transcript = composite_signing_transcript(&pk_digest, msg);
+        let k256_sig = secp256k1::sign(&self.secp256k1, &keccak256(&transcript))?;
+        let mldsa_sig =
+            self.ml_dsa_44
+                .sign_with_context_and_rng(&transcript, HYBRID_ML_DSA_CONTEXT, rng)?;
         concat_hybrid_sig(&k256_sig, &mldsa_sig)
     }
 
@@ -259,10 +313,17 @@ impl Secp256k1MlDsa44SecretKey {
         self.sign_with_rng(msg, &mut SystemEntropy)
     }
 
-    /// Sign `msg` deterministically with both `secp256k1` and deterministic `ML-DSA-44`.
+    /// Sign `msg` deterministically as a bound composite signature over
+    /// `HYBRID_SIG_DOMAIN ‖ H(pk_hybrid) ‖ msg` with both `secp256k1` and deterministic `ML-DSA-44`
+    /// (under `HYBRID_ML_DSA_CONTEXT`).
     pub fn sign_deterministic(&self, msg: &[u8]) -> Result<Box<[u8; HYBRID_SIGNATURE_BYTES]>> {
-        let k256_sig = secp256k1::sign(&self.secp256k1, &keccak256(msg))?;
-        let mldsa_sig = self.ml_dsa_44.sign_deterministic(msg)?;
+        let pk_digest =
+            composite_pubkey_digest(&self.secp256k1.pubkey(), &self.ml_dsa_44.public_key()?);
+        let transcript = composite_signing_transcript(&pk_digest, msg);
+        let k256_sig = secp256k1::sign(&self.secp256k1, &keccak256(&transcript))?;
+        let mldsa_sig = self
+            .ml_dsa_44
+            .sign_deterministic_with_context(&transcript, HYBRID_ML_DSA_CONTEXT)?;
         concat_hybrid_sig(&k256_sig, &mldsa_sig)
     }
 }
