@@ -13,6 +13,7 @@ use chacha20poly1305::aead::Payload;
 use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::Key;
 use chacha20poly1305::Nonce;
+use rand::CryptoRng;
 use rand::RngCore;
 use rings_core::error::Error;
 use rings_core::error::Result;
@@ -132,7 +133,7 @@ impl TurnTicketKeyring {
     }
 
     /// Generate a fresh locally issued keyring (`active_key_id = 0`) from `rng`.
-    pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
+    pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Self {
         let mut key = Zeroizing::new([0u8; TURN_TICKET_KEY_BYTES]);
         rng.fill_bytes(key.as_mut_slice());
         Self::with_key(0, key, false)
@@ -210,7 +211,7 @@ impl TurnTicketKeyring {
     pub(crate) fn rotate_generated_at(
         &mut self,
         now_ms: u128,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> std::result::Result<u8, TurnTicketKeyRotationError> {
         self.prune_retired(now_ms);
         let next_key_id = (1..=u8::MAX)
@@ -280,7 +281,7 @@ impl TurnTicketKeyring {
     pub fn seal_with_rng(
         &self,
         claims: &TurnTicketClaims,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<StatelessTurnTicket> {
         let mut nonce_bytes = [0u8; 12];
         rng.fill_bytes(&mut nonce_bytes);
@@ -331,7 +332,7 @@ impl TurnTicketKeyring {
         &self,
         subject: TurnTicketSubject,
         expires_at_ms: u64,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(StatelessTurnTicket, TurnCredentials)> {
         let mut session_id = [0u8; 16];
         rng.fill_bytes(&mut session_id);

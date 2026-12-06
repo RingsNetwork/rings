@@ -42,6 +42,38 @@ use super::TurnTicketSubject;
 use super::TURN_KEM_DOMAIN;
 use super::TURN_TICKET_AUTH_DOMAIN;
 
+/// Default upper bound in milliseconds applied to `PrincipalLease` tickets (`24h`).
+///
+/// Ensures root `Account`-proof leases never receive an unbounded `u64::MAX` expiry that would
+/// permanently pin symmetric ticket keys in [`TurnTicketKeyring`].
+pub const DEFAULT_MAX_LEASE_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// Maximum number of key-generation attempts in [`generate_kem_secret_key`] before returning an error.
+pub const MAX_KEM_KEYGEN_ATTEMPTS: usize = 16;
+
+/// Error returned when [`generate_kem_secret_key`] exhausts its bounded retry budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnKemKeygenError {
+    /// Exhausted [`MAX_KEM_KEYGEN_ATTEMPTS`] attempts without producing a valid hybrid KEM key.
+    AttemptsExhausted {
+        /// Number of attempts performed before giving up.
+        attempts: usize,
+    },
+}
+
+impl std::fmt::Display for TurnKemKeygenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AttemptsExhausted { attempts } => write!(
+                f,
+                "failed to generate Secp256k1MlKem768SecretKey after {attempts} attempts"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TurnKemKeygenError {}
+
 /// Pack the domain-separated control-plane transcript signed by a client identity (`HybridDelegateeKey`,
 /// `DelegateeKey`, or `Account`) when requesting an authenticated [`StatelessTurnTicket`].
 ///
@@ -185,7 +217,7 @@ impl PendingTurnKemClient {
     /// `server_kem_pubkey` using `rng`.
     pub fn encapsulate_capsule_with_rng(
         server_kem_pubkey: &Secp256k1MlKem768PublicKey,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, Secp256k1MlKem768Ciphertext)> {
         let (capsule, ss_turn) = server_kem_pubkey.encapsulate_with_rng(TURN_KEM_DOMAIN, rng)?;
         Ok((Self { ss_turn }, capsule))
@@ -203,7 +235,7 @@ impl PendingTurnKemClient {
     pub fn prepare_anonymous_reservation_with_rng(
         server_kem_pubkey: &Secp256k1MlKem768PublicKey,
         ttl_ms: u64,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, TurnTicketControlRequest)> {
         if ttl_ms == 0 {
             return Err(Error::InvalidMessage(
@@ -512,13 +544,28 @@ impl<T: TurnTicketMinter + ?Sized> TurnTicketMinter for std::sync::Arc<T> {
     }
 }
 
-/// Generate a fresh [`Secp256k1MlKem768SecretKey`] from `rng` without panicking.
-pub fn generate_kem_secret_key(rng: &mut impl RngCore) -> Secp256k1MlKem768SecretKey {
-    loop {
+/// Generate a fresh [`Secp256k1MlKem768SecretKey`] from `rng`, returning
+/// [`TurnKemKeygenError::AttemptsExhausted`] if [`MAX_KEM_KEYGEN_ATTEMPTS`] attempts fail.
+pub fn generate_kem_secret_key(
+    rng: &mut (impl RngCore + CryptoRng),
+) -> std::result::Result<Secp256k1MlKem768SecretKey, TurnKemKeygenError> {
+    for _ in 0..MAX_KEM_KEYGEN_ATTEMPTS {
         if let Ok(key) = Secp256k1MlKem768SecretKey::random_with_rng(rng) {
-            return key;
+            return Ok(key);
         }
     }
+    Err(TurnKemKeygenError::AttemptsExhausted {
+        attempts: MAX_KEM_KEYGEN_ATTEMPTS,
+    })
+}
+
+/// Internal infallible keygen helper used only by `Default` / `random` constructors with a bounded
+/// retry loop.
+#[allow(clippy::expect_used)]
+pub(crate) fn generate_kem_secret_key_infallible(
+    rng: &mut (impl RngCore + CryptoRng),
+) -> Secp256k1MlKem768SecretKey {
+    generate_kem_secret_key(rng).expect("CSPRNG Secp256k1MlKem768 key generation failed")
 }
 
 /// Control-plane TURN ticket authority holding the server's `Secp256k1MlKem768SecretKey` and
@@ -532,7 +579,8 @@ pub struct TurnTicketAuthority {
     server_kem_key: Secp256k1MlKem768SecretKey,
     /// Rotating `ChaCha20-Poly1305` keyring sealing and opening [`StatelessTurnTicket`]s.
     keyring: RwLock<TurnTicketKeyring>,
-    /// Optional upper bound in milliseconds applied to `PrincipalLease` tickets (`None` = uncapped).
+    /// Optional upper bound in milliseconds applied to `PrincipalLease` tickets
+    /// (defaults to `Some(DEFAULT_MAX_LEASE_TTL_MS)` = `24h`).
     max_lease_ttl_ms: Option<u64>,
     /// Shared clock sampled when minting tickets via [`TurnTicketMinter`].
     clock: SharedClock,
@@ -586,14 +634,35 @@ impl TurnTicketAuthority {
         self.max_lease_ttl_ms
     }
 
+    /// Construct a [`TurnTicketAuthority`] with fresh random KEM and symmetric AEAD keys,
+    /// returning a typed error if hybrid KEM key generation exhausts its retry budget.
+    pub fn try_random() -> std::result::Result<Self, TurnKemKeygenError> {
+        Self::try_random_with_rng(&mut SystemEntropy)
+    }
+
+    /// Construct a [`TurnTicketAuthority`] from `rng`, returning a typed error if hybrid KEM key
+    /// generation exhausts its retry budget.
+    pub fn try_random_with_rng(
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> std::result::Result<Self, TurnKemKeygenError> {
+        let server_kem_key = generate_kem_secret_key(rng)?;
+        let keyring = TurnTicketKeyring::random_with_rng(rng);
+        Ok(Self {
+            server_kem_key,
+            keyring: RwLock::new(keyring),
+            max_lease_ttl_ms: Some(DEFAULT_MAX_LEASE_TTL_MS),
+            clock: Arc::new(SystemClock),
+        })
+    }
+
     /// Construct a [`TurnTicketAuthority`] from `rng`.
-    pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
-        let server_kem_key = generate_kem_secret_key(rng);
+    pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Self {
+        let server_kem_key = generate_kem_secret_key_infallible(rng);
         let keyring = TurnTicketKeyring::random_with_rng(rng);
         Self {
             server_kem_key,
             keyring: RwLock::new(keyring),
-            max_lease_ttl_ms: None,
+            max_lease_ttl_ms: Some(DEFAULT_MAX_LEASE_TTL_MS),
             clock: Arc::new(SystemClock),
         }
     }
@@ -606,7 +675,7 @@ impl TurnTicketAuthority {
         Ok(Self {
             server_kem_key,
             keyring: RwLock::new(keyring),
-            max_lease_ttl_ms: None,
+            max_lease_ttl_ms: Some(DEFAULT_MAX_LEASE_TTL_MS),
             clock: Arc::new(SystemClock),
         })
     }
@@ -705,7 +774,7 @@ impl TurnTicketAuthority {
         max_reservation_ttl_ms: Option<u64>,
         max_lease_ttl_ms: Option<u64>,
         now_ms: u128,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(IssuedTurnTicket, TurnTicketSubject)> {
         let (subject, expires_at_ms) = self.resolve_intent(
             &request.kem_capsule,
@@ -753,7 +822,7 @@ impl TurnTicketAuthority {
         is_admitted: impl FnOnce(Did) -> bool,
         max_reservation_ttl_ms: Option<u64>,
         now_ms: u128,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(IssuedTurnTicket, TurnTicketSubject)> {
         self.issue_with_limits_at_with_rng(
             request,
@@ -886,7 +955,12 @@ impl TurnTicketAuthority {
             }
             None => auth_cap_ms,
         };
-        if let Some(cap_ms) = max_lease_ttl_ms {
+        let effective_cap_ms = match max_lease_ttl_ms {
+            Some(cap_ms) => Some(cap_ms),
+            None if exp == u64::MAX => Some(DEFAULT_MAX_LEASE_TTL_MS),
+            None => None,
+        };
+        if let Some(cap_ms) = effective_cap_ms {
             let server_cap_exp =
                 u64::try_from(now_ms.saturating_add(u128::from(cap_ms))).unwrap_or(u64::MAX);
             exp = exp.min(server_cap_exp);

@@ -168,6 +168,8 @@ pub enum CompleteAllocateDecision {
         relayed_addr: SocketAddr,
         /// Initial transaction ID that opened this allocation.
         tx_id: [u8; 12],
+        /// Effective granted lifetime in milliseconds after clamping to `hard_deadline_ms`.
+        granted_lifetime_ms: u128,
     },
     /// Relay open failed while the pending entry was still live; return `508 Insufficient Capacity`.
     RespondOpenError {
@@ -182,10 +184,12 @@ pub enum CompleteAllocateDecision {
 /// Synchronous transition decision produced by [`TurnAllocationCore::refresh`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RefreshDecision {
-    /// Live allocation refreshed to a positive lifetime.
+    /// Live allocation refreshed to a positive lifetime clamped to its hard deadline.
     Refreshed {
         /// Identifier of the refreshed allocation.
         open_id: u64,
+        /// Effective granted lifetime in milliseconds (`> 0`).
+        granted_lifetime_ms: u128,
     },
     /// Live allocation deleted by `Lifetime(0)`; caller must close `open_id`'s relay.
     Deleted {
@@ -211,6 +215,8 @@ pub struct PendingAllocateSpec {
     pub username: String,
     /// Clamped allocation lifetime in milliseconds to apply upon install.
     pub lifetime_ms: u128,
+    /// Hard upper bound (`now_ms` units) beyond which this allocation cannot live or be refreshed.
+    pub hard_deadline_ms: u128,
 }
 
 /// Metadata recorded for an established active TURN allocation.
@@ -226,8 +232,17 @@ pub struct ActiveAllocationSpec {
     pub relayed_addr: SocketAddr,
     /// Expiry timestamp (`now_ms` units).
     pub expires_at_ms: u128,
+    /// Hard upper bound (`now_ms` units) beyond which `Refresh` cannot extend this allocation.
+    pub hard_deadline_ms: u128,
     /// Active peer-IP permissions (`peer_ip -> expires_at_ms`).
     pub permissions: BTreeMap<IpAddr, u128>,
+}
+
+impl ActiveAllocationSpec {
+    /// Return whether this allocation has expired or reached its hard session deadline at `now_ms`.
+    pub const fn is_expired_at(&self, now_ms: u128) -> bool {
+        self.expires_at_ms <= now_ms || self.hard_deadline_ms <= now_ms
+    }
 }
 
 /// Return `Some(BeginAllocateOutcome)` when a single-use ticket reservation is missing or expired.
@@ -335,7 +350,7 @@ impl TurnAllocationCore {
         let expired_keys: Vec<TurnFiveTupleKey> = self
             .active_allocations
             .iter()
-            .filter(|(_, alloc)| alloc.expires_at_ms <= now_ms)
+            .filter(|(_, alloc)| alloc.is_expired_at(now_ms))
             .map(|(k, _)| *k)
             .collect();
         let mut evicted_ids = Vec::with_capacity(expired_keys.len());
@@ -387,13 +402,14 @@ impl TurnAllocationCore {
     }
 
     /// Synchronously arbitrate an authenticated `Allocate` request before yielding to open a relay
-    /// session.
+    /// session, binding the allocation to `hard_deadline_ms`.
     ///
     /// Enforces:
     /// - Idempotent replay on active `(tuple, tx_id, username)` and coalescing on pending
     ///   `(tuple, tx_id, username)` before consulting single-use `ticket_session_id` (Law 1).
     /// - Atomic `pending_opens.len() + active_allocations.len() <= max_allocations` reservation
-    ///   before yielding (Law 6).
+    ///   before yielding (Law 6), without burning a single-use ticket on capacity rejection.
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_allocate(
         &mut self,
         tuple: TurnFiveTupleKey,
@@ -401,6 +417,7 @@ impl TurnAllocationCore {
         username: String,
         ticket_session_id: Option<[u8; 16]>,
         lifetime_ms: u128,
+        hard_deadline_ms: u128,
         now_ms: u128,
     ) -> BeginAllocateStep {
         self.begin_allocate_with_busy_slots(
@@ -409,6 +426,7 @@ impl TurnAllocationCore {
             username,
             ticket_session_id,
             lifetime_ms,
+            hard_deadline_ms,
             now_ms,
             0,
         )
@@ -424,6 +442,7 @@ impl TurnAllocationCore {
         username: String,
         ticket_session_id: Option<[u8; 16]>,
         lifetime_ms: u128,
+        hard_deadline_ms: u128,
         now_ms: u128,
         extra_busy_slots: usize,
     ) -> BeginAllocateStep {
@@ -485,9 +504,6 @@ impl TurnAllocationCore {
             .saturating_add(extra_busy_slots)
             >= self.max_allocations
         {
-            if let Some(session_id) = ticket_session_id {
-                self.reservations.remove(&session_id);
-            }
             return BeginAllocateStep {
                 outcome: BeginAllocateOutcome::RejectInsufficientCapacity,
                 expired_open_ids,
@@ -505,6 +521,7 @@ impl TurnAllocationCore {
             tx_id,
             username,
             lifetime_ms,
+            hard_deadline_ms,
         });
         BeginAllocateStep {
             outcome: BeginAllocateOutcome::StartOpen { open_id },
@@ -535,19 +552,34 @@ impl TurnAllocationCore {
         }
         match outcome {
             Ok(relayed_addr) => {
-                let expires_at_ms = now_ms.saturating_add(pending.lifetime_ms);
+                if now_ms >= pending.hard_deadline_ms {
+                    return CompleteAllocateDecision::RespondOpenError {
+                        tx_id: pending.tx_id,
+                    };
+                }
+                let expires_at_ms = now_ms
+                    .saturating_add(pending.lifetime_ms)
+                    .min(pending.hard_deadline_ms);
+                let granted_lifetime_ms = expires_at_ms.saturating_sub(now_ms);
+                if granted_lifetime_ms == 0 {
+                    return CompleteAllocateDecision::RespondOpenError {
+                        tx_id: pending.tx_id,
+                    };
+                }
                 self.active_allocations.insert(tuple, ActiveAllocationSpec {
                     open_id: pending.open_id,
                     tx_id: pending.tx_id,
                     username: pending.username,
                     relayed_addr,
                     expires_at_ms,
+                    hard_deadline_ms: pending.hard_deadline_ms,
                     permissions: BTreeMap::new(),
                 });
                 CompleteAllocateDecision::Installed {
                     open_id: pending.open_id,
                     relayed_addr,
                     tx_id: pending.tx_id,
+                    granted_lifetime_ms,
                 }
             }
             Err(()) => CompleteAllocateDecision::RespondOpenError {
@@ -567,7 +599,7 @@ impl TurnAllocationCore {
         let is_expired = self
             .active_allocations
             .get(tuple)
-            .is_some_and(|alloc| alloc.expires_at_ms <= now_ms);
+            .is_some_and(|alloc| alloc.is_expired_at(now_ms));
         if is_expired {
             let expired_open_id = self.active_allocations.remove(tuple).map(|a| a.open_id);
             return Err(CorePermissionError::AllocationMismatch { expired_open_id });
@@ -606,7 +638,7 @@ impl TurnAllocationCore {
         let Some(alloc) = self.active_allocations.get_mut(tuple) else {
             return false;
         };
-        if alloc.expires_at_ms <= now_ms {
+        if alloc.is_expired_at(now_ms) {
             return false;
         }
         alloc.permissions.retain(|_, &mut exp| exp > now_ms);
@@ -625,7 +657,7 @@ impl TurnAllocationCore {
                 expired_open_id: None,
             };
         };
-        if existing.expires_at_ms <= now_ms {
+        if existing.is_expired_at(now_ms) {
             let expired = self.active_allocations.remove(tuple).map(|a| a.open_id);
             return RefreshDecision::Mismatch {
                 expired_open_id: expired,
@@ -646,9 +678,22 @@ impl TurnAllocationCore {
                 expired_open_id: None,
             };
         };
-        alloc.expires_at_ms = now_ms.saturating_add(lifetime_ms);
+        let new_expires_at_ms = now_ms
+            .saturating_add(lifetime_ms)
+            .min(alloc.hard_deadline_ms);
+        let granted_lifetime_ms = new_expires_at_ms.saturating_sub(now_ms);
+        if granted_lifetime_ms == 0 {
+            let expired = self.active_allocations.remove(tuple).map(|a| a.open_id);
+            return RefreshDecision::Mismatch {
+                expired_open_id: expired,
+            };
+        }
+        alloc.expires_at_ms = new_expires_at_ms;
         let open_id = alloc.open_id;
-        RefreshDecision::Refreshed { open_id }
+        RefreshDecision::Refreshed {
+            open_id,
+            granted_lifetime_ms,
+        }
     }
 
     /// Remove `tuple` if its current `open_id` equals `expected_open_id`.
@@ -687,7 +732,7 @@ impl TurnAllocationCore {
         let keys: Vec<TurnFiveTupleKey> = self
             .active_allocations
             .iter()
-            .filter(|(_, a)| a.username == username || a.expires_at_ms <= now_ms)
+            .filter(|(_, a)| a.username == username || a.is_expired_at(now_ms))
             .map(|(k, _)| *k)
             .collect();
         let mut removed = Vec::with_capacity(keys.len());

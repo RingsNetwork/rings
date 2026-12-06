@@ -132,6 +132,8 @@ impl RngCore for GoldenRng {
     }
 }
 
+impl rand::CryptoRng for GoldenRng {}
+
 #[test]
 fn turn_service_wire_goldens_match_pinned_version() {
     let alice = GoldenActor::new(ALICE_ACCOUNT_SEED, ALICE_DELEGATEE_SEED);

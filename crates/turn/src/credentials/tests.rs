@@ -110,7 +110,10 @@ fn turn_ticket_authority_supports_all_eight_account_schemes_including_ml_dsa_and
             opened.subject,
             TurnTicketSubject::PrincipalLease(expected_did)
         );
-        assert_eq!(opened.expires_at_ms, u64::MAX);
+        assert_eq!(
+            opened.expires_at_ms,
+            u64::try_from(now_ms).unwrap() + DEFAULT_MAX_LEASE_TTL_MS
+        );
         assert_eq!(
             encode_turn_credential_secret(&opened.credential_secret).unwrap(),
             creds.credential
@@ -318,6 +321,8 @@ impl rand::RngCore for ZeroRng {
     }
 }
 
+impl rand::CryptoRng for ZeroRng {}
+
 #[test]
 fn keyring_monotonic_nonce_counter_max_lease_cap_and_minter_reservation_guard_hold() {
     let keyring = TurnTicketKeyring::from_active_key(3, [0x77; 32]);
@@ -374,4 +379,106 @@ fn keyring_monotonic_nonce_counter_max_lease_cap_and_minter_reservation_guard_ho
     assert!(authority
         .mint_turn_ticket(authority.server_kem_pubkey(), &auth_res_req)
         .is_err());
+}
+
+#[test]
+fn account_proof_lease_never_receives_unbounded_expiry_and_allows_key_retirement() {
+    let ts_ms: u128 = 1_750_000_000_000;
+    let account = SecretKey::random();
+
+    // Default TurnTicketAuthority caps Account leases to DEFAULT_MAX_LEASE_TTL_MS (24h).
+    let default_authority = TurnTicketAuthority::random();
+    assert_eq!(
+        default_authority.max_lease_ttl_ms(),
+        Some(DEFAULT_MAX_LEASE_TTL_MS)
+    );
+    let default_creds = default_authority
+        .issue_lease_credentials_at(&account, None, ts_ms)
+        .unwrap();
+    let default_ticket = StatelessTurnTicket::from_stun_username(&default_creds.username).unwrap();
+    let default_opened = default_authority.open_ticket(&default_ticket).unwrap();
+    assert_eq!(
+        u128::from(default_opened.expires_at_ms),
+        ts_ms + u128::from(DEFAULT_MAX_LEASE_TTL_MS)
+    );
+    assert_ne!(default_opened.expires_at_ms, u64::MAX);
+
+    // Even when `max_lease_ttl_ms` is explicitly cleared (`None`), Account proofs with `ttl_ms: None`
+    // must still be capped to `DEFAULT_MAX_LEASE_TTL_MS` rather than `u64::MAX`.
+    let uncapped_authority = TurnTicketAuthority::random().with_max_lease_ttl_ms(None);
+    let fallback_creds = uncapped_authority
+        .issue_lease_credentials_at(&account, None, ts_ms)
+        .unwrap();
+    let fallback_ticket =
+        StatelessTurnTicket::from_stun_username(&fallback_creds.username).unwrap();
+    let fallback_opened = uncapped_authority.open_ticket(&fallback_ticket).unwrap();
+    assert_eq!(
+        u128::from(fallback_opened.expires_at_ms),
+        ts_ms + u128::from(DEFAULT_MAX_LEASE_TTL_MS)
+    );
+}
+
+#[test]
+fn apply_to_ice_servers_only_injects_credentials_into_matching_kem_entries() {
+    let server_a = TurnTicketAuthority::random();
+    let server_b = TurnTicketAuthority::random();
+    let url_a = format_turn_server_url(
+        "turn://turn-a.example.org:3478?transport=udp",
+        server_a.server_kem_pubkey(),
+    )
+    .unwrap();
+    let url_b = format_turn_server_url(
+        "turn://turn-b.example.org:3478",
+        server_b.server_kem_pubkey(),
+    )
+    .unwrap();
+    let third_party = "turn://third-party.example.org:3478";
+    let stun = "stun://stun.l.google.com:19302";
+    let spec = format!("{stun};{third_party};{url_a};{url_b}");
+
+    let creds = TurnCredentials {
+        username: "tkt-example".to_string(),
+        credential: "secret-pass".to_string(),
+    };
+
+    // `apply_to_ice_servers` must NOT inject credentials into bare third-party `turn://` entries.
+    let applied_all_kem = creds.apply_to_ice_servers(&spec);
+    let parts: Vec<&str> = applied_all_kem.split(';').collect();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[0], stun);
+    assert_eq!(parts[1], third_party);
+    assert_eq!(
+        parts[2],
+        "turn://tkt-example:secret-pass@turn-a.example.org:3478?transport=udp"
+    );
+    assert_eq!(
+        parts[3],
+        "turn://tkt-example:secret-pass@turn-b.example.org:3478"
+    );
+
+    // `apply_to_ice_servers_for_server` restricts injection strictly to `server_a`.
+    let applied_server_a =
+        creds.apply_to_ice_servers_for_server(&spec, server_a.server_kem_pubkey());
+    let parts_a: Vec<&str> = applied_server_a.split(';').collect();
+    assert_eq!(parts_a.len(), 4);
+    assert_eq!(parts_a[0], stun);
+    assert_eq!(parts_a[1], third_party);
+    assert_eq!(
+        parts_a[2],
+        "turn://tkt-example:secret-pass@turn-a.example.org:3478?transport=udp"
+    );
+    assert_eq!(parts_a[3], url_b);
+}
+
+#[test]
+fn generate_kem_secret_key_returns_ok_with_crypto_rng_and_error_displays_attempts() {
+    let key = generate_kem_secret_key(&mut rings_core::utils::SystemEntropy)
+        .expect("SystemEntropy must generate a valid Secp256k1MlKem768SecretKey");
+    assert_eq!(key.public_key_ref().to_bytes().len(), 1217);
+    let err = TurnKemKeygenError::AttemptsExhausted {
+        attempts: MAX_KEM_KEYGEN_ATTEMPTS,
+    };
+    assert!(err
+        .to_string()
+        .contains(&MAX_KEM_KEYGEN_ATTEMPTS.to_string()));
 }

@@ -331,7 +331,8 @@ pub fn issue_ice_servers_with_delegatee_key(
 }
 
 /// Operator helper minting direct [`rings_turn::StatelessTurnTicket`] credentials from a server
-/// [`rings_turn::TurnTicketKeyring`] across every bare `turn://` / `turns://` entry in `spec`.
+/// [`rings_turn::TurnTicketKeyring`] across every `?kem=`-tagged `turn://` / `turns://` entry in
+/// `spec`, leaving bare third-party `turn://` entries and `stun://` entries untouched.
 pub fn mint_ice_servers_with_ticket_keyring(
     spec: &str,
     keyring: &rings_turn::TurnTicketKeyring,
