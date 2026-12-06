@@ -70,7 +70,7 @@ client does not qualify. Structured P2P includes DHT-based discovery; it does no
 imply that application traffic is routed through the DHT. Privacy means network
 metadata protection, separate from payload encryption.
 
-1. Rings authenticates every overlay message by DID signature and provides E2E ElGamal stream encryption after a peer handshake.
+1. Rings authenticates every overlay message by DID signature and provides E2E stream encryption (hybrid Secp256k1+ML-KEM-768 per stream, HKDF-SHA256, and ChaCha20-Poly1305 per frame) after a peer handshake.
 2. libp2p offers an optional Kademlia DHT. I2P uses a Kademlia-based netDb for discovery; messages travel through tunnels.
 3. Encrypted peer connections: libp2p includes circuit-relayed connections; browser WebTorrent uses WebRTC/DTLS.
 4. aMule protocol obfuscation is transport-level only. This row covers Kad; eD2k uses indexing servers.
@@ -97,7 +97,7 @@ metadata protection, separate from payload encryption.
 ├──────────────────────────────────────────────────────────────────────┤
 │  Overlay        Chord DHT: range-proved fingers, non-transitive      │  crates/core
 │  (routing +     gap bridging, voluntary `Leave`, authenticated CRDTs,│
-│  encryption)    E2E ElGamal streams, group-committed replay windows  │
+│  encryption)    hybrid PQ E2E streams, group-committed replay windows│
 ├──────────────────────────────────────────────────────────────────────┤
 │  Transport      decoupled `TransportInterface`, 0–8 step handshakes, │  crates/transport
 │                 WebRTC (native/browser), UDP/TCP TURN, LZ4 wire v7   │  crates/codec

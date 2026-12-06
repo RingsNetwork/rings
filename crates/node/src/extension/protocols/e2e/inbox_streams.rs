@@ -27,6 +27,7 @@ use std::collections::VecDeque;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::ecc::PublicKey;
+use rings_core::message::REORDER_DEADLINE;
 use rings_core::message::REORDER_WINDOW;
 use zeroize::Zeroizing;
 
@@ -36,15 +37,25 @@ use super::E2eFramePosition;
 use super::E2ePacket;
 use super::E2eStreamFrame;
 use super::E2eStreamId;
+use super::MAX_E2E_FRAME_CIPHERTEXT_BYTES;
 
 /// Maximum authenticated active/tombstoned streams retained in [`E2eInboxStreams`].
-const MAX_ACTIVE_INBOX_STREAMS: usize = 256;
+pub(super) const MAX_ACTIVE_INBOX_STREAMS: usize = 256;
+
+/// Maximum active/tombstoned streams retained per sender DID so one peer cannot evict others.
+pub(super) const MAX_ACTIVE_STREAMS_PER_SENDER: usize = 32;
 
 /// Maximum unkeyed streams (where `sequence >= 1` arrived before `sequence == 0`) staged concurrently.
-const MAX_PENDING_UNKEYED_STREAMS: usize = 32;
+pub(super) const MAX_PENDING_UNKEYED_STREAMS: usize = 32;
+
+/// Maximum unkeyed streams staged concurrently per sender DID.
+pub(super) const MAX_PENDING_STREAMS_PER_SENDER: usize = 8;
 
 /// Maximum aggregate ciphertext bytes staged across all pre-initial continuation frames (`4 MiB`).
 const MAX_PENDING_UNKEYED_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum staged pre-initial ciphertext bytes retained per sender DID (at least one full frame).
+const MAX_PENDING_BYTES_PER_SENDER: usize = MAX_E2E_FRAME_CIPHERTEXT_BYTES;
 
 /// Composite stream key scoping E2E streams to their authenticated origin account DID and UUID.
 type InboxStreamKey = (Did, E2eStreamId);
@@ -65,6 +76,8 @@ struct ActiveInboxStream {
     contiguous_opened: u64,
     /// Out-of-order sequences `>= contiguous_opened` already opened (`len <= REORDER_WINDOW`).
     sparse_opened: BTreeSet<u64>,
+    /// Timestamp (ms) when this stream was opened or last decrypted a valid frame.
+    last_activity_ms: u128,
 }
 
 impl ActiveInboxStream {
@@ -74,6 +87,7 @@ impl ActiveInboxStream {
         frame: &E2eStreamFrame,
         root_secret: Zeroizing<[u8; 32]>,
         recipient_kem_b58: String,
+        now_ms: u128,
     ) -> Self {
         let (secret, final_sequence) = if frame.is_final {
             drop(root_secret);
@@ -89,7 +103,18 @@ impl ActiveInboxStream {
             final_sequence,
             contiguous_opened: 1,
             sparse_opened: BTreeSet::new(),
+            last_activity_ms: now_ms,
         }
+    }
+
+    /// Whether this stream has already completed and wiped its root secret.
+    const fn is_tombstone(&self) -> bool {
+        self.root_secret.is_none()
+    }
+
+    /// Whether this stream has exceeded [`REORDER_DEADLINE`] without progress at `now_ms`.
+    fn is_expired(&self, now_ms: u128) -> bool {
+        now_ms.saturating_sub(self.last_activity_ms) > REORDER_DEADLINE.as_millis()
     }
 
     /// Whether `seq` has already been authenticated and opened on this stream.
@@ -107,7 +132,12 @@ impl ActiveInboxStream {
 
     /// Validate sequence/finality bounds, AEAD-open `frame` against `self.root_secret`, advance the
     /// seen-sequence window, and zeroize `self.root_secret` once `0..=final_sequence` completes.
-    fn try_open_continuation(&mut self, frame: &E2eStreamFrame, seq: u64) -> Option<Vec<u8>> {
+    fn try_open_continuation(
+        &mut self,
+        frame: &E2eStreamFrame,
+        seq: u64,
+        now_ms: u128,
+    ) -> Option<Vec<u8>> {
         if self.sender_delegatee != frame.sender_delegatee
             || self.recipient_public_key != frame.recipient_public_key
             || self.has_opened(seq)
@@ -138,6 +168,7 @@ impl ActiveInboxStream {
                 return None;
             }
         };
+        self.last_activity_ms = now_ms;
         self.record_opened(seq, frame.is_final);
         Some(plaintext)
     }
@@ -164,16 +195,33 @@ impl ActiveInboxStream {
     }
 }
 
+/// Staged pre-initial continuation frames for one unkeyed stream awaiting frame `0`.
+struct PendingUnkeyedStream {
+    /// Continuation frames keyed by sequence number (`1..=REORDER_WINDOW`).
+    frames: BTreeMap<u64, E2eStreamFrame>,
+    /// Aggregate `ciphertext.len()` held inside `frames`.
+    bytes: usize,
+    /// Timestamp (ms) of the most recent frame staged for this stream.
+    last_activity_ms: u128,
+}
+
+impl PendingUnkeyedStream {
+    /// Whether this staged stream has exceeded [`REORDER_DEADLINE`] without frame `0` arriving.
+    fn is_expired(&self, now_ms: u128) -> bool {
+        now_ms.saturating_sub(self.last_activity_ms) > REORDER_DEADLINE.as_millis()
+    }
+}
+
 /// Bounded state machine opening inbound [`E2ePacket`] items into [`E2eEvent`] records for [`super::E2eInbox`].
 #[derive(Default)]
 pub(super) struct E2eInboxStreams {
     /// Established streams (active or completed tombstones) keyed by `(from, stream_id)`.
     active: BTreeMap<InboxStreamKey, ActiveInboxStream>,
-    /// FIFO eviction queue over `active` keys (`<= MAX_ACTIVE_INBOX_STREAMS`).
+    /// Insertion-ordered keys over `active` (`<= MAX_ACTIVE_INBOX_STREAMS`).
     active_order: VecDeque<InboxStreamKey>,
     /// Continuation frames (`1..=REORDER_WINDOW`) awaiting arrival of frame `0`.
-    pending: BTreeMap<InboxStreamKey, BTreeMap<u64, E2eStreamFrame>>,
-    /// Eviction queue over `pending` stream keys (`<= MAX_PENDING_UNKEYED_STREAMS`).
+    pending: BTreeMap<InboxStreamKey, PendingUnkeyedStream>,
+    /// Insertion-ordered keys over `pending` (`<= MAX_PENDING_UNKEYED_STREAMS`).
     pending_order: VecDeque<InboxStreamKey>,
     /// Total `ciphertext.len()` bytes currently held across `pending`.
     pending_bytes: usize,
@@ -181,12 +229,18 @@ pub(super) struct E2eInboxStreams {
 
 impl E2eInboxStreams {
     /// Return whether `(from, stream_id)` currently retains a live (unzeroized) stream root secret
-    /// (test witness for prompt completion zeroization).
+    /// (test witness for prompt completion zeroization and expiry).
     #[cfg(test)]
     pub(super) fn has_live_root_secret(&self, from: Did, stream_id: E2eStreamId) -> bool {
         self.active
             .get(&(from, stream_id))
             .is_some_and(|entry| entry.root_secret.is_some())
+    }
+
+    /// Return whether `(from, stream_id)` currently has staged pre-initial continuation frames.
+    #[cfg(test)]
+    pub(super) fn has_pending_stream(&self, from: Did, stream_id: E2eStreamId) -> bool {
+        self.pending.contains_key(&(from, stream_id))
     }
 
     /// Convert a verified `(from, packet)` pair into zero, one, or more decrypted [`E2eEvent`]
@@ -196,6 +250,7 @@ impl E2eInboxStreams {
         from: Did,
         packet: &E2ePacket,
         decryption_keys: &[DelegateeKey],
+        now_ms: u128,
     ) -> crate::error::Result<Vec<E2eEvent>> {
         match packet {
             E2ePacket::HandshakeRequest(request) => {
@@ -213,27 +268,56 @@ impl E2eInboxStreams {
                 Ok(vec![handshake_event("handshakeResponse", from, pk)])
             }
             E2ePacket::StreamFrame(frame) => {
-                self.process_stream_frame(from, frame, decryption_keys)
+                self.process_stream_frame(from, frame, decryption_keys, now_ms)
             }
         }
     }
 
     /// Decrypt an inbound [`E2eStreamFrame`] (and any newly unblocked continuation frames) against
-    /// `decryption_keys`.
+    /// `decryption_keys`, pruning expired streams at `now_ms`.
     fn process_stream_frame(
         &mut self,
         from: Did,
         frame: &E2eStreamFrame,
         decryption_keys: &[DelegateeKey],
+        now_ms: u128,
     ) -> crate::error::Result<Vec<E2eEvent>> {
+        self.prune_expired(now_ms);
         let key = (from, frame.stream_id);
         match &frame.position {
             E2eFramePosition::Initial { kem_capsule } => {
-                self.process_initial_frame(from, key, frame, kem_capsule, decryption_keys)
+                self.process_initial_frame(from, key, frame, kem_capsule, decryption_keys, now_ms)
             }
-            E2eFramePosition::Continuation { sequence } => {
-                self.process_continuation_frame(from, key, frame, sequence.get(), decryption_keys)
-            }
+            E2eFramePosition::Continuation { sequence } => self.process_continuation_frame(
+                from,
+                key,
+                frame,
+                sequence.get(),
+                decryption_keys,
+                now_ms,
+            ),
+        }
+    }
+
+    /// Drop any active or pending streams idle past [`REORDER_DEADLINE`], zeroizing any expired
+    /// root secrets on drop.
+    fn prune_expired(&mut self, now_ms: u128) {
+        let expired_active: Vec<InboxStreamKey> = self
+            .active
+            .iter()
+            .filter_map(|(key, entry)| entry.is_expired(now_ms).then_some(*key))
+            .collect();
+        for key in expired_active {
+            self.remove_active_entry(&key);
+        }
+
+        let expired_pending: Vec<InboxStreamKey> = self
+            .pending
+            .iter()
+            .filter_map(|(key, entry)| entry.is_expired(now_ms).then_some(*key))
+            .collect();
+        for key in expired_pending {
+            self.remove_pending_entry(&key);
         }
     }
 
@@ -246,6 +330,7 @@ impl E2eInboxStreams {
         frame: &E2eStreamFrame,
         kem_capsule: &rings_core::ecc::kem::Secp256k1MlKem768Ciphertext,
         decryption_keys: &[DelegateeKey],
+        now_ms: u128,
     ) -> crate::error::Result<Vec<E2eEvent>> {
         if self.active.contains_key(&key) {
             return Ok(Vec::new());
@@ -279,10 +364,10 @@ impl E2eInboxStreams {
         )?];
         let staged = self.take_pending_stream(&key);
         let mut stream_state =
-            ActiveInboxStream::from_initial(frame, opened.root_secret, recipient_kem_b58);
+            ActiveInboxStream::from_initial(frame, opened.root_secret, recipient_kem_b58, now_ms);
         if !frame.is_final {
             for (seq, cont_frame) in staged {
-                if let Some(pt) = stream_state.try_open_continuation(&cont_frame, seq) {
+                if let Some(pt) = stream_state.try_open_continuation(&cont_frame, seq, now_ms) {
                     events.push(stream_frame_event(
                         from,
                         &cont_frame,
@@ -305,9 +390,10 @@ impl E2eInboxStreams {
         frame: &E2eStreamFrame,
         sequence: u64,
         decryption_keys: &[DelegateeKey],
+        now_ms: u128,
     ) -> crate::error::Result<Vec<E2eEvent>> {
         if let Some(stream_state) = self.active.get_mut(&key) {
-            let Some(pt) = stream_state.try_open_continuation(frame, sequence) else {
+            let Some(pt) = stream_state.try_open_continuation(frame, sequence, now_ms) else {
                 return Ok(Vec::new());
             };
             return Ok(vec![stream_frame_event(
@@ -321,80 +407,248 @@ impl E2eInboxStreams {
             .iter()
             .any(|key| key.kem_public_key_ref().secp256k1() == frame.recipient_public_key);
         if has_recipient_candidate && sequence <= REORDER_WINDOW {
-            self.stage_pending_continuation(key, sequence, frame);
+            self.stage_pending_continuation(key, sequence, frame, now_ms);
         }
         Ok(Vec::new())
     }
 
-    /// Record a newly established stream state, evicting the oldest entry when full.
+    /// Record a newly established stream state, enforcing per-sender and global caps while
+    /// preferring finished tombstones and the heaviest sender over other senders' live streams.
     fn insert_active(&mut self, key: InboxStreamKey, state: ActiveInboxStream) {
         if !self.active.contains_key(&key) {
-            while self.active.len() >= MAX_ACTIVE_INBOX_STREAMS {
-                let Some(oldest) = self.active_order.pop_front() else {
+            while self.sender_active_count(key.0) >= MAX_ACTIVE_STREAMS_PER_SENDER {
+                let Some(victim) = self.pick_active_victim_for_sender(key.0) else {
                     break;
                 };
-                self.active.remove(&oldest);
+                self.remove_active_entry(&victim);
+            }
+            while self.active.len() >= MAX_ACTIVE_INBOX_STREAMS {
+                let Some(victim) = self.pick_global_active_victim() else {
+                    break;
+                };
+                self.remove_active_entry(&victim);
             }
             self.active_order.push_back(key);
         }
         self.active.insert(key, state);
     }
 
-    /// Buffer an out-of-order continuation frame awaiting frame `0`, respecting strict count and
-    /// byte caps.
+    /// Number of active/tombstoned streams currently held for `sender`.
+    fn sender_active_count(&self, sender: Did) -> usize {
+        self.active
+            .keys()
+            .filter(|(from, _)| *from == sender)
+            .count()
+    }
+
+    /// Pick the eviction victim among `sender`'s active entries: oldest tombstone first, else oldest
+    /// live stream.
+    fn pick_active_victim_for_sender(&self, sender: Did) -> Option<InboxStreamKey> {
+        let mut oldest_live = None;
+        for key in &self.active_order {
+            if key.0 != sender {
+                continue;
+            }
+            let Some(entry) = self.active.get(key) else {
+                continue;
+            };
+            if entry.is_tombstone() {
+                return Some(*key);
+            }
+            if oldest_live.is_none() {
+                oldest_live = Some(*key);
+            }
+        }
+        oldest_live
+    }
+
+    /// Pick a global eviction victim from `self.active`: prefer finished tombstones (from the
+    /// heaviest sender holding a tombstone), otherwise evict the oldest live stream from the
+    /// heaviest sender.
+    fn pick_global_active_victim(&self) -> Option<InboxStreamKey> {
+        let mut counts: BTreeMap<Did, usize> = BTreeMap::new();
+        for (from, _) in self.active.keys() {
+            *counts.entry(*from).or_default() += 1;
+        }
+
+        let mut best_tombstone: Option<(usize, InboxStreamKey)> = None;
+        let mut best_live: Option<(usize, InboxStreamKey)> = None;
+        for key in &self.active_order {
+            let Some(entry) = self.active.get(key) else {
+                continue;
+            };
+            let sender_count = counts.get(&key.0).copied().unwrap_or(0);
+            let slot = if entry.is_tombstone() {
+                &mut best_tombstone
+            } else {
+                &mut best_live
+            };
+            if slot.is_none_or(|(best_count, _)| sender_count > best_count) {
+                *slot = Some((sender_count, *key));
+            }
+        }
+
+        best_tombstone.or(best_live).map(|(_, victim)| victim)
+    }
+
+    /// Remove `key` from `self.active` and `self.active_order`, zeroizing its root secret on drop.
+    fn remove_active_entry(&mut self, key: &InboxStreamKey) {
+        self.active.remove(key);
+        self.active_order.retain(|item| item != key);
+    }
+
+    /// Buffer an out-of-order continuation frame awaiting frame `0`, respecting per-sender and
+    /// global stream count and byte caps.
     fn stage_pending_continuation(
         &mut self,
         key: InboxStreamKey,
         seq: u64,
         frame: &E2eStreamFrame,
+        now_ms: u128,
     ) {
         let frame_bytes = frame.ciphertext.len();
-        if frame_bytes > MAX_PENDING_UNKEYED_BYTES {
+        if frame_bytes > MAX_PENDING_BYTES_PER_SENDER {
             return;
         }
         if let Some(existing) = self.pending.get(&key) {
-            if existing.contains_key(&seq) || existing.len() >= REORDER_WINDOW as usize {
+            if existing.frames.contains_key(&seq)
+                || existing.frames.len() >= REORDER_WINDOW as usize
+            {
                 return;
             }
         } else {
-            while self.pending.len() >= MAX_PENDING_UNKEYED_STREAMS {
-                let Some(oldest) = self.pending_order.pop_front() else {
+            while self.sender_pending_count(key.0) >= MAX_PENDING_STREAMS_PER_SENDER {
+                let Some(victim) = self.pick_oldest_pending_for_sender(key.0, None) else {
                     break;
                 };
-                self.remove_pending_entry(&oldest);
+                self.remove_pending_entry(&victim);
+            }
+        }
+        while self.sender_pending_bytes(key.0).saturating_add(frame_bytes)
+            > MAX_PENDING_BYTES_PER_SENDER
+        {
+            let Some(victim) = self.pick_oldest_pending_for_sender(key.0, Some(key)) else {
+                return;
+            };
+            self.remove_pending_entry(&victim);
+        }
+        if !self.pending.contains_key(&key) {
+            while self.pending.len() >= MAX_PENDING_UNKEYED_STREAMS {
+                let Some(victim) = self.pick_global_pending_victim_by_count() else {
+                    break;
+                };
+                self.remove_pending_entry(&victim);
             }
         }
         while self.pending_bytes.saturating_add(frame_bytes) > MAX_PENDING_UNKEYED_BYTES {
-            let Some(oldest) = self.pending_order.pop_front() else {
+            let Some(victim) = self.pick_global_pending_victim_by_bytes(Some(key)) else {
                 return;
             };
-            self.remove_pending_entry(&oldest);
+            self.remove_pending_entry(&victim);
         }
         let is_new_stream = !self.pending.contains_key(&key);
-        self.pending
+        let entry = self
+            .pending
             .entry(key)
-            .or_default()
-            .insert(seq, frame.clone());
+            .or_insert_with(|| PendingUnkeyedStream {
+                frames: BTreeMap::new(),
+                bytes: 0,
+                last_activity_ms: now_ms,
+            });
+        entry.frames.insert(seq, frame.clone());
+        entry.bytes = entry.bytes.saturating_add(frame_bytes);
+        entry.last_activity_ms = now_ms;
         if is_new_stream {
             self.pending_order.push_back(key);
         }
         self.pending_bytes = self.pending_bytes.saturating_add(frame_bytes);
     }
 
-    /// Remove and return all staged continuation frames for `key`.
-    fn take_pending_stream(&mut self, key: &InboxStreamKey) -> BTreeMap<u64, E2eStreamFrame> {
-        self.pending_order.retain(|item| item != key);
-        self.remove_pending_entry(key).unwrap_or_default()
+    /// Number of staged unkeyed streams currently held for `sender`.
+    fn sender_pending_count(&self, sender: Did) -> usize {
+        self.pending
+            .keys()
+            .filter(|(from, _)| *from == sender)
+            .count()
     }
 
-    /// Remove `key` from `self.pending` and subtract its ciphertext bytes from `self.pending_bytes`.
-    fn remove_pending_entry(
-        &mut self,
-        key: &InboxStreamKey,
-    ) -> Option<BTreeMap<u64, E2eStreamFrame>> {
+    /// Total staged ciphertext bytes currently held for `sender`.
+    fn sender_pending_bytes(&self, sender: Did) -> usize {
+        self.pending
+            .iter()
+            .filter(|((from, _), _)| *from == sender)
+            .map(|(_, entry)| entry.bytes)
+            .sum()
+    }
+
+    /// Pick the oldest pending stream belonging to `sender`, optionally excluding `skip`.
+    fn pick_oldest_pending_for_sender(
+        &self,
+        sender: Did,
+        skip: Option<InboxStreamKey>,
+    ) -> Option<InboxStreamKey> {
+        self.pending_order
+            .iter()
+            .copied()
+            .find(|key| key.0 == sender && skip != Some(*key) && self.pending.contains_key(key))
+    }
+
+    /// Pick the oldest pending stream from the sender with the most staged pending streams.
+    fn pick_global_pending_victim_by_count(&self) -> Option<InboxStreamKey> {
+        let mut counts: BTreeMap<Did, usize> = BTreeMap::new();
+        for (from, _) in self.pending.keys() {
+            *counts.entry(*from).or_default() += 1;
+        }
+        let mut best: Option<(usize, InboxStreamKey)> = None;
+        for key in &self.pending_order {
+            if !self.pending.contains_key(key) {
+                continue;
+            }
+            let sender_count = counts.get(&key.0).copied().unwrap_or(0);
+            if best.is_none_or(|(best_count, _)| sender_count > best_count) {
+                best = Some((sender_count, *key));
+            }
+        }
+        best.map(|(_, victim)| victim)
+    }
+
+    /// Pick the oldest pending stream from the sender holding the most staged bytes, optionally
+    /// excluding `skip`.
+    fn pick_global_pending_victim_by_bytes(
+        &self,
+        skip: Option<InboxStreamKey>,
+    ) -> Option<InboxStreamKey> {
+        let mut bytes_by_sender: BTreeMap<Did, usize> = BTreeMap::new();
+        for ((from, _), entry) in &self.pending {
+            let slot = bytes_by_sender.entry(*from).or_default();
+            *slot = slot.saturating_add(entry.bytes);
+        }
+        let mut best: Option<(usize, InboxStreamKey)> = None;
+        for key in &self.pending_order {
+            if skip == Some(*key) || !self.pending.contains_key(key) {
+                continue;
+            }
+            let sender_bytes = bytes_by_sender.get(&key.0).copied().unwrap_or(0);
+            if best.is_none_or(|(best_bytes, _)| sender_bytes > best_bytes) {
+                best = Some((sender_bytes, *key));
+            }
+        }
+        best.map(|(_, victim)| victim)
+    }
+
+    /// Remove and return all staged continuation frames for `key`.
+    fn take_pending_stream(&mut self, key: &InboxStreamKey) -> BTreeMap<u64, E2eStreamFrame> {
+        self.remove_pending_entry(key)
+            .map(|entry| entry.frames)
+            .unwrap_or_default()
+    }
+
+    /// Remove `key` from `self.pending` and `self.pending_order`, subtracting its ciphertext bytes
+    /// from `self.pending_bytes`.
+    fn remove_pending_entry(&mut self, key: &InboxStreamKey) -> Option<PendingUnkeyedStream> {
+        self.pending_order.retain(|item| item != key);
         let removed = self.pending.remove(key)?;
-        let freed: usize = removed.values().map(|f| f.ciphertext.len()).sum();
-        self.pending_bytes = self.pending_bytes.saturating_sub(freed);
+        self.pending_bytes = self.pending_bytes.saturating_sub(removed.bytes);
         Some(removed)
     }
 }
