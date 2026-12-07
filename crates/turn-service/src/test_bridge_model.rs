@@ -447,6 +447,7 @@ impl Model for BridgeModel {
                         username.clone(),
                         ticket_sid,
                         ALLOC_LIFETIME_MS,
+                        s.now_ms.saturating_add(ALLOC_LIFETIME_MS * 10),
                         s.now_ms,
                     );
                     for &exp_id in step.expired_open_ids() {
@@ -490,6 +491,7 @@ impl Model for BridgeModel {
                         username,
                         ticket_sid,
                         ALLOC_LIFETIME_MS,
+                        s.now_ms.saturating_add(ALLOC_LIFETIME_MS * 10),
                         s.now_ms,
                     );
                     for &exp_id in step.expired_open_ids() {

@@ -250,7 +250,7 @@ online_node_ttl_secs: 60
 online_node_type: Native
 advertise_presence: true
 "#,
-        delegatee_key.dump().unwrap()
+        delegatee_key.dump().unwrap().as_str()
     );
 
     let serialized = serde_saphyr::from_str::<ProcessorConfigSerialized>(&yaml).unwrap();

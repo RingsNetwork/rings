@@ -192,7 +192,7 @@ fn validate_delegation_renewal(
 
 /// Generate a fresh in-memory [`Secp256k1MlKem768SecretKey`] from `rng` without panicking.
 fn generate_ephemeral_kem_key(
-    mut rng: &mut (impl RngCore + ?Sized),
+    mut rng: &mut (impl RngCore + rand::CryptoRng + ?Sized),
 ) -> Arc<Secp256k1MlKem768SecretKey> {
     loop {
         if let Ok(key) = Secp256k1MlKem768SecretKey::random_with_rng(&mut rng) {
@@ -257,7 +257,10 @@ impl SessionKeyRing {
     }
 
     /// Construct a key ring starting with `current` and a fresh KEM key drawn from `rng`.
-    pub(crate) fn new_with_rng(current: DelegateeKey, rng: &mut impl RngCore) -> Self {
+    pub(crate) fn new_with_rng(
+        current: DelegateeKey,
+        rng: &mut (impl RngCore + rand::CryptoRng),
+    ) -> Self {
         let current_onion_kem = generate_ephemeral_kem_key(rng);
         Self {
             state: RwLock::new(SessionKeyRingState {
@@ -356,7 +359,17 @@ impl SessionKeyRing {
         (state.rotation_succeeded_total, state.rotation_failed_total)
     }
 
-    /// Convenience wrapper over [`Self::renew_with_rng`] using [`SystemEntropy`].
+    /// Generate a fresh ephemeral onion KEM keypair from `rng`.
+    ///
+    /// Callers sharing a synchronized RNG should invoke this under a short lock scope and pass
+    /// the resulting key into [`Self::renew_with_kem`] so renewal I/O never holds the RNG mutex.
+    pub(crate) fn generate_onion_kem_key<R: RngCore + rand::CryptoRng + ?Sized>(
+        rng: &mut R,
+    ) -> Arc<Secp256k1MlKem768SecretKey> {
+        generate_ephemeral_kem_key(rng)
+    }
+
+    /// Convenience wrapper over [`Self::renew_with_kem`] using [`SystemEntropy`].
     #[cfg(test)]
     pub(crate) fn renew_with<M, P>(
         &self,
@@ -368,22 +381,23 @@ impl SessionKeyRing {
         M: FnOnce(&DelegateeKey) -> Result<DelegateeKey>,
         P: FnOnce(&DelegateeKey, &DelegateeKey) -> Result<()>,
     {
-        self.renew_with_rng(now_ms, &mut SystemEntropy, mint, persist)
+        let next_onion_kem = Self::generate_onion_kem_key(&mut SystemEntropy);
+        self.renew_with_kem(now_ms, next_onion_kem, mint, persist)
     }
 
     /// Monadic `Result` Kleisli pipeline (`mint >=> validate_delegation_renewal >=> persist`) that
-    /// installs `next` while rotating the in-memory [`Secp256k1MlKem768SecretKey`] iff no prior
-    /// retired KEM key is still draining its [`ONION_KEM_ROTATION_GRACE_MS`] window; any error
-    /// short-circuits and leaves `state` untouched.
-    pub(crate) fn renew_with_rng<R, M, P>(
+    /// installs `next` while rotating the in-memory [`Secp256k1MlKem768SecretKey`] to the
+    /// pre-generated `next_onion_kem` iff no prior retired KEM key is still draining its
+    /// [`ONION_KEM_ROTATION_GRACE_MS`] window; any error short-circuits and leaves `state`
+    /// untouched.
+    pub(crate) fn renew_with_kem<M, P>(
         &self,
         now_ms: u128,
-        rng: &mut R,
+        next_onion_kem: Arc<Secp256k1MlKem768SecretKey>,
         mint: M,
         persist: P,
     ) -> Result<(DelegateeKey, DelegationHorizon)>
     where
-        R: RngCore + ?Sized,
         M: FnOnce(&DelegateeKey) -> Result<DelegateeKey>,
         P: FnOnce(&DelegateeKey, &DelegateeKey) -> Result<()>,
     {
@@ -403,8 +417,8 @@ impl SessionKeyRing {
                     state.retired_onion_kem = None;
                 }
                 if state.retired_onion_kem.is_none() {
-                    let next_kem = generate_ephemeral_kem_key(rng);
-                    let displaced_kem = std::mem::replace(&mut state.current_onion_kem, next_kem);
+                    let displaced_kem =
+                        std::mem::replace(&mut state.current_onion_kem, next_onion_kem);
                     state.retired_onion_kem = Some(RetiredOnionKem {
                         secret: displaced_kem,
                         retired_at_ms: now_ms,

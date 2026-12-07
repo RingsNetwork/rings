@@ -287,6 +287,115 @@ fn test_surb_pool_is_bounded_ordered_and_single_use() {
     );
 }
 
+/// Finding #5: `OnionSurbPool` enforces `ONION_SURB_POOL_MAX_BYTES` (`706,560` B), bounding full
+/// peeled forward SURBs (`18,640` B each) to at most `37` blocks per session and releasing bytes
+/// on `take`, expiry purge, and pool `Drop` when attached to a shared per-exit `OnionSurbBudget`.
+#[test]
+fn test_surb_pool_enforces_per_session_and_global_byte_budgets() {
+    use std::sync::Arc;
+
+    use super::pool::OnionSurbBudget;
+    use super::pool::ONION_SURB_POOL_MAX_BYTES;
+    use crate::onion::sphinx::cell::ONION_FULL_SURB_BYTES;
+
+    let expiry = OnionExpiry::from_ms(3 * QUANTUM_MS).expect("on the grid");
+    let max_full = ONION_SURB_POOL_MAX_BYTES / ONION_FULL_SURB_BYTES;
+    assert_eq!(max_full, 37);
+
+    // Per-session byte cap for Full SURBs.
+    let mut pool = OnionSurbPool::default();
+    for i in 1..=max_full {
+        let full = OnionSurb::full_for_test(CLASS, Did::from(i as u32), expiry);
+        assert!(pool.add(NOW_MS, full), "full surb #{i} fits byte budget");
+    }
+    assert_eq!(pool.len(NOW_MS), max_full);
+    assert_eq!(pool.bytes(NOW_MS), max_full * ONION_FULL_SURB_BYTES);
+    assert!(pool.bytes(NOW_MS) <= ONION_SURB_POOL_MAX_BYTES);
+    assert!(
+        !pool.add(
+            NOW_MS,
+            OnionSurb::full_for_test(CLASS, Did::from(999_u32), expiry)
+        ),
+        "full surb beyond per-session byte budget is dropped"
+    );
+    // Taking one frees room for another.
+    assert!(pool.take(NOW_MS).is_some());
+    assert!(pool.add(
+        NOW_MS,
+        OnionSurb::full_for_test(CLASS, Did::from(1000_u32), expiry)
+    ));
+    // Purging expired SURBs drops tracked bytes back to 0.
+    assert_eq!(pool.bytes(3 * QUANTUM_MS), 0);
+
+    // Shared per-exit global byte budget across multiple sessions.
+    let budget = Arc::new(OnionSurbBudget::new(2 * ONION_FULL_SURB_BYTES));
+    {
+        let mut pool_a = OnionSurbPool::with_budget(Arc::clone(&budget));
+        let mut pool_b = OnionSurbPool::with_budget(Arc::clone(&budget));
+        assert!(pool_a.add(
+            NOW_MS,
+            OnionSurb::full_for_test(CLASS, Did::from(1_u32), expiry)
+        ));
+        assert!(pool_b.add(
+            NOW_MS,
+            OnionSurb::full_for_test(CLASS, Did::from(2_u32), expiry)
+        ));
+        assert_eq!(budget.used_bytes(), 2 * ONION_FULL_SURB_BYTES);
+        assert!(
+            !pool_a.add(
+                NOW_MS,
+                OnionSurb::full_for_test(CLASS, Did::from(3_u32), expiry)
+            ),
+            "global exit budget rejects third full surb"
+        );
+    }
+    assert_eq!(
+        budget.used_bytes(),
+        0,
+        "dropping session pools releases all reserved global SURB bytes"
+    );
+}
+
+/// Finding #5 + Optional Hardening #4: `OnionFrame::decode` rejects `Credit` frames with more
+/// than `ONION_SURB_POOL_CAPACITY` blocks before allocating SURBs, and `OnionCreditSurb::decode`
+/// rejects the default (all-zero) DID as `next`.
+#[test]
+fn test_credit_decode_enforces_pool_cap_and_rejects_default_next_did() {
+    use crate::onion::sphinx::cell::ONION_SURB_BYTES;
+
+    assert_eq!(
+        OnionFrame::credit_capacity(OnionLoopClass::MiB12),
+        ONION_SURB_POOL_CAPACITY
+    );
+
+    // Craft raw wire bytes of a Credit frame with `ONION_SURB_POOL_CAPACITY + 1` blocks.
+    let too_many = ONION_SURB_POOL_CAPACITY + 1;
+    let mut raw = Vec::with_capacity(5 + too_many * ONION_SURB_BYTES);
+    raw.push(0x02); // CREDIT_TAG
+    raw.extend_from_slice(&1_u32.to_be_bytes());
+    let valid_block = {
+        let mut block = Vec::with_capacity(ONION_SURB_BYTES);
+        credit_surbs(77, 1, 0)[0].encode_into(&mut block);
+        block
+    };
+    for _ in 0..too_many {
+        raw.extend_from_slice(&valid_block);
+    }
+    assert_eq!(
+        OnionFrame::decode(OnionLoopClass::MiB1, &raw).err(),
+        Some(OnionFrameError::Malformed),
+        "Credit frame with > Q_max blocks is rejected before allocating SURBs"
+    );
+
+    // Reject a Credit SURB whose `next` is `Did::default()` (all zeros).
+    let mut zero_next_block = valid_block;
+    zero_next_block[..20].fill(0);
+    assert!(
+        OnionCreditSurb::decode(CLASS, &zero_next_block).is_none(),
+        "Credit SURB with default DID as next is rejected"
+    );
+}
+
 // ---- order -------------------------------------------------------------------------------------
 
 /// Any permutation inside the window releases `0 … m` in order, each once; a duplicate releases

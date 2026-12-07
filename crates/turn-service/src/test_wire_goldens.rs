@@ -40,7 +40,7 @@ use crate::TURN_TICKET_INVOKE_SHAPE;
 
 const PINNED: (u16, &str) = (
     8,
-    "c2edc2bc3be62e9a819478f340c0b44600b50dbd82a0b664d8e47e022a6d5735",
+    "a1fd991352c73a61fb8d498e08d41438be1228e0b584cab4209a5ac4d6f2fa79",
 );
 
 const GOLDEN_EPOCH_MS: u128 = 1_700_000_000_000;
@@ -131,6 +131,8 @@ impl RngCore for GoldenRng {
         Ok(())
     }
 }
+
+impl rand::CryptoRng for GoldenRng {}
 
 #[test]
 fn turn_service_wire_goldens_match_pinned_version() {

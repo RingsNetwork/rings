@@ -21,6 +21,7 @@ use ml_dsa::Seed;
 use ml_dsa::Signature;
 use ml_dsa::SigningKey;
 use ml_dsa::VerifyingKey;
+use rand::CryptoRng;
 use rand::RngCore;
 use serde::Deserialize;
 use serde::Serialize;
@@ -47,11 +48,12 @@ pub type MlDsa44PublicKey = BoxedPublicKey<ML_DSA_44_PUBLIC_KEY_BYTES>;
 /// Pre-decoded FIPS 204 `ML-DSA-44` verifying key with cached NTT matrix `Â` and transcript hash `tr`.
 pub(super) type MlDsa44VerifyingKey = VerifyingKey<MlDsa44>;
 
-/// Adapter bridging `rand` 0.8's [`RngCore`] (including [`SystemEntropy`] simulation overrides)
-/// to `ml-dsa`'s `rand_core` 0.10 [`TryCryptoRng`] trait without enabling `getrandom` on `ml-dsa`.
-struct Rand08TryCryptoRng<'a, R: RngCore + ?Sized>(&'a mut R);
+/// Adapter bridging `rand` 0.8's [`RngCore`] + [`CryptoRng`] (including [`SystemEntropy`]
+/// simulation overrides) to `ml-dsa`'s `rand_core` 0.10 [`TryCryptoRng`] trait without enabling
+/// `getrandom` on `ml-dsa`.
+struct Rand08TryCryptoRng<'a, R: RngCore + CryptoRng + ?Sized>(&'a mut R);
 
-impl<R: RngCore + ?Sized> TryRng for Rand08TryCryptoRng<'_, R> {
+impl<R: RngCore + CryptoRng + ?Sized> TryRng for Rand08TryCryptoRng<'_, R> {
     type Error = core::convert::Infallible;
 
     fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
@@ -68,7 +70,7 @@ impl<R: RngCore + ?Sized> TryRng for Rand08TryCryptoRng<'_, R> {
     }
 }
 
-impl<R: RngCore + ?Sized> TryCryptoRng for Rand08TryCryptoRng<'_, R> {}
+impl<R: RngCore + CryptoRng + ?Sized> TryCryptoRng for Rand08TryCryptoRng<'_, R> {}
 
 /// Heap-boxed, zeroize-on-drop `ML-DSA-44` signing key initialized from a 32-byte seed.
 #[derive(Clone)]
@@ -115,8 +117,8 @@ impl MlDsa44SecretKey {
         Ok(Self::from_seed(seed))
     }
 
-    /// Generate a fresh `ML-DSA-44` signing key from an explicit RNG.
-    pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
+    /// Generate a fresh `ML-DSA-44` signing key from an explicit cryptographic RNG.
+    pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Self {
         let mut seed = Zeroizing::new([0u8; ML_DSA_44_SEED_BYTES]);
         rng.fill_bytes(&mut *seed);
         Self::from_seed(&seed)
@@ -140,20 +142,31 @@ impl MlDsa44SecretKey {
         MlDsa44PublicKey::from_exact_u8(encoded.as_slice())
     }
 
-    /// Sign `msg` under FIPS 204 Algorithm 2 (`ctx = b""`) using hedged randomness from `rng`,
-    /// returning the `2,420`-byte signature on the heap.
-    pub fn sign_with_rng(
+    /// Sign `msg` under FIPS 204 Algorithm 2 with an explicit context `ctx` using hedged
+    /// randomness from `rng`, returning the `2,420`-byte signature on the heap.
+    pub(super) fn sign_with_context_and_rng(
         &self,
         msg: &[u8],
-        rng: &mut impl RngCore,
+        ctx: &[u8],
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Box<[u8; ML_DSA_44_SIGNATURE_BYTES]>> {
         let mut adapter = Rand08TryCryptoRng(rng);
         let sig = self
             .inner
             .expanded_key()
-            .sign_randomized(msg, &[], &mut adapter)
+            .sign_randomized(msg, ctx, &mut adapter)
             .map_err(|_| Error::VerifySignatureFailed)?;
         encode_signature_boxed(&sig)
+    }
+
+    /// Sign `msg` under FIPS 204 Algorithm 2 (`ctx = b""`) using hedged randomness from `rng`,
+    /// returning the `2,420`-byte signature on the heap.
+    pub fn sign_with_rng(
+        &self,
+        msg: &[u8],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Box<[u8; ML_DSA_44_SIGNATURE_BYTES]>> {
+        self.sign_with_context_and_rng(msg, &[], rng)
     }
 
     /// Sign `msg` under FIPS 204 Algorithm 2 (`ctx = b""`) using [`SystemEntropy`].
@@ -161,15 +174,25 @@ impl MlDsa44SecretKey {
         self.sign_with_rng(msg, &mut SystemEntropy)
     }
 
-    /// Sign `msg` deterministically under FIPS 204 Algorithm 2 (`rnd = 0^32`, `ctx = b""`),
-    /// returning the `2,420`-byte signature on the heap.
-    pub fn sign_deterministic(&self, msg: &[u8]) -> Result<Box<[u8; ML_DSA_44_SIGNATURE_BYTES]>> {
+    /// Sign `msg` deterministically under FIPS 204 Algorithm 2 (`rnd = 0^32`) with an explicit
+    /// context `ctx`, returning the `2,420`-byte signature on the heap.
+    pub(super) fn sign_deterministic_with_context(
+        &self,
+        msg: &[u8],
+        ctx: &[u8],
+    ) -> Result<Box<[u8; ML_DSA_44_SIGNATURE_BYTES]>> {
         let sig = self
             .inner
             .expanded_key()
-            .sign_deterministic(msg, &[])
+            .sign_deterministic(msg, ctx)
             .map_err(|_| Error::VerifySignatureFailed)?;
         encode_signature_boxed(&sig)
+    }
+
+    /// Sign `msg` deterministically under FIPS 204 Algorithm 2 (`rnd = 0^32`, `ctx = b""`),
+    /// returning the `2,420`-byte signature on the heap.
+    pub fn sign_deterministic(&self, msg: &[u8]) -> Result<Box<[u8; ML_DSA_44_SIGNATURE_BYTES]>> {
+        self.sign_deterministic_with_context(msg, &[])
     }
 }
 
@@ -246,16 +269,27 @@ pub(super) fn decode_verifying_key(pubkey: &MlDsa44PublicKey) -> Result<Box<MlDs
     Ok(Box::new(VerifyingKey::<MlDsa44>::decode(&enc_vk)))
 }
 
-/// Verify a `2,420`-byte `ML-DSA-44` signature over `msg` (`ctx = b""`) against a pre-decoded
-/// [`MlDsa44VerifyingKey`].
-pub(super) fn verify_decoded(msg: &[u8], sig: &[u8], vk: &MlDsa44VerifyingKey) -> bool {
+/// Verify a `2,420`-byte `ML-DSA-44` signature over `msg` with explicit context `ctx` against a
+/// pre-decoded [`MlDsa44VerifyingKey`].
+pub(super) fn verify_decoded_with_context(
+    msg: &[u8],
+    ctx: &[u8],
+    sig: &[u8],
+    vk: &MlDsa44VerifyingKey,
+) -> bool {
     if sig.len() != ML_DSA_44_SIGNATURE_BYTES {
         return false;
     }
     let Ok(parsed_sig) = Signature::<MlDsa44>::try_from(sig) else {
         return false;
     };
-    vk.verify_with_context(msg, &[], &parsed_sig)
+    vk.verify_with_context(msg, ctx, &parsed_sig)
+}
+
+/// Verify a `2,420`-byte `ML-DSA-44` signature over `msg` (`ctx = b""`) against a pre-decoded
+/// [`MlDsa44VerifyingKey`].
+pub(super) fn verify_decoded(msg: &[u8], sig: &[u8], vk: &MlDsa44VerifyingKey) -> bool {
+    verify_decoded_with_context(msg, &[], sig, vk)
 }
 
 /// Verify a `2,420`-byte `ML-DSA-44` signature over `msg` (`ctx = b""`) against `pubkey`.

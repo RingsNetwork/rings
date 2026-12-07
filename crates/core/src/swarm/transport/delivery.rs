@@ -370,6 +370,11 @@ pub(super) async fn send_data_with_timeout(
             Ok(sealed) => sealed,
             Err(error) => return ChunkSendProgress::Ready(Err(error)),
         },
+        None if admitted.is_keyed() => {
+            return ChunkSendProgress::Ready(Err(Error::InvalidMessage(
+                "missing link session keys on keyed connection".to_owned(),
+            )));
+        }
         None => data,
     };
     let bytes = data.len();

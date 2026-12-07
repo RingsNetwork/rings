@@ -45,10 +45,10 @@ and the `@ringsnetwork/rings-node` npm package use version `1.0.0-pre.15`.
     authorization checks, rejecting post-dated delegations with `Error::DelegationNotYetValid`.
 - **C FFI ABI (`crates/node/include/rings.h`).**
   `rings_node_new_provider_with_callback` takes an explicit capacity/written-length signer callback:
-  `size_t (*signer)(const char *proof, char *out, size_t out_cap)` (`out_cap = 96`). The callback
+  `size_t (*signer)(const char *proof, char *out, size_t out_cap)` (`out_cap = 7856`). The callback
   writes the exact signature length for `account_type` (`65` for `eip191`/`secp256k1`/`bip137`,
-  `64` for `ed25519`/`secp256r1`, `96` for `bls12-381`) into `out` and returns the byte count
-  written (`0` on failure).
+  `64` for `ed25519`/`secp256r1`, `96` for `bls12-381`, `2420` for `ml-dsa-44`, `7856` for
+  `slh-dsa-sha2-128s`) into `out` and returns the byte count written (`0` on failure).
 - **JSON-RPC client (`rings-rpc`).**
   `rings_rpc::jsonrpc::Client::connect_with_did` returns `Result<ConnectWithDidResponse>` (matching
   `Method::ConnectWithDid`), rather than `Result<ConnectWithSeedResponse>`.

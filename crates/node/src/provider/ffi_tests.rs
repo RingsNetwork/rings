@@ -396,7 +396,7 @@ fn test_ffi_new_provider_with_serialized_config_supports_tagged_network_descript
              ice_servers: stun://stun.l.google.com:19302\n    \
              udp_port_min: 52000\n    \
              udp_port_max: 52010\n",
-        delegatee_key.dump().expect("dump delegatee key")
+        delegatee_key.dump().expect("dump delegatee key").as_str()
     );
     let cfg_cstr = c_string(&serialized_yaml);
     let (root, storage_path) = storage_root();

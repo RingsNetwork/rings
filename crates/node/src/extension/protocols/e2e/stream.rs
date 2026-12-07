@@ -13,6 +13,7 @@ use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::Key;
 use chacha20poly1305::Nonce;
 use hkdf::Hkdf;
+use rand::CryptoRng;
 use rand::RngCore;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
@@ -50,7 +51,7 @@ const E2E_STREAM_INFO_PREFIX: &[u8] = b"rings-node:e2e-stream-v3:frame\0";
 /// Domain tag prefix bound into E2E v3 associated authenticated data.
 const E2E_STREAM_AAD_TAG: &[u8] = b"rings-node:e2e-stream-v3:aad\0";
 /// Fixed byte length of the serialized E2E v3 AAD buffer.
-const E2E_STREAM_AAD_LEN: usize = E2E_STREAM_AAD_TAG.len() + 16 + 33 + 33 + 8 + 1 + 32;
+const E2E_STREAM_AAD_LEN: usize = E2E_STREAM_AAD_TAG.len() + 16 + 20 + 33 + 8 + 1 + 32;
 
 /// Borrowed slice of plaintext paired with its end-of-stream flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +74,7 @@ struct E2ePlaintextFrames<'a> {
 }
 
 /// Lazy iterator that encrypts one E2E stream frame per iteration.
-pub struct E2eStreamFrames<'a, R: RngCore> {
+pub struct E2eStreamFrames<'a, R: RngCore + CryptoRng> {
     /// Source iterator yielding plaintext slices and final markers.
     plaintext_frames: E2ePlaintextFrames<'a>,
     /// Stateful stream encryptor tracking sequence numbers and stream root secret.
@@ -86,8 +87,8 @@ pub struct E2eStreamFrames<'a, R: RngCore> {
 pub struct E2eStreamEncryptor {
     /// Stream identifier bound into every emitted frame.
     stream_id: E2eStreamId,
-    /// Sender's compressed secp256k1 session public key.
-    sender_public_key: PublicKey<33>,
+    /// Sender's hybrid session delegatee DID (`origin_delegatee`).
+    sender_delegatee: Did,
     /// Recipient's hybrid `Secp256k1MlKem768` session encapsulation key.
     recipient_public_key: Secp256k1MlKem768PublicKey,
     /// Stream root secret encapsulated on frame `0` and reused across continuation frames.
@@ -168,12 +169,26 @@ pub(super) struct OpenedInitialFrame {
 
 /// Cached stream root secret and key-pair binding established when frame `0` opens.
 struct EstablishedStreamRoot {
-    /// Sender session public key authenticated on frame `0`.
-    sender_public_key: PublicKey<33>,
+    /// Sender hybrid session delegatee DID authenticated on frame `0`.
+    sender_delegatee: Did,
     /// Recipient session public key matched on frame `0`.
     recipient_public_key: PublicKey<33>,
     /// `32`-byte hybrid KEM shared secret (`ZeroizeOnDrop`).
     secret: Zeroizing<[u8; 32]>,
+}
+
+/// Maximum unauthenticated pre-initial candidate frames buffered per sequence number before
+/// frame `0` arrives, preventing a forged pre-initial frame from blocking the genuine frame.
+const MAX_PRE_INITIAL_CANDIDATES_PER_SEQ: usize = 4;
+
+/// Out-of-order continuation frame whose AEAD authentication tag has already been verified.
+struct AuthenticatedPendingFrame {
+    /// Authenticated plaintext bytes awaiting contiguous release.
+    plaintext: Vec<u8>,
+    /// Whether this authenticated frame terminates the stream.
+    is_final: bool,
+    /// Original frame retained only to distinguish idempotent duplicates from conflicting frames.
+    frame: E2eStreamFrame,
 }
 
 /// Stateful streaming decryptor for post-quantum hybrid KEM body frames.
@@ -188,14 +203,18 @@ pub struct E2eStreamDecryptor {
     established_root: Option<EstablishedStreamRoot>,
     /// Next contiguous frame sequence number awaiting decryption.
     next_sequence: u64,
-    /// Observed sequence number of the final frame, once received.
+    /// Authenticated sequence number of the final frame, once an AEAD-verified `is_final` frame
+    /// arrives.
     final_sequence: Option<u64>,
     /// Whether the final frame has been decrypted and released.
     seen_final: bool,
-    /// Maximum out-of-order distance ahead of `next_sequence` buffered in `pending_frames`.
+    /// Maximum out-of-order distance ahead of `next_sequence` buffered in pending maps.
     reorder_window: u64,
-    /// Out-of-order frames buffered by sequence number until gaps arrive.
-    pending_frames: BTreeMap<u64, E2eStreamFrame>,
+    /// Unauthenticated continuation candidates received before frame `0` establishes the root.
+    /// These never set `final_sequence` and are verified or discarded once frame `0` opens.
+    pre_initial_frames: BTreeMap<u64, Vec<E2eStreamFrame>>,
+    /// AEAD-authenticated continuation frames buffered ahead of a gap until contiguous.
+    authenticated_pending: BTreeMap<u64, AuthenticatedPendingFrame>,
     /// How long the stream may go without progress before it is stalled.
     stall_deadline: Duration,
     /// When the stream last made progress: its creation, or the latest frame that released
@@ -230,7 +249,7 @@ impl<'a> E2ePlaintextFrames<'a> {
     }
 }
 
-impl<R: RngCore> Iterator for E2eStreamFrames<'_, R> {
+impl<R: RngCore + CryptoRng> Iterator for E2eStreamFrames<'_, R> {
     type Item = Result<E2eStreamFrame>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -267,14 +286,18 @@ impl E2eStreamEncryptor {
     /// Create a stream-amortized post-quantum hybrid KEM encryptor for `recipient_public_key`.
     pub fn new(
         stream_id: E2eStreamId,
-        sender_public_key: PublicKey<33>,
+        sender_delegatee: Did,
         recipient_public_key: Secp256k1MlKem768PublicKey,
     ) -> Result<Self> {
-        ensure_valid_public_key(sender_public_key)?;
+        if sender_delegatee == Did::default() {
+            return Err(E2eError::InvalidPublicKey(
+                "sender delegatee DID must be non-zero".to_owned(),
+            ));
+        }
         ensure_valid_public_key(recipient_public_key.secp256k1())?;
         Ok(Self {
             stream_id,
-            sender_public_key,
+            sender_delegatee,
             recipient_public_key,
             stream_root_secret: None,
             next_sequence: 0,
@@ -286,7 +309,7 @@ impl E2eStreamEncryptor {
     pub fn encrypt_next(
         &mut self,
         plaintext: &[u8],
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<E2eStreamFrame> {
         self.encrypt_frame(plaintext, false, rng)
     }
@@ -295,7 +318,7 @@ impl E2eStreamEncryptor {
     pub fn encrypt_final(
         &mut self,
         plaintext: &[u8],
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<E2eStreamFrame> {
         self.encrypt_frame(plaintext, true, rng)
     }
@@ -304,7 +327,7 @@ impl E2eStreamEncryptor {
     fn encrypt_plaintext_frame(
         &mut self,
         frame: E2ePlaintextFrame<'_>,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<E2eStreamFrame> {
         if frame.is_final {
             self.encrypt_final(frame.plaintext, rng)
@@ -319,7 +342,7 @@ impl E2eStreamEncryptor {
         &mut self,
         plaintext: &[u8],
         is_final: bool,
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<E2eStreamFrame> {
         if plaintext.len() > MAX_E2E_FRAME_PLAINTEXT_BYTES {
             return Err(E2eError::PlaintextFrameTooLarge {
@@ -340,7 +363,7 @@ impl E2eStreamEncryptor {
             (E2eFramePosition::Continuation { sequence: seq_nz }, root)
         } else {
             let domain =
-                build_e2e_kem_domain(self.stream_id, self.sender_public_key, recipient_k256);
+                build_e2e_kem_domain(self.stream_id, self.sender_delegatee, recipient_k256);
             let (kem_capsule, root) = self
                 .recipient_public_key
                 .encapsulate_with_rng(&domain, rng)
@@ -361,7 +384,7 @@ impl E2eStreamEncryptor {
         let derived = derive_e2e_frame_key_and_nonce(self.stream_id, &root_secret, sequence, true)?;
         let aad = e2e_stream_aad(
             self.stream_id,
-            self.sender_public_key,
+            self.sender_delegatee,
             recipient_k256,
             &position,
             is_final,
@@ -377,7 +400,7 @@ impl E2eStreamEncryptor {
 
         Ok(E2eStreamFrame {
             stream_id: self.stream_id,
-            sender_public_key: self.sender_public_key,
+            sender_delegatee: self.sender_delegatee,
             recipient_public_key: recipient_k256,
             position,
             is_final,
@@ -438,7 +461,8 @@ impl E2eStreamDecryptor {
             final_sequence: None,
             seen_final: false,
             reorder_window: REORDER_WINDOW,
-            pending_frames: BTreeMap::new(),
+            pre_initial_frames: BTreeMap::new(),
+            authenticated_pending: BTreeMap::new(),
             stall_deadline: REORDER_DEADLINE,
             progress_ms: now_ms,
         }
@@ -477,7 +501,7 @@ impl E2eStreamDecryptor {
         }
         Err(E2eError::StreamStalled {
             next_sequence: self.next_sequence,
-            buffered: self.pending_frames.len(),
+            buffered: self.authenticated_pending.len() + self.pre_initial_frames.len(),
             stalled_ms,
         })
     }
@@ -497,16 +521,16 @@ impl E2eStreamDecryptor {
             return Ok(Vec::new());
         }
 
-        let seq = frame.sequence();
-        if frame.is_final {
-            self.final_sequence = Some(seq);
+        match &frame.position {
+            E2eFramePosition::Initial { kem_capsule } => self.accept_initial(frame, kem_capsule),
+            E2eFramePosition::Continuation { sequence } => {
+                self.accept_continuation(frame, sequence.get())
+            }
         }
-        self.pending_frames.insert(seq, frame.clone());
-        self.decrypt_ready_frames()
     }
 
     /// Validate `frame`'s stream ID, sender delegatee, recipient session key, sequence bounds,
-    /// and final-frame invariants.
+    /// and authenticated final-frame invariants.
     fn validate_frame(&self, frame: &E2eStreamFrame) -> Result<FrameAcceptance> {
         if frame.stream_id != self.stream_id {
             return Err(E2eError::StreamIdMismatch {
@@ -527,14 +551,22 @@ impl E2eStreamDecryptor {
         }
 
         let seq = frame.sequence();
-        if let Some(pending_frame) = self.pending_frames.get(&seq) {
-            if pending_frame == frame {
+        if let Some(pending) = self.authenticated_pending.get(&seq) {
+            if pending.frame == *frame {
                 return Ok(FrameAcceptance::Duplicate);
             }
             return Err(E2eError::FrameSequenceMismatch {
                 expected: self.next_sequence,
                 actual: seq,
             });
+        }
+
+        if self
+            .pre_initial_frames
+            .get(&seq)
+            .is_some_and(|candidates| candidates.iter().any(|existing| existing == frame))
+        {
+            return Ok(FrameAcceptance::Duplicate);
         }
 
         if self.seen_final {
@@ -561,10 +593,6 @@ impl E2eStreamDecryptor {
             }
         }
 
-        if frame.is_final && self.has_pending_frame_after(seq) {
-            return Err(E2eError::FrameAfterFinal);
-        }
-
         Ok(FrameAcceptance::New)
     }
 
@@ -575,65 +603,131 @@ impl E2eStreamDecryptor {
             .any(|key| key.borrowed().matches_recipient(recipient_public_key))
     }
 
-    /// Decrypt and drain all contiguous pending frames starting from `self.next_sequence`.
-    fn decrypt_ready_frames(&mut self) -> Result<Vec<u8>> {
-        let mut plaintext = Vec::new();
+    /// Authenticate frame `0` by decapsulation + AEAD before mutating any stream state, then
+    /// verify and drain any pre-initial buffered candidates.
+    fn accept_initial(
+        &mut self,
+        frame: &E2eStreamFrame,
+        kem_capsule: &Secp256k1MlKem768Ciphertext,
+    ) -> Result<Vec<u8>> {
+        let opened = decrypt_initial_frame_with_keys(
+            frame,
+            kem_capsule,
+            self.recipient_keys
+                .iter()
+                .map(RecipientDecryptionKey::borrowed),
+        )?;
 
-        while let Some(frame) = self.pending_frames.get(&self.next_sequence).cloned() {
-            let frame_plaintext = match &frame.position {
-                E2eFramePosition::Initial { kem_capsule } => {
-                    let opened = decrypt_initial_frame_with_keys(
-                        &frame,
-                        kem_capsule,
-                        self.recipient_keys
-                            .iter()
-                            .map(RecipientDecryptionKey::borrowed),
-                    )?;
-                    if !frame.is_final {
-                        self.established_root = Some(EstablishedStreamRoot {
-                            sender_public_key: frame.sender_public_key,
-                            recipient_public_key: frame.recipient_public_key,
-                            secret: opened.root_secret,
+        let pre_initial = std::mem::take(&mut self.pre_initial_frames);
+        if frame.is_final {
+            self.final_sequence = Some(0);
+            self.seen_final = true;
+            self.established_root = None;
+            return Ok(opened.plaintext);
+        }
+
+        self.next_sequence = next_sequence(0)?;
+        self.established_root = Some(EstablishedStreamRoot {
+            sender_delegatee: frame.sender_delegatee,
+            recipient_public_key: frame.recipient_public_key,
+            secret: opened.root_secret,
+        });
+        self.promote_pre_initial_frames(pre_initial);
+
+        let mut plaintext = opened.plaintext;
+        self.drain_authenticated_pending(&mut plaintext)?;
+        Ok(plaintext)
+    }
+
+    /// Authenticate pre-initial candidates against the newly established root secret, dropping any
+    /// tampered or post-final candidates without losing valid frames.
+    fn promote_pre_initial_frames(&mut self, pre_initial: BTreeMap<u64, Vec<E2eStreamFrame>>) {
+        let Some(established) = self.established_root.as_ref() else {
+            return;
+        };
+        for (seq, candidates) in pre_initial {
+            if self.final_sequence.is_some_and(|final_seq| seq > final_seq) {
+                break;
+            }
+            for candidate in candidates {
+                if candidate.sender_delegatee != established.sender_delegatee
+                    || candidate.recipient_public_key != established.recipient_public_key
+                {
+                    continue;
+                }
+                if let Ok(frame_plaintext) =
+                    decrypt_frame_with_root_secret(&candidate, &established.secret)
+                {
+                    if candidate.is_final {
+                        self.final_sequence = Some(seq);
+                    }
+                    self.authenticated_pending
+                        .insert(seq, AuthenticatedPendingFrame {
+                            plaintext: frame_plaintext,
+                            is_final: candidate.is_final,
+                            frame: candidate,
                         });
-                    }
-                    opened.plaintext
+                    break;
                 }
-                E2eFramePosition::Continuation { .. } => {
-                    let established = self.established_root.as_ref().ok_or_else(|| {
-                        E2eError::DecryptionFailed(
-                            "continuation frame missing established stream root".to_owned(),
-                        )
-                    })?;
-                    if established.sender_public_key != frame.sender_public_key
-                        || established.recipient_public_key != frame.recipient_public_key
-                    {
-                        return Err(E2eError::DecryptionFailed(
-                            "continuation frame key mismatch against initial frame".to_owned(),
-                        ));
-                    }
-                    decrypt_frame_with_root_secret(&frame, &established.secret)?
-                }
-            };
+            }
+        }
+    }
 
-            let is_final = frame.is_final;
-            plaintext.extend_from_slice(&frame_plaintext);
-            self.pending_frames.remove(&self.next_sequence);
+    /// Authenticate a continuation frame immediately when the stream root is established, or stage
+    /// it as an unauthenticated pre-initial candidate until frame `0` arrives.
+    fn accept_continuation(&mut self, frame: &E2eStreamFrame, seq: u64) -> Result<Vec<u8>> {
+        if let Some(established) = self.established_root.as_ref() {
+            if established.sender_delegatee != frame.sender_delegatee
+                || established.recipient_public_key != frame.recipient_public_key
+            {
+                return Err(E2eError::DecryptionFailed(
+                    "continuation frame key mismatch against initial frame".to_owned(),
+                ));
+            }
+            let frame_plaintext = decrypt_frame_with_root_secret(frame, &established.secret)?;
+            if frame.is_final && self.has_authenticated_pending_after(seq) {
+                return Err(E2eError::FrameAfterFinal);
+            }
+            if frame.is_final {
+                self.final_sequence = Some(seq);
+            }
+            self.authenticated_pending
+                .insert(seq, AuthenticatedPendingFrame {
+                    plaintext: frame_plaintext,
+                    is_final: frame.is_final,
+                    frame: frame.clone(),
+                });
+            let mut plaintext = Vec::new();
+            self.drain_authenticated_pending(&mut plaintext)?;
+            return Ok(plaintext);
+        }
 
-            if is_final {
+        let candidates = self.pre_initial_frames.entry(seq).or_default();
+        if candidates.len() >= MAX_PRE_INITIAL_CANDIDATES_PER_SEQ {
+            candidates.remove(0);
+        }
+        candidates.push(frame.clone());
+        Ok(Vec::new())
+    }
+
+    /// Release all contiguous already-authenticated pending frames starting at `self.next_sequence`.
+    fn drain_authenticated_pending(&mut self, plaintext: &mut Vec<u8>) -> Result<()> {
+        while let Some(entry) = self.authenticated_pending.remove(&self.next_sequence) {
+            plaintext.extend_from_slice(&entry.plaintext);
+            if entry.is_final {
                 self.seen_final = true;
                 self.established_root = None;
                 break;
             }
-
             self.next_sequence = next_sequence(self.next_sequence)?;
         }
-
-        Ok(plaintext)
+        Ok(())
     }
 
-    /// Return whether any buffered pending frame has a sequence strictly greater than `sequence`.
-    fn has_pending_frame_after(&self, sequence: u64) -> bool {
-        self.pending_frames
+    /// Return whether any authenticated pending frame has a sequence strictly greater than
+    /// `sequence`.
+    fn has_authenticated_pending_after(&self, sequence: u64) -> bool {
+        self.authenticated_pending
             .last_key_value()
             .is_some_and(|(pending_sequence, _)| *pending_sequence > sequence)
     }
@@ -685,7 +779,7 @@ fn decrypt_initial_frame_with_keys<'a>(
     frame.verify_ciphertext_bounds()?;
     let domain = build_e2e_kem_domain(
         frame.stream_id,
-        frame.sender_public_key,
+        frame.sender_delegatee,
         frame.recipient_public_key,
     );
     let mut failure = E2eError::RecipientKeyUnavailable {
@@ -723,7 +817,7 @@ pub(super) fn decrypt_frame_with_root_secret(
         derive_e2e_frame_key_and_nonce(frame.stream_id, root_secret, frame.sequence(), false)?;
     let aad = e2e_stream_aad(
         frame.stream_id,
-        frame.sender_public_key,
+        frame.sender_delegatee,
         frame.recipient_public_key,
         &frame.position,
         frame.is_final,
@@ -737,16 +831,16 @@ pub(super) fn decrypt_frame_with_root_secret(
         .map_err(|_| E2eError::DecryptionFailed("E2E AEAD open failed".to_owned()))
 }
 
-/// Construct the canonical `104`-byte KEM domain binding `(stream_id, sender_pk, recipient_pk)`.
+/// Construct the canonical `91`-byte KEM domain binding `(stream_id, sender_delegatee, recipient_pk)`.
 fn build_e2e_kem_domain(
     stream_id: E2eStreamId,
-    sender_public_key: PublicKey<33>,
+    sender_delegatee: Did,
     recipient_public_key: PublicKey<33>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(E2E_KEM_DOMAIN_PREFIX.len() + 16 + 33 + 33);
+    let mut out = Vec::with_capacity(E2E_KEM_DOMAIN_PREFIX.len() + 16 + 20 + 33);
     out.extend_from_slice(E2E_KEM_DOMAIN_PREFIX);
     out.extend_from_slice(stream_id.as_bytes());
-    out.extend_from_slice(&sender_public_key.0);
+    out.extend_from_slice(sender_delegatee.as_bytes());
     out.extend_from_slice(&recipient_public_key.0);
     out
 }
@@ -798,7 +892,7 @@ fn derive_e2e_frame_key_and_nonce(
 /// initial KEM capsule digest to a frame.
 fn e2e_stream_aad(
     stream_id: E2eStreamId,
-    sender_public_key: PublicKey<33>,
+    sender_delegatee: Did,
     recipient_public_key: PublicKey<33>,
     position: &E2eFramePosition,
     is_final: bool,
@@ -814,7 +908,7 @@ fn e2e_stream_aad(
     for part in [
         E2E_STREAM_AAD_TAG,
         stream_id.as_bytes().as_slice(),
-        sender_public_key.0.as_slice(),
+        sender_delegatee.as_bytes(),
         recipient_public_key.0.as_slice(),
         seq_bytes.as_slice(),
         final_byte.as_slice(),
@@ -831,17 +925,17 @@ fn e2e_stream_aad(
 }
 
 /// Encrypt a byte slice lazily into post-quantum hybrid KEM-authenticated E2E stream frames.
-pub fn encrypt_stream_frames_with_rng<R: RngCore>(
+pub fn encrypt_stream_frames_with_rng<R: RngCore + CryptoRng>(
     plaintext: &[u8],
     stream_id: E2eStreamId,
-    sender_public_key: PublicKey<33>,
+    sender_delegatee: Did,
     recipient_public_key: Secp256k1MlKem768PublicKey,
     max_plaintext_frame_len: usize,
     rng: R,
 ) -> Result<E2eStreamFrames<'_, R>> {
     Ok(E2eStreamFrames {
         plaintext_frames: E2ePlaintextFrames::new(plaintext, max_plaintext_frame_len)?,
-        encryptor: E2eStreamEncryptor::new(stream_id, sender_public_key, recipient_public_key)?,
+        encryptor: E2eStreamEncryptor::new(stream_id, sender_delegatee, recipient_public_key)?,
         rng,
     })
 }
@@ -850,14 +944,14 @@ pub fn encrypt_stream_frames_with_rng<R: RngCore>(
 pub fn encrypt_stream_frames(
     plaintext: &[u8],
     stream_id: E2eStreamId,
-    sender_public_key: PublicKey<33>,
+    sender_delegatee: Did,
     recipient_public_key: Secp256k1MlKem768PublicKey,
     max_plaintext_frame_len: usize,
 ) -> Result<E2eStreamFrames<'_, SystemEntropy>> {
     encrypt_stream_frames_with_rng(
         plaintext,
         stream_id,
-        sender_public_key,
+        sender_delegatee,
         recipient_public_key,
         max_plaintext_frame_len,
         SystemEntropy,
@@ -868,15 +962,15 @@ pub fn encrypt_stream_frames(
 pub fn encrypt_stream_with_rng(
     plaintext: &[u8],
     stream_id: E2eStreamId,
-    sender_public_key: PublicKey<33>,
+    sender_delegatee: Did,
     recipient_public_key: Secp256k1MlKem768PublicKey,
     max_plaintext_frame_len: usize,
-    rng: &mut impl RngCore,
+    rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<Vec<E2eStreamFrame>> {
     encrypt_stream_frames_with_rng(
         plaintext,
         stream_id,
-        sender_public_key,
+        sender_delegatee,
         recipient_public_key,
         max_plaintext_frame_len,
         rng,

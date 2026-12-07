@@ -12,6 +12,7 @@ use k256::AffinePoint as K256AffinePoint;
 use k256::PublicKey as K256PublicKey;
 use k256::Scalar as K256Scalar;
 use k256::SecretKey as K256SecretKey;
+use rand::CryptoRng;
 use rand::RngCore;
 use serde::Deserialize;
 use serde::Serialize;
@@ -275,8 +276,8 @@ impl SecretKey {
         *self.0.to_nonzero_scalar()
     }
 
-    /// Generate a random secp256k1 secret key from an explicit RNG.
-    pub fn random_with_rng(rng: &mut impl RngCore) -> Self {
+    /// Generate a random secp256k1 secret key from an explicit cryptographic RNG.
+    pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Self {
         Self(K256SecretKey::from(uniform_nonzero_scalar(rng)))
     }
 

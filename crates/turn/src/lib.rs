@@ -37,6 +37,10 @@ pub use config::TurnServerConfig;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use config::DEFAULT_MAX_ALLOCATIONS;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub use config::DEFAULT_MAX_ALLOCATION_SESSION_LIFETIME;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub use config::DEFAULT_MAX_LEASE_TTL;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use config::DEFAULT_MAX_NONCES;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use config::DEFAULT_MAX_PERMISSIONS_PER_ALLOCATION;
@@ -66,6 +70,7 @@ pub use credentials::StatelessTurnTicket;
 pub use credentials::TurnClientProof;
 pub use credentials::TurnClientSigner;
 pub use credentials::TurnCredentials;
+pub use credentials::TurnKemKeygenError;
 pub use credentials::TurnTicketAuthority;
 pub use credentials::TurnTicketClaims;
 pub use credentials::TurnTicketControlRequest;
@@ -75,6 +80,8 @@ pub use credentials::TurnTicketKeyring;
 pub use credentials::TurnTicketMinter;
 pub use credentials::TurnTicketSubject;
 pub use credentials::VerifiedTurnAuth;
+pub use credentials::DEFAULT_MAX_LEASE_TTL_MS;
+pub use credentials::MAX_KEM_KEYGEN_ATTEMPTS;
 pub use credentials::MAX_STUN_USERNAME_BYTES;
 pub use credentials::STATELESS_TURN_TICKET_BYTES;
 pub use credentials::STATELESS_TURN_TICKET_PLAINTEXT_BYTES;
@@ -286,6 +293,27 @@ mod tests {
 
         drop(done_tx);
         client.close().await?;
+
+        // Advance past the default 24h `max_lease_ttl`: direct DID lease must expire (not u64::MAX).
+        clock.set(1_700_000_000_000 + 25 * 3_600_000);
+        let expired_client = Client::new(ClientConfig {
+            stun_serv_addr: server_addr.to_string(),
+            turn_serv_addr: server_addr.to_string(),
+            username: creds.username,
+            password: creds.credential,
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 100,
+            conn: Arc::new(UdpSocket::bind("127.0.0.1:0").await?),
+            vnet: None,
+        })
+        .await?;
+        expired_client.listen().await?;
+        assert!(
+            expired_client.allocate().await.is_err(),
+            "direct DID lease must expire after default max_lease_ttl (24h)"
+        );
+        expired_client.close().await?;
         server.close().await?;
         Ok(())
     }
@@ -303,8 +331,8 @@ mod tests {
         let did_key = SecretKey::random();
         let creds = server.issue_lease_credentials(&did_key)?;
 
-        // Advance the clock far into the future to prove direct DID credentials never expire.
-        clock.set(1_700_000_000_000 + 365 * 86_400_000);
+        // Advance the clock within the default 24h `max_lease_ttl` window: direct DID lease is live.
+        clock.set(1_700_000_000_000 + 12 * 3_600_000);
 
         let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let client = Client::new(ClientConfig {
@@ -356,6 +384,27 @@ mod tests {
 
         drop(done_tx);
         client.close().await?;
+
+        // Advance past the default 24h `max_lease_ttl`: direct DID lease must expire (not u64::MAX).
+        clock.set(1_700_000_000_000 + 25 * 3_600_000);
+        let expired_client = Client::new(ClientConfig {
+            stun_serv_addr: server_addr.to_string(),
+            turn_serv_addr: server_addr.to_string(),
+            username: creds.username,
+            password: creds.credential,
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 100,
+            conn: Arc::new(UdpSocket::bind("127.0.0.1:0").await?),
+            vnet: None,
+        })
+        .await?;
+        expired_client.listen().await?;
+        assert!(
+            expired_client.allocate().await.is_err(),
+            "direct DID lease must expire after default max_lease_ttl (24h)"
+        );
+        expired_client.close().await?;
         server.close().await?;
         Ok(())
     }
@@ -449,8 +498,12 @@ mod tests {
         let server_addr = server.local_addr();
 
         let account_key = SecretKey::random();
-        let delegatee_key = DelegateeKey::new_with_seckey_at(&account_key, ttl_ms, ts_ms).unwrap();
-        let creds = server.issue_lease_credentials(&delegatee_key)?;
+        let delegatee_key =
+            DelegateeKey::new_with_seckey_at(&account_key, ttl_ms * 4, ts_ms).unwrap();
+        let (pending, res_req) =
+            delegatee_key.prepare_turn_reservation(server.server_kem_pubkey(), ttl_ms)?;
+        let reservation = server.issue_control_ticket(&res_req).await?;
+        let creds = pending.into_turn_credentials(&reservation.grant)?;
 
         let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let client = Client::new(ClientConfig {
@@ -529,6 +582,27 @@ mod tests {
 
         drop(done_tx);
         client.close().await?;
+
+        // Advance past the default 24h `max_lease_ttl`: direct DID lease must expire (not u64::MAX).
+        clock.set(1_700_000_000_000 + 25 * 3_600_000);
+        let expired_client = Client::new(ClientConfig {
+            stun_serv_addr: server_addr.to_string(),
+            turn_serv_addr: server_addr.to_string(),
+            username: creds.username,
+            password: creds.credential,
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 100,
+            conn: Arc::new(UdpSocket::bind("127.0.0.1:0").await?),
+            vnet: None,
+        })
+        .await?;
+        expired_client.listen().await?;
+        assert!(
+            expired_client.allocate().await.is_err(),
+            "direct DID lease must expire after default max_lease_ttl (24h)"
+        );
+        expired_client.close().await?;
         server.close().await?;
         Ok(())
     }
@@ -3086,7 +3160,7 @@ mod tests {
             protocol: 17,
         };
         let BeginAllocateOutcome::StartOpen { open_id } = core
-            .begin_allocate(tuple, [7u8; 12], "u".to_string(), None, 1_000, 100)
+            .begin_allocate(tuple, [7u8; 12], "u".to_string(), None, 1_000, 10_000, 100)
             .outcome
         else {
             panic!("expected StartOpen");
@@ -3391,6 +3465,7 @@ mod tests {
                 "u-unknown".to_string(),
                 Some([9u8; 16]),
                 1_000,
+                10_000,
                 1_200,
             )
             .outcome,
@@ -3405,6 +3480,7 @@ mod tests {
                 "u-expired".to_string(),
                 Some(expired_sid),
                 1_000,
+                10_000,
                 1_501,
             )
             .outcome,
@@ -3417,6 +3493,7 @@ mod tests {
                 "u-expired".to_string(),
                 Some(expired_sid),
                 1_000,
+                10_000,
                 1_502,
             )
             .outcome,
@@ -3433,6 +3510,7 @@ mod tests {
                 "u-valid".to_string(),
                 Some(valid_sid),
                 1_000,
+                10_000,
                 2_000,
             )
             .outcome,
@@ -3667,6 +3745,378 @@ mod tests {
             &StatelessTurnTicket::from_stun_username(&account_lease.username)?,
         )?;
         assert_eq!(u128::from(opened_lease.expires_at_ms), ts_ms + 120_000);
+
+        server.close().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn turn_allocation_core_clamps_refresh_to_hard_deadline_and_rejects_past_it() {
+        use crate::relay_backend::BeginAllocateOutcome;
+        use crate::relay_backend::CompleteAllocateDecision;
+        use crate::relay_backend::RefreshDecision;
+        use crate::relay_backend::TurnFiveTupleKey;
+
+        let mut core = TurnAllocationCore::new(2, 4, 4);
+        let tuple = TurnFiveTupleKey {
+            src_addr: "127.0.0.1:43000".parse().unwrap(),
+            dst_addr: "127.0.0.1:3478".parse().unwrap(),
+            protocol: 17,
+        };
+        let BeginAllocateOutcome::StartOpen { open_id } = core
+            .begin_allocate(
+                tuple,
+                [1u8; 12],
+                "u".to_string(),
+                None,
+                60_000,
+                120_000,
+                1_000,
+            )
+            .outcome
+        else {
+            panic!("expected StartOpen");
+        };
+        assert_eq!(
+            core.complete_allocate(
+                tuple,
+                open_id,
+                Ok("198.51.100.10:50000".parse().unwrap()),
+                1_000,
+            ),
+            CompleteAllocateDecision::Installed {
+                open_id,
+                relayed_addr: "198.51.100.10:50000".parse().unwrap(),
+                tx_id: [1u8; 12],
+                granted_lifetime_ms: 60_000,
+            }
+        );
+
+        // Refresh at t = 50_000 requesting 60_000ms extends to 110_000 (within hard_deadline 120_000).
+        assert_eq!(
+            core.refresh(&tuple, 60_000, 50_000),
+            RefreshDecision::Refreshed {
+                open_id,
+                granted_lifetime_ms: 60_000,
+            }
+        );
+
+        // Refresh at t = 100_000 requesting 60_000ms must be clamped to hard_deadline_ms (120_000).
+        assert_eq!(
+            core.refresh(&tuple, 60_000, 100_000),
+            RefreshDecision::Refreshed {
+                open_id,
+                granted_lifetime_ms: 20_000,
+            }
+        );
+        assert_eq!(
+            core.active_allocations().get(&tuple).unwrap().expires_at_ms,
+            120_000
+        );
+
+        // Refresh at/past hard_deadline_ms (120_000) must evict the allocation and return Mismatch.
+        assert_eq!(
+            core.refresh(&tuple, 60_000, 120_000),
+            RefreshDecision::Mismatch {
+                expired_open_id: Some(open_id),
+            }
+        );
+        assert_eq!(core.active_allocation_len(), 0);
+    }
+
+    #[test]
+    fn turn_allocation_core_preserves_single_use_ticket_on_insufficient_capacity() {
+        use crate::relay_backend::BeginAllocateOutcome;
+        use crate::relay_backend::CompleteAllocateDecision;
+        use crate::relay_backend::RefreshDecision;
+        use crate::relay_backend::TurnFiveTupleKey;
+
+        let mut core = TurnAllocationCore::new(1, 4, 4);
+        let tuple_a = TurnFiveTupleKey {
+            src_addr: "127.0.0.1:44001".parse().unwrap(),
+            dst_addr: "127.0.0.1:3478".parse().unwrap(),
+            protocol: 17,
+        };
+        let tuple_b = TurnFiveTupleKey {
+            src_addr: "127.0.0.1:44002".parse().unwrap(),
+            dst_addr: "127.0.0.1:3478".parse().unwrap(),
+            protocol: 17,
+        };
+
+        // Occupy the sole allocation slot with tuple_a.
+        let BeginAllocateOutcome::StartOpen { open_id: open_a } = core
+            .begin_allocate(
+                tuple_a,
+                [1u8; 12],
+                "a".to_string(),
+                None,
+                60_000,
+                120_000,
+                1_000,
+            )
+            .outcome
+        else {
+            panic!("expected StartOpen for tuple_a");
+        };
+        assert!(matches!(
+            core.complete_allocate(
+                tuple_a,
+                open_a,
+                Ok("198.51.100.10:50001".parse().unwrap()),
+                1_000,
+            ),
+            CompleteAllocateDecision::Installed { .. }
+        ));
+
+        // Reserve a single-use ticket and attempt Allocate while at capacity.
+        let sid = [0xAB; 16];
+        core.reserve_ticket(sid, 5_000, 1_100).unwrap();
+        assert_eq!(
+            core.begin_allocate(
+                tuple_b,
+                [2u8; 12],
+                "b".to_string(),
+                Some(sid),
+                60_000,
+                120_000,
+                1_200,
+            )
+            .outcome,
+            BeginAllocateOutcome::RejectInsufficientCapacity
+        );
+        // Reservation must NOT have been consumed on RejectInsufficientCapacity.
+        assert_eq!(core.reservation_len(), 1);
+
+        // Once tuple_a is deleted, the same single-use ticket can be claimed.
+        assert_eq!(core.refresh(&tuple_a, 0, 1_300), RefreshDecision::Deleted {
+            open_id: open_a
+        });
+        assert!(matches!(
+            core.begin_allocate(
+                tuple_b,
+                [3u8; 12],
+                "b".to_string(),
+                Some(sid),
+                60_000,
+                120_000,
+                1_400,
+            )
+            .outcome,
+            BeginAllocateOutcome::StartOpen { .. }
+        ));
+        assert_eq!(core.reservation_len(), 0);
+    }
+
+    async fn fetch_turn_nonce(sock: &UdpSocket) -> Result<(String, String)> {
+        let mut req = Message::new();
+        req.build(&[
+            Box::new(TransactionId::new()),
+            Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
+            Box::new(RequestedTransport {
+                protocol: PROTO_UDP,
+            }),
+        ])?;
+        sock.send(&req.raw).await?;
+        let mut buf = vec![0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut buf))
+            .await
+            .expect("timed out waiting for 401 nonce")?;
+        let mut resp = Message::new();
+        resp.raw = buf[..n].to_vec();
+        resp.decode()?;
+        let mut realm = Realm::new(ATTR_REALM, String::new());
+        realm.get_from(&resp)?;
+        let mut nonce = Nonce::new(ATTR_NONCE, String::new());
+        nonce.get_from(&resp)?;
+        Ok((realm.text, nonce.text))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_authenticated_turn_request(
+        sock: &UdpSocket,
+        method: stun::message::Method,
+        username: &str,
+        password: &str,
+        realm: &str,
+        nonce: &str,
+        lifetime: Option<Duration>,
+        include_requested_transport: bool,
+    ) -> Result<Message> {
+        let mut req = Message::new();
+        let mut setters: Vec<Box<dyn Setter>> = vec![
+            Box::new(TransactionId::new()),
+            Box::new(MessageType::new(method, CLASS_REQUEST)),
+        ];
+        if include_requested_transport {
+            setters.push(Box::new(RequestedTransport {
+                protocol: PROTO_UDP,
+            }));
+        }
+        if let Some(lt) = lifetime {
+            setters.push(Box::new(Lifetime(lt)));
+        }
+        setters.push(Box::new(Username::new(ATTR_USERNAME, username.to_string())));
+        setters.push(Box::new(Realm::new(ATTR_REALM, realm.to_string())));
+        setters.push(Box::new(Nonce::new(ATTR_NONCE, nonce.to_string())));
+        setters.push(Box::new(MessageIntegrity(generate_auth_key(
+            username, realm, password,
+        ))));
+        setters.push(Box::new(FINGERPRINT));
+        req.build(&setters)?;
+        sock.send(&req.raw).await?;
+        let mut buf = vec![0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut buf))
+            .await
+            .expect("timed out waiting for TURN response")?;
+        let mut resp = Message::new();
+        resp.raw = buf[..n].to_vec();
+        resp.decode()?;
+        Ok(resp)
+    }
+
+    #[tokio::test]
+    async fn turn_server_clamps_refresh_to_hard_deadline_and_allows_key_rotation() -> Result<()> {
+        let ts_ms: u128 = 1_800_000_000_000;
+        let clock = Arc::new(ManualClock::new(ts_ms));
+        let mut config = TurnServerConfig::loopback_ephemeral();
+        config.clock = clock.clone();
+        config.max_reservation_ttl = Duration::from_secs(60);
+        config.max_allocation_session_lifetime = Duration::from_secs(120);
+        let server = TurnServer::start(config).await?;
+        let server_addr = server.local_addr();
+
+        // Issue a 60s anonymous reservation ticket and claim an allocation.
+        let (pending, req) = PendingTurnKemClient::prepare_anonymous_reservation(
+            server.server_kem_pubkey(),
+            60_000,
+        )?;
+        let reservation = server.issue_control_ticket(&req).await?;
+        let creds = pending.into_turn_credentials(&reservation.grant)?;
+        let ticket = StatelessTurnTicket::from_stun_username(&creds.username)?;
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await?;
+        sock.connect(server_addr).await?;
+
+        // Step 1: Allocate (unauthenticated -> 401 nonce, then authenticated Allocate).
+        let (realm, nonce) = fetch_turn_nonce(&sock).await?;
+        let alloc_resp = send_authenticated_turn_request(
+            &sock,
+            METHOD_ALLOCATE,
+            &creds.username,
+            &creds.credential,
+            &realm,
+            &nonce,
+            Some(Duration::from_secs(600)),
+            true,
+        )
+        .await?;
+        assert_eq!(alloc_resp.typ.class, CLASS_SUCCESS_RESPONSE);
+        let mut alloc_lt = Lifetime::default();
+        alloc_lt.get_from(&alloc_resp)?;
+        assert!(
+            alloc_lt.0 <= Duration::from_secs(120),
+            "initial Allocate lifetime must be clamped to hard_deadline (120s), got {:?}",
+            alloc_lt.0
+        );
+
+        // Rotate the ticket key while the allocation is active: key 0 stays retained due to lease.
+        server.auth_handler().rotate_generated_ticket_key()?;
+        assert!(server
+            .auth_handler()
+            .authority()
+            .open_ticket(&ticket)
+            .is_ok());
+
+        // Step 2: Advance clock to t0 + 100s (past 60s reservation TTL, 20s before 120s deadline).
+        clock.set(ts_ms + 100_000);
+        let refresh_ok = send_authenticated_turn_request(
+            &sock,
+            METHOD_REFRESH,
+            &creds.username,
+            &creds.credential,
+            &realm,
+            &nonce,
+            Some(Duration::from_secs(600)),
+            false,
+        )
+        .await?;
+        assert_eq!(refresh_ok.typ.class, CLASS_SUCCESS_RESPONSE);
+        let mut refreshed_lt = Lifetime::default();
+        refreshed_lt.get_from(&refresh_ok)?;
+        assert_eq!(
+            refreshed_lt.0,
+            Duration::from_secs(20),
+            "Refresh must clamp granted lifetime to remaining 20s before hard deadline"
+        );
+
+        // Step 3: Advance clock past t0 + 125s (past hard deadline). Refresh must fail and evict
+        // the allocation so the old key can retire on rotation.
+        clock.set(ts_ms + 125_000);
+        let refresh_past = send_authenticated_turn_request(
+            &sock,
+            METHOD_REFRESH,
+            &creds.username,
+            &creds.credential,
+            &realm,
+            &nonce,
+            Some(Duration::from_secs(600)),
+            false,
+        )
+        .await?;
+        assert_eq!(refresh_past.typ.class, CLASS_ERROR_RESPONSE);
+
+        // Rotate again: with the expired allocation evicted and its key lease dropped, key 0 retires!
+        server.auth_handler().rotate_generated_ticket_key()?;
+        assert!(
+            server
+                .auth_handler()
+                .authority()
+                .open_ticket(&ticket)
+                .is_err(),
+            "old ticket key must retire once allocation passes its hard deadline"
+        );
+
+        // Step 4: Verify PrincipalLease hard deadline equals ticket expiry (cannot refresh past it).
+        let account_key = SecretKey::random();
+        let lease_now = ts_ms + 125_000;
+        let delegatee_key = DelegateeKey::new_with_seckey_at(&account_key, 30_000, lease_now)?;
+        let lease_creds = server.issue_lease_credentials(&delegatee_key)?;
+        let lease_sock = UdpSocket::bind("127.0.0.1:0").await?;
+        lease_sock.connect(server_addr).await?;
+        let (lease_realm, lease_nonce) = fetch_turn_nonce(&lease_sock).await?;
+        let lease_alloc = send_authenticated_turn_request(
+            &lease_sock,
+            METHOD_ALLOCATE,
+            &lease_creds.username,
+            &lease_creds.credential,
+            &lease_realm,
+            &lease_nonce,
+            Some(Duration::from_secs(600)),
+            true,
+        )
+        .await?;
+        assert_eq!(lease_alloc.typ.class, CLASS_SUCCESS_RESPONSE);
+        let mut lease_lt = Lifetime::default();
+        lease_lt.get_from(&lease_alloc)?;
+        assert_eq!(
+            lease_lt.0,
+            Duration::from_secs(30),
+            "lease Allocate lifetime must clamp to ticket expiry (30s)"
+        );
+
+        clock.set(lease_now + 31_000);
+        let lease_refresh_past = send_authenticated_turn_request(
+            &lease_sock,
+            METHOD_REFRESH,
+            &lease_creds.username,
+            &lease_creds.credential,
+            &lease_realm,
+            &lease_nonce,
+            Some(Duration::from_secs(600)),
+            false,
+        )
+        .await?;
+        assert_eq!(lease_refresh_past.typ.class, CLASS_ERROR_RESPONSE);
 
         server.close().await?;
         Ok(())

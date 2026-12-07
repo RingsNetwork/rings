@@ -193,7 +193,7 @@ impl Processor {
 
     /// Send a post-quantum hybrid KEM-encrypted E2E stream with an explicit plaintext frame size,
     /// pinning one snapped `DelegateeKey` across every emitted frame so concurrent session renewal
-    /// never desynchronizes `frame.sender_public_key` from `origin_delegatee`.
+    /// never desynchronizes `frame.sender_delegatee` from `origin_delegatee`.
     ///
     /// Returns the stream id shared by all emitted E2E stream frames.
     pub async fn send_e2e_message_with_frame_len(
@@ -205,12 +205,12 @@ impl Processor {
     ) -> Result<uuid::Uuid> {
         e2e::ensure_valid_public_key(recipient_public_key.secp256k1())?;
         let delegatee = self.delegatee_key();
-        let sender_public_key = delegatee.delegatee_public_key();
+        let sender_delegatee = delegatee.delegatee_did();
         let stream_id = self.rng().next_uuid();
         let frames = e2e::encrypt_stream_frames_with_rng(
             msg,
             stream_id,
-            sender_public_key,
+            sender_delegatee,
             recipient_public_key,
             max_plaintext_frame_len,
             self.rng().clone(),

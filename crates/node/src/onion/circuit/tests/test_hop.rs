@@ -280,3 +280,228 @@ fn test_hop_peels_cells_sealed_to_retained_pre_renewal_key() {
         OnionHopOutcome::Stepped(OnionStep::Relayed { next, .. }) if next == r02
     ));
 }
+
+/// Multi-key rotation grace charging (#14): each hybrid KEM decapsulation attempt is charged
+/// `u(b)` before it runs; random cover fails at the SEC1 curve-point check and pays once, while
+/// a bad-MAC cell with a valid curve point or a cell matching the second key pays twice; if
+/// remaining budget cannot cover the second attempt, the second key is not tried.
+#[test]
+fn test_hop_charges_per_decapsulation_attempt_during_rotation_grace() {
+    let mut fixture = Fixture::new();
+    let built_retired = fixture.build(8, b"retired-key-cell");
+    let retired_bytes = built_retired.cell.into_bytes();
+
+    // Rotate guard's KEM key, retaining the old one during grace.
+    let guard_secret = crate::onion::tests::fixture::fixture_secret(1);
+    let renewed_key = rings_core::delegation::DelegateeKey::new_with_seckey_at(
+        &guard_secret,
+        600_000,
+        NOW_MS + 1,
+    )
+    .expect("renewed guard delegation");
+    let renewed_kem_key = crate::onion::tests::fixture::fixture_kem_for_delegatee(&renewed_key);
+    let _old_del = std::mem::replace(&mut fixture.hops[0].key, renewed_key);
+    let retired_kem_key = std::mem::replace(&mut fixture.hops[0].kem_key, renewed_kem_key.clone());
+    let built_current = fixture.build(9, b"current-key-cell");
+    let current_bytes = built_current.cell.into_bytes();
+
+    let keys = [renewed_kem_key, retired_kem_key];
+    let guard = &mut fixture.hops[0];
+    let client = Did::from(CLIENT);
+
+    // 1. Valid cell for `keys[0]` (current): succeeds on attempt 1 -> charges 1 unit.
+    assert!(matches!(
+        hop(
+            &mut guard.admission,
+            &keys,
+            true,
+            |_| false,
+            client,
+            NOW_MS,
+            OnionCell::parse(&current_bytes).expect("width"),
+        ),
+        OnionHopOutcome::Stepped(OnionStep::Relayed { .. })
+    ));
+    assert_eq!(guard.admission.sender_units(client), 1);
+
+    // 2. Valid cell for `keys[1]` (retired): attempt 1 fails MAC, attempt 2 succeeds -> charges 2 units.
+    assert!(matches!(
+        hop(
+            &mut guard.admission,
+            &keys,
+            true,
+            |_| false,
+            client,
+            NOW_MS,
+            OnionCell::parse(&retired_bytes).expect("width"),
+        ),
+        OnionHopOutcome::Stepped(OnionStep::Relayed { .. })
+    ));
+    assert_eq!(guard.admission.sender_units(client), 3);
+
+    // 3. Bad-MAC cell with valid SEC1 point: tries both keys -> charges 2 units.
+    let mut bad_mac = current_bytes.clone();
+    let mac_idx = crate::onion::sphinx::header::ONION_HEADER_BYTES - 1;
+    bad_mac[mac_idx] ^= 0xff;
+    assert!(matches!(
+        hop(
+            &mut guard.admission,
+            &keys,
+            true,
+            |_| false,
+            client,
+            NOW_MS,
+            OnionCell::parse(&bad_mac).expect("width"),
+        ),
+        OnionHopOutcome::Dropped(OnionHopDrop::Peel(
+            crate::onion::sphinx::header::OnionPeelError::Invalid
+        ))
+    ));
+    assert_eq!(guard.admission.sender_units(client), 5);
+
+    // 4. Random cover with invalid SEC1 point (all-zero prefix): rejected before decap -> charges 1 unit.
+    let cover = OnionCell::parse(&vec![0_u8; OnionLoopClass::DEFAULT.cell_bytes()]).expect("width");
+    assert!(matches!(
+        hop(
+            &mut guard.admission,
+            &keys,
+            true,
+            |_| false,
+            client,
+            NOW_MS,
+            cover,
+        ),
+        OnionHopOutcome::Dropped(OnionHopDrop::Peel(
+            crate::onion::sphinx::header::OnionPeelError::Invalid
+        ))
+    ));
+    assert_eq!(guard.admission.sender_units(client), 6);
+
+    // 5. When remaining sender budget is exactly 1 unit, a cell for `keys[1]` pays 1 for attempt 1
+    //    and is dropped without attempting `keys[1]`.
+    let cap = crate::onion::circuit::ONION_ADMISSION_SENDER_UNITS;
+    let remaining_to_leave_one = cap - guard.admission.sender_units(client) - 1;
+    let link = guard.admission.live_link(client).expect("live link");
+    for _ in 0..remaining_to_leave_one {
+        let _ = guard
+            .admission
+            .charge_peel_attempt(NOW_MS, link, OnionLoopClass::DEFAULT);
+    }
+    assert_eq!(guard.admission.sender_units(client), cap - 1);
+    assert!(matches!(
+        hop(
+            &mut guard.admission,
+            &keys,
+            true,
+            |_| false,
+            client,
+            NOW_MS,
+            OnionCell::parse(&retired_bytes).expect("width"),
+        ),
+        OnionHopOutcome::Dropped(OnionHopDrop::Peel(
+            crate::onion::sphinx::header::OnionPeelError::Invalid
+        ))
+    ));
+    assert_eq!(
+        guard.admission.sender_units(client),
+        cap,
+        "only the first attempt was charged; second attempt was refused before decapsulation"
+    );
+}
+
+/// End-to-end loop traversal across guard KEM rotation: a loop built before rotation traverses
+/// the full forward segment, exit consumption, and return segment through `hop()` during grace
+/// with `[renewed, retained]` (and `[retained, renewed]`), and fails once the retired key is evicted.
+#[test]
+fn test_end_to_end_loop_succeeds_across_guard_rotation_and_fails_after_eviction() {
+    let mut fixture = Fixture::new();
+    let built_pre = fixture.build(10, b"pre-rotation payload");
+    let pre_bytes = built_pre.cell.into_bytes();
+
+    // Rotate guard's KEM key; keep the retired key for grace.
+    let guard_secret = crate::onion::tests::fixture::fixture_secret(1);
+    let renewed_key = rings_core::delegation::DelegateeKey::new_with_seckey_at(
+        &guard_secret,
+        600_000,
+        NOW_MS + 1,
+    )
+    .expect("renewed guard delegation");
+    let renewed_kem_key = crate::onion::tests::fixture::fixture_kem_for_delegatee(&renewed_key);
+    let _old_del = std::mem::replace(&mut fixture.hops[0].key, renewed_key);
+    let retired_kem_key = std::mem::replace(&mut fixture.hops[0].kem_key, renewed_kem_key.clone());
+
+    let grace_keys = [renewed_kem_key.clone(), retired_kem_key.clone()];
+    let r02 = fixture.hops[1].did();
+
+    // Forward hop 0 (guard) peels pre-rotation cell during grace.
+    let OnionHopOutcome::Stepped(OnionStep::Relayed { next, cell }) = hop(
+        &mut fixture.hops[0].admission,
+        &grace_keys,
+        true,
+        |_| false,
+        Did::from(CLIENT),
+        NOW_MS,
+        OnionCell::parse(&pre_bytes).expect("width"),
+    ) else {
+        panic!("guard relays pre-rotation cell during grace");
+    };
+    assert_eq!(next, r02);
+
+    // Forward hop 1 -> exit hop 2 -> produce reply.
+    let OnionHopOutcome::Stepped(OnionStep::Relayed { cell, .. }) =
+        fixture.hops[1].step(fixture.hops[0].did(), cell)
+    else {
+        panic!("r02 relays");
+    };
+    let OnionHopOutcome::Stepped(OnionStep::Consumed { value, surb, .. }) =
+        fixture.hops[2].step(r02, cell)
+    else {
+        panic!("exit consumes");
+    };
+    assert_eq!(value.as_slice(), b"pre-rotation payload");
+
+    let (_, reply) = surb.produce(b"pre-rotation reply").expect("produce reply");
+    let OnionHopOutcome::Stepped(OnionStep::Relayed { cell, .. }) =
+        fixture.hops[3].step(fixture.hops[2].did(), reply)
+    else {
+        panic!("r11 relays reply");
+    };
+    // Return hop through guard using `[retained, renewed]` reversed order also succeeds!
+    let reversed_grace_keys = [retired_kem_key, renewed_kem_key.clone()];
+    let r11 = fixture.hops[3].did();
+    let OnionHopOutcome::Stepped(OnionStep::Relayed { next, cell }) = hop(
+        &mut fixture.hops[0].admission,
+        &reversed_grace_keys,
+        true,
+        |_| false,
+        r11,
+        NOW_MS,
+        cell,
+    ) else {
+        panic!("guard relays pre-rotation return cell during grace");
+    };
+    assert_eq!(next, Did::from(CLIENT));
+    assert_eq!(cell.loop_tag(), built_pre.reply.tag);
+    assert_eq!(
+        cell.open(&built_pre.reply.key).expect("opens").as_slice(),
+        b"pre-rotation reply"
+    );
+
+    // After eviction (`[renewed_kem_key]` only), a fresh pre-rotation cell is dropped at peel.
+    let mut fixture2 = Fixture::new();
+    let built_evicted = fixture2.build(11, b"after-eviction");
+    assert!(matches!(
+        hop(
+            &mut fixture2.hops[0].admission,
+            std::slice::from_ref(&renewed_kem_key),
+            true,
+            |_| false,
+            Did::from(CLIENT),
+            NOW_MS,
+            built_evicted.cell,
+        ),
+        OnionHopOutcome::Dropped(OnionHopDrop::Peel(
+            crate::onion::sphinx::header::OnionPeelError::Invalid
+        ))
+    ));
+}

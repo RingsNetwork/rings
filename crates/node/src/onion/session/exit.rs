@@ -79,6 +79,7 @@
 //!   failure).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rings_core::dht::Did;
@@ -86,6 +87,7 @@ use rings_core::dht::Did;
 use super::frame::OnionFrame;
 use super::frame::OnionSequence;
 use super::order::OnionReorder;
+use super::pool::OnionSurbBudget;
 use super::pool::OnionSurbPool;
 use super::OnionTargetDigest;
 use crate::onion::circuit::ONION_ADMISSION_WINDOW_MS;
@@ -196,12 +198,27 @@ pub(crate) struct OnionExitSession {
 
 impl OnionExitSession {
     /// A session for the digest `d` of `ā`, created by its first forward loop at `now`.
+    #[cfg(test)]
     pub(crate) fn new(digest: OnionTargetDigest, now_ms: u128) -> Self {
+        Self::with_pool(digest, now_ms, OnionSurbPool::default())
+    }
+
+    /// A session for the digest `d` of `ā`, accounted against the exit's shared SURB `budget`.
+    pub(crate) fn new_with_budget(
+        digest: OnionTargetDigest,
+        now_ms: u128,
+        budget: Arc<OnionSurbBudget>,
+    ) -> Self {
+        Self::with_pool(digest, now_ms, OnionSurbPool::with_budget(budget))
+    }
+
+    /// Construct a session with the given reply-block `pool`.
+    fn with_pool(digest: OnionTargetDigest, now_ms: u128, pool: OnionSurbPool) -> Self {
         Self {
             digest,
             phase: OnionExitPhase::Unbound,
             forward: OnionReorder::default(),
-            pool: OnionSurbPool::default(),
+            pool,
             reply: Some(OnionSequence::FIRST),
             held: VecDeque::new(),
             eof_held: false,

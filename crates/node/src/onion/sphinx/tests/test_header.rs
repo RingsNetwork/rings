@@ -390,3 +390,56 @@ fn test_route_rejects_bad_lengths() {
         Some(OnionHeaderRouteError::HopCount(MAX_ONION_LOOP_HOPS + 1))
     );
 }
+
+/// Key-rotation grace: `peel_in_place` with `[current, retired]` and `[retired, current]` peels
+/// headers sealed to either key, and fails once the retired key is evicted (`[current]` only).
+#[test]
+fn test_peel_in_place_multi_key_both_orders_and_eviction() {
+    use crate::onion::sphinx::header::peel_in_place;
+    use crate::onion::sphinx::header::peel_in_place_with;
+
+    let class = OnionLoopClass::DEFAULT;
+    let current = hop_key(31);
+    let retired = hop_key(32);
+
+    let (retired_header, _) = fixture_header(41, std::slice::from_ref(&retired));
+    let (current_header, _) = fixture_header(42, std::slice::from_ref(&current));
+    let expected_retired = fixture_layer(41, 0, 1);
+    let expected_current = fixture_layer(42, 0, 1);
+
+    for key_order in [[&current, &retired], [&retired, &current]] {
+        let mut buf_retired: [u8; ONION_HEADER_BYTES] =
+            retired_header.to_bytes().try_into().expect("header width");
+        let layer_retired =
+            peel_in_place(&mut buf_retired, class, &key_order).expect("retired key peels in grace");
+        assert_eq!(layer_retired, expected_retired);
+
+        let mut buf_current: [u8; ONION_HEADER_BYTES] =
+            current_header.to_bytes().try_into().expect("header width");
+        let layer_current =
+            peel_in_place(&mut buf_current, class, &key_order).expect("current key peels in grace");
+        assert_eq!(layer_current, expected_current);
+    }
+
+    // After eviction (`[current]` only), the header sealed for `retired` is rejected.
+    let mut buf_evicted: [u8; ONION_HEADER_BYTES] =
+        retired_header.to_bytes().try_into().expect("header width");
+    assert_eq!(
+        peel_in_place(&mut buf_evicted, class, std::slice::from_ref(&current)).err(),
+        Some(OnionPeelError::Invalid)
+    );
+
+    // If retry authorization is denied, the second key is never attempted even when it would match.
+    let mut buf_denied: [u8; ONION_HEADER_BYTES] =
+        retired_header.to_bytes().try_into().expect("header width");
+    let mut retries = 0_usize;
+    assert_eq!(
+        peel_in_place_with(&mut buf_denied, class, &[&current, &retired], || {
+            retries += 1;
+            false
+        })
+        .err(),
+        Some(OnionPeelError::Invalid)
+    );
+    assert_eq!(retries, 1, "retry callback consulted before second key");
+}

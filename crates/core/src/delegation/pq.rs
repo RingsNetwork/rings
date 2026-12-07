@@ -27,6 +27,7 @@ use crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey;
 use crate::ecc::signers::hybrid::Secp256k1MlDsa44SecretKey;
 use crate::ecc::signers::ml_dsa::MlDsa44SecretKey;
 use crate::ecc::signers::ml_dsa::ML_DSA_44_SEED_BYTES;
+use crate::ecc::PublicKeyAddress;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
@@ -52,6 +53,10 @@ pub const HYBRID_DELEGATEE_SEED_BYTES: usize =
 /// `rings-delegation-v2`.
 const SESSION_KEYS_DIGEST_DOMAIN: &[u8] = b"rings-session-keys-v2\0";
 
+/// Domain-separation prefix for deriving the `20`-byte `delegatee_did` from
+/// [`compute_session_keys_digest`].
+const DELEGATEE_DID_DOMAIN: &[u8] = b"rings-delegatee-did-v2\0";
+
 /// `HKDF-SHA256` salt separating `DelegateeKey` classical subkey derivation.
 const DELEGATEE_K256_KDF_SALT: &[u8] = b"rings-core:hybrid-delegatee:k256-kdf:v1";
 
@@ -61,14 +66,23 @@ pub(super) const DELEGATEE_K256_SIGNING_INFO: &[u8] = b"secp256k1-session-signin
 /// `HKDF-SHA256` info label deriving the session ECDH KEM `secp256k1` scalar.
 pub(super) const DELEGATEE_K256_KEM_INFO: &[u8] = b"secp256k1-session-kem\0";
 
-/// Compute the canonical 20-byte `delegatee_did` (`Did::from(signing_pubkey.secp256k1().address())`)
-/// while [`compute_session_keys_digest`] binds the full hybrid signing and KEM keys inside
-/// `rings-delegation-v2`.
+/// Compute the canonical 20-byte `delegatee_did` committing to the full hybrid session identity
+/// `(signing_pubkey, kem_digest)` via domain-separated `Keccak-256` over
+/// [`compute_session_keys_digest`].
 pub fn compute_delegatee_did(
     signing_pubkey: &Secp256k1MlDsa44PublicKey,
-    _kem_digest: &[u8; 32],
+    kem_digest: &[u8; 32],
 ) -> Did {
-    Did::from(signing_pubkey.secp256k1().address())
+    let session_digest = compute_session_keys_digest(signing_pubkey, kem_digest);
+    let mut transcript = Vec::with_capacity(DELEGATEE_DID_DOMAIN.len() + session_digest.len());
+    transcript.extend_from_slice(DELEGATEE_DID_DOMAIN);
+    transcript.extend_from_slice(&session_digest);
+    let hash = keccak256(&transcript);
+    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18, b19, ..] =
+        hash;
+    Did::from(PublicKeyAddress::from([
+        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18, b19,
+    ]))
 }
 
 /// Compute the canonical 20-byte `delegatee_did` from explicit hybrid signing and KEM public keys.

@@ -14,12 +14,13 @@
 //! (`Secp256k1`, `Eip191`, `Bip137`, `Ed25519`, `Secp256r1`, `Bls12381`, `MlDsa44`, and
 //! `SlhDsaSha2_128s`).
 //!
-//! [`E2eProtocol::decode`] binds every handshake public key (`pk.secp256k1()`) and stream
-//! `sender_public_key` directly to `wire.origin_delegatee`
-//! (`Did::from(pk.address()) == wire.origin_delegatee`) and bounds each frame's ciphertext to
-//! [`MAX_E2E_FRAME_CIPHERTEXT_BYTES`]. Only frame `0` ([`E2eFramePosition::Initial`]) carries the
-//! `1,121`-byte `Secp256k1MlKem768Ciphertext` capsule; continuation frames (`sequence >= 1`) derive
-//! per-frame AEAD keys from frame `0`'s stream root secret with zero KEM overhead.
+//! [`E2eProtocol::decode`] verifies every handshake public key against the 32-byte KEM commitment
+//! digest (`wire.origin_kem_digest`) signed inside the sender's `Delegation`, binds each stream
+//! frame's `sender_delegatee` directly to `wire.origin_delegatee`, and bounds each frame's
+//! ciphertext to [`MAX_E2E_FRAME_CIPHERTEXT_BYTES`]. Only frame `0`
+//! ([`E2eFramePosition::Initial`]) carries the `1,121`-byte `Secp256k1MlKem768Ciphertext`
+//! capsule; continuation frames (`sequence >= 1`) derive per-frame AEAD keys from frame `0`'s
+//! stream root secret with zero KEM overhead.
 
 mod inbox_streams;
 mod stream;
@@ -252,8 +253,8 @@ impl E2eFramePosition {
 pub struct E2eStreamFrame {
     /// Stream identifier shared by all frames in this body stream.
     pub stream_id: E2eStreamId,
-    /// Session public key owned by the sender's `origin_delegatee` DID.
-    pub sender_public_key: PublicKey<33>,
+    /// Sender's authenticated hybrid session delegatee DID (`origin_delegatee`).
+    pub sender_delegatee: Did,
     /// Recipient session `secp256k1` identifier this stream was encapsulated to (bound in KEM
     /// domain and AEAD AAD).
     pub recipient_public_key: PublicKey<33>,
@@ -361,12 +362,17 @@ impl E2eStreamFrame {
         Ok(())
     }
 
-    /// Verify that `sender_public_key` hashes to `sender_delegatee`, all carried curve points are
-    /// valid non-identity secp256k1 points, and `ciphertext` satisfies frame bounds.
+    /// Verify that `sender_delegatee` matches the authenticated `sender_delegatee` DID, all
+    /// carried curve points are valid non-identity secp256k1 points, and `ciphertext` satisfies
+    /// frame bounds.
     pub fn verify_sender(&self, sender_delegatee: Did) -> Result<()> {
         self.verify_ciphertext_bounds()?;
-        ensure_valid_public_key(self.sender_public_key)?;
-        ensure_public_key_matches_did(self.sender_public_key, sender_delegatee)?;
+        if sender_delegatee == Did::default() || self.sender_delegatee != sender_delegatee {
+            return Err(E2eError::PublicKeyDidMismatch {
+                expected: sender_delegatee,
+                actual: self.sender_delegatee,
+            });
+        }
         ensure_valid_public_key(self.recipient_public_key)?;
         if let Some(kem_capsule) = self.position.kem_capsule() {
             ensure_valid_public_key(kem_capsule.secp256k1_ephemeral())?;
@@ -463,8 +469,8 @@ pub struct E2eEvent {
     pub kind: String,
     /// Verified sender account DID.
     pub from: String,
-    /// Base58Check-encoded `Secp256k1MlKem768PublicKey` on handshake events, or compressed
-    /// `secp256k1` sender public key on `"streamFrame"` events.
+    /// Base58Check-encoded `Secp256k1MlKem768PublicKey` on handshake events, or sender hybrid
+    /// session delegatee DID on `"streamFrame"` events.
     pub public_key: Option<String>,
     /// Recipient Base58Check-encoded `Secp256k1MlKem768PublicKey` for `"streamFrame"` events.
     pub recipient_public_key: Option<String>,
@@ -669,14 +675,15 @@ impl Interpret for E2eInterpret {
                 scope.try_send_with_delegatee_best_effort(to, payload, &delegatee)?;
             }
             E2eEffect::RecordEvent { from, packet } => {
+                let now_ms = scope.now_ms();
                 let keys = if matches!(packet, E2ePacket::StreamFrame(_)) {
-                    scope.decryption_keys_at(scope.now_ms())
+                    scope.decryption_keys_at(now_ms)
                 } else {
                     Vec::new()
                 };
                 let events = {
                     let mut streams = self.streams.lock().map_err(|_| Error::Lock)?;
-                    streams.process_packet(from, &packet, &keys)?
+                    streams.process_packet(from, &packet, &keys, now_ms)?
                 };
                 for event in events {
                     self.inbox.push(event)?;
@@ -685,12 +692,6 @@ impl Interpret for E2eInterpret {
         }
         Ok(Vec::new())
     }
-}
-
-/// Encodes a 33-byte compressed public key as its canonical JSON string representation.
-pub(super) fn public_key_json_string(public_key: PublicKey<33>) -> crate::error::Result<String> {
-    let value = serde_json::to_value(public_key)?;
-    value.as_str().map(str::to_owned).ok_or(Error::InvalidData)
 }
 
 #[cfg(test)]

@@ -332,12 +332,14 @@ fn test_processor_renew_delegatee_key_preserves_three_component_lockstep_invaria
     let other_delegator = SecretKey::random();
     let t0: u128 = 1_800_000_000_000;
     let clock = Arc::new(ManualClock::new(t0));
-    let authority = Arc::new(TurnTicketAuthority::with_clock(clock.clone()));
+    let ttl_ms = u64::try_from(4 * SIGNING_HORIZON_LEAD_MS).unwrap_or(u64::MAX);
+    let authority = Arc::new(
+        TurnTicketAuthority::with_clock(clock.clone()).with_max_lease_ttl_ms(Some(ttl_ms)),
+    );
     let turn_url =
         format_turn_server_url("turn://turn.rings.rs:3478", authority.server_kem_pubkey()).unwrap();
     let raw_ice = format!("stun://stun.l.google.com:19302;{turn_url}");
 
-    let ttl_ms = u64::try_from(4 * SIGNING_HORIZON_LEAD_MS).unwrap_or(u64::MAX);
     let k0 = DelegateeKey::new_with_seckey_at(&delegator, ttl_ms, t0).unwrap();
     let fail_rotation = Arc::new(AtomicBool::new(false));
     let prepare_calls = Arc::new(AtomicUsize::new(0));
@@ -594,14 +596,19 @@ fn test_processor_renew_delegatee_key_preserves_three_component_lockstep_invaria
         let entered_b_tx = Arc::clone(&entered_b);
         let release_b_rx = Arc::clone(&release_b);
         let handle_b = std::thread::spawn(move || {
+            use rand::RngCore;
             proc_b.renew_delegatee_key_with(
                 renew_ms_2,
                 |_| {
+                    // Swarm RNG mutex must not be held across `mint`.
+                    let _ = proc_b.rng().lock_rng().next_u64();
                     entered_b_tx.wait();
                     release_b_rx.wait();
                     Ok(k2_for_b)
                 },
                 |next| {
+                    // Swarm RNG mutex must not be held across `persist` (disk I/O).
+                    let _ = proc_b.rng().lock_rng().next_u64();
                     *disk_b.lock().unwrap() = next.clone();
                     Ok(())
                 },

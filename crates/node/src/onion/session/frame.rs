@@ -31,15 +31,17 @@
 //! - **Width** (L3). A frame whose encoding exceeds `C₀ − 1` bytes, the widest value `pad`
 //!   admits, is refused by `encode`, never truncated: [`OnionFrame::data_capacity`] is exactly
 //!   `C₀ − 7` for `data` without `T` (six bytes of frame, one of padding marker), and a `credit`
-//!   frame holds at most `k = ⌊(C₀ − 6) / |υ|⌋` blocks (the tag, `m` and the padding marker take
-//!   six bytes; `k = 5` at 32 KiB, Prop. SURB batching).
+//!   frame holds at most `k = min(⌊(C₀ − 6) / |υ|⌋, Q_max)` blocks (the tag, `m` and the padding
+//!   marker take six bytes; `k = 5` at 32 KiB, Prop. SURB batching, capped at `Q_max = 256` so
+//!   decoding never allocates thousands of blocks that the pool would immediately drop).
 //! - **Closure.** Every other tag byte, a reserved flag bit, a truncated field (`m` included), a
-//!   `credit` whose length after `m` is not a whole number of blocks, or is none, and trailing
-//!   bytes after `fin`'s target or after `abort` are rejected.
+//!   `credit` whose length after `m` is not a whole number of blocks, is none, or exceeds `Q_max`
+//!   blocks, and trailing bytes after `fin`'s target or after `abort` are rejected.
 
 use bytes::Bytes;
 use zeroize::Zeroizing;
 
+use super::pool::ONION_SURB_POOL_CAPACITY;
 use crate::onion::sphinx::cell::OnionCreditSurb;
 use crate::onion::sphinx::cell::ONION_SURB_BYTES;
 use crate::onion::sphinx::class::OnionLoopClass;
@@ -143,6 +145,14 @@ pub(crate) enum OnionFrameUnencodable {
     /// A `credit` frame of no block, which no decoder accepts.
     #[error("credit frame of no reply block")]
     EmptyCredit,
+    /// A `credit` frame carrying more than `ONION_SURB_POOL_CAPACITY` blocks.
+    #[error("credit frame of {count} reply blocks exceeds the {max}-block pool cap")]
+    TooManyCreditSurbs {
+        /// Number of blocks in the frame.
+        count: usize,
+        /// `ONION_SURB_POOL_CAPACITY`.
+        max: usize,
+    },
 }
 
 /// Why a carried value is not a frame; the loop is dropped.
@@ -198,10 +208,16 @@ impl OnionFrame {
         Self::data_capacity(class).checked_sub(TARGET_LENGTH_BYTES + target.len())
     }
 
-    /// `k = ⌊(C₀ − 6) / |υ|⌋`, the most reply blocks one `credit` frame holds in `class` (D8):
-    /// the carried value is at most `C₀ − 1` bytes, five of them the frame's tag and `m`.
+    /// `k = min(⌊(C₀ − 6) / |υ|⌋, Q_max)`, the most reply blocks one `credit` frame holds in
+    /// `class` (D8): the carried value is at most `C₀ − 1` bytes, five of them the frame's tag
+    /// and `m`, and no decoder accepts more than `Q_max` blocks.
     pub(crate) const fn credit_capacity(class: OnionLoopClass) -> usize {
-        (class.value_capacity() - CREDIT_OVERHEAD_BYTES) / ONION_SURB_BYTES
+        let by_width = (class.value_capacity() - CREDIT_OVERHEAD_BYTES) / ONION_SURB_BYTES;
+        if by_width < ONION_SURB_POOL_CAPACITY {
+            by_width
+        } else {
+            ONION_SURB_POOL_CAPACITY
+        }
     }
 
     /// `enc(frame)`, refusing a frame wider than the carry of `class`, or a `credit` frame of no
@@ -239,6 +255,12 @@ impl OnionFrame {
             }
             Self::Credit { surbs, .. } if surbs.is_empty() => {
                 return Err(OnionFrameUnencodable::EmptyCredit);
+            }
+            Self::Credit { surbs, .. } if surbs.len() > ONION_SURB_POOL_CAPACITY => {
+                return Err(OnionFrameUnencodable::TooManyCreditSurbs {
+                    count: surbs.len(),
+                    max: ONION_SURB_POOL_CAPACITY,
+                });
             }
             Self::Credit { mark, surbs } => {
                 bytes.push(CREDIT_TAG);
@@ -289,7 +311,7 @@ impl OnionFrame {
                 let (blocks, []) = rest.as_chunks::<ONION_SURB_BYTES>() else {
                     return Err(OnionFrameError::Malformed);
                 };
-                if blocks.is_empty() {
+                if blocks.is_empty() || blocks.len() > ONION_SURB_POOL_CAPACITY {
                     return Err(OnionFrameError::Malformed);
                 }
                 blocks

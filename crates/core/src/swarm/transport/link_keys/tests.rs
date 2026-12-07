@@ -79,10 +79,12 @@ impl RngCore for RetiringEntropy {
 
 impl CryptoRng for RetiringEntropy {}
 
-fn node_with_entropy(entropy: RetiringEntropy) -> Result<(Node, Did)> {
-    let [local_key, peer_key] = fixed_secret_keys::<2>()?;
-    let session = crate::delegation::DelegateeKey::new_with_seckey(&local_key)?;
-    let node = Node::build(
+fn node_with_key_and_entropy(
+    local_key: &crate::ecc::SecretKey,
+    entropy: RetiringEntropy,
+) -> Result<Node> {
+    let session = crate::delegation::DelegateeKey::new_with_seckey(local_key)?;
+    Ok(Node::build(
         SwarmBuilder::new(
             TEST_NETWORK_ID,
             crate::tests::test_transport(TEST_TRAVERSAL_SERVERS),
@@ -94,7 +96,12 @@ fn node_with_entropy(entropy: RetiringEntropy) -> Result<(Node, Did)> {
         .dht_succ_max(1)
         .dht_finger_table_size(0)
         .dht_virtual_nodes(0),
-    );
+    ))
+}
+
+fn node_with_entropy(entropy: RetiringEntropy) -> Result<(Node, Did)> {
+    let [local_key, peer_key] = fixed_secret_keys::<2>()?;
+    let node = node_with_key_and_entropy(&local_key, entropy)?;
     Ok((node, peer_key.address().into()))
 }
 
@@ -255,5 +262,108 @@ async fn late_decapsulation_commit_preserves_replacement_generation() -> Result<
     assert_key_counts(transport, 1, 0);
     assert!(transport.retire_pending_connection(current)?);
     assert_key_counts(transport, 0, 0);
+    Ok(())
+}
+
+/// Step-1 answer encapsulated to a different public key must fail the initiator handshake cleanly
+/// via explicit key confirmation, leaving no session keys and abandoning the pending attempt.
+#[tokio::test]
+async fn handshake_answer_encapsulated_to_wrong_public_key_fails_and_abandons() -> Result<()> {
+    let [init_key, resp_key] = fixed_secret_keys::<2>()?;
+    let initiator = node_with_key_and_entropy(&init_key, RetiringEntropy::new())?;
+    let responder = node_with_key_and_entropy(&resp_key, RetiringEntropy::new())?;
+    let peer = responder.did();
+    let init_transport = &initiator.swarm.transport;
+    let resp_transport = &responder.swarm.transport;
+
+    let (attempt, offer) = init_transport
+        .prepare_connection_offer_with_attempt(peer, initiator.swarm.transport_callback())
+        .await?;
+    init_transport.mark_offer_sent(attempt, &offer, uuid::Uuid::new_v4())?;
+
+    // Responder answers a valid transport offer, but we replace the KEM answer with one
+    // encapsulated to a different ephemeral public key.
+    let answer_outcome = resp_transport
+        .answer_remote_connection(
+            initiator.did(),
+            responder.swarm.transport_callback(),
+            &offer,
+        )
+        .await?;
+    let crate::swarm::transport::OfferReply::Answer(Some(created)) = answer_outcome else {
+        panic!("expected responder answer");
+    };
+    let mut wrong_rng = StdRng::seed_from_u64(1415);
+    let wrong_sk = Secp256k1MlKem768SecretKey::random_with_rng(&mut wrong_rng)?;
+    let wrong_pk = wrong_sk.public_key()?;
+    let (wrong_kem_answer, _) = LinkSessionKeys::responder_encapsulate(
+        TEST_NETWORK_ID,
+        initiator.did(),
+        peer,
+        &wrong_pk,
+        &mut wrong_rng,
+    )?;
+    let miskeyed_answer = ConnectNode::final_answer(
+        created.report.handshake().clone(),
+        created.report.dht_protocol_mode(),
+        created.report.relay_custody(),
+        wrong_kem_answer,
+    );
+
+    let err = init_transport
+        .accept_remote_connection(peer, &miskeyed_answer, Some(attempt), None)
+        .await
+        .expect_err("mismatched-key answer must fail handshake");
+    assert!(
+        matches!(err, Error::InvalidMessage(ref msg) if msg.contains("key confirmation")),
+        "expected key confirmation error, got {err:?}"
+    );
+    assert_key_counts(init_transport, 0, 0);
+    assert!(!init_transport.link_keys.is_keyed(attempt));
+    assert_eq!(init_transport.pending_connection_count()?, 0);
+    Ok(())
+}
+
+/// An unkeyed `OneStepOffer` sent to a 2-step (SDP/dummy) responder must be rejected and its
+/// pending attempt abandoned without leaking a slot.
+#[tokio::test]
+async fn one_step_offer_to_two_step_responder_is_abandoned() -> Result<()> {
+    let [init_key, resp_key] = fixed_secret_keys::<2>()?;
+    let initiator = node_with_key_and_entropy(&init_key, RetiringEntropy::new())?;
+    let responder = node_with_key_and_entropy(&resp_key, RetiringEntropy::new())?;
+    let resp_transport = &responder.swarm.transport;
+
+    // Produce a valid step-0 transport payload from the initiator, then wrap it as a OneStepOffer.
+    let (_attempt, valid_offer) = initiator
+        .swarm
+        .transport
+        .prepare_connection_offer_with_attempt(
+            responder.did(),
+            initiator.swarm.transport_callback(),
+        )
+        .await?;
+    let one_step = ConnectNode::one_step_offer(
+        valid_offer.handshake().clone(),
+        resp_transport.dht_protocol_mode(),
+        resp_transport.dht.relay_custody(),
+    );
+
+    let err = resp_transport
+        .answer_remote_connection(
+            initiator.did(),
+            responder.swarm.transport_callback(),
+            &one_step,
+        )
+        .await
+        .expect_err("OneStepOffer to 2-step responder must fail");
+    assert!(
+        matches!(
+            err,
+            Error::Transport(rings_transport::error::Error::RemoteHandshakeApplyError(_))
+        ),
+        "expected RemoteHandshakeApplyError, got {err:?}"
+    );
+    assert_eq!(resp_transport.pending_connection_count()?, 0);
+    assert_key_counts(resp_transport, 0, 0);
     Ok(())
 }

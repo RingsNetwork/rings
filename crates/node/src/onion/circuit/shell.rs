@@ -57,9 +57,12 @@ use rings_runtime::MaybeSendSync;
 
 use super::admission::OnionAdmissionLink;
 use super::admission::OnionAdmissionState;
+use super::admission::OnionChargeRejection;
 use super::admission::OnionReplayFilterKey;
 use super::codec::OnionLinkFact;
-use super::hop::hop;
+use super::hop::hop_admit;
+use super::hop::hop_charge;
+use super::hop::hop_peel;
 use super::hop::OnionHopOutcome;
 use super::invoke::OnionInvokeRegistry;
 use super::OnionCircuitInput;
@@ -328,17 +331,46 @@ impl OnionCircuitShell {
         let now_ms = self.clock.now_ms();
         self.renew_if_rolled_back(now_ms)?;
         let keys = scope.lifecycle().onion_kem_keys_at(now_ms);
-        let outcome = {
+        let charged_result = {
             let mut admission = lock(&self.admission)?;
-            hop(
-                &mut admission,
-                &keys,
-                self.relays,
-                |tag| self.tags.expects(from, tag),
-                from,
-                now_ms,
-                cell,
-            )
+            hop_charge(&mut admission, from, now_ms, cell)
+        };
+        let outcome = match charged_result {
+            Err(rejection) => OnionHopOutcome::Refused(rejection),
+            Ok((link, charged)) => {
+                let tag = charged.value().loop_tag();
+                if self.tags.expects(from, &tag) {
+                    OnionHopOutcome::Returned {
+                        tag,
+                        cell: charged.settle(),
+                    }
+                } else {
+                    // Hybrid KEM decapsulation and AEZ carry decipherment run outside
+                    // `self.admission` so link facts and witnesses never block behind
+                    // cryptographic work; additional key attempts during rotation grace briefly
+                    // re-lock to charge `u(b)` before decapsulating.
+                    match hop_peel(charged, &keys, |class| {
+                        let mut admission =
+                            lock(&self.admission).map_err(|_| OnionChargeRejection::LinkNotLive)?;
+                        admission.charge_peel_attempt(now_ms, link, class)
+                    }) {
+                        Ok(peeled) => {
+                            let admitted = {
+                                let mut admission = lock(&self.admission)?;
+                                hop_admit(&mut admission, peeled, self.relays, now_ms)
+                            };
+                            match admitted {
+                                Ok(admitted) => admitted.step().map_or_else(
+                                    |error| OnionHopOutcome::Dropped(error.into()),
+                                    OnionHopOutcome::Stepped,
+                                ),
+                                Err(drop) => OnionHopOutcome::Dropped(drop),
+                            }
+                        }
+                        Err(drop) => OnionHopOutcome::Dropped(drop),
+                    }
+                }
+            }
         };
         if matches!(
             outcome,

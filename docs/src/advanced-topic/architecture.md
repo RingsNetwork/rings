@@ -34,8 +34,8 @@ chain-replicated relay inboxes, and destination-scoped transaction replay protec
 
 The network layer serves as the authenticated communication layer: it routes by DID using signed
 envelopes verified hop-by-hop and end-to-end, and the built-in `"e2e"` extension encrypts
-application streams end-to-end with session-keyed ECIES (secp256k1 ECDH + HKDF-SHA256 +
-ChaCha20-Poly1305) to the recipient's delegatee session public key.
+application streams end-to-end with hybrid Secp256k1+ML-KEM-768 per stream, HKDF-SHA256 key
+derivation, and ChaCha20-Poly1305 per frame to the recipient's delegatee session public key.
 
 Circuit-level metadata privacy is provided by the dedicated privacy layer (`crates/node/src/onion`
 and `crates/aez`)—guard-closed Sphinx/AEZ v5 loops over direct edges, dormant-by-default outbound

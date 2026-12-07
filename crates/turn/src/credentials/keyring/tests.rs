@@ -1,9 +1,39 @@
 //! Deterministic witnesses for ticket horizons, bounded rotation, and shared key lifetimes.
 
 use rand::rngs::mock::StepRng;
+use rand::CryptoRng;
+use rand::RngCore;
 use rings_core::dht::Did;
 
 use super::*;
+
+struct TestCryptoRng(StepRng);
+
+impl TestCryptoRng {
+    fn new(initial: u64, increment: u64) -> Self {
+        Self(StepRng::new(initial, increment))
+    }
+}
+
+impl RngCore for TestCryptoRng {
+    fn next_u32(&mut self) -> u32 {
+        self.0.next_u32()
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0.next_u64()
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        self.0.fill_bytes(dest);
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand::Error> {
+        self.0.try_fill_bytes(dest)
+    }
+}
+
+impl CryptoRng for TestCryptoRng {}
 
 fn claims(expires_at_ms: u64) -> TurnTicketClaims {
     TurnTicketClaims {
@@ -16,7 +46,7 @@ fn claims(expires_at_ms: u64) -> TurnTicketClaims {
 
 #[test]
 fn generated_keys_retain_the_latest_ticket_expiry_through_repeated_rotations() {
-    let mut rng = StepRng::new(11, 1);
+    let mut rng = TestCryptoRng::new(11, 1);
     let mut ring = TurnTicketKeyring::random_with_rng(&mut rng);
     let long_ticket = ring.seal_with_rng(&claims(86_400_000), &mut rng).unwrap();
     // A later seal with a shorter TTL must never shorten the existing horizon.
@@ -31,7 +61,7 @@ fn generated_keys_retain_the_latest_ticket_expiry_through_repeated_rotations() {
 
 #[test]
 fn unbounded_leases_survive_rotation_without_an_artificial_ttl() {
-    let mut rng = StepRng::new(22, 1);
+    let mut rng = TestCryptoRng::new(22, 1);
     let mut ring = TurnTicketKeyring::random_with_rng(&mut rng);
     let ticket = ring.seal_with_rng(&claims(u64::MAX), &mut rng).unwrap();
     for now_ms in [1, 86_400_000, u128::from(u64::MAX)] {
@@ -42,7 +72,7 @@ fn unbounded_leases_survive_rotation_without_an_artificial_ttl() {
 
 #[test]
 fn operator_keys_preserve_unobserved_tickets_from_independent_issuers() {
-    let mut rng = StepRng::new(33, 1);
+    let mut rng = TestCryptoRng::new(33, 1);
     let mut server = TurnTicketKeyring::from_active_key(7, [0x42; 32]);
     let bootstrap_issuer = TurnTicketKeyring::from_active_key(7, [0x42; 32]);
     server.rotate_at(8, [0x55; 32], 1).unwrap();
@@ -63,7 +93,7 @@ fn operator_keys_preserve_unobserved_tickets_from_independent_issuers() {
 
 #[test]
 fn full_key_space_defers_rotation_and_reuses_ids_only_after_expiry() {
-    let mut rng = StepRng::new(44, 1);
+    let mut rng = TestCryptoRng::new(44, 1);
     let mut ring = TurnTicketKeyring::random_with_rng(&mut rng);
     let mut tickets = Vec::new();
     for id in 0..=u8::MAX {
@@ -95,7 +125,7 @@ fn full_key_space_defers_rotation_and_reuses_ids_only_after_expiry() {
 
 #[test]
 fn rotation_skips_a_pinned_id_at_wraparound() {
-    let mut rng = StepRng::new(55, 1);
+    let mut rng = TestCryptoRng::new(55, 1);
     let mut ring = TurnTicketKeyring::from_active_key(0, [0x42; 32]);
     for _ in 0..u8::MAX {
         ring.rotate_generated_at(1, &mut rng).unwrap();
@@ -108,7 +138,7 @@ fn rotation_skips_a_pinned_id_at_wraparound() {
 
 #[test]
 fn expired_key_is_retained_until_the_last_authentication_lease_drops() {
-    let mut rng = StepRng::new(66, 1);
+    let mut rng = TestCryptoRng::new(66, 1);
     let mut ring = TurnTicketKeyring::random_with_rng(&mut rng);
     let ticket = ring.seal_with_rng(&claims(1), &mut rng).unwrap();
     let (_, lease) = ring.open_with_lease(&ticket).unwrap();
@@ -125,7 +155,7 @@ fn expired_key_is_retained_until_the_last_authentication_lease_drops() {
 
 #[test]
 fn cloned_issuer_can_extend_expiry_before_releasing_the_retired_key() {
-    let mut rng = StepRng::new(77, 1);
+    let mut rng = TestCryptoRng::new(77, 1);
     let mut ring = TurnTicketKeyring::random_with_rng(&mut rng);
     let issuer = ring.clone();
     let ticket = ring.seal_with_rng(&claims(1), &mut rng).unwrap();
@@ -144,14 +174,14 @@ fn cloned_issuer_can_extend_expiry_before_releasing_the_retired_key() {
 
 #[test]
 fn cloned_keyrings_share_the_nonce_counter() {
-    let mut rng = StepRng::new(88, 1);
+    let mut rng = TestCryptoRng::new(88, 1);
     let ring = TurnTicketKeyring::random_with_rng(&mut rng);
     let clone = ring.clone();
     let first = ring
-        .seal_with_rng(&claims(100), &mut StepRng::new(0, 0))
+        .seal_with_rng(&claims(100), &mut TestCryptoRng::new(0, 0))
         .unwrap();
     let second = clone
-        .seal_with_rng(&claims(100), &mut StepRng::new(0, 0))
+        .seal_with_rng(&claims(100), &mut TestCryptoRng::new(0, 0))
         .unwrap();
     assert_ne!(first, second);
     assert_eq!(ring.open(&second).unwrap(), claims(100));

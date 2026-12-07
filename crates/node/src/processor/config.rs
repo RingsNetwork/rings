@@ -404,7 +404,7 @@ impl TryFrom<NodeConfig> for NodeConfigSerialized {
             udp_port_min,
             udp_port_max,
             network,
-            delegatee_key: ins.delegatee_key.dump()?,
+            delegatee_key: ins.delegatee_key.dump()?.to_string(),
             stabilize_interval: ins.stabilize_interval.as_secs(),
             online_node_heartbeat_interval_secs: ins.online_node_heartbeat_interval.as_secs(),
             online_node_ttl_secs: ins.online_node_ttl.as_secs(),

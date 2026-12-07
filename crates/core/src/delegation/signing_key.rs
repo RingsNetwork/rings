@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+use rand::CryptoRng;
 use rand::RngCore;
 use rings_derive::wasm_export;
 use serde::Deserialize;
@@ -30,14 +31,10 @@ use crate::ecc::kem::Secp256k1MlKem768SecretKey;
 use crate::ecc::kem::HYBRID_KEM_SHARED_SECRET_BYTES;
 use crate::ecc::keys::AccountVerifier;
 use crate::ecc::keys::SigningSecretKey;
-use crate::ecc::prime_order::NonIdentityPoint;
-use crate::ecc::prime_order::NonZeroScalar;
-use crate::ecc::prime_order::SHARED_SECRET_BYTES;
 use crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey;
 use crate::ecc::signers::hybrid::Secp256k1MlDsa44SecretKey;
 use crate::ecc::signers::hybrid::HYBRID_SIGNATURE_BYTES;
 use crate::ecc::PublicKey;
-use crate::ecc::Secp256k1;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
@@ -135,7 +132,7 @@ impl FromStr for DelegateeKey {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self> {
-        let raw = crate::base58_check::decode(s).map_err(|_| Error::Decode)?;
+        let raw = Zeroizing::new(crate::base58_check::decode(s).map_err(|_| Error::Decode)?);
         serde_json::from_slice(&raw).map_err(Error::Deserialize)
     }
 }
@@ -415,23 +412,12 @@ impl DelegateeKey {
         crate::ecc::kem::decrypt_kem_aead(sealed, aad, &self.kem_secret)
     }
 
-    /// Diffie-Hellman shared secret `x(P·d)` over [`Self::delegatee_public_key`]'s scalar `d`,
-    /// zeroized on drop.
-    pub fn diffie_hellman(
-        &self,
-        peer: &NonIdentityPoint<Secp256k1>,
-    ) -> Zeroizing<[u8; SHARED_SECRET_BYTES]> {
-        peer.shared_secret(&NonZeroScalar::from_secret_key(
-            self.signing_secret.secp256k1(),
-        ))
-    }
-
     /// Sign `msg` with this hybrid delegatee key using `rng`, returning `2,485` signature bytes on
     /// the heap.
     pub fn sign_with_rng(
         &self,
         msg: &[u8],
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Box<[u8; HYBRID_SIGNATURE_BYTES]>> {
         self.signing_secret.sign_with_rng(msg, rng)
     }
@@ -441,9 +427,12 @@ impl DelegateeKey {
         Ok(self.signing_secret.sign(msg)?.to_vec())
     }
 
-    /// Encode this delegatee key as a Base58Check JSON string for configuration persistence.
-    pub fn dump(&self) -> Result<String> {
+    /// Encode this delegatee key as a zeroizing Base58Check JSON string for configuration
+    /// persistence.
+    pub fn dump(&self) -> Result<Zeroizing<String>> {
         let json = Zeroizing::new(serde_json::to_string(self).map_err(|_| Error::SerializeError)?);
-        base58_monero::encode_check(json.as_bytes()).map_err(|_| Error::Encode)
+        base58_monero::encode_check(json.as_bytes())
+            .map(Zeroizing::new)
+            .map_err(|_| Error::Encode)
     }
 }

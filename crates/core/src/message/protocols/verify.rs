@@ -222,13 +222,13 @@ where S: Borrow<DelegateeKey>
     }
 
     /// Sign `data` as a member of the message family `tag` inside this overlay at `ts_ms` using
-    /// an explicit `rng` (enabling deterministic cross-crate wire golden fixtures).
+    /// an explicit cryptographic `rng` (enabling deterministic cross-crate wire golden fixtures).
     pub fn sign_at_with_rng(
         &self,
         tag: DomainTag,
         data: &[u8],
         ts_ms: u128,
-        rng: &mut impl rand::RngCore,
+        rng: &mut (impl rand::RngCore + rand::CryptoRng),
     ) -> Result<MessageVerification> {
         let domain = SigningDomain::new(tag, self.network_id);
         let ttl_ms = DEFAULT_TTL_MS;
@@ -282,13 +282,13 @@ impl MessageVerification {
         self.verify_under(domain, data, at_ms, DelegatorAuthorization::Verify)
     }
 
-    /// The delegatee public key that made this signature over `data` under `domain`, when it
-    /// verifies as of `at_ms`: the key the signature recovers to, so a reader learns the
-    /// signer's key from the signature alone.
+    /// The classical `secp256k1` session public key component of the hybrid delegatee key that
+    /// signed `data` under `domain`, when the full hybrid signature verifies as of `at_ms`.
     ///
     /// Law: `signer_key_at(d, m, t) = Some(k)` iff `verify_at(d, m, t)`, and then
-    /// `Did::from(k.address()) = self.delegation.delegatee_did()`: both run one crate-private
-    /// path, `signer_under`, which recovers the key once.
+    /// `k == self.delegation.delegatee_public_key()` while `self.delegation.delegatee_did()`
+    /// commits to `(self.delegation.delegatee_signing_pubkey(),
+    /// self.delegation.delegatee_kem_digest())`.
     pub fn signer_key_at(
         &self,
         domain: SigningDomain,

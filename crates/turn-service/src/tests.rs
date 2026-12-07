@@ -151,7 +151,7 @@ fn validate_turn_service_endpoint_rejects_loopback_private_link_local_ula_and_un
 fn daemon_config_validates_relay_requirement_and_redacts_server_key() {
     let key = DelegateeKey::new_with_seckey(&SecretKey::random()).unwrap();
     let key_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(key_file.path(), key.dump().unwrap()).unwrap();
+    std::fs::write(key_file.path(), key.dump().unwrap().as_bytes()).unwrap();
     let mut node_cfg = rings_node::native::config::Config::new(key_file.path());
     node_cfg.advertise_onion_relay = false;
     let kem_hex = "11".repeat(96);
@@ -198,6 +198,15 @@ fn turn_service_config_distinguishes_omitted_vs_empty_allow_dids() {
     let omitted_cfg: TurnServiceConfig = serde_saphyr::from_str("{}").unwrap();
     assert_eq!(omitted_cfg.allow_dids, None);
     assert_eq!(
+        omitted_cfg.max_lease_ttl_secs,
+        Some(rings_turn::DEFAULT_MAX_LEASE_TTL.as_secs())
+    );
+    assert_eq!(
+        omitted_cfg.max_allocation_session_lifetime_secs,
+        rings_turn::DEFAULT_MAX_ALLOCATION_SESSION_LIFETIME.as_secs()
+    );
+    assert!(omitted_cfg.effective_issue_tickets());
+    assert_eq!(
         omitted_cfg
             .to_turn_server_config(clock.clone())
             .unwrap()
@@ -207,6 +216,21 @@ fn turn_service_config_distinguishes_omitted_vs_empty_allow_dids() {
 
     let ticket_only_cfg: TurnServiceConfig = serde_saphyr::from_str("allow_dids: []").unwrap();
     assert_eq!(ticket_only_cfg.allow_dids, Some(Vec::new()));
+    assert!(ticket_only_cfg.effective_issue_tickets());
+
+    // Non-empty allow_dids defaults issue_tickets to false so anonymous tickets do not bypass
+    // private DID allowlisting unless explicitly opted in.
+    let allow_did = rings_core::dht::Did::from(rings_core::ecc::SecretKey::random().address());
+    let private_yaml = format!("allow_dids:\n  - \"{allow_did}\"\n");
+    let private_cfg: TurnServiceConfig = serde_saphyr::from_str(&private_yaml).unwrap();
+    assert!(!private_cfg.effective_issue_tickets());
+    assert!(private_cfg.onion_invoke_offer(false).unwrap().is_none());
+
+    let explicit_override_yaml = format!("allow_dids:\n  - \"{allow_did}\"\nissue_tickets: true\n");
+    let explicit_cfg: TurnServiceConfig = serde_saphyr::from_str(&explicit_override_yaml).unwrap();
+    assert!(explicit_cfg.effective_issue_tickets());
+    assert!(explicit_cfg.onion_invoke_offer(true).unwrap().is_some());
+
     let server_cfg = ticket_only_cfg
         .to_turn_server_config(clock.clone())
         .unwrap();
@@ -920,17 +944,20 @@ fn sign_ice_servers_offline_enforces_horizon_and_kem_fail_closed() {
     )
     .is_err());
 
-    // Operator keyring minting also strips `?kem=` and rejects legacy `?pubkey=`.
+    // Operator keyring minting also strips `?kem=`, rejects legacy `?pubkey=`, and must NOT
+    // inject credentials into bare third-party `turn://` entries without `?kem=`.
     let keyring = TurnTicketKeyring::from_active_key(0, [0x42; 32]);
     let minted = mint_ice_servers_with_ticket_keyring(
-        &format!("stun://stun.l.google.com:19302;{template}"),
+        &format!("stun://stun.l.google.com:19302;turn://third-party.example:3478;{template}"),
         &keyring,
         TurnTicketSubject::PrincipalLease(delegatee_key.delegator_did()),
         u64::try_from(now_ms + 3_600_000).unwrap(),
     )
     .expect("operator keyring minting must succeed");
-    assert_eq!(minted.webrtc_ice_servers.len(), 2);
-    assert!(minted.webrtc_ice_servers[1]
+    assert_eq!(minted.webrtc_ice_servers.len(), 3);
+    assert_eq!(minted.webrtc_ice_servers[1].username, None);
+    assert_eq!(minted.webrtc_ice_servers[1].credential, None);
+    assert!(minted.webrtc_ice_servers[2]
         .username
         .as_deref()
         .is_some_and(|u| u.starts_with("tkt-")));

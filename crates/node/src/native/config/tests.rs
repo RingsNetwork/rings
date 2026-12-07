@@ -10,7 +10,7 @@ fn dumped_delegatee_key() -> String {
         Err(error) => panic!("delegatee key construction failed: {error}"),
     };
     match session.dump() {
-        Ok(dump) => dump,
+        Ok(dump) => dump.to_string(),
         Err(error) => panic!("delegatee key dump failed: {error}"),
     }
 }
@@ -538,12 +538,15 @@ fn test_config_preserves_turn_pubkey_template_and_rotates_delegatee_turn_credent
 
     let delegatee_path = root.join("delegatee_key");
     let delegator_path = root.join("ecdsa_key");
-    fs::write(&delegatee_path, delegatee_k0.dump().unwrap()).expect("write delegatee key");
+    fs::write(&delegatee_path, delegatee_k0.dump().unwrap().as_bytes())
+        .expect("write delegatee key");
     fs::write(&delegator_path, delegator.to_string()).expect("write delegator key");
 
     let mut config = Config::new(&delegatee_path);
     config.delegator_key = Some(delegator_path.to_string_lossy().into_owned());
-    let authority = Arc::new(TurnTicketAuthority::with_clock(clock.clone()));
+    let authority = Arc::new(
+        TurnTicketAuthority::with_clock(clock.clone()).with_max_lease_ttl_ms(Some(ttl_ms)),
+    );
     let turn_url = rings_turn::format_turn_server_url(
         "turn://turn.rings.rs:3478",
         authority.server_kem_pubkey(),
@@ -610,8 +613,9 @@ fn test_config_preserves_turn_pubkey_template_and_rotates_delegatee_turn_credent
         delegatee_k1.delegation().expires_at_ms()
     );
 
-    // 3. Explicit `TurnCredentialMode::Account` remains available for callers opting into static
-    //    non-expiring account-authorized TURN tickets (including PQ SLH-DSA / ML-DSA accounts).
+    // 3. Explicit `TurnCredentialMode::Account` remains available for callers opting into
+    //    account-authorized TURN tickets (including PQ SLH-DSA / ML-DSA accounts), bounded by the
+    //    authority's lease TTL rather than granting unbounded `u64::MAX` expiry.
     let account_params =
         WebrtcNetworkParameters::new(TransportNetworkConfig::new(raw_template, None, None))
             .with_credential_mode(TurnCredentialMode::Account {
@@ -634,7 +638,10 @@ fn test_config_preserves_turn_pubkey_template_and_rotates_delegatee_turn_credent
         .open_ticket(&StatelessTurnTicket::from_stun_username(&parsed_acc[1].username).unwrap())
         .unwrap();
     assert_eq!(opened_acc.subject, TurnTicketSubject::PrincipalLease(did));
-    assert_eq!(opened_acc.expires_at_ms, u64::MAX);
+    assert_eq!(
+        u128::from(opened_acc.expires_at_ms),
+        renew_ms.saturating_add(u128::from(ttl_ms))
+    );
 }
 
 #[test]

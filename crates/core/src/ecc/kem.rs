@@ -31,6 +31,7 @@ use ml_kem::EncapsulationKey768;
 use ml_kem::MlKem768;
 use ml_kem::Seed as MlKemSeed;
 use ml_kem::B32 as MlKemB32;
+use rand::CryptoRng;
 use rand::RngCore;
 use serde::Deserialize;
 use serde::Serialize;
@@ -286,7 +287,7 @@ impl Secp256k1MlKem768PublicKey {
     pub fn encapsulate_with_rng(
         &self,
         domain: &[u8],
-        rng: &mut impl RngCore,
+        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(
         Secp256k1MlKem768Ciphertext,
         Zeroizing<[u8; HYBRID_KEM_SHARED_SECRET_BYTES]>,
@@ -481,8 +482,8 @@ impl Secp256k1MlKem768SecretKey {
         Self::from_parts(secp256k1, &kem_arr)
     }
 
-    /// Generate a fresh hybrid decapsulation key from an explicit RNG.
-    pub fn random_with_rng(rng: &mut impl RngCore) -> Result<Self> {
+    /// Generate a fresh hybrid decapsulation key from an explicit cryptographic RNG.
+    pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self> {
         let secp256k1 = SecretKey::random_with_rng(rng);
         let mut kem_seed = Zeroizing::new([0u8; ML_KEM_768_SEED_BYTES]);
         rng.fill_bytes(&mut *kem_seed);
