@@ -382,12 +382,16 @@ pub async fn run_cli(cli: Cli) -> std::result::Result<(), String> {
     run_server(cli.server).await
 }
 
-/// Execute `rings-turn mint` and print the minted TURN URL(s).
+/// Execute `rings-turn mint` and write the minted TURN URL(s) to stdout.
 pub fn run_mint(mint_args: &MintArgs) -> std::result::Result<(), String> {
+    use std::io::Write as _;
+
     init_tracing("error");
     let signed = execute_mint(mint_args)?;
-    println!("{signed}");
-    Ok(())
+    let mut out = std::io::stdout().lock();
+    out.write_all(signed.as_bytes())
+        .and_then(|()| out.write_all(b"\n"))
+        .map_err(|error| format!("failed to write minted TURN URL to stdout: {error}"))
 }
 
 /// Run the standalone `rings-turn` server until Ctrl-C.

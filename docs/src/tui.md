@@ -7,7 +7,16 @@ for exploring the interface without a live daemon.
 
 ## Installation
 
-Install from crates.io or build from a local checkout using the workspace's pinned toolchain:
+Official GitHub Release builds of `rings` (`rings-cli`, default `full` features) include the TUI
+directly as `rings tui`:
+
+```sh
+rings tui
+rings tui --demo
+```
+
+You can also install the standalone `rings-tui` binary from crates.io or build from a local checkout
+using the workspace's pinned toolchain:
 
 ```sh
 cargo +1.97.0 install --locked rings-tui
@@ -16,6 +25,8 @@ cargo +1.97.0 install --locked rings-tui
 From the repository root:
 
 ```sh
+cargo run -p rings-cli --bin rings -- tui --help
+# or standalone
 cargo run -p rings-tui --bin rings-tui -- --help
 ```
 

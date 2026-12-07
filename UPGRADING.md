@@ -91,7 +91,8 @@ and the `@ringsnetwork/rings-node` npm package use version `1.0.0-pre.16`.
    - Update Rust callers binding the return type of `rings_rpc::jsonrpc::Client::connect_with_did`
      to `ConnectWithDidResponse`.
 5. **Published Cargo crates.**
-   All 16 published workspace crates (`rings-derive`, `rings-codec`, `rings-measure`, `rings-runtime`,
-   `rings-aez`, `rings-network-policy`, `rings-dns-relay`, `rings-tun`, `rings-webview`,
-   `rings-transport`, `rings-core`, `rings-turn`, `rings-rpc`, `rings-node`, `rings-turn-service`,
-   `rings-tui`) publish in topological dependency order at matching workspace versions.
+   All 19 published workspace crates (`rings-derive`, `rings-algebra`, `rings-codec`, `rings-crypto`,
+   `rings-measure`, `rings-runtime`, `rings-aez`, `rings-network-policy`, `rings-dns-relay`,
+   `rings-tun`, `rings-webview`, `rings-transport`, `rings-core`, `rings-turn`, `rings-rpc`,
+   `rings-node`, `rings-turn-service`, `rings-tui`, `rings-cli`) publish in topological dependency
+   order at matching workspace versions.
