@@ -2791,6 +2791,7 @@ dependencies = [
  "rand",
  "reqwest",
  "rings-aez",
+ "rings-algebra",
  "rings-codec",
  "rings-core",
  "rings-derive",

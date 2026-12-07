@@ -4783,6 +4783,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "reqwest",
  "rings-aez",
+ "rings-algebra",
  "rings-codec",
  "rings-core",
  "rings-derive",

@@ -70,3 +70,58 @@ where T: JoinSemilattice + Clone + Eq + Debug {
     assert_eq!(forward, reverse);
     assert_eq!(forward, duplicated);
 }
+
+/// Partial (fallible) join-semilattice for fibred CRDT carriers whose merge is
+/// defined within a compatibility fibre (for example, entries sharing the same
+/// key and kind) and rejected across incompatible fibres.
+///
+/// Law (Idempotence): `a.try_join(a) == Ok(a)`.
+///
+/// Law (Commutativity): `a.try_join(b)` and `b.try_join(a)` either both return
+/// `Err` or both return `Ok` with equal values.
+///
+/// Law (Associativity): whenever `a.try_join(b)` and `b.try_join(c)` succeed,
+/// `(a ∨ b) ∨ c == a ∨ (b ∨ c)`.
+pub trait PartialJoinSemilattice: Sized {
+    /// Error returned when two elements belong to incompatible fibres.
+    type Error;
+
+    /// Return the least upper bound of `self` and `other` if they are compatible.
+    fn try_join(self, other: Self) -> Result<Self, Self::Error>;
+}
+
+/// Assert the partial join-semilattice laws (idempotence, commutativity, and
+/// associativity on compatible fibres) for a representative finite sample.
+pub fn assert_partial_join_semilattice_laws<T>(values: &[T])
+where
+    T: PartialJoinSemilattice + Clone + Eq + Debug,
+    T::Error: Debug,
+{
+    for a in values {
+        let idem = a.clone().try_join(a.clone());
+        assert!(
+            matches!(&idem, Ok(res) if res == a),
+            "idempotence violated for {a:?}: got {idem:?}"
+        );
+
+        for b in values {
+            let ab = a.clone().try_join(b.clone());
+            let ba = b.clone().try_join(a.clone());
+            assert_eq!(ab.is_ok(), ba.is_ok());
+            if let (Ok(ab_val), Ok(ba_val)) = (ab, ba) {
+                assert_eq!(ab_val, ba_val);
+
+                for c in values {
+                    if let Ok(bc_val) = b.clone().try_join(c.clone()) {
+                        let lhs = ab_val.clone().try_join(c.clone());
+                        let rhs = a.clone().try_join(bc_val);
+                        assert_eq!(lhs.is_ok(), rhs.is_ok());
+                        if let (Ok(l), Ok(r)) = (lhs, rhs) {
+                            assert_eq!(l, r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

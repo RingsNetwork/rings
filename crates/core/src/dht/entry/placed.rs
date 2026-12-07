@@ -140,6 +140,14 @@ impl PlacedEntry {
     }
 }
 
+impl crate::algebra::PartialJoinSemilattice for PlacedEntry {
+    type Error = Error;
+
+    fn try_join(self, other: Self) -> Result<Self> {
+        PlacedEntry::join(&self, other)
+    }
+}
+
 /// Durable-storage acknowledgement for an entry hand-off delta.
 ///
 /// `key` is the placement key updated by the receiver. `entry` is the copied

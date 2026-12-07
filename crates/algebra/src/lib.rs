@@ -41,8 +41,10 @@
 //! - [`Field`] is a commutative ring whose non-zero elements have inverses.
 //! - [`Module`] is a right scalar action of a commutative ring on an abelian
 //!   group.
-//! - [`JoinSemilattice`] is the CRDT merge structure used by replicated DHT
-//!   state.
+//! - [`JoinSemilattice`] and [`PartialJoinSemilattice`] model total and
+//!   fibred CRDT merge structures used by replicated DHT state.
+//! - [`Category`] models typed morphism composition (such as onion Kleisli
+//!   pipelines) with identity and associativity laws.
 //! - [`NormedRing`], [`CyclotomicRing`], [`FreeModule`], and [`NttDomain`]
 //!   model the ring- and module-LWE algebraic structures underlying post-quantum
 //!   lattice cryptography.
@@ -53,6 +55,8 @@
 //! the type system. They are exported unconditionally so downstream crates can
 //! verify their own carrier implementations through the same vocabulary.
 
+/// Category morphism composition trait and law witnesses.
+mod category;
 /// Field trait and law witnesses.
 mod field;
 /// Abelian group traits and law witnesses.
@@ -68,10 +72,12 @@ mod ring;
 /// Semigroup and monoid traits and law witnesses.
 mod semigroup;
 
+pub use category::Category;
 pub use field::Field;
 pub use group::AbelianGroup;
 pub use group::Zero;
 pub use lattice::JoinSemilattice;
+pub use lattice::PartialJoinSemilattice;
 pub use module::Module;
 pub use module_lattice::CyclotomicRing;
 pub use module_lattice::FreeModule;
@@ -85,9 +91,11 @@ pub use semigroup::Semigroup;
 
 /// Unconditionally exported algebraic law witnesses for downstream test suites.
 pub mod laws {
+    pub use crate::category::assert_category_laws;
     pub use crate::field::assert_field_laws;
     pub use crate::group::assert_abelian_group_laws;
     pub use crate::lattice::assert_join_semilattice_laws;
+    pub use crate::lattice::assert_partial_join_semilattice_laws;
     pub use crate::lattice::assert_strong_eventual_consistency;
     pub use crate::module::assert_module_action_laws;
     pub use crate::module_lattice::assert_free_module_laws;

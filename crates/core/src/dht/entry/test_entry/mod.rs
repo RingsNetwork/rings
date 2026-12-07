@@ -218,6 +218,15 @@ fn test_relay_message_set_satisfies_join_semilattice_laws() -> Result<()> {
 }
 
 #[test]
+fn test_entry_satisfies_partial_join_semilattice_laws() -> Result<()> {
+    let same_a = data_delta("topic", "a", 1)?;
+    let same_b = data_delta("topic", "b", 2)?;
+    let other_topic = data_delta("other-topic", "c", 3)?;
+    crate::algebra::assert_partial_join_semilattice_laws(&[same_a, same_b, other_topic]);
+    Ok(())
+}
+
+#[test]
 fn test_entry_join_is_strongly_eventually_consistent_for_data_deltas() -> Result<()> {
     let base = Entry::new(Entry::gen_did("topic")?, vec![], EntryKind::Data);
     let deltas = [
