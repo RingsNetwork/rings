@@ -30,9 +30,11 @@ use axum::Router;
 use jsonrpc_core::ErrorCode;
 use jsonrpc_core::MetaIoHandler;
 use jsonrpc_core::Version;
-use rings_gateway::GatewayStatus;
-use rings_gateway::GatewayStatusHandle;
 use rings_rpc::method::AuthorizationClass;
+#[cfg(feature = "tun")]
+use rings_tun::GatewayStatus;
+#[cfg(feature = "tun")]
+use rings_tun::GatewayStatusHandle;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::net::TcpListener;
@@ -90,7 +92,15 @@ struct ObservabilityStatusResponse {
     observability: OperatorSnapshot,
 }
 
+/// Optional gateway status handle passed to the internal API router.
+#[cfg(feature = "tun")]
+pub type OptionalGatewayStatus = Option<GatewayStatusHandle>;
+/// Placeholder gateway status slot when built without the `tun` feature.
+#[cfg(not(feature = "tun"))]
+pub type OptionalGatewayStatus = Option<std::convert::Infallible>;
+
 /// Gateway status endpoint state.
+#[cfg(feature = "tun")]
 #[derive(Clone)]
 pub struct GatewayStatusState {
     /// Shared handle for reading live gateway status snapshots.
@@ -138,7 +148,7 @@ struct InternalRpcMiddleware;
 pub async fn run_internal_api_with_gateway(
     port: u16,
     node: Arc<Node>,
-    gateway: Option<GatewayStatusHandle>,
+    gateway: OptionalGatewayStatus,
     security: Arc<ApiSecurity>,
 ) -> anyhow::Result<()> {
     let gateway_configured = gateway.is_some();
@@ -155,7 +165,7 @@ pub async fn run_internal_api_with_gateway(
 pub async fn serve_internal_api_on_listener(
     listener: TcpListener,
     node: Arc<Node>,
-    gateway: Option<GatewayStatusHandle>,
+    gateway: OptionalGatewayStatus,
     security: Arc<ApiSecurity>,
 ) -> anyhow::Result<()> {
     let axum_make_service = internal_router(node, gateway, security)
@@ -185,7 +195,7 @@ pub async fn run_external_api(
 /// and optional gateway status.
 pub(crate) fn internal_router(
     node: Arc<Node>,
-    gateway: Option<GatewayStatusHandle>,
+    gateway: OptionalGatewayStatus,
     security: Arc<ApiSecurity>,
 ) -> Router {
     let jsonrpc_state = Arc::new(JsonRpcState {
@@ -194,15 +204,19 @@ pub(crate) fn internal_router(
     });
     let status_state = Arc::new(StatusState { node });
 
-    let mut router = Router::new()
+    let router = Router::new()
         .route("/", post(jsonrpc_io_handler).with_state(jsonrpc_state))
         .route("/status", get(status_handler).with_state(status_state));
-    if let Some(status) = gateway {
-        router = router.route(
+    #[cfg(feature = "tun")]
+    let router = match gateway {
+        Some(status) => router.route(
             "/gateway/status",
             get(gateway_status_handler).with_state(Arc::new(GatewayStatusState { status })),
-        );
-    }
+        ),
+        None => router,
+    };
+    #[cfg(not(feature = "tun"))]
+    let _ = gateway;
     secure_router(router, security, ApiListener::Internal)
 }
 
@@ -366,6 +380,7 @@ async fn status_handler(
 }
 
 /// Serves `GET /gateway/status` with the latest foreground gateway snapshot.
+#[cfg(feature = "tun")]
 async fn gateway_status_handler(
     State(state): State<Arc<GatewayStatusState>>,
 ) -> axum::Json<GatewayStatus> {

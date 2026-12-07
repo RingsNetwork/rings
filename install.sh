@@ -275,6 +275,15 @@ main() {
     mv -f "$staged_bin" "${dest_dir}/rings"
 
     printf 'Installed rings %s (%s) to %s/rings\n' "$resolved_version" "$target" "$dest_dir"
+
+    extracted_helper="${extract_dir}/rings-tun-helper"
+    if [ -f "$extracted_helper" ]; then
+        staged_helper="${dest_dir}/.rings-tun-helper.tmp.$$"
+        cp "$extracted_helper" "$staged_helper"
+        chmod 0755 "$staged_helper"
+        mv -f "$staged_helper" "${dest_dir}/rings-tun-helper"
+        printf 'Installed rings-tun-helper %s (%s) to %s/rings-tun-helper\n' "$resolved_version" "$target" "$dest_dir"
+    fi
     case ":${PATH:-}:" in
         *":${dest_dir}:"*) ;;
         *)

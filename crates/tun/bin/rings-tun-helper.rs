@@ -9,13 +9,13 @@ use std::num::ParseIntError;
 use std::path::PathBuf;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use rings_gateway::bindings::unix::helper::serve;
+use rings_tun::bindings::unix::helper::serve;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use rings_gateway::bindings::unix::helper::UnixHelperOptions;
+use rings_tun::bindings::unix::helper::UnixHelperOptions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use rings_gateway::bindings::NativeTunnelOptions;
+use rings_tun::bindings::NativeTunnelOptions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use rings_gateway::GatewayError;
+use rings_tun::GatewayError;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use thiserror::Error;
 
@@ -25,12 +25,12 @@ fn main() {
         Ok(ParseResult::Help) => print_help(),
         Ok(ParseResult::Run(arguments)) => {
             if let Err(error) = run(arguments) {
-                eprintln!("gateway-config-unix: {error}");
+                eprintln!("rings-tun-helper: {error}");
                 std::process::exit(1);
             }
         }
         Err(error) => {
-            eprintln!("gateway-config-unix: {error}\n");
+            eprintln!("rings-tun-helper: {error}\n");
             print_help();
             std::process::exit(2);
         }
@@ -39,7 +39,7 @@ fn main() {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() {
-    eprintln!("gateway-config-unix is available only on Linux and macOS");
+    eprintln!("rings-tun-helper is available only on Linux and macOS");
     std::process::exit(1);
 }
 
@@ -167,7 +167,7 @@ fn set_once<T>(slot: &mut Option<T>, value: T, flag: &'static str) -> Result<(),
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn print_help() {
     println!(
-        "Usage: gateway-config-unix --socket PATH --ledger PATH [OPTIONS]\n\
+        "Usage: rings-tun-helper --socket PATH --ledger PATH [OPTIONS]\n\
          \n\
          Foreground privilege boundary for one Rings gateway lifecycle.\n\
          It does not install, invoke, or wrap systemd, launchd, or another service manager.\n\

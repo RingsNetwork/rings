@@ -69,7 +69,8 @@ jobs:
 
       - name: Build
         run: |
-          rustup run "$RUST_TOOLCHAIN" cargo build -p rings-node --bin rings --features node --no-default-features --release --target ${{ steps.target.outputs.target }}
+          rustup run "$RUST_TOOLCHAIN" cargo build -p rings-cli --bin rings --release --target ${{ steps.target.outputs.target }}
+          rustup run "$RUST_TOOLCHAIN" cargo build -p rings-tun --bin rings-tun-helper --release --target ${{ steps.target.outputs.target }}
 
       - name: Package
         if: ${{ inputs.publish_artifacts }}
@@ -78,7 +79,7 @@ jobs:
           TARGET_TRIPLE: ${{ steps.target.outputs.target }}
         run: |
           archive="rings-${RELEASE_VERSION}-${TARGET_TRIPLE}.zip"
-          zip -j "$archive" "./target/${TARGET_TRIPLE}/release/rings"
+          zip -j "$archive" "./target/${TARGET_TRIPLE}/release/rings" "./target/${TARGET_TRIPLE}/release/rings-tun-helper"
           shasum -a 256 "$archive" > "${archive}.sha256"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -147,7 +148,8 @@ jobs:
 
       - name: Build
         run: |
-          rustup run "$RUST_TOOLCHAIN" cargo build -p rings-node --bin rings --features node --no-default-features --release --target ${{ steps.target.outputs.target }}
+          rustup run "$RUST_TOOLCHAIN" cargo build -p rings-cli --bin rings --release --target ${{ steps.target.outputs.target }}
+          rustup run "$RUST_TOOLCHAIN" cargo build -p rings-tun --bin rings-tun-helper --release --target ${{ steps.target.outputs.target }}
 
       - name: Package
         if: ${{ inputs.publish_artifacts }}
@@ -156,7 +158,7 @@ jobs:
           TARGET_TRIPLE: ${{ steps.target.outputs.target }}
         run: |
           archive="rings-${RELEASE_VERSION}-${TARGET_TRIPLE}.zip"
-          zip -j "$archive" "./target/${TARGET_TRIPLE}/release/rings"
+          zip -j "$archive" "./target/${TARGET_TRIPLE}/release/rings" "./target/${TARGET_TRIPLE}/release/rings-tun-helper"
           shasum -a 256 "$archive" > "${archive}.sha256"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -70,22 +70,23 @@ self-feedback) with no cross-namespace state access.
 
 ## Workspace Crate Map
 
-The repository workspace contains 20 crates (18 published to crates.io plus 2 internal crates):
+The repository workspace contains 21 crates (19 published to crates.io plus 2 internal crates):
 
 | Crate | Package | Role |
 |---|---|---|
 | `crates/aez` | `rings-aez` | AEZ v5 wide-block cipher for fixed-width onion cell layers |
 | `crates/algebra` | `rings-algebra` | Algebraic structure traits (`AbelianGroup`, `Field`, `PartialJoinSemilattice`, `Category`, `NttDomain`, etc.) and law witnesses |
+| `crates/cli` | `rings-cli` | Unified `rings` CLI binary composing `node`, `tun`, `dns`, `proxy`, `exit`, `tui`, and `turn` via Cargo feature flags (`full` enabled by default in releases) |
 | `crates/codec` | `rings-codec` | Canonical Postcard wire codec with trailing-byte rejection |
 | `crates/core` | `rings-core` | Chord DHT, CRDT storage, delegation protocol, replay/quotas, swarm |
 | `crates/crypto` | `rings-crypto` | Pure classical (`ecc`), lattice (`ML-DSA-44`, NTT), hash-based (`SLH-DSA-SHA2-128s`), and hybrid (`Secp256k1MlKem768`, `Secp256k1MlDsa44`) crypto |
 | `crates/derive` | `rings-derive` | Procedural macros (`#[wasm_export]`, `wasm` feature) |
 | `crates/dns-relay` | `rings-dns-relay` | Authoritative `<did>.<zone>` DNS server + IPv6 TCP ingress relay |
-| `crates/gateway` | `rings-gateway` | Selective IPv4/TCP TUN gateway (`smoltcp`) + `gateway-config-unix` helper |
+| `crates/tun` | `rings-tun` | Selective IPv4/TCP TUN gateway (`smoltcp`) + `rings-tun-helper` helper |
 | `crates/logo` | `rings-logo` | Internal SVG/PNG branding asset generator (`publish = false`) |
 | `crates/measure` | `rings-measure` | Pure local aMule credit, reliability windows, provisional evidence store |
 | `crates/network-policy` | `rings-network-policy` | Shared public-IP / public-host egress predicates (SSRF defense) |
-| `crates/node` | `rings-node` | Canonical `Node` kernel, `rings` CLI, onion stack, mail, C FFI, Browser WASM `Provider` |
+| `crates/node` | `rings-node` | Canonical `Node` library, onion stack, mail, C FFI, Browser WASM `Provider` |
 | `crates/rpc` | `rings-rpc` | JSON-RPC 2.0 `Method` catalog, authorization classes, DTOs, HTTP client |
 | `crates/runtime` | `rings-runtime` | Native (`tokio`) and browser WASM async executor & timer contracts |
 | `crates/test-support` | `rings-test-support` | Internal deterministic test utilities (`publish = false`) |

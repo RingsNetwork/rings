@@ -45,6 +45,7 @@ impl OnionSessionCondition {
     /// The condition of a witness's `code`, the inverse of [`Self::code`]; every other byte is
     /// read as `Failed`, so a witness never reads healthier than it was set.
     #[cfg(any(rings_native, test))]
+    #[cfg(any(test, feature = "tun"))]
     const fn of_code(code: u8) -> Self {
         match code {
             0 => Self::Live,
@@ -62,6 +63,7 @@ pub(crate) struct OnionSessionWitness(Arc<AtomicU8>);
 impl OnionSessionWitness {
     /// The session's condition now; only native streams have a reader.
     #[cfg(any(rings_native, test))]
+    #[cfg(any(test, feature = "tun"))]
     pub(crate) fn condition(&self) -> OnionSessionCondition {
         OnionSessionCondition::of_code(self.0.load(Ordering::Acquire))
     }

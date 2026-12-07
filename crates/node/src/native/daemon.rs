@@ -7,6 +7,7 @@
 //! optional onion HTTP proxy, and performs cooperative shutdown on `SIGINT`/`SIGTERM`.
 
 use std::future::Future;
+#[cfg(feature = "proxy")]
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
@@ -18,13 +19,16 @@ use anyhow::Context;
 use async_trait::async_trait;
 use rings_core::chunk::ReassemblyLimits;
 use rings_core::utils::get_epoch_ms;
-use rings_gateway::GatewayStatusHandle;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
 
+#[cfg(feature = "dns")]
 use crate::dns_relay;
+#[cfg(feature = "dns")]
 use crate::dns_relay::ServiceOffer;
+#[cfg(feature = "dns")]
 use crate::dns_relay::ServicesConfig;
+#[cfg(feature = "dns")]
 use crate::extension::protocols::relay::RelayHandle;
 use crate::measure::PeriodicMeasure;
 use crate::native::api_auth::load_or_create_api_token;
@@ -34,6 +38,8 @@ use crate::native::bootstrap::BootstrapTargets;
 use crate::native::config;
 use crate::native::endpoint::run_external_api;
 use crate::native::endpoint::run_internal_api_with_gateway;
+use crate::native::endpoint::OptionalGatewayStatus;
+#[cfg(feature = "tun")]
 use crate::native::gateway::NativeGatewayRunner;
 use crate::native::horizon::run_signing_horizon;
 use crate::native::horizon::DelegationRenewalPaths;
@@ -41,7 +47,9 @@ use crate::native::stores::NodeStores;
 use crate::node::Node;
 use crate::node::NodeBuilder;
 use crate::node::NodeConfig;
+#[cfg(feature = "proxy")]
 use crate::onion::proxy::http::run_onion_http_proxy;
+#[cfg(feature = "proxy")]
 use crate::onion::proxy::http::OnionHttpProxyOptions;
 use crate::prelude::StopSource;
 use crate::prelude::StopToken;
@@ -202,10 +210,18 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
         options.api_allowed_origins_override,
         options.allow_remote_external_api_override,
     )?;
+    #[cfg(feature = "proxy")]
     let onion_http_proxy = onion_http_proxy_options(&c)?;
+    #[cfg(not(feature = "proxy"))]
+    if c.onion_http_proxy_addr.is_some() {
+        anyhow::bail!("onion_http_proxy_addr requires building with the `proxy` Cargo feature");
+    }
     let (data_storage, measure_storage) =
         run_storage_configs(options.storage_path, options.storage_capacity, &c);
+    #[cfg(feature = "dns")]
     let service_offer = c.services.as_ref().map(ServicesConfig::offer).transpose()?;
+    #[cfg(not(feature = "dns"))]
+    let service_offer = None;
     let node = build_node(
         &pc,
         data_storage,
@@ -219,15 +235,27 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
     hooks.configure_node(&node).await?;
     // The relay is an opt-in extension owning its own engine: it serves TCP/UDP tunnels, the
     // ports this node serves through DNS relays, and the ingress of a DNS relay it runs.
-    let relay = RelayHandle::install(&node.extensions())?;
-    let (services, relaying) = (c.services.as_ref(), c.dns_relay.as_ref());
-    let dns_relay = dns_relay::open(services, relaying, &node, &relay).await?;
-    let needs_onion_runtime = node.onion_role().registers_relay()
-        || c.enabled_gateway().is_some()
-        || onion_http_proxy.is_some();
+    #[cfg(feature = "dns")]
+    let (relay, dns_relay) = {
+        let relay = RelayHandle::install(&node.extensions())?;
+        let (services, relaying) = (c.services.as_ref(), c.dns_relay.as_ref());
+        let dns_relay = dns_relay::open(services, relaying, &node, &relay).await?;
+        (relay, dns_relay)
+    };
+    #[cfg(feature = "tun")]
+    let gateway_enabled = c.enabled_gateway().is_some();
+    #[cfg(not(feature = "tun"))]
+    let gateway_enabled = false;
+    #[cfg(feature = "proxy")]
+    let proxy_enabled = onion_http_proxy.is_some();
+    #[cfg(not(feature = "proxy"))]
+    let proxy_enabled = false;
+    let needs_onion_runtime =
+        node.onion_role().registers_relay() || gateway_enabled || proxy_enabled;
     let onion = needs_onion_runtime
         .then(|| node.onion_circuit())
         .transpose()?;
+    #[cfg(feature = "tun")]
     let gateway_runner = match (c.enabled_gateway().cloned(), onion.as_ref()) {
         (Some(config), Some(onion)) => Some(NativeGatewayRunner::new(
             node.clone(),
@@ -236,9 +264,14 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
         )?),
         _ => None,
     };
-    let gateway_status = gateway_runner
+    #[cfg(not(feature = "tun"))]
+    let gateway_runner: OptionalGatewayRunner = None;
+    #[cfg(feature = "tun")]
+    let gateway_status: OptionalGatewayStatus = gateway_runner
         .as_ref()
         .map(NativeGatewayRunner::status_handle);
+    #[cfg(not(feature = "tun"))]
+    let gateway_status: OptionalGatewayStatus = None;
     // Managed bootstrap targets fail fast on invalid configuration; their supervisor is spawned
     // with the other run-owned tasks below and its evidence is the backend's observer.
     let renewal = DelegationRenewalPaths::from_config(&c)?;
@@ -281,6 +314,7 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
             Ok(())
         });
     }
+    #[cfg(feature = "dns")]
     if let Some(dns_relay) = dns_relay {
         let dns_relay_stop = stop.token();
         tasks.spawn(async move {
@@ -290,6 +324,7 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
                 .context("DNS relay stopped")
         });
     }
+    #[cfg(feature = "proxy")]
     match (onion_http_proxy, onion) {
         (Some(proxy_options), Some(onion)) => {
             let proxy_node = node.clone();
@@ -301,6 +336,9 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
         }
         (_, onion) => drop(onion),
     }
+    #[cfg(not(feature = "proxy"))]
+    drop(onion);
+    #[cfg(feature = "dns")]
     drop(relay);
     await_foreground_exit(
         stop,
@@ -347,6 +385,13 @@ fn run_storage_configs(
     )
 }
 
+/// Optional DNS service offer announced by [`build_node`].
+#[cfg(feature = "dns")]
+type OptionalServiceOffer = Option<ServiceOffer>;
+/// Placeholder service offer slot when built without the `dns` feature.
+#[cfg(not(feature = "dns"))]
+type OptionalServiceOffer = Option<std::convert::Infallible>;
+
 /// Open the run's stores and build its [`Node`] over them, announcing `service_offer` through
 /// DNS relays when there is one and applying `hooks`.
 async fn build_node<H: NativeDaemonHooks>(
@@ -354,7 +399,7 @@ async fn build_node<H: NativeDaemonHooks>(
     data_storage: config::StorageConfig,
     measure_storage: config::StorageConfig,
     reassembly_limits: ReassemblyLimits,
-    service_offer: Option<ServiceOffer>,
+    service_offer: OptionalServiceOffer,
     hooks: &mut H,
 ) -> anyhow::Result<Arc<Node>> {
     let stores = NodeStores::open(&data_storage, &measure_storage).await?;
@@ -370,15 +415,19 @@ async fn build_node<H: NativeDaemonHooks>(
         .measure(measure)
         .stores_released(stores.released)
         .reassembly_limits(reassembly_limits);
+    #[cfg(feature = "dns")]
     let builder = match service_offer {
         Some(offer) => builder.announce_services(offer),
         None => builder,
     };
+    #[cfg(not(feature = "dns"))]
+    let _ = service_offer;
     let builder = hooks.configure_builder(builder)?;
     Ok(Arc::new(builder.build()?))
 }
 
 /// The onion HTTP proxy the configuration asks for, if any.
+#[cfg(feature = "proxy")]
 fn onion_http_proxy_options(c: &config::Config) -> anyhow::Result<Option<OnionHttpProxyOptions>> {
     let Some(addr) = c.onion_http_proxy_addr.as_deref() else {
         return Ok(None);
@@ -421,18 +470,31 @@ impl<T: 'static> Future for OwnedTask<T> {
     }
 }
 
+/// Optional gateway runner type accepted by [`start_gateway`].
+#[cfg(feature = "tun")]
+pub type OptionalGatewayRunner = Option<NativeGatewayRunner>;
+/// Placeholder gateway runner slot when built without the `tun` feature.
+#[cfg(not(feature = "tun"))]
+pub type OptionalGatewayRunner = Option<std::convert::Infallible>;
+
 /// Start the gateway task, if one is configured, and wait for its startup barrier.
 #[doc(hidden)]
 pub async fn start_gateway(
-    runner: Option<NativeGatewayRunner>,
+    runner: OptionalGatewayRunner,
     stop: StopToken,
 ) -> anyhow::Result<OwnedTask<anyhow::Result<()>>> {
     let configured = runner.is_some();
     let (started, startup) = tokio::sync::oneshot::channel();
     let mut task = OwnedTask::spawn(async move {
+        #[cfg(feature = "tun")]
         match runner {
             Some(runner) => runner.run_with_startup_barrier(stop, started).await,
             None => std::future::pending::<anyhow::Result<()>>().await,
+        }
+        #[cfg(not(feature = "tun"))]
+        {
+            let _ = (runner, stop, started);
+            std::future::pending::<anyhow::Result<()>>().await
         }
     });
     await_gateway_startup(configured, startup, &mut task).await?;
@@ -445,7 +507,7 @@ fn spawn_apis(
     internal: u16,
     external: String,
     node: Arc<Node>,
-    gateway_status: Option<GatewayStatusHandle>,
+    gateway_status: OptionalGatewayStatus,
     api_security: Arc<ApiSecurity>,
 ) {
     let internal_node = node.clone();

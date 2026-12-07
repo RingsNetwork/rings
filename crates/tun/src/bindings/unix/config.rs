@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::GatewayPlan;
 
-/// Request accepted by the foreground `gateway-config-unix` helper.
+/// Request accepted by the foreground `rings-tun-helper` helper.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "operation", rename_all = "kebab-case")]
 pub enum UnixConfigRequest {

@@ -3,12 +3,16 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use rings_gateway::GatewayConfig;
-use rings_gateway::GatewayPlan;
+#[cfg(feature = "tun")]
+use rings_tun::GatewayConfig;
+#[cfg(feature = "tun")]
+use rings_tun::GatewayPlan;
 use serde::Deserialize;
 use serde::Serialize;
 
+#[cfg(feature = "dns")]
 use crate::dns_relay::DnsRelayConfig;
+#[cfg(feature = "dns")]
 use crate::dns_relay::ServicesConfig;
 use crate::error::Error;
 use crate::error::Result;
@@ -67,6 +71,7 @@ pub const DEFAULT_GATEWAY_STATUS_REFRESH_SECS: u64 = 2;
 ///
 /// A section that omits `enabled` is inert, and a config without the section loads
 /// with `gateway = None`.
+#[cfg(feature = "tun")]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NativeGatewayConfig {
     /// Whether plain `rings run` starts the gateway. Absent means `false`; only an explicit
@@ -82,7 +87,7 @@ pub struct NativeGatewayConfig {
     /// Durable journal used directly on Windows; on Unix the helper's `--ledger` is authoritative.
     #[serde(default = "default_gateway_route_ledger_path")]
     pub route_ledger_path: String,
-    /// Foreground `gateway-config-unix` control socket on Linux and macOS.
+    /// Foreground `rings-tun-helper` control socket on Linux and macOS.
     #[serde(default = "default_gateway_unix_helper_socket")]
     pub unix_helper_socket: String,
     /// Optional explicit Wintun DLL path on Windows; overrides `RINGS_GATEWAY_WINTUN_DLL`.
@@ -93,6 +98,7 @@ pub struct NativeGatewayConfig {
     pub status_refresh_secs: u64,
 }
 
+#[cfg(feature = "tun")]
 impl NativeGatewayConfig {
     /// The section `rings init` writes: the gateway crate's interface-only plan under its default
     /// limits, the node's default paths, and `enabled: false`, with every field stated so the
@@ -117,6 +123,7 @@ impl NativeGatewayConfig {
 }
 
 /// A config document consisting of the `gateway:` section alone.
+#[cfg(feature = "tun")]
 #[derive(Serialize)]
 struct GatewaySection<'a> {
     /// Borrowed gateway configuration serialized under the `gateway:` YAML key.
@@ -125,6 +132,7 @@ struct GatewaySection<'a> {
 
 /// Keys of the `gateway:` section: those of [`NativeGatewayConfig`] and of the flattened
 /// [`GatewayConfig`], in the order `rings init` writes them.
+#[cfg(feature = "tun")]
 const GATEWAY_KEYS: [&str; 10] = [
     "enabled",
     "plan",
@@ -143,6 +151,7 @@ const GATEWAY_KEYS: [&str; 10] = [
 /// The section flattens [`GatewayConfig`], so serde cannot deny unknown keys there; without this
 /// a misspelt key (say `onion_services`) would silently fall back to its default. The section is
 /// first read as a format-neutral JSON object, so its keys are checked before its fields are.
+#[cfg(feature = "tun")]
 fn deserialize_gateway_section<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<NativeGatewayConfig>, D::Error>
@@ -168,18 +177,69 @@ where D: serde::Deserializer<'de> {
 }
 
 /// Default interval in seconds between gateway exit-availability refreshes.
+#[cfg(feature = "tun")]
 const fn default_gateway_status_refresh_secs() -> u64 {
     DEFAULT_GATEWAY_STATUS_REFRESH_SECS
 }
 
 /// Default path for the gateway route ledger file under `~/.rings`.
+#[cfg(feature = "tun")]
 fn default_gateway_route_ledger_path() -> String {
     get_storage_location(".rings", "gateway-routes.json")
 }
 
 /// Default path for the privileged Unix gateway helper socket under `~/.rings`.
+#[cfg(feature = "tun")]
 fn default_gateway_unix_helper_socket() -> String {
     get_storage_location(".rings", "gateway-helper.sock")
+}
+
+/// Deserialize the `gateway:` section when compiled without the `tun` feature.
+///
+/// Accepts an absent or disabled (`enabled: false` / omitted) section written by `rings init`,
+/// while failing closed if `enabled: true`.
+#[cfg(not(feature = "tun"))]
+fn deserialize_disabled_gateway_section<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<std::convert::Infallible>, D::Error>
+where D: serde::Deserializer<'de> {
+    let Some(section) =
+        Option::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
+    else {
+        return Ok(None);
+    };
+    if section
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(serde::de::Error::custom(
+            "gateway.enabled = true requires building with the `tun` Cargo feature",
+        ));
+    }
+    Ok(None)
+}
+
+#[cfg(all(test, not(feature = "tun")))]
+#[allow(clippy::missing_docs_in_private_items)]
+mod disabled_tun_config_tests {
+    use super::Config;
+
+    #[test]
+    fn disabled_gateway_section_is_accepted_and_enabled_fails_closed() {
+        let base = Config::new("delegatee_key");
+        let yaml = serde_saphyr::to_string(&base);
+        assert!(yaml.is_ok());
+        if let Ok(yaml) = yaml {
+            let with_disabled = format!("{yaml}\ngateway:\n  enabled: false\n");
+            let parsed: std::result::Result<Config, _> = serde_saphyr::from_str(&with_disabled);
+            assert!(parsed.is_ok());
+
+            let with_enabled = format!("{yaml}\ngateway:\n  enabled: true\n");
+            let rejected: std::result::Result<Config, _> = serde_saphyr::from_str(&with_enabled);
+            assert!(rejected.is_err());
+        }
+    }
 }
 
 /// Builds the default storage path under the user home directory.
@@ -272,28 +332,39 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onion_http_proxy_addr: Option<String>,
     /// Timeout for reading HTTP CONNECT headers in seconds.
-    #[serde(default = "crate::onion::proxy::http::default_connect_header_timeout_secs")]
+    #[serde(default = "crate::onion::proxy::default_connect_header_timeout_secs")]
     pub onion_http_proxy_header_timeout_secs: u64,
     /// Maximum simultaneous HTTP CONNECT proxy connections.
-    #[serde(default = "crate::onion::proxy::http::default_max_connect_connections")]
+    #[serde(default = "crate::onion::proxy::default_max_connect_connections")]
     pub onion_http_proxy_max_connections: usize,
     /// Native TUN gateway section; `rings init` writes it disabled, and it starts a gateway in
     /// the same foreground lifecycle only under `enabled: true` or `--gateway`. Older configs
     /// without the section load as `None`.
+    #[cfg(feature = "tun")]
     #[serde(
         default,
         deserialize_with = "deserialize_gateway_section",
         skip_serializing_if = "Option::is_none"
     )]
     pub gateway: Option<NativeGatewayConfig>,
+    /// Disabled-only placeholder for the `gateway:` section when built without `tun`.
+    #[cfg(not(feature = "tun"))]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_disabled_gateway_section",
+        skip_serializing
+    )]
+    pub gateway: Option<std::convert::Infallible>,
     /// Managed bootstrap targets `rings run` keeps reachable for the life of the process.
     #[serde(default)]
     pub bootstrap: BootstrapConfig,
     /// The services this node serves at `<did>.<zone>` through DNS relays (#1049); absent, it
     /// announces nothing.
+    #[cfg(feature = "dns")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<ServicesConfig>,
     /// The DNS relay this node runs for its zones (#1049), if any.
+    #[cfg(feature = "dns")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_relay: Option<DnsRelayConfig>,
     /// Virtual DHT positions per storage owner.
@@ -417,12 +488,17 @@ impl Config {
             onion_exit_policy: crate::onion::default_onion_exit_policy(),
             onion_http_proxy_addr: None,
             onion_http_proxy_header_timeout_secs:
-                crate::onion::proxy::http::default_connect_header_timeout_secs(),
-            onion_http_proxy_max_connections:
-                crate::onion::proxy::http::default_max_connect_connections(),
+                crate::onion::proxy::default_connect_header_timeout_secs(),
+            onion_http_proxy_max_connections: crate::onion::proxy::default_max_connect_connections(
+            ),
+            #[cfg(feature = "tun")]
             gateway: Some(NativeGatewayConfig::disabled_default()),
+            #[cfg(not(feature = "tun"))]
+            gateway: None,
             bootstrap: BootstrapConfig::default(),
+            #[cfg(feature = "dns")]
             services: None,
+            #[cfg(feature = "dns")]
             dns_relay: None,
             dht_virtual_nodes: DEFAULT_STORAGE_VIRTUAL_POSITIONS_PER_OWNER,
             origin_quota: OriginQuotaConfig::default(),
@@ -439,6 +515,7 @@ impl Config {
     ///
     /// Law: `enabled_gateway() = Some(g) ⟺ gateway = Some(g) ∧ g.enabled`. `--gateway` sets
     /// `enabled` before this is consulted, so the flag and the field select the same runner.
+    #[cfg(feature = "tun")]
     pub fn enabled_gateway(&self) -> Option<&NativeGatewayConfig> {
         self.gateway.as_ref().filter(|gateway| gateway.enabled)
     }

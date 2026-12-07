@@ -1,6 +1,6 @@
-# rings-gateway
+# rings-tun
 
-`rings-gateway` is the native packet-to-stream gateway used by Rings nodes. It forwards
+`rings-tun` is the native packet-to-stream gateway used by Rings nodes. It forwards
 explicitly selected IPv4/TCP flows through Rings Onion loops. The packet mechanism does not
 imply one routing policy: the Rings gateway contract is selective routing and has no full-tunnel
 or kill-switch mode.
@@ -66,7 +66,7 @@ target. Optional DNS integration therefore needs a dedicated synthetic prefix an
 wrap systemd, launchd, the Windows Service Control Manager, or another supervisor.
 
 On Linux and macOS, privileged interface and route effects are isolated in the separately launched
-`gateway-config-unix` foreground helper. The node keeps one mode-0600 Unix socket connected for the
+`rings-tun-helper` foreground helper. The node keeps one mode-0600 Unix socket connected for the
 gateway lease. The helper creates the TUN/utun interface, installs only `included_routes`, passes
 the packet descriptor with `SCM_RIGHTS`, and owns cleanup. A normal teardown removes owned routes
 in reverse order. A node disconnect leaves the interface and selected routes alive so those
@@ -83,21 +83,21 @@ The helper never invokes privilege elevation. Operators choose the narrow mechan
 Build and run a Unix helper for one node lifecycle:
 
 ```bash
-cargo build --release -p rings-gateway --bin gateway-config-unix
+cargo build --release -p rings-tun --bin rings-tun-helper
 
 # Linux
-sudo setcap cap_net_admin=ep target/release/gateway-config-unix
-target/release/gateway-config-unix \
+sudo setcap cap_net_admin=ep target/release/rings-tun-helper
+target/release/rings-tun-helper \
   --socket "$HOME/.rings/gateway-helper.sock" \
   --ledger "$HOME/.rings/gateway-routes.json" \
   --interface rings0
 
 # macOS
-sudo install -d -o root -g wheel -m 0755 /var/db/rings-gateway
-sudo target/release/gateway-config-unix \
-  --socket "/var/db/rings-gateway/helper-$(id -u).sock" \
+sudo install -d -o root -g wheel -m 0755 /var/db/rings-tun
+sudo target/release/rings-tun-helper \
+  --socket "/var/db/rings-tun/helper-$(id -u).sock" \
   --socket-owner "$(id -u)" \
-  --ledger "/var/db/rings-gateway/routes-$(id -u).json"
+  --ledger "/var/db/rings-tun/routes-$(id -u).json"
 ```
 
 Both direct parents must belong to the helper's effective UID. Every canonicalized ancestor must
@@ -142,7 +142,7 @@ gateway:
   flow_idle_timeout: 300
   tcp_buffer_bytes: 65536
   # Must match the foreground helper's --socket path on Linux/macOS.
-  unix_helper_socket: "/var/db/rings-gateway/helper-501.sock"
+  unix_helper_socket: "/var/db/rings-tun/helper-501.sock"
   # Used directly on Windows; the Unix helper owns its separate --ledger path.
   route_ledger_path: "~/.rings/gateway-routes.json"
   status_refresh_secs: 2
@@ -222,7 +222,7 @@ IO or public Onion throughput. See [`BENCHMARKS.md`](BENCHMARKS.md).
 ```bash
 RINGS_GATEWAY_BENCH_FLOWS=256 \
 RINGS_GATEWAY_BENCH_BYTES_PER_FLOW=1024 \
-cargo run --release -p rings-gateway --features test-support --example gateway-bench
+cargo run --release -p rings-tun --features test-support --example gateway-bench
 ```
 
 The native node integration test uses real WebRTC processors, a guard-closed Onion loop over three

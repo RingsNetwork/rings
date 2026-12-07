@@ -8,7 +8,7 @@ Rings Node (The node service of Rings Network)
 
 [![rings-node](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml/badge.svg)](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml)
 [![cargo](https://img.shields.io/crates/v/rings-node.svg)](https://crates.io/crates/rings-node)
-[![docs](https://docs.rs/rings-node/badge.svg?version=1.0.0-pre.16)](https://docs.rs/rings-node/1.0.0-pre.16/rings_node/)
+[![docs](https://docs.rs/rings-node/badge.svg?version=1.0.0-pre.17)](https://docs.rs/rings-node/1.0.0-pre.17/rings_node/)
 ![GitHub](https://img.shields.io/github/license/RingsNetwork/rings)
 
 
@@ -18,7 +18,7 @@ For protocol details, see the [Rings Whitepaper](https://rings.rs/papers/rings/)
 For security assumptions, supported deployment models, and the Sybil-resistance
 boundary, see the repository [threat model](../../SECURITY.md).
 
-In addition to Chord overlay routing, Storage, and PubSub, `rings-node` exposes Sphinx onion routing (`onion`), generic `onion::udp` exits (`- udp`), Kleisli `invoke` pipelines (`OnionInvokeOffer`, `OnionInvokePipeline`), the DNS relay (`dns_relay`), and the native TUN packet gateway (`rings-gateway`). For an interactive terminal console against a running node, see [`rings-tui`](../tui/README.md); for TURN/onion-ticket services, see [`rings-turn-service`](../turn-service/README.md).
+In addition to Chord overlay routing, Storage, and PubSub, `rings-node` exposes Sphinx onion routing (`onion`), generic `onion::udp` exits (`- udp`), Kleisli `invoke` pipelines (`OnionInvokeOffer`, `OnionInvokePipeline`), the DNS relay (`dns_relay`), and the native TUN packet gateway (`rings-tun`). For an interactive terminal console against a running node, see [`rings-tui`](../tui/README.md); for TURN/onion-ticket services, see [`rings-turn-service`](../turn-service/README.md).
 
 ## Installation
 
@@ -141,5 +141,5 @@ gateway:
 
 `rings run --gateway` enables the section for that run without editing the file. On a config
 written before this section existed, `--gateway` fails and prints the section to append. The
-[rings-gateway](../gateway/README.md) README covers the capture contract, the Unix helper, and
+[rings-tun](../gateway/README.md) README covers the capture contract, the Unix helper, and
 the capabilities a TUN device needs; none of that is granted by the section itself.

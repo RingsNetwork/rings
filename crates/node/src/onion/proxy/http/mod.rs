@@ -19,20 +19,10 @@ use crate::processor::Processor;
 
 /// Maximum byte length accepted for an incoming HTTP CONNECT request header.
 const MAX_CONNECT_HEADER_BYTES: usize = 8192;
-/// Default deadline for receiving a complete CONNECT header.
-pub const DEFAULT_CONNECT_HEADER_TIMEOUT_SECS: u64 = 10;
-/// Default concurrent connection bound for the native CONNECT ingress.
-pub const DEFAULT_MAX_CONNECT_CONNECTIONS: usize = 1024;
-
-/// Return the default CONNECT header deadline in seconds.
-pub const fn default_connect_header_timeout_secs() -> u64 {
-    DEFAULT_CONNECT_HEADER_TIMEOUT_SECS
-}
-
-/// Return the default native CONNECT ingress concurrency bound.
-pub const fn default_max_connect_connections() -> usize {
-    DEFAULT_MAX_CONNECT_CONNECTIONS
-}
+pub use super::default_connect_header_timeout_secs;
+pub use super::default_max_connect_connections;
+pub use super::DEFAULT_CONNECT_HEADER_TIMEOUT_SECS;
+pub use super::DEFAULT_MAX_CONNECT_CONNECTIONS;
 
 /// Runtime options for the native onion HTTP CONNECT proxy.
 #[derive(Clone, Debug, Eq, PartialEq)]

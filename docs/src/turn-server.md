@@ -6,7 +6,22 @@
 
 ## Running `rings-turn`
 
-Build or install the `rings-turn` binary from the workspace:
+Official GitHub Release builds of `rings` (`rings-cli`, default `full` features) include both the
+standalone TURN server and the overlay TURN service/client commands under `rings turn`:
+
+```bash
+# Standalone RFC 5766 TURN server
+rings turn server --listen 0.0.0.0:3478 --public-ip 203.0.113.10
+
+# Overlay TURN service daemon, DHT discovery, anonymous onion ticket acquisition, and lease signing
+rings turn init --public-ip 203.0.113.10
+rings turn run -c rings-turn-service.yaml
+rings turn lookup -c ~/.rings/config.yaml
+rings turn ticket -c ~/.rings/config.yaml --json
+rings turn sign --ticket-key <64-hex> --did 0x... "turn://203.0.113.10:3478?kem=<base58>" --json
+```
+
+You can also build or install the standalone `rings-turn` binary directly from the workspace:
 
 ```bash
 cargo build --release -p rings-turn --bin rings-turn

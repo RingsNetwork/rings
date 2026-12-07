@@ -26,9 +26,9 @@ steering traffic until you list a prefix in `included_routes`. A TUN device also
 `CAP_NET_ADMIN` on Linux or the foreground helper described below; the configuration grants
 neither.
 
-The rest of this page is the operator guide from the `rings-gateway` crate.
+The rest of this page is the operator guide from the `rings-tun` crate.
 
-{{#include ../../crates/gateway/README.md:operator-guide}}
+{{#include ../../crates/tun/README.md:operator-guide}}
 
 ### Health and rejection diagnostics
 
@@ -38,11 +38,11 @@ health projection without restarting the packet interface. Inspect the shared st
 current health.
 
 Every captured-flow reset names its cause in `last_flow_reset` and in an info-level
-`rings_gateway::runtime` event. A silent client ends a flow as `idle-timeout` only when its onion
+`rings_tun::runtime` event. A silent client ends a flow as `idle-timeout` only when its onion
 stream was open and healthy; the same silence names what the flow was waiting on otherwise:
 `handshake-expired`, `open-expired` while the onion stream was still opening, `stream-stalled`
 while a frame of the stream was known missing, and `stream-reset` once its onion session had failed.
-Enable debug tracing for `rings_gateway::runtime` to also see typed packet-drop and
+Enable debug tracing for `rings_tun::runtime` to also see typed packet-drop and
 flow-rejection reasons. These events contain neither packet bodies nor destination addresses. Configuration
 is checked at runtime construction before resource allocation; standalone server and TCP stack
 construction also reject invalid configuration.

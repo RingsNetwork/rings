@@ -52,7 +52,7 @@ pub(crate) mod directory;
 mod entry_guard;
 pub(crate) mod exit_accounting;
 mod failure;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, feature = "tun"))]
 mod gateway;
 #[cfg(any(rings_native, rings_browser))]
 pub mod https;
@@ -82,7 +82,7 @@ pub use entry_guard::OnionEntryGuardStorage;
 pub(crate) use entry_guard::OnionEntryGuards;
 pub use failure::OnionExitFailure;
 pub use failure::OnionRouteError;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, feature = "tun"))]
 pub use gateway::NativeOnionGatewayConnector;
 pub use invoke_descriptor::OnionInvokeDescriptor;
 pub use invoke_descriptor::OnionInvokeDescriptorBody;

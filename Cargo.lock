@@ -4514,7 +4514,7 @@ dependencies = [
 
 [[package]]
 name = "rings-aez"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "aes",
  "subtle",
@@ -4525,11 +4525,26 @@ dependencies = [
 
 [[package]]
 name = "rings-algebra"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
+
+[[package]]
+name = "rings-cli"
+version = "1.0.0-pre.17"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dotenvy",
+ "futures",
+ "rings-node",
+ "rings-tui",
+ "rings-turn",
+ "rings-turn-service",
+ "tokio",
+]
 
 [[package]]
 name = "rings-codec"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "postcard",
  "serde",
@@ -4537,7 +4552,7 @@ dependencies = [
 
 [[package]]
 name = "rings-core"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "async-lock",
  "async-recursion",
@@ -4593,7 +4608,7 @@ dependencies = [
 
 [[package]]
 name = "rings-crypto"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",
@@ -4634,7 +4649,7 @@ dependencies = [
 
 [[package]]
 name = "rings-derive"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4643,7 +4658,7 @@ dependencies = [
 
 [[package]]
 name = "rings-dns-relay"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "async-trait",
  "hickory-proto",
@@ -4664,31 +4679,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "rings-gateway"
-version = "1.0.0-pre.16"
-dependencies = [
- "async-trait",
- "ipnet",
- "nix 0.31.3",
- "route_manager",
- "serde",
- "serde_json",
- "smoltcp",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
- "tun-rs",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "rings-logo"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 
 [[package]]
 name = "rings-mailbox-example"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4721,7 +4717,7 @@ dependencies = [
 
 [[package]]
 name = "rings-measure"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "serde",
  "serde_json",
@@ -4731,7 +4727,7 @@ dependencies = [
 
 [[package]]
 name = "rings-native-example"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "async-trait",
  "base64 0.13.1",
@@ -4746,7 +4742,7 @@ dependencies = [
 
 [[package]]
 name = "rings-network-policy"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "thiserror 1.0.69",
  "url",
@@ -4754,7 +4750,7 @@ dependencies = [
 
 [[package]]
 name = "rings-node"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "anyhow",
  "arrayref",
@@ -4768,7 +4764,6 @@ dependencies = [
  "chacha20 0.9.1",
  "chacha20poly1305",
  "clap",
- "dotenvy",
  "futures",
  "hkdf 0.13.0",
  "hmac 0.13.0",
@@ -4788,13 +4783,13 @@ dependencies = [
  "rings-core",
  "rings-derive",
  "rings-dns-relay",
- "rings-gateway",
  "rings-measure",
  "rings-network-policy",
  "rings-rpc",
  "rings-runtime",
  "rings-test-support",
  "rings-transport",
+ "rings-tun",
  "rings-turn",
  "serde",
  "serde-reflection",
@@ -4827,7 +4822,7 @@ dependencies = [
 
 [[package]]
 name = "rings-relay-example"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "rings-core",
  "rings-node",
@@ -4836,7 +4831,7 @@ dependencies = [
 
 [[package]]
 name = "rings-rpc"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "async-trait",
  "base64 0.13.1",
@@ -4861,7 +4856,7 @@ dependencies = [
 
 [[package]]
 name = "rings-runtime"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "futures",
  "futures-timer",
@@ -4876,7 +4871,7 @@ dependencies = [
 
 [[package]]
 name = "rings-test-support"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "futures",
  "rings-core",
@@ -4885,7 +4880,7 @@ dependencies = [
 
 [[package]]
 name = "rings-transport"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4922,7 +4917,7 @@ dependencies = [
 
 [[package]]
 name = "rings-tui"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "async-trait",
  "base64 0.13.1",
@@ -4944,8 +4939,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rings-tun"
+version = "1.0.0-pre.17"
+dependencies = [
+ "async-trait",
+ "ipnet",
+ "nix 0.31.3",
+ "route_manager",
+ "serde",
+ "serde_json",
+ "smoltcp",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tun-rs",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rings-turn"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "async-trait",
  "base58-monero",
@@ -4972,7 +4986,7 @@ dependencies = [
 
 [[package]]
 name = "rings-turn-service"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5012,7 +5026,7 @@ dependencies = [
 
 [[package]]
 name = "rings-webview"
-version = "1.0.0-pre.16"
+version = "1.0.0-pre.17"
 dependencies = [
  "async-trait",
  "chrono",

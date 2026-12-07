@@ -1,6 +1,6 @@
 [package]
-name = "rings-gateway"
-description = "Native packet gateway runtime for Rings onion TCP streams."
+name = "rings-tun"
+description = "Native L3 TUN packet ingress runtime for Rings onion TCP streams."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -13,7 +13,7 @@ homepage.workspace = true
 workspace = true
 
 [features]
-# In-memory packet fixtures (`rings_gateway::testing`) for tests and the benchmark.
+# In-memory packet fixtures (`rings_tun::testing`) for tests and the benchmark.
 test-support = []
 
 [dependencies]
@@ -57,6 +57,6 @@ name = "gateway-bench"
 required-features = ["test-support"]
 
 [[bin]]
-name = "gateway-config-unix"
-path = "bin/gateway-config-unix.rs"
+name = "rings-tun-helper"
+path = "bin/rings-tun-helper.rs"
 required-features = []

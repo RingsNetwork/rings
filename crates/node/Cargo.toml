@@ -1,6 +1,5 @@
 [package]
 name = "rings-node"
-default-run = "rings"
 description = """
 Rings is a browser-native, structured peer-to-peer network: browser tabs and native daemons find each other by DID and talk over WebRTC, routed by a Chord DHT.
 """
@@ -22,16 +21,15 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["node_default"]
-ffi = ["node"]
+ffi = ["node_default"]
 # Compatibility alias retained so existing browser build invocations resolve cleanly.
 console_error_panic_hook = []
-node_default = ["node"]
+node_default = ["node", "tun", "dns", "proxy", "exit"]
 node = [
     "tokio",
     "tokio-util",
     "tower-http",
     "clap",
-    "dep:dotenvy",
     "dep:reqwest",
     "reqwest/json",
     "reqwest/rustls-tls-webpki-roots-no-provider",
@@ -40,21 +38,23 @@ node = [
     "lazy_static",
     "dep:axum",
     "rings-core/default",
-    "dep:rings-dns-relay",
-    "dep:rings-gateway",
     "rings-rpc/std",
     "rings-derive/default",
     "rings-runtime/tokio",
     "rings-transport/native-webrtc",
     "home",
 ]
+tun = ["node", "dep:rings-tun"]
+dns = ["node", "dep:rings-dns-relay"]
+proxy = ["node"]
+exit = ["node"]
 
 # Test transport: runs the native node over rings-core's in-memory dummy transport instead of
 # webrtc-rs, for the processor tests' controlled delivery (#883). It is not a production
 # configuration: the `rings` binary refuses to build with it. It also excludes `ffi` (a
 # `compile_error!` in lib.rs), so `--all-features` does not build this crate; CI names its
 # feature sets explicitly.
-dummy = ["node", "rings-core/dummy", "rings-transport/dummy"]
+dummy = ["node_default", "rings-core/dummy", "rings-transport/dummy"]
 browser_default = ["browser"]
 browser = [
     "backtrace",
@@ -124,7 +124,6 @@ async-stream = { version = "0.3.2", optional = true }
 axum = { version = "0.8.9", optional = true }
 backtrace = { version = "0.3.6", optional = true }
 clap = { version = "4.0.14", features = ["derive", "env"], optional = true }
-dotenvy = { version = "0.15.7", optional = true }
 home = { version = "0.5.5", optional = true }
 lazy_static = { version = "1.4.0", optional = true }
 reqwest = { version = "0.12.22", optional = true, default-features = false }
@@ -150,7 +149,7 @@ web-sys = { version = "0.3.64", optional = true, features = [
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 rings-dns-relay = { workspace = true, optional = true }
-rings-gateway = { workspace = true, optional = true }
+rings-tun = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -169,7 +168,7 @@ wasm-bindgen-test = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 ppp = "2.3.0"
-rings-gateway = { workspace = true, features = ["test-support"] }
+rings-tun = { workspace = true, features = ["test-support"] }
 # Format reflection for the wire golden vectors (#1141).
 serde-reflection = "0.6.0"
 stateright = "0.31.0"
@@ -178,11 +177,6 @@ tokio = { version = "1.50.0", features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2"
-
-[[bin]]
-name = "rings"
-path = "bin/rings.rs"
-required-features = ["node"]
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false

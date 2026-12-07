@@ -1,0 +1,44 @@
+[package]
+name = "rings-cli"
+default-run = "rings"
+description = "Unified Rings Network CLI composing node, TUI, and TURN capabilities via Cargo feature flags."
+readme = "README.md"
+keywords = ["Chord", "DHT", "Web3", "P2P", "CLI"]
+categories = ["command-line-interface", "network-programming"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "rings"
+path = "src/main.rs"
+
+[features]
+default = ["full"]
+full = ["node", "tun", "dns", "proxy", "exit", "tui", "turn"]
+node = ["dep:rings-node", "dep:futures"]
+tun = ["node", "rings-node/tun"]
+dns = ["node", "rings-node/dns"]
+proxy = ["node", "rings-node/proxy"]
+exit = ["node", "rings-node/exit"]
+tui = ["dep:rings-tui"]
+turn = ["turn-server", "turn-service"]
+turn-server = ["dep:rings-turn"]
+turn-service = ["dep:rings-turn-service"]
+
+[dependencies]
+anyhow = "1.0.45"
+clap = { version = "4.0.14", features = ["derive", "env"] }
+dotenvy = "0.15.7"
+futures = { version = "0.3.21", features = ["alloc"], optional = true }
+rings-node = { workspace = true, features = ["node"], optional = true }
+rings-tui = { workspace = true, optional = true }
+rings-turn = { workspace = true, features = ["cli"], optional = true }
+rings-turn-service = { workspace = true, features = ["cli"], optional = true }
+tokio = { version = "1.50.0", features = ["macros", "rt", "rt-multi-thread", "io-util", "io-std", "signal"] }

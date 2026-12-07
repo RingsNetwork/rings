@@ -145,6 +145,7 @@ impl OnionAlgebra {
     }
 
     /// Register `interpretation` as `⟦symbol⟧` for a world-facing symbol.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) fn register(
         mut self,
         symbol: OnionServiceName,

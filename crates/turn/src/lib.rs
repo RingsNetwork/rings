@@ -14,6 +14,8 @@
 
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 mod auth;
+#[cfg(all(feature = "cli", not(target_family = "wasm")))]
+pub mod cli;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 mod config;
 mod credentials;

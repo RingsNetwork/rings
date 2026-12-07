@@ -196,14 +196,14 @@ class PublishGraphGuards(unittest.TestCase):
 
     def test_missing_publishable_crate_fails(self):
         result = self.run_publish_check(
-            RINGS_PUBLISH_CRATES="rings-derive rings-codec rings-measure rings-gateway rings-webview rings-transport rings-core rings-rpc rings-node"
+            RINGS_PUBLISH_CRATES="rings-derive rings-codec rings-measure rings-tun rings-webview rings-transport rings-core rings-rpc rings-node"
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("publishable workspace crates missing from CRATES", result.stderr)
 
     def test_out_of_order_publish_list_fails(self):
         result = self.run_publish_check(
-            RINGS_PUBLISH_CRATES="rings-node rings-derive rings-algebra rings-codec rings-crypto rings-measure rings-runtime rings-aez rings-network-policy rings-dns-relay rings-gateway rings-webview rings-transport rings-core rings-turn rings-rpc rings-turn-service rings-tui"
+            RINGS_PUBLISH_CRATES="rings-node rings-derive rings-algebra rings-codec rings-crypto rings-measure rings-runtime rings-aez rings-network-policy rings-dns-relay rings-tun rings-webview rings-transport rings-core rings-turn rings-rpc rings-turn-service rings-tui rings-cli"
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("publish order violation", result.stderr)

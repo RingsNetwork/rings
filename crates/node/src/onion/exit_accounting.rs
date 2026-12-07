@@ -49,6 +49,7 @@ pub(crate) struct OnionExitAccounting {
     /// The counters, shared by every lease.
     limiter: Arc<Mutex<ExitLimiter>>,
     /// Injected epoch clock capability for byte-window accounting.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     clock: SharedClock,
 }
 
@@ -101,13 +102,17 @@ impl Drop for OnionExitLease {
 impl OnionExitAccounting {
     /// Construct an exit accounting gate driven by `clock`.
     pub(crate) fn new_with_clock(clock: SharedClock) -> Self {
+        #[cfg(not(any(test, not(rings_native), feature = "exit")))]
+        let _ = clock;
         Self {
             limiter: Arc::new(Mutex::new(ExitLimiter::default())),
+            #[cfg(any(test, not(rings_native), feature = "exit"))]
             clock,
         }
     }
 
     /// Current Unix epoch timestamp in milliseconds on the accounting gate's clock.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) fn now_ms(&self) -> u128 {
         self.clock.now_ms()
     }
@@ -169,6 +174,7 @@ impl OnionExitAccounting {
     /// # Errors
     ///
     /// A poisoned lock.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) fn remaining_bytes(
         &self,
         policy: &OnionExitPolicy,

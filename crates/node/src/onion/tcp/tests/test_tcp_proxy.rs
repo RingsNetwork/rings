@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use rings_gateway::BoxGatewayDuplex;
+use rings_tun::BoxGatewayDuplex;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 

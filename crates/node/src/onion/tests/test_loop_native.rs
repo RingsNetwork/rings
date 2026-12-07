@@ -318,7 +318,7 @@ async fn test_caller_apis_open_tcp_and_https_sessions_at_chosen_loop_class() -> 
     )
     .await?;
     let (local, mut peer) = tokio::io::duplex(64 * 1024);
-    let local: rings_gateway::BoxGatewayDuplex = Box::new(local);
+    let local: rings_tun::BoxGatewayDuplex = Box::new(local);
     opened.relay(local);
     let sent = (0..payload_len)
         .map(|index| u8::try_from(index % 251).expect("small"))

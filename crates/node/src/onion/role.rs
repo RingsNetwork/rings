@@ -273,9 +273,16 @@ impl OnionExitOffer {
 }
 
 /// Return whether this node's runtime interprets the world-facing `service`: a native runtime
-/// interprets every one, a browser runtime, which has `fetch` but no sockets, only `https`.
+/// interprets every one when compiled with the `exit` feature (and none without it); a browser
+/// runtime, which has `fetch` but no sockets, interprets only `https`.
 pub(crate) fn runtime_interprets(service: &OnionServiceName) -> bool {
-    cfg!(not(rings_browser)) || *service == OnionServiceName::https()
+    if cfg!(rings_native) {
+        cfg!(feature = "exit")
+    } else if cfg!(rings_browser) {
+        *service == OnionServiceName::https()
+    } else {
+        true
+    }
 }
 
 impl OnionRole<OnionExitOffer> {
@@ -436,5 +443,17 @@ mod tests {
         }
         assert!(!OnionRole::<u8, u8>::Client.registers_relay());
         assert!(OnionRole::<u8, u8>::Relay.registers_relay());
+    }
+
+    #[cfg(all(rings_native, not(feature = "exit")))]
+    #[test]
+    fn test_runtime_interprets_rejects_all_exits_without_exit_feature() {
+        for service in [
+            OnionServiceName::tcp(),
+            OnionServiceName::udp(),
+            OnionServiceName::https(),
+        ] {
+            assert!(!runtime_interprets(&service));
+        }
     }
 }
