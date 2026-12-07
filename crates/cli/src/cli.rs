@@ -86,7 +86,8 @@ pub(crate) enum TurnSubcommand {
     #[cfg(feature = "turn-server")]
     Server(Box<rings_turn::cli::ServerArgs>),
     /// Mint a `turn://tkt-...:<credential>@host:port` stateless AEAD lease URL from `--ticket-key`.
-    #[cfg(feature = "turn-server")]
+    /// Only exposed when built without `turn-service`, which provides the canonical `sign` command.
+    #[cfg(all(feature = "turn-server", not(feature = "turn-service")))]
     Mint(rings_turn::cli::MintArgs),
     /// Overlay TURN service daemon and ticket client commands (`rings-turn-service`).
     #[cfg(feature = "turn-service")]

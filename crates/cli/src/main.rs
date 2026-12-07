@@ -63,7 +63,7 @@ impl TurnSubcommand {
         match self {
             #[cfg(feature = "turn-server")]
             Self::Server(args) => Ok(rings_turn::cli::run_server(*args).await?),
-            #[cfg(feature = "turn-server")]
+            #[cfg(all(feature = "turn-server", not(feature = "turn-service")))]
             Self::Mint(args) => Ok(rings_turn::cli::run_mint(&args)?),
             #[cfg(feature = "turn-service")]
             Self::Service(service_cmd) => rings_turn_service::cli::run_command(service_cmd).await,

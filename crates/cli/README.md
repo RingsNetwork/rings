@@ -14,7 +14,7 @@ Unified command-line interface (`rings`) for Rings Network.
 - `exit`: public internet Onion exit worlds (`tcp`, `udp`, `https`)
 - `tui`: interactive terminal UI (`rings tui`)
 - `turn`: enables both `turn-server` and `turn-service`
-- `turn-server`: standalone RFC 5766 TURN server and operator lease minting (`rings turn server`, `rings turn mint`; zero `rings-node` dependency)
+- `turn-server`: standalone RFC 5766 TURN server (`rings turn server`, plus `rings turn mint` when `turn-service` is not enabled; zero `rings-node` dependency)
 - `turn-service`: overlay TURN service daemon, DHT discovery, and anonymous Sphinx `turn.ticket` client (`rings turn init`, `rings turn run`, `rings turn lookup`, `rings turn ticket`, `rings turn sign`)
 
 ## Building
