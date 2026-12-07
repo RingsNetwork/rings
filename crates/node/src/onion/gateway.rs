@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use rings_gateway::BoxGatewayDuplex;
-use rings_gateway::BoxOnionStreamProbe;
-use rings_gateway::FlowId;
-use rings_gateway::GatewayError;
-use rings_gateway::OnionStreamCondition;
-use rings_gateway::OnionStreamConnector;
-use rings_gateway::OnionStreamProbe;
+use rings_tun::BoxGatewayDuplex;
+use rings_tun::BoxOnionStreamProbe;
+use rings_tun::FlowId;
+use rings_tun::GatewayError;
+use rings_tun::OnionStreamCondition;
+use rings_tun::OnionStreamConnector;
+use rings_tun::OnionStreamProbe;
 
 use crate::onion::native::NativeOnionCircuitHandle;
 use crate::onion::session::witness::OnionSessionCondition;

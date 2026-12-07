@@ -1,6 +1,5 @@
 [package]
 name = "rings-node"
-default-run = "rings"
 description = """
 Rings is a browser-native, structured peer-to-peer network: browser tabs and native daemons find each other by DID and talk over WebRTC, routed by a Chord DHT.
 """
@@ -31,7 +30,6 @@ node = [
     "tokio-util",
     "tower-http",
     "clap",
-    "dep:dotenvy",
     "dep:reqwest",
     "reqwest/json",
     "reqwest/rustls-tls-webpki-roots-no-provider",
@@ -41,7 +39,7 @@ node = [
     "dep:axum",
     "rings-core/default",
     "dep:rings-dns-relay",
-    "dep:rings-gateway",
+    "dep:rings-tun",
     "rings-rpc/std",
     "rings-derive/default",
     "rings-runtime/tokio",
@@ -124,7 +122,6 @@ async-stream = { version = "0.3.2", optional = true }
 axum = { version = "0.8.9", optional = true }
 backtrace = { version = "0.3.6", optional = true }
 clap = { version = "4.0.14", features = ["derive", "env"], optional = true }
-dotenvy = { version = "0.15.7", optional = true }
 home = { version = "0.5.5", optional = true }
 lazy_static = { version = "1.4.0", optional = true }
 reqwest = { version = "0.12.22", optional = true, default-features = false }
@@ -150,7 +147,7 @@ web-sys = { version = "0.3.64", optional = true, features = [
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 rings-dns-relay = { workspace = true, optional = true }
-rings-gateway = { workspace = true, optional = true }
+rings-tun = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -169,7 +166,7 @@ wasm-bindgen-test = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 ppp = "2.3.0"
-rings-gateway = { workspace = true, features = ["test-support"] }
+rings-tun = { workspace = true, features = ["test-support"] }
 # Format reflection for the wire golden vectors (#1141).
 serde-reflection = "0.6.0"
 stateright = "0.31.0"
@@ -178,11 +175,6 @@ tokio = { version = "1.50.0", features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2"
-
-[[bin]]
-name = "rings"
-path = "bin/rings.rs"
-required-features = ["node"]
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false

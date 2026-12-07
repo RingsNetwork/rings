@@ -12,10 +12,10 @@ use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
 
-use rings_gateway::bindings::unix::UnixTunnelControl;
-use rings_gateway::bindings::unix::UnixTunnelOptions;
-use rings_gateway::bindings::EstablishedTunnel;
-use rings_gateway::bindings::TunnelControl;
+use rings_tun::bindings::unix::UnixTunnelControl;
+use rings_tun::bindings::unix::UnixTunnelOptions;
+use rings_tun::bindings::EstablishedTunnel;
+use rings_tun::bindings::TunnelControl;
 use support::assert_exact_capture_ledger;
 use support::capture_packet;
 use support::gateway_plan;
@@ -32,7 +32,7 @@ const HELPER_STATE_PARENT: &str = "/var/db";
 #[ignore = "requires root TUN/route privileges"]
 async fn privileged_helper_retains_and_recovers_a_disconnected_lease() -> TestResult {
     let directory = tempfile::Builder::new()
-        .prefix("rings-gateway-helper-")
+        .prefix("rings-tun-helper-")
         .tempdir_in(HELPER_STATE_PARENT)?;
     let socket = directory.path().join("helper.sock");
     let ledger = directory.path().join("routes.json");
@@ -66,7 +66,7 @@ async fn privileged_helper_retains_and_recovers_a_disconnected_lease() -> TestRe
     resumed
         .teardown(lease)
         .await
-        .map_err(rings_gateway::bindings::TeardownFailure::into_error)?;
+        .map_err(rings_tun::bindings::TeardownFailure::into_error)?;
     drop(device);
     helper.wait_for_success().await?;
 
@@ -86,7 +86,7 @@ struct HelperProcess {
 
 impl HelperProcess {
     fn spawn(socket: &Path, ledger: &Path) -> io::Result<Self> {
-        let child = Command::new(env!("CARGO_BIN_EXE_gateway-config-unix"))
+        let child = Command::new(env!("CARGO_BIN_EXE_rings-tun-helper"))
             .arg("--socket")
             .arg(socket)
             .arg("--ledger")
@@ -109,12 +109,12 @@ impl HelperProcess {
             if let Some(status) = self.child.try_wait()? {
                 self.reaped = true;
                 return Err(io::Error::other(format!(
-                    "gateway-config-unix exited before binding its socket: {status}"
+                    "rings-tun-helper exited before binding its socket: {status}"
                 )));
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::other(
-                    "timed out waiting for gateway-config-unix socket",
+                    "timed out waiting for rings-tun-helper socket",
                 ));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -127,7 +127,7 @@ impl HelperProcess {
             Some(status) => {
                 self.reaped = true;
                 Err(io::Error::other(format!(
-                    "gateway-config-unix exited while retaining a disconnected lease: {status}"
+                    "rings-tun-helper exited while retaining a disconnected lease: {status}"
                 )))
             }
         }
@@ -142,13 +142,13 @@ impl HelperProcess {
                     Ok(())
                 } else {
                     Err(io::Error::other(format!(
-                        "gateway-config-unix exited unsuccessfully: {status}"
+                        "rings-tun-helper exited unsuccessfully: {status}"
                     )))
                 };
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::other(
-                    "timed out waiting for gateway-config-unix to exit",
+                    "timed out waiting for rings-tun-helper to exit",
                 ));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

@@ -8,23 +8,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use rings_gateway::bindings::unix::UnixTunnelControl;
+use rings_tun::bindings::unix::UnixTunnelControl;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use rings_gateway::bindings::unix::UnixTunnelOptions;
-use rings_gateway::bindings::EstablishedTunnel;
+use rings_tun::bindings::unix::UnixTunnelOptions;
+use rings_tun::bindings::EstablishedTunnel;
 #[cfg(target_os = "windows")]
-use rings_gateway::bindings::NativeTunnelControl;
+use rings_tun::bindings::NativeTunnelControl;
 #[cfg(target_os = "windows")]
-use rings_gateway::bindings::NativeTunnelOptions;
-use rings_gateway::bindings::TeardownFailure;
-use rings_gateway::bindings::TunnelControl;
+use rings_tun::bindings::NativeTunnelOptions;
+use rings_tun::bindings::TeardownFailure;
+use rings_tun::bindings::TunnelControl;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-use rings_gateway::bindings::UnsupportedTunnelControl;
-use rings_gateway::ExitObservation;
-use rings_gateway::GatewayControlHandle;
-use rings_gateway::GatewayError;
-use rings_gateway::GatewayRuntime;
-use rings_gateway::GatewayStatusHandle;
+use rings_tun::bindings::UnsupportedTunnelControl;
+use rings_tun::ExitObservation;
+use rings_tun::GatewayControlHandle;
+use rings_tun::GatewayError;
+use rings_tun::GatewayRuntime;
+use rings_tun::GatewayStatusHandle;
 use tokio::sync::oneshot;
 
 use super::config::NativeGatewayConfig;
@@ -191,7 +191,7 @@ fn validate_status_refresh_secs(seconds: u64) -> Result<(), GatewayError> {
 }
 
 /// Finalizes tunnel device cleanup, intentionally leaking `device` if route teardown failed.
-fn finish_gateway_cleanup<D: rings_gateway::PacketIo>(
+fn finish_gateway_cleanup<D: rings_tun::PacketIo>(
     runtime: &mut GatewayRuntime,
     device: D,
     cleanup: Result<(), GatewayError>,

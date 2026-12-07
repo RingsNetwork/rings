@@ -8,7 +8,7 @@ COPY .cargo ./.cargo
 COPY crates ./crates
 COPY examples ./examples
 
-RUN cargo build -p rings-node --bin rings --features node --no-default-features --release
+RUN cargo build -p rings-cli --bin rings --features node --no-default-features --release
 
 FROM debian:trixie-slim AS runtime
 

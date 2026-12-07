@@ -18,7 +18,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use rings_core::chunk::ReassemblyLimits;
 use rings_core::utils::get_epoch_ms;
-use rings_gateway::GatewayStatusHandle;
+use rings_tun::GatewayStatusHandle;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
 

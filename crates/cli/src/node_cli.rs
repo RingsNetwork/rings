@@ -1,13 +1,10 @@
-//! The command line of the native node: the top-level parser, its subcommands, and the
-//! arguments each takes.
+//! Node-specific CLI argument definitions for `rings-cli`.
 
 use anyhow::Context;
 use clap::ArgAction;
 use clap::Args;
-use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
-use rings_node::logging::LogLevel;
 use rings_node::native::api_auth::load_api_token;
 use rings_node::native::cli::Client;
 use rings_node::native::config;
@@ -20,44 +17,6 @@ use rings_node::prelude::rings_core::delegation::DelegateeKey;
 use rings_node::prelude::rings_core::dht::Did;
 use rings_node::prelude::rings_core::ecc::SecretKey;
 use rings_node::prelude::rings_core::utils::get_epoch_ms;
-
-#[derive(Parser, Debug)]
-#[command(about, version, author)]
-pub(crate) struct Cli {
-    #[command(subcommand)]
-    pub(crate) command: Command,
-
-    #[arg(long, default_value_t = LogLevel::default(), value_enum, env)]
-    pub(crate) log_level: LogLevel,
-
-    #[arg(
-        long,
-        value_enum,
-        default_value = "multi-thread",
-        env,
-        help = "Tokio runtime scheduler for this process"
-    )]
-    pub(crate) runtime: RuntimeFlavor,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-pub(crate) enum RuntimeFlavor {
-    MultiThread,
-    CurrentThread,
-}
-
-impl RuntimeFlavor {
-    pub(crate) fn build(self) -> std::io::Result<tokio::runtime::Runtime> {
-        match self {
-            Self::MultiThread => tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build(),
-            Self::CurrentThread => tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build(),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum ReassemblyProfile {
@@ -102,41 +61,6 @@ pub(crate) fn payload_arg_or_stdin(value: &str) -> anyhow::Result<String> {
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
         .context("failed to read handshake payload from stdin")?;
     Ok(buf.trim().to_string())
-}
-
-#[derive(Subcommand, Debug)]
-#[command(rename_all = "kebab-case")]
-pub(crate) enum Command {
-    #[command(about = "Initializes a node with the given configuration.")]
-    Init(InitCommand),
-    #[command(about = "Creates a new delegatee signing key.")]
-    NewDelegation(NewDelegationCommand),
-    #[command(about = "Runs a foreground, composable Rings node.")]
-    Run(Box<RunCommand>),
-    #[command(about = "Provides chat room-like functionality on the Rings Network.")]
-    Pubsub(PubsubCommand),
-    #[command(about = "Connects to a remote peer.", subcommand)]
-    Connect(ConnectCommand),
-    #[command(about = "Manages peers on the network.", subcommand)]
-    Peer(PeerCommand),
-    #[command(about = "Sends a message to another peer.", subcommand)]
-    Send(SendCommand),
-    #[command(about = "Registers or looks up a service on the network.", subcommand)]
-    Service(ServiceCommand),
-    #[command(
-        about = "Reads raw normalized elements of a DHT registry topic.",
-        subcommand
-    )]
-    Registry(RegistryCommand),
-    #[command(
-        about = "Inspects onion exit descriptors or invokes 1-stage Kleisli onion loops.",
-        subcommand
-    )]
-    Onion(OnionCommand),
-    #[command(
-        about = "Show information of swarm. Include transport table, successors, predecessor, and finger table."
-    )]
-    Inspect(InspectCommand),
 }
 
 #[derive(Args, Debug)]

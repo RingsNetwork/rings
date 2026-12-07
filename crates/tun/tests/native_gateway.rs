@@ -4,10 +4,10 @@
 
 mod support;
 
-use rings_gateway::bindings::EstablishedTunnel;
-use rings_gateway::bindings::NativeTunnelControl;
-use rings_gateway::bindings::NativeTunnelOptions;
-use rings_gateway::bindings::TunnelControl;
+use rings_tun::bindings::EstablishedTunnel;
+use rings_tun::bindings::NativeTunnelControl;
+use rings_tun::bindings::NativeTunnelOptions;
+use rings_tun::bindings::TunnelControl;
 use support::assert_exact_capture_ledger;
 use support::capture_packet;
 use support::gateway_plan;
@@ -37,7 +37,7 @@ async fn privileged_native_tunnel_establishes_and_cleans_up() -> TestResult {
     control
         .teardown(lease)
         .await
-        .map_err(rings_gateway::bindings::TeardownFailure::into_error)?;
+        .map_err(rings_tun::bindings::TeardownFailure::into_error)?;
     drop(device);
 
     assert!(!interface_name.is_empty());

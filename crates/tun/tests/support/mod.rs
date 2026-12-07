@@ -4,10 +4,10 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 use std::time::Instant;
 
-use rings_gateway::bindings::NativePacketIo;
-use rings_gateway::GatewayPlan;
-use rings_gateway::Mtu;
-use rings_gateway::PacketIo;
+use rings_tun::bindings::NativePacketIo;
+use rings_tun::GatewayPlan;
+use rings_tun::Mtu;
+use rings_tun::PacketIo;
 
 pub const UNSELECTED_TARGET: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 pub const CAPTURE_TARGET: Ipv4Addr = Ipv4Addr::new(1, 0, 0, 1);

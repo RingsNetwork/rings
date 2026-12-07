@@ -3,8 +3,8 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use rings_gateway::GatewayConfig;
-use rings_gateway::GatewayPlan;
+use rings_tun::GatewayConfig;
+use rings_tun::GatewayPlan;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -82,7 +82,7 @@ pub struct NativeGatewayConfig {
     /// Durable journal used directly on Windows; on Unix the helper's `--ledger` is authoritative.
     #[serde(default = "default_gateway_route_ledger_path")]
     pub route_ledger_path: String,
-    /// Foreground `gateway-config-unix` control socket on Linux and macOS.
+    /// Foreground `rings-tun-helper` control socket on Linux and macOS.
     #[serde(default = "default_gateway_unix_helper_socket")]
     pub unix_helper_socket: String,
     /// Optional explicit Wintun DLL path on Windows; overrides `RINGS_GATEWAY_WINTUN_DLL`.

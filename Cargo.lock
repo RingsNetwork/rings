@@ -4528,6 +4528,21 @@ name = "rings-algebra"
 version = "1.0.0-pre.16"
 
 [[package]]
+name = "rings-cli"
+version = "1.0.0-pre.16"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dotenvy",
+ "futures",
+ "rings-node",
+ "rings-tui",
+ "rings-turn",
+ "rings-turn-service",
+ "tokio",
+]
+
+[[package]]
 name = "rings-codec"
 version = "1.0.0-pre.16"
 dependencies = [
@@ -4664,25 +4679,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rings-gateway"
-version = "1.0.0-pre.16"
-dependencies = [
- "async-trait",
- "ipnet",
- "nix 0.31.3",
- "route_manager",
- "serde",
- "serde_json",
- "smoltcp",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
- "tun-rs",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "rings-logo"
 version = "1.0.0-pre.16"
 
@@ -4768,7 +4764,6 @@ dependencies = [
  "chacha20 0.9.1",
  "chacha20poly1305",
  "clap",
- "dotenvy",
  "futures",
  "hkdf 0.13.0",
  "hmac 0.13.0",
@@ -4788,13 +4783,13 @@ dependencies = [
  "rings-core",
  "rings-derive",
  "rings-dns-relay",
- "rings-gateway",
  "rings-measure",
  "rings-network-policy",
  "rings-rpc",
  "rings-runtime",
  "rings-test-support",
  "rings-transport",
+ "rings-tun",
  "rings-turn",
  "serde",
  "serde-reflection",
@@ -4941,6 +4936,25 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "url",
+]
+
+[[package]]
+name = "rings-tun"
+version = "1.0.0-pre.16"
+dependencies = [
+ "async-trait",
+ "ipnet",
+ "nix 0.31.3",
+ "route_manager",
+ "serde",
+ "serde_json",
+ "smoltcp",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tun-rs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

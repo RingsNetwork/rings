@@ -240,7 +240,7 @@ gateway starts ⟺ section present ∧ (enabled = true ∨ rings run --gateway)
   the defaults. On Unix the foreground helper's `--interface` is authoritative.
 * `route_ledger_path`: durable route journal, used directly on Windows; on Unix the helper's
   `--ledger` is authoritative.
-* `unix_helper_socket`: control socket of the `gateway-config-unix` foreground helper on Linux
+* `unix_helper_socket`: control socket of the `rings-tun-helper` foreground helper on Linux
   and macOS; must match the helper's `--socket`.
 * `status_refresh_secs`: refresh interval of onion-exit availability in `/gateway/status`.
 Captured flows are byte tunnels, so they always use a `tcp` exit, and route length follows the

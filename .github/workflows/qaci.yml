@@ -246,7 +246,7 @@ jobs:
         run: |
           set -euo pipefail
           if cargo tree -p rings-node --target wasm32-unknown-unknown --no-default-features --features browser -e features \
-            | grep -E 'rings-gateway|route_manager|tun-rs'
+            | grep -E 'rings-tun|route_manager|tun-rs'
           then
             echo "native gateway dependency leaked into the WASM browser graph" >&2
             exit 1
@@ -560,7 +560,7 @@ jobs:
         run: |
           set -euo pipefail
           gateway_test="$(
-            cargo test -p rings-gateway --test native_gateway --no-run --message-format=json |
+            cargo test -p rings-tun --test native_gateway --no-run --message-format=json |
               python3 scripts/find-cargo-test-binary.py native_gateway
           )"
           test -n "$gateway_test"
@@ -569,7 +569,7 @@ jobs:
             --ignored --exact --nocapture
 
           helper_test="$(
-            cargo test -p rings-gateway --test unix_helper --no-run --message-format=json |
+            cargo test -p rings-tun --test unix_helper --no-run --message-format=json |
               python3 scripts/find-cargo-test-binary.py unix_helper
           )"
           test -n "$helper_test"
@@ -618,10 +618,10 @@ jobs:
         uses: ./.github/actions/rust-cache
 
       - name: Check shared data plane and Wintun binding
-        run: cargo check -p rings-gateway --all-targets
+        run: cargo check -p rings-tun --all-targets
 
       - name: Run Windows gateway library tests
-        run: cargo test -p rings-gateway --lib
+        run: cargo test -p rings-tun --lib
 
       - name: Check native node gateway integration
         run: cargo check -p rings-node --no-default-features --features node
@@ -645,7 +645,7 @@ jobs:
           "RINGS_GATEWAY_WINTUN_DLL=$dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Exercise Wintun and Windows route cleanup
-        run: cargo test -p rings-gateway --test native_gateway privileged_native_tunnel_establishes_and_cleans_up -- --ignored --exact --nocapture
+        run: cargo test -p rings-tun --test native_gateway privileged_native_tunnel_establishes_and_cleans_up -- --ignored --exact --nocapture
 
   rustfmt_and_clippy:
     name: Check rustfmt style && run clippy
@@ -687,6 +687,12 @@ jobs:
       # transport and is covered by the dummy_tests job.
       - name: Check node native with browser feature enabled
         run: cargo check -p rings-node --features node,ffi,browser,browser_chrome_test
+
+      - name: Check rings-cli feature isolation
+        run: |
+          cargo check -p rings-cli --no-default-features --features node --all-targets
+          cargo check -p rings-cli --no-default-features --features tui --all-targets
+          cargo check -p rings-cli --no-default-features --features turn --all-targets
 
       # Native and relay examples do not inherit workspace lints; retain this gate.
       - name: Run clippy

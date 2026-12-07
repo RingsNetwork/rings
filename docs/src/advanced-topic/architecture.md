@@ -81,7 +81,7 @@ The repository workspace contains 20 crates (18 published to crates.io plus 2 in
 | `crates/crypto` | `rings-crypto` | Pure classical (`ecc`), lattice (`ML-DSA-44`, NTT), hash-based (`SLH-DSA-SHA2-128s`), and hybrid (`Secp256k1MlKem768`, `Secp256k1MlDsa44`) crypto |
 | `crates/derive` | `rings-derive` | Procedural macros (`#[wasm_export]`, `wasm` feature) |
 | `crates/dns-relay` | `rings-dns-relay` | Authoritative `<did>.<zone>` DNS server + IPv6 TCP ingress relay |
-| `crates/gateway` | `rings-gateway` | Selective IPv4/TCP TUN gateway (`smoltcp`) + `gateway-config-unix` helper |
+| `crates/tun` | `rings-tun` | Selective IPv4/TCP TUN gateway (`smoltcp`) + `rings-tun-helper` helper |
 | `crates/logo` | `rings-logo` | Internal SVG/PNG branding asset generator (`publish = false`) |
 | `crates/measure` | `rings-measure` | Pure local aMule credit, reliability windows, provisional evidence store |
 | `crates/network-policy` | `rings-network-policy` | Shared public-IP / public-host egress predicates (SSRF defense) |

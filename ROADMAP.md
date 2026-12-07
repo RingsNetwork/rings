@@ -45,7 +45,7 @@ directly. *In progress* and *Planned* items are direction, not commitments.
   constant-rate slot pacing (substituting real cells for cover, plus optional background cover floor),
   paid admission, size classes, SURB reply blocks, persisted entry guards, world-facing
   `tcp`/`https`/`udp` exits, and composable `invoke<In, Out, L>` pipelines (`crates/node/src/onion`);
-  the selective TUN gateway (`crates/gateway`) and onion WebView (`crates/webview`).
+  the selective TUN gateway (`crates/tun`) and onion WebView (`crates/webview`).
 - **Runtimes & tooling:** native daemon and `rings` CLI, `rings-tui` interactive terminal dashboard
   (`crates/tui`), JSON-RPC + `/status?view=observability`, C FFI (Python/Swift/Kotlin bindings),
   browser provider (`@ringsnetwork/rings-node`), Chrome MV3 extension, and hosted console at

@@ -1,42 +1,69 @@
-//! Rings native node command-line entrypoint.
+//! Unified Rings Network command-line entrypoint (`rings-cli`).
 
-// The `dummy` feature selects rings-core's in-memory test transport, over which a node cannot
-// reach any peer; it exists for the node's own test suite only.
-#[cfg(all(feature = "dummy", not(test)))]
-compile_error!("the `dummy` test transport cannot run a node; build `rings` without it");
+#[cfg(not(any(feature = "node", feature = "tui", feature = "turn")))]
+compile_error!("rings-cli requires at least one feature: `node`, `tui`, or `turn`");
 
+#[cfg(feature = "node")]
 use anyhow::Context;
 use clap::Parser;
+#[cfg(feature = "node")]
 use cli::payload_arg_or_stdin;
 use cli::Cli;
+#[cfg(feature = "node")]
 use cli::ClientArgs;
 use cli::Command;
+#[cfg(feature = "node")]
 use cli::ConnectCommand;
+#[cfg(feature = "node")]
 use cli::OnionCommand;
+#[cfg(feature = "node")]
 use cli::PeerCommand;
+#[cfg(feature = "node")]
 use cli::RegistryCommand;
+#[cfg(feature = "node")]
 use cli::RunCommand;
+#[cfg(feature = "node")]
 use cli::SendCommand;
+#[cfg(feature = "node")]
 use cli::ServiceCommand;
+#[cfg(feature = "turn")]
+use cli::TurnSubcommand;
+#[cfg(feature = "node")]
 use futures::pin_mut;
+#[cfg(feature = "node")]
 use futures::StreamExt;
+#[cfg(feature = "node")]
 use rings_node::logging::init_logging;
+#[cfg(feature = "node")]
 use rings_node::native::api_auth::load_api_token_file;
+#[cfg(feature = "node")]
 use rings_node::native::api_auth::load_or_create_api_token;
+#[cfg(feature = "node")]
 use rings_node::native::config;
+#[cfg(feature = "node")]
 use rings_node::native::daemon::run_foreground_node;
+#[cfg(feature = "node")]
 use rings_node::native::daemon::NativeNodeRunOptions;
+#[cfg(feature = "node")]
 use rings_node::onion::OnionExitTarget;
+#[cfg(feature = "node")]
 use rings_node::provider::OnionInvokeRpcRequest;
+#[cfg(feature = "node")]
 use rings_node::seed::Seed;
+#[cfg(feature = "node")]
 use rings_node::util::loader::ResourceLoader;
+#[cfg(feature = "node")]
 use tokio::io;
+#[cfg(feature = "node")]
 use tokio::io::AsyncBufReadExt;
 
 /// The command line: the top-level parser, its subcommands and their arguments.
 mod cli;
+#[cfg(feature = "node")]
+mod node_cli;
 
 /// Run the node in the foreground until a signal or a service stops it.
+#[cfg(feature = "node")]
 async fn foreground_run(mut args: RunCommand) -> anyhow::Result<()> {
     let config_path = args.config_args.config.clone();
     let mut c = config::Config::read_fs(&config_path)?;
@@ -52,6 +79,7 @@ async fn foreground_run(mut args: RunCommand) -> anyhow::Result<()> {
 }
 
 /// Apply the run's command-line overrides to the configuration read from `config_path`.
+#[cfg(feature = "node")]
 async fn apply_run_overrides(
     c: &mut config::Config,
     args: &mut RunCommand,
@@ -138,6 +166,7 @@ async fn apply_run_overrides(
     Ok(())
 }
 
+#[cfg(feature = "node")]
 fn parse_onion_exit_targets(targets: Vec<String>) -> anyhow::Result<Vec<OnionExitTarget>> {
     let mut parsed = Vec::with_capacity(targets.len());
     for target in targets {
@@ -146,6 +175,7 @@ fn parse_onion_exit_targets(targets: Vec<String>) -> anyhow::Result<Vec<OnionExi
     Ok(parsed)
 }
 
+#[cfg(feature = "node")]
 async fn pubsub_run(client_args: ClientArgs, topic: String) -> anyhow::Result<()> {
     let mut stdin = io::BufReader::new(io::stdin()).lines();
 
@@ -173,19 +203,36 @@ async fn pubsub_run(client_args: ClientArgs, topic: String) -> anyhow::Result<()
     }
 }
 
+#[cfg(feature = "node")]
+fn manages_own_logging(command: &Command) -> bool {
+    match command {
+        #[cfg(feature = "tui")]
+        Command::Tui(_) => true,
+        #[cfg(feature = "turn")]
+        Command::Turn(_) => true,
+        _ => false,
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
 
     let cli = Cli::parse();
-    init_logging(cli.log_level);
+    #[cfg(feature = "node")]
+    if !manages_own_logging(&cli.command) {
+        init_logging(cli.log_level);
+    }
     let runtime = cli.runtime.build()?;
     runtime.block_on(run(cli))
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
+        #[cfg(feature = "node")]
         Command::Run(args) => foreground_run(*args).await,
+        #[cfg(feature = "node")]
         Command::Pubsub(args) => pubsub_run(args.client_args, args.topic).await,
+        #[cfg(feature = "node")]
         Command::Connect(ConnectCommand::Node(args)) => {
             let remote_api_token = args
                 .remote_api_token_file
@@ -201,6 +248,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Connect(ConnectCommand::Did(args)) => {
             args.client_args
                 .new_client()
@@ -210,6 +258,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Connect(ConnectCommand::Seed(args)) => {
             args.client_args
                 .new_client()
@@ -219,6 +268,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Connect(ConnectCommand::Offer(args)) => {
             args.client_args
                 .new_client()
@@ -228,6 +278,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Connect(ConnectCommand::Answer(args)) => {
             let offer = payload_arg_or_stdin(args.offer.as_str())?;
             args.client_args
@@ -238,6 +289,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Connect(ConnectCommand::Accept(args)) => {
             let answer = payload_arg_or_stdin(args.answer.as_str())?;
             args.client_args
@@ -248,6 +300,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Peer(PeerCommand::List(args)) => {
             args.client_args
                 .new_client()
@@ -257,6 +310,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Peer(PeerCommand::Disconnect(args)) => {
             args.client_args
                 .new_client()
@@ -266,6 +320,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Send(SendCommand::Message(args)) => {
             args.client_args
                 .new_client()
@@ -279,6 +334,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Service(ServiceCommand::Register(args)) => {
             args.client_args
                 .new_client()
@@ -288,6 +344,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Service(ServiceCommand::Lookup(args)) => {
             args.client_args
                 .new_client()
@@ -297,6 +354,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Registry(RegistryCommand::Lookup(args)) => {
             args.client_args
                 .new_client()
@@ -306,6 +364,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Onion(OnionCommand::Exits(args)) => {
             let service = args.service.as_ref().map(|svc| svc.as_str());
             args.client_args
@@ -316,6 +375,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Onion(OnionCommand::Invoke(args)) => {
             let eligible_dids = (!args.eligible_dids.is_empty()).then_some(args.eligible_dids);
             let req = OnionInvokeRpcRequest {
@@ -335,6 +395,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Init(args) => {
             let delegatee_key_path = args.delegation_args.new_delegation_then_write_to_fs()?;
             let stored_key_path =
@@ -346,10 +407,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             println!("API authentication token file initialized.");
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::NewDelegation(args) => {
             args.delegation_args.new_delegation_then_write_to_fs()?;
             Ok(())
         }
+        #[cfg(feature = "node")]
         Command::Inspect(args) => {
             args.client_args
                 .new_client()
@@ -359,10 +422,26 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .display();
             Ok(())
         }
+        #[cfg(feature = "tui")]
+        Command::Tui(args) => rings_tui::run_from_args(*args)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}")),
+        #[cfg(feature = "turn")]
+        Command::Turn(TurnSubcommand::Server(args)) => rings_turn::cli::run_server(*args)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}")),
+        #[cfg(feature = "turn")]
+        Command::Turn(TurnSubcommand::Mint(args)) => {
+            rings_turn::cli::run_mint(&args).map_err(|error| anyhow::anyhow!("{error}"))
+        }
+        #[cfg(feature = "turn")]
+        Command::Turn(TurnSubcommand::Service(cmd)) => {
+            rings_turn_service::cli::run_command(cmd).await
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
@@ -660,5 +739,61 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "tui", feature = "turn")))]
+mod feature_cli_tests {
+    use clap::Parser;
+
+    use super::Cli;
+    use super::Command;
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn tui_subcommand_parses() {
+        let parsed = Cli::try_parse_from(["rings", "tui", "--config", "/tmp/rings.yaml"]);
+        assert!(matches!(
+            parsed,
+            Ok(Cli {
+                command: Command::Tui(_),
+                ..
+            })
+        ));
+    }
+
+    #[cfg(feature = "turn")]
+    #[test]
+    fn turn_subcommands_parse() {
+        let server = Cli::try_parse_from(["rings", "turn", "server", "--listen", "127.0.0.1:3478"]);
+        assert!(matches!(
+            server,
+            Ok(Cli {
+                command: Command::Turn(super::TurnSubcommand::Server(_)),
+                ..
+            })
+        ));
+
+        let lookup = Cli::try_parse_from(["rings", "turn", "lookup", "--json"]);
+        assert!(matches!(
+            lookup,
+            Ok(Cli {
+                command: Command::Turn(super::TurnSubcommand::Service(
+                    rings_turn_service::cli::Commands::Lookup(_)
+                )),
+                ..
+            })
+        ));
+
+        let ticket = Cli::try_parse_from(["rings", "turn", "ticket", "--ttl-secs", "30", "--json"]);
+        assert!(matches!(
+            ticket,
+            Ok(Cli {
+                command: Command::Turn(super::TurnSubcommand::Service(
+                    rings_turn_service::cli::Commands::Ticket(_)
+                )),
+                ..
+            })
+        ));
     }
 }

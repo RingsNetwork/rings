@@ -9,11 +9,11 @@ a message to a destination DID. It is intended to interoperate with
 Start a seed daemon first:
 
 ```sh
-cargo run -p rings-node --bin rings -- init \
+cargo run -p rings-cli --bin rings -- init \
   --location /tmp/rings-seed/config.yaml \
   --delegatee-key /tmp/rings-seed/delegatee_key
 
-cargo run -p rings-node --bin rings -- run \
+cargo run -p rings-cli --bin rings -- run \
   --config /tmp/rings-seed/config.yaml \
   --external-api-addr 127.0.0.1:50001 \
   --internal-api-port 50000 \

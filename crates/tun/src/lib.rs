@@ -13,7 +13,7 @@
 )]
 
 #[cfg(target_family = "wasm")]
-compile_error!("rings-gateway is a native-only crate; WASM nodes are clients only");
+compile_error!("rings-tun is a native-only crate; WASM nodes are clients only");
 
 /// Operating-system effects used by the native gateway.
 pub mod bindings;

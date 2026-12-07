@@ -18,22 +18,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use rings_gateway::bindings::NativePacketIo;
+use rings_tun::bindings::NativePacketIo;
 #[cfg(target_os = "linux")]
-use rings_gateway::bindings::NativeTunnelControl;
+use rings_tun::bindings::NativeTunnelControl;
 #[cfg(target_os = "linux")]
-use rings_gateway::bindings::NativeTunnelLease;
+use rings_tun::bindings::NativeTunnelLease;
 #[cfg(target_os = "linux")]
-use rings_gateway::bindings::NativeTunnelOptions;
+use rings_tun::bindings::NativeTunnelOptions;
 #[cfg(target_os = "linux")]
-use rings_gateway::bindings::TunnelControl;
-use rings_gateway::testing::receive_matching_tcp;
-use rings_gateway::testing::ChannelPacketIo;
-use rings_gateway::testing::ClientPath;
-use rings_gateway::GatewayConfig;
-use rings_gateway::GatewayPlan;
-use rings_gateway::GatewayRuntime;
-use rings_gateway::Mtu;
+use rings_tun::bindings::TunnelControl;
+use rings_tun::testing::receive_matching_tcp;
+use rings_tun::testing::ChannelPacketIo;
+use rings_tun::testing::ClientPath;
+use rings_tun::GatewayConfig;
+use rings_tun::GatewayPlan;
+use rings_tun::GatewayRuntime;
+use rings_tun::Mtu;
 use smoltcp::wire::TcpControl;
 use smoltcp::wire::TcpSeqNumber;
 use tokio::sync::mpsc;
@@ -318,7 +318,7 @@ fn start_linux_namespace_tunnel(
                     return setup
                         .runtime
                         .block_on(setup.control.teardown(lease))
-                        .map_err(rings_gateway::bindings::TeardownFailure::into_error)
+                        .map_err(rings_tun::bindings::TeardownFailure::into_error)
                         .map_err(|error| format!("teardown namespace tunnel: {error}"));
                 }
             }
@@ -360,7 +360,7 @@ fn setup_linux_namespace(plan: GatewayPlan) -> std::result::Result<LinuxNamespac
         .build()
         .map_err(|error| format!("build namespace runtime: {error}"))?;
     let ledger = std::env::temp_dir().join(format!(
-        "rings-gateway-netns-{}-{}.json",
+        "rings-tun-netns-{}-{}.json",
         std::process::id(),
         rand::random::<u64>()
     ));

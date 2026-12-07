@@ -92,6 +92,6 @@ and the `@ringsnetwork/rings-node` npm package use version `1.0.0-pre.16`.
      to `ConnectWithDidResponse`.
 5. **Published Cargo crates.**
    All 16 published workspace crates (`rings-derive`, `rings-codec`, `rings-measure`, `rings-runtime`,
-   `rings-aez`, `rings-network-policy`, `rings-dns-relay`, `rings-gateway`, `rings-webview`,
+   `rings-aez`, `rings-network-policy`, `rings-dns-relay`, `rings-tun`, `rings-webview`,
    `rings-transport`, `rings-core`, `rings-turn`, `rings-rpc`, `rings-node`, `rings-turn-service`,
    `rings-tui`) publish in topological dependency order at matching workspace versions.

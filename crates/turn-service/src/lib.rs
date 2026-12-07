@@ -13,6 +13,8 @@
     )
 )]
 
+#[cfg(all(feature = "cli", not(target_family = "wasm")))]
+pub mod cli;
 #[cfg(all(
     any(feature = "native", feature = "dummy"),
     not(target_family = "wasm")
