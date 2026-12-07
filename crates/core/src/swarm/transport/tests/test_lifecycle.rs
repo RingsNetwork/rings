@@ -19,6 +19,7 @@ async fn transport_with_routable_peer(
     let (attempt, _offer) = transport
         .prepare_connection_offer_with_attempt(peer, callback)
         .await?;
+    transport.install_synthetic_link_keys_for_test(attempt, peer)?;
     assert!(transport.activate_connection_for_test(attempt)?);
     transport.force_connection_state_without_callback(peer, TransportConnectionState::Connected)?;
     transport.force_peer_channel_open_without_callback(peer, Some(true))?;

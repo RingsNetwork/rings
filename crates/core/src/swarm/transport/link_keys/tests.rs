@@ -313,7 +313,7 @@ async fn handshake_answer_encapsulated_to_wrong_public_key_fails_and_abandons() 
     let err = init_transport
         .accept_remote_connection(peer, &miskeyed_answer, Some(attempt), None)
         .await
-        .expect_err("mis-keyed answer must fail handshake");
+        .expect_err("mismatched-key answer must fail handshake");
     assert!(
         matches!(err, Error::InvalidMessage(ref msg) if msg.contains("key confirmation")),
         "expected key confirmation error, got {err:?}"

@@ -68,8 +68,17 @@ fn send_losing_the_worker_at(gate: Gate) -> Result<Result<SendCompletionOutcome>
         peer,
         peer,
     )?;
+    struct GateGuard(Gate);
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            self.0.release();
+            dummy_controlled::set_drop_messages(false);
+        }
+    }
+
     dummy_controlled::set_drop_messages(true);
     gate.pause();
+    let _guard = GateGuard(gate);
     let send = transport.send_payload_detached_until_for_test(
         payload,
         Duration::from_secs(60),
@@ -85,8 +94,7 @@ fn send_losing_the_worker_at(gate: Gate) -> Result<Result<SendCompletionOutcome>
     // Runtime cancellation drops the worker mid-send: it publishes `Cancelled`.
     drop(worker_runtime);
     let outcome = futures::executor::block_on(send);
-    gate.release();
-    dummy_controlled::set_drop_messages(false);
+    drop(_guard);
     Ok(outcome)
 }
 

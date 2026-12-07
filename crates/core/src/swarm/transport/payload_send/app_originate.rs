@@ -476,6 +476,7 @@ mod tests {
             }
         }
 
+        let _deadline_hold = super::super::first_frame::hold_first_frame_deadlines_for_test();
         let sender = prepare_node(SecretKey::random()).await;
         let stalled = prepare_node(SecretKey::random()).await;
         let healthy = prepare_node(SecretKey::random()).await;
@@ -562,6 +563,7 @@ mod tests {
     /// transaction sequence, so a subsequent valid send still starts cleanly at sequence `0`.
     #[tokio::test]
     async fn try_send_application_rejects_near_ceiling_payload_before_sequence_reservation() {
+        let _deadline_hold = super::super::first_frame::hold_first_frame_deadlines_for_test();
         let sender = prepare_node(SecretKey::random()).await;
         let receiver = prepare_node(SecretKey::random()).await;
         let inbox = receiver.swarm.application_inbox().expect("receiver inbox");

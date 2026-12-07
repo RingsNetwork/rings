@@ -287,6 +287,39 @@ impl SwarmTransport {
             store.insert_session(attempt, Arc::new(keys));
         })
     }
+
+    /// Test-only helper: complete `attempt`'s pending initiator KEM offer with a synthetic
+    /// responder encapsulation and install the resulting [`LinkSessionKeys`] so direct-activation
+    /// lifecycle tests exercise the real fail-closed link-encryption path.
+    #[cfg(test)]
+    pub(super) fn install_synthetic_link_keys_for_test(
+        &self,
+        attempt: PendingConnectionAttempt,
+        peer: Did,
+    ) -> Result<()> {
+        let offer = self.link_keys.take_offer(attempt).ok_or_else(|| {
+            Error::InvalidMessage("synthetic link-key setup requires a pending offer".to_owned())
+        })?;
+        let (answer, _responder_keys) = self.rng.with_rng(|rng| {
+            LinkSessionKeys::responder_encapsulate(
+                self.network_id,
+                self.dht.did,
+                peer,
+                &offer.public,
+                rng,
+            )
+        })?;
+        let initiator_keys = LinkSessionKeys::initiator_decapsulate(
+            self.network_id,
+            self.dht.did,
+            peer,
+            &offer.secret,
+            &answer,
+        )?;
+        self.install_link_keys(attempt, |store| {
+            store.insert_session(attempt, Arc::new(initiator_keys));
+        })
+    }
 }
 
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
