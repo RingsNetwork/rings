@@ -28,8 +28,8 @@ use bytes::Bytes;
 use rand::CryptoRng;
 use rand::RngCore;
 use rings_core::consts::ENTRY_PAYLOAD_MAX_BYTES;
+use rings_core::crypto::hybrid::kem::encrypt_kem_aead_with_rng;
 use rings_core::dht::Did;
-use rings_core::ecc::kem::encrypt_kem_aead_with_rng;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -50,7 +50,7 @@ pub const MAIL_CHUNK_ELEMENT_OVERHEAD: usize = 4;
 pub const MAIL_CHUNK_SLICE_MAX: usize = ENTRY_PAYLOAD_MAX_BYTES - MAIL_CHUNK_ELEMENT_OVERHEAD;
 /// The largest ciphertext one mail carries: [`MAIL_CHUNKS_MAX`] full slices.
 pub const MAIL_CIPHERTEXT_MAX: usize = MAIL_CHUNKS_MAX * MAIL_CHUNK_SLICE_MAX;
-/// Bytes an encoded [`rings_core::ecc::kem::KemAeadCiphertext`] adds to its message, for a message
+/// Bytes an encoded [`rings_core::crypto::hybrid::kem::KemAeadCiphertext`] adds to its message, for a message
 /// of `2¹⁴ − 16` to `2²¹ − 17` bytes (#1410): its version (1), its `Secp256k1MlKem768Ciphertext`
 /// capsule (`33`-byte `PublicKey<33>` + `2`-byte varint + `1,088`-byte `ML-KEM-768` ciphertext =
 /// `1,123`), the nonce (12), the varint length of the sealed message (3) and the AEAD tag (16),
@@ -168,7 +168,8 @@ pub fn seal(
         &mail_aad(recipient.did),
         &recipient.encryption_key,
         rng,
-    )?;
+    )
+    .map_err(rings_core::error::Error::from)?;
     let ciphertext = rings_codec::serialize(&sealed)?;
     let slices = ciphertext.chunks(MAIL_CHUNK_SLICE_MAX);
     let chunks = slices.len();

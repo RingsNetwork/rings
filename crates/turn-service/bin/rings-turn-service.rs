@@ -19,9 +19,9 @@ use clap::ArgAction;
 use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::ecc::PublicKey;
 use rings_core::ecc::VerificationPublicKey;
 use rings_node::native::api_auth::load_api_token;
@@ -746,7 +746,7 @@ mod tests {
         let now_ms = 1_700_000_000_000_u128;
         let delegatee_key =
             DelegateeKey::new_with_seckey_at(&account_key, 3_600_000, now_ms).expect("delegatee");
-        let server_kem_key = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random()
+        let server_kem_key = rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey::random()
             .expect("generate server kem key");
         let server_kem_pubkey = server_kem_key.public_key().expect("server kem pubkey");
         let body = TurnServiceDescriptorBody {

@@ -496,7 +496,30 @@ impl OnionPipelineTerm {
         self.output = next.output;
         Ok(self)
     }
+}
 
+impl rings_algebra::Category for OnionPipelineTerm {
+    type Object = OnionValueType;
+    type Error = OnionPipelineError;
+
+    fn domain(&self) -> Self::Object {
+        self.input_type()
+    }
+
+    fn codomain(&self) -> Self::Object {
+        self.output_type()
+    }
+
+    fn identity(object: Self::Object) -> Self {
+        Self::relay(object)
+    }
+
+    fn try_compose(self, next: Self) -> std::result::Result<Self, Self::Error> {
+        self.then(next)
+    }
+}
+
+impl OnionPipelineTerm {
     /// Normalize (`nf`, deleting `relay` identities) into a well-formed [`OnionPipeline`],
     /// rejecting an empty normal form (`relay` alone).
     pub fn into_pipeline(self) -> std::result::Result<OnionPipeline, OnionPipelineError> {
@@ -829,5 +852,42 @@ mod tests {
             ))
             .expect("compose wide");
         assert_eq!(wide.loop_class(), OnionLoopClass::KiB64);
+    }
+
+    #[test]
+    fn test_onion_pipeline_term_satisfies_category_laws() {
+        let f = OnionPipelineTerm::invoke(stage(
+            OnionInputType::Unit,
+            OnionWidthClass::B32,
+            OnionLatencyClass::Ms10,
+            "f",
+            b"",
+        ));
+        let g = OnionPipelineTerm::invoke(stage(
+            OnionInputType::Fixed(OnionWidthClass::B32),
+            OnionWidthClass::KiB1,
+            OnionLatencyClass::Ms10,
+            "g",
+            b"",
+        ));
+        let h = OnionPipelineTerm::invoke(stage(
+            OnionInputType::Fixed(OnionWidthClass::KiB1),
+            OnionWidthClass::KiB4,
+            OnionLatencyClass::Ms100,
+            "h",
+            b"",
+        ));
+        let session = OnionPipelineTerm::world_facing(
+            OnionServiceName::parse("https").expect("https service"),
+        );
+        let samples = [
+            OnionPipelineTerm::relay(OnionValueType::Unit),
+            OnionPipelineTerm::relay(OnionValueType::Frame),
+            f,
+            g,
+            h,
+            session,
+        ];
+        rings_algebra::laws::assert_category_laws(&samples);
     }
 }

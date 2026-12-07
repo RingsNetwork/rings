@@ -4,7 +4,7 @@
 //!
 //! Basis & Security Laws:
 //! - **HNDL Forward Secrecy**: Every 2+-step connection handshake generates a fresh ephemeral
-//!   [`Secp256k1MlKem768SecretKey`](crate::ecc::kem::Secp256k1MlKem768SecretKey) on the initiator
+//!   [`Secp256k1MlKem768SecretKey`](crate::crypto::hybrid::kem::Secp256k1MlKem768SecretKey) on the initiator
 //!   (`ConnectLinkKem::Offer`), encapsulated by the responder (`ConnectLinkKem::Answer`), and
 //!   consumes/zeroizes the ephemeral decapsulation key immediately upon step-1 completion.
 //! - **Transcript & Directional Separation**: `kem_domain` binds `(network_id, initiator_did,
@@ -45,9 +45,9 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+use crate::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use crate::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use crate::dht::Did;
-use crate::ecc::kem::Secp256k1MlKem768PublicKey;
-use crate::ecc::kem::Secp256k1MlKem768SecretKey;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::LinkKemAnswer;

@@ -43,13 +43,13 @@ use bytes::Bytes;
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use rings_core::consts::DEFAULT_DELEGATION_TTL_MS;
+use rings_core::crypto::hybrid::kem::encrypt_kem_aead_with_rng;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::delegation::Account;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::ecc::keccak256;
-use rings_core::ecc::kem::encrypt_kem_aead_with_rng;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::PublicKey;
 use rings_core::ecc::SecretKey;
 use rings_core::ecc::VerificationPublicKey;
@@ -789,14 +789,14 @@ fn extension_goldens() -> Vec<(String, Vec<u8>)> {
         0,
     ));
 
-    let alice_kem_pk = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(
+    let alice_kem_pk = rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey::from_parts(
         alice_secret.clone(),
         &[0x41; 64],
     )
     .unwrap()
     .public_key()
     .unwrap();
-    let bob_kem_pk = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(
+    let bob_kem_pk = rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey::from_parts(
         bob_secret.clone(),
         &[0x42; 64],
     )

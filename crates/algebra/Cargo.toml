@@ -1,0 +1,14 @@
+[package]
+name = "rings-algebra"
+description = "Algebraic structure traits and law witnesses for Rings"
+keywords = ["algebra", "cryptography", "lattice", "math", "rings"]
+categories = ["mathematics", "cryptography"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true

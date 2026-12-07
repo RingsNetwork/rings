@@ -2,8 +2,8 @@
 //! session-keyed end-to-end encrypted handshakes and streams.
 
 use bytes::Bytes;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
 use rings_core::dht::Did;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::message::AppMessage;
 use rings_core::message::ProtocolId;
 use rings_core::swarm::application::ApplicationData;

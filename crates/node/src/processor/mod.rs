@@ -273,7 +273,9 @@ impl Node {
 
     /// Returns the currently active ephemeral hybrid KEM public key advertised in this node's
     /// descriptors (#1404).
-    pub fn onion_kem_public_key(&self) -> rings_core::ecc::kem::Secp256k1MlKem768PublicKey {
+    pub fn onion_kem_public_key(
+        &self,
+    ) -> rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey {
         self.session_keys.onion_kem_public_key()
     }
 

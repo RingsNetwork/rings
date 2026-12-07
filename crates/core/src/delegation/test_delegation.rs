@@ -167,9 +167,9 @@ fn test_delegation_digest_golden_vector() {
     let account = SecretKey::from_bytes([7u8; 32]).expect("fixed scalar must be a valid key");
     let delegator_did: Did = account.address().into();
     let delegatee_key = SecretKey::from_bytes([9u8; 32]).expect("fixed scalar must be a valid key");
-    let signing_pk = crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey::new(
+    let signing_pk = crate::crypto::hybrid::sig::Secp256k1MlDsa44PublicKey::new(
         delegatee_key.pubkey(),
-        crate::ecc::signers::ml_dsa::MlDsa44PublicKey::from_boxed(Box::new([0u8; 1312])),
+        crate::crypto::lattice::ml_dsa::MlDsa44PublicKey::from_boxed(Box::new([0u8; 1312])),
     )
     .expect("fixed signing pubkey");
     let delegation = super::model::Delegation::new(

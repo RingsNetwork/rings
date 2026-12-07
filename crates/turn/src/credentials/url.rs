@@ -1,7 +1,7 @@
 //! `turn://` / `turns://` URL parsing and `?kem=<Secp256k1MlKem768PublicKey>` formatting (#1403).
 
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
-use rings_core::ecc::kem::HYBRID_KEM_PUBLIC_KEY_BYTES;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use rings_core::crypto::hybrid::kem::HYBRID_KEM_PUBLIC_KEY_BYTES;
 use rings_core::error::Error;
 use rings_core::error::Result;
 
@@ -17,21 +17,29 @@ pub fn encode_turn_kem_pubkey(server_kem_pubkey: &Secp256k1MlKem768PublicKey) ->
 pub fn decode_turn_kem_pubkey(encoded: &str) -> Result<Secp256k1MlKem768PublicKey> {
     let trimmed = encoded.trim();
     if trimmed.is_empty() {
-        return Err(Error::PublicKeyBadFormat);
+        return Err(Error::Crypto(
+            rings_core::crypto::error::CryptoError::PublicKeyBadFormat,
+        ));
     }
     let hex_candidate = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"));
     let raw = if let Some(hex_body) = hex_candidate {
-        hex::decode(hex_body).map_err(|_| Error::PublicKeyBadFormat)?
+        hex::decode(hex_body).map_err(|_| {
+            Error::Crypto(rings_core::crypto::error::CryptoError::PublicKeyBadFormat)
+        })?
     } else if trimmed.len() == HYBRID_KEM_PUBLIC_KEY_BYTES * 2
         && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        hex::decode(trimmed).map_err(|_| Error::PublicKeyBadFormat)?
+        hex::decode(trimmed).map_err(|_| {
+            Error::Crypto(rings_core::crypto::error::CryptoError::PublicKeyBadFormat)
+        })?
     } else {
-        base58_monero::decode_check(trimmed).map_err(|_| Error::PublicKeyBadFormat)?
+        base58_monero::decode_check(trimmed).map_err(|_| {
+            Error::Crypto(rings_core::crypto::error::CryptoError::PublicKeyBadFormat)
+        })?
     };
-    Secp256k1MlKem768PublicKey::from_bytes(&raw)
+    Ok(Secp256k1MlKem768PublicKey::from_bytes(&raw)?)
 }
 
 /// Attach `?kem=<base58check(server_kem_pubkey)>` (or `&kem=...`) to a `turn://`, `turns://`,

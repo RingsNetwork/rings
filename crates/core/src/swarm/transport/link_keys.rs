@@ -20,9 +20,9 @@ use std::sync::RwLock;
 
 use super::PendingConnectionAttempt;
 use super::SwarmTransport;
+use crate::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use crate::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use crate::dht::Did;
-use crate::ecc::kem::Secp256k1MlKem768PublicKey;
-use crate::ecc::kem::Secp256k1MlKem768SecretKey;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::ConnectLinkKem;

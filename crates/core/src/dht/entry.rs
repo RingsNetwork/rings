@@ -690,7 +690,17 @@ impl Entry {
         Ok(self
             .materialize_topic_buffer(self.raw_buffer()?.join(other.raw_buffer()?), expires_at_ms))
     }
+}
 
+impl crate::algebra::PartialJoinSemilattice for Entry {
+    type Error = Error;
+
+    fn try_join(self, other: Self) -> Result<Self> {
+        Entry::join(&self, other)
+    }
+}
+
+impl Entry {
     /// Merge this local element carrier with `remove_side` loaded from durable `RemovalStorage`:
     /// uses normal [`Self::join`] when `remove_side` carries full post-cutover proofs, and
     /// otherwise suppresses covered adds while preserving both uncovered live elements and

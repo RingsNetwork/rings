@@ -317,7 +317,9 @@ impl<'a> RegistrationContext<'a> {
     }
 
     /// Return the active ephemeral hybrid KEM public key advertised in descriptors (#1404).
-    pub fn onion_kem_public_key(&self) -> rings_core::ecc::kem::Secp256k1MlKem768PublicKey {
+    pub fn onion_kem_public_key(
+        &self,
+    ) -> rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey {
         self.processor.onion_kem_public_key()
     }
 

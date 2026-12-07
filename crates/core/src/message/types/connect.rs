@@ -7,9 +7,9 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::consts::MAX_HANDSHAKE_BYTES;
+use crate::crypto::hybrid::kem::Secp256k1MlKem768Ciphertext;
+use crate::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
 use crate::dht::RelayCustody;
-use crate::ecc::kem::Secp256k1MlKem768Ciphertext;
-use crate::ecc::kem::Secp256k1MlKem768PublicKey;
 use crate::error::Error;
 use crate::error::Result;
 use crate::swarm::link_crypto::LINK_KEY_CONFIRM_BYTES;
@@ -466,7 +466,7 @@ impl ConnectNode {
     pub(crate) fn test_kem_offer() -> Secp256k1MlKem768PublicKey {
         use rand::SeedableRng;
         let mut rng = rand_hc::Hc128Rng::seed_from_u64(0x1402_0ffe);
-        crate::ecc::kem::Secp256k1MlKem768SecretKey::random_with_rng(&mut rng)
+        crate::crypto::hybrid::kem::Secp256k1MlKem768SecretKey::random_with_rng(&mut rng)
             .expect("deterministic test KEM offer secret key")
             .public_key()
             .expect("deterministic test KEM offer public key")

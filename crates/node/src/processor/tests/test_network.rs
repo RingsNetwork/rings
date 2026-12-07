@@ -717,11 +717,13 @@ fn e2e_test_frame(sequence: u64, is_final: bool) -> E2eStreamFrame {
     let position = if let Some(seq_nz) = std::num::NonZeroU64::new(sequence) {
         crate::extension::protocols::e2e::E2eFramePosition::Continuation { sequence: seq_nz }
     } else {
-        let kem_pk =
-            rings_core::ecc::kem::Secp256k1MlKem768SecretKey::from_parts(secret, &[0x11; 64])
-                .unwrap()
-                .public_key()
-                .unwrap();
+        let kem_pk = rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey::from_parts(
+            secret,
+            &[0x11; 64],
+        )
+        .unwrap()
+        .public_key()
+        .unwrap();
         let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1402);
         let (kem_capsule, _) = kem_pk.encapsulate_with_rng(b"test", &mut rng).unwrap();
         crate::extension::protocols::e2e::E2eFramePosition::Initial { kem_capsule }
@@ -899,7 +901,7 @@ async fn test_processor_e2e_message_streams_and_decrypts_with_receiver_identity_
     let mut mismatched = e2e::E2eStreamDecryptor::new(
         stream_id,
         sender_delegatee_did,
-        rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random().unwrap(),
+        rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey::random().unwrap(),
         p2.clock().now_ms(),
     );
     assert!(matches!(

@@ -364,7 +364,7 @@ pub(super) fn install_two_node_chord_view(first: &Node, second: &Node) -> Result
 /// A fixture key: the secret scalar `scalar`, so its address, and hence its ring position and
 /// virtual positions, are fixed.
 pub(super) fn fixture_key(scalar: u8) -> Result<SecretKey> {
-    SecretKey::try_from(format!("{scalar:064x}").as_str())
+    Ok(SecretKey::try_from(format!("{scalar:064x}").as_str())?)
 }
 
 /// The split-owner fixture: the keys of scalars `0x20` and `0x26`, at `32e7…` and `b56e…`.

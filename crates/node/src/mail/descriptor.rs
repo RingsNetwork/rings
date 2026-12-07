@@ -20,10 +20,10 @@
 
 use std::borrow::Borrow;
 
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::domain_tag;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::ecc::VerificationPublicKey;
 use rings_core::error::Error;
 use rings_core::error::Result;

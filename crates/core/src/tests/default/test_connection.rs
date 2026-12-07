@@ -64,7 +64,9 @@ async fn test_http_handshake_rejects_invalid_inner_signatures_before_replay_admi
     forged_offer.transaction.verification.sig.clear();
     assert!(matches!(
         node2.swarm.answer_offer(forged_offer).await,
-        Err(Error::VerifySignatureFailed)
+        Err(Error::Crypto(
+            rings_crypto::error::CryptoError::VerifySignatureFailed
+        ))
     ));
 
     let answer = node2
@@ -77,7 +79,9 @@ async fn test_http_handshake_rejects_invalid_inner_signatures_before_replay_admi
     forged_answer.transaction.verification.sig.clear();
     assert!(matches!(
         node1.swarm.accept_answer(forged_answer).await,
-        Err(Error::VerifySignatureFailed)
+        Err(Error::Crypto(
+            rings_crypto::error::CryptoError::VerifySignatureFailed
+        ))
     ));
     node1.swarm.accept_answer(answer).await?;
     Ok(())

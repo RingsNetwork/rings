@@ -684,7 +684,9 @@ impl SwarmTransport {
     /// authorization signature, and strict signing-horizon advancement relative to the current key.
     pub(crate) fn validate_next_delegatee_key(&self, delegatee_key: &DelegateeKey) -> Result<()> {
         if delegatee_key.delegator_did() != self.dht.did {
-            return Err(Error::VerifySignatureFailed);
+            return Err(Error::Crypto(
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
+            ));
         }
         let delegation = delegatee_key.delegation();
         delegation.verify_delegator_authorization_at(delegation.created_at_ms())?;
@@ -723,7 +725,9 @@ impl SwarmTransport {
     pub(crate) fn set_delegatee_key(&self, delegatee_key: DelegateeKey) -> Result<()> {
         let _rotation_guard = self.lock_delegatee_rotation();
         if delegatee_key.delegator_did() != self.dht.did {
-            return Err(Error::VerifySignatureFailed);
+            return Err(Error::Crypto(
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
+            ));
         }
         let delegation = delegatee_key.delegation();
         delegation.verify_delegator_authorization_at(delegation.created_at_ms())?;

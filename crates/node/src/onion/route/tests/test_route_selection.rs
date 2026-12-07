@@ -41,8 +41,8 @@ const EXPIRES_MS: u128 = 100;
 /// The node whose account secret key is `[seed; 32]`: fixed DIDs make every DID-ordered draw
 /// reproducible. `seed` is non-zero.
 fn node_key(seed: u8) -> Result<DelegateeKey> {
-    let secret =
-        SecretKey::try_from(format!("{seed:02x}").repeat(32).as_str()).map_err(Error::CoreError)?;
+    let secret = SecretKey::try_from(format!("{seed:02x}").repeat(32).as_str())
+        .map_err(|e| Error::CoreError(e.into()))?;
     DelegateeKey::new_with_seckey_at(&secret, u64::MAX, 0).map_err(Error::CoreError)
 }
 
@@ -99,7 +99,7 @@ fn online_descriptor(
             delegatee_public_key: key.delegatee_public_key(),
             kem_public_key: crate::onion::tests::fixture::fixture_kem_for_delegatee(key)
                 .public_key()
-                .map_err(Error::CoreError)?,
+                .map_err(|e| Error::CoreError(e.into()))?,
             node_type: OnlineNodeType::Native,
             network_id,
             storage_redundancy: DATA_REDUNDANT,
@@ -904,7 +904,7 @@ fn test_pipeline_route_selection_places_multi_stage_invoke_symbols() -> Result<(
                 delegatee_public_key: key.delegatee_public_key(),
                 kem_public_key: crate::onion::tests::fixture::fixture_kem_for_delegatee(key)
                     .public_key()
-                    .map_err(Error::CoreError)?,
+                    .map_err(|e| Error::CoreError(e.into()))?,
                 process_epoch: epoch,
                 node_type: OnlineNodeType::Native,
                 network_id: TEST_NETWORK_ID,

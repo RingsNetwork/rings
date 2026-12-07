@@ -22,7 +22,7 @@ experimental = ["std"]
 # secp256r1, Ed25519, and BLS12-381 must all remain available by default.
 # This flag only controls the non-login Ristretto ElGamal group adapter.
 default = ["std", "curve-ristretto255"]
-curve-ristretto255 = ["dep:curve25519-dalek"]
+curve-ristretto255 = ["rings-crypto/curve-ristretto255"]
 std = [
     "tokio",
     "rings-runtime/tokio",
@@ -30,7 +30,13 @@ std = [
     "uuid/serde",
     "rings-derive/default",
 ]
-dummy = ["std", "tokio", "tokio/test-util", "rings-transport/dummy"]
+dummy = [
+    "std",
+    "tokio",
+    "tokio/test-util",
+    "rings-transport/dummy",
+    "rings-crypto/entropy-override",
+]
 wasm = [
     "web-sys",
     "wasm-bindgen",
@@ -47,41 +53,25 @@ browser_chrome_test = ["wasm"]
 
 [dependencies]
 # global
-ark-bls12-381 = "0.6.0"
-ark-ec = "0.6.0"
-ark-ff = "0.6.0"
-ark-serialize = "0.6.0"
-ark-std = "0.6.0"
 async-lock = "2.5.0"
 async-recursion = "1.0.0"
 async-trait = { workspace = true }
-base58 = "0.2.0"
 base58-monero = { version = "0.3", default-features = false, features = ["check"] }
 bytes = { version = "1.2.1", features = ["serde"] }
 chacha20poly1305 = "0.10.1"
-curve25519-dalek = { version = "4.1.3", features = ["zeroize"], optional = true }
 digest = "0.10.7"
-ecdsa = { version = "0.17.0", features = ["algorithm"] }
-ed25519-dalek = "2.2.0"
-elliptic-curve = "0.14.1"
 ethereum-types = "0.14.1"
 event-listener = "5.4.2"
-fips205 = { version = "0.5.0", default-features = false, features = ["slh-dsa-sha2-128s"] }
 futures = "0.3.32"
 hex = "0.4.3"
-# ElGamal AEAD key derivation (#852, #1122): with `zeroize`, sha2's block cores wipe their state
-# on drop, so the HMAC state inside `Hkdf` (the PRK's ipad/opad chaining values) is wiped with it.
 hkdf = "0.13.0"
-k256 = { version = "0.14.0", default-features = false, features = ["alloc", "ecdsa", "precomputed-tables"] }
 lz4_flex = { workspace = true }
-ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
-ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"] }
 num-bigint = "0.4.3"
-p256 = { version = "0.14.0", default-features = false, features = ["alloc", "ecdsa", "precomputed-tables"] }
-primeorder = { version = "0.14.0", features = ["std"] }
 rand = { version = "0.8.5", features = ["getrandom"] }
 rand_hc = "0.3.1"
+rings-algebra = { workspace = true }
 rings-codec = { workspace = true }
+rings-crypto = { workspace = true }
 rings-measure = { workspace = true }
 rings-runtime = { workspace = true }
 rings-transport = { workspace = true }

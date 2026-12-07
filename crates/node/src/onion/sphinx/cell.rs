@@ -21,8 +21,8 @@ use std::borrow::Borrow;
 use rand::CryptoRng;
 use rand::RngCore;
 use rings_aez::KeyError;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::dht::Did;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 
 use super::carry;
 use super::carry::OnionCarryValue;

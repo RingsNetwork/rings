@@ -3,10 +3,10 @@
 
 use rand::RngCore;
 use rings_core::consts::DEFAULT_DELEGATION_TTL_MS;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::ecc::keccak256;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::SecretKey;
 use rings_core::ecc::VerificationPublicKey;
 use rings_core::message::MessageSigner;

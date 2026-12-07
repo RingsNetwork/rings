@@ -577,10 +577,11 @@ mod credential_transport_tests {
     fn encoded_answer_fixture() -> String {
         use rand::SeedableRng;
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x1402);
-        let pk = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random_with_rng(&mut rng)
-            .expect("test KEM sk")
-            .public_key()
-            .expect("test KEM pk");
+        let pk =
+            rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey::random_with_rng(&mut rng)
+                .expect("test KEM sk")
+                .public_key()
+                .expect("test KEM pk");
         let (ct, _) = pk
             .encapsulate_with_rng(b"cli-test", &mut rng)
             .expect("test KEM ct");
@@ -598,10 +599,11 @@ mod credential_transport_tests {
     fn encoded_counter_offer_fixture() -> String {
         use rand::SeedableRng;
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x1402);
-        let pk = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random_with_rng(&mut rng)
-            .expect("test KEM sk")
-            .public_key()
-            .expect("test KEM pk");
+        let pk =
+            rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey::random_with_rng(&mut rng)
+                .expect("test KEM sk")
+                .public_key()
+                .expect("test KEM pk");
         encoded_handshake_payload(Message::Connect(ConnectNode::initial_offer(
             bytes::Bytes::from_static(b"{\"type\":\"offer\"}"),
             DhtProtocolMode::new(1, 1, 1),

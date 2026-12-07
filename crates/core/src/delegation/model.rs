@@ -5,12 +5,12 @@ use super::pq::compute_delegatee_did;
 use super::pq::compute_session_keys_digest;
 use super::Account;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
+use crate::crypto::hybrid::sig::Secp256k1MlDsa44PublicKey;
 use crate::dht::Did;
 use crate::ecc::keys::AccountVerifier;
 #[cfg(test)]
 use crate::ecc::keys::SignatureAlgorithm;
 use crate::ecc::keys::VerificationPublicKey;
-use crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey;
 use crate::ecc::PublicKey;
 use crate::error::Error;
 use crate::error::Result;
@@ -71,7 +71,7 @@ pub(crate) enum DelegatorAuthorization {
 /// Basis & Wire Invariants:
 /// - Embeds the explicit [`Secp256k1MlDsa44PublicKey`] (`1,345` bytes) for non-recoverable
 ///   conjunctive `secp256k1` + `ML-DSA-44` session signature verification.
-/// - Commits the session's `1,217`-byte [`crate::ecc::kem::Secp256k1MlKem768PublicKey`] via its
+/// - Commits the session's `1,217`-byte [`crate::crypto::hybrid::kem::Secp256k1MlKem768PublicKey`] via its
 ///   `32`-byte `Keccak-256` [`Self::delegatee_kem_digest`] so `MIN_MAX_MESSAGE_SIZE` (`16,346 B`)
 ///   remains strictly below the `16,384`-byte browser WebRTC data-channel floor even under
 ///   `7,856`-byte `SLH-DSA-SHA2-128s` root signatures.
@@ -181,7 +181,9 @@ impl Delegation {
     ) -> Result<Self> {
         let expected_sig_len = delegator.account_verifier().algorithm().signature_len();
         if delegator_signature.len() != expected_sig_len {
-            return Err(Error::VerifySignatureFailed);
+            return Err(Error::Crypto(
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
+            ));
         }
         let delegatee_did = compute_delegatee_did(&delegatee_signing_pubkey, &delegatee_kem_digest);
         Ok(Self {
@@ -235,7 +237,7 @@ impl Delegation {
     }
 
     /// Return the `32`-byte `Keccak-256` commitment digest over the session's
-    /// [`crate::ecc::kem::Secp256k1MlKem768PublicKey`].
+    /// [`crate::crypto::hybrid::kem::Secp256k1MlKem768PublicKey`].
     pub const fn delegatee_kem_digest(&self) -> [u8; 32] {
         self.delegatee_kem_digest
     }
@@ -288,7 +290,9 @@ impl Delegation {
             .account_verifier()
             .verify(&auth_bytes, &self.delegator_signature)
         {
-            return Err(Error::VerifySignatureFailed);
+            return Err(Error::Crypto(
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
+            ));
         }
         Ok(())
     }
@@ -340,7 +344,9 @@ impl Delegation {
             DelegatorAuthorization::Established => self.check_validity_window_at(at_ms)?,
         }
         if !self.delegatee_signing_pubkey.verify(msg, sig.as_ref()) {
-            return Err(Error::VerifySignatureFailed);
+            return Err(Error::Crypto(
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
+            ));
         }
         Ok(())
     }
@@ -405,7 +411,7 @@ impl Delegation {
             .expect("scalar 1 is valid")
             .pubkey();
         let mldsa =
-            crate::ecc::signers::ml_dsa::MlDsa44PublicKey::from_boxed(Box::new([0u8; 1312]));
+            crate::crypto::lattice::ml_dsa::MlDsa44PublicKey::from_boxed(Box::new([0u8; 1312]));
         Secp256k1MlDsa44PublicKey::new(k256, mldsa).expect("zero ML-DSA-44 pk decodes")
     }
 

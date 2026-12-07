@@ -4,33 +4,9 @@ use super::detached_work::DetachedWork;
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The BLS aggregate verifier received different numbers of hashes and public keys.
-    #[error("BLS hash and public key counts differ")]
-    BlsInputLengthMismatch,
-    /// Serialize affine failed
-    #[error("Serialize affine failed")]
-    EccSerializeFailed,
-    /// desrialize affine failed
-    #[error("desrialize affine failed")]
-    EccDeserializeFailed,
-    /// Failed to initialize Curve hasher
-    #[error("Failed to initialize Curve hasher")]
-    CurveHasherInitFailed,
-    /// Failed to hash data into cruve
-    #[error("Failed to hash data into cruve")]
-    CurveHasherFailed,
-
-    /// Ed25519/EdDSA pubkey bad format
-    #[error("Ed25519/EdDSA pubkey bad format")]
-    EdDSAPublicKeyBadFormat,
-
-    /// Secp256k1/ECDSA pubkey bad format
-    #[error("Secp256k1/ECDSA pubkey bad format")]
-    ECDSAPublicKeyBadFormat,
-
-    /// Failed to lift encoded plaintext into a secp256k1 point
-    #[error("Failed to lift encoded plaintext into a secp256k1 point")]
-    Secp256k1PointLiftFailed,
+    /// Cryptographic primitive error from `rings-crypto`.
+    #[error(transparent)]
+    Crypto(#[from] rings_crypto::error::CryptoError),
 
     /// A sender exhausted the sequence space for one destination-scoped transaction stream.
     #[error("Transaction sequence exhausted for {key:?}")]
@@ -140,22 +116,6 @@ pub enum Error {
     /// The peer already has the most link-control sends this end keeps in flight for it.
     #[error("Link-control sends in flight to {0} are at capacity")]
     LinkControlInFlightCapacity(crate::dht::Did),
-
-    /// Secp256r1/ECDSA Error: {0}
-    #[error("Secp256r1/ECDSA Error: {0}")]
-    ECDSAError(#[from] ecdsa::Error),
-
-    /// ECDSA or EdDSA pubkey bad format
-    #[error("ECDSA or EdDSA pubkey bad format")]
-    PublicKeyBadFormat,
-
-    /// private bad format
-    #[error("private bad format")]
-    PrivateKeyBadFormat,
-
-    /// InvalidPublicKey
-    #[error("InvalidPublicKey")]
-    InvalidPublicKey,
 
     /// Entry kind not equal when overwriting
     #[error("Entry kind not equal when overwriting")]
@@ -309,13 +269,6 @@ pub enum Error {
     #[error("A lock was poisoned by a panicking holder")]
     LockPoisoned,
 
-    /// A group element is the identity where `G ∖ {O}` is required
-    #[error("group element is the identity")]
-    IdentityElement,
-
-    /// A scalar is zero where `Z_n^*` is required
-    #[error("scalar is zero")]
-    ZeroScalar,
     /// The application inbox was already claimed
     #[error("The application inbox was already claimed")]
     ApplicationInboxClaimed,
@@ -392,29 +345,6 @@ pub enum Error {
     /// Unknown account
     #[error("Unknown account")]
     UnknownAccount,
-
-    /// Failed on verify message signature
-    #[error("Failed on verify message signature")]
-    VerifySignatureFailed,
-
-    /// ECDSA Invalid recover Id {0}
-    #[error("ECDSA Invalid recover Id {0}")]
-    InvalidRecoverId(u8),
-
-    /// A signature is not the exact length its algorithm's signatures have.
-    #[error("A {algorithm} signature has {expected} bytes, not {actual}")]
-    InvalidSignatureLength {
-        /// The signature algorithm.
-        algorithm: &'static str,
-        /// The length its signatures have.
-        expected: usize,
-        /// The length received.
-        actual: usize,
-    },
-
-    /// Signature encoding is valid but not in its canonical form.
-    #[error("Signature is not canonical")]
-    NonCanonicalSignature,
 
     /// Found existing transport when answer offer from remote node
     #[error("Found existing transport when answer offer from remote node")]
@@ -781,23 +711,6 @@ pub enum Error {
     /// Message invalid: {0}
     #[error("Message invalid: {0}")]
     InvalidMessage(String),
-
-    /// Message encryption failed
-    #[error("Message encryption failed")]
-    MessageEncryptionFailed(String),
-
-    /// Message decryption failed
-    #[error("Message decryption failed")]
-    MessageDecryptionFailed(String),
-
-    /// An ElGamal AEAD envelope carries the wrong number of wrapped-key blocks.
-    #[error("ElGamal AEAD wrapped-key block count mismatch: expected {expected}, actual {actual}")]
-    AeadWrappedKeyBlockCount {
-        /// Number of blocks required to encode the fixed-size AEAD key.
-        expected: usize,
-        /// Number of blocks supplied by the envelope.
-        actual: usize,
-    },
 
     /// Message has {0} bytes which is too large
     #[error("Message has {0} bytes which is too large")]

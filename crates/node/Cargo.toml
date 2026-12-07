@@ -95,6 +95,7 @@ jsonrpc-core = { workspace = true }
 log = { version = "0.4", features = ["std"] }
 rand = { version = "0.8.5", features = ["getrandom"] }
 rings-aez = { workspace = true }
+rings-algebra = { workspace = true }
 rings-codec = { workspace = true }
 rings-core = { workspace = true, optional = true }
 rings-derive = { workspace = true, optional = true }

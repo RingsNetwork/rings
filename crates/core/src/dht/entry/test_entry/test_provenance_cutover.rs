@@ -240,7 +240,7 @@ fn test_floor_bounds_proof_supremum_conflicting_retract_and_restart_floor() -> R
             delegation: Delegation::widest_for_test(),
             ttl_ms: u64::MAX,
             ts_ms: u64::MAX,
-            sig: vec![0xff; crate::ecc::signers::hybrid::HYBRID_SIGNATURE_BYTES],
+            sig: vec![0xff; crate::crypto::hybrid::sig::HYBRID_SIGNATURE_BYTES],
         },
     };
     let one_encoded = super::super::provenance::encode_proof_bundle_bounded(

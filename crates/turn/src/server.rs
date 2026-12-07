@@ -17,8 +17,8 @@ use std::sync::PoisonError;
 
 use async_trait::async_trait;
 use rand::Rng;
-use rings_core::ecc::kem::Secp256k1MlKem768Ciphertext;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768Ciphertext;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
 use rings_core::utils::SharedClock;
 use rings_transport::turn_tcp_framing::encode_turn_tcp_frame;
 use rings_transport::turn_tcp_framing::is_stun_control_response;

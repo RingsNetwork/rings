@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
 use rings_core::delegation::DelegateeKey;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::message::MessageSigner;
 
 use crate::descriptor::SignedDescriptor;
@@ -64,7 +64,7 @@ impl<'k> ExitDescriptorFixture<'k> {
     ) -> Result<Self> {
         let kem_public_key = fixture_kem_for_delegatee(key)
             .public_key()
-            .map_err(Error::CoreError)?;
+            .map_err(|e| Error::CoreError(e.into()))?;
         Ok(Self {
             key: Cow::Borrowed(key),
             kem_public_key,

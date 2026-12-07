@@ -102,7 +102,7 @@ impl Scope {
     pub(crate) fn onion_kem_keys_at(
         &self,
         now_ms: u128,
-    ) -> Vec<std::sync::Arc<rings_core::ecc::kem::Secp256k1MlKem768SecretKey>> {
+    ) -> Vec<std::sync::Arc<rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey>> {
         self.core.onion_kem_keys_at(now_ms)
     }
 

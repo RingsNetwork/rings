@@ -1,10 +1,10 @@
 //! Unit and algebraic law tests for `StatelessTurnTicket`, `TurnTicketKeyring`, and
 //! `Secp256k1MlKem768` control-plane TURN credentials (#1403).
 
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::delegation::DelegateeKey;
 use rings_core::delegation::HybridDelegateeKey;
 use rings_core::dht::Did;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::keys::SigningSecretKey;
 use rings_core::ecc::SecretKey;
 use rings_core::error::Error;
@@ -232,7 +232,9 @@ fn anonymous_and_delegatee_reservations_reject_expired_delegations_and_forged_pr
         };
         assert!(matches!(
             authority.issue_with_policy_at(&forged_req, |_| true, Some(60_000), ts_ms + 1_000),
-            Err(Error::VerifySignatureFailed)
+            Err(Error::Crypto(
+                rings_core::crypto::error::CryptoError::VerifySignatureFailed
+            ))
         ));
     }
 

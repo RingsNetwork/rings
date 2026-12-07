@@ -255,7 +255,7 @@ impl Core {
     pub(crate) fn onion_kem_keys_at(
         &self,
         now_ms: u128,
-    ) -> Vec<Arc<rings_core::ecc::kem::Secp256k1MlKem768SecretKey>> {
+    ) -> Vec<Arc<rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey>> {
         self.session_keys
             .upgrade()
             .map(|keys| keys.onion_kem_keys_at(now_ms))

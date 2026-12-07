@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use rand::RngCore;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 
 use super::admitted;
 use super::charged;

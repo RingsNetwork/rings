@@ -32,10 +32,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use bytes::Bytes;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768Ciphertext;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
 use rings_core::dht::Did;
 use rings_core::ecc::elgamal::impls::secp256k1;
-use rings_core::ecc::kem::Secp256k1MlKem768Ciphertext;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::ecc::PublicKey;
 use serde::Deserialize;
 use serde::Serialize;

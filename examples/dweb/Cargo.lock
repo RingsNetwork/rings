@@ -2627,6 +2627,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rings-algebra"
+version = "1.0.0-pre.15"
+
+[[package]]
 name = "rings-codec"
 version = "1.0.0-pre.15"
 dependencies = [
@@ -2638,41 +2642,27 @@ dependencies = [
 name = "rings-core"
 version = "1.0.0-pre.15"
 dependencies = [
- "ark-bls12-381",
- "ark-ec",
- "ark-ff",
- "ark-serialize",
- "ark-std",
  "async-lock",
  "async-recursion",
  "async-trait",
- "base58",
  "base58-monero",
  "bytes",
  "chacha20poly1305",
- "curve25519-dalek",
  "digest 0.10.7",
- "ecdsa",
- "ed25519-dalek",
- "elliptic-curve",
  "ethereum-types",
  "event-listener 5.4.2",
- "fips205",
  "futures",
  "hex",
  "hkdf",
  "js-sys",
- "k256",
  "libc",
  "lz4_flex",
- "ml-dsa",
- "ml-kem",
  "num-bigint",
- "p256",
- "primeorder",
  "rand",
  "rand_hc",
+ "rings-algebra",
  "rings-codec",
+ "rings-crypto",
  "rings-derive",
  "rings-measure",
  "rings-runtime",
@@ -2692,6 +2682,45 @@ dependencies = [
  "web-sys",
  "web-time",
  "windows-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "rings-crypto"
+version = "1.0.0-pre.15"
+dependencies = [
+ "ark-bls12-381",
+ "ark-ec",
+ "ark-ff",
+ "ark-serialize",
+ "ark-std",
+ "base58",
+ "base58-monero",
+ "chacha20poly1305",
+ "curve25519-dalek",
+ "digest 0.10.7",
+ "ecdsa",
+ "ed25519-dalek",
+ "elliptic-curve",
+ "ethereum-types",
+ "fips205",
+ "getrandom",
+ "hex",
+ "hkdf",
+ "k256",
+ "ml-dsa",
+ "ml-kem",
+ "p256",
+ "primeorder",
+ "rand",
+ "rings-algebra",
+ "rings-codec",
+ "serde",
+ "sha2 0.11.1",
+ "subtle",
+ "thiserror 1.0.69",
+ "tiny-keccak",
+ "tracing",
  "zeroize",
 ]
 
@@ -2762,6 +2791,7 @@ dependencies = [
  "rand",
  "reqwest",
  "rings-aez",
+ "rings-algebra",
  "rings-codec",
  "rings-core",
  "rings-derive",

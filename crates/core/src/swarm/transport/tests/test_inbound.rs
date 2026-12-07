@@ -529,8 +529,8 @@ async fn test_keyed_link_rejects_unencrypted_frames_and_verifies_slh_dsa_relayed
     use rand_hc::Hc128Rng;
     use rings_transport::core::transport::MIN_MAX_MESSAGE_SIZE;
 
+    use crate::crypto::slh_dsa::SlhDsa128sSecretKey;
     use crate::delegation::DelegationBuilder;
-    use crate::ecc::signers::slh_dsa::SlhDsa128sSecretKey;
     use crate::message::ConnectLinkKem;
     use crate::swarm::link_crypto::LinkSessionKeys;
 

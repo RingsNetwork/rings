@@ -59,7 +59,7 @@ struct Hop {
     /// `d_i`, the hop's session signing key.
     key: DelegateeKey,
     /// Ephemeral hybrid KEM decapsulation key bound to `key`.
-    kem_key: rings_core::ecc::kem::Secp256k1MlKem768SecretKey,
+    kem_key: rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey,
     /// The hop's admission state, with its predecessor's link live.
     admission: OnionAdmissionState,
 }

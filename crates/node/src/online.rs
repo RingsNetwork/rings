@@ -78,7 +78,7 @@ pub struct OnlineNodeDescriptorBody {
     /// Delegation public key signing this node's session descriptors.
     pub delegatee_public_key: PublicKey<33>,
     /// Ephemeral post-quantum hybrid KEM public key (`1,217` bytes) for KEM-Sphinx routing (#1404).
-    pub kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
+    pub kem_public_key: rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
     /// Runtime family of this node.
     pub node_type: OnlineNodeType,
     /// Network identifier.
@@ -182,7 +182,7 @@ struct OnlineNodeDescriptorBodyRef<'a> {
     /// Delegation public key signing this node's session descriptors.
     delegatee_public_key: &'a PublicKey<33>,
     /// Ephemeral post-quantum hybrid KEM public key for KEM-Sphinx routing (#1404).
-    kem_public_key: &'a rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
+    kem_public_key: &'a rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
     /// Runtime family of this node.
     node_type: &'a OnlineNodeType,
     /// Network identifier.
@@ -222,7 +222,7 @@ pub struct OnlineNodeDescriptor {
     /// Delegation public key signing this node's session descriptors.
     pub delegatee_public_key: PublicKey<33>,
     /// Ephemeral post-quantum hybrid KEM public key (`1,217` bytes) for KEM-Sphinx routing (#1404).
-    pub kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
+    pub kem_public_key: rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
     /// Runtime family of this node.
     pub node_type: OnlineNodeType,
     /// Network identifier.

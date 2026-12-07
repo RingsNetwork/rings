@@ -203,9 +203,9 @@ pub(crate) fn online_node_descriptor_from_info(
         did: did_from_string(descriptor.did.as_str())?,
         public_key: from_json_value::<VerificationPublicKey>(descriptor.public_key)?,
         delegatee_public_key: from_json_value::<PublicKey<33>>(descriptor.delegatee_public_key)?,
-        kem_public_key: from_json_value::<rings_core::ecc::kem::Secp256k1MlKem768PublicKey>(
-            descriptor.kem_public_key,
-        )?,
+        kem_public_key: from_json_value::<
+            rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
+        >(descriptor.kem_public_key)?,
         node_type: online_node_type_from_info(descriptor.node_type),
         network_id: descriptor.network_id,
         storage_redundancy: descriptor.storage_redundancy,
@@ -250,9 +250,9 @@ pub(crate) fn onion_exit_descriptor_from_info(
     let did = did_from_string(descriptor.did.as_str())?;
     let public_key = from_json_value::<VerificationPublicKey>(descriptor.public_key)?;
     let delegatee_public_key = from_json_value::<PublicKey<33>>(descriptor.delegatee_public_key)?;
-    let kem_public_key = from_json_value::<rings_core::ecc::kem::Secp256k1MlKem768PublicKey>(
-        descriptor.kem_public_key,
-    )?;
+    let kem_public_key = from_json_value::<
+        rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
+    >(descriptor.kem_public_key)?;
     let process_epoch =
         from_json_value::<crate::onion::OnionProcessEpoch>(descriptor.process_epoch)?;
     let node_type = online_node_type_from_info(descriptor.node_type);

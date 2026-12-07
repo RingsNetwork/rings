@@ -328,7 +328,7 @@ impl E2eInboxStreams {
         from: Did,
         key: InboxStreamKey,
         frame: &E2eStreamFrame,
-        kem_capsule: &rings_core::ecc::kem::Secp256k1MlKem768Ciphertext,
+        kem_capsule: &rings_core::crypto::hybrid::kem::Secp256k1MlKem768Ciphertext,
         decryption_keys: &[DelegateeKey],
         now_ms: u128,
     ) -> crate::error::Result<Vec<E2eEvent>> {

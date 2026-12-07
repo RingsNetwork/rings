@@ -107,14 +107,8 @@ impl Error {
             | Self::DetachedPayloadCleanupTimeout { .. } | Self::TrackedPayloadCleanupTimeout { .. }
             | Self::CancelledDetachedAdmissionPublishedSuccess
             | Self::DetachedSendAbandonedAfterClaim { .. }
-            // wasm host storage
-            | Self::BlsInputLengthMismatch | Self::EccSerializeFailed | Self::EccDeserializeFailed
-            | Self::CurveHasherInitFailed | Self::CurveHasherFailed | Self::EdDSAPublicKeyBadFormat
-            | Self::ECDSAPublicKeyBadFormat | Self::Secp256k1PointLiftFailed | Self::ECDSAError(_)
-            | Self::PublicKeyBadFormat | Self::PrivateKeyBadFormat | Self::InvalidPublicKey
-            | Self::InvalidRecoverId(_) | Self::NonCanonicalSignature | Self::VerifySignatureFailed
-            | Self::UnknownAccount | Self::InvalidAffineScalar | Self::IdentityElement
-            | Self::ZeroScalar | Self::InvalidSignatureLength { .. }
+            // cryptography and account identity
+            | Self::Crypto(_) | Self::UnknownAccount | Self::InvalidAffineScalar
             // transaction streams
             | Self::TransactionSequenceExhausted { .. } | Self::TransactionReplay { .. }
             | Self::TransactionSequenceFork { .. } | Self::TransactionSequenceStale { .. }
@@ -162,8 +156,7 @@ impl Error {
             | Self::Encode | Self::Decode | Self::SerializeToString | Self::SerializeError
             | Self::Serialize(_) | Self::Deserialize(_) | Self::CodecSerialize(_)
             | Self::CodecDeserialize(_) | Self::BadHexInCache(_) | Self::BadCHexInCache
-            | Self::BadArrayInCache(_) | Self::MessageEncryptionFailed(_)
-            | Self::MessageDecryptionFailed(_) | Self::AeadWrappedKeyBlockCount { .. }
+            | Self::BadArrayInCache(_)
             | Self::InvalidMessage(_)
             | Self::InvalidChunkMessage
             | Self::MessageTooLarge(_) | Self::MessageSizeOverflow
@@ -242,7 +235,7 @@ mod tests {
         let non_transient = [
             Error::LockPoisoned,
             Error::PeerRingInvalidAction,
-            Error::VerifySignatureFailed,
+            Error::Crypto(rings_crypto::error::CryptoError::VerifySignatureFailed),
             Error::ServiceIOError(std::io::Error::other("io")),
         ];
         for error in non_transient {

@@ -22,18 +22,18 @@ use super::Account;
 use super::Delegation;
 use super::DelegationBuilder;
 use crate::consts::DEFAULT_DELEGATION_TTL_MS;
+use crate::crypto::hybrid::kem::Secp256k1MlKem768Ciphertext;
+use crate::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use crate::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
+use crate::crypto::hybrid::kem::HYBRID_KEM_SHARED_SECRET_BYTES;
+use crate::crypto::hybrid::sig::Secp256k1MlDsa44PublicKey;
+use crate::crypto::hybrid::sig::Secp256k1MlDsa44SecretKey;
+use crate::crypto::hybrid::sig::HYBRID_SIGNATURE_BYTES;
 use crate::dht::Did;
 #[cfg(test)]
 use crate::ecc::keccak256;
-use crate::ecc::kem::Secp256k1MlKem768Ciphertext;
-use crate::ecc::kem::Secp256k1MlKem768PublicKey;
-use crate::ecc::kem::Secp256k1MlKem768SecretKey;
-use crate::ecc::kem::HYBRID_KEM_SHARED_SECRET_BYTES;
 use crate::ecc::keys::AccountVerifier;
 use crate::ecc::keys::SigningSecretKey;
-use crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey;
-use crate::ecc::signers::hybrid::Secp256k1MlDsa44SecretKey;
-use crate::ecc::signers::hybrid::HYBRID_SIGNATURE_BYTES;
 use crate::ecc::PublicKey;
 use crate::ecc::SecretKey;
 use crate::error::Error;
@@ -296,7 +296,9 @@ impl DelegateeKey {
             || self.kem_secret.secp256k1() != &expected_kem_k256
             || self.signing_secret.secp256k1() == self.kem_secret.secp256k1()
         {
-            return Err(Error::PrivateKeyBadFormat);
+            return Err(Error::Crypto(
+                rings_crypto::error::CryptoError::PrivateKeyBadFormat,
+            ));
         }
         let actual_sig_pk = self.signing_secret.public_key()?;
         let actual_kem_digest = self.kem_secret.commitment_digest();
@@ -390,7 +392,7 @@ impl DelegateeKey {
 
     /// Clone the hybrid session `Secp256k1MlKem768PublicKey` (`1,217` bytes) bound to this key.
     pub fn kem_public_key(&self) -> Result<Secp256k1MlKem768PublicKey> {
-        self.kem_secret.public_key()
+        Ok(self.kem_secret.public_key()?)
     }
 
     /// Decapsulate a [`Secp256k1MlKem768Ciphertext`] under `domain` using this delegatee key.
@@ -399,17 +401,21 @@ impl DelegateeKey {
         domain: &[u8],
         ciphertext: &Secp256k1MlKem768Ciphertext,
     ) -> Result<Zeroizing<[u8; HYBRID_KEM_SHARED_SECRET_BYTES]>> {
-        self.kem_secret.decapsulate(domain, ciphertext)
+        Ok(self.kem_secret.decapsulate(domain, ciphertext)?)
     }
 
-    /// Decrypt a post-quantum hybrid [`crate::ecc::kem::KemAeadCiphertext`] envelope with this
+    /// Decrypt a post-quantum hybrid [`crate::crypto::hybrid::kem::KemAeadCiphertext`] envelope with this
     /// delegatee key.
     pub fn decrypt_kem_aead(
         &self,
-        sealed: &crate::ecc::kem::KemAeadCiphertext,
+        sealed: &crate::crypto::hybrid::kem::KemAeadCiphertext,
         aad: &[u8],
     ) -> Result<Vec<u8>> {
-        crate::ecc::kem::decrypt_kem_aead(sealed, aad, &self.kem_secret)
+        Ok(crate::crypto::hybrid::kem::decrypt_kem_aead(
+            sealed,
+            aad,
+            &self.kem_secret,
+        )?)
     }
 
     /// Sign `msg` with this hybrid delegatee key using `rng`, returning `2,485` signature bytes on
@@ -419,7 +425,7 @@ impl DelegateeKey {
         msg: &[u8],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Box<[u8; HYBRID_SIGNATURE_BYTES]>> {
-        self.signing_secret.sign_with_rng(msg, rng)
+        Ok(self.signing_secret.sign_with_rng(msg, rng)?)
     }
 
     /// Sign `msg` with this hybrid delegatee key using [`SystemEntropy`].

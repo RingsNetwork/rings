@@ -26,9 +26,9 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
+use rings_core::crypto::hybrid::kem::KemAeadCiphertext;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
-use rings_core::ecc::kem::KemAeadCiphertext;
 
 use super::envelope::mail_aad;
 use super::envelope::MailDigest;

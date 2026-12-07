@@ -15,13 +15,13 @@ use chacha20poly1305::Nonce;
 use hkdf::Hkdf;
 use rand::CryptoRng;
 use rand::RngCore;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768Ciphertext;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::ecc::group::Secp256k1;
 use rings_core::ecc::keccak256;
-use rings_core::ecc::kem::Secp256k1MlKem768Ciphertext;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::prime_order::NonIdentityPoint;
 use rings_core::ecc::PublicKey;
 use rings_core::message::REORDER_DEADLINE;
@@ -1014,9 +1014,8 @@ pub fn ensure_public_key_matches_did(public_key: PublicKey<33>, expected: Did) -
 
 /// Validate that `public_key` decodes to a valid non-identity secp256k1 curve point.
 pub fn ensure_valid_public_key(public_key: PublicKey<33>) -> Result<()> {
-    let _: NonIdentityPoint<Secp256k1> = public_key
-        .try_into()
-        .map_err(|err: rings_core::error::Error| E2eError::InvalidPublicKey(err.to_string()))?;
+    let _ = NonIdentityPoint::<Secp256k1>::try_from(public_key)
+        .map_err(|err| E2eError::InvalidPublicKey(err.to_string()))?;
     Ok(())
 }
 
