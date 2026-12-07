@@ -25,6 +25,7 @@ fn message(len: usize) -> ApplicationMessage {
         tx_id: uuid::Uuid::new_v4(),
         from,
         origin_delegatee: from,
+        origin_kem_digest: [0u8; 32],
         data: ApplicationData::App(AppMessage::raw(Bytes::from(vec![0; len]))),
     }
 }

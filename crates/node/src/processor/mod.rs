@@ -127,6 +127,7 @@ pub use handshake::OfferReplyKind;
 pub use horizon::DelegationHorizon;
 pub(crate) use horizon::SessionKeyRing;
 pub use horizon::SigningState;
+pub(crate) use horizon::ONION_KEM_ROTATION_GRACE_MS;
 pub use horizon::SIGNING_HORIZON_LEAD_MS;
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 pub(crate) use local_rpc::BrowserDirectoryEndpoint;
@@ -138,6 +139,8 @@ pub use local_rpc::OnionInvokeRpcResponse;
 pub use local_rpc::RegistryElementSnapshot;
 pub use local_rpc::SigningHorizonSnapshot;
 pub(crate) use registration_daemon::sleep_unless_stopped;
+pub(crate) use registry_lookup::refresh_onion_route_from_swarm;
+pub(crate) use storage::fetch_storage_entry_from_swarm_with_stop;
 pub(crate) use storage::stoppable_storage_error;
 
 /// Shared drop guard firing [`NodeTasks::stop`] only when the final [`Node`] clone drops.
@@ -268,6 +271,12 @@ impl Node {
         self.session_keys.current()
     }
 
+    /// Returns the currently active ephemeral hybrid KEM public key advertised in this node's
+    /// descriptors (#1404).
+    pub fn onion_kem_public_key(&self) -> rings_core::ecc::kem::Secp256k1MlKem768PublicKey {
+        self.session_keys.onion_kem_public_key()
+    }
+
     /// Return the active session key followed by any retained previous keys that have not yet
     /// expired at `now_ms` (#1153).
     pub(crate) fn decryption_keys_at(&self, now_ms: u128) -> Vec<DelegateeKey> {
@@ -275,8 +284,8 @@ impl Node {
     }
 
     /// Mint, validate, persist, and install a replacement session key at `now_ms` through
-    /// [`SessionKeyRing::renew_with`], updating the swarm transport and session-bound transport
-    /// credentials via a strict two-phase commit (#1153, #1291).
+    /// [`SessionKeyRing::renew_with_rng`], updating the swarm transport and session-bound transport
+    /// credentials via a strict two-phase commit (#1153, #1291, #1404).
     pub(crate) fn renew_delegatee_key_with<M, P>(
         &self,
         now_ms: u128,
@@ -287,9 +296,11 @@ impl Node {
         M: FnOnce(&DelegateeKey) -> Result<DelegateeKey>,
         P: FnOnce(&DelegateeKey) -> Result<()>,
     {
-        let (_next, horizon) = self
-            .session_keys
-            .renew_with(now_ms, mint, |_current, next| {
+        let (_next, horizon) = self.session_keys.renew_with_rng(
+            now_ms,
+            &mut self.rng().lock_rng(),
+            mint,
+            |_current, next| {
                 let commit_swarm = self
                     .swarm
                     .prepare_delegatee_key_rotation(next)
@@ -301,7 +312,15 @@ impl Node {
                 commit_swarm.commit();
                 commit_transport();
                 Ok(())
-            })?;
+            },
+        )?;
+        self.registration_readiness.notify_renewal();
+        if self.listener_lifecycle_lock.try_lock().is_some() && self.swarm.admitted_edges() > 0 {
+            let node = self.clone();
+            let _ = self.tasks.spawn(async move {
+                node.republish_registrations().await;
+            });
+        }
         Ok(horizon)
     }
 

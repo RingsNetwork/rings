@@ -127,7 +127,9 @@ impl Error {
             | Self::UnmarkedFrame | Self::IncompatibleWireVersion(_)
             | Self::DelegationReferenceUnresolved(_)
             | Self::DelegationNotYetValid | Self::DelegationExpired
-            | Self::DelegateeKeyMismatch { .. } | Self::DelegationExpiresWithinMargin
+            | Self::DelegateeKeyMismatch { .. }
+            | Self::DelegateeKemDigestMismatch
+            | Self::DelegationExpiresWithinMargin
             // link control
             | Self::LinkControlOutsideLink | Self::LinkControlInFlightCapacity(_)
             | Self::DetachedRuntimeUnavailable(_)

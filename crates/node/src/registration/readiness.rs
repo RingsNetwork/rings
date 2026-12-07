@@ -16,13 +16,17 @@
 //! at most one wait per task.
 
 use std::convert::Infallible;
+use std::future::poll_fn;
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::task::Poll;
+use std::task::Waker;
 
 use futures::channel::oneshot;
 use futures::future::join_all;
@@ -51,10 +55,15 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether each registration task of a node is stored at its owners (module laws).
+/// Whether each registration task of a node is stored at its owners (module laws), paired with a
+/// monotonic session-key renewal epoch so running registration daemons wake immediately on renewal.
 pub(crate) struct RegistrationReadiness {
     /// Per-task readiness latches indexed in registration task order.
     latches: Vec<Latch>,
+    /// Monotonic counter incremented whenever the node's session key rotates.
+    renewal_epoch: AtomicU64,
+    /// Wakers of registration daemons awaiting a session-key renewal notification.
+    renewal_wakers: Mutex<Vec<Waker>>,
 }
 
 impl RegistrationReadiness {
@@ -71,7 +80,43 @@ impl RegistrationReadiness {
                 }
             })
             .collect();
-        Self { latches }
+        Self {
+            latches,
+            renewal_epoch: AtomicU64::new(0),
+            renewal_wakers: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Snapshot the current session-key renewal epoch before running a registration publish.
+    pub(crate) fn renewal_epoch(&self) -> u64 {
+        self.renewal_epoch.load(Ordering::Acquire)
+    }
+
+    /// Record a session-key rotation and wake every sleeping registration daemon immediately.
+    pub(crate) fn notify_renewal(&self) {
+        self.renewal_epoch.fetch_add(1, Ordering::AcqRel);
+        let wakers = std::mem::take(&mut *locked(&self.renewal_wakers));
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Wait until [`Self::renewal_epoch`] advances past `seen_epoch`.
+    pub(crate) async fn wait_renewal(&self, seen_epoch: u64) {
+        poll_fn(|cx| {
+            if self.renewal_epoch.load(Ordering::Acquire) != seen_epoch {
+                return Poll::Ready(());
+            }
+            let mut wakers = locked(&self.renewal_wakers);
+            if self.renewal_epoch.load(Ordering::Acquire) != seen_epoch {
+                return Poll::Ready(());
+            }
+            if !wakers.iter().any(|existing| existing.will_wake(cx.waker())) {
+                wakers.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
     }
 
     /// Whether the registration task numbered `task` is ready.

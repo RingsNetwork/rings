@@ -121,7 +121,7 @@ async fn test_answer_offer_defers_outbound_stun_checks_until_after_answer_return
         .new_connection("responder", Box::new(NoopCallback))
         .await?;
     let real_offer_bytes = offerer.create_offer().await?;
-    let real_offer_sdp = String::from_utf8(real_offer_bytes.to_vec()).expect("UTF-8 offer SDP");
+    let real_offer_sdp = crate::sdp::decode_sdp_step(&real_offer_bytes).expect("UTF-8 offer SDP");
     let (stripped_base_offer, _) = split_sdp_remote_candidates(&real_offer_sdp);
     let _ = offerer.close().await;
 
@@ -142,7 +142,7 @@ async fn test_answer_offer_defers_outbound_stun_checks_until_after_answer_return
     let answer_bytes = responder
         .answer_offer(Bytes::from(synthetic_offer.clone()))
         .await?;
-    let answer_sdp = String::from_utf8(answer_bytes.to_vec()).expect("UTF-8 answer SDP");
+    let answer_sdp = crate::sdp::decode_sdp_step(&answer_bytes).expect("UTF-8 answer SDP");
     assert!(
         answer_sdp.contains("a=candidate:"),
         "responder answer SDP must contain gathered local candidates"
@@ -527,7 +527,7 @@ async fn test_failed_callback_closes_connection_without_deadlocking_and_preserve
 
     let offer = sender.create_offer().await?;
     let answer = receiver.answer_offer(offer).await?;
-    let answer_sdp = String::from_utf8(answer.to_vec()).expect("UTF-8 answer SDP");
+    let answer_sdp = crate::sdp::decode_sdp_step(&answer).expect("UTF-8 answer SDP");
     let tampered_answer = corrupt_sdp_fingerprint(&answer_sdp);
     sender.accept_answer(Bytes::from(tampered_answer)).await?;
 
@@ -838,7 +838,7 @@ async fn test_turn_over_tcp_establishes_webrtc_data_channel_when_os_udp_is_block
         .await?;
 
     let offer_bytes = sender.create_offer().await?;
-    let offer_sdp = String::from_utf8(offer_bytes.to_vec()).expect("UTF-8 offer SDP");
+    let offer_sdp = crate::sdp::decode_sdp_step(&offer_bytes).expect("UTF-8 offer SDP");
     assert!(
         offer_sdp.contains("typ relay"),
         "UDP-blocked offerer with ?transport=tcp must gather a relay candidate via TCP TURN: {offer_sdp}"
@@ -898,7 +898,8 @@ async fn test_turn_over_tcp_establishes_webrtc_data_channel_when_os_udp_is_block
         .await?;
     let gather_started = std::time::Instant::now();
     let normal_offer_bytes = normal_sender.create_offer().await?;
-    let normal_offer_sdp = String::from_utf8(normal_offer_bytes.to_vec()).expect("UTF-8 offer SDP");
+    let normal_offer_sdp =
+        crate::sdp::decode_sdp_step(&normal_offer_bytes).expect("UTF-8 offer SDP");
     assert!(
         gather_started.elapsed() < Duration::from_secs(4),
         "normal UDP offerer with TCP TURN bridge must not stall on a 5 s STUN srflx timeout: {:?}",

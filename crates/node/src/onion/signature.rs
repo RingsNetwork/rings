@@ -48,7 +48,7 @@ pub const ONION_BACKEND_NAME_MAX_BYTES: usize = 32;
 ///
 /// Every fixed-width `invoke` result is encoded to `W(f)` bytes before sealing, independent of its
 /// runtime value. Including `16 KiB` alongside sub-KiB widths exercises L3's loop-class selection
-/// (`W + τ < C_b` requires `KiB64` once `W = 16 KiB` exceeds `KiB16`'s `C₀ = 13,449` bytes).
+/// (`W + τ < C_b` requires `KiB64` once `W = 16 KiB` exceeds `KiB32`'s `C₀ = 14,172` bytes).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum OnionWidthClass {
@@ -60,13 +60,23 @@ pub enum OnionWidthClass {
     B256 = 2,
     /// 1,024 bytes (1 KiB).
     KiB1 = 3,
+    /// 4,096 bytes (4 KiB; accommodates hybrid post-quantum KEM capsules and ML-DSA-44 signatures
+    /// within `OnionLoopClass::DEFAULT`).
+    KiB4 = 4,
     /// 16,384 bytes (16 KiB; requires at least `OnionLoopClass::KiB64` under L3).
-    KiB16 = 4,
+    KiB16 = 5,
 }
 
 impl OnionWidthClass {
     /// All discrete width classes in table order.
-    pub const ALL: [Self; 5] = [Self::B32, Self::B64, Self::B256, Self::KiB1, Self::KiB16];
+    pub const ALL: [Self; 6] = [
+        Self::B32,
+        Self::B64,
+        Self::B256,
+        Self::KiB1,
+        Self::KiB4,
+        Self::KiB16,
+    ];
 
     /// Exact byte width `W` of values in this class.
     pub const fn bytes(self) -> usize {
@@ -75,6 +85,7 @@ impl OnionWidthClass {
             Self::B64 => 64,
             Self::B256 => 256,
             Self::KiB1 => 1_024,
+            Self::KiB4 => 4_096,
             Self::KiB16 => 16_384,
         }
     }
@@ -86,6 +97,7 @@ impl OnionWidthClass {
             Self::B64 => "64",
             Self::B256 => "256",
             Self::KiB1 => "1024",
+            Self::KiB4 => "4096",
             Self::KiB16 => "16384",
         }
     }
@@ -95,7 +107,7 @@ impl OnionWidthClass {
         self as usize
     }
 
-    /// Parse a width token (`"32"`, `"64"`, `"256"`, `"1024"`, `"16384"`) into an [`OnionWidthClass`].
+    /// Parse a width token (`"32"`, `"64"`, `"256"`, `"1024"`, `"4096"`, `"16384"`) into an [`OnionWidthClass`].
     fn parse_token(token: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
@@ -121,6 +133,7 @@ impl OnionInputType {
         Self::Fixed(OnionWidthClass::B64),
         Self::Fixed(OnionWidthClass::B256),
         Self::Fixed(OnionWidthClass::KiB1),
+        Self::Fixed(OnionWidthClass::KiB4),
         Self::Fixed(OnionWidthClass::KiB16),
     ];
 
@@ -699,7 +712,7 @@ mod tests {
     fn test_invoke_shapes_are_closed_and_round_trip() {
         let all = OnionInvokeShape::all().collect::<Vec<_>>();
         assert_eq!(all.len(), INVOKE_SHAPES);
-        assert_eq!(INVOKE_SHAPES, 120);
+        assert_eq!(INVOKE_SHAPES, 168);
 
         for (index, shape) in all.iter().copied().enumerate() {
             assert_eq!(shape.index(), index);

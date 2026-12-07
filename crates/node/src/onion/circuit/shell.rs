@@ -327,7 +327,7 @@ impl OnionCircuitShell {
     ) -> Result<()> {
         let now_ms = self.clock.now_ms();
         self.renew_if_rolled_back(now_ms)?;
-        let keys = scope.lifecycle().decryption_keys_at(now_ms);
+        let keys = scope.lifecycle().onion_kem_keys_at(now_ms);
         let outcome = {
             let mut admission = lock(&self.admission)?;
             hop(

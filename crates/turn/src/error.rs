@@ -5,6 +5,10 @@ use rings_core::dht::Did;
 /// Error type for [`crate::TurnServer`] and [`crate::DelegationAuthHandler`].
 #[derive(Debug, thiserror::Error)]
 pub enum TurnError {
+    /// Rotation would replace a key still needed by tickets, issuers, or allocations.
+    #[error("TURN ticket key rotation deferred: {0}")]
+    TicketKeyRotation(#[from] crate::credentials::TurnTicketKeyRotationError),
+
     /// Failed to bind or query the local UDP socket.
     #[error("UDP socket I/O error: {0}")]
     Io(#[from] std::io::Error),

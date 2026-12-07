@@ -85,8 +85,8 @@ use crate::simulation::SimulationRuntimeGuard;
 /// the rule of `frame` (once per release, relative to the last released version), then set
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
-    7,
-    "31b24ef2a193048fdf62fad85e152c03b8deff6b98daf24ea78064fd67de9b41",
+    8,
+    "cbf49605211c40c79040c8979055d3d6d09cc7bd1d933a18d2a85c90a9bcaf3e",
 );
 
 /// The overlay every golden is signed in.
@@ -156,6 +156,7 @@ fn connect_offer() -> Message {
         bytes::Bytes::from_static(b"v=0"),
         DhtProtocolMode::new(1, 1, 1),
         crate::dht::RelayCustody::Holds,
+        ConnectNode::test_kem_offer(),
     ))
 }
 
@@ -318,6 +319,18 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
     tracer
         .trace_value(&mut samples, &ContinuationStep::new(1, false, [0; 16])?)
         .map_err(reflect)?;
+    tracer
+        .trace_value(&mut samples, &ConnectNode::test_kem_offer())
+        .map_err(reflect)?;
+    tracer
+        .trace_value(&mut samples, &ConnectNode::test_kem_answer())
+        .map_err(reflect)?;
+    let Message::Connect(sample_connect) = connect_offer() else {
+        return Err(Error::InvalidMessage("expected connect_offer".to_owned()));
+    };
+    tracer
+        .trace_value(&mut samples, &sample_connect)
+        .map_err(reflect)?;
     // An account's keys differ in width, so no one invented string reads as all of them: the
     // delegation that holds the account is replayed from a sample, and the account is traced
     // from one value per variant, checked against the variants serde declares.
@@ -354,8 +367,10 @@ fn format_goldens(session: &DelegateeKey) -> Result<Vec<Golden>> {
         crate::message::ProtocolId,
         super::DelegationRef<'_>,
         super::PacketRoute<'_>,
+        super::wire::WireForwarder<'_>,
         crate::dht::entry::EntryKind,
         crate::dht::entry::EntryOperation,
+        crate::message::ConnectLinkKem,
         crate::message::ConnectStep,
         crate::message::EntryMutate,
         crate::message::EntryMutateReport,
@@ -387,6 +402,8 @@ fn account_samples(session: &DelegateeKey) -> Result<Vec<Account>> {
     let did = session.delegator_did();
     let key = session.delegatee_public_key();
     let wide = PublicKey::<48>::from_exact_u8(&[0x48; 48])?;
+    let mldsa = crate::ecc::BoxedPublicKey::from_boxed(Box::new([0x44; 1312]));
+    let slhdsa = PublicKey::<32>::from_exact_u8(&[0x53; 32])?;
     Ok(vec![
         Account::Secp256k1(did),
         Account::Secp256r1(key),
@@ -394,6 +411,8 @@ fn account_samples(session: &DelegateeKey) -> Result<Vec<Account>> {
         Account::BIP137(did),
         Account::Ed25519(key),
         Account::Bls12381(wide),
+        Account::MlDsa44(mldsa),
+        Account::SlhDsaSha2_128s(slhdsa),
     ])
 }
 

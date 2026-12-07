@@ -34,7 +34,7 @@ node = [
     "dep:dotenvy",
     "dep:reqwest",
     "reqwest/json",
-    "reqwest/rustls-tls",
+    "reqwest/rustls-tls-webpki-roots-no-provider",
     "async-stream",
     "backtrace",
     "lazy_static",

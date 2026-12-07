@@ -165,6 +165,8 @@ struct QueuedEnvelope {
     from: Did,
     /// Verified session-key DID delegated by `from`.
     origin_delegatee: Did,
+    /// Verified `32`-byte `ML-KEM-768` commitment digest from `from`'s `Delegation`.
+    origin_kem_digest: [u8; 32],
     /// Payload bytes to dispatch.
     payload: Bytes,
 }
@@ -199,6 +201,7 @@ impl NamespaceQueue {
         route: Route,
         from: Did,
         origin_delegatee: Did,
+        origin_kem_digest: [u8; 32],
         payload: Bytes,
         weight: usize,
     ) -> Result<(), DispatchDrop> {
@@ -208,6 +211,7 @@ impl NamespaceQueue {
                 route,
                 from,
                 origin_delegatee,
+                origin_kem_digest,
                 payload,
             },
             None,
@@ -294,12 +298,15 @@ async fn drain(receiver: WorkerReceiverGuard) {
                         route,
                         from,
                         origin_delegatee,
+                        origin_kem_digest,
                         payload,
                     },
                 permit,
             } => {
                 let _permit = permit;
-                route.dispatch(from, origin_delegatee, payload).await
+                route
+                    .dispatch(from, origin_delegatee, origin_kem_digest, payload)
+                    .await
             }
             Dequeued::Fact((route, fact)) => route.observe_link(fact).await,
         };
@@ -362,7 +369,13 @@ impl NamespaceRouter {
     }
 
     /// Routes a live namespaced or raw [`AppMessage`] from `from` (signed by `origin_delegatee`).
-    pub(crate) fn submit(&self, from: Did, origin_delegatee: Did, app: AppMessage) {
+    pub(crate) fn submit(
+        &self,
+        from: Did,
+        origin_delegatee: Did,
+        origin_kem_digest: [u8; 32],
+        app: AppMessage,
+    ) {
         let Some(namespace) = app.proto.namespace() else {
             return;
         };
@@ -373,7 +386,14 @@ impl NamespaceRouter {
         };
         let queue = self.queue_for(namespace);
         let weight = app.payload.len().saturating_add(namespace.len());
-        match queue.submit_envelope(route.clone(), from, origin_delegatee, app.payload, weight) {
+        match queue.submit_envelope(
+            route.clone(),
+            from,
+            origin_delegatee,
+            origin_kem_digest,
+            app.payload,
+            weight,
+        ) {
             Ok(()) => {}
             Err(DispatchDrop::QueueFull) => {
                 self.drops.record(DispatchDrop::QueueFull, from, namespace);
@@ -401,11 +421,12 @@ impl ApplicationRouter for NamespaceRouter {
         }
         let from = message.from;
         let origin_delegatee = message.origin_delegatee;
+        let origin_kem_digest = message.origin_kem_digest;
         let app = message.data.into_app();
         if let Some(observer) = self.observer.as_deref() {
             observer.app_message(from, &app);
         }
-        self.submit(from, origin_delegatee, app);
+        self.submit(from, origin_delegatee, origin_kem_digest, app);
         ApplicationRouteOutcome::Handled
     }
 
@@ -443,6 +464,7 @@ impl ApplicationRouter for NamespaceRouter {
         Some(Box::new(move |msg, consumed| {
             let from = msg.from;
             let origin_delegatee = msg.origin_delegatee;
+            let origin_kem_digest = msg.origin_kem_digest;
             let app = msg.data.into_app();
             if let Some(obs) = observer.as_deref() {
                 obs.app_message(from, &app);
@@ -452,6 +474,7 @@ impl ApplicationRouter for NamespaceRouter {
                     route,
                     from,
                     origin_delegatee,
+                    origin_kem_digest,
                     payload: app.payload,
                 },
                 Some(consumed),
@@ -775,7 +798,14 @@ mod tests {
 
             sender.tell(route.clone(), LinkFact::Admitted(peer));
             sender
-                .submit_envelope(route.clone(), peer, peer, Bytes::from_static(b"e1"), 2)
+                .submit_envelope(
+                    route.clone(),
+                    peer,
+                    peer,
+                    [0u8; 32],
+                    Bytes::from_static(b"e1"),
+                    2,
+                )
                 .expect("admit e1");
             sender.tell(route.clone(), LinkFact::Dropped(peer));
             sender.tell(route.clone(), LinkFact::Dropped(peer));
@@ -796,7 +826,14 @@ mod tests {
 
             sender.tell(route.clone(), LinkFact::Admitted(peer));
             sender
-                .submit_envelope(route.clone(), peer, peer, Bytes::from_static(b"e2"), 2)
+                .submit_envelope(
+                    route.clone(),
+                    peer,
+                    peer,
+                    [0u8; 32],
+                    Bytes::from_static(b"e2"),
+                    2,
+                )
                 .expect("admit e2");
             assert_eq!(
                 sender.tell(route.clone(), LinkFact::Dropped(peer)),
@@ -917,15 +954,15 @@ mod tests {
                 .await
                 .expect("stalled worker entered callback");
 
-            router.submit(peer, peer, make_app("stalled", b"gen1-msg"));
-            router.submit(peer, peer, make_app("fast", b"fast-1"));
+            router.submit(peer, peer, [0u8; 32], make_app("stalled", b"gen1-msg"));
+            router.submit(peer, peer, [0u8; 32], make_app("fast", b"fast-1"));
             router.submit_link_fact(LinkFact::Retired(peer));
             for _ in 0..2_000 {
                 router.submit_link_fact(LinkFact::Admitted(peer));
                 router.submit_link_fact(LinkFact::Retired(peer));
             }
             router.submit_link_fact(LinkFact::Admitted(peer));
-            router.submit(peer, peer, make_app("fast", b"fast-2"));
+            router.submit(peer, peer, [0u8; 32], make_app("fast", b"fast-2"));
 
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
@@ -1008,6 +1045,7 @@ mod tests {
                 tx_id: uuid::Uuid::new_v4(),
                 from: peer,
                 origin_delegatee: peer,
+                origin_kem_digest: [0u8; 32],
                 data: ApplicationData::App(AppMessage::new(
                     ProtocolId::from_namespace("mail").expect("ns"),
                     Bytes::from_static(body),

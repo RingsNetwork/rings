@@ -365,6 +365,13 @@ pub(super) async fn send_data_with_timeout(
     target: FrameTarget,
 ) -> ChunkSendProgress<Result<DeliveryFuture>> {
     let FrameTarget { did, lane, context } = target;
+    let data = match admitted.link_keys() {
+        Some(keys) => match keys.seal_frame(data.as_ref(), Some(lane)) {
+            Ok(sealed) => sealed,
+            Err(error) => return ChunkSendProgress::Ready(Err(error)),
+        },
+        None => data,
+    };
     let bytes = data.len();
     let send_permit = build_transport_send_permit(admitted, permit, stop, detached_admission);
     let send_permit = match credit {

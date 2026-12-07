@@ -170,7 +170,9 @@ async fn test_run_signing_horizon_renews_in_process_across_multiple_horizons_and
     // Seal mail to the initial key before renewal so we can verify decryption after rotation.
     let recipient_before_renewal = MailRecipient {
         did: processor.did(),
-        encryption_key: initial_pubkey,
+        encryption_key: initial_key
+            .kem_public_key()
+            .expect("initial delegatee kem pubkey"),
     };
     let mail_bytes = b"Message-ID: <across-renewal@example.org>\r\n\r\nStill readable.\r\n";
     let sealed_to_initial =
@@ -255,6 +257,7 @@ async fn test_run_signing_horizon_renews_in_process_across_multiple_horizons_and
         .verify_at(b"frame-past-h0", sig, now_ms())
         .is_ok());
     assert!(now_ms() < e0);
+    let initial_kem_digest = initial_key.delegation_ref().delegatee_kem_digest();
     let opened = open_mail_with_keys(
         &sealed_to_initial.elements,
         processor.did(),
@@ -264,7 +267,7 @@ async fn test_run_signing_horizon_renews_in_process_across_multiple_horizons_and
     assert!(matches!(
         opened.as_slice(),
         [(Opening::Opened(ref mail), Some(by_key))]
-            if mail.message.as_slice() == mail_bytes && *by_key == initial_pubkey
+            if mail.message.as_slice() == mail_bytes && *by_key == initial_kem_digest
     ));
 
     // Advance to `h1 - R + 1 ms`: second renewal must complete (`h2 > h1 > h0`).

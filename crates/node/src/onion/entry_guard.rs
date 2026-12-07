@@ -583,9 +583,13 @@ mod tests {
 
     fn relay() -> Result<OnionRouteHop> {
         let delegatee_key = DelegateeKey::new_with_seckey(&SecretKey::random())?;
+        let kem_pk = crate::onion::tests::fixture::fixture_kem_for_delegatee(&delegatee_key)
+            .public_key()
+            .map_err(Error::CoreError)?;
         Ok(OnionRouteHop::new(
             delegatee_key.delegator_did(),
             delegatee_key.delegatee_public_key(),
+            kem_pk,
             OnionProcessEpoch::new([7; 16]),
         ))
     }
@@ -768,8 +772,8 @@ mod tests {
             .ok_or(Error::InvalidData)?;
         let snapshot_without_missing = all_relays
             .iter()
-            .copied()
             .filter(|hop| hop.did != missing_did)
+            .cloned()
             .collect::<Vec<_>>();
 
         let t_miss = t0 + 90_000;
@@ -842,9 +846,9 @@ mod tests {
         let r1 = relay()?;
         let r2 = relay()?;
         let r3 = relay()?;
-        let initial_relays = vec![r0, r1];
-        let fallback_relays = vec![r2, r3];
-        let all_relays = vec![r0, r1, r2, r3];
+        let initial_relays = vec![r0.clone(), r1.clone()];
+        let fallback_relays = vec![r2.clone(), r3.clone()];
+        let all_relays = vec![r0.clone(), r1.clone(), r2.clone(), r3.clone()];
         let manager = OnionEntryGuards::new_with_target_count(storage(), 2);
         let t0 = 10_000;
 
@@ -900,8 +904,8 @@ mod tests {
         let r0 = relay()?;
         let r1 = relay()?;
         let r2 = relay()?;
-        let initial_relays = vec![r0, r1];
-        let replacement_relays = vec![r1, r2];
+        let initial_relays = vec![r0.clone(), r1.clone()];
+        let replacement_relays = vec![r1.clone(), r2.clone()];
         let manager = OnionEntryGuards::new_with_target_count(storage(), 2);
         let t0 = 100_000;
 
@@ -1111,7 +1115,7 @@ mod tests {
         let r0 = relay()?;
         let r1 = relay()?;
         let r2 = relay()?;
-        let relays = vec![r0, r1, r2];
+        let relays = vec![r0.clone(), r1.clone(), r2];
         let t0 = 50_000_u128;
         {
             let legacy_store = FileStorage::new_with_cap_path_and_authority(
@@ -1158,7 +1162,7 @@ mod tests {
     ) -> Result<()> {
         let direct = relay()?;
         let indirect = relay()?;
-        let relays = vec![direct, indirect];
+        let relays = vec![direct.clone(), indirect.clone()];
         let manager = OnionEntryGuards::new_with_target_count(storage(), 1);
         let mut entropy = FixedEntropy::new([0]);
         let selected = manager
@@ -1182,7 +1186,7 @@ mod tests {
     async fn test_three_consecutive_timeouts_evict_and_rotate_stuck_entry_guard() -> Result<()> {
         let dead_end = relay()?;
         let bridge = relay()?;
-        let relays = vec![dead_end, bridge];
+        let relays = vec![dead_end.clone(), bridge.clone()];
         let manager = OnionEntryGuards::new_with_target_count(storage(), 1);
         let t0 = 100_000_u128;
 
@@ -1301,13 +1305,27 @@ mod tests {
         let relay_b = relay()?;
         let mut entropy_a = FixedEntropy::new([0]);
         let set_a = manager_a
-            .select_relay_guards_at(1, &[relay_a], &[], 10_000, &mut entropy_a, |_| true)
+            .select_relay_guards_at(
+                1,
+                std::slice::from_ref(&relay_a),
+                &[],
+                10_000,
+                &mut entropy_a,
+                |_| true,
+            )
             .await?;
         assert_eq!(set_a.dids, BTreeSet::from([relay_a.did]));
 
         let mut entropy_b = FixedEntropy::new([0]);
         let set_b = manager_b
-            .select_relay_guards_at(1, &[relay_b], &[], 10_000, &mut entropy_b, |_| true)
+            .select_relay_guards_at(
+                1,
+                std::slice::from_ref(&relay_b),
+                &[],
+                10_000,
+                &mut entropy_b,
+                |_| true,
+            )
             .await?;
         assert_eq!(set_b.dids, BTreeSet::from([relay_b.did]));
 
@@ -1316,7 +1334,7 @@ mod tests {
         let rechecked_a = manager_a
             .select_relay_guards_at(
                 1,
-                &[relay_a, relay_b],
+                &[relay_a.clone(), relay_b],
                 &[],
                 11_000,
                 &mut recheck_entropy,
@@ -1394,7 +1412,14 @@ mod tests {
         let relay_b = relay()?;
         let mut entropy = FixedEntropy::new([0]);
         let initial = manager
-            .select_relay_guards_at(1, &[relay_a], &[], 10_000, &mut entropy, |_| true)
+            .select_relay_guards_at(
+                1,
+                std::slice::from_ref(&relay_a),
+                &[],
+                10_000,
+                &mut entropy,
+                |_| true,
+            )
             .await?;
         assert_eq!(initial.dids, BTreeSet::from([relay_a.did]));
 
@@ -1416,7 +1441,7 @@ mod tests {
         }
 
         let evict_fut = manager.record_route_outcome(1, relay_a.did, true, 12_000);
-        let relays = [relay_a, relay_b];
+        let relays = [relay_a, relay_b.clone()];
         let mut select_entropy = FixedEntropy::new([0]);
         let select_fut =
             manager.select_relay_guards_at(1, &relays, &[], 12_001, &mut select_entropy, |_| true);

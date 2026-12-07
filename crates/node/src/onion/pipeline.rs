@@ -50,7 +50,8 @@ const ONION_INVOKE_ARG_HEADER_BYTES: usize = 2;
 pub const ONION_INVOKE_MAX_CONSTANTS_BYTES: usize =
     ONION_ARGUMENT_BYTES - ONION_INVOKE_ARG_HEADER_BYTES - 1;
 
-// Every fixed width class in `𝒲` fits inside `KiB64`'s padded carry slot (#834 L3).
+// Every fixed width class up to `KiB4` fits inside `KiB32` (`DEFAULT`), and `KiB16` fits inside `KiB64` (#834 L3).
+const _: () = assert!(OnionWidthClass::KiB4.bytes() <= OnionLoopClass::KiB32.value_capacity());
 const _: () = assert!(OnionWidthClass::KiB16.bytes() <= OnionLoopClass::KiB64.value_capacity());
 // Even a 32-byte backend name leaves 30 bytes of inline constants inside `A = 64` (#834 D3).
 const _: () =
@@ -771,6 +772,9 @@ mod tests {
             OnionRouteHop::new(
                 Did::from(u32::from(seed)),
                 fixture_secret(seed).pubkey(),
+                crate::onion::tests::fixture::fixture_kem_secret(seed)
+                    .public_key()
+                    .expect("fixture kem pk"),
                 OnionProcessEpoch::new([0x31; 16]),
             )
         }));
@@ -801,7 +805,7 @@ mod tests {
         assert_eq!(built_plain.reply.tag, built_normalized.reply.tag);
     }
 
-    /// L3: `loop_class` selects `KiB16` while widths stay below `C₀(KiB16) = 13,449` and steps up
+    /// L3: `loop_class` selects `KiB32` while widths stay below `C₀(KiB32) = 14,172` and steps up
     /// to `KiB64` once any stage or input uses `OnionWidthClass::KiB16` (`16,384` bytes).
     #[test]
     fn test_loop_class_selects_least_admissible_bucket() {
@@ -813,7 +817,7 @@ mod tests {
             b"",
         )
         .into_pipeline();
-        assert_eq!(small.loop_class(), OnionLoopClass::KiB16);
+        assert_eq!(small.loop_class(), OnionLoopClass::KiB32);
 
         let wide = small
             .then_stage(stage(

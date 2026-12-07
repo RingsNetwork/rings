@@ -13,7 +13,7 @@ descriptors, and runtime contracts provided by `crates/runtime`.
   `InnerTransportCallback` without exposing ICE, SDP, or WebRTC types to the DHT or replay state
   machines.
 - **`ConnectionInterface` / `DynConnection`**: owns connection lifecycle, `max_message_size()`
-  (must satisfy `MIN_MAX_MESSAGE_SIZE = 6105` bytes so widest unchunked control payloads fit
+  (must satisfy `MIN_MAX_MESSAGE_SIZE = 21595` bytes so widest unchunked control payloads fit
   whole), four ordered credit-bounded [`ChannelLane`](transport-flow-control.md) channels, and the
   multi-step handshake driver.
 - **`NodeNetworkParameters` & `NetworkConfigDescriptor`**: `crates/node/src/processor/config.rs`
@@ -33,10 +33,10 @@ descriptors, and runtime contracts provided by `crates/runtime`.
   can register alternative transport implementations (for example QUIC, BLE, or packet radio) via
   `NetworkConfigDescriptor` without patching `rings-core`.
 
-## Generalized `0`–`8` step binary handshakes
+## Generalized `0` to `10` step binary handshakes
 
 `ConnectionInterface::handshake_step` replaces WebRTC-specific SDP strings inside `rings-core` with
-opaque byte payloads (`DEFAULT_MAX_HANDSHAKE_STEP_BYTES = 4096`, `MAX_HANDSHAKE_STEPS = 8`) driven
+opaque byte payloads (`DEFAULT_MAX_HANDSHAKE_STEP_BYTES = 1800`, `MAX_HANDSHAKE_STEPS = 10`) driven
 by the three-variant `HandshakeStep` state machine:
 
 | Pattern | Initiator emissions | Responder emissions | Example transport |

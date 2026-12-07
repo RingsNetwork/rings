@@ -70,17 +70,30 @@ pub async fn spawn_node() -> (Arc<Node>, RelayHandle) {
 /// Establish an overlay link between two nodes via the offer/answer handshake, then
 /// wait until the connection reports `connected` (or time out).
 pub async fn connect(a: &Arc<Node>, b: &Arc<Node>) -> Result<()> {
-    let offer = a.swarm.create_offer(b.swarm.did()).await?;
-    match b.swarm.answer_offer(offer).await? {
-        OfferReply::Answer(answer) => a.swarm.accept_answer(answer).await?,
-        OfferReply::CounterOffer(counter_offer) => {
-            let answer = a
-                .swarm
-                .answer_offer(counter_offer)
-                .await?
-                .answer()
-                .ok_or("a counter-offer must be answered, not countered again")?;
-            b.swarm.accept_answer(answer).await?;
+    let mut offer = a.swarm.create_offer(b.swarm.did()).await?;
+    for _ in 0..5 {
+        match b.swarm.answer_offer_step(offer).await? {
+            OfferReply::Answer(Some(answer)) => match a.swarm.accept_answer_step(answer).await? {
+                Some(next_offer) => offer = next_offer,
+                None => break,
+            },
+            OfferReply::Answer(None) => break,
+            OfferReply::CounterOffer(mut counter_offer) => {
+                for _ in 0..5 {
+                    let answer = a
+                        .swarm
+                        .answer_offer_step(counter_offer)
+                        .await?
+                        .answer()
+                        .ok_or("a counter-offer must be answered, not countered again")?
+                        .ok_or("missing responder answer step")?;
+                    match b.swarm.accept_answer_step(answer).await? {
+                        Some(next_offer) => counter_offer = next_offer,
+                        None => break,
+                    }
+                }
+                break;
+            }
         }
     }
 

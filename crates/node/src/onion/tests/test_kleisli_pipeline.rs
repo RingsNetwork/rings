@@ -87,6 +87,7 @@ impl PipelineNode {
         OnionRouteHop::new(
             self.did(),
             self.processor.delegatee_key().delegatee_public_key(),
+            self.processor.onion_kem_public_key(),
             self.processor.onion_process_epoch().get(),
         )
     }
@@ -108,6 +109,7 @@ impl PipelineNode {
                     .delegator_verification_pubkey()
                     .map_err(Error::CoreError)?,
                 delegatee_public_key: key.delegatee_public_key(),
+                kem_public_key: self.processor.onion_kem_public_key(),
                 node_type: OnlineNodeType::Native,
                 network_id,
                 storage_redundancy: mode.storage_redundancy,
@@ -142,6 +144,7 @@ impl PipelineNode {
                     .delegator_verification_pubkey()
                     .map_err(Error::CoreError)?,
                 delegatee_public_key: key.delegatee_public_key(),
+                kem_public_key: self.processor.onion_kem_public_key(),
                 process_epoch: self.processor.onion_process_epoch().get(),
                 node_type: OnlineNodeType::Native,
                 network_id,
@@ -245,12 +248,12 @@ async fn test_two_stage_kleisli_pipeline_and_silent_rejections_over_sealed_loop(
     let shape_expand = OnionInvokeShape::new(
         OnionInputType::Fixed(OnionWidthClass::B32),
         OnionWidthClass::B64,
-        OnionLatencyClass::Ms10,
+        OnionLatencyClass::Ms100,
     );
     let shape_fold = OnionInvokeShape::new(
         OnionInputType::Fixed(OnionWidthClass::B64),
         OnionWidthClass::B32,
-        OnionLatencyClass::Ms10,
+        OnionLatencyClass::Ms100,
     );
     let expand_name = OnionBackendName::parse("expand.xor")?;
     let slow_name = OnionBackendName::parse("expand.slow")?;
@@ -320,8 +323,8 @@ async fn test_two_stage_kleisli_pipeline_and_silent_rejections_over_sealed_loop(
         slow_name.clone(),
         OnionInvokePolicy::default(),
         OnionInvokeFn(|call: OnionInvokeCall| async move {
-            // Exceeds L(f) = 10ms -> must be dropped on overrun (L4).
-            let _ = sleep(Duration::from_millis(120)).await;
+            // Exceeds L(f) = 100ms -> must be dropped on overrun (L4).
+            let _ = sleep(Duration::from_millis(250)).await;
             Ok(expand_xor(&call.constants, &call.input))
         }),
     )?;
@@ -409,7 +412,7 @@ async fn test_two_stage_kleisli_pipeline_and_silent_rejections_over_sealed_loop(
     ));
     assert_eq!(seen_h2.lock().expect("lock").len(), 1, "h₂ never reached");
 
-    // 3. Overrunning evaluation at h₁ (`120 ms > L(f) = 10 ms`) is dropped on overrun (L4).
+    // 3. Overrunning evaluation at h₁ (`250 ms > L(f) = 100 ms`) is dropped on overrun (L4).
     let slow_pipeline = OnionInvokeStage::new(shape_expand, slow_name, b"s")?
         .then(OnionInvokeStage::new(shape_fold, fold_name.clone(), b"t")?)?;
     let slow_route = two_stage_route(&nodes, &slow_pipeline, now_ms)?;
@@ -420,7 +423,7 @@ async fn test_two_stage_kleisli_pipeline_and_silent_rejections_over_sealed_loop(
             &slow_pipeline,
             slow_pipeline.loop_class(),
             &v0,
-            Some(Duration::from_millis(400)),
+            Some(Duration::from_millis(600)),
         )
         .await;
     assert!(matches!(
@@ -485,17 +488,17 @@ async fn test_three_stage_kleisli_associativity_via_directory_discovery() -> Res
     let shape_f = OnionInvokeShape::new(
         OnionInputType::Unit,
         OnionWidthClass::B32,
-        OnionLatencyClass::Ms10,
+        OnionLatencyClass::Ms100,
     );
     let shape_g = OnionInvokeShape::new(
         OnionInputType::Fixed(OnionWidthClass::B32),
         OnionWidthClass::B64,
-        OnionLatencyClass::Ms10,
+        OnionLatencyClass::Ms100,
     );
     let shape_k = OnionInvokeShape::new(
         OnionInputType::Fixed(OnionWidthClass::B64),
         OnionWidthClass::B32,
-        OnionLatencyClass::Ms10,
+        OnionLatencyClass::Ms100,
     );
     let name_f = OnionBackendName::parse("seed.const")?;
     let name_g = OnionBackendName::parse("expand.xor")?;

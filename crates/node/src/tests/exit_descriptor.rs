@@ -1,17 +1,15 @@
 //! The signed onion-exit registration fixture of the onion and processor tests.
-//!
-//! A fixture borrows the key that signs it; every other body field is plain data, so a test
-//! varies one field with struct-update syntax over [`ExitDescriptorFixture::offline`] or
-//! [`ExitDescriptorFixture::live`] and then [signs](ExitDescriptorFixture::sign) it.
 
 use std::borrow::Cow;
 
 use rings_core::delegation::DelegateeKey;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::message::MessageSigner;
 
 use crate::descriptor::SignedDescriptor;
 use crate::error::Error;
 use crate::error::Result;
+use crate::onion::tests::fixture::fixture_kem_for_delegatee;
 use crate::onion::OnionExitDescriptor;
 use crate::onion::OnionExitDescriptorBody;
 use crate::onion::OnionExitPolicy;
@@ -31,8 +29,10 @@ const LIVE_REGISTRATION_TTL_MS: u128 = 90_000;
 
 /// An unsigned exit registration and the key that signs it.
 pub(crate) struct ExitDescriptorFixture<'k> {
-    /// The signing key; it fixes the DID and both public keys of the body.
+    /// The signing key; it fixes the DID and delegatee public key of the body.
     pub(crate) key: Cow<'k, DelegateeKey>,
+    /// Ephemeral post-quantum hybrid KEM public key advertised by this exit.
+    pub(crate) kem_public_key: Secp256k1MlKem768PublicKey,
     /// The overlay the descriptor is published for and signed on.
     pub(crate) network_id: u32,
     /// The process epoch the exit registers.
@@ -55,16 +55,19 @@ pub(crate) struct ExitDescriptorFixture<'k> {
 
 impl<'k> ExitDescriptorFixture<'k> {
     /// A `tcp` registration of `key` on [`TEST_NETWORK_ID`] at `process_epoch`, started at
-    /// 1 ms and live from `heartbeat_at_ms` until `expires_at_ms`: a native node allowing only
-    /// `example.com:443`, for 16 sessions and 1 KiB a minute.
+    /// 1 ms and live from `heartbeat_at_ms` until `expires_at_ms`.
     pub(crate) fn offline(
         key: &'k DelegateeKey,
         process_epoch: OnionProcessEpoch,
         heartbeat_at_ms: u128,
         expires_at_ms: u128,
     ) -> Result<Self> {
+        let kem_public_key = fixture_kem_for_delegatee(key)
+            .public_key()
+            .map_err(Error::CoreError)?;
         Ok(Self {
             key: Cow::Borrowed(key),
+            kem_public_key,
             network_id: TEST_NETWORK_ID,
             process_epoch,
             node_type: OnlineNodeType::Native,
@@ -83,8 +86,7 @@ impl<'k> ExitDescriptorFixture<'k> {
     }
 
     /// `processor`'s registration of `service` under `policy` as the running node publishes
-    /// it at `now_ms`: its network, current process epoch, default node type and build
-    /// version, live for [`LIVE_REGISTRATION_TTL_MS`].
+    /// it at `now_ms`.
     #[cfg(feature = "node")]
     pub(crate) fn live(
         processor: &'k Processor,
@@ -94,6 +96,7 @@ impl<'k> ExitDescriptorFixture<'k> {
     ) -> Self {
         Self {
             key: Cow::Owned(processor.delegatee_key()),
+            kem_public_key: processor.onion_kem_public_key(),
             network_id: processor.swarm.network_id(),
             process_epoch: processor.onion_process_epoch().get(),
             node_type: default_online_node_type(),
@@ -106,8 +109,7 @@ impl<'k> ExitDescriptorFixture<'k> {
         }
     }
 
-    /// The descriptor of this registration, signed by its key on its network, fresh from its
-    /// heartbeat until its lease end and heard at its heartbeat.
+    /// Sign this registration with `self.key` on `self.network_id`.
     pub(crate) fn sign(self) -> Result<OnionExitDescriptor> {
         let heartbeat_at_ms = self.heartbeat_at_ms;
         let fresh_for_ms =
@@ -121,6 +123,7 @@ impl<'k> ExitDescriptorFixture<'k> {
                     .delegator_verification_pubkey()
                     .map_err(Error::CoreError)?,
                 delegatee_public_key: self.key.delegatee_public_key(),
+                kem_public_key: self.kem_public_key,
                 process_epoch: self.process_epoch,
                 node_type: self.node_type,
                 network_id: self.network_id,

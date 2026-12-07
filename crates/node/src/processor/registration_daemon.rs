@@ -39,6 +39,8 @@ enum RegistrationTurn {
     Heartbeat,
     /// An armed registration saw an admitted edge (`registration::republish_due`).
     Early,
+    /// The node rotated its session/onion KEM key and requested immediate republication.
+    Renewal,
 }
 
 impl Processor {
@@ -110,8 +112,15 @@ impl Processor {
             if stop.should_stop() || sibling_stop.should_stop() {
                 return;
             }
+            let seen_renewal = self.registration_readiness.renewal_epoch();
             let edges_at_start = self.swarm.admitted_edges();
-            let armed = early_publish_armed(turn == RegistrationTurn::Heartbeat, edges_at_start);
+            let armed = early_publish_armed(
+                matches!(
+                    turn,
+                    RegistrationTurn::Heartbeat | RegistrationTurn::Renewal
+                ),
+                edges_at_start,
+            );
             let published = self
                 .run_registration_once(task, index, stop.clone(), edges_at_start)
                 .await;
@@ -132,7 +141,7 @@ impl Processor {
                 return;
             }
             match self
-                .next_registration_turn(task.interval(), armed, &stop, &sibling_stop)
+                .next_registration_turn(task.interval(), armed, seen_renewal, &stop, &sibling_stop)
                 .await
             {
                 Ok(Some(next)) => turn = next,
@@ -156,17 +165,25 @@ impl Processor {
         &self,
         interval: Duration,
         armed: bool,
+        seen_renewal: u64,
         stop: &StopToken,
         sibling_stop: &StopToken,
     ) -> Result<Option<RegistrationTurn>> {
         let heartbeat = sleep_unless_stopped(interval, stop, sibling_stop);
         let first_edge = self.first_admitted_edge(armed);
-        futures::pin_mut!(heartbeat, first_edge);
-        match futures::future::select(heartbeat, first_edge).await {
+        let renewal = self.registration_readiness.wait_renewal(seen_renewal);
+        futures::pin_mut!(heartbeat, first_edge, renewal);
+        let early_or_renewal = futures::future::select(first_edge, renewal);
+        match futures::future::select(heartbeat, early_or_renewal).await {
             futures::future::Either::Left((slept, _)) => {
                 Ok(slept?.then_some(RegistrationTurn::Heartbeat))
             }
-            futures::future::Either::Right(((), _)) => Ok(Some(RegistrationTurn::Early)),
+            futures::future::Either::Right((futures::future::Either::Left(((), _)), _)) => {
+                Ok(Some(RegistrationTurn::Early))
+            }
+            futures::future::Either::Right((futures::future::Either::Right(((), _)), _)) => {
+                Ok(Some(RegistrationTurn::Renewal))
+            }
         }
     }
 

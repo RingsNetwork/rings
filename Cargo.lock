@@ -472,6 +472,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
+name = "aws-lc-rs"
+version = "1.18.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faac5829c2b74c28f830747e7818ccfb684261b5f48a1118b1e2a13d36dfab13"
+dependencies = [
+ "aws-lc-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.46.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1622d8446a2d4b2ce0c7eefc73dd43a99779028d5ee5c2dd8073a658ba8a2bc"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "fs_extra",
+ "pkg-config",
+]
+
+[[package]]
 name = "axum"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -780,6 +803,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e228eec9be7c17ccb640b59b36a5cd805ea2a564a4c5e162c2f659fea30d3b96"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -916,6 +941,15 @@ name = "clap_lex"
 version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b94f61472cee1439c0b966b47e3aca9ae07e45d070759512cd390ea2bebc6675"
+
+[[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "cmov"
@@ -1232,9 +1266,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.5"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38d28fb6aa7dd680b3ffd1a3e64e115c177bdba63c0ae7f9cd48129ff05c4fa0"
+checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
 dependencies = [
  "cmov",
  "subtle",
@@ -1544,6 +1578,12 @@ checksum = "cd1511a7b6a56299bd043a9c167a6d2bfb37bf84a6dfceaba651168adfb43c87"
 dependencies = [
  "dtoa",
 ]
+
+[[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
@@ -1863,6 +1903,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09ded33109e99472f809cb7495544506eea45e366725dacf2a383e184f660456"
 
 [[package]]
+name = "fips205"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a5a5dcc490a93ad15deabf0534af8b2b6e9d20e01e8066f6fcba4da7e316100"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "fixed-hash"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1912,6 +1964,12 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
+
+[[package]]
+name = "fs_extra"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "funty"
@@ -2065,11 +2123,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26145e563e54f2cadc477553f1ec5ee650b00862f0a58bcd12cbdc5f0ea2d2f4"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasi 0.14.2+wasi-0.2.4",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -2399,6 +2455,7 @@ version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
+ "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -2842,6 +2899,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.98"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2891,6 +2958,35 @@ dependencies = [
  "hashbrown 0.16.1",
  "portable-atomic",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "keccak"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
+dependencies = [
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "keccak"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
+name = "kem"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
+dependencies = [
+ "crypto-common 0.2.2",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -2997,12 +3093,6 @@ checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
 dependencies = [
  "hashbrown 0.17.1",
 ]
-
-[[package]]
-name = "lru-slab"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "lz4_flex"
@@ -3131,6 +3221,50 @@ dependencies = [
  "log",
  "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ml-dsa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "shake",
+ "signature 3.0.0",
+ "zeroize",
+]
+
+[[package]]
+name = "ml-kem"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84ca78b66f46050d49fa21693ae8adab2081d8101b65d8067316b6b70b64a0d1"
+dependencies = [
+ "hybrid-array",
+ "kem",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha3 0.12.0",
+ "shake",
+ "zeroize",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4a1e412c8ee83a1c678f427806219c49c96b2511b9f07497514f0e43fb26155"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -3800,6 +3934,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
 name = "poly1305"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4010,61 +4150,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.104",
-]
-
-[[package]]
-name = "quinn"
-version = "0.11.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c1a41e437b6bbd489372cd4971de128e85c855f56c57f283d20ff016cf7c0a8"
-dependencies = [
- "bytes",
- "cfg_aliases",
- "pin-project-lite",
- "quinn-proto",
- "quinn-udp",
- "rustc-hash",
- "rustls",
- "socket2 0.6.5",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "web-time",
-]
-
-[[package]]
-name = "quinn-proto"
-version = "0.11.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fcb935c5bec503c2f0e306bdd3e58bb9029dcb14fa8d9ac76e3a5256ac0763e"
-dependencies = [
- "bytes",
- "getrandom 0.3.3",
- "lru-slab",
- "rand 0.9.4",
- "ring",
- "rustc-hash",
- "rustls",
- "rustls-pki-types",
- "slab",
- "thiserror 2.0.18",
- "tinyvec",
- "tracing",
- "web-time",
-]
-
-[[package]]
-name = "quinn-udp"
-version = "0.5.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "addec6a0dcad8a8d96a771f815f0eaf55f9d1805756410b39f5fa81332574cbd"
-dependencies = [
- "cfg_aliases",
- "libc",
- "once_cell",
- "socket2 0.6.5",
- "tracing",
- "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4369,7 +4454,6 @@ dependencies = [
  "log",
  "percent-encoding",
  "pin-project-lite",
- "quinn",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -4430,7 +4514,7 @@ dependencies = [
 
 [[package]]
 name = "rings-aez"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "aes",
  "subtle",
@@ -4441,7 +4525,7 @@ dependencies = [
 
 [[package]]
 name = "rings-codec"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "postcard",
  "serde",
@@ -4449,7 +4533,7 @@ dependencies = [
 
 [[package]]
 name = "rings-core"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",
@@ -4465,11 +4549,13 @@ dependencies = [
  "chacha20poly1305",
  "curve25519-dalek",
  "dashmap 5.5.3",
+ "digest 0.10.7",
  "ecdsa 0.17.0",
  "ed25519-dalek",
  "elliptic-curve 0.14.1",
  "ethereum-types",
  "event-listener 5.4.2",
+ "fips205",
  "futures",
  "hex",
  "hkdf 0.13.0",
@@ -4477,6 +4563,8 @@ dependencies = [
  "k256",
  "libc",
  "lz4_flex",
+ "ml-dsa",
+ "ml-kem",
  "num-bigint",
  "p256 0.14.0",
  "pretty_assertions",
@@ -4493,7 +4581,6 @@ dependencies = [
  "serde-reflection",
  "serde-wasm-bindgen",
  "serde_json",
- "sha1",
  "sha2 0.11.1",
  "stateright",
  "subtle",
@@ -4516,7 +4603,7 @@ dependencies = [
 
 [[package]]
 name = "rings-derive"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4525,7 +4612,7 @@ dependencies = [
 
 [[package]]
 name = "rings-dns-relay"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "async-trait",
  "hickory-proto",
@@ -4547,7 +4634,7 @@ dependencies = [
 
 [[package]]
 name = "rings-gateway"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "async-trait",
  "ipnet",
@@ -4566,11 +4653,11 @@ dependencies = [
 
 [[package]]
 name = "rings-logo"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 
 [[package]]
 name = "rings-mailbox-example"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4589,6 +4676,7 @@ dependencies = [
  "rcgen",
  "rings-dns-relay",
  "rings-node",
+ "rustls",
  "serde",
  "serde_json",
  "smtp-proto",
@@ -4602,7 +4690,7 @@ dependencies = [
 
 [[package]]
 name = "rings-measure"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -4612,7 +4700,7 @@ dependencies = [
 
 [[package]]
 name = "rings-native-example"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "async-trait",
  "base64 0.13.1",
@@ -4627,7 +4715,7 @@ dependencies = [
 
 [[package]]
 name = "rings-network-policy"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "thiserror 1.0.69",
  "url",
@@ -4635,7 +4723,7 @@ dependencies = [
 
 [[package]]
 name = "rings-node"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "anyhow",
  "arrayref",
@@ -4707,7 +4795,7 @@ dependencies = [
 
 [[package]]
 name = "rings-relay-example"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "rings-core",
  "rings-node",
@@ -4716,7 +4804,7 @@ dependencies = [
 
 [[package]]
 name = "rings-rpc"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "async-trait",
  "base64 0.13.1",
@@ -4726,6 +4814,7 @@ dependencies = [
  "reqwest",
  "rings-core",
  "rings-runtime",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -4740,7 +4829,7 @@ dependencies = [
 
 [[package]]
 name = "rings-runtime"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "futures",
  "futures-timer",
@@ -4755,7 +4844,7 @@ dependencies = [
 
 [[package]]
 name = "rings-test-support"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "futures",
  "rings-core",
@@ -4764,7 +4853,7 @@ dependencies = [
 
 [[package]]
 name = "rings-transport"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4774,11 +4863,14 @@ dependencies = [
  "futures-util",
  "js-sys",
  "lazy_static",
+ "lz4_flex",
  "rand 0.8.6",
+ "rcgen",
  "rings-codec",
  "rings-network-policy",
  "rings-runtime",
  "rings-test-support",
+ "rustls",
  "serde",
  "serde_json",
  "stateright",
@@ -4798,7 +4890,7 @@ dependencies = [
 
 [[package]]
 name = "rings-tui"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "async-trait",
  "base64 0.13.1",
@@ -4810,7 +4902,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
- "sha1",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -4821,18 +4913,21 @@ dependencies = [
 
 [[package]]
 name = "rings-turn"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "async-trait",
  "base58-monero",
+ "chacha20poly1305",
  "clap",
  "hex",
+ "hkdf 0.13.0",
  "rand 0.8.6",
  "rings-codec",
  "rings-core",
  "rings-network-policy",
  "rings-transport",
  "serde",
+ "sha2 0.11.1",
  "stun",
  "thiserror 1.0.69",
  "tokio",
@@ -4845,14 +4940,16 @@ dependencies = [
 
 [[package]]
 name = "rings-turn-service"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.13.1",
  "bytes",
  "clap",
+ "hex",
  "js-sys",
+ "rand 0.8.6",
  "rings-codec",
  "rings-core",
  "rings-network-policy",
@@ -4878,11 +4975,12 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "webrtc-util",
+ "zeroize",
 ]
 
 [[package]]
 name = "rings-webview"
-version = "1.0.0-pre.14"
+version = "1.0.0-pre.15"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5034,6 +5132,7 @@ version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
+ "aws-lc-rs",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -5048,7 +5147,6 @@ version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "229a4a4c221013e7e1f1a043678c5cc39fe5171437c88fb47151a21e6f5b5c79"
 dependencies = [
- "web-time",
  "zeroize",
 ]
 
@@ -5058,6 +5156,7 @@ version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",
@@ -5314,6 +5413,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha3"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
+dependencies = [
+ "digest 0.10.7",
+ "keccak 0.1.6",
+ "zeroize",
+]
+
+[[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest 0.11.3",
+ "keccak 0.2.2",
+ "sponge-cursor",
+]
+
+[[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest 0.11.3",
+ "keccak 0.2.2",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5491,6 +5623,15 @@ checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
  "der 0.8.2",
+]
+
+[[package]]
+name = "sponge-cursor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
 ]
 
 [[package]]

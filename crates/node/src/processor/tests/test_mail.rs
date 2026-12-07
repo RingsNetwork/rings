@@ -179,7 +179,7 @@ async fn test_a_mail_through_the_gateway_is_opened_by_its_recipient_within_its_l
     let target = opt_in(&gateway, nodes, &recipient_node).await?;
     assert_eq!(
         target.encryption_key,
-        recipient_node.delegatee_key().delegatee_public_key()
+        recipient_node.delegatee_key().kem_public_key().unwrap()
     );
     // Sent twice, as to `d@a` and `d@b`: two ciphertexts of one `Message-ID`.
     gateway.deliver(&target, MESSAGE).await.unwrap();
@@ -349,7 +349,7 @@ async fn test_a_recipient_opens_mail_sealed_to_its_previous_and_renewed_keys_aft
         .await
         .unwrap()
         .expect("gateway finds initial mail descriptor");
-    let old_pubkey = recipient_node.delegatee_key().delegatee_public_key();
+    let old_pubkey = recipient_node.delegatee_key().kem_public_key().unwrap();
     assert_eq!(target_before.encryption_key, old_pubkey);
 
     // Gateway seals and delivers a first message to the old key before rotation.
@@ -370,7 +370,7 @@ async fn test_a_recipient_opens_mail_sealed_to_its_previous_and_renewed_keys_aft
         now_ms + 1,
     )
     .expect("mint renewed delegatee key");
-    let new_pubkey = renewed_key.delegatee_public_key();
+    let new_pubkey = renewed_key.kem_public_key().unwrap();
     assert_ne!(new_pubkey, old_pubkey);
     recipient_node.renew_delegatee_key(renewed_key, now_ms)?;
     registration

@@ -246,7 +246,7 @@ impl OnionExitSession {
         match frame {
             OnionFrame::Credit { mark, surbs } => {
                 surbs.into_iter().for_each(|surb| {
-                    self.pool.add(now_ms, surb);
+                    self.pool.add(now_ms, surb.into());
                 });
                 // Law Mark: the blocks are pooled first, so an abort can spend one of them.
                 if self.forward.mark(now_ms, mark).is_err() {

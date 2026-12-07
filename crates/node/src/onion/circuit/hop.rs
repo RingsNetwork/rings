@@ -34,8 +34,10 @@
 //!   just admitted is live once its `Opened` is applied; until then its loops fail closed, so a
 //!   session opened over a fresh guard before that fails with `LinkDown`.
 
-use rings_core::delegation::DelegateeKey;
+use std::borrow::Borrow;
+
 use rings_core::dht::Did;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 
 use super::admission::OnionAdmissionRejection;
 use super::admission::OnionAdmissionState;
@@ -88,9 +90,9 @@ pub(crate) enum OnionHopDrop {
 
 /// Run `Hop_i` on one cell received from `from` at `now`; see the module diagram. `relays` is
 /// whether this node registers `relay`, and `is_client_tag` recognises the tags of its own loops.
-pub(crate) fn hop(
+pub(crate) fn hop<K: Borrow<Secp256k1MlKem768SecretKey>>(
     admission: &mut OnionAdmissionState,
-    keys: &[DelegateeKey],
+    keys: &[K],
     relays: bool,
     is_client_tag: impl Fn(&OnionLoopTag) -> bool,
     from: Did,

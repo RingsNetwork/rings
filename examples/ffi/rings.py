@@ -236,6 +236,9 @@ def wait_for_connected_peer(
     raise TimeoutError(f"peer {remote_did} did not reach Connected")
 
 
+MAX_HANDSHAKE_ROUNDS = 5
+
+
 def connect_providers(
     runtime: FfiRuntime,
     initiator: ProviderHandle | Any,
@@ -245,8 +248,17 @@ def connect_providers(
     initiator_did = node_did(runtime, initiator)
     responder_did = node_did(runtime, responder)
     offer = create_offer(runtime, initiator, responder_did)
-    answer = answer_offer(runtime, responder, offer)
-    accept_answer(runtime, initiator, answer)
+    for _ in range(MAX_HANDSHAKE_ROUNDS):
+        answer = answer_offer(runtime, responder, offer)
+        accepted = accept_answer(runtime, initiator, answer)
+        next_offer = accepted.get("next_offer") if isinstance(accepted, dict) else None
+        if not next_offer:
+            break
+        offer = next_offer
+    else:
+        raise RuntimeError(
+            f"manual handshake exceeded {MAX_HANDSHAKE_ROUNDS} offer/answer round-trips"
+        )
     wait_for_connected_peer(runtime, initiator, responder_did, timeout_seconds)
     wait_for_connected_peer(runtime, responder, initiator_did, timeout_seconds)
 

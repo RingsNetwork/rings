@@ -172,7 +172,12 @@ pub(crate) fn select_onion_pipeline_route_from_candidates(
             .filter(|desc| desc.shape == *shape && desc.backend == *backend)
             .collect::<Vec<_>>();
         let admitted = relays.admit(matching.iter().copied(), |desc| {
-            OnionRouteHop::new(desc.did, desc.delegatee_public_key, desc.process_epoch)
+            OnionRouteHop::new(
+                desc.did,
+                desc.delegatee_public_key,
+                desc.kem_public_key.clone(),
+                desc.process_epoch,
+            )
         });
         if admitted.is_empty() {
             let shape_str = shape.to_string();
@@ -211,7 +216,7 @@ pub(crate) fn select_onion_pipeline_route_from_candidates(
         entropy,
         guard_permitted,
     )?;
-    let (hops, selected) = drawn.project_all_symbols(|(hop, _)| *hop);
+    let (hops, selected) = drawn.project_all_symbols(|(hop, _)| hop.clone());
     let descriptors = selected.into_iter().map(|(_, desc)| desc.clone()).collect();
     Ok(OnionPipelineRoute::new(
         request.symbols.clone(),

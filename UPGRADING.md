@@ -1,16 +1,28 @@
 # Upgrading to Rings 1.0
 
-This document summarizes the contracts frozen in `1.0.0` and the changes required when upgrading
-from `0.39.x` / `0.40.x` or `1.0.0-pre.*` builds.
+This document describes the `1.0.0-pre.15` contracts and the coordinated wire-8 cutover from
+`1.0.0-pre.14` and earlier releases.
+Compatibility with earlier wire protocols, serialized session keys, and persistent store formats
+is not provided. Deploy matching native and browser versions with fresh storage namespaces and
+new hybrid session delegations. Old retained application data must be handled separately; this
+release does not migrate it.
 
-## 1.0 Frozen Contracts
+## Release 1.0.0-pre.15
 
-- **Wire framing (`WIRE_VERSION = 7`).** Every frame and handshake payload opens with the fixed
+This release introduces post-quantum root accounts, hybrid session signatures and KEM keys,
+multi-step connection handshakes, KEM-Sphinx onion headers, sealed mail, and stateless TURN
+tickets. It also fixes retained E2E key selection during rotation, link-key installation racing
+with connection retirement, and premature TURN ticket-key retirement. All published Rust crates
+and the `@ringsnetwork/rings-node` npm package use version `1.0.0-pre.15`.
+
+## Current Contracts
+
+- **Wire framing (`WIRE_VERSION = 8`).** Every frame and handshake payload opens with the fixed
   header `"RINGS\0" ‖ wire_version` (`u16` big-endian). Nodes accept only their own `WIRE_VERSION`
-  (`7` across the `1.0.x` line) and refuse any other version before body decode with
+  (`8`) and refuse any other version before body decode with
   `Error::IncompatibleWireVersion` (JSON-RPC error `210`). There is no multi-version negotiation:
-  any future wire-version bump is a coordinated cutover, and `1.0.x` patch/minor releases preserve
-  `WIRE_VERSION = 7`. Binary `postcard` serialization of `Did` (`[u8; 20]`) and `PublicKey<SIZE>`
+  any future wire-version bump is a coordinated cutover. Binary `postcard` serialization of
+  `Did` (`[u8; 20]`) and `PublicKey<SIZE>`
    (`[u8; SIZE]`), compact `PacketRoute` / `PacketSlots` elision in `WirePayload` (eliding duplicate
    delegation/timestamps on initial/1-hop frames and redundant `destination`/`next_hop` DIDs),
    unified `EntryQuery` / `EntryMutate` / `EntrySync` / `RelayCustodyRoute` storage & relay-custody
@@ -18,14 +30,16 @@ from `0.39.x` / `0.40.x` or `1.0.0-pre.*` builds.
    (`Message::Connect(ConnectNode)` carrying `(ConnectStep, Bytes)`) are cut over without legacy
    disk-format or text-SDP shims: under the `RecordAuthority` decode law, non-authoritative local
    stores (`Disposable`, `DurableCache`, and `Retained`, including `dht-removals` and `relay-inbox`)
-   intentionally retire undecodable records from pre-`WIRE_VERSION = 7` schemas on read. This wire format also carries the world-facing onion
+   intentionally retire undecodable records on read. Native file stores recognize only the new
+   SHA-256 record filenames; old SHA-1 records and their presence markers are ignored, including
+   in authoritative stores. This wire format also carries the world-facing onion
   service symbol `udp` and its length-prefixed session codec (`OnionUdpClientFrame` /
   `OnionUdpServerFrame`), so `udp` exit registrations and `onion::udp` sessions interoperate only
-  between matching `WIRE_VERSION = 7` nodes.
+  between matching `WIRE_VERSION = 8` nodes.
 - **Delegation verification and key binding.**
-  - `DelegateeKey` deserialization and `FromStr` verify that `delegatee_secret_key` derives
-    `delegation.delegatee_did()` and that the delegator signature over `delegation` is valid.
-    Mismatched `(Delegation, SecretKey)` pairs are rejected with `Error::DelegateeKeyMismatch`.
+  - `DelegateeKey` deserialization and `FromStr` verify the 128-byte session seed against the
+    delegation's hybrid signing public key, KEM commitment, delegatee identity, and delegator
+    signature. Previous serialized classical session keys are not accepted.
   - `Delegation` verification enforces both ends of the validity window
     `[ts_ms - 3000 ms, ts_ms + ttl_ms]` under both initial (`Verify`) and cached (`Established`)
     authorization checks, rejecting post-dated delegations with `Error::DelegationNotYetValid`.
@@ -45,28 +59,23 @@ from `0.39.x` / `0.40.x` or `1.0.0-pre.*` builds.
     `config.yaml`), and browser callers must be allowlisted via `api_allowed_origins` /
     `--api-allowed-origin`.
 
-## Operator Upgrade Checklist (0.39 / 0.40 → 1.0)
+## Operator Cutover Checklist
 
-1. **Upgrade all overlay peers to `WIRE_VERSION = 7`.** Verify a remote seed's wire version via
-   `nodeDid` (`"wire_version": 7`) before connecting; pre-`1.0` nodes or older `pre.*` builds on
-   earlier wire versions are refused with JSON-RPC error `210`. Because `WIRE_VERSION = 7` cuts
-   over unified `LinkFrame` framing, compact binary `WirePayload` (`PacketRoute` / `PacketSlots`),
-   unified `Entry` / `Relay` custody messages, and multi-step binary handshake frames without legacy
-   decoders, pre-`WIRE_VERSION = 7` records in `Disposable`, `DurableCache`, and `Retained` stores
-   (`data`, `dht-removals`, `relay-inbox`, `onion-entry-guards`, `measure`) are retired
-   automatically on read under `RecordAuthority::retires_undecodable()`. Authoritative
-   `transaction-replay` records for `DhtControl`, `Storage`, and `Application` preserve their
-   persisted stream-key encoding across the upgrade (`persisted_did` + `persisted_category`), while
-   verified historical `MessageCategory::E2e` records are retired automatically during replay-store
-   recovery without consuming stream capacity.
+1. **Cut over all overlay peers to `WIRE_VERSION = 8` with fresh stores.** Verify a remote seed's
+   wire version via `nodeDid` (`"wire_version": 8`) before connecting; other wire versions are
+   refused with JSON-RPC error `210`. Start native and browser participants with fresh persistent
+   storage namespaces, including `transaction-replay`. Sender sequence leases and receiver windows
+   from the previous deployment are not preserved across this cutover. Reusing a browser's old
+   replay window while resetting a native sender can reject its new messages as `Stale` or `Fork`.
 2. **Verify `config.yaml` fields.**
    - Remove deprecated keys (`ecdsa_key`, `session_manager`, `onion_http_proxy_service`,
      `max_circuits`, `max_streams_per_circuit`); `config.yaml` rejects unknown fields.
    - Ensure the eight required top-level fields (`network_id`, `delegatee_key`, `internal_api_port`,
      `external_api_addr`, `endpoint_url`, `stabilize_interval`, `data_storage`, `measure_storage`)
      are present. `ice_servers` is optional (defaulting to empty) and mutually exclusive with a
-     tagged `network:` section; malformed `ice_servers` or `turn://...?pubkey=` entries now fail
+     tagged `network:` section; malformed `ice_servers` or legacy `turn://...?pubkey=` entries fail
      closed at startup instead of logging a warning and starting without traversal servers.
+     Use the current TURN `?kem=` configuration and mint fresh credentials.
    - Storage CLI overrides map to `data_storage.path` (`~/.rings/data`) and
      `data_storage.capacity` (`200000000`).
 3. **Choose a delegation rotation mode.**

@@ -17,8 +17,8 @@ use std::sync::PoisonError;
 
 use async_trait::async_trait;
 use rand::Rng;
-use rings_core::delegation::DelegateeKey;
-use rings_core::ecc::PublicKey;
+use rings_core::ecc::kem::Secp256k1MlKem768Ciphertext;
+use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::utils::SharedClock;
 use rings_transport::turn_tcp_framing::encode_turn_tcp_frame;
 use rings_transport::turn_tcp_framing::is_stun_control_response;
@@ -110,8 +110,13 @@ use crate::config::RelayPeerPolicy;
 use crate::config::TurnServerConfig;
 use crate::config::DEFAULT_PORT_RANGE_MAX_RETRIES;
 use crate::credentials::format_turn_server_url;
-use crate::credentials::SignedTurnSessionTicket;
-use crate::credentials::TurnCredentialSigner;
+use crate::credentials::IssuedTurnTicket;
+use crate::credentials::TurnClientSigner;
+use crate::credentials::TurnCredentials;
+use crate::credentials::TurnTicketControlRequest;
+use crate::credentials::TurnTicketIntent;
+use crate::credentials::TurnTicketKeyLease;
+use crate::credentials::TurnTicketMinter;
 use crate::credentials::VerifiedTurnAuth;
 use crate::error::Result;
 use crate::relay_backend::BeginAllocateOutcome;
@@ -445,15 +450,15 @@ struct ChannelBindingTable {
 /// Shared cache of recently completed `Refresh(0)` deletion responses keyed by client 5-tuple.
 type CompletedDeletionCache = Arc<Mutex<HashMap<FiveTuple, VecDeque<CompletedDeletionEntry>>>>;
 
-/// Result of reserving a TURN relay session on a [`TurnServer`] (#1292).
+/// Result of reserving a TURN relay session on a [`TurnServer`] (#1292, #1403).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TurnSessionReservation {
-    /// Server-signed unlinkable session ticket used to derive [`crate::credentials::TurnCredentials`].
-    pub ticket: SignedTurnSessionTicket,
+    /// Control-plane grant carrying the symmetric AEAD [`crate::StatelessTurnTicket`] and KDF salt.
+    pub grant: IssuedTurnTicket,
     /// This TURN server's connectable advertised address.
     pub server_addr: SocketAddr,
-    /// This TURN server's compressed secp256k1 [`PublicKey<33>`].
-    pub server_pubkey: PublicKey<33>,
+    /// This TURN server's `Secp256k1MlKem768PublicKey` (`1,217` bytes).
+    pub server_kem_pubkey: Secp256k1MlKem768PublicKey,
 }
 
 /// Control-plane job queued onto an allocation worker to authorize peer IPs and reply.
@@ -488,6 +493,8 @@ enum PinholeEnqueueError {
 
 /// Runtime state and handles for one active TURN relay allocation.
 struct ManagedAllocation {
+    /// Retains the ticket key after ticket expiry for this allocation's authentication lifetime.
+    key_lease: TurnTicketKeyLease,
     /// Monotonic identifier correlating this runtime allocation with [`TurnAllocationCore`].
     open_id: u64,
     /// RFC 5766 5-tuple identifying the client-server transport association.
@@ -525,6 +532,7 @@ impl ManagedAllocation {
         open_id: u64,
         five_tuple: FiveTuple,
         username: String,
+        key_lease: TurnTicketKeyLease,
         relay_addr: SocketAddr,
         client_conn: Arc<dyn Conn + Send + Sync>,
         relay_conn: Arc<dyn TurnDatagramRelay>,
@@ -541,6 +549,7 @@ impl ManagedAllocation {
         let (expiry_tx, _) = watch::channel(Instant::now() + lifetime);
         (
             Arc::new(Self {
+                key_lease,
                 open_id,
                 five_tuple,
                 tuple_key: TurnFiveTupleKey::from(five_tuple),
@@ -1994,6 +2003,8 @@ async fn close_allocations(removed: Vec<Arc<ManagedAllocation>>) {
 
 /// Cached response for a completed `Refresh(0)` deletion to answer retransmissions idempotently.
 struct CompletedDeletionEntry {
+    /// Keeps retransmitted deletion requests authenticatable after the allocation is dropped.
+    key_lease: TurnTicketKeyLease,
     /// Authenticated username that performed the deletion.
     username: String,
     /// STUN transaction ID of the completed `Refresh(0)` request.
@@ -2082,11 +2093,13 @@ async fn find_completed_deletion(
 }
 
 /// Records a completed `Refresh(0)` deletion response in the bounded per-tuple cache.
+#[allow(clippy::too_many_arguments)]
 async fn record_completed_deletion(
     completed_deletions: &Mutex<HashMap<FiveTuple, VecDeque<CompletedDeletionEntry>>>,
     nonces: &Mutex<HashMap<String, (FiveTuple, Instant)>>,
     five_tuple: FiveTuple,
     username: String,
+    key_lease: TurnTicketKeyLease,
     transaction_id: TransactionId,
     response_raw: Vec<u8>,
     max_tuples: usize,
@@ -2102,6 +2115,7 @@ async fn record_completed_deletion(
             }
         }
         entries.push_back(CompletedDeletionEntry {
+            key_lease,
             username,
             transaction_id,
             response_raw,
@@ -2361,6 +2375,7 @@ async fn complete_async_allocate_open(
     src_addr: SocketAddr,
     req_msg: Message,
     username: String,
+    key_lease: TurnTicketKeyLease,
     use_ipv4: bool,
     need_even_port: bool,
     lifetime_duration: Duration,
@@ -2463,6 +2478,7 @@ async fn complete_async_allocate_open(
                 open_id,
                 five_tuple,
                 username,
+                key_lease,
                 relayed_addr,
                 Arc::clone(&relay_turn_socket),
                 relay_conn,
@@ -2736,9 +2752,7 @@ async fn handle_authenticated_allocate(
     };
     let tcp_authenticated_tx = tcp_peer_ctx.map(|(_, tx)| tx);
 
-    let ticket_session_id = verified_auth
-        .session_ticket()
-        .map(|signed_ticket| signed_ticket.ticket.session_id);
+    let ticket_session_id = verified_auth.reservation_session_id();
 
     let tuple_key = TurnFiveTupleKey::from(five_tuple);
     let mut now_ms = clock.now_ms();
@@ -2902,6 +2916,7 @@ async fn handle_authenticated_allocate(
                 src_addr,
                 m.clone(),
                 username_attr.text,
+                verified_auth.key_lease.clone(),
                 use_ipv4,
                 need_even_port,
                 lifetime_duration,
@@ -3023,6 +3038,7 @@ async fn handle_authenticated_refresh(
                 nonces,
                 alloc.five_tuple,
                 alloc.username.clone(),
+                alloc.key_lease.clone(),
                 m.transaction_id,
                 raw.clone(),
                 max_allocations,
@@ -3675,6 +3691,30 @@ pub struct TurnServer {
     done_rx: watch::Receiver<bool>,
 }
 
+impl std::fmt::Debug for TurnServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnServer")
+            .field("local_addr", &self.local_addr)
+            .field("advertised_addr", &self.advertised_addr)
+            .field("realm", &self.realm)
+            .field("auth_handler", &self.auth_handler)
+            .field("max_reservations", &self.max_reservations)
+            .field("max_reservation_ttl", &self.max_reservation_ttl)
+            .finish()
+    }
+}
+
+impl TurnTicketMinter for TurnServer {
+    fn mint_turn_ticket(
+        &self,
+        server_kem_pubkey: &Secp256k1MlKem768PublicKey,
+        request: &TurnTicketControlRequest,
+    ) -> rings_core::error::Result<IssuedTurnTicket> {
+        self.auth_handler
+            .mint_turn_ticket(server_kem_pubkey, request)
+    }
+}
+
 impl TurnServer {
     /// Bind the UDP listener socket and start the TURN server with [`DelegationAuthHandler`].
     pub async fn start(config: TurnServerConfig) -> Result<Self> {
@@ -3741,11 +3781,22 @@ impl TurnServer {
         let advertised_addr = SocketAddr::new(advertised_ip, local_addr.port());
 
         let clock = Arc::clone(&config.clock);
-        let auth_handler = Arc::new(DelegationAuthHandler::with_server_key_and_clock(
-            config.admission,
-            config.server_key,
-            config.clock,
-        ));
+        let max_lease_ttl_ms = match config.max_lease_ttl {
+            Some(ttl) if ttl.is_zero() => {
+                return Err(crate::error::TurnError::InvalidReservationTtl)
+            }
+            Some(ttl) => Some(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)),
+            None => None,
+        };
+        let auth_handler = Arc::new(
+            DelegationAuthHandler::with_keys_and_clock(
+                config.admission,
+                config.server_kem_key,
+                config.ticket_keyring,
+                config.clock,
+            )?
+            .with_max_lease_ttl_ms(max_lease_ttl_ms),
+        );
         let relay_factory: Arc<dyn TurnDatagramRelayFactory> = match config.custom_relay_factory {
             Some(factory) => factory,
             None => Arc::new(PolicyRelayAddressGenerator::new(
@@ -3770,6 +3821,25 @@ impl TurnServer {
         } else {
             config.channel_bind_timeout
         };
+        if let Some(rotation_interval) = config.ticket_key_rotation.filter(|d| !d.is_zero()) {
+            let rot_auth = Arc::clone(&auth_handler);
+            let mut rot_shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    if *rot_shutdown_rx.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = rot_shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(rotation_interval) => {
+                            if let Err(error) = rot_auth.rotate_generated_ticket_key() {
+                                tracing::warn!(%error, "deferred TURN ticket key rotation");
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         tokio::spawn(Self::read_loop(
             listeners,
@@ -4086,10 +4156,7 @@ impl TurnServer {
             let now_ms = clock.now_ms();
             let existing_alloc = get_active_allocation(&book, &five_tuple, now_ms).await;
 
-            let expected_owner = if decoded_msg.typ.method == METHOD_ALLOCATE {
-                let guard = book.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.expected_owner_for_request(&five_tuple, decoded_msg.transaction_id, true)
-            } else if is_zero_lifetime_refresh(&decoded_msg) {
+            let deletion_owner = if is_zero_lifetime_refresh(&decoded_msg) {
                 completed_deletions
                     .lock()
                     .await
@@ -4098,8 +4165,18 @@ impl TurnServer {
                         q.iter()
                             .rev()
                             .find(|entry| entry.transaction_id == decoded_msg.transaction_id)
-                            .map(|entry| entry.username.clone())
+                            .map(|entry| (entry.username.clone(), entry.key_lease.clone()))
                     })
+            } else {
+                None
+            };
+            let expected_owner = if decoded_msg.typ.method == METHOD_ALLOCATE {
+                let guard = book.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.expected_owner_for_request(&five_tuple, decoded_msg.transaction_id, true)
+            } else if is_zero_lifetime_refresh(&decoded_msg) {
+                deletion_owner
+                    .as_ref()
+                    .map(|(username, _)| username.clone())
                     .or_else(|| existing_alloc.as_ref().map(|alloc| alloc.username.clone()))
             } else {
                 existing_alloc.as_ref().map(|alloc| alloc.username.clone())
@@ -4115,6 +4192,8 @@ impl TurnServer {
                 &decoded_msg,
             )
             .await;
+            // Authentication has acquired its own lease, so cache eviction can now release ours.
+            drop(deletion_owner);
 
             let Some((username_attr, verified_auth, mi_key)) = auth_res else {
                 continue;
@@ -4264,9 +4343,9 @@ impl TurnServer {
         &self.realm
     }
 
-    /// Return the server's compressed secp256k1 [`PublicKey<33>`].
-    pub fn server_pubkey(&self) -> PublicKey<33> {
-        self.auth_handler.server_pubkey()
+    /// Borrow the server's `Secp256k1MlKem768PublicKey` (`1,217` bytes).
+    pub fn server_kem_pubkey(&self) -> &Secp256k1MlKem768PublicKey {
+        self.auth_handler.server_kem_pubkey()
     }
 
     /// Return a reference to the server's [`DelegationAuthHandler`].
@@ -4274,31 +4353,46 @@ impl TurnServer {
         &self.auth_handler
     }
 
-    /// Return the unsigned `turn://<advertised_addr>?pubkey=<base58(server_pubkey)>` URL for this
-    /// server, suitable for passing to [`TurnCredentialSigner::sign_ice_servers`].
-    pub fn ice_server_base_url(&self) -> Result<String> {
-        let base_url = format!("turn://{}", self.advertised_addr);
-        Ok(format_turn_server_url(&base_url, self.server_pubkey())?)
+    /// Install a pinned operator ticket key without revoking outstanding tickets or allocations.
+    /// Returns an error when `next_key_id` is still retained. Explicit keys remain pinned because
+    /// independent issuers may use them; automatic rotation tracks locally generated key expiry.
+    pub fn rotate_ticket_key(&self, next_key_id: u8, next_key: [u8; 32]) -> Result<()> {
+        self.auth_handler.rotate_ticket_key(next_key_id, next_key)
     }
 
-    /// Return the unsigned `turn://<advertised_addr>?transport=tcp&pubkey=<base58(server_pubkey)>`
+    /// Return the unsigned `turn://<advertised_addr>?kem=<base58check(server_kem_pubkey)>` URL for
+    /// this server, suitable for passing to [`TurnTicketMinter::issue_ice_servers`].
+    pub fn ice_server_base_url(&self) -> Result<String> {
+        let base_url = format!("turn://{}", self.advertised_addr);
+        Ok(format_turn_server_url(&base_url, self.server_kem_pubkey())?)
+    }
+
+    /// Return the unsigned `turn://<advertised_addr>?transport=tcp&kem=<base58check(server_kem_pubkey)>`
     /// URL for connecting to this server over TCP.
     pub fn tcp_ice_server_base_url(&self) -> Result<String> {
         let base_url = format!("turn://{}?transport=tcp", self.advertised_addr);
-        Ok(format_turn_server_url(&base_url, self.server_pubkey())?)
+        Ok(format_turn_server_url(&base_url, self.server_kem_pubkey())?)
     }
 
-    /// Build a complete signed `turn://<username>:<credential>@<advertised_addr>` URL for `delegatee_key`.
-    pub fn ice_server_url_for(&self, delegatee_key: &DelegateeKey) -> Result<String> {
+    /// Mint session/account lease [`TurnCredentials`] for `signer` against this server.
+    pub fn issue_lease_credentials(
+        &self,
+        signer: &dyn TurnClientSigner,
+    ) -> Result<TurnCredentials> {
+        self.auth_handler.issue_lease_credentials(signer, None)
+    }
+
+    /// Build a complete signed `turn://tkt-...:<credential>@<advertised_addr>` URL for `signer`.
+    pub fn ice_server_url_for(&self, signer: &dyn TurnClientSigner) -> Result<String> {
         let base_url = self.ice_server_base_url()?;
-        Ok(delegatee_key.sign_ice_servers(&base_url)?)
+        Ok(self.auth_handler.issue_ice_servers(signer, &base_url)?)
     }
 
-    /// Build a complete signed `turn://<username>:<credential>@<advertised_addr>?transport=tcp`
-    /// URL for `delegatee_key`.
-    pub fn tcp_ice_server_url_for(&self, delegatee_key: &DelegateeKey) -> Result<String> {
+    /// Build a complete signed `turn://tkt-...:<credential>@<advertised_addr>?transport=tcp`
+    /// URL for `signer`.
+    pub fn tcp_ice_server_url_for(&self, signer: &dyn TurnClientSigner) -> Result<String> {
         let base_url = self.tcp_ice_server_base_url()?;
-        Ok(delegatee_key.sign_ice_servers(&base_url)?)
+        Ok(self.auth_handler.issue_ice_servers(signer, &base_url)?)
     }
 
     /// Return the current number of active challenge nonces held in memory.
@@ -4377,57 +4471,88 @@ impl TurnServer {
         count
     }
 
-    /// Reserve a TURN session on this server with an unlinkable [`SignedTurnSessionTicket`] (#1292).
+    /// Validate and fulfill any control-plane [`TurnTicketControlRequest`] (`AnonymousReservation`,
+    /// `AuthenticatedReservation`, or `AuthenticatedLease`) against this server's admission policy,
+    /// reservation capacity, and clock (#1403).
+    ///
+    /// For single-use reservation intents, checks `max_reservations` and shutdown status **before**
+    /// performing post-quantum KEM decapsulation or signature verification, uses a single clock
+    /// sample across ticket sealing and reservation insertion, and atomically records `session_id`
+    /// in `TurnAllocationCore`.
+    pub async fn issue_control_ticket(
+        &self,
+        request: &TurnTicketControlRequest,
+    ) -> Result<TurnSessionReservation> {
+        let now_ms = self.clock.now_ms();
+        let max_res_ttl_ms = if request.intent.requires_reservation() {
+            let ms = u64::try_from(self.max_reservation_ttl.as_millis()).unwrap_or(u64::MAX);
+            if ms == 0 {
+                return Err(crate::error::TurnError::InvalidReservationTtl);
+            }
+            let precheck = {
+                let mut guard = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.core.can_reserve_ticket_at(now_ms)
+            };
+            if precheck.is_err() {
+                return Err(crate::error::TurnError::ReservationCapacityReached {
+                    max_reservations: self.max_reservations,
+                });
+            }
+            Some(ms)
+        } else {
+            None
+        };
+
+        let (grant, subject) =
+            self.auth_handler
+                .issue_ticket_at(request, max_res_ttl_ms, now_ms)?;
+        if subject.requires_reservation() {
+            let expires_at_ms = u128::from(grant.expires_at_ms);
+            let reserve_res = {
+                let mut guard = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .core
+                    .reserve_ticket(grant.session_id, expires_at_ms, now_ms)
+            };
+            if let Err(err) = reserve_res {
+                return match err {
+                    CoreReserveError::CapacityReached
+                    | CoreReserveError::DuplicateSessionId
+                    | CoreReserveError::ShuttingDown => {
+                        Err(crate::error::TurnError::ReservationCapacityReached {
+                            max_reservations: self.max_reservations,
+                        })
+                    }
+                };
+            }
+        }
+
+        Ok(TurnSessionReservation {
+            grant,
+            server_addr: self.advertised_addr,
+            server_kem_pubkey: self.server_kem_pubkey().clone(),
+        })
+    }
+
+    /// Reserve a TURN session on this server with an unlinkable symmetric AEAD [`crate::StatelessTurnTicket`] (#1403).
     ///
     /// Enforces `max_reservations` and clamps the unclaimed reservation window to
     /// `max_reservation_ttl` (`<= 60s` by default). No relay socket or `max_allocations` permit is
     /// bound until the client authenticates `Allocate` with the returned ticket.
     pub async fn reserve_exit_session(
         &self,
-        ephemeral_client_pubkey: PublicKey<33>,
+        kem_capsule: &Secp256k1MlKem768Ciphertext,
         ttl: Duration,
     ) -> Result<TurnSessionReservation> {
-        let _ =
-            rings_core::ecc::prime_order::NonIdentityPoint::<rings_core::ecc::Secp256k1>::try_from(
-                ephemeral_client_pubkey,
-            )?;
         if ttl.is_zero() || self.max_reservation_ttl.is_zero() {
             return Err(crate::error::TurnError::InvalidReservationTtl);
         }
-        let clamped_ttl = ttl.min(self.max_reservation_ttl);
-        let now_ms = self.clock.now_ms();
-        let expires_at_ms = now_ms.saturating_add(clamped_ttl.as_millis());
-
-        let mut session_id = [0u8; 16];
-        rand::thread_rng().fill(&mut session_id);
-        let ticket = SignedTurnSessionTicket::issue(
-            session_id,
-            ephemeral_client_pubkey,
-            u64::try_from(expires_at_ms).unwrap_or(u64::MAX),
-            self.auth_handler.server_key(),
-        )?;
-
-        let reserve_res = {
-            let mut guard = self.book.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.core.reserve_ticket(session_id, expires_at_ms, now_ms)
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let req = TurnTicketControlRequest {
+            kem_capsule: kem_capsule.clone(),
+            intent: TurnTicketIntent::AnonymousReservation { ttl_ms },
         };
-        if let Err(err) = reserve_res {
-            return match err {
-                CoreReserveError::CapacityReached
-                | CoreReserveError::DuplicateSessionId
-                | CoreReserveError::ShuttingDown => {
-                    Err(crate::error::TurnError::ReservationCapacityReached {
-                        max_reservations: self.max_reservations,
-                    })
-                }
-            };
-        }
-
-        Ok(TurnSessionReservation {
-            ticket,
-            server_addr: self.advertised_addr,
-            server_pubkey: self.server_pubkey(),
-        })
+        self.issue_control_ticket(&req).await
     }
 
     /// Gracefully stop the TURN server and close all managed connections and relay allocations.
@@ -4452,6 +4577,93 @@ mod tests {
     use super::ServerAllocationBook;
     use crate::relay_backend::BeginAllocateOutcome;
     use crate::relay_backend::TurnFiveTupleKey;
+
+    #[tokio::test]
+    async fn deletion_replay_retains_expired_ticket_key_through_cache_eviction_during_auth() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use rings_core::dht::Did;
+        use rings_core::utils::ManualClock;
+        use stun::agent::TransactionId;
+        use tokio::sync::Mutex;
+
+        use super::record_completed_deletion;
+        use super::CompletedDeletionEntry;
+        use crate::credentials::TurnTicketSubject;
+        use crate::DelegationAuthHandler;
+        use crate::TurnAdmissionPolicy;
+
+        let clock = Arc::new(ManualClock::new(1));
+        let handler = DelegationAuthHandler::with_clock(
+            TurnAdmissionPolicy::AllowAnyDelegation,
+            clock.clone(),
+        );
+        let (ticket, creds) = handler
+            .authority()
+            .mint_direct_credentials(TurnTicketSubject::PrincipalLease(Did::from(1_u32)), 10)
+            .unwrap();
+        // Direct authority rotations must share the handler's clock, not wall-clock time.
+        handler
+            .authority()
+            .rotate_ticket_key(1, [0x11; 32])
+            .unwrap();
+        handler
+            .authority()
+            .rotate_ticket_key(2, [0x22; 32])
+            .unwrap();
+        let (auth, _) = handler
+            .authenticate(&creds.username, "realm", None)
+            .unwrap();
+        let five_tuple = FiveTuple {
+            src_addr: "127.0.0.1:41000".parse().unwrap(),
+            dst_addr: "127.0.0.1:3478".parse().unwrap(),
+            protocol: PROTO_UDP,
+        };
+        let deletions: Mutex<HashMap<_, std::collections::VecDeque<CompletedDeletionEntry>>> =
+            Mutex::new(HashMap::new());
+        let nonces = Mutex::new(HashMap::new());
+        record_completed_deletion(
+            &deletions,
+            &nonces,
+            five_tuple,
+            creds.username.clone(),
+            auth.key_lease,
+            TransactionId::new(),
+            vec![1, 2, 3],
+            1,
+        )
+        .await;
+        clock.set(11);
+        handler.rotate_generated_ticket_key().unwrap();
+        handler.rotate_generated_ticket_key().unwrap();
+        assert!(handler
+            .authenticate(&creds.username, "realm", None)
+            .is_err());
+        assert!(handler
+            .authenticate(&creds.username, "realm", Some(&creds.username))
+            .is_ok());
+
+        // The reader carries a lease across await points even if another request evicts the cache.
+        let request_lease = {
+            let cache = deletions.lock().await;
+            cache
+                .get(&five_tuple)
+                .unwrap()
+                .back()
+                .unwrap()
+                .key_lease
+                .clone()
+        };
+        deletions.lock().await.clear();
+        handler.rotate_generated_ticket_key().unwrap();
+        assert!(handler
+            .authenticate(&creds.username, "realm", Some(&creds.username))
+            .is_ok());
+        drop(request_lease);
+        handler.rotate_generated_ticket_key().unwrap();
+        assert!(handler.authority().open_ticket(&ticket).is_err());
+    }
 
     #[test]
     fn get_active_preserves_expired_ticket_reservations_for_allocate_rejection() {

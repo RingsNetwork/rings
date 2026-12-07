@@ -91,8 +91,14 @@ fn test_a_reply_is_delivered_once() {
 /// makes the reply inauthentic, and the spent entry is gone either way.
 #[test]
 fn test_a_one_bit_flip_of_the_carry_is_inauthentic() {
+    use crate::onion::sphinx::header::ONION_HEADER_BYTES;
+
     let width = OnionLoopClass::DEFAULT.cell_bytes();
-    for position in [2919, 2919 + width / 3, width - 1] {
+    for position in [
+        ONION_HEADER_BYTES,
+        ONION_HEADER_BYTES + (width - ONION_HEADER_BYTES) / 3,
+        width - 1,
+    ] {
         let (reply, cell) = returned(11);
         let tag = reply.tag;
         let mut bytes = cell.into_bytes();

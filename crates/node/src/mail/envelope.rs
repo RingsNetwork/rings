@@ -1,7 +1,7 @@
 //! A mail as DHT elements: a manifest and the chunks of one ciphertext (pure).
 //!
 //! ```text
-//!   c          = AeadCiphertext(m) to ek, aad = "rings-node:mail:" ‖ d      (encoded)
+//!   c          = KemAeadCiphertext(m) to ek, aad = "rings-node:mail:" ‖ d   (encoded)
 //!   chunk_i    = slice_i(c)                             each element ≤ ENTRY_PAYLOAD_MAX_BYTES
 //!   manifest   = (mail_id = H(c), [H(chunk_0) … H(chunk_{n−1})])
 //!   seal(m)    = [manifest, chunk_0, …, chunk_{n−1}]   n ≤ N_max, else TooLarge
@@ -25,10 +25,11 @@
 //! ```
 
 use bytes::Bytes;
+use rand::CryptoRng;
 use rand::RngCore;
 use rings_core::consts::ENTRY_PAYLOAD_MAX_BYTES;
 use rings_core::dht::Did;
-use rings_core::ecc::elgamal::impls::secp256k1::encrypt_aead_with_rng;
+use rings_core::ecc::kem::encrypt_kem_aead_with_rng;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -49,13 +50,13 @@ pub const MAIL_CHUNK_ELEMENT_OVERHEAD: usize = 4;
 pub const MAIL_CHUNK_SLICE_MAX: usize = ENTRY_PAYLOAD_MAX_BYTES - MAIL_CHUNK_ELEMENT_OVERHEAD;
 /// The largest ciphertext one mail carries: [`MAIL_CHUNKS_MAX`] full slices.
 pub const MAIL_CIPHERTEXT_MAX: usize = MAIL_CHUNKS_MAX * MAIL_CHUNK_SLICE_MAX;
-/// Bytes an encoded ciphertext adds to its message, for a message of `2¹⁴ − 16` to `2²¹ − 17`
-/// bytes: its version (1), the length of its wrapped key (1) and the key's two blocks of two
-/// points, each a 33-byte compressed SEC1 point (`2 · 2 · 33 = 132`), the nonce (12), the
-/// varint length of the sealed message (3) and the AEAD tag (16),
-/// `1 + 1 + 132 + 12 + 3 + 16 = 165`; witnessed with equality by
+/// Bytes an encoded [`rings_core::ecc::kem::KemAeadCiphertext`] adds to its message, for a message
+/// of `2¹⁴ − 16` to `2²¹ − 17` bytes (#1410): its version (1), its `Secp256k1MlKem768Ciphertext`
+/// capsule (`33`-byte `PublicKey<33>` + `2`-byte varint + `1,088`-byte `ML-KEM-768` ciphertext =
+/// `1,123`), the nonce (12), the varint length of the sealed message (3) and the AEAD tag (16),
+/// `1 + 1123 + 12 + 3 + 16 = 1155`; witnessed with equality by
 /// `test_the_largest_message_seals_into_the_most_chunks`.
-pub const MAIL_SEAL_OVERHEAD: usize = 165;
+pub const MAIL_SEAL_OVERHEAD: usize = 1155;
 /// The largest message one mail carries: its ciphertext is then exactly
 /// [`MAIL_CIPHERTEXT_MAX`].
 pub const MAIL_MESSAGE_MAX: usize = MAIL_CIPHERTEXT_MAX - MAIL_SEAL_OVERHEAD;
@@ -150,7 +151,7 @@ pub struct SealedMail {
     pub elements: Vec<Bytes>,
 }
 
-/// Seal `message` for `recipient`, with ephemerals from `rng`.
+/// Seal `message` for `recipient`, with ephemerals and nonce from cryptographically secure `rng`.
 ///
 /// Post: `Ok(s)` has `1 + n` elements with `1 ≤ n ≤ MAIL_CHUNKS_MAX`, each at most
 /// `ENTRY_PAYLOAD_MAX_BYTES`, and opens to `message` for the holder of
@@ -160,12 +161,12 @@ pub struct SealedMail {
 pub fn seal(
     message: &[u8],
     recipient: &MailRecipient,
-    rng: &mut impl RngCore,
+    rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<SealedMail, SealError> {
-    let sealed = encrypt_aead_with_rng(
+    let sealed = encrypt_kem_aead_with_rng(
         message,
         &mail_aad(recipient.did),
-        recipient.encryption_key,
+        &recipient.encryption_key,
         rng,
     )?;
     let ciphertext = rings_codec::serialize(&sealed)?;

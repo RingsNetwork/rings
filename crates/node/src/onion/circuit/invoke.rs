@@ -447,19 +447,23 @@ mod tests {
     use crate::onion::signature::OnionInvokeShape;
     use crate::onion::signature::OnionLatencyClass;
     use crate::onion::signature::OnionWidthClass;
+    use crate::onion::sphinx::cell::OnionCreditSurb;
     use crate::onion::sphinx::cell::OnionSurb;
     use crate::onion::sphinx::class::OnionLoopClass;
+    use crate::onion::sphinx::header::ONION_COMPACT_HEADER_BYTES;
     use crate::onion::tests::fixture::grid_expiry;
 
     fn sample_surb() -> OnionSurb {
         let block = [
             [0x11_u8; 20].as_slice(),
-            vec![0x22_u8; 2919].as_slice(),
+            vec![0x22_u8; ONION_COMPACT_HEADER_BYTES].as_slice(),
             [0x33_u8; 32].as_slice(),
             grid_expiry(5).to_wire_ms().to_be_bytes().as_slice(),
         ]
         .concat();
-        OnionSurb::decode(OnionLoopClass::DEFAULT, &block).expect("valid surb")
+        OnionCreditSurb::decode(OnionLoopClass::DEFAULT, &block)
+            .expect("valid surb")
+            .into()
     }
 
     fn shape_64_500ms() -> OnionInvokeShape {

@@ -138,9 +138,14 @@ pub struct AcceptAnswerRequest {
     pub answer: String,
 }
 
-/// Empty response returned after an answer is accepted.
+/// Response returned after an answer step is accepted.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
-pub struct AcceptAnswerResponse {}
+pub struct AcceptAnswerResponse {
+    /// Next signed initiator continuation offer when the handshake requires another out-of-band
+    /// round trip, or `None` once the final answer completes the handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offer: Option<String>,
+}
 
 /// Request to disconnect from a peer.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
@@ -300,6 +305,8 @@ pub struct OnlineNodeDescriptorInfo {
     pub public_key: Value,
     /// Delegation encryption public key encoded with the core serde shape.
     pub delegatee_public_key: Value,
+    /// Hybrid post-quantum KEM encapsulation key encoded with the core serde shape.
+    pub kem_public_key: Value,
     /// Runtime class of the advertised node.
     pub node_type: OnlineNodeTypeInfo,
     /// Overlay network identifier the descriptor belongs to.
@@ -357,6 +364,8 @@ pub struct OnionExitDescriptorInfo {
     pub public_key: Value,
     /// Delegation encryption public key encoded with the core serde shape.
     pub delegatee_public_key: Value,
+    /// Hybrid post-quantum KEM encapsulation key encoded with the core serde shape.
+    pub kem_public_key: Value,
     /// Random process epoch encoded with the node serde shape.
     pub process_epoch: Value,
     /// Runtime class of the exit node.

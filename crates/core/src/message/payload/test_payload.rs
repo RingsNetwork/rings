@@ -178,7 +178,8 @@ fn test_payload_envelope_reserve_is_the_widest_envelope() -> Result<()> {
     let forwarder = payload
         .forwarder
         .as_mut()
-        .expect("relayed payload has forwarder");
+        .and_then(crate::message::ForwarderProof::as_signature_mut)
+        .expect("relayed payload has signature forwarder");
     forwarder.delegation = Delegation::widest_distinct_for_test();
     forwarder.ttl_ms = u64::MAX;
     forwarder.ts_ms = u64::MAX;
@@ -187,18 +188,21 @@ fn test_payload_envelope_reserve_is_the_widest_envelope() -> Result<()> {
         payload.to_wire()?.len(),
         message_bytes + MAX_PAYLOAD_ENVELOPE_OVERHEAD
     );
+    assert_eq!(
+        payload.wire_size_on_keyed_link()?,
+        message_bytes + crate::consts::MAX_KEYED_LINK_PAYLOAD_ENVELOPE_OVERHEAD
+    );
     Ok(())
 }
 
-/// The control-frame floor [`MIN_MAX_MESSAGE_SIZE`] (#1130, #1367, #1372): the widest
-/// `Message::Connect` message (at [`MAX_HANDSHAKE_BYTES`] with `ConnectStep::Continuation`)
-/// encodes to [`CONNECT_NODE_WIRE_MAX`] bytes, and when wrapped in the widest `MessagePayload`
-/// `LinkFrame` envelope reaches [`MIN_MAX_MESSAGE_SIZE`] with equality, so
-/// `WireReserves::PRODUCTION.plan` keeps `Message::Connect` `Framing::Whole` at the floor and
-/// switches the widest connect frame to `Framing::Chunked` one byte below it.
+/// The control-frame floor [`MIN_MAX_MESSAGE_SIZE`] (#1130, #1367, #1372, #1402): the widest
+/// `Message::Connect` message (`ConnectStep::InitialOffer` + `ConnectLinkKem::Offer` at
+/// [`MAX_HANDSHAKE_BYTES`]) encodes to [`CONNECT_NODE_WIRE_MAX`] bytes, and when wrapped in the
+/// widest keyed-link `MessagePayload` envelope plus `LINK_AEAD_OVERHEAD` reaches
+/// [`MIN_MAX_MESSAGE_SIZE`] (`< 16384`) with equality, so `WireReserves::PRODUCTION.plan` keeps
+/// `Message::Connect` `Framing::Whole` at the floor and switches one byte below it.
 #[test]
 fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> {
-    use rings_transport::core::transport::custom_frame_wire;
     use rings_transport::core::transport::MAX_HANDSHAKE_STEPS;
 
     use crate::chunk::Framing;
@@ -210,11 +214,13 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
     use crate::delegation::Delegation;
     use crate::dht::delivery::RouteStage;
     use crate::dht::RelayCustody;
+    use crate::message::ConnectLinkKem;
     use crate::message::ConnectNode;
     use crate::message::ConnectStep;
     use crate::message::DhtProtocolMode;
     use crate::message::HopBudget;
     use crate::message::SignalingPath;
+    use crate::swarm::link_crypto::LINK_AEAD_OVERHEAD;
 
     let peer: Did = SecretKey::random().address().into();
     let other_peer: Did = SecretKey::random().address().into();
@@ -238,7 +244,8 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
         let forwarder = payload
             .forwarder
             .as_mut()
-            .expect("relayed payload has forwarder");
+            .and_then(crate::message::ForwarderProof::as_signature_mut)
+            .expect("relayed payload has signature forwarder");
         forwarder.delegation = Delegation::widest_distinct_for_test();
         forwarder.ttl_ms = u64::MAX;
         forwarder.ts_ms = u64::MAX;
@@ -247,89 +254,125 @@ fn test_min_max_message_size_fits_widest_control_payloads_whole() -> Result<()> 
 
     let mode = DhtProtocolMode::new(u32::MAX, u16::MAX, u16::MAX);
     let max_handshake = Bytes::from(vec![b'x'; MAX_HANDSHAKE_BYTES]);
-    let send = Message::Connect(ConnectNode::new(
-        ConnectStep::continuation(MAX_HANDSHAKE_STEPS - 2, true, [u8::MAX; 16])?,
+    let widest_offer = Message::Connect(ConnectNode::initial_offer(
         max_handshake.clone(),
         mode,
         RelayCustody::HoldsNone,
+        ConnectNode::test_kem_offer(),
     ));
-    let report = Message::Connect(ConnectNode::new(
-        ConnectStep::continuation(MAX_HANDSHAKE_STEPS - 1, true, [u8::MAX; 16])?,
+    let answer_step1 = Message::Connect(ConnectNode::try_new(
+        ConnectStep::continuation(1, false, [u8::MAX; 16])?,
+        max_handshake.clone(),
+        mode,
+        RelayCustody::HoldsNone,
+        ConnectLinkKem::Answer(ConnectNode::test_kem_answer()),
+    )?);
+    let send_cont = Message::Connect(ConnectNode::try_new(
+        ConnectStep::continuation(MAX_HANDSHAKE_STEPS - 2, true, [u8::MAX; 16])?,
         max_handshake,
         mode,
         RelayCustody::HoldsNone,
+        ConnectLinkKem::None,
+    )?);
+
+    let offer_wire = rings_codec::serialize(&widest_offer).map_err(Error::CodecSerialize)?;
+    assert_eq!(offer_wire.len(), CONNECT_NODE_WIRE_MAX);
+    const { assert!(MIN_MAX_MESSAGE_SIZE < 16_384) };
+
+    let widest_payload = widest_envelope(widest_offer.clone())?;
+    let widest_keyed_wire = widest_payload.wire_size_on_keyed_link()?;
+    assert_eq!(
+        widest_keyed_wire + LINK_AEAD_OVERHEAD,
+        MIN_MAX_MESSAGE_SIZE,
+        "MIN_MAX_MESSAGE_SIZE is the exact supremum of the widest keyed-link connect frame"
+    );
+    assert_eq!(
+        WireReserves::PRODUCTION.plan(widest_keyed_wire, MIN_MAX_MESSAGE_SIZE),
+        Some(Framing::Whole)
+    );
+    assert!(matches!(
+        WireReserves::PRODUCTION.plan(widest_keyed_wire, MIN_MAX_MESSAGE_SIZE - 1),
+        Some(Framing::Chunked { .. })
     ));
 
-    for connect_msg in [send, report] {
+    for connect_msg in [widest_offer, answer_step1, send_cont] {
         let msg_wire = rings_codec::serialize(&connect_msg).map_err(Error::CodecSerialize)?;
-        assert_eq!(msg_wire.len(), CONNECT_NODE_WIRE_MAX);
+        assert!(msg_wire.len() <= CONNECT_NODE_WIRE_MAX);
         let decoded: Message =
             rings_codec::deserialize(&msg_wire).map_err(Error::CodecDeserialize)?;
         assert_eq!(decoded.kind(), connect_msg.kind());
-
         let payload = widest_envelope(connect_msg)?;
-        let wire_size = payload.wire_size()?;
         assert_eq!(
-            wire_size, MIN_MAX_MESSAGE_SIZE,
-            "MIN_MAX_MESSAGE_SIZE is the exact supremum of the widest connect control frame"
-        );
-        assert_eq!(
-            WireReserves::PRODUCTION.plan(wire_size, MIN_MAX_MESSAGE_SIZE),
+            WireReserves::PRODUCTION.plan(payload.wire_size_on_keyed_link()?, MIN_MAX_MESSAGE_SIZE),
             Some(Framing::Whole)
         );
-        assert!(matches!(
-            WireReserves::PRODUCTION.plan(wire_size, MIN_MAX_MESSAGE_SIZE - 1),
-            Some(Framing::Chunked { .. })
-        ));
-        let framed = custom_frame_wire(payload.to_wire()?)
-            .map_err(|err| Error::InvalidMessage(err.to_string()))?;
-        assert!(framed.len() <= MIN_MAX_MESSAGE_SIZE);
     }
 
-    // ConnectNode with a handshake exceeding MAX_HANDSHAKE_BYTES does not decode.
-    for oversized in [
+    // ConnectNode with a handshake exceeding MAX_HANDSHAKE_BYTES or mismatched ConnectLinkKem does not decode.
+    for invalid in [
         Message::Connect(ConnectNode::initial_offer(
             Bytes::from(vec![b'x'; MAX_HANDSHAKE_BYTES + 1]),
             mode,
             RelayCustody::Holds,
+            ConnectNode::test_kem_offer(),
         )),
         Message::Connect(ConnectNode::final_answer(
             Bytes::from(vec![b'x'; MAX_HANDSHAKE_BYTES + 1]),
             mode,
             RelayCustody::Holds,
+            ConnectNode::test_kem_answer(),
+        )),
+        Message::Connect(ConnectNode::new_unchecked_for_test(
+            ConnectStep::InitialOffer,
+            Bytes::new(),
+            mode,
+            RelayCustody::Holds,
+            ConnectLinkKem::None,
         )),
     ] {
-        let encoded = rings_codec::serialize(&oversized).map_err(Error::CodecSerialize)?;
+        let encoded = rings_codec::serialize(&invalid).map_err(Error::CodecSerialize)?;
         assert!(rings_codec::deserialize::<Message>(&encoded).is_err());
     }
     Ok(())
 }
 
-/// The other framing boundary: a payload [`WireReserves::plan`] keeps `Whole`, once wrapped in
-/// the outer custom frame (`custom_frame_wire`), stays within the limit — pinning that
-/// `WireReserves::PRODUCTION.whole` is enough for the whole-message path (not just the chunk
-/// path), and that one byte past the boundary switches to chunked.
+/// The other framing boundary: a payload [`WireReserves::plan`] keeps `Whole`, once sealed into
+/// `FrameKind::Encrypted` and wrapped in `custom_frame_wire`, stays within the limit, pinning that
+/// `WireReserves::PRODUCTION.whole` is exact for keyed links, and that one byte past the boundary
+/// switches to chunked.
 #[test]
 fn test_whole_message_boundary_fits_custom_wrapper() {
+    use rings_transport::core::pool::ChannelLane;
     use rings_transport::core::transport::custom_frame_wire;
     use rings_transport::core::transport::MAX_CHANNEL_MESSAGE_SIZE;
 
     use crate::chunk::Framing;
     use crate::chunk::WireReserves;
+    use crate::swarm::link_crypto::LinkHandshakeRole;
+    use crate::swarm::link_crypto::LinkSessionKeys;
 
     let reserves = WireReserves::PRODUCTION;
     let limit = MAX_CHANNEL_MESSAGE_SIZE;
-    // Largest canonical LinkFrame payload that should still be sent whole.
+    // Largest canonical LinkFrame payload that should still be sent whole on a keyed link.
     let payload_len = limit - reserves.whole;
     assert_eq!(reserves.plan(payload_len, limit), Some(Framing::Whole));
 
     let body = vec![0u8; payload_len - super::frame::FRAME_HEADER_LEN];
     let canonical = super::frame::frame_bytes(super::frame::FrameKind::Payload, &body).unwrap();
     assert_eq!(canonical.len(), payload_len);
-    let wire = custom_frame_wire(canonical).unwrap();
-    assert!(
-        wire.len() <= limit,
-        "whole wire {} exceeds limit {}",
+    let keys = LinkSessionKeys::from_root_secret(
+        b"test-boundary",
+        &[0x55; 32],
+        LinkHandshakeRole::Initiator,
+    );
+    let sealed = keys
+        .seal_frame(&canonical, Some(ChannelLane::default()))
+        .unwrap();
+    let wire = custom_frame_wire(sealed).unwrap();
+    assert_eq!(
+        wire.len(),
+        limit,
+        "whole encrypted wire {} must hit exact limit {}",
         wire.len(),
         limit
     );
@@ -387,7 +430,8 @@ fn test_wire_size_counts_large_verification_fields_without_allocating_wire() -> 
     payload
         .forwarder
         .as_mut()
-        .expect("relayed payload has forwarder")
+        .and_then(crate::message::ForwarderProof::as_signature_mut)
+        .expect("relayed payload has signature forwarder")
         .sig = vec![9; 64 * 1024];
     payload.transaction.verification.sig = vec![7; 32 * 1024];
 
@@ -408,7 +452,8 @@ fn test_wire_size_matches_every_message_discriminant_and_signature_width() -> Re
             payload
                 .forwarder
                 .as_mut()
-                .expect("relayed payload has forwarder")
+                .and_then(crate::message::ForwarderProof::as_signature_mut)
+                .expect("relayed payload has signature forwarder")
                 .sig = vec![9; signature_len];
             payload.transaction.verification.sig = vec![7; signature_len / 2];
 
@@ -475,7 +520,9 @@ fn test_transaction_and_payload_signatures_are_not_interchangeable() {
     assert!(payload.transaction.verify(TEST_NETWORK_ID));
 
     // Self-relay repeating the origin proof is rejected.
-    payload.forwarder = Some(payload.transaction.verification.clone());
+    payload.forwarder = Some(crate::message::ForwarderProof::Signature(
+        payload.transaction.verification.clone(),
+    ));
     assert!(!payload.verify_hop(TEST_NETWORK_ID));
 
     // Distinct relay delegation carrying the origin's TRANSACTION_DOMAIN_TAG signature bytes is
@@ -483,7 +530,7 @@ fn test_transaction_and_payload_signatures_are_not_interchangeable() {
     let hop_key = DelegateeKey::new_with_seckey(&SecretKey::random()).unwrap();
     let mut forged = payload.transaction.verification.clone();
     forged.delegation = hop_key.delegation();
-    payload.forwarder = Some(forged);
+    payload.forwarder = Some(crate::message::ForwarderProof::Signature(forged));
     assert!(!payload.verify_hop(TEST_NETWORK_ID));
 }
 
@@ -806,7 +853,8 @@ fn test_compressed_payload_is_restricted_to_dht_control_and_storage() -> Result<
         payload
             .forwarder
             .as_mut()
-            .expect("relayed payload has forwarder")
+            .and_then(crate::message::ForwarderProof::as_signature_mut)
+            .expect("relayed payload has signature forwarder")
             .sig = vec![0x42; 512];
         let uncompressed_body = rings_codec::serialize(&WirePayload::inline(&payload))
             .map_err(Error::CodecSerialize)?;
@@ -879,7 +927,8 @@ fn test_compressed_payload_rejects_bombs_corrupted_blocks_and_non_shrinking_fram
     let forwarder = payload
         .forwarder
         .as_mut()
-        .expect("relayed payload has forwarder");
+        .and_then(crate::message::ForwarderProof::as_signature_mut)
+        .expect("relayed payload has signature forwarder");
     forwarder.ttl_ms = rng.next_u64();
     forwarder.ts_ms = rng.next_u64();
     forwarder.sig = random_sig(&mut rng);
@@ -977,6 +1026,7 @@ fn test_compressed_payload_preserves_canonical_signatures_across_slot_encodings(
             Bytes::from("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".repeat(8)),
             crate::message::DhtProtocolMode::new(TEST_NETWORK_ID, 3, 4),
             crate::dht::RelayCustody::Holds,
+            crate::message::ConnectNode::test_kem_offer(),
         )),
         MessageSigner::new(&origin_session, TEST_NETWORK_ID),
     )?;
@@ -1072,6 +1122,7 @@ fn test_wire_compression_dict_and_binary_pubkey_encoding_shrink_control_frames()
             sdp,
             crate::message::DhtProtocolMode::new(TEST_NETWORK_ID, 3, 4),
             crate::dht::RelayCustody::Holds,
+            crate::message::ConnectNode::test_kem_offer(),
         )),
         next_hop,
     );
@@ -1284,7 +1335,9 @@ fn test_packet_route_direct_origin_routed_and_canonical_rejection() -> Result<()
 
     // Non-canonical Forwarded repeating origin delegation inline is rejected at decode.
     let mut self_relayed = forwarded.clone();
-    self_relayed.forwarder = Some(direct.transaction.verification.clone());
+    self_relayed.forwarder = Some(crate::message::ForwarderProof::Signature(
+        direct.transaction.verification.clone(),
+    ));
     let forged_inline_self_relay = WirePayload::inline(&self_relayed).to_wire()?;
     assert!(matches!(
         MessagePayload::from_wire(&forged_inline_self_relay),

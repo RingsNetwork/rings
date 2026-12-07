@@ -75,7 +75,7 @@ fn test_slot_is_the_reciprocal_of_the_emission_rate() {
         slot_micros(u128::from(OnionLoopClass::DEFAULT.units().get())),
         10_173
     );
-    for units in [1, 4, 16, 64, 256, 768] {
+    for units in [1, 2, 8, 32, 128, 384] {
         assert_eq!(
             slot_micros(units),
             (units * 150_000_000 * 10).div_ceil(9 * 16_384)

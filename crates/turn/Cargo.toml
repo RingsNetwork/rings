@@ -27,7 +27,8 @@ credentials = []
 # Full native RFC 5766 TURN server runtime.
 server = [
     "dep:async-trait",
-    "dep:rand",
+    "rand/std",
+    "rand/std_rng",
     "dep:rings-transport",
     "dep:stun",
     "dep:thiserror",
@@ -40,11 +41,15 @@ cli = ["server", "dep:clap", "dep:tracing-subscriber"]
 
 [dependencies]
 base58-monero = { version = "0.3", default-features = false, features = ["check"] }
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 hex = "0.4.3"
+hkdf = "0.13.0"
+rand = { version = "0.8.5", default-features = false }
 rings-codec = { workspace = true }
 rings-core = { workspace = true }
 rings-network-policy = { workspace = true }
 serde = { version = "1.0.136", features = ["derive"] }
+sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"] }
 thiserror = { version = "1", optional = true }
 zeroize = { workspace = true }
 
@@ -54,7 +59,6 @@ rings-core = { workspace = true, features = ["wasm"] }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 async-trait = { workspace = true, optional = true }
 clap = { version = "4.0.14", features = ["derive", "env"], optional = true }
-rand = { version = "0.8.5", optional = true }
 rings-core = { workspace = true, features = ["default"] }
 rings-transport = { workspace = true, default-features = false, features = ["turn-tcp-io"], optional = true }
 stun = { version = "0.17.1", optional = true }

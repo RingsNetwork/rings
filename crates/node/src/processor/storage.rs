@@ -35,6 +35,51 @@ pub(crate) fn stoppable_storage_error(error: rings_core::error::Error) -> Error 
     }
 }
 
+/// Fetch `entry_key` on `swarm` and read the local cache once answered, stopping early on `stop`
+/// and falling back to the cached carrier if the network fetch fails.
+pub(crate) async fn fetch_storage_entry_from_swarm_with_stop(
+    swarm: &rings_core::swarm::Swarm,
+    entry_key: Did,
+    stop: &StopToken,
+) -> Result<Option<entry::Entry>> {
+    if stop.should_stop() {
+        return Err(Error::RegistrationStopped);
+    }
+    let mark = swarm.storage_fetch_mark();
+    match swarm
+        .scoped_storage(stop.clone())
+        .storage_fetch(entry_key)
+        .await
+        .map_err(stoppable_storage_error)
+    {
+        Ok(()) => {}
+        // A stop is the caller's cooperative stop, not a failed read.
+        Err(Error::RegistrationStopped) => return Err(Error::RegistrationStopped),
+        Err(error) => {
+            let cached = swarm.storage_check_cache(entry_key).await;
+            if cached.is_some() {
+                tracing::debug!(%entry_key, %error, "storage fetch failed; answering from the cache");
+            }
+            return cached.map(Some).ok_or(error);
+        }
+    }
+    for attempt in 0..DHT_LOOKUP_CACHE_POLL_ATTEMPTS {
+        if stop.should_stop() {
+            return Err(Error::RegistrationStopped);
+        }
+        let answered = swarm
+            .storage_fetch_answered_since(entry_key, mark)
+            .map_err(Error::EntryError)?;
+        if answered || is_final_lookup_poll(attempt) {
+            break;
+        }
+        if !sleep_unless_stopped(DHT_LOOKUP_CACHE_POLL_INTERVAL, stop, &StopToken::never()).await? {
+            return Err(Error::RegistrationStopped);
+        }
+    }
+    Ok(swarm.storage_check_cache(entry_key).await)
+}
+
 impl Node {
     /// Fetches `entry_key` from the DHT and returns the updated cache view without a caller stop token.
     pub(crate) async fn fetch_storage_entry(&self, entry_key: Did) -> Result<Option<entry::Entry>> {
@@ -52,7 +97,7 @@ impl Node {
     /// value from before this fetch, and a cached value is projected at the clock of each read, so
     /// it changes with no reply when an element crosses its horizon.
     ///
-    /// A failed fetch is the empty read ([`Self::answer_failed_fetch`]). This serves the
+    /// A failed fetch is the empty read (`cache ⊔ ∅ = cache`). This serves the
     /// directory lookups and the registration publisher alike: a publisher whose fetch fails
     /// chooses what to tombstone from its cached observation instead of abandoning the attempt,
     /// and its own replaced values are still caught by its record of what it published.
@@ -64,54 +109,7 @@ impl Node {
         entry_key: Did,
         stop: &StopToken,
     ) -> Result<Option<entry::Entry>> {
-        if stop.should_stop() {
-            return Err(Error::RegistrationStopped);
-        }
-        let mark = self.swarm.storage_fetch_mark();
-        match self
-            .swarm
-            .scoped_storage(stop.clone())
-            .storage_fetch(entry_key)
-            .await
-            .map_err(stoppable_storage_error)
-        {
-            Ok(()) => {}
-            // A stop is the caller's cooperative stop, not a failed read.
-            Err(Error::RegistrationStopped) => return Err(Error::RegistrationStopped),
-            Err(error) => return self.answer_failed_fetch(entry_key, error).await,
-        }
-        for attempt in 0..DHT_LOOKUP_CACHE_POLL_ATTEMPTS {
-            if stop.should_stop() {
-                return Err(Error::RegistrationStopped);
-            }
-            let answered = self
-                .swarm
-                .storage_fetch_answered_since(entry_key, mark)
-                .map_err(Error::EntryError)?;
-            if answered || is_final_lookup_poll(attempt) {
-                break;
-            }
-            if !sleep_unless_stopped(DHT_LOOKUP_CACHE_POLL_INTERVAL, stop, &StopToken::never())
-                .await?
-            {
-                return Err(Error::RegistrationStopped);
-            }
-        }
-        Ok(self.storage_check_cache(entry_key).await)
-    }
-
-    /// Answer a fetch of `entry_key` that failed with `error` as the empty read,
-    /// `cache ⊔ ∅ = cache`: from the live cached carrier, and with `error` only when there is none.
-    async fn answer_failed_fetch(
-        &self,
-        entry_key: Did,
-        error: Error,
-    ) -> Result<Option<entry::Entry>> {
-        let cached = self.storage_check_cache(entry_key).await;
-        if cached.is_some() {
-            tracing::debug!(%entry_key, %error, "storage fetch failed; answering from the cache");
-        }
-        cached.map(Some).ok_or(error)
+        fetch_storage_entry_from_swarm_with_stop(&self.swarm, entry_key, stop).await
     }
 
     /// Check the local DHT fetch cache for `entry_key`.

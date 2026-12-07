@@ -1,7 +1,4 @@
-//! Law tests of the Sphinx primitives (#840), one module per law of the parent documentation.
-//!
-//! Every test is deterministic: randomness comes from seeded [`StdRng`]s and hop keys from fixed
-//! scalars, so a failure reproduces bit for bit.
+//! Law tests of the hybrid KEM-Sphinx primitives (#840, #1404).
 
 mod test_builder;
 mod test_carry;
@@ -19,6 +16,7 @@ use rand::RngCore;
 use rand::SeedableRng;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
+use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 
 use super::cell::Charged;
 use super::cell::OnionAdmittedCell;
@@ -38,6 +36,7 @@ use crate::onion::circuit::OnionAdmissionState;
 use crate::onion::circuit::OnionExpiry;
 use crate::onion::circuit::OnionReplayFilterKey;
 use crate::onion::circuit::OnionReplayNonce;
+use crate::onion::tests::fixture::fixture_kem_secret;
 use crate::onion::tests::fixture::fixture_secret;
 use crate::onion::tests::fixture::grid_expiry;
 use crate::onion::OnionProcessEpoch;
@@ -46,8 +45,7 @@ use crate::onion::OnionServiceName;
 /// The process epoch every fixture hop runs and every fixture layer is sealed for.
 const FIXTURE_EPOCH: OnionProcessEpoch = OnionProcessEpoch::new([1; 16]);
 
-/// The arrival instant of every fixture cell: `2Q`, so the admission window `(2Q, 7Q]` holds the
-/// fixture expiries `3Q … 7Q`.
+/// The arrival instant of every fixture cell: `2Q`.
 const FIXTURE_ARRIVAL_MS: u128 = 60_000;
 
 /// The one link every fixture cell arrives on.
@@ -55,8 +53,7 @@ fn fixture_link() -> OnionAdmissionLink {
     OnionAdmissionLink::new(Did::from(1_u32), 0)
 }
 
-/// The expiry `x = (3 + offset)·Q` of a fixture layer, admissible at [`FIXTURE_ARRIVAL_MS`] for
-/// `offset < 5`.
+/// The expiry `x = (3 + offset)·Q` of a fixture layer, admissible at [`FIXTURE_ARRIVAL_MS`] for `offset < 5`.
 fn fixture_expiry(offset: u32) -> OnionExpiry {
     grid_expiry(u128::from(3 + offset))
 }
@@ -86,7 +83,7 @@ fn charged(bytes: Vec<u8>) -> Charged<OnionCell> {
 }
 
 /// The whole paid path of one hop, charge ∘ peel ∘ admit, under `key`, at a fresh fixture hop.
-fn admitted(bytes: Vec<u8>, key: &DelegateeKey) -> OnionAdmittedCell {
+fn admitted(bytes: Vec<u8>, key: &Secp256k1MlKem768SecretKey) -> OnionAdmittedCell {
     let mut admission = fixture_admission();
     admission
         .charge(
@@ -107,14 +104,18 @@ fn fixture_rng(seed: u64) -> StdRng {
 }
 
 /// The delegatee key of hop `index`: the fixed scalar `(index + 1)·0x0101…01`.
-fn hop_key(index: usize) -> DelegateeKey {
+fn hop_delegatee_key(index: usize) -> DelegateeKey {
     let byte = u8::try_from(index).expect("fixture index fits a byte") + 1;
     DelegateeKey::new_with_seckey(&fixture_secret(byte)).expect("fixture delegation")
 }
 
-/// The layer of `position` in a loop of `hops` positions under fixture `seed`: `relay` everywhere
-/// but the last position, which applies `tcp`; every other field uniform. A function of its
-/// arguments, so a test rebuilds the expected layer instead of cloning key material.
+/// The hybrid KEM secret key of hop `index`.
+fn hop_key(index: usize) -> Secp256k1MlKem768SecretKey {
+    let byte = u8::try_from(index).expect("fixture index fits a byte") + 1;
+    fixture_kem_secret(byte)
+}
+
+/// The layer of `position` in a loop of `hops` positions under fixture `seed`.
 fn fixture_layer(seed: u64, position: usize, hops: usize) -> OnionLayer {
     let offset = u64::try_from(position).expect("fixture position fits u64");
     let mut rng = fixture_rng(seed.wrapping_mul(1 << 16).wrapping_add(offset));
@@ -142,12 +143,12 @@ fn fixture_layer(seed: u64, position: usize, hops: usize) -> OnionLayer {
 }
 
 /// The route of a loop of `hops` positions whose hop at each position holds `keys[position]`.
-fn fixture_route(seed: u64, keys: &[DelegateeKey]) -> OnionHeaderRoute {
+fn fixture_route(seed: u64, keys: &[Secp256k1MlKem768SecretKey]) -> OnionHeaderRoute {
     OnionHeaderRoute::new(
         keys.iter()
             .enumerate()
             .map(|(position, key)| OnionHeaderHop {
-                public_key: key.delegatee_public_key(),
+                public_key: key.public_key_ref().clone(),
                 layer: fixture_layer(seed, position, keys.len()),
             })
             .collect(),
@@ -155,7 +156,7 @@ fn fixture_route(seed: u64, keys: &[DelegateeKey]) -> OnionHeaderRoute {
     .expect("fixture loop length")
 }
 
-/// The keys of a loop of `hops` distinct hops.
-fn fixture_keys(hops: usize) -> Vec<DelegateeKey> {
+/// The hybrid KEM keys of a loop of `hops` distinct hops.
+fn fixture_keys(hops: usize) -> Vec<Secp256k1MlKem768SecretKey> {
     (0..hops).map(hop_key).collect()
 }

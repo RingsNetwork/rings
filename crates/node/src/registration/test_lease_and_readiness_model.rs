@@ -749,6 +749,7 @@ fn test_signed_mail_and_dns_descriptors_refine_lease_freshness_predicates() {
             MailDescriptorBody {
                 did,
                 public_key: pubkey.clone(),
+                kem_public_key: signer.kem_public_key().expect("signer kem pubkey"),
                 network_id: NET_ID,
                 fresh_for_ms,
                 expires_at_ms: expires_u64,

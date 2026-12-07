@@ -54,10 +54,10 @@ fn test_parsing() {
     // Unsupported `stuns:` scheme is rejected rather than silently downgraded to plaintext UDP.
     assert!(IceServer::from_str("stuns://stun.l.google.com:5349").is_err());
 
-    // Case-insensitive `?TRANSPORT=UDP` / `?TRANSPORT=TCP` and residual `?pubkey=...` metadata
+    // Case-insensitive `?TRANSPORT=UDP` / `?TRANSPORT=TCP` and residual `?kem=...` metadata
     // are normalized for downstream `webrtc-ice` compatibility.
     let upper_udp = IceServer::from_str(
-        "turn://user:pass@turn.example.com:3478?TRANSPORT=UDP&pubkey=222222222222",
+        "turn://user:pass@turn.example.com:3478?TRANSPORT=UDP&kem=222222222222",
     )
     .unwrap();
     assert_eq!(

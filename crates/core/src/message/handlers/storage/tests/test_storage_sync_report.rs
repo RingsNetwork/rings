@@ -404,16 +404,13 @@ fn physical_owner_next_hop(node: &Node, destination: Did) -> Result<Option<Did>>
 /// local 0x10 → fae3 ; peers 0x11 → 252d, 0x12 → 7919, 0x13 → 4bd1, 0x14 → 811d, 0x15 → 157b
 /// successors(local) = [157b, 252d, 4bd1]            \* clockwise from fae3, capacity 3
 /// virtual registry    = positions of local and successors(local) only
-///                       \* 7919 and 811d are not successors, so their positions
-///                       \* (3d3f, 3fd8, 58fe; 5899, 8cac) are absent
-/// virtual positions around the diverging key:  … 4428 (252d), 457d (local), 568e (4bd1) …
-/// virtual positions around the coinciding key: … 568e (4bd1), a888 (157b) …
+///                       \* 7919 and 811d are not successors, so their positions are absent
 ///
 /// destination 4bd1 (0x13): physical = find_successor(4bd1) from fae3 lies past the head
 ///                          157b, so the next hop is 157b;
-///                          storage  = owner of the first position ≥ 4bd1, 568e, is 4bd1.
+///                          storage  = owner of the first virtual position ≥ 4bd1 is 252d (0x11).
 ///                          physical ≠ storage: the diverging witness.
-/// destination 7919 (0x12): physical = 157b; storage = owner of a888, 157b: they coincide.
+/// destination vnode(157b, 0): physical = 157b; storage = 157b: they coincide by construction.
 /// ```
 ///
 /// Both premises are asserted, so a change to key derivation or virtual placement fails here
@@ -423,12 +420,13 @@ async fn test_sync_entries_physical_destination_routes_by_physical_did_not_stora
 ) -> Result<()> {
     let (node, peers) = physical_destination_fixture()?;
     let dht = node.dht();
-    let [_, coinciding, diverging, _, head] = peers;
+    let [storage_owner, _, diverging, _, head] = peers;
+    let coinciding = crate::dht::VirtualNode::derive(dht.network_id(), head, 0).vnode_did;
 
     assert_eq!(physical_sync_route_next_hop(&dht, diverging)?, Some(head));
     assert_eq!(
         storage_sync_route_next_hop(&dht, diverging)?,
-        Some(diverging)
+        Some(storage_owner)
     );
     assert_eq!(physical_owner_next_hop(&node, diverging)?, Some(head));
 

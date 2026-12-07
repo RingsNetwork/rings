@@ -86,6 +86,21 @@ pub fn format_answer_offer_output(reply: String) -> Output<String> {
     ClientOutput::ok_with_stderr(reply.clone(), reply, notice)
 }
 
+/// Build the `ClientOutput` for an `acceptAnswer` response (`None` when complete, `Some(next_offer)`
+/// when a multi-step SDP exchange emits a continuation offer).
+pub fn format_accept_answer_output(next_offer: Option<String>) -> Output<Option<String>> {
+    match next_offer {
+        Some(offer) => ClientOutput::ok_with_stderr(
+            offer.clone(),
+            Some(offer),
+            "Accepted handshake step (continuation offer); pass this payload to the peer for \
+             `rings connect answer`, then return its reply to `rings connect accept`."
+                .to_owned(),
+        ),
+        None => ClientOutput::ok("Done.".into(), None),
+    }
+}
+
 /// Reject an encoded initiator `Message::Connect` counter-offer passed to `connect accept` with a
 /// clear operator message pointing to `rings connect answer`.
 pub fn ensure_accept_answer_is_not_counter_offer(answer: &str) -> anyhow::Result<()> {
@@ -213,21 +228,23 @@ impl Client {
         format_answer_offer_output(answer)
     }
 
-    /// Accepts a peer's answer, completing the manual handshake initiated by
-    /// [`create_offer`](Self::create_offer).
+    /// Accepts a peer's answer step, either completing the manual handshake initiated by
+    /// [`create_offer`](Self::create_offer) or returning the next continuation offer when a
+    /// chunked SDP exchange continues.
     ///
     /// Refuses an initiator counter-offer before sending the RPC request, pointing the operator to
     /// `rings connect answer` instead.
-    pub async fn accept_answer(&mut self, answer: &str) -> Output<()> {
+    pub async fn accept_answer(&mut self, answer: &str) -> Output<Option<String>> {
         ensure_accept_answer_is_not_counter_offer(answer)?;
-        self.client
+        let resp = self
+            .client
             .accept_answer(&AcceptAnswerRequest {
                 answer: answer.to_string(),
             })
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))?;
 
-        ClientOutput::ok("Done.".into(), ())
+        format_accept_answer_output(resp.next_offer)
     }
 
     /// Lists all connected peers and their status.
@@ -535,6 +552,7 @@ mod credential_transport_tests {
     use rings_core::message::MessageSigner;
 
     use super::ensure_accept_answer_is_not_counter_offer;
+    use super::format_accept_answer_output;
     use super::format_answer_offer_output;
     use super::Client;
     use super::OfferReplyKind;
@@ -557,18 +575,35 @@ mod credential_transport_tests {
     }
 
     fn encoded_answer_fixture() -> String {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x1402);
+        let pk = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random_with_rng(&mut rng)
+            .expect("test KEM sk")
+            .public_key()
+            .expect("test KEM pk");
+        let (ct, _) = pk
+            .encapsulate_with_rng(b"cli-test", &mut rng)
+            .expect("test KEM ct");
         encoded_handshake_payload(Message::Connect(ConnectNode::final_answer(
             bytes::Bytes::from_static(b"{\"type\":\"answer\"}"),
             DhtProtocolMode::new(1, 1, 1),
             RelayCustody::Holds,
+            ct,
         )))
     }
 
     fn encoded_counter_offer_fixture() -> String {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x1402);
+        let pk = rings_core::ecc::kem::Secp256k1MlKem768SecretKey::random_with_rng(&mut rng)
+            .expect("test KEM sk")
+            .public_key()
+            .expect("test KEM pk");
         encoded_handshake_payload(Message::Connect(ConnectNode::initial_offer(
             bytes::Bytes::from_static(b"{\"type\":\"offer\"}"),
             DhtProtocolMode::new(1, 1, 1),
             RelayCustody::Holds,
+            pk,
         )))
     }
 
@@ -674,5 +709,23 @@ mod credential_transport_tests {
             msg.contains("rings connect accept"),
             "unexpected error: {msg}"
         );
+    }
+
+    /// `accept_answer` output prints `"Done."` on final completion and prints the raw continuation
+    /// offer on stdout (with stderr operator instructions) when `next_offer` is present.
+    #[test]
+    fn accept_answer_formats_final_and_continuation_outputs() {
+        let done = format_accept_answer_output(None).expect("final output");
+        assert_eq!(done.result, None);
+        assert_eq!(done.display_text(), "Done.");
+        assert!(done.stderr_notice().is_none());
+
+        let cont = format_accept_answer_output(Some("next-step-offer".to_owned()))
+            .expect("continuation output");
+        assert_eq!(cont.result.as_deref(), Some("next-step-offer"));
+        assert_eq!(cont.display_text(), "next-step-offer");
+        let notice = cont.stderr_notice().expect("continuation stderr notice");
+        assert!(notice.contains("rings connect answer"));
+        assert!(notice.contains("rings connect accept"));
     }
 }

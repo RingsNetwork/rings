@@ -68,8 +68,10 @@ pub struct OnionInvokeDescriptorBody {
     pub did: Did,
     /// Account public key corresponding to `did`.
     pub public_key: VerificationPublicKey,
-    /// Delegation public key: the Sphinx key `pk_i` a loop's header blinds the hop's layer to.
+    /// Delegation public key signing this node's session descriptors.
     pub delegatee_public_key: PublicKey<33>,
+    /// Ephemeral post-quantum hybrid KEM public key (`1,217` bytes) for KEM-Sphinx routing (#1404).
+    pub kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
     /// Process epoch `e_n` of the registering process, equal to its `relay` registration's.
     pub process_epoch: OnionProcessEpoch,
     /// Runtime family of this node.
@@ -99,6 +101,7 @@ impl OnionInvokeDescriptorBody {
             did: self.did,
             public_key: &self.public_key,
             delegatee_public_key: &self.delegatee_public_key,
+            kem_public_key: &self.kem_public_key,
             process_epoch: self.process_epoch,
             node_type: &self.node_type,
             network_id: self.network_id,
@@ -144,6 +147,7 @@ impl SignedDescriptorBody for OnionInvokeDescriptorBody {
             did: self.did,
             public_key: self.public_key,
             delegatee_public_key: self.delegatee_public_key,
+            kem_public_key: self.kem_public_key,
             process_epoch: self.process_epoch,
             node_type: self.node_type,
             network_id: self.network_id,
@@ -167,8 +171,10 @@ struct OnionInvokeDescriptorBodyRef<'a> {
     did: Did,
     /// Account public key corresponding to `did`.
     public_key: &'a VerificationPublicKey,
-    /// Delegation public key used for Sphinx layer blinding.
+    /// Delegation public key signing this node's session descriptors.
     delegatee_public_key: &'a PublicKey<33>,
+    /// Ephemeral post-quantum hybrid KEM public key for KEM-Sphinx routing (#1404).
+    kem_public_key: &'a rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
     /// Process epoch `e_n` of the registering process.
     process_epoch: OnionProcessEpoch,
     /// Runtime family of this node.
@@ -205,8 +211,10 @@ pub struct OnionInvokeDescriptor {
     pub did: Did,
     /// Account public key corresponding to `did`.
     pub public_key: VerificationPublicKey,
-    /// Delegation public key: the Sphinx key `pk_i` a loop's header blinds the hop's layer to.
+    /// Delegation public key signing this node's session descriptors.
     pub delegatee_public_key: PublicKey<33>,
+    /// Ephemeral post-quantum hybrid KEM public key (`1,217` bytes) for KEM-Sphinx routing (#1404).
+    pub kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
     /// Process epoch `e_n` of the registering process, equal to its `relay` registration's.
     pub process_epoch: OnionProcessEpoch,
     /// Runtime family of this node.
@@ -253,6 +261,7 @@ impl OnionInvokeDescriptor {
             did: self.did,
             public_key: &self.public_key,
             delegatee_public_key: &self.delegatee_public_key,
+            kem_public_key: &self.kem_public_key,
             process_epoch: self.process_epoch,
             node_type: &self.node_type,
             network_id: self.network_id,
@@ -426,6 +435,7 @@ impl OnionInvokeRegistration {
                         did: context.did(),
                         public_key: context.delegator_verification_pubkey()?,
                         delegatee_public_key: context.delegatee_key().delegatee_public_key(),
+                        kem_public_key: context.onion_kem_public_key(),
                         process_epoch: self.process_epoch.get(),
                         node_type: self.node_type.clone(),
                         network_id: context.network_id(),

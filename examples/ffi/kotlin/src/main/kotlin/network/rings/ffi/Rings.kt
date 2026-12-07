@@ -220,9 +220,21 @@ class RingsProvider internal constructor(
     ) {
         val initiatorDid = nodeDid()
         val responderDid = responder.nodeDid()
-        val offer = createOffer(responderDid)
-        val answer = responder.answerOffer(offer)
-        acceptAnswer(answer)
+        var offer = createOffer(responderDid)
+        var completed = false
+        for (round in 0 until 5) {
+            val answer = responder.answerOffer(offer)
+            val accepted = acceptAnswer(answer).jsonObject
+            val nextOffer = accepted.stringOrNull("next_offer")
+            if (nextOffer.isNullOrEmpty()) {
+                completed = true
+                break
+            }
+            offer = nextOffer
+        }
+        if (!completed) {
+            throw RingsFfiException("manual handshake exceeded 5 offer/answer round-trips")
+        }
         waitForConnectedPeer(responderDid, timeoutMillis, pollMillis)
         responder.waitForConnectedPeer(initiatorDid, timeoutMillis, pollMillis)
     }

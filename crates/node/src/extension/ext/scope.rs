@@ -97,6 +97,24 @@ impl Scope {
         self.core.decryption_keys_at(now_ms)
     }
 
+    /// This node's active onion hybrid KEM decapsulation key followed by any retained unexpired
+    /// previous KEM keys at `now_ms` (#1404).
+    pub(crate) fn onion_kem_keys_at(
+        &self,
+        now_ms: u128,
+    ) -> Vec<std::sync::Arc<rings_core::ecc::kem::Secp256k1MlKem768SecretKey>> {
+        self.core.onion_kem_keys_at(now_ms)
+    }
+
+    /// Refresh an active [`crate::onion::OnionRoute`]'s hop KEM and signing keys from live DHT
+    /// descriptors (#1404, #1410).
+    pub(crate) async fn refresh_onion_route(
+        &self,
+        route: &crate::onion::OnionRoute,
+    ) -> Option<crate::onion::OnionRoute> {
+        self.core.refresh_onion_route(route).await
+    }
+
     /// This node's active session delegatee key.
     pub(crate) fn active_delegatee_key(&self) -> Result<rings_core::delegation::DelegateeKey> {
         self.core.active_delegatee_key()
