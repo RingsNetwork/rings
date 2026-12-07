@@ -9,7 +9,7 @@ Rings Core
 
 [![rings-node](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml/badge.svg)](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml)
 [![cargo](https://img.shields.io/crates/v/rings-core.svg)](https://crates.io/crates/rings-core)
-[![docs](https://docs.rs/rings-core/badge.svg?version=1.0.0-pre.15)](https://docs.rs/rings-core/1.0.0-pre.15/rings_core/)
+[![docs](https://docs.rs/rings-core/badge.svg?version=1.0.0-pre.16)](https://docs.rs/rings-core/1.0.0-pre.16/rings_core/)
 
 
 # Architecture
@@ -41,7 +41,7 @@ The network layer implements a range-proved Chord DHT over 160-bit DIDs:
 
 #### Protocol Layer
 
-Nodes address one another by 160-bit Decentralized Identifiers (DIDs) placed around the modular ring `Z / 2^160 Z` — a finite commutative ring and cyclic additive group of order `2^160` (not a field, since `2^160` is composite), whose modular subtraction `(b - a) mod 2^160` defines clockwise Chord distance and whose power-of-two offsets `(n + 2^k) mod 2^160` define finger-table slots.
+Nodes address one another by 160-bit Decentralized Identifiers (DIDs) placed around the modular ring `Z / 2^160 Z`, a finite commutative ring and cyclic additive group of order `2^160` (implementing `rings_algebra::AbelianGroup`; not a field, since `2^160` is composite), whose modular subtraction `(b - a) mod 2^160` defines clockwise Chord distance and whose power-of-two offsets `(n + 2^k) mod 2^160` define finger-table slots. All pure cryptographic primitives live in [`rings-crypto`](../crypto/README.md) over [`rings-algebra`](../algebra/README.md), and `rings-core` wraps cryptographic failures in `Error::Crypto(CryptoError)`.
 
 Delegated Session Keys (`DelegateeKey`, `DelegationBuilder`, `Delegation`) bind post-quantum hybrid session signing (`Secp256k1MlDsa44`) and encapsulation (`Secp256k1MlKem768`) keys to an account DID across eight supported root verification schemes: `ECDSA-secp256k1`, `EIP-191`, `BIP-137`, `ECDSA-secp256r1`, `EdDSA-ed25519`, `BLS12-381`, `ML-DSA-44`, and `SLH-DSA-SHA2-128s`; see the [deployment models](../../SECURITY.md#deployment-models) in the security architecture.
 

@@ -1,10 +1,11 @@
 # Rings Network Papers
 
-This directory contains the two authoritative specifications for the Rings Network architecture, published online with full-text mathematical web typography and downloadable PDFs at **[https://rings.rs/papers/](https://rings.rs/papers/)**: the unified **Rings 1.0 Whitepaper** ([read online](https://rings.rs/papers/rings/) · [`rings.pdf`](./rings.pdf)) and the companion **DRanking 2.0 Protocol Specification** ([read online](https://rings.rs/papers/dranking/) · [`dranking.pdf`](./dranking.pdf)).
+This directory contains the authoritative specifications for the Rings Network architecture, published online with full-text mathematical web typography and downloadable PDFs at **[https://rings.rs/papers/](https://rings.rs/papers/)**: the unified **Rings 1.0 Whitepaper** ([read online](https://rings.rs/papers/rings/) · [`rings.pdf`](./rings.pdf)), the **Post-Quantum Rings** companion specification ([`post-quant-rings.pdf`](./post-quant-rings.pdf)), and the **DRanking 2.0 Protocol Specification** ([read online](https://rings.rs/papers/dranking/) · [`dranking.pdf`](./dranking.pdf)).
 
 | Paper | Web Reader | Source | BibTeX | PDF | Scope |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Rings: An Algebraic Structured Peer-to-Peer Network** | [rings.rs/papers/rings/](https://rings.rs/papers/rings/) | [`rings.tex`](./rings.tex) | [`cites.bib`](./cites.bib) | [`rings.pdf`](./rings.pdf) | Unified Rings 1.0 Whitepaper: circular identifier algebra, WebRTC/Wasm runtime confinement, range-proved & non-transitive Chord overlay, CRDT removal stability & provenance, durable local stores & replicated custody, fair slot accounting & load bounds, Sphinx onion Kleisli pipelines, and Stateright formal verification. |
+| **Post-Quantum Rings** | [rings.rs/papers/](https://rings.rs/papers/) | [`post-quant-rings.tex`](./post-quant-rings.tex) | [`post-quant-rings.bib`](./post-quant-rings.bib) | [`post-quant-rings.pdf`](./post-quant-rings.pdf) | Companion specification for Rings 1.0 (`WIRE_VERSION = 8`): `rings-algebra` trait basis, acyclic `rings-crypto` DAG, NIST FIPS 203/204/205 (`ML-KEM-768`, `ML-DSA-44`, `SLH-DSA-SHA2-128s`), hybrid sessions and 1-RTT confirmed link KEM, `18,580 B` hybrid KEM-Sphinx (`168` invoke shapes, `2,760 B` compressed-tail SURBs), and stateless hybrid KEM TURN (`StatelessTurnTicket`). |
 | **DRanking: Decentralized Trust, Ranking, and Admission for Peer-to-Peer Networks** | [rings.rs/papers/dranking/](https://rings.rs/papers/dranking/) | [`dranking.tex`](./dranking.tex) | [`dranking.bib`](./dranking.bib) | [`dranking.pdf`](./dranking.pdf) | Rings 2.0 Decentralized Trust, Sybil-Resistant Ranking, and Verifiable Admission Layer built atop the Rings 1.0 identity, delegation (`rings-delegation-v1`), and counterparty-signed service receipt (`rings-service-receipt-v1`) wire primitives. |
 
 ---
@@ -39,7 +40,17 @@ This directory contains the two authoritative specifications for the Rings Netwo
 
 ---
 
-## 2. DRanking 2.0 Specification (`dranking.pdf`)
+## 2. Post-Quantum Rings (`post-quant-rings.pdf`)
+
+[**`post-quant-rings.pdf`**](./post-quant-rings.pdf) ([`post-quant-rings.tex`](./post-quant-rings.tex), [`post-quant-rings.bib`](./post-quant-rings.bib)) is the companion specification for the post-quantum cryptographic migration, security hardening, and algebraic crate modularization shipped in Rings 1.0 (`WIRE_VERSION = 8`):
+
+- **Algebraic Basis & Acyclic Crypto DAG**: defines the `rings-algebra` trait basis (`Semigroup`, `Monoid`, `AbelianGroup`, `CommutativeRing`, `Field`, `Module`, `PartialJoinSemilattice`, `Category`, `NormedRing`, `CyclotomicRing`, `FreeModule`, `NttDomain`) and the strictly acyclic `rings-crypto` crate (`ecc`, `lattice` with `MlKemNtt`/`MlDsaNtt`, `slh_dsa`, `hybrid`).
+- **Hybrid Sessions & Confirmed 1-RTT Link KEM**: specifies eight root verification schemes (`+ ml-dsa-44`, `slh-dsa-sha2-128s`), composite-bound hedged `Secp256k1MlDsa44` + `Secp256k1MlKem768` delegatee keys, 1-RTT `ConnectLinkKem` with 32-byte HKDF `LinkKemAnswer` confirmation, fail-closed link AEAD + hop-MAC, and hybrid E2E streams.
+- **Hybrid KEM-Sphinx & Stateless PQ TURN**: specifies `18,580 B` hybrid KEM-Sphinx headers (`1,326 B` per-hop layer), `2,760 B` compressed-tail SURBs (`5` per `KiB32` credit frame), `168` `invoke<In, Out, L>` shapes, and `?kem=` `Secp256k1MlKem768` + `StatelessTurnTicket` TURN (`turn.ticket` at `invoke<4096,1024,500ms>`).
+
+---
+
+## 3. DRanking 2.0 Specification (`dranking.pdf`)
 
 [**`dranking.pdf`**](./dranking.pdf) ([`dranking.tex`](./dranking.tex), [`dranking.bib`](./dranking.bib)) specifies the Rings 2.0 decentralized trust, ranking, and admission layer built directly atop the Rings 1.0 cryptographic identity, delegation (`rings-delegation-v1`), and counterparty-signed service receipt (`rings-service-receipt-v1`) primitives:
 
@@ -79,14 +90,19 @@ RINGS_GATEWAY_BENCH_FLOWS=1024 cargo run --release -p rings-gateway --features t
 `rings.tex` compiles cleanly under both **standard `pdflatex + bibtex`** (the arXiv submission engine) and `xelatex`:
 
 ```bash
-# arXiv-native pdflatex + bibtex build for rings.tex
+# arXiv-native pdflatex + bibtex build for rings.tex and post-quant-rings.tex
 pdflatex -interaction=nonstopmode -halt-on-error rings.tex
 bibtex rings
 pdflatex -interaction=nonstopmode -halt-on-error rings.tex
 pdflatex -interaction=nonstopmode -halt-on-error rings.tex
 
-# Alternative xelatex build for both papers
-latexmk -xelatex -interaction=nonstopmode -halt-on-error rings.tex dranking.tex
+pdflatex -interaction=nonstopmode -halt-on-error post-quant-rings.tex
+bibtex post-quant-rings
+pdflatex -interaction=nonstopmode -halt-on-error post-quant-rings.tex
+pdflatex -interaction=nonstopmode -halt-on-error post-quant-rings.tex
+
+# Alternative xelatex build for all papers
+latexmk -xelatex -interaction=nonstopmode -halt-on-error rings.tex post-quant-rings.tex dranking.tex
 
 # Clean intermediate build artifacts while keeping rings.pdf and dranking.pdf
 rm -f *.aux *.bbl *.blg *.fls *.fdb_latexmk *.log *.out *.run.xml *.synctex.gz *.xdv

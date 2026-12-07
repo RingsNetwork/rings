@@ -11,6 +11,19 @@ Description Protocol (SDP) offer/answer exchange. Every handshake payload is fra
 active wire header (`"RINGS\0" ‖ WIRE_VERSION (8)`) and mismatched versions fail fast with error
 `210` before decoding.
 
+## Post-quantum link key confirmation
+
+After transport ICE negotiation, every production link performs a 1-RTT `Secp256k1MlKem768` link
+key exchange (`ConnectLinkKem::Offer` and `LinkKemAnswer`) before transmitting overlay frames:
+
+- The initiator encapsulates a fresh hybrid shared secret to the responder's ephemeral link KEM
+  public key and binds the handshake transcript.
+- The responder decapsulates and replies with `LinkKemAnswer`, carrying a 32-byte HKDF
+  `confirm_tag` proving possession of the derived link session keys.
+- Production links fail closed if link keys are absent or unconfirmed (the unconfirmed
+  `OneStepOffer` shortcut is disabled in production builds), and subsequent fragments carry
+  link-layer AEAD encryption and hop-MAC authentication.
+
 ## Three connection paths
 
 - **HTTP Seed Endpoint:** A joining node dials a Native node's public external JSON-RPC listener

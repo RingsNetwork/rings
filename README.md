@@ -7,7 +7,7 @@
 
 [![rings-node](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml/badge.svg)](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml)
 [![cargo](https://img.shields.io/crates/v/rings-node.svg)](https://crates.io/crates/rings-node)
-[![docs](https://docs.rs/rings-node/badge.svg?version=1.0.0-pre.15)](https://docs.rs/rings-node/1.0.0-pre.15/rings_node/)
+[![docs](https://docs.rs/rings-node/badge.svg?version=1.0.0-pre.16)](https://docs.rs/rings-node/1.0.0-pre.16/rings_node/)
 ![GitHub](https://img.shields.io/github/license/RingsNetwork/rings)
 [![Sponsor](https://img.shields.io/badge/Sponsor-RingsNetwork-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/RingsNetwork)
 
@@ -25,7 +25,7 @@ communicate over direct WebRTC datachannels with no application server in the da
   guards run natively and in the browser; the [hosted console](https://rings.rs/#node) browses
   the web through them from a tab.
 - **Wallet keys are identities.** secp256k1 (MetaMask), ed25519 (Phantom), WebCrypto P-256,
-  and bip137 keys share one overlay.
+  bip137, BLS12-381, ML-DSA-44, and SLH-DSA-SHA2-128s keys share one overlay.
 - **Protocols are pure state machines.** A protocol owns a namespace; its IO runs in a shell
   that stays isolated within that namespace.
 - **Hardened by design.** Messages are signed, delivered at most once, and governed by
@@ -44,8 +44,8 @@ communicate over direct WebRTC datachannels with no application server in the da
 ## Status
 
 Active public overlay at the seed `node.rings.rs`, with deterministic wire-versioned framing
-(`"RINGS\0" ‖ wire_version`, `WIRE_VERSION = 7`) across every frame and handshake. 1.0 stabilizes
-`WIRE_VERSION = 7` and the public runtime contracts across `1.0.x`, while 2.0 extends the overlay
+(`"RINGS\0" ‖ wire_version`, `WIRE_VERSION = 8`) across every frame and handshake. 1.0 stabilizes
+`WIRE_VERSION = 8` and the public runtime contracts across `1.0.x`, while 2.0 extends the overlay
 with epoch-randomized ring placement ([#780](https://github.com/RingsNetwork/rings/issues/780)) and
 decentralized trust ranking (DRanking). See [UPGRADING.md](./UPGRADING.md),
 [ROADMAP.md](./ROADMAP.md), and [SECURITY.md](./SECURITY.md).
@@ -99,11 +99,12 @@ metadata protection, separate from payload encryption.
 │  (routing +     gap bridging, voluntary `Leave`, authenticated CRDTs,│
 │  encryption)    hybrid PQ E2E streams, group-committed replay windows│
 ├──────────────────────────────────────────────────────────────────────┤
-│  Transport      decoupled `TransportInterface`, 0–8 step handshakes, │  crates/transport
-│                 WebRTC (native/browser), UDP/TCP TURN, LZ4 wire v7   │  crates/codec
+│  Transport      decoupled `TransportInterface`, 0-8 step handshakes, │  crates/transport
+│                 WebRTC (native/browser), UDP/TCP TURN, LZ4 wire v8   │  crates/codec
 ├──────────────────────────────────────────────────────────────────────┤
-│  Identity       DID + secp256k1 / EIP-191 / BIP-137 / secp256r1 /    │  crates/core::ecc
-│                 Ed25519 / BLS12-381, delegated sessions, TURN auth   │
+│  Identity &     DID + secp256k1 / EIP-191 / BIP-137 / secp256r1 /    │  crates/crypto
+│  Algebra        Ed25519 / BLS12-381 / ML-DSA-44 / SLH-DSA-SHA2-128s, │  crates/algebra
+│                 hybrid PQ sessions, TURN auth, algebraic traits      │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -112,15 +113,17 @@ non-transitive multi-predecessor / gap-bridge routing, voluntary `Leave` handoff
 encryption, while the privacy layer provides guard-closed Sphinx/AEZ v5 onion circuits for
 `tcp`, `https`, and `udp` exits as well as composable Kleisli `invoke` pipelines
 ([layer contracts](./SECURITY.md#layer-contracts)). Connections run over a decoupled
-`TransportInterface` (`crates/transport`, default WebRTC with 0–8 step binary handshakes and LZ4
-wire compression at `WIRE_VERSION = 7`) with signature-authenticated TURN traversal over both UDP
-and TCP (`crates/turn` / `rings-turn`), plus DHT-discovered TURN service advertisements and
-multi-hop `onion::udp` TURN circuits (`crates/turn-service` / `rings-turn-service`). Supporting
-workspace crates: `tui` (interactive 6-tab terminal dashboard `rings-tui`), `rpc` (JSON-RPC 2.0),
-`measure` (local peer credit & probe receipts), `dns-relay` (`<did>.<zone>` DNS + IPv6 ingress),
-`gateway` (selective IPv4/TCP TUN over onion), `webview` (onion WebView primitives),
-`network-policy` (egress filtering), `runtime`, `codec`, `derive`, `aez`, `logo`, and
-`test-support`.
+`TransportInterface` (`crates/transport`, default WebRTC with 0-8 step binary handshakes,
+1-RTT `Secp256k1MlKem768` link key confirmation, and LZ4 wire compression at `WIRE_VERSION = 8`)
+with post-quantum hybrid KEM TURN traversal over both UDP and TCP (`crates/turn` / `rings-turn`),
+plus DHT-discovered TURN service advertisements and multi-hop `onion::udp` TURN circuits
+(`crates/turn-service` / `rings-turn-service`). Supporting workspace crates: `algebra`
+(algebraic structure traits and law witnesses), `crypto` (strictly layered classical, lattice,
+hash-based, and hybrid primitives), `tui` (interactive 6-tab terminal dashboard `rings-tui`),
+`rpc` (JSON-RPC 2.0), `measure` (local peer credit & probe receipts), `dns-relay`
+(`<did>.<zone>` DNS + IPv6 ingress), `gateway` (selective IPv4/TCP TUN over onion), `webview`
+(onion WebView primitives), `network-policy` (egress filtering), `runtime`, `codec`, `derive`,
+`aez`, `logo`, and `test-support`.
 
 ## Build on Rings
 
@@ -160,7 +163,7 @@ The installer detects macOS (`aarch64`, `x86_64`) or Linux (`x86_64` static musl
 gnu), downloads the matching [release](https://github.com/RingsNetwork/rings/releases)
 archive, verifies its SHA-256 checksum, and installs `rings` to `/usr/local/bin` (when
 writable) or `~/.local/bin`. Re-run the same command to upgrade in place, or pass
-`--version vX.Y.Z` (`curl -fsSL https://rings.rs/install.sh | sh -s -- --version v1.0.0-pre.15`)
+`--version vX.Y.Z` (`curl -fsSL https://rings.rs/install.sh | sh -s -- --version v1.0.0-pre.16`)
 to pin a release.
 
 - **Cargo:** build with the toolchain pinned in [`rust-toolchain.toml`](./rust-toolchain.toml):
@@ -198,6 +201,10 @@ live under [`contrib/`](./contrib/README.md).
   the unified protocol specification, integrating range-proved and non-transitive Chord
   stabilization, CRDT removal stability, durable local stores and chain-replicated relay custody,
   fair slot-isolated admission and load bounds, and Sphinx onion Kleisli pipelines.
+- [Post-Quantum Rings](./papers/post-quant-rings.pdf) ([LaTeX](./papers/post-quant-rings.tex)):
+  companion specification for `WIRE_VERSION = 8`, `rings-algebra`, `rings-crypto`, NIST FIPS 203/204/205
+  hybrid sessions and confirmed 1-RTT link KEM, hybrid KEM-Sphinx (`18,580 B` header, `168` invoke shapes),
+  and stateless hybrid KEM TURN.
 - [DRanking](https://rings.rs/papers/dranking/) ([PDF](https://rings.rs/papers/dranking.pdf), [LaTeX](./papers/dranking.tex)):
   decentralized trust and ranking protocol for Rings 2.0.
 

@@ -41,3 +41,8 @@ version = "2.5.9"
 [[allow.exact]]
 crate = "form_urlencoded"
 version = "1.2.3"
+
+# RUSTSEC-2026-0649 and -0650: RawValue validation and nesting-depth stack-overflow fixes.
+[[allow.exact]]
+crate = "serde_json"
+version = "1.0.157"
