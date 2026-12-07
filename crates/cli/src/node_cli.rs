@@ -63,6 +63,41 @@ pub(crate) fn payload_arg_or_stdin(value: &str) -> anyhow::Result<String> {
     Ok(buf.trim().to_string())
 }
 
+#[derive(Subcommand, Debug)]
+#[command(rename_all = "kebab-case")]
+pub(crate) enum NodeCommand {
+    #[command(about = "Initializes a node with the given configuration.")]
+    Init(InitCommand),
+    #[command(about = "Creates a new delegatee signing key.")]
+    NewDelegation(NewDelegationCommand),
+    #[command(about = "Runs a foreground, composable Rings node.")]
+    Run(Box<RunCommand>),
+    #[command(about = "Provides chat room-like functionality on the Rings Network.")]
+    Pubsub(PubsubCommand),
+    #[command(about = "Connects to a remote peer.", subcommand)]
+    Connect(ConnectCommand),
+    #[command(about = "Manages peers on the network.", subcommand)]
+    Peer(PeerCommand),
+    #[command(about = "Sends a message to another peer.", subcommand)]
+    Send(SendCommand),
+    #[command(about = "Registers or looks up a service on the network.", subcommand)]
+    Service(ServiceCommand),
+    #[command(
+        about = "Reads raw normalized elements of a DHT registry topic.",
+        subcommand
+    )]
+    Registry(RegistryCommand),
+    #[command(
+        about = "Inspects onion exit descriptors or invokes 1-stage Kleisli onion loops.",
+        subcommand
+    )]
+    Onion(OnionCommand),
+    #[command(
+        about = "Show information of swarm. Include transport table, successors, predecessor, and finger table."
+    )]
+    Inspect(InspectCommand),
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct ConfigArgs {
     #[arg(

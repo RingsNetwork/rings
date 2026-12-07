@@ -7,7 +7,7 @@ use clap::ValueEnum;
 use rings_node::logging::LogLevel;
 
 #[cfg(feature = "node")]
-pub(crate) use crate::node_cli::*;
+pub(crate) use crate::node_cli::NodeCommand;
 
 #[derive(Parser, Debug)]
 #[command(about, version, author)]
@@ -52,46 +52,8 @@ impl RuntimeFlavor {
 #[command(rename_all = "kebab-case")]
 pub(crate) enum Command {
     #[cfg(feature = "node")]
-    #[command(about = "Initializes a node with the given configuration.")]
-    Init(InitCommand),
-    #[cfg(feature = "node")]
-    #[command(about = "Creates a new delegatee signing key.")]
-    NewDelegation(NewDelegationCommand),
-    #[cfg(feature = "node")]
-    #[command(about = "Runs a foreground, composable Rings node.")]
-    Run(Box<RunCommand>),
-    #[cfg(feature = "node")]
-    #[command(about = "Provides chat room-like functionality on the Rings Network.")]
-    Pubsub(PubsubCommand),
-    #[cfg(feature = "node")]
-    #[command(about = "Connects to a remote peer.", subcommand)]
-    Connect(ConnectCommand),
-    #[cfg(feature = "node")]
-    #[command(about = "Manages peers on the network.", subcommand)]
-    Peer(PeerCommand),
-    #[cfg(feature = "node")]
-    #[command(about = "Sends a message to another peer.", subcommand)]
-    Send(SendCommand),
-    #[cfg(feature = "node")]
-    #[command(about = "Registers or looks up a service on the network.", subcommand)]
-    Service(ServiceCommand),
-    #[cfg(feature = "node")]
-    #[command(
-        about = "Reads raw normalized elements of a DHT registry topic.",
-        subcommand
-    )]
-    Registry(RegistryCommand),
-    #[cfg(feature = "node")]
-    #[command(
-        about = "Inspects onion exit descriptors or invokes 1-stage Kleisli onion loops.",
-        subcommand
-    )]
-    Onion(OnionCommand),
-    #[cfg(feature = "node")]
-    #[command(
-        about = "Show information of swarm. Include transport table, successors, predecessor, and finger table."
-    )]
-    Inspect(InspectCommand),
+    #[command(flatten)]
+    Node(NodeCommand),
     #[cfg(feature = "tui")]
     #[command(about = "Launches the interactive Rings Terminal User Interface (TUI).")]
     Tui(Box<rings_tui::config::TuiArgs>),
