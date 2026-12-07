@@ -19,8 +19,9 @@ Peer connectivity is decoupled from `rings-core` behind `TransportInterface`,
 on native, `RTCPeerConnection` in browsers) with STUN, UDP/TCP TURN (the built-in `turn_tcp` TURN-over-TCP/TLS bridge over TCP/TLS
 for UDP-blocked networks), and a generalized `0`–`8` step binary `HandshakeStep` exchange. Every
 link multiplexes three ordered, credit-flow-controlled lanes (`DhtControl`, `Storage`, `Application`), and wire frames use Postcard
-(`rings-codec`, `WIRE_VERSION = 7`) with bounded static-dictionary LZ4 compression for DHT control
-and storage payloads plus sub-signature link fragmentation. See [Transport Abstraction](transport.md) and
+(`rings-codec`, `WIRE_VERSION = 8`) with bounded static-dictionary LZ4 compression for DHT control
+and storage payloads, 1-RTT `Secp256k1MlKem768` link encryption with responder key confirmation,
+and sub-signature link fragmentation (`55 B` overhead). See [Transport Abstraction](transport.md) and
 [Wire Protocol & LZ4 Compression](wire-protocol.md).
 
 #### Network Layer
@@ -50,11 +51,13 @@ and the [Rings whitepaper](https://rings.rs/papers/rings/).
 #### Protocol and Identity Layer
 
 Nodes address one another by 160-bit Decentralized Identifiers (DIDs) placed around the modular
-ring `Z / 2^160 Z` (used for Chord clockwise distance `(b - a) mod 2^160` and power-of-two finger
-offsets `(n + 2^k) mod 2^160`). Account identities authorize short-lived secp256k1 delegatee
-session keys (`DelegateeKey`) through signed `Delegation` proofs over secp256k1, EIP-191, BIP-137,
-secp256r1, Ed25519, or BLS12-381 accounts without exposing the account's long-term private key to
-the node.
+ring `Z / 2^160 Z` (implementing `rings_algebra::AbelianGroup`, used for Chord clockwise distance
+`(b - a) mod 2^160` and power-of-two finger offsets `(n + 2^k) mod 2^160`). Account identities
+authorize short-lived post-quantum hybrid delegatee session keys (`DelegateeKey`, pairing
+`Secp256k1MlDsa44` signing and `Secp256k1MlKem768` encapsulation) through signed `Delegation`
+proofs over eight root schemes (`secp256k1`, `eip191`, `bip137`, `secp256r1`, `ed25519`,
+`bls12-381`, `ml-dsa-44`, or `slh-dsa-sha2-128s`) without exposing the account's long-term private
+key to the node. All pure cryptographic primitives live in `rings-crypto` over `rings-algebra`.
 
 #### Application Extension Layer
 
@@ -67,13 +70,15 @@ self-feedback) with no cross-namespace state access.
 
 ## Workspace Crate Map
 
-The repository workspace contains 18 crates (16 published to crates.io plus 2 internal crates):
+The repository workspace contains 20 crates (18 published to crates.io plus 2 internal crates):
 
 | Crate | Package | Role |
 |---|---|---|
 | `crates/aez` | `rings-aez` | AEZ v5 wide-block cipher for fixed-width onion cell layers |
+| `crates/algebra` | `rings-algebra` | Algebraic structure traits (`AbelianGroup`, `Field`, `PartialJoinSemilattice`, `Category`, `NttDomain`, etc.) and law witnesses |
 | `crates/codec` | `rings-codec` | Canonical Postcard wire codec with trailing-byte rejection |
-| `crates/core` | `rings-core` | Chord DHT, CRDT storage, delegation, replay/quotas, swarm |
+| `crates/core` | `rings-core` | Chord DHT, CRDT storage, delegation protocol, replay/quotas, swarm |
+| `crates/crypto` | `rings-crypto` | Pure classical (`ecc`), lattice (`ML-DSA-44`, NTT), hash-based (`SLH-DSA-SHA2-128s`), and hybrid (`Secp256k1MlKem768`, `Secp256k1MlDsa44`) crypto |
 | `crates/derive` | `rings-derive` | Procedural macros (`#[wasm_export]`, `wasm` feature) |
 | `crates/dns-relay` | `rings-dns-relay` | Authoritative `<did>.<zone>` DNS server + IPv6 TCP ingress relay |
 | `crates/gateway` | `rings-gateway` | Selective IPv4/TCP TUN gateway (`smoltcp`) + `gateway-config-unix` helper |
@@ -86,6 +91,6 @@ The repository workspace contains 18 crates (16 published to crates.io plus 2 in
 | `crates/test-support` | `rings-test-support` | Internal deterministic test utilities (`publish = false`) |
 | `crates/transport` | `rings-transport` | Decoupled transport traits, N-step handshake, WebRTC, TURN-over-TCP/TLS bridge |
 | `crates/tui` | `rings-tui` | Interactive 6-tab Ratatui terminal operator workbench (`rings-tui`) |
-| `crates/turn` | `rings-turn` | Signature- and ECDH-authenticated UDP/TCP RFC 5766 TURN server (`rings-turn`) |
+| `crates/turn` | `rings-turn` | Hybrid PQ KEM (`Secp256k1MlKem768`) and `StatelessTurnTicket` UDP/TCP RFC 5766 TURN server (`rings-turn`) |
 | `crates/turn-service` | `rings-turn-service` | TURN DHT discovery (`turn_services`), `turn.ticket` invoke, multi-hop `onion::udp` bridge |
 | `crates/webview` | `rings-webview` | Reusable Onion WebView gateway primitives & opaque-origin CSP sandbox policy |

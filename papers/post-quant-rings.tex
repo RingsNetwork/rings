@@ -1,0 +1,221 @@
+\pdfoutput=1
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=24mm]{geometry}
+\usepackage{cite}
+\usepackage{amsfonts}
+\usepackage{amssymb}
+\usepackage{amsmath}
+\usepackage{amsthm}
+\usepackage{url}
+\usepackage{enumitem}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage[hidelinks]{hyperref}
+\usepackage{bookmark}
+\hypersetup{
+  pdftitle={Post-Quantum Rings: Algebraic Carriers, Hybrid Cryptography, and Hardened Wire Protocol for Rings 1.0},
+  pdfauthor={Ryan J. Kung},
+  pdfsubject={Post-quantum structured peer-to-peer protocol and algebraic crate architecture}
+}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\setlength{\emergencystretch}{1em}
+\DeclareRobustCommand{\code}[1]{{\ttfamily\renewcommand{\_}{\textunderscore\allowbreak}#1}}
+
+\newtheorem{definition}{Definition}
+\newtheorem{constraint}{Constraint}
+\newtheorem{law}{Law}
+\newtheorem{invariant}{Invariant}
+\newtheorem{proposition}{Proposition}
+\newtheorem{theorem}{Theorem}
+
+\author{Ryan~J.~Kung%
+\thanks{Ryan J. Kung is with the Rings Network project (e-mail: ryankung@ieee.org; ORCID: \href{https://orcid.org/0009-0000-3026-1111}{0009-0000-3026-1111}). Manuscript created December 2026 as a companion specification to the Rings 1.0 Whitepaper. Source code: \url{https://github.com/RingsNetwork/rings}.}}
+\title{Post-Quantum Rings:\\[0.3em]
+\large Algebraic Carriers, Hybrid Cryptography, and Hardened Wire Protocol\\
+for Rings 1.0 (\code{WIRE\_VERSION = 8})}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The Rings 1.0 Whitepaper~\cite{RingsWhitepaper2026} establishes a structured peer-to-peer network over the 160-bit circular carrier $R=\mathbb{Z}/2^{160}\mathbb{Z}$, keeping cryptographic operations strictly off the routing ring.  This companion specification documents the post-quantum upgrade and algebraic crate separation shipped in Rings 1.0 (\code{WIRE\_VERSION = 8}).  First, we factor Rings' shared mathematical vocabulary into \code{rings-algebra} (providing \code{Semigroup}, \code{Monoid}, \code{AbelianGroup}, \code{CommutativeRing}, \code{Field}, \code{Module}, \code{PartialJoinSemilattice}, \code{Category}, and cyclotomic module-lattice / NTT traits with unconditional law witnesses) and isolate all cryptographic primitives inside a strictly acyclic \code{rings-crypto} crate spanning classical ECC, NIST FIPS~203 \code{ML-KEM-768}, NIST FIPS~204 \code{ML-DSA-44}, NIST FIPS~205 \code{SLH-DSA-SHA2-128s}, and hybrid combiners.  Second, we specify hybrid \code{Secp256k1MlDsa44} + \code{Secp256k1MlKem768} delegated sessions across eight root verification schemes, binding composite public-key digests and hedged ML-DSA-44 signing.  Third, we define the 1-RTT \code{Secp256k1MlKem768} link handshake with responder HKDF key confirmation (\code{LinkKemAnswer}), fail-closed link AEAD + hop-MAC framing, and hybrid post-quantum E2E streams.  Fourth, we specify the hybrid KEM-Sphinx onion layer ($18\,580\,\mathrm{B}$ header, $1\,326\,\mathrm{B}$ per-hop layer, $2\,760\,\mathrm{B}$ compressed-tail SURBs, $168$ \code{invoke} shapes, \code{KiB32}--\code{MiB12} cell classes) and stateless hybrid KEM TURN (\code{?kem=}, \code{StatelessTurnTicket}, and \code{turn.ticket} at $\mathsf{invoke}\langle 4096, 1024, 500\,\mathrm{ms}\rangle$).
+\end{abstract}
+
+\noindent\textbf{Keywords:} post-quantum cryptography; ML-KEM-768; ML-DSA-44; SLH-DSA; hybrid KEM-Sphinx; algebraic traits; structured peer-to-peer networks; TURN.
+
+\medskip
+\noindent\textbf{Relationship to Rings 1.0 Whitepaper.}  The baseline Rings 1.0 Whitepaper~\cite{RingsWhitepaper2026} specifies the Chord overlay, CRDT storage, crash durability, slot accounting, and classical secp256k1 Sphinx/TURN measurements from workspace baseline \code{1.0.0-pre.8}.  This companion paper specifies the post-quantum cryptographic migration, security hardening, and \code{rings-algebra} / \code{rings-crypto} modularization that supersede the classical carriers at \code{WIRE\_VERSION = 8} without altering the overlay, storage, durability, or admission laws.
+
+\section{Introduction}
+
+Peer-to-peer overlays face a concrete harvest-now-decrypt-later (HNDL) adversary: traffic recorded on public WebRTC links, TURN relays, or onion circuits today can be retroactively decrypted once a cryptographically relevant quantum computer breaks elliptic-curve discrete logarithms.  At the same time, migrating a multi-target Rust/WebAssembly network to post-quantum primitives must preserve three properties:
+\begin{enumerate}[leftmargin=*,noitemsep,topsep=0pt]
+\item \emph{Hybrid hedge:} confidentiality and authenticity must remain intact if \emph{either} classical elliptic-curve hardness or module-lattice hardness holds~\cite{Bindel2019};
+\item \emph{Wire and protocol fit:} kilobyte-scale capsules and signatures must respect WebRTC SCTP message bounds, fixed-width onion cell classes, and RFC~5389's $512\,\mathrm{B}$ STUN \code{USERNAME} limit~\cite{RFC5389};
+\item \emph{Algebraic clarity:} routing identifiers, CRDT merges, Kleisli pipelines, elliptic-curve groups, and cyclotomic polynomial rings must share explicit algebraic interfaces without leaking raw cryptographic dependencies into the DHT core.
+\end{enumerate}
+
+\section{Algebraic Basis and Acyclic Cryptographic Layering}
+
+\subsection{The \texorpdfstring{\code{rings-algebra}}{rings-algebra} Trait Basis}
+
+Rings~1.0 separates mathematical structure from runtime implementation in \code{crates/algebra} (\code{rings-algebra}).  Each trait names a carrier set, its operations, and the algebraic laws its implementation asserts; \code{rings\_algebra::laws} exports unconditional \code{assert\_*\_laws} witnesses for downstream test suites.
+
+\begin{definition}[Workspace Algebraic Basis]\label{def:algebra-basis}
+The trait basis of \code{rings-algebra} partitions Rings' carriers into five orthogonal families:
+\begin{itemize}[leftmargin=1.5em,noitemsep,topsep=2pt]
+\item \emph{Monoidal aggregation:} \code{Semigroup}, \code{Monoid}, and \code{CommutativeMonoid}.
+\item \emph{Additive and scalar structures:} \code{Zero}, \code{One}, \code{AbelianGroup} (realized by 160-bit Chord identifiers \code{Did} $\in \mathbb{Z}/2^{160}\mathbb{Z}$ and elliptic-curve point groups), \code{CommutativeRing}, \code{Field}, and right scalar \code{Module}.
+\item \emph{Order-theoretic CRDT merge:} \code{JoinSemilattice} and fibred \code{PartialJoinSemilattice} (realized by DHT \code{Entry} and \code{PlacedEntry} carriers, witnessing associativity, commutativity, idempotence, and strong eventual consistency).
+\item \emph{Typed composition:} \code{Category} (realized by \code{OnionPipelineTerm} in \code{rings-node::onion}, witnessing identity and associative Kleisli composition).
+\item \emph{Module-lattice carriers:} \code{NormedRing}, \code{CyclotomicRing}, \code{FreeModule}, and \code{NttDomain} over the negacyclic polynomial ring
+\[
+  R_q = \mathbb{Z}_q[X] / (X^{256} + 1),
+\]
+instantiated in \code{rings-crypto::lattice} as \code{MlKemNtt} ($q=3329$, FIPS~203~\cite{FIPS203}) and \code{MlDsaNtt} ($q=8380417$, FIPS~204~\cite{FIPS204}), witnessing the NTT ring isomorphism $\mathrm{NTT}(a \cdot b) = \mathrm{NTT}(a) \circ \mathrm{NTT}(b)$.
+\end{itemize}
+\end{definition}
+
+\subsection{Strict DAG Layering in \texorpdfstring{\code{rings-crypto}}{rings-crypto}}
+
+All pure cryptographic primitives are extracted from \code{rings-core} into \code{crates/crypto} (\code{rings-crypto}), removing 15 direct cryptographic crate dependencies from \code{rings-core} and unifying cryptographic failures behind \code{rings\_core::error::Error::Crypto(CryptoError)}.
+
+\begin{constraint}[Acyclic Cryptographic DAG]\label{con:crypto-dag}
+Internal module dependencies in \code{rings-crypto} form a strict DAG:
+\[
+  \{\mathtt{types},\,\mathtt{hash},\,\mathtt{entropy},\,\mathtt{error}\}
+  \;\longrightarrow\;
+  \{\mathtt{ecc},\,\mathtt{lattice},\,\mathtt{slh\_dsa}\}
+  \;\longrightarrow\;
+  \mathtt{hybrid}.
+\]
+Specifically, \code{lattice} (cyclotomic rings, NTT domains, and pure \code{ML-DSA-44}) has zero dependency on \code{ecc}, and \code{slh\_dsa} (\code{SLH-DSA-SHA2-128s}) has zero dependency on either \code{ecc} or \code{lattice}.  Only \code{hybrid} composes \code{ecc} and \code{lattice} into \code{Secp256k1MlKem768} and \code{Secp256k1MlDsa44}.
+\end{constraint}
+
+\section{Hybrid Identity and Delegated Sessions}
+
+\subsection{Eight Root Account Verification Schemes}
+
+Rings decouples long-term account identity (the \emph{delegator}) from short-lived node session keys (the \emph{delegatee}).  At \code{WIRE\_VERSION = 8}, \code{Delegation} supports eight root verification schemes across native, browser Wasm, and C FFI targets: six classical schemes (\code{secp256k1}, \code{eip191}, \code{bip137}, \code{secp256r1}, \code{ed25519}, \code{bls12-381}) plus two pure post-quantum schemes:
+\begin{itemize}[leftmargin=1.5em,noitemsep,topsep=2pt]
+\item \code{ml-dsa-44} (NIST FIPS~204~\cite{FIPS204}, $1\,312\,\mathrm{B}$ public key, $2\,420\,\mathrm{B}$ signature, hedged signing);
+\item \code{slh-dsa-sha2-128s} (NIST FIPS~205~\cite{FIPS205}, $32\,\mathrm{B}$ public key, $7\,856\,\mathrm{B}$ stateless hash-based signature).
+\end{itemize}
+
+\subsection{Composite-Bound Hybrid Delegatee Keys}
+
+Every node session generates a hybrid \code{DelegateeKey} pairing a \code{Secp256k1MlDsa44} signing keypair with a \code{Secp256k1MlKem768} encapsulation keypair.
+
+\begin{definition}[Composite Hybrid Signing and Key Binding]\label{def:hybrid-sig}
+Let $\mathrm{pk}_{\mathrm{hyb}} = (\mathrm{pk}_{\mathrm{ec}}, \mathrm{pk}_{\mathrm{ml}})$ denote a \code{Secp256k1MlDsa44} verification key and $h_{\mathrm{pk}} = H_{\mathrm{dom}}(\mathrm{pk}_{\mathrm{ec}} \Vert \mathrm{pk}_{\mathrm{ml}})$ its domain-separated composite public-key digest.  Signing message $m$ computes:
+\[
+  m' = H_{\mathrm{bind}}(h_{\mathrm{pk}} \Vert m), \qquad
+  \sigma_{\mathrm{hyb}} = \bigl(\mathrm{ECDSA.Sign}(\mathrm{sk}_{\mathrm{ec}}, m'),\; \mathrm{ML\text{-}DSA\text{-}44.Sign}_{\mathrm{hedged}}(\mathrm{sk}_{\mathrm{ml}}, m')\bigr).
+\]
+Verification requires both component signatures to verify over $m'$.  Binding $h_{\mathrm{pk}}$ prevents cross-key substitution attacks where an adversary swaps one component key of a hybrid pair, while hedged \code{ML-DSA-44} signing protects against fault and RNG-reuse attacks.
+\end{definition}
+
+Because hybrid signatures exceed classical $65\,\mathrm{B}$ ECDSA signatures, \code{WIRE\_VERSION = 8} pairs compact \code{WirePayload} framing with sub-signature link fragmentation ($55\,\mathrm{B}$ fragment envelope overhead) so large signed envelopes split cleanly across WebRTC SCTP message limits (\code{MIN\_MAX\_MESSAGE\_SIZE = 16346}).
+
+\section{1-RTT Link KEM, Key Confirmation, and E2E Streams}
+
+\subsection{Responder Key Confirmation and Fail-Closed Link AEAD}
+
+Classical WebRTC DTLS protects hop transport against passive classical eavesdroppers but does not resist HNDL quantum adversaries.  At \code{WIRE\_VERSION = 8}, every production peer link executes a 1-RTT \code{Secp256k1MlKem768} handshake immediately upon channel open:
+
+\begin{definition}[1-RTT Confirmed Link KEM (\code{ConnectLinkKem})]\label{def:link-kem}
+Let $(\mathrm{sk}_R, \mathrm{pk}_R)$ be the responder's ephemeral \code{Secp256k1MlKem768} link keypair.
+\begin{enumerate}[leftmargin=1.5em,noitemsep,topsep=2pt]
+\item \emph{Offer (\code{ConnectLinkKem::Offer}):} The initiator encapsulates $(c_{\mathrm{kem}}, \mathrm{ss}) \leftarrow \mathrm{Encaps}(\mathrm{pk}_R)$ and derives directional AEAD and hop-MAC keys $(k_{\mathrm{i}\to\mathrm{r}}, k_{\mathrm{r}\to\mathrm{i}}, k_{\mathrm{confirm}})$ via HKDF-SHA256 bound to the handshake transcript and composite public-key digest.
+\item \emph{Answer (\code{LinkKemAnswer}):} The responder decapsulates $\mathrm{ss} \leftarrow \mathrm{Decaps}(\mathrm{sk}_R, c_{\mathrm{kem}})$, derives the same key schedule, and returns a 32-byte HKDF confirmation tag:
+\[
+  \tau_{\mathrm{confirm}} = \mathrm{HKDF\text{-}Expand}(k_{\mathrm{confirm}}, \mathtt{link\mbox{-}confirm} \Vert \mathrm{transcript}).
+\]
+\item \emph{Fail-closed enforcement:} Production builds disable the unconfirmed \code{OneStepOffer} shortcut and reject any non-handshake overlay frame on a link whose directional AEAD + hop-MAC keys are absent or unconfirmed.
+\end{enumerate}
+\end{definition}
+
+\subsection{Post-Quantum E2E Application Streams}
+
+End-to-end application streams in the \code{"e2e"} extension replace classical ElGamal encapsulation with \code{Secp256k1MlKem768} per stream (encapsulating to the recipient's delegated hybrid KEM public key), deriving per-frame \code{ChaCha20-Poly1305} keys via HKDF-SHA256.  Classical ElGamal remains available in \code{rings-crypto::ecc::elgamal} for group-algebraic protocols.
+
+\section{Hybrid KEM-Sphinx Onion Kleisli Pipelines}
+
+The privacy layer (\code{crates/node/src/onion}) upgrades the classical secp256k1 Sphinx header~\cite{Danezis2009} to a fixed-width hybrid KEM-Sphinx construction while preserving the exact guard-closed loop topology ($H \le \hat{H} = 14$, $s_{\mathrm{seg}} = 2$), AEZ~v5 wide-block body carry~\cite{Hoang2015}, Hall-filter route sampling, and Kleisli category laws (\code{OnionPipelineTerm} implementing \code{rings\_algebra::Category}).
+
+\begin{definition}[18,580-Byte Hybrid KEM-Sphinx Header]\label{def:pq-sphinx}
+Every hop $i \in [1, H]$ across \code{HopRole::\{Transit, Terminal, GuardReturn\}} peels an identical $1\,326\,\mathrm{B}$ slot consisting of a $1\,121\,\mathrm{B}$ \code{Secp256k1MlKem768} ciphertext ($33\,\mathrm{B}$ SEC1 point $+$ $1\,088\,\mathrm{B}$ \code{ML-KEM-768} capsule) and a $205\,\mathrm{B}$ encrypted routing layer $\lambda_i$:
+\[
+\begin{aligned}
+  \ell &= 1\,121 + 205 = 1\,326\,\mathrm{B}, \\
+  |\beta| &= \hat{H}\ell = 14 \times 1\,326 = 18\,564\,\mathrm{B}, \qquad
+  |\chi| = |\beta| + |\gamma| = 18\,564 + 16 = 18\,580\,\mathrm{B}.
+\end{aligned}
+\]
+Cell sizes belong to six discrete buckets $b \in \{32\,\mathrm{KiB}, 64\,\mathrm{KiB}, 256\,\mathrm{KiB}, 1\,\mathrm{MiB}, 4\,\mathrm{MiB}, 12\,\mathrm{MiB}\}$ with uniform carry width $C_b = b - 18\,580\,\mathrm{B}$ ($C_{32\,\mathrm{KiB}} = 14\,188\,\mathrm{B}$).
+\end{definition}
+
+\begin{law}[Compressed-Tail SURBs, 168 Invoke Shapes, and Epoch Hardening]\label{law:pq-onion}
+\leavevmode
+\begin{enumerate}[leftmargin=1.5em,noitemsep,topsep=2pt]
+\item \emph{Compressed-tail SURBs:} Rather than embedding a full $18\,580\,\mathrm{B}$ header per reply block, each Single-Use Reply Block encodes a $2\,760\,\mathrm{B}$ compressed tail containing only the two return-hop hybrid slots ($2 \times 1\,326\,\mathrm{B}$ plus metadata); the exit expands the remaining $12$ slots with fresh random filler.  A $32\,\mathrm{KiB}$ credit cell batches $5$ SURBs plus its own suffix ($6$ reply credits per forward loop).
+\item \emph{Expanded invoke signature:} Adding the $4\,096\,\mathrm{B}$ width class expands $\mathcal{W} = \{32, 64, 256, 1024, 4096, 16384\}\,\mathrm{B}$, yielding $7 \times 6 \times 4 = 168$ typed $\mathsf{invoke}\langle\mathrm{In}, \mathrm{Out}, L\rangle$ shapes ($1 + 3 + 168 = 172$ total rows in $\Sigma$).
+\item \emph{Admission and replay hardening:} Relays charge \code{SlotRoster} admission units ($u(b) = b / 32\,\mathrm{KiB}$) \emph{before} hybrid KEM decapsulation, enforce strict \code{OnionProcessEpoch} validation, and commit tags $\nu_i$ to the sliced Bloom filter ($R_i[x]$, FP $\le 2^{-20}$) prior to AEZ~v5 body decipherment.
+\end{enumerate}
+\end{law}
+
+\begin{theorem}[Hybrid Onion Security]\label{theo:pq-onion-sec}
+Under the hybrid secp256k1 Gap-DDH and \code{ML-KEM-768} IND-CCA2~\cite{FIPS203} assumption in the Random Oracle Model, together with ChaCha20 PRG, HMAC-SHA256 EUF-CMA, and AEZ~v5 strong PRP / robust AEAD assumptions, every guard-closed loop satisfies Laws L5 (Noninterference), L6 (Client Path Authority), L8 (Byte Unlinkability and Tagging Resistance), and L5$'$ (Position Hiding) with distinguishing advantage bounded by
+\[
+  \mathrm{Adv}_i \;\le\; 2\hat{H}\bigl(\min(\epsilon_{\mathrm{Gap\text{-}DDH}}, \epsilon_{\mathrm{ML\text{-}KEM}}) + \epsilon_{\mathrm{PRG}} + \epsilon_{\mathrm{MAC}}\bigr)
+  + \min\bigl(1, |D_i - D'_{i'}|/Q\bigr).
+\]
+\end{theorem}
+
+\section{Post-Quantum Stateless TURN and \texorpdfstring{\code{turn.ticket}}{turn.ticket}}
+
+RFC~5389/5766 TURN~\cite{RFC5389,RFC5766} caps STUN \code{USERNAME} attributes at $512\,\mathrm{B}$, which cannot carry a raw $1\,121\,\mathrm{B}$ \code{Secp256k1MlKem768} ciphertext or a $2\,420\,\mathrm{B}$ \code{ML-DSA-44} signature inline.
+
+\begin{definition}[Hybrid KEM TURN and \code{StatelessTurnTicket}]\label{def:pq-turn}
+A TURN host advertises its static \code{Secp256k1MlKem768} public key via \code{turn://} or \code{turns://...?kem=}$\operatorname{b58}(\mathrm{pk}_S)$ in \code{TurnServiceDescriptor} leases.  To obtain credentials anonymously within the $512\,\mathrm{B}$ STUN limit:
+\begin{enumerate}[leftmargin=1.5em,noitemsep,topsep=2pt]
+\item The client encapsulates a fresh hybrid capsule $(c_{\mathrm{kem}}, \mathrm{ss})$ to $\mathrm{pk}_S$ and submits it over a 5-hop guard-closed \code{turn.ticket} onion loop at shape $\mathsf{invoke}\langle 4096, 1024, 500\,\mathrm{ms}\rangle$.
+\item The TURN host decapsulates $\mathrm{ss}$ and seals a compact \code{StatelessTurnTicket} using \code{ChaCha20-Poly1305} under its authority key, binding session ID $\mathrm{sid}_{16}$, derived credential material, and a bounded expiry $t_{\exp}$ capped at $\le 24\,\mathrm{h}$ (and bounded \code{AccountProof} lease TTLs for direct account-authenticated modes).
+\item On \code{Allocate}, the client presents the compact sealed ticket in \code{USERNAME} and derives the RFC~5389 credential from $\mathrm{ss}$, exposing zero DID, delegation, or raw post-quantum key bytes on the STUN wire.
+\end{enumerate}
+\end{definition}
+
+\section{Parameter Comparison: Baseline vs.\ Post-Quantum Rings}
+
+Table~\ref{tab:pq-comparison} summarizes the architectural and wire-parameter changes between the classical \code{1.0.0-pre.8} baseline~\cite{RingsWhitepaper2026} and the post-quantum \code{WIRE\_VERSION = 8} specification.
+
+\begin{table}[htbp]
+\centering
+\caption{Classical Rings 1.0 baseline (\code{rings.tex}) vs.\ Post-Quantum Rings (\code{WIRE\_VERSION = 8})}
+\label{tab:pq-comparison}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}lYY@{}}
+\toprule
+\textbf{Subsystem} & \textbf{Classical Baseline (\code{1.0.0-pre.8})} & \textbf{Post-Quantum Rings (\code{WIRE\_VERSION = 8})} \\
+\midrule
+Crate layering & Crypto embedded in \code{rings-core} & \code{rings-algebra} trait basis + acyclic \code{rings-crypto} DAG (\code{Error::Crypto}) \\
+Account root schemes & 6 classical (secp256k1, EIP-191, BIP-137, P-256, Ed25519, BLS12-381) & 8 schemes ($+$ \code{ml-dsa-44} FIPS~204, \code{slh-dsa-sha2-128s} FIPS~205) \\
+Delegatee session key & secp256k1 keypair & Hybrid \code{Secp256k1MlDsa44} (hedged, composite-bound) + \code{Secp256k1MlKem768} \\
+Link protection & WebRTC DTLS & DTLS $+$ 1-RTT \code{Secp256k1MlKem768} (\code{LinkKemAnswer} 32\,B HKDF confirm) $+$ fail-closed link AEAD + hop-MAC \\
+E2E streams & ElGamal + ChaCha20-Poly1305 & Hybrid \code{Secp256k1MlKem768} + HKDF-SHA256 + ChaCha20-Poly1305 \\
+Sphinx header / layer & $2\,919\,\mathrm{B}$ header ($\ell = 205\,\mathrm{B}$), $16\,\mathrm{KiB}$ base cell & $18\,580\,\mathrm{B}$ hybrid KEM-Sphinx ($\ell = 1\,326\,\mathrm{B}$), $32\,\mathrm{KiB}$ base cell \\
+SURB format & $2\,979\,\mathrm{B}$ full header ($4$ / $16\,\mathrm{KiB}$ cell) & $2\,760\,\mathrm{B}$ compressed tail ($5$ / $32\,\mathrm{KiB}$ cell) \\
+Kleisli \code{invoke} shapes & $120$ shapes ($\max\text{ width } 16\,\mathrm{KiB}$, no $4\,\mathrm{KiB}$) & $168$ shapes ($+$ $4\,096\,\mathrm{B}$ class; \code{Category} trait) \\
+Stateless TURN & \code{?pubkey=} secp256k1 ECDH; \code{invoke<64,1024,500ms>} & \code{?kem=} \code{Secp256k1MlKem768}; \code{StatelessTurnTicket}; \code{invoke<4096,1024,500ms>} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\bibliographystyle{IEEEtran}
+\bibliography{./post-quant-rings}
+\end{document}

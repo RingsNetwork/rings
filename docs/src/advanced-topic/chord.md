@@ -2,7 +2,7 @@
 
 The Rings Network leverages the Chord algorithm for its DHT implementation. The Chord algorithm is a protocol for lookup in a peer-to-peer distributed system that allows nodes in the network to find the location of data. It enables effective routing of messages and storage of key-value pairs in a peer-to-peer setting, guaranteeing high availability in the Rings Network.
 
-In the Rings Network, nodes sit on a 160-bit ring (`Z / 2^160 Z`), where each node maintains a successor list (`K = 4` by default), predecessors, and up to `160` finger-table slots (bounded at `330` admitted connection slots). This design maximizes the functionality of the Chord algorithm for quick and effective participant lookup and location.
+In the Rings Network, nodes sit on a 160-bit ring (`Z / 2^160 Z`, implementing `rings_algebra::AbelianGroup`), where each node maintains a successor list (`K = 4` by default), predecessors, and up to `160` finger-table slots (bounded at `330` admitted connection slots). This design maximizes the functionality of the Chord algorithm for quick and effective participant lookup and location.
 
 ## DHT
 
@@ -98,7 +98,7 @@ liveness timeout:
 
 ## Data-topic storage
 
-A data topic is a replicated set of elements (a state-based CRDT): each element carries the
+A data topic is a replicated set of elements (a state-based CRDT whose `Entry` and `PlacedEntry` carriers implement `rings_algebra::PartialJoinSemilattice`): each element carries the
 *dot* of the write that issued it, and replicas and hand-offs merge by join, so a replica's value
 does not depend on the order writes and hand-offs arrive in. A reader's fetch cache merges too:
 it joins every reply it receives, so a late reply from a stale replica cannot replace a

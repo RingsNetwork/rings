@@ -45,7 +45,7 @@ LoopOf(P):  cl → g → r_{0,2} → h_1 → r_{1,1} → r_{1,2} → ⋯ → h_n
   30-second dwell windows (with configurable `OnionIdleFloor` background cover for dedicated relays),
   bind ephemeral keys to a fresh process epoch (`OnionProcessEpoch`) aligned to 5-quantum validity
   windows, deduplicate Sphinx tags in a bounded Bloom filter (`ReplayStore`, false-positive rate
-  `≤ 2⁻²⁰`), and charge admission against `SlotRoster` per-connection budgets before performing ECDH work.
+  `≤ 2⁻²⁰`), and charge admission against `SlotRoster` per-connection budgets before performing hybrid KEM decapsulation.
 
 ## Operation alphabet (`Σ`) and node roles
 
@@ -56,7 +56,7 @@ Every hop in a loop executes an operation from the static byte-coded signature
 |---|---|---|---|
 | `{relay}` | Identity forwarding hop | `online_nodes` (`capabilities.onion_relay` = process epoch) | Base capability required for any exit or invoke role (`Reg_n ≠ ∅ ⇒ relay ∈ Reg_n`) |
 | `Σ_W` (world-facing sessions) | `tcp`, `https`, `udp` | `onion_exits` (`OnionExitDescriptor`) | `OnionRole::Exit` or `OnionRole::Both` |
-| `Σ_I` (one-shot invokes, 120 shapes) | `invoke<In, Out, L>` | `onion_invokes` (`OnionInvokeDescriptor`) | `OnionRole::Invoke` or `OnionRole::Both` |
+| `Σ_I` (one-shot invokes, 168 shapes) | `invoke<In, Out, L>` | `onion_invokes` (`OnionInvokeDescriptor`) | `OnionRole::Invoke` or `OnionRole::Both` |
 
 ## World-facing exits
 
@@ -90,7 +90,8 @@ fixed-width pure or service operations directly inside the loop:
   - Constant-time release delay `L ∈ {10ms, 100ms, 500ms, 2000ms}` (`arr + L(f)`)
 - **Open backend names (`Ω`)**: each `invoke` hop matches a backend string
   `ω ∈ [a-z0-9._-]⁺` (`|ω| ≤ 32`) plus up to `61` bytes of inline sealed arguments inside the
-  64-byte layer payload. Sequential stages require matching boundary widths (`Out_k = In_{k+1}`).
+  64-byte layer payload. Sequential stages require matching boundary widths (`Out_k = In_{k+1}`),
+  and `OnionPipelineTerm` implements `rings_algebra::Category` (identity and associativity laws).
 - **Shipped example (`turn.ticket`)**: `rings-turn-service` registers backend `"turn.ticket"` at
   shape `invoke<4096,1024,500ms>` so clients encapsulate a post-quantum `Secp256k1MlKem768` capsule
   and obtain unlinkable `StatelessTurnTicket` TURN credentials without revealing their DID or IP
