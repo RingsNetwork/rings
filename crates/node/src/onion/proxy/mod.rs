@@ -16,7 +16,7 @@ use crate::onion::OnionServiceName;
 use crate::onion::OnionUdpBindMode;
 use crate::online::OnlineNodeType;
 
-#[cfg(rings_native)]
+#[cfg(all(rings_native, feature = "proxy"))]
 pub mod http;
 
 /// Proxy protocol requested by the client ingress.

@@ -4,10 +4,14 @@ Unified command-line interface (`rings`) for Rings Network.
 
 ## Feature Flags
 
-`rings-cli` composes independent workspace crates through Cargo feature flags so release builds ship the full toolset while minimal builds can include only what is needed:
+`rings-cli` composes orthogonal workspace capabilities through Cargo feature flags so release builds ship the full toolset while minimal builds can include only what is needed:
 
-- `full` (default): enables `node`, `tui`, and `turn`
-- `node`: Rings P2P node daemon and JSON-RPC client commands (`rings run`, `rings init`, `rings connect`, `rings peer`, `rings send`, `rings onion`, `rings registry`, etc.)
+- `full` (default): enables `node`, `tun`, `dns`, `proxy`, `exit`, `tui`, and `turn`
+- `node`: core Rings P2P node daemon and JSON-RPC client commands (DHT, WebRTC, E2E/Mail, protocol-agnostic Onion engine; zero `rings-tun`, `rings-dns-relay`, `rings-tui`, or `rings-turn-service` dependencies)
+- `tun`: native L3 TUN interface ingress (`rings-tun`, `rings run --tun` / `--gateway`)
+- `dns`: local authoritative `<did>.<zone>` DNS relay ingress (`rings-dns-relay`)
+- `proxy`: local HTTP CONNECT proxy ingress into Onion exits (`--onion-http-proxy-addr`)
+- `exit`: public internet Onion exit worlds (`tcp`, `udp`, `https`)
 - `tui`: interactive terminal UI (`rings tui`)
 - `turn`: standalone RFC 5766 TURN server and overlay TURN service / ticket client (`rings turn server`, `rings turn mint`, `rings turn init`, `rings turn run`, `rings turn lookup`, `rings turn ticket`, `rings turn sign`)
 
@@ -17,6 +21,9 @@ Unified command-line interface (`rings`) for Rings Network.
 # Full release binary (default)
 cargo build --release -p rings-cli --bin rings
 
-# Minimal node-only binary
+# Minimal core P2P node binary (no tun/dns/proxy/exit/tui/turn)
 cargo build --release -p rings-cli --bin rings --no-default-features --features node
+
+# Public Onion exit relay node
+cargo build --release -p rings-cli --bin rings --no-default-features --features node,exit
 ```

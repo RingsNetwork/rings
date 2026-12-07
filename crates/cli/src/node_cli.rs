@@ -96,10 +96,12 @@ pub(crate) struct NewDelegationCommand {
 
 #[derive(Args, Debug)]
 pub(crate) struct RunCommand {
+    #[cfg(feature = "tun")]
     #[arg(
         long,
+        alias = "tun",
         action = ArgAction::SetTrue,
-        help = "Start the native TUN gateway from the config's gateway section for this run; the section alone never starts it (rings init writes it with enabled: false)",
+        help = "Start the native L3 TUN interface from the config's gateway section for this run; the section alone never starts it (rings init writes it with enabled: false)",
         env
     )]
     pub gateway: bool,
@@ -265,6 +267,7 @@ pub(crate) struct RunCommand {
     #[arg(long, help = "Onion-exit registry descriptor TTL in seconds", env)]
     pub onion_exit_ttl_secs: Option<u64>,
 
+    #[cfg(feature = "proxy")]
     #[arg(
         long,
         help = "Bind a local HTTP CONNECT proxy that routes client TCP streams through onion exits, e.g. 127.0.0.1:18080",
@@ -272,6 +275,7 @@ pub(crate) struct RunCommand {
     )]
     pub onion_http_proxy_addr: Option<String>,
 
+    #[cfg(feature = "proxy")]
     #[arg(
         long,
         help = "Maximum seconds to wait for one HTTP CONNECT header",
@@ -279,6 +283,7 @@ pub(crate) struct RunCommand {
     )]
     pub onion_http_proxy_header_timeout_secs: Option<u64>,
 
+    #[cfg(feature = "proxy")]
     #[arg(
         long,
         help = "Maximum concurrent local HTTP CONNECT proxy connections",

@@ -24,6 +24,7 @@ native = [
     "dep:tokio",
     "rings-core/default",
     "rings-node/node",
+    "rings-node/exit",
     "rings-rpc/std",
     "rings-turn/default",
 ]

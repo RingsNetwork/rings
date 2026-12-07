@@ -6,9 +6,9 @@ use super::config::validate_dht_virtual_nodes;
 use super::config::validate_onion_role_config;
 use super::*;
 use crate::consts::DATA_REDUNDANT;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, feature = "dns"))]
 use crate::dns_relay::ServiceOffer;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, feature = "dns"))]
 use crate::dns_relay::ServiceRegistration;
 use crate::mail::registration::MailOffer;
 use crate::mail::registration::MailRegistration;
@@ -137,7 +137,7 @@ impl NodeBuilder {
 
     /// Announce `offer` through DNS relays: the processor publishes this node's service
     /// descriptor on every heartbeat of the offer (#1049).
-    #[cfg(rings_native)]
+    #[cfg(all(rings_native, feature = "dns"))]
     pub fn announce_services(mut self, offer: ServiceOffer) -> Self {
         let did = self.delegatee_key.delegator_did();
         self.service_registration = Some(Arc::new(ServiceRegistration::new(did, offer)));

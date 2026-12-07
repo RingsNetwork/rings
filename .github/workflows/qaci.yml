@@ -690,9 +690,20 @@ jobs:
 
       - name: Check rings-cli feature isolation
         run: |
+          set -euo pipefail
           cargo check -p rings-cli --no-default-features --features node --all-targets
+          cargo check -p rings-cli --no-default-features --features node,tun --all-targets
+          cargo check -p rings-cli --no-default-features --features node,dns --all-targets
+          cargo check -p rings-cli --no-default-features --features node,proxy --all-targets
+          cargo check -p rings-cli --no-default-features --features node,exit --all-targets
           cargo check -p rings-cli --no-default-features --features tui --all-targets
           cargo check -p rings-cli --no-default-features --features turn --all-targets
+          if cargo tree -p rings-cli --no-default-features --features node -e normal \
+            | grep -E 'rings-tun|rings-dns-relay|rings-tui|rings-turn-service|tun-rs|route_manager|hickory-server'
+          then
+            echo "minimal rings-cli --features node pulled in optional tun/dns/tui/turn-service dependencies" >&2
+            exit 1
+          fi
 
       # Native and relay examples do not inherit workspace lints; retain this gate.
       - name: Run clippy

@@ -76,7 +76,7 @@ The repository workspace contains 21 crates (19 published to crates.io plus 2 in
 |---|---|---|
 | `crates/aez` | `rings-aez` | AEZ v5 wide-block cipher for fixed-width onion cell layers |
 | `crates/algebra` | `rings-algebra` | Algebraic structure traits (`AbelianGroup`, `Field`, `PartialJoinSemilattice`, `Category`, `NttDomain`, etc.) and law witnesses |
-| `crates/cli` | `rings-cli` | Unified `rings` CLI binary composing `node`, `tui`, and `turn` via Cargo feature flags (full feature set enabled by default in releases) |
+| `crates/cli` | `rings-cli` | Unified `rings` CLI binary composing `node`, `tun`, `dns`, `proxy`, `exit`, `tui`, and `turn` via Cargo feature flags (`full` enabled by default in releases) |
 | `crates/codec` | `rings-codec` | Canonical Postcard wire codec with trailing-byte rejection |
 | `crates/core` | `rings-core` | Chord DHT, CRDT storage, delegation protocol, replay/quotas, swarm |
 | `crates/crypto` | `rings-crypto` | Pure classical (`ecc`), lattice (`ML-DSA-44`, NTT), hash-based (`SLH-DSA-SHA2-128s`), and hybrid (`Secp256k1MlKem768`, `Secp256k1MlDsa44`) crypto |

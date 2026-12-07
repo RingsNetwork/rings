@@ -50,11 +50,13 @@ use crate::registration::RegistrationTask;
 pub mod circuit;
 pub(crate) mod directory;
 mod entry_guard;
+#[cfg_attr(all(rings_native, not(feature = "exit")), allow(dead_code))]
 pub(crate) mod exit_accounting;
 mod failure;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, feature = "tun"))]
 mod gateway;
 #[cfg(any(rings_native, rings_browser))]
+#[cfg_attr(all(rings_native, not(feature = "exit")), allow(dead_code))]
 pub mod https;
 pub(crate) mod invoke_accounting;
 pub mod invoke_descriptor;
@@ -71,7 +73,9 @@ pub mod signature;
 pub(crate) mod sphinx;
 pub mod target;
 #[cfg(rings_native)]
+#[cfg_attr(all(rings_native, not(feature = "exit")), allow(dead_code))]
 pub mod tcp;
+#[cfg_attr(all(rings_native, not(feature = "exit")), allow(dead_code))]
 pub mod udp;
 
 pub use circuit::OnionInvokeBackend;
@@ -82,7 +86,7 @@ pub use entry_guard::OnionEntryGuardStorage;
 pub(crate) use entry_guard::OnionEntryGuards;
 pub use failure::OnionExitFailure;
 pub use failure::OnionRouteError;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, feature = "tun"))]
 pub use gateway::NativeOnionGatewayConnector;
 pub use invoke_descriptor::OnionInvokeDescriptor;
 pub use invoke_descriptor::OnionInvokeDescriptorBody;

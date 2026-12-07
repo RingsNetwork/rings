@@ -144,15 +144,19 @@ async fn apply_run_overrides(
     if let Some(ttl_secs) = args.onion_exit_ttl_secs.take() {
         c.onion_exit_ttl_secs = ttl_secs;
     }
+    #[cfg(feature = "proxy")]
     if let Some(addr) = args.onion_http_proxy_addr.take() {
         c.onion_http_proxy_addr = Some(addr);
     }
+    #[cfg(feature = "proxy")]
     if let Some(timeout_secs) = args.onion_http_proxy_header_timeout_secs.take() {
         c.onion_http_proxy_header_timeout_secs = timeout_secs;
     }
+    #[cfg(feature = "proxy")]
     if let Some(max_connections) = args.onion_http_proxy_max_connections.take() {
         c.onion_http_proxy_max_connections = max_connections;
     }
+    #[cfg(feature = "tun")]
     if args.gateway {
         let Some(gateway) = c.gateway.as_mut() else {
             anyhow::bail!(
@@ -163,6 +167,8 @@ async fn apply_run_overrides(
         };
         gateway.enabled = true;
     }
+    #[cfg(not(feature = "tun"))]
+    let _ = config_path;
     Ok(())
 }
 

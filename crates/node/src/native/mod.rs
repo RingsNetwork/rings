@@ -12,6 +12,7 @@ pub mod daemon;
 /// Native JSON-RPC endpoint server.
 pub mod endpoint;
 /// Foreground native TUN gateway supervision.
+#[cfg(feature = "tun")]
 pub mod gateway;
 // Documented by its own module docs, whose intra-doc links resolve in its scope.
 pub mod horizon;

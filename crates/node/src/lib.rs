@@ -21,7 +21,7 @@ compile_error!("the `dummy` test transport cannot back the FFI library; build `f
 /// Shared protocol constants used by the node runtime.
 pub mod consts;
 pub mod descriptor;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, feature = "dns"))]
 pub mod dns_relay;
 pub mod error;
 pub mod extension;

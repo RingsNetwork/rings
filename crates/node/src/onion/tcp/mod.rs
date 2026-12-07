@@ -245,6 +245,7 @@ impl NativeOnionOpenStream {
     /// own, and the session's witness returned, which reads `Failed` before a failed pump resets
     /// `local` (`session::witness`, Law Report before end), so the boundary never reads that
     /// reset as a clean end.
+    #[cfg(any(test, feature = "tun"))]
     pub(crate) fn relay_witnessed<S>(self, local: S) -> OnionSessionWitness
     where S: OnionLocalStream {
         self.relay_with(local, None)

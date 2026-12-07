@@ -24,6 +24,7 @@ use super::circuit::OnionLinkWitness;
 use super::circuit::OnionLoopClient;
 use super::circuit::ONION_CIRCUIT_NAMESPACE;
 use super::exit_accounting::OnionExitAccounting;
+#[cfg(any(not(rings_native), feature = "exit"))]
 use super::https::OnionHttpsWorld;
 use super::invoke_descriptor::OnionInvokePolicy;
 use super::pipeline::OnionInvokePipeline;
@@ -31,6 +32,7 @@ use super::route::OnionPipelineRoute;
 use super::session::dial;
 use super::session::dial::OnionClientStream;
 use super::session::dial::OnionSessionRequest;
+#[cfg(any(not(rings_native), feature = "exit"))]
 use super::session::serve::OnionExitSessions;
 use super::signature::OnionBackendName;
 use super::signature::OnionInvokeShape;
@@ -38,6 +40,7 @@ use super::sphinx::class::OnionLoopClass;
 use super::OnionEntryGuards;
 use super::OnionExitOffer;
 use super::OnionRouteError;
+#[cfg(any(not(rings_native), feature = "exit"))]
 use super::OnionServiceName;
 use crate::error::Error;
 use crate::error::Result;
@@ -361,6 +364,7 @@ pub(super) fn exit_algebra_with_clock_and_udp(
         .iter()
         .fold(OnionAlgebra::default(), |algebra, service| {
             let policy = offer.policy().clone();
+            #[cfg(any(not(rings_native), feature = "exit"))]
             if *service == OnionServiceName::https() {
                 return algebra.register(
                     service.clone(),
@@ -373,7 +377,7 @@ pub(super) fn exit_algebra_with_clock_and_udp(
                     ),
                 );
             }
-            #[cfg(rings_native)]
+            #[cfg(all(rings_native, feature = "exit"))]
             if *service == OnionServiceName::udp() {
                 return algebra.register(
                     service.clone(),
@@ -391,7 +395,7 @@ pub(super) fn exit_algebra_with_clock_and_udp(
                     ),
                 );
             }
-            #[cfg(rings_native)]
+            #[cfg(all(rings_native, feature = "exit"))]
             {
                 algebra.register(
                     service.clone(),
@@ -404,9 +408,16 @@ pub(super) fn exit_algebra_with_clock_and_udp(
                     ),
                 )
             }
-            #[cfg(not(rings_native))]
+            #[cfg(not(all(rings_native, feature = "exit")))]
             {
-                let _ = (policy, udp_bind_config);
+                let _ = (
+                    service,
+                    policy,
+                    accounting,
+                    link_sender,
+                    &clock,
+                    udp_bind_config,
+                );
                 algebra
             }
         })

@@ -21,8 +21,12 @@ path = "src/main.rs"
 
 [features]
 default = ["full"]
-full = ["node", "tui", "turn"]
+full = ["node", "tun", "dns", "proxy", "exit", "tui", "turn"]
 node = ["dep:rings-node", "dep:futures"]
+tun = ["node", "rings-node/tun"]
+dns = ["node", "rings-node/dns"]
+proxy = ["node", "rings-node/proxy"]
+exit = ["node", "rings-node/exit"]
 tui = ["dep:rings-tui"]
 turn = ["dep:rings-turn", "dep:rings-turn-service"]
 
