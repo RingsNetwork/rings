@@ -1,6 +1,6 @@
 //! Algebraic carriers and elliptic-curve adapters.
 //!
-//! The generic algebraic vocabulary lives in [`crate::algebra`]. This module
+//! The generic algebraic vocabulary lives in [`rings_algebra`]. This module
 //! connects those traits to concrete elliptic-curve libraries:
 //!
 //! - [`Point<C>`] is the curve element carrier and implements the additive

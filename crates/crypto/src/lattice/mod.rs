@@ -2,10 +2,10 @@
 //!
 //! This module has zero dependency on [`crate::ecc`]:
 //!
-//! - [`ring`] defines the generic cyclotomic polynomial ring `R_q = Z_q[X]/(X^N + 1)`,
+//! - [`crate::lattice::ring`] defines the generic cyclotomic polynomial ring `R_q = Z_q[X]/(X^N + 1)`,
 //!   finite-rank free module `R_q^K`, and FIPS 203/204 NTT domains implementing
 //!   [`rings_algebra`] traits (`MlKemRing`, `MlKemNtt`, `MlDsaRing`, `MlDsaNtt`).
-//! - [`ml_dsa`] provides NIST FIPS 204 `ML-DSA-44` digital signatures.
+//! - [`crate::lattice::ml_dsa`] provides NIST FIPS 204 `ML-DSA-44` digital signatures.
 
 /// NIST FIPS 204 `ML-DSA-44` signature scheme.
 pub mod ml_dsa;

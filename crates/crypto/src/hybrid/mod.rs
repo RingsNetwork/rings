@@ -4,9 +4,9 @@
 //! [`crate::lattice`], keeping both underlying families independent of one
 //! another:
 //!
-//! - [`kem`] provides hybrid `secp256k1` ECDH + `ML-KEM-768` key encapsulation
+//! - [`crate::hybrid::kem`] provides hybrid `secp256k1` ECDH + `ML-KEM-768` key encapsulation
 //!   and KEM-AEAD sealed envelopes (`Secp256k1MlKem768`).
-//! - [`sig`] provides hybrid `secp256k1` ECDSA + `ML-DSA-44` conjunctive
+//! - [`crate::hybrid::sig`] provides hybrid `secp256k1` ECDSA + `ML-DSA-44` conjunctive
 //!   signatures (`Secp256k1MlDsa44`).
 
 /// Hybrid post-quantum key encapsulation (`Secp256k1MlKem768`) and KEM-AEAD.
