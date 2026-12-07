@@ -163,9 +163,13 @@ impl TurnTicketKeyring {
             .strip_prefix("0x")
             .or_else(|| hex_str.trim().strip_prefix("0X"))
             .unwrap_or_else(|| hex_str.trim());
-        let raw = Zeroizing::new(hex::decode(trimmed).map_err(|_| Error::PrivateKeyBadFormat)?);
+        let raw = Zeroizing::new(hex::decode(trimmed).map_err(|_| {
+            Error::Crypto(rings_core::crypto::error::CryptoError::PrivateKeyBadFormat)
+        })?);
         if raw.len() != TURN_TICKET_KEY_BYTES {
-            return Err(Error::PrivateKeyBadFormat);
+            return Err(Error::Crypto(
+                rings_core::crypto::error::CryptoError::PrivateKeyBadFormat,
+            ));
         }
         let mut key = Zeroizing::new([0u8; TURN_TICKET_KEY_BYTES]);
         key.copy_from_slice(&raw);
@@ -252,9 +256,9 @@ impl TurnTicketKeyring {
         let key = if key_id == self.active_key_id {
             &self.active_key
         } else {
-            self.retained_keys
-                .get(&key_id)
-                .ok_or(Error::VerifySignatureFailed)?
+            self.retained_keys.get(&key_id).ok_or(Error::Crypto(
+                rings_core::crypto::error::CryptoError::VerifySignatureFailed,
+            ))?
         };
         let nonce_slice = raw.get(1..13).ok_or(Error::Decode)?;
         let ct_slice = raw
@@ -268,7 +272,9 @@ impl TurnTicketKeyring {
                     msg: ct_slice,
                     aad: &aad,
                 })
-                .map_err(|_| Error::VerifySignatureFailed)?,
+                .map_err(|_| {
+                    Error::Crypto(rings_core::crypto::error::CryptoError::VerifySignatureFailed)
+                })?,
         );
         let claims = TurnTicketClaims::decode_bytes(&plaintext)?;
         Ok((claims, TurnTicketKeyLease {

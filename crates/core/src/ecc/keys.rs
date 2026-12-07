@@ -20,18 +20,22 @@
 
 use rand::CryptoRng;
 use rand::RngCore;
+use rings_crypto::error::CryptoError;
+use rings_crypto::hash::domain_separated_address;
+use rings_crypto::hash::public_key_transcript;
+use rings_crypto::lattice::ml_dsa;
+use rings_crypto::lattice::ml_dsa::MlDsa44PublicKey;
+use rings_crypto::lattice::ml_dsa::MlDsa44SecretKey;
+use rings_crypto::lattice::ml_dsa::ML_DSA_44_SIGNATURE_BYTES;
+use rings_crypto::slh_dsa;
+use rings_crypto::slh_dsa::SlhDsa128sPublicKey;
+use rings_crypto::slh_dsa::SlhDsa128sSecretKey;
+use rings_crypto::slh_dsa::SLH_DSA_SHA2_128S_SIGNATURE_BYTES;
 use serde::Deserialize;
 use serde::Serialize;
 use zeroize::Zeroize;
 
-use super::keccak256;
 use super::signers;
-use super::signers::ml_dsa::MlDsa44PublicKey;
-use super::signers::ml_dsa::MlDsa44SecretKey;
-use super::signers::ml_dsa::ML_DSA_44_SIGNATURE_BYTES;
-use super::signers::slh_dsa::SlhDsa128sPublicKey;
-use super::signers::slh_dsa::SlhDsa128sSecretKey;
-use super::signers::slh_dsa::SLH_DSA_SHA2_128S_SIGNATURE_BYTES;
 use super::BoxedPublicKey;
 use super::PublicKey;
 use super::PublicKeyAddress;
@@ -40,19 +44,6 @@ use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
 use crate::utils::SystemEntropy;
-
-/// Build the domain-separated transcript `algorithm || 0x00 || raw_bytes` for non-recoverable keys.
-fn public_key_transcript(algorithm: &str, raw_bytes: &[u8]) -> Vec<u8> {
-    let mut out = algorithm.as_bytes().to_vec();
-    out.push(0);
-    out.extend_from_slice(raw_bytes);
-    out
-}
-
-/// Derive a 20-byte [`PublicKeyAddress`] from a domain-separated public key transcript.
-pub(crate) fn domain_separated_address(algorithm: &str, raw_bytes: &[u8]) -> PublicKeyAddress {
-    PublicKeyAddress::from_slice(&keccak256(&public_key_transcript(algorithm, raw_bytes))[12..])
-}
 
 /// Signature algorithm used by an account signing key.
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, Eq, PartialEq)]
@@ -207,11 +198,12 @@ impl SignatureAlgorithm {
 
     /// The refusal of a signature of `actual` bytes.
     fn signature_length_error(self, actual: usize) -> Error {
-        Error::InvalidSignatureLength {
+        CryptoError::InvalidSignatureLength {
             algorithm: self.as_str(),
             expected: self.signature_len(),
             actual,
         }
+        .into()
     }
 
     /// Whether the public key can be recovered from a message signature.
@@ -259,8 +251,8 @@ impl VerificationPublicKey {
                 signers::bls::verify(&[msg], &signers::bls::Signature(sig_data), &[*pk])
                     .unwrap_or(false)
             }
-            Self::MlDsa44(pk) => signers::ml_dsa::verify(msg, sig.as_ref(), pk),
-            Self::SlhDsaSha2_128s(pk) => signers::slh_dsa::verify(msg, sig.as_ref(), pk),
+            Self::MlDsa44(pk) => ml_dsa::verify(msg, sig.as_ref(), pk),
+            Self::SlhDsaSha2_128s(pk) => slh_dsa::verify(msg, sig.as_ref(), pk),
         }
     }
 
@@ -321,7 +313,7 @@ impl AccountVerifier {
                 let public_key = PublicKey::from_hex_string(account_entity)?;
                 let verifying_key = public_key.ct_try_into_secp256r1_pubkey();
                 if !bool::from(verifying_key.is_some()) || verifying_key.unwrap().is_err() {
-                    return Err(Error::InvalidPublicKey);
+                    return Err(CryptoError::InvalidPublicKey.into());
                 }
                 Ok(Self::PublicKey(VerificationPublicKey::Secp256r1(
                     public_key,
@@ -329,18 +321,17 @@ impl AccountVerifier {
             }
             "ed25519" => {
                 let public_key = PublicKey::try_from_b58t(account_entity)?;
-                let _: ed25519_dalek::VerifyingKey = public_key.try_into()?;
+                signers::ed25519::validate_public_key(public_key)?;
                 Ok(Self::PublicKey(VerificationPublicKey::Ed25519(public_key)))
             }
             "bls12-381" | "bls12381" => {
                 let public_key = public_key_from_b58m_exact(account_entity)?;
-                let _: ark_bls12_381::G1Projective =
-                    public_key.try_into().map_err(|_| Error::InvalidPublicKey)?;
+                signers::bls::validate_public_key(public_key)?;
                 Ok(Self::PublicKey(VerificationPublicKey::Bls12381(public_key)))
             }
             "ml-dsa-44" | "mldsa44" => {
                 let bytes = crate::base58_check::decode(account_entity)
-                    .map_err(|_| Error::PublicKeyBadFormat)?;
+                    .map_err(|_| CryptoError::PublicKeyBadFormat)?;
                 let public_key = BoxedPublicKey::from_exact_u8(&bytes)?;
                 Ok(Self::PublicKey(VerificationPublicKey::MlDsa44(public_key)))
             }
@@ -563,7 +554,9 @@ impl SigningSecretKey {
             Self::Secp256k1(sk) => VerificationPublicKey::Secp256k1(sk.pubkey()),
             Self::Eip191(sk) => VerificationPublicKey::Eip191(sk.pubkey()),
             Self::Bip137(sk) => VerificationPublicKey::Bip137(sk.pubkey()),
-            Self::Secp256r1(sk) => VerificationPublicKey::Secp256r1(secp256r1_public_key(sk)?),
+            Self::Secp256r1(sk) => {
+                VerificationPublicKey::Secp256r1(signers::secp256r1::public_key(sk)?)
+            }
             Self::Ed25519(sk) => VerificationPublicKey::Ed25519(sk.public_key()?),
             Self::Bls12381(sk) => VerificationPublicKey::Bls12381(signers::bls::public_key(sk)?),
             Self::MlDsa44(sk) => VerificationPublicKey::MlDsa44(sk.public_key()?),
@@ -572,21 +565,9 @@ impl SigningSecretKey {
     }
 }
 
-/// Derive the compressed 33-byte secp256r1 public key corresponding to `secret_key`.
-fn secp256r1_public_key(secret_key: &SecretKey) -> Result<PublicKey<33>> {
-    let sk_bytes: elliptic_curve::FieldBytes<p256::NistP256> = secret_key.into();
-    let signing_key = ecdsa::SigningKey::<p256::NistP256>::from_bytes(&sk_bytes)?;
-    let encoded = signing_key.verifying_key().to_sec1_point(false);
-    let uncompressed = encoded
-        .as_bytes()
-        .get(1..)
-        .ok_or(Error::PublicKeyBadFormat)?;
-    Ok(PublicKey::from_u8(uncompressed)?)
-}
-
 /// Decode a Base58Check-encoded public key requiring an exact `SIZE`-byte payload.
 fn public_key_from_b58m_exact<const SIZE: usize>(value: &str) -> Result<PublicKey<SIZE>> {
-    let bytes = crate::base58_check::decode(value).map_err(|_| Error::PublicKeyBadFormat)?;
+    let bytes = crate::base58_check::decode(value).map_err(|_| CryptoError::PublicKeyBadFormat)?;
     Ok(PublicKey::from_exact_u8(&bytes)?)
 }
 
@@ -665,8 +646,11 @@ mod tests {
                 }
                 assert!(matches!(
                     verifier.verification_key_from_signature(msg, &bad),
-                    Err(Error::InvalidSignatureLength { algorithm: named, actual, .. })
-                        if named == verifier.algorithm().as_str() && actual == bad.len()
+                    Err(Error::Crypto(CryptoError::InvalidSignatureLength {
+                        algorithm: named,
+                        actual,
+                        ..
+                    })) if named == verifier.algorithm().as_str() && actual == bad.len()
                 ));
             }
         }

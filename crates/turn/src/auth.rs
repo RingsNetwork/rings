@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::dht::Did;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::utils::SharedClock;
 use rings_core::utils::SystemClock;
 use turn::auth::generate_auth_key;
@@ -255,7 +255,9 @@ impl TurnTicketMinter for DelegationAuthHandler {
         request: &TurnTicketControlRequest,
     ) -> rings_core::error::Result<IssuedTurnTicket> {
         if server_kem_pubkey != self.server_kem_pubkey() {
-            return Err(rings_core::error::Error::InvalidPublicKey);
+            return Err(rings_core::error::Error::Crypto(
+                rings_core::crypto::error::CryptoError::InvalidPublicKey,
+            ));
         }
         if request.intent.requires_reservation() {
             return Err(rings_core::error::Error::InvalidMessage(

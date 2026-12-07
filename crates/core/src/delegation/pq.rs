@@ -18,15 +18,15 @@ use serde::Serialize;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use crate::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
+use crate::crypto::hybrid::kem::ML_KEM_768_SEED_BYTES;
+use crate::crypto::hybrid::sig::Secp256k1MlDsa44PublicKey;
+use crate::crypto::hybrid::sig::Secp256k1MlDsa44SecretKey;
+use crate::crypto::lattice::ml_dsa::MlDsa44SecretKey;
+use crate::crypto::lattice::ml_dsa::ML_DSA_44_SEED_BYTES;
 use crate::dht::Did;
 use crate::ecc::keccak256;
-use crate::ecc::kem::Secp256k1MlKem768PublicKey;
-use crate::ecc::kem::Secp256k1MlKem768SecretKey;
-use crate::ecc::kem::ML_KEM_768_SEED_BYTES;
-use crate::ecc::signers::hybrid::Secp256k1MlDsa44PublicKey;
-use crate::ecc::signers::hybrid::Secp256k1MlDsa44SecretKey;
-use crate::ecc::signers::ml_dsa::MlDsa44SecretKey;
-use crate::ecc::signers::ml_dsa::ML_DSA_44_SEED_BYTES;
 use crate::ecc::PublicKeyAddress;
 use crate::ecc::SecretKey;
 use crate::error::Error;
@@ -127,7 +127,9 @@ pub(super) fn derive_delegatee_k256_subkey(
             }
         }
     }
-    Err(Error::PrivateKeyBadFormat)
+    Err(Error::Crypto(
+        rings_crypto::error::CryptoError::PrivateKeyBadFormat,
+    ))
 }
 
 /// Expanded secret components derived from a `128`-byte compact delegatee seed.
@@ -210,7 +212,9 @@ impl<'de> Deserialize<'de> for Seed128Codec {
                 value: &[u8],
             ) -> std::result::Result<Self::Value, E> {
                 if value.len() != HYBRID_DELEGATEE_SEED_BYTES {
-                    return Err(E::custom(Error::PrivateKeyBadFormat));
+                    return Err(E::custom(Error::Crypto(
+                        rings_crypto::error::CryptoError::PrivateKeyBadFormat,
+                    )));
                 }
                 let mut out = Zeroizing::new([0u8; HYBRID_DELEGATEE_SEED_BYTES]);
                 out.copy_from_slice(value);

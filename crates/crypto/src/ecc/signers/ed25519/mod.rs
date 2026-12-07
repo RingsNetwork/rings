@@ -11,6 +11,12 @@ pub fn address(pubkey: &PublicKey<33>) -> PublicKeyAddress {
     domain_separated_address("ed25519", &pubkey.0)
 }
 
+/// Validate that a 33-byte encoded public key is a valid Ed25519 verifying key.
+pub fn validate_public_key(pubkey: PublicKey<33>) -> Result<()> {
+    let _: ed25519_dalek::VerifyingKey = pubkey.try_into()?;
+    Ok(())
+}
+
 /// Derive an Ed25519 public key from a 32-byte seed.
 pub fn public_key(seed: &[u8; 32]) -> Result<PublicKey<33>> {
     let secret = ed25519_dalek::SigningKey::from_bytes(seed);

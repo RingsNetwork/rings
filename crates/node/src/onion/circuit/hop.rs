@@ -37,8 +37,8 @@
 
 use std::borrow::Borrow;
 
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::dht::Did;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 
 use super::admission::OnionAdmissionLink;
 use super::admission::OnionAdmissionRejection;

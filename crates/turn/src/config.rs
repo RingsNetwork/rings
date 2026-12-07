@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::utils::SharedClock;
 use rings_core::utils::SystemClock;
 use rings_network_policy::is_public_ip;

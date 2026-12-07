@@ -2,8 +2,8 @@
 //! the session loop `g, r₀₂, h, r₁₁, g` and grid expiries. Every value is fixed, so a failure
 //! reproduces bit for bit.
 
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::delegation::DelegateeKey;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::SecretKey;
 use sha2::Digest;
 use sha2::Sha256;

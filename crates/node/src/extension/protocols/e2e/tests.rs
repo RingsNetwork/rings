@@ -7,9 +7,9 @@ use std::time::Duration;
 use rand::RngCore;
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::delegation::DelegateeKey;
 use rings_core::delegation::DelegationBuilder;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::signers;
 use rings_core::ecc::SecretKey;
 

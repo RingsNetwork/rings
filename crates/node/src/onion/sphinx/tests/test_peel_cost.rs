@@ -13,7 +13,7 @@ use hmac::Mac;
 use rand::rngs::StdRng;
 use rand::RngCore;
 use rings_aez::Tweak;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use sha2::Sha256;
 use web_time::Instant;
 

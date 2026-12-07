@@ -90,7 +90,7 @@ pub struct OnionRouteHop {
     /// Hop session signing public key.
     pub delegatee_public_key: PublicKey<33>,
     /// Hop ephemeral post-quantum hybrid KEM public key (`1,217` bytes) for KEM-Sphinx routing (#1404).
-    pub kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
+    pub kem_public_key: rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
     /// Process epoch `e_n` of the hop's registration (#834 D2).
     pub process_epoch: OnionProcessEpoch,
 }
@@ -100,7 +100,7 @@ impl OnionRouteHop {
     pub const fn new(
         did: Did,
         delegatee_public_key: PublicKey<33>,
-        kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
+        kem_public_key: rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
         process_epoch: OnionProcessEpoch,
     ) -> Self {
         Self {

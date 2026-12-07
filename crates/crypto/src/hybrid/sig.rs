@@ -4,7 +4,7 @@
 //! - Public key is `(secp256k1: PublicKey<33>, ml_dsa_44: MlDsa44PublicKey)` (`1,345` canonical
 //!   bytes), validated on construction so `secp256k1` is a valid non-identity curve point.
 //! - Signature is `sig_k256 (65 B) ‖ sig_mldsa44 (2,420 B)` (`2,485` bytes).
-//! - [`Secp256k1MlDsa44PublicKey::verify`](crate::lattice::hybrid::Secp256k1MlDsa44PublicKey::verify)
+//! - [`Secp256k1MlDsa44PublicKey::verify`](crate::hybrid::sig::Secp256k1MlDsa44PublicKey::verify)
 //!   returns `true` iff **both** the classical `secp256k1` signature over
 //!   `keccak256(HYBRID_SIG_DOMAIN ‖ H(pk_hybrid) ‖ msg)` AND the post-quantum FIPS 204 `ML-DSA-44`
 //!   signature over `HYBRID_SIG_DOMAIN ‖ H(pk_hybrid) ‖ msg` (with non-empty hybrid context
@@ -21,23 +21,23 @@ use serde::Deserialize;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use super::ml_dsa;
-use super::ml_dsa::MlDsa44PublicKey;
-use super::ml_dsa::MlDsa44SecretKey;
-use super::ml_dsa::MlDsa44VerifyingKey;
-use super::ml_dsa::ML_DSA_44_PUBLIC_KEY_BYTES;
-use super::ml_dsa::ML_DSA_44_SEED_BYTES;
-use super::ml_dsa::ML_DSA_44_SIGNATURE_BYTES;
 use crate::ecc::group::Secp256k1;
-use crate::ecc::keccak256;
 use crate::ecc::prime_order::NonIdentityPoint;
 use crate::ecc::signers::secp256k1;
 use crate::ecc::signers::RECOVERABLE_SIGNATURE_LEN;
-use crate::ecc::PublicKey;
 use crate::ecc::SecretKey;
 use crate::entropy::SystemEntropy;
 use crate::error::CryptoError as Error;
 use crate::error::Result;
+use crate::hash::keccak256;
+use crate::lattice::ml_dsa;
+use crate::lattice::ml_dsa::MlDsa44PublicKey;
+use crate::lattice::ml_dsa::MlDsa44SecretKey;
+use crate::lattice::ml_dsa::MlDsa44VerifyingKey;
+use crate::lattice::ml_dsa::ML_DSA_44_PUBLIC_KEY_BYTES;
+use crate::lattice::ml_dsa::ML_DSA_44_SEED_BYTES;
+use crate::lattice::ml_dsa::ML_DSA_44_SIGNATURE_BYTES;
+use crate::types::PublicKey;
 
 /// Compact seed length in bytes (`32 B` `secp256k1` scalar + `32 B` `ML-DSA-44` seed `ξ`).
 pub const HYBRID_SIG_SEED_BYTES: usize = 32 + ML_DSA_44_SEED_BYTES;

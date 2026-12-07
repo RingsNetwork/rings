@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::domain_tag;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
 use rings_core::ecc::prime_order::NonIdentityPoint;
 use rings_core::ecc::PublicKey;
 use rings_core::ecc::Secp256k1;

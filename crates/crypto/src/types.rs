@@ -1,10 +1,50 @@
 #![deny(missing_docs)]
 
+use ethereum_types::H160;
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
 
 use crate::error::CryptoError as Error;
 use crate::error::Result;
+
+/// 20-byte Ethereum-style public-key address (`H160`).
+pub type PublicKeyAddress = H160;
+
+/// Hex-encoded 160-bit (`20`-byte) truncated SHA-256 digest string.
+#[derive(Deserialize, Serialize, Debug, Clone, Eq, PartialEq)]
+pub struct HashStr(pub(crate) String);
+
+impl HashStr {
+    /// Create a hash string wrapper from an existing string value.
+    pub fn new<T: Into<String>>(s: T) -> Self {
+        HashStr(s.into())
+    }
+
+    /// Compute the 160-bit (`20`-byte) truncated SHA-256 digest of raw bytes and encode it as
+    /// lowercase hex (`40` hex chars, matching Chord `Did` ring geometry, #1410).
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let [prefix @ .., _, _, _, _, _, _, _, _, _, _, _, _]: [u8; 32] = hasher.finalize().into();
+        HashStr(hex::encode(prefix))
+    }
+
+    /// Return the wrapped hash string.
+    pub fn inner(&self) -> String {
+        self.0.clone()
+    }
+}
+
+impl<T> From<T> for HashStr
+where T: Into<String>
+{
+    fn from(s: T) -> Self {
+        let inputs = s.into();
+        HashStr::from_bytes(inputs.as_bytes())
+    }
+}
 
 /// Fixed-width compressed public-key representation (`[u8; SIZE]`).
 ///

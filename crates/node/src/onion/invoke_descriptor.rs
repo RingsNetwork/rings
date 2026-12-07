@@ -71,7 +71,7 @@ pub struct OnionInvokeDescriptorBody {
     /// Delegation public key signing this node's session descriptors.
     pub delegatee_public_key: PublicKey<33>,
     /// Ephemeral post-quantum hybrid KEM public key (`1,217` bytes) for KEM-Sphinx routing (#1404).
-    pub kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
+    pub kem_public_key: rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
     /// Process epoch `e_n` of the registering process, equal to its `relay` registration's.
     pub process_epoch: OnionProcessEpoch,
     /// Runtime family of this node.
@@ -174,7 +174,7 @@ struct OnionInvokeDescriptorBodyRef<'a> {
     /// Delegation public key signing this node's session descriptors.
     delegatee_public_key: &'a PublicKey<33>,
     /// Ephemeral post-quantum hybrid KEM public key for KEM-Sphinx routing (#1404).
-    kem_public_key: &'a rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
+    kem_public_key: &'a rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
     /// Process epoch `e_n` of the registering process.
     process_epoch: OnionProcessEpoch,
     /// Runtime family of this node.
@@ -214,7 +214,7 @@ pub struct OnionInvokeDescriptor {
     /// Delegation public key signing this node's session descriptors.
     pub delegatee_public_key: PublicKey<33>,
     /// Ephemeral post-quantum hybrid KEM public key (`1,217` bytes) for KEM-Sphinx routing (#1404).
-    pub kem_public_key: rings_core::ecc::kem::Secp256k1MlKem768PublicKey,
+    pub kem_public_key: rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
     /// Process epoch `e_n` of the registering process, equal to its `relay` registration's.
     pub process_epoch: OnionProcessEpoch,
     /// Runtime family of this node.

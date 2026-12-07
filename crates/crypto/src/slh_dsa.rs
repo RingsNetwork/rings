@@ -22,10 +22,10 @@ use serde::Serialize;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::ecc::PublicKey;
 use crate::entropy::SystemEntropy;
 use crate::error::CryptoError as Error;
 use crate::error::Result;
+use crate::types::PublicKey;
 
 /// Seed component byte length `n` for `SLH-DSA-SHA2-128s` (`16` bytes; FIPS 205 Table 2).
 pub const SLH_DSA_SHA2_128S_SEED_PART_BYTES: usize = slh_dsa_sha2_128s::N;

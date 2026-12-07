@@ -16,6 +16,7 @@ use rings_algebra::CyclotomicRing;
 use rings_algebra::FreeModule;
 use rings_algebra::Module;
 use rings_algebra::NormedRing;
+use rings_algebra::NttDomain;
 use rings_algebra::One;
 use rings_algebra::Zero;
 
@@ -312,12 +313,240 @@ pub type MlDsaRing = CyclotomicPoly<256, 8_380_417>;
 /// NIST FIPS 204 (`ML-DSA`) rank-`K` free module over [`MlDsaRing`].
 pub type MlDsaModule<const K: usize> = ModuleVec<MlDsaRing, K>;
 
+/// Modular multiplication `(a * b) mod q` without `u64` overflow.
+fn mul_mod(a: u64, b: u64, q: u64) -> u64 {
+    ((a as u128 * b as u128) % (q as u128)) as u64
+}
+
+/// Modular exponentiation `base^exp mod q`.
+fn pow_mod(mut base: u64, mut exp: u64, q: u64) -> u64 {
+    let mut acc = 1 % q;
+    base %= q;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = mul_mod(acc, base, q);
+        }
+        base = mul_mod(base, base, q);
+        exp >>= 1;
+    }
+    acc
+}
+
+/// Modular multiplicative inverse `a^{-1} mod q` for prime `q` via Fermat's little theorem.
+fn inv_mod_prime(a: u64, q: u64) -> u64 {
+    pow_mod(a, q - 2, q)
+}
+
+/// Bit-reverse the lowest `bits` bits of `x`.
+fn bit_reverse(mut x: usize, bits: u32) -> usize {
+    let mut out = 0usize;
+    for _ in 0..bits {
+        out = (out << 1) | (x & 1);
+        x >>= 1;
+    }
+    out
+}
+
+/// NIST FIPS 203 (`ML-KEM`) Number-Theoretic Transform domain over [`MlKemRing`].
+///
+/// Splits `Z_3329[X]/(X^256 + 1)` via 7 butterfly layers using the primitive
+/// 256-th root of unity `ζ = 17` into 128 degree-2 quotient rings
+/// `Z_3329[X]/(X^2 - ζ^{2·brv_7(i) + 1})`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MlKemNtt;
+
+impl MlKemNtt {
+    /// Prime modulus `q = 3329` (FIPS 203 §4.3).
+    const Q: u64 = 3329;
+    /// Primitive 256-th root of unity `ζ = 17 mod 3329`.
+    const ZETA: u64 = 17;
+}
+
+impl NttDomain<MlKemRing> for MlKemNtt {
+    type Ntt = Box<[u64]>;
+
+    fn to_ntt(poly: &MlKemRing) -> Self::Ntt {
+        let mut a = poly.coeffs().to_vec();
+        let mut k = 0usize;
+        let mut len = 128usize;
+        while len >= 2 {
+            let mut start = 0usize;
+            while start < 256 {
+                k += 1;
+                let z = pow_mod(Self::ZETA, bit_reverse(k, 7) as u64, Self::Q);
+                for j in start..(start + len) {
+                    let rhs = a.get(j + len).copied().unwrap_or(0);
+                    let lhs = a.get(j).copied().unwrap_or(0);
+                    let t = mul_mod(z, rhs, Self::Q);
+                    if let Some(slot) = a.get_mut(j + len) {
+                        *slot = sub_mod(lhs, t, Self::Q);
+                    }
+                    if let Some(slot) = a.get_mut(j) {
+                        *slot = add_mod(lhs, t, Self::Q);
+                    }
+                }
+                start += 2 * len;
+            }
+            len >>= 1;
+        }
+        a.into_boxed_slice()
+    }
+
+    fn from_ntt(ntt: &Self::Ntt) -> MlKemRing {
+        let mut a = ntt.to_vec();
+        let mut len = 2usize;
+        while len <= 128 {
+            let mut k = 128 / len;
+            let mut start = 0usize;
+            while start < 256 {
+                let z_inv = inv_mod_prime(
+                    pow_mod(Self::ZETA, bit_reverse(k, 7) as u64, Self::Q),
+                    Self::Q,
+                );
+                k += 1;
+                for j in start..(start + len) {
+                    let u = a.get(j).copied().unwrap_or(0);
+                    let v = a.get(j + len).copied().unwrap_or(0);
+                    if let Some(slot) = a.get_mut(j) {
+                        *slot = add_mod(u, v, Self::Q);
+                    }
+                    if let Some(slot) = a.get_mut(j + len) {
+                        *slot = mul_mod(sub_mod(u, v, Self::Q), z_inv, Self::Q);
+                    }
+                }
+                start += 2 * len;
+            }
+            len <<= 1;
+        }
+        let inv_128 = inv_mod_prime(128, Self::Q);
+        for c in &mut a {
+            *c = mul_mod(*c, inv_128, Self::Q);
+        }
+        MlKemRing::from_coeffs(&a)
+    }
+
+    fn pointwise_mul(lhs: &Self::Ntt, rhs: &Self::Ntt) -> Self::Ntt {
+        let mut out = vec![0_u64; 256];
+        for m in 0..64 {
+            let gamma = pow_mod(Self::ZETA, bit_reverse(64 + m, 7) as u64, Self::Q);
+            let neg_gamma = neg_mod(gamma, Self::Q);
+            for (pair_offset, factor) in [(0usize, gamma), (2usize, neg_gamma)] {
+                let idx = 4 * m + pair_offset;
+                let a0 = lhs.get(idx).copied().unwrap_or(0);
+                let a1 = lhs.get(idx + 1).copied().unwrap_or(0);
+                let b0 = rhs.get(idx).copied().unwrap_or(0);
+                let b1 = rhs.get(idx + 1).copied().unwrap_or(0);
+                let c0 = add_mod(
+                    mul_mod(a0, b0, Self::Q),
+                    mul_mod(mul_mod(a1, b1, Self::Q), factor, Self::Q),
+                    Self::Q,
+                );
+                let c1 = add_mod(mul_mod(a0, b1, Self::Q), mul_mod(a1, b0, Self::Q), Self::Q);
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = c0;
+                }
+                if let Some(slot) = out.get_mut(idx + 1) {
+                    *slot = c1;
+                }
+            }
+        }
+        out.into_boxed_slice()
+    }
+}
+
+/// NIST FIPS 204 (`ML-DSA`) Number-Theoretic Transform domain over [`MlDsaRing`].
+///
+/// Splits `Z_8380417[X]/(X^256 + 1)` completely via 8 butterfly layers using
+/// the primitive 512-th root of unity `ζ = 1753` into `Z_8380417^256`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MlDsaNtt;
+
+impl MlDsaNtt {
+    /// Prime modulus `q = 8_380_417` (FIPS 204 §7.5).
+    const Q: u64 = 8_380_417;
+    /// Primitive 512-th root of unity `ζ = 1753 mod 8_380_417`.
+    const ZETA: u64 = 1753;
+}
+
+impl NttDomain<MlDsaRing> for MlDsaNtt {
+    type Ntt = Box<[u64]>;
+
+    fn to_ntt(poly: &MlDsaRing) -> Self::Ntt {
+        let mut a = poly.coeffs().to_vec();
+        let mut k = 0usize;
+        let mut len = 128usize;
+        while len >= 1 {
+            let mut start = 0usize;
+            while start < 256 {
+                k += 1;
+                let z = pow_mod(Self::ZETA, bit_reverse(k, 8) as u64, Self::Q);
+                for j in start..(start + len) {
+                    let rhs = a.get(j + len).copied().unwrap_or(0);
+                    let lhs = a.get(j).copied().unwrap_or(0);
+                    let t = mul_mod(z, rhs, Self::Q);
+                    if let Some(slot) = a.get_mut(j + len) {
+                        *slot = sub_mod(lhs, t, Self::Q);
+                    }
+                    if let Some(slot) = a.get_mut(j) {
+                        *slot = add_mod(lhs, t, Self::Q);
+                    }
+                }
+                start += 2 * len;
+            }
+            len >>= 1;
+        }
+        a.into_boxed_slice()
+    }
+
+    fn from_ntt(ntt: &Self::Ntt) -> MlDsaRing {
+        let mut a = ntt.to_vec();
+        let mut len = 1usize;
+        while len <= 128 {
+            let mut k = 128 / len;
+            let mut start = 0usize;
+            while start < 256 {
+                let z_inv = inv_mod_prime(
+                    pow_mod(Self::ZETA, bit_reverse(k, 8) as u64, Self::Q),
+                    Self::Q,
+                );
+                k += 1;
+                for j in start..(start + len) {
+                    let u = a.get(j).copied().unwrap_or(0);
+                    let v = a.get(j + len).copied().unwrap_or(0);
+                    if let Some(slot) = a.get_mut(j) {
+                        *slot = add_mod(u, v, Self::Q);
+                    }
+                    if let Some(slot) = a.get_mut(j + len) {
+                        *slot = mul_mod(sub_mod(u, v, Self::Q), z_inv, Self::Q);
+                    }
+                }
+                start += 2 * len;
+            }
+            len <<= 1;
+        }
+        let inv_256 = inv_mod_prime(256, Self::Q);
+        for c in &mut a {
+            *c = mul_mod(*c, inv_256, Self::Q);
+        }
+        MlDsaRing::from_coeffs(&a)
+    }
+
+    fn pointwise_mul(lhs: &Self::Ntt, rhs: &Self::Ntt) -> Self::Ntt {
+        lhs.iter()
+            .zip(rhs.iter())
+            .map(|(&a, &b)| mul_mod(a, b, Self::Q))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rings_algebra::laws::assert_commutative_ring_laws;
     use rings_algebra::laws::assert_free_module_laws;
     use rings_algebra::laws::assert_module_action_laws;
     use rings_algebra::laws::assert_normed_ring_laws;
+    use rings_algebra::laws::assert_ntt_isomorphism_laws;
     use rings_algebra::CyclotomicRing;
     use rings_algebra::NormedRing;
     use rings_algebra::One;
@@ -350,6 +579,7 @@ mod tests {
         let scalars = [zero, one, x.clone(), small.clone()];
         assert_commutative_ring_laws(&scalars);
         assert_normed_ring_laws(&scalars);
+        assert_ntt_isomorphism_laws::<MlKemRing, MlKemNtt>(&scalars);
 
         let v0 = MlKemModule::<3>::zero();
         let v1 = MlKemModule::<3>::from_entries([MlKemRing::one(), x.clone(), MlKemRing::zero()]);
@@ -375,6 +605,7 @@ mod tests {
         let scalars = [zero, one, x.clone(), small.clone()];
         assert_commutative_ring_laws(&scalars);
         assert_normed_ring_laws(&scalars);
+        assert_ntt_isomorphism_laws::<MlDsaRing, MlDsaNtt>(&scalars);
 
         let v0 = MlDsaModule::<4>::zero();
         let v1 = MlDsaModule::<4>::from_entries([

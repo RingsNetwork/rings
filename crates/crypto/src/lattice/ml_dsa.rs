@@ -28,10 +28,10 @@ use serde::Serialize;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::ecc::types::BoxedPublicKey;
 use crate::entropy::SystemEntropy;
 use crate::error::CryptoError as Error;
 use crate::error::Result;
+use crate::types::BoxedPublicKey;
 
 /// Seed length in bytes for `ML-DSA-44` (`ξ`, FIPS 204 §6.1).
 pub const ML_DSA_44_SEED_BYTES: usize = 32;
@@ -46,7 +46,7 @@ pub const ML_DSA_44_SIGNATURE_BYTES: usize = 2420;
 pub type MlDsa44PublicKey = BoxedPublicKey<ML_DSA_44_PUBLIC_KEY_BYTES>;
 
 /// Pre-decoded FIPS 204 `ML-DSA-44` verifying key with cached NTT matrix `Â` and transcript hash `tr`.
-pub(super) type MlDsa44VerifyingKey = VerifyingKey<MlDsa44>;
+pub(crate) type MlDsa44VerifyingKey = VerifyingKey<MlDsa44>;
 
 /// Adapter bridging `rand` 0.8's [`RngCore`] + [`CryptoRng`] (including [`SystemEntropy`]
 /// simulation overrides) to `ml-dsa`'s `rand_core` 0.10 [`TryCryptoRng`] trait without enabling
@@ -144,7 +144,7 @@ impl MlDsa44SecretKey {
 
     /// Sign `msg` under FIPS 204 Algorithm 2 with an explicit context `ctx` using hedged
     /// randomness from `rng`, returning the `2,420`-byte signature on the heap.
-    pub(super) fn sign_with_context_and_rng(
+    pub(crate) fn sign_with_context_and_rng(
         &self,
         msg: &[u8],
         ctx: &[u8],
@@ -176,7 +176,7 @@ impl MlDsa44SecretKey {
 
     /// Sign `msg` deterministically under FIPS 204 Algorithm 2 (`rnd = 0^32`) with an explicit
     /// context `ctx`, returning the `2,420`-byte signature on the heap.
-    pub(super) fn sign_deterministic_with_context(
+    pub(crate) fn sign_deterministic_with_context(
         &self,
         msg: &[u8],
         ctx: &[u8],
@@ -263,7 +263,7 @@ impl<'de> Deserialize<'de> for MlDsa44SecretKey {
 }
 
 /// Decode a `1,312`-byte [`MlDsa44PublicKey`] onto the heap with pre-expanded `Â` and `tr`.
-pub(super) fn decode_verifying_key(pubkey: &MlDsa44PublicKey) -> Result<Box<MlDsa44VerifyingKey>> {
+pub(crate) fn decode_verifying_key(pubkey: &MlDsa44PublicKey) -> Result<Box<MlDsa44VerifyingKey>> {
     let enc_vk = EncodedVerifyingKey::<MlDsa44>::try_from(pubkey.as_bytes().as_slice())
         .map_err(|_| Error::PublicKeyBadFormat)?;
     Ok(Box::new(VerifyingKey::<MlDsa44>::decode(&enc_vk)))
@@ -271,7 +271,7 @@ pub(super) fn decode_verifying_key(pubkey: &MlDsa44PublicKey) -> Result<Box<MlDs
 
 /// Verify a `2,420`-byte `ML-DSA-44` signature over `msg` with explicit context `ctx` against a
 /// pre-decoded [`MlDsa44VerifyingKey`].
-pub(super) fn verify_decoded_with_context(
+pub(crate) fn verify_decoded_with_context(
     msg: &[u8],
     ctx: &[u8],
     sig: &[u8],

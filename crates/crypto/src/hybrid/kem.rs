@@ -2,7 +2,7 @@
 //! (`Secp256k1MlKem768`).
 //!
 //! Basis & Security Laws:
-//! - **Tightness**: [`Secp256k1MlKem768PublicKey`](crate::lattice::kem::Secp256k1MlKem768PublicKey) validates both the SEC1 compressed non-identity
+//! - **Tightness**: [`Secp256k1MlKem768PublicKey`](crate::hybrid::kem::Secp256k1MlKem768PublicKey) validates both the SEC1 compressed non-identity
 //!   `secp256k1` curve point (`NonIdentityPoint<Secp256k1>`) and the FIPS 203 §7.2 `ML-KEM-768`
 //!   modulus check (`EncapsulationKey768::new`) once at construction and deserialization, caching
 //!   the parsed heap-boxed `EncapsulationKey768`.
@@ -43,12 +43,12 @@ use zeroize::Zeroizing;
 use crate::ecc::group::Secp256k1;
 use crate::ecc::prime_order::NonIdentityPoint;
 use crate::ecc::prime_order::NonZeroScalar;
-use crate::ecc::types::BoxedPublicKey;
-use crate::ecc::PublicKey;
 use crate::ecc::SecretKey;
 use crate::entropy::SystemEntropy;
 use crate::error::CryptoError as Error;
 use crate::error::Result;
+use crate::types::BoxedPublicKey;
+use crate::types::PublicKey;
 
 /// Seed byte length for `ML-KEM-768` (`d ‖ z`, 64 bytes; FIPS 203 §7.1).
 pub const ML_KEM_768_SEED_BYTES: usize = 64;
@@ -85,7 +85,7 @@ fn compute_kem_commitment_digest(secp256k1: PublicKey<33>, ml_kem_768: &[u8]) ->
     buf.extend_from_slice(DELEGATEE_KEM_COMMITMENT_DOMAIN);
     buf.extend_from_slice(&secp256k1.0);
     buf.extend_from_slice(ml_kem_768);
-    crate::ecc::keccak256(&buf)
+    crate::hash::keccak256(&buf)
 }
 
 /// Heap-allocated `ML-KEM-768` encapsulation public key (`1,184` bytes).

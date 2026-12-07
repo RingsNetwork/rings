@@ -1,12 +1,12 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::crypto::lattice::ml_dsa::MlDsa44PublicKey;
+use crate::crypto::slh_dsa::SlhDsa128sPublicKey;
 use crate::dht::Did;
 use crate::ecc::keys::AccountVerifier;
 use crate::ecc::keys::SignatureAlgorithm;
 use crate::ecc::keys::VerificationPublicKey;
-use crate::ecc::signers::ml_dsa::MlDsa44PublicKey;
-use crate::ecc::signers::slh_dsa::SlhDsa128sPublicKey;
 use crate::ecc::PublicKey;
 use crate::error::Error;
 use crate::error::Result;

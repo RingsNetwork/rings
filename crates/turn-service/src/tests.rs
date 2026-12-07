@@ -5,10 +5,10 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::ecc::keccak256;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::SecretKey;
 use rings_core::message::MessageSigner;
 use rings_core::swarm::OfferReply;

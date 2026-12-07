@@ -14,9 +14,9 @@ use rand::rngs::StdRng;
 use rand::Rng;
 use rand::RngCore;
 use rand::SeedableRng;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 
 use super::cell::Charged;
 use super::cell::OnionAdmittedCell;

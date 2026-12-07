@@ -797,7 +797,9 @@ impl Swarm {
         if !offer_payload
             .verify_transaction_and_payload_at(self.network_id(), self.transport.now_ms())
         {
-            return Err(Error::VerifySignatureFailed);
+            return Err(Error::Crypto(
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
+            ));
         }
 
         let Message::Connect(msg) = offer_payload.transaction.data()? else {
@@ -866,7 +868,9 @@ impl Swarm {
         if !offer_payload
             .verify_transaction_and_payload_at(self.network_id(), self.transport.now_ms())
         {
-            return Err(Error::VerifySignatureFailed);
+            return Err(Error::Crypto(
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
+            ));
         }
 
         let Message::Connect(msg) = offer_payload.transaction.data()? else {
@@ -988,7 +992,9 @@ impl Swarm {
         if !answer_payload
             .verify_transaction_and_payload_at(self.network_id(), self.transport.now_ms())
         {
-            return Err(Error::VerifySignatureFailed);
+            return Err(Error::Crypto(
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
+            ));
         }
 
         let Message::Connect(ref msg) = answer_payload.transaction.data()? else {
@@ -1082,7 +1088,9 @@ impl Swarm {
         if !answer_payload
             .verify_transaction_and_payload_at(self.network_id(), self.transport.now_ms())
         {
-            return Err(Error::VerifySignatureFailed);
+            return Err(Error::Crypto(
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
+            ));
         }
 
         let Message::Connect(ref msg) = answer_payload.transaction.data()? else {

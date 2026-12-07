@@ -171,7 +171,7 @@ where S: Borrow<DelegateeKey>
     }
 
     /// The hybrid `Secp256k1MlKem768PublicKey` committed by the session this authority signs with.
-    pub fn kem_public_key(&self) -> Result<crate::ecc::kem::Secp256k1MlKem768PublicKey> {
+    pub fn kem_public_key(&self) -> Result<crate::crypto::hybrid::kem::Secp256k1MlKem768PublicKey> {
         self.delegatee_key().kem_public_key()
     }
 

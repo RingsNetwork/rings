@@ -13,7 +13,7 @@ pub enum CryptoError {
     EccSerializeFailed,
 
     /// Deserialize affine failed.
-    #[error("desrialize affine failed")]
+    #[error("deserialize affine failed")]
     EccDeserializeFailed,
 
     /// Failed to initialize curve hasher.
@@ -21,7 +21,7 @@ pub enum CryptoError {
     CurveHasherInitFailed,
 
     /// Failed to hash data into curve.
-    #[error("Failed to hash data into cruve")]
+    #[error("Failed to hash data into curve")]
     CurveHasherFailed,
 
     /// Ed25519/EdDSA pubkey bad format.
@@ -69,12 +69,12 @@ pub enum CryptoError {
     Decode,
 
     /// Invalid hexadecimal string.
-    #[error("Invalid hexadecimal id in directory cache")]
-    BadHexInCache(#[from] hex::FromHexError),
+    #[error("Invalid hexadecimal string")]
+    BadHex(#[from] hex::FromHexError),
 
     /// Slice conversion error when decoding fixed-length byte arrays.
-    #[error("Invalid hexadecimal id in directory cache")]
-    BadArrayInCache(#[from] std::array::TryFromSliceError),
+    #[error("Invalid fixed-length byte slice")]
+    BadArray(#[from] std::array::TryFromSliceError),
 
     /// Codec serialization error.
     #[error("Codec serialization error")]

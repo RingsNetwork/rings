@@ -79,6 +79,20 @@ impl LivenessSampleCounters {
     }
 }
 
+impl crate::algebra::Semigroup for LivenessSampleCounters {
+    fn combine(self, other: Self) -> Self {
+        LivenessSampleCounters::combine(self, other)
+    }
+}
+
+impl crate::algebra::Monoid for LivenessSampleCounters {
+    fn empty() -> Self {
+        Self::default()
+    }
+}
+
+impl crate::algebra::CommutativeMonoid for LivenessSampleCounters {}
+
 /// Pure observation of ring well-formedness, orphan rate, and multi-hop routing convergence
 /// across `live_nodes`.
 pub(super) fn sample_ring_liveness_and_lookups(

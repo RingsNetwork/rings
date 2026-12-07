@@ -30,10 +30,10 @@ use std::sync::PoisonError;
 use std::sync::RwLock;
 
 use rand::RngCore;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::delegation::DelegateeKey;
 use rings_core::delegation::Delegation;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::swarm::signing_horizon_ms;
 #[cfg(test)]
 use rings_core::utils::SystemEntropy;

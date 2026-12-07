@@ -6,11 +6,6 @@ use rand_hc::Hc128Rng;
 use sha2::Digest;
 use sha2::Sha256;
 
-use super::hybrid::Secp256k1MlDsa44PublicKey;
-use super::hybrid::Secp256k1MlDsa44SecretKey;
-use super::hybrid::HYBRID_SIGNATURE_BYTES;
-use super::hybrid::HYBRID_SIG_PUBLIC_KEY_BYTES;
-use super::hybrid::HYBRID_SIG_SEED_BYTES;
 use super::kem::MlKem768PublicKey;
 use super::kem::Secp256k1MlKem768Ciphertext;
 use super::kem::Secp256k1MlKem768PublicKey;
@@ -21,21 +16,26 @@ use super::kem::HYBRID_KEM_SEED_BYTES;
 use super::kem::HYBRID_KEM_SHARED_SECRET_BYTES;
 use super::kem::ML_KEM_768_PUBLIC_KEY_BYTES;
 use super::kem::ML_KEM_768_SEED_BYTES;
-use super::ml_dsa;
-use super::ml_dsa::MlDsa44PublicKey;
-use super::ml_dsa::MlDsa44SecretKey;
-use super::ml_dsa::ML_DSA_44_PUBLIC_KEY_BYTES;
-use super::ml_dsa::ML_DSA_44_SEED_BYTES;
-use super::ml_dsa::ML_DSA_44_SIGNATURE_BYTES;
-use crate::ecc::keccak256;
-use crate::ecc::PublicKey;
+use super::sig::Secp256k1MlDsa44PublicKey;
+use super::sig::Secp256k1MlDsa44SecretKey;
+use super::sig::HYBRID_SIGNATURE_BYTES;
+use super::sig::HYBRID_SIG_PUBLIC_KEY_BYTES;
+use super::sig::HYBRID_SIG_SEED_BYTES;
 use crate::ecc::SecretKey;
+use crate::hash::keccak256;
+use crate::lattice::ml_dsa;
+use crate::lattice::ml_dsa::MlDsa44PublicKey;
+use crate::lattice::ml_dsa::MlDsa44SecretKey;
+use crate::lattice::ml_dsa::ML_DSA_44_PUBLIC_KEY_BYTES;
+use crate::lattice::ml_dsa::ML_DSA_44_SEED_BYTES;
+use crate::lattice::ml_dsa::ML_DSA_44_SIGNATURE_BYTES;
 use crate::slh_dsa;
 use crate::slh_dsa::SlhDsa128sSecretKey;
 use crate::slh_dsa::SLH_DSA_SHA2_128S_PUBLIC_KEY_BYTES;
 use crate::slh_dsa::SLH_DSA_SHA2_128S_SECRET_KEY_BYTES;
 use crate::slh_dsa::SLH_DSA_SHA2_128S_SEED_PART_BYTES;
 use crate::slh_dsa::SLH_DSA_SHA2_128S_SIGNATURE_BYTES;
+use crate::types::PublicKey;
 
 #[test]
 fn pq_types_keep_pointer_sized_or_small_stack_footprint_for_wasm() {

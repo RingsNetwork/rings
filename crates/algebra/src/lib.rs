@@ -30,6 +30,8 @@
 //!
 //! The public surface is intentionally small:
 //!
+//! - [`Semigroup`], [`Monoid`], and [`CommutativeMonoid`] model associative
+//!   aggregation and monoidal composition.
 //! - [`Zero`] and [`One`] name additive and multiplicative identities together
 //!   with the operations whose identities they are.
 //! - [`AbelianGroup`] is the additive structure used by Chord identifiers and
@@ -63,6 +65,8 @@ mod module;
 mod module_lattice;
 /// Commutative ring traits and law witnesses.
 mod ring;
+/// Semigroup and monoid traits and law witnesses.
+mod semigroup;
 
 pub use field::Field;
 pub use group::AbelianGroup;
@@ -75,6 +79,9 @@ pub use module_lattice::NormedRing;
 pub use module_lattice::NttDomain;
 pub use ring::CommutativeRing;
 pub use ring::One;
+pub use semigroup::CommutativeMonoid;
+pub use semigroup::Monoid;
+pub use semigroup::Semigroup;
 
 /// Unconditionally exported algebraic law witnesses for downstream test suites.
 pub mod laws {
@@ -87,6 +94,9 @@ pub mod laws {
     pub use crate::module_lattice::assert_normed_ring_laws;
     pub use crate::module_lattice::assert_ntt_isomorphism_laws;
     pub use crate::ring::assert_commutative_ring_laws;
+    pub use crate::semigroup::assert_commutative_monoid_laws;
+    pub use crate::semigroup::assert_monoid_laws;
+    pub use crate::semigroup::assert_semigroup_laws;
 }
 
 #[cfg(test)]

@@ -14,16 +14,22 @@
 //! Pure cryptographic primitives for Rings.
 //!
 //! This crate separates Rings' cryptographic layer from the DHT, transport, and
-//! storage runtime in `rings-core`:
+//! storage runtime in `rings-core`, with strict internal layering:
 //!
+//! - [`types`] and [`hash`] provide algorithm-neutral key-byte containers
+//!   ([`types::PublicKey`], [`types::BoxedPublicKey`], [`types::PublicKeyAddress`],
+//!   [`types::HashStr`]) and hash/address helpers ([`hash::keccak256`],
+//!   [`hash::domain_separated_address`]).
 //! - [`ecc`] provides classical elliptic-curve groups, prime-order carriers,
 //!   ElGamal group and AEAD encryption, and classical signature schemes
 //!   (`secp256k1`, `eip191`, `bip137`, `ed25519`, `secp256r1`, `bls`).
 //! - [`lattice`] provides algebraic cyclotomic ring and free-module carriers
-//!   together with NIST post-quantum lattice primitives (`ML-KEM-768` hybrid
-//!   KEM-AEAD, `ML-DSA-44`, and `secp256k1` + `ML-DSA-44` hybrid signatures).
+//!   (including FIPS 203/204 NTT domains) together with pure NIST FIPS 204
+//!   `ML-DSA-44` signatures, with zero dependency on [`ecc`].
 //! - [`slh_dsa`] provides NIST FIPS 205 stateless hash-based signatures
-//!   (`SLH-DSA-SHA2-128s`).
+//!   (`SLH-DSA-SHA2-128s`), with zero dependency on [`ecc`] or [`lattice`].
+//! - [`hybrid`] composes [`ecc`] and [`lattice`] into post-quantum hybrid
+//!   schemes (`Secp256k1MlKem768` KEM-AEAD and `Secp256k1MlDsa44` signatures).
 //! - [`entropy`] provides the [`entropy::SystemEntropy`] CSPRNG adapter and an
 //!   optional `entropy-override` hook for deterministic simulation replay.
 //! - [`base58_check`] provides checked Base58 decoding without upstream panics.
@@ -37,7 +43,13 @@ pub mod ecc;
 pub mod entropy;
 /// Cryptographic error taxonomy.
 pub mod error;
-/// Algebraic module-lattice abstractions and post-quantum lattice primitives.
+/// Cryptographic hash functions and domain-separated address derivation.
+pub mod hash;
+/// Hybrid classical (`ecc`) + post-quantum (`lattice`) combiners.
+pub mod hybrid;
+/// Algebraic module-lattice abstractions and pure post-quantum lattice primitives.
 pub mod lattice;
 /// NIST FIPS 205 stateless hash-based signature scheme (`SLH-DSA-SHA2-128s`).
 pub mod slh_dsa;
+/// Algorithm-neutral public-key byte containers and address/digest wrappers.
+pub mod types;

@@ -7,6 +7,13 @@ pub use rings_crypto::ecc::signers::eip191;
 pub use rings_crypto::ecc::signers::secp256k1;
 pub use rings_crypto::ecc::signers::secp256r1;
 pub use rings_crypto::ecc::signers::RECOVERABLE_SIGNATURE_LEN;
-pub use rings_crypto::lattice::hybrid;
+#[deprecated(
+    note = "use `rings_crypto::hybrid::sig` or `rings_core::crypto::hybrid::sig` instead"
+)]
+pub use rings_crypto::hybrid::sig as hybrid;
+#[deprecated(
+    note = "use `rings_crypto::lattice::ml_dsa` or `rings_core::crypto::lattice::ml_dsa` instead"
+)]
 pub use rings_crypto::lattice::ml_dsa;
+#[deprecated(note = "use `rings_crypto::slh_dsa` or `rings_core::crypto::slh_dsa` instead")]
 pub use rings_crypto::slh_dsa;

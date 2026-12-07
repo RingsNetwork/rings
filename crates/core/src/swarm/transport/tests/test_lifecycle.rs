@@ -1101,7 +1101,9 @@ async fn test_set_delegatee_key_enforces_signature_and_monotone_horizon() -> Res
     )?;
     assert!(matches!(
         swarm.set_delegatee_key(wrong_delegator),
-        Err(Error::VerifySignatureFailed)
+        Err(Error::Crypto(
+            rings_crypto::error::CryptoError::VerifySignatureFailed
+        ))
     ));
     assert_eq!(
         swarm.transport.delegatee_key().delegatee_public_key(),

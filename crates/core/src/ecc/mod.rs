@@ -25,7 +25,10 @@ pub use rings_crypto::ecc::PublicKey;
 pub use rings_crypto::ecc::PublicKeyAddress;
 pub use rings_crypto::ecc::SecretKey;
 pub use rings_crypto::ecc::SigBytes;
-pub use rings_crypto::lattice::kem;
+#[deprecated(
+    note = "use `rings_crypto::hybrid::kem` or `rings_core::crypto::hybrid::kem` instead"
+)]
+pub use rings_crypto::hybrid::kem;
 
 #[cfg(test)]
 pub(crate) mod tests {

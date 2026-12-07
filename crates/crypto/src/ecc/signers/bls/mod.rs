@@ -279,6 +279,12 @@ pub fn aggregate(signatures: &[Signature]) -> Result<Signature> {
         .try_into()
 }
 
+/// Validate that a 48-byte encoded public key is a valid BLS12-381 G1 curve point.
+pub fn validate_public_key(pubkey: PublicKey<48>) -> Result<()> {
+    let _: G1Projective = pubkey.try_into().map_err(|_| Error::InvalidPublicKey)?;
+    Ok(())
+}
+
 /// Converts a BLS private key to a BLS public key.
 /// Get the public key for this private key. Calculated by pk = g1 * sk.
 pub fn public_key(key: &SecretKey) -> Result<PublicKey<48>> {

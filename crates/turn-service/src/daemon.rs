@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::dht::Did;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_node::error::Error;
 use rings_node::error::Result;
 use rings_node::node::Node;

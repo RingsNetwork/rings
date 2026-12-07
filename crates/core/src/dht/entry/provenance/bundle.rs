@@ -388,7 +388,7 @@ fn resolve_bundle_batches(
     for batch in batches {
         if batch.claim.leaf_count > MAX_MERKLE_LEAVES
             || batch.sig.is_empty()
-            || batch.sig.len() > crate::ecc::signers::slh_dsa::SLH_DSA_SHA2_128S_SIGNATURE_BYTES
+            || batch.sig.len() > crate::crypto::slh_dsa::SLH_DSA_SHA2_128S_SIGNATURE_BYTES
         {
             return Err(Error::DataEntryWriteUnauthorized);
         }
@@ -505,7 +505,7 @@ mod tests {
                 delegation,
                 ttl_ms: 600_000,
                 ts_ms: 1_700_000_000_000 + u64::from(index),
-                sig: vec![0x42; crate::ecc::signers::hybrid::HYBRID_SIGNATURE_BYTES],
+                sig: vec![0x42; crate::crypto::hybrid::sig::HYBRID_SIGNATURE_BYTES],
             },
         }
     }

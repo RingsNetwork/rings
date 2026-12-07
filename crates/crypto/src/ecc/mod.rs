@@ -2,7 +2,6 @@
 use std::convert::TryFrom;
 use std::str::FromStr;
 
-use ethereum_types::H160;
 use hex;
 use k256::ecdsa::RecoveryId;
 use k256::ecdsa::Signature as K256Signature;
@@ -16,8 +15,6 @@ use rand::CryptoRng;
 use rand::RngCore;
 use serde::Deserialize;
 use serde::Serialize;
-use sha2::Digest;
-use sha2::Sha256;
 use subtle::CtOption;
 use zeroize::Zeroizing;
 
@@ -29,8 +26,6 @@ pub mod group;
 pub mod prime_order;
 /// Signature schemes used by DID identity and provider login.
 pub mod signers;
-/// Fixed-width compressed [`PublicKey`] type and serialization adapters.
-pub mod types;
 use elliptic_curve::sec1::FromSec1Point;
 use elliptic_curve::sec1::Sec1Point;
 use elliptic_curve::sec1::ToSec1Point;
@@ -38,8 +33,14 @@ use elliptic_curve::FieldBytes;
 pub use group::*;
 use p256::NistP256;
 use subtle::Choice;
-pub use types::BoxedPublicKey;
-pub use types::PublicKey;
+
+pub use crate::hash::domain_separated_address;
+pub use crate::hash::keccak256;
+pub use crate::types;
+pub use crate::types::BoxedPublicKey;
+pub use crate::types::HashStr;
+pub use crate::types::PublicKey;
+pub use crate::types::PublicKeyAddress;
 
 /// ref <https://docs.rs/web3/0.18.0/src/web3/signing.rs.html#69>
 ///
@@ -47,8 +48,6 @@ pub use types::PublicKey;
 pub type SigBytes = [u8; 65];
 /// Alias PublicKey.
 pub type CurveEle<const SIZE: usize> = PublicKey<SIZE>;
-/// PublicKeyAddress is H160.
-pub type PublicKeyAddress = H160;
 
 /// Secp256k1 secret key bytes.
 ///
@@ -60,51 +59,6 @@ pub struct SecretKey(K256SecretKey);
 impl std::fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("SecretKey").field(&"<redacted>").finish()
-    }
-}
-
-/// Wrap String into HashStr.
-#[derive(Deserialize, Serialize, Debug, Clone, Eq, PartialEq)]
-pub struct HashStr(String);
-
-/// Compute the Keccak-256 hash of input bytes.
-pub fn keccak256(bytes: &[u8]) -> [u8; 32] {
-    use tiny_keccak::Hasher;
-    use tiny_keccak::Keccak;
-    let mut output = [0u8; 32];
-    let mut hasher = Keccak::v256();
-    hasher.update(bytes);
-    hasher.finalize(&mut output);
-    output
-}
-
-/// Derive a 20-byte [`PublicKeyAddress`] from a domain-separated public-key
-/// transcript `algorithm || 0x00 || raw_bytes`.
-pub fn domain_separated_address(algorithm: &str, raw_bytes: &[u8]) -> PublicKeyAddress {
-    let mut transcript = algorithm.as_bytes().to_vec();
-    transcript.push(0);
-    transcript.extend_from_slice(raw_bytes);
-    PublicKeyAddress::from_slice(&keccak256(&transcript)[12..])
-}
-
-impl HashStr {
-    /// Create a hash string wrapper from an existing string value.
-    pub fn new<T: Into<String>>(s: T) -> Self {
-        HashStr(s.into())
-    }
-
-    /// Compute the 160-bit (`20`-byte) truncated SHA-256 digest of raw bytes and encode it as
-    /// lowercase hex (`40` hex chars, matching Chord `Did` ring geometry, #1410).
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        let [prefix @ .., _, _, _, _, _, _, _, _, _, _, _, _]: [u8; 32] = hasher.finalize().into();
-        HashStr(hex::encode(prefix))
-    }
-
-    /// Return the wrapped hash string.
-    pub fn inner(&self) -> String {
-        self.0.clone()
     }
 }
 
@@ -182,15 +136,6 @@ impl TryFrom<PublicKey<33>> for K256AffinePoint {
         Ok(TryInto::<K256PublicKey>::try_into(key)?
             .to_projective()
             .to_affine())
-    }
-}
-
-impl<T> From<T> for HashStr
-where T: Into<String>
-{
-    fn from(s: T) -> Self {
-        let inputs = s.into();
-        HashStr::from_bytes(inputs.as_bytes())
     }
 }
 

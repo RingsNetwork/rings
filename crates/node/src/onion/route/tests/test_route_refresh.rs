@@ -1,9 +1,9 @@
 //! Unit tests for [`OnionRoute::refresh_hop_keys`] across in-process session/KEM key rotations
 //! (#1404, #1410).
 
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
 use rings_core::delegation::DelegateeKey;
-use rings_core::ecc::kem::Secp256k1MlKem768PublicKey;
-use rings_core::ecc::kem::Secp256k1MlKem768SecretKey;
 use rings_core::ecc::SecretKey;
 use rings_core::message::DhtProtocolMode;
 use rings_core::message::MessageSigner;

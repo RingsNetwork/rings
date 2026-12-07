@@ -63,6 +63,18 @@ pub fn address(pubkey: &PublicKey<33>) -> PublicKeyAddress {
     domain_separated_address("secp256r1", &pubkey.0)
 }
 
+/// Derive the compressed 33-byte secp256r1 public key corresponding to `secret_key`.
+pub fn public_key(secret_key: &SecretKey) -> Result<PublicKey<33>> {
+    let sk_bytes: FieldBytes<p256::NistP256> = secret_key.into();
+    let signing_key = ecdsa::SigningKey::<p256::NistP256>::from_bytes(&sk_bytes)?;
+    let encoded = signing_key.verifying_key().to_sec1_point(false);
+    let uncompressed = encoded
+        .as_bytes()
+        .get(1..)
+        .ok_or(Error::PublicKeyBadFormat)?;
+    PublicKey::from_u8(uncompressed)
+}
+
 /// sign function with `hash` data. Recover is no needed.
 pub fn sign(sec: &SecretKey, hash: &[u8; 32]) -> Result<[u8; 64]> {
     let sk_bytes: FieldBytes<p256::NistP256> = sec.into();
