@@ -5,7 +5,7 @@
 Rings separates the identity authorizing a signing key from the key that signs individual messages:
 
 - The **delegator** is an external account identified by an account DID or verification key.
-- The **delegatee** is the holder of a generated secp256k1 session signing key, identified by the DID derived from its public key.
+- The **delegatee** is the holder of a generated post-quantum hybrid session keypair (`Secp256k1MlDsa44` for hedged signing with composite public-key digest binding and `Secp256k1MlKem768` for key encapsulation), identified by the DID derived from its public key.
 - A **delegation** is the signed proof that binds the delegatee DID to the delegator and a validity period.
 
 The delegator signs the delegation proof. The delegatee key then signs messages while that delegation is valid. The delegator's private key is not given to the Rings node (unless an operator explicitly configures `delegator_key` in `config.yaml` for automatic in-process renewal).
@@ -14,7 +14,7 @@ A delegation is not a network identifier. The relay transport's `RelaySessionId`
 
 ## External delegators & signature schemes
 
-Six account verification algorithms are supported across native, browser, and FFI hosts:
+Eight account verification algorithms are supported across native, browser, and FFI hosts:
 
 | `account_type` | Curve / standard | Signature size | Typical source |
 |---|---|---|---|
@@ -24,6 +24,8 @@ Six account verification algorithms are supported across native, browser, and FF
 | `secp256r1` | NIST P-256 | 64 bytes (`r \|\| s`) | WebCrypto P-256 |
 | `ed25519` | Ed25519 | 64 bytes | Phantom / Solana wallet |
 | `bls12-381` | BLS12-381 | 96 bytes | BLS threshold / validator keys |
+| `ml-dsa-44` | NIST FIPS 204 (ML-DSA-44) | 2,420 bytes | Pure post-quantum lattice identity |
+| `slh-dsa-sha2-128s` | NIST FIPS 205 (SLH-DSA-SHA2-128s) | 7,856 bytes | Stateless hash-based post-quantum identity |
 
 ## Validity window, signing horizon & rotation
 
