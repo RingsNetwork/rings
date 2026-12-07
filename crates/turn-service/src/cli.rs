@@ -78,29 +78,7 @@ pub enum Commands {
     /// Start the TURN server and full Rings foreground node (persistent `NodeStores`, bootstrap
     /// supervisor, JSON-RPC endpoints, delegation horizon, `TurnServiceDescriptor` DHT publisher,
     /// and `turn.ticket` onion `invoke` handler).
-    Run {
-        /// Path to the `TurnServiceDaemonConfig` YAML file.
-        #[arg(short, long)]
-        config: PathBuf,
-        /// Optional root directory overriding `node.data_storage` and `node.measure_storage`.
-        #[arg(long)]
-        storage_path: Option<String>,
-        /// Optional storage capacity override applied when `--storage-path` is set.
-        #[arg(long)]
-        storage_capacity: Option<u32>,
-        /// Optional seed file or URL whose peers are appended to `node.bootstrap.peers`.
-        #[arg(long)]
-        bootstrap_seed: Option<String>,
-        /// Optional API authentication token file path override.
-        #[arg(long)]
-        api_token_path: Option<String>,
-        /// Optional allowed CORS origin(s) for the HTTP JSON-RPC endpoints.
-        #[arg(long = "api-allowed-origin")]
-        api_allowed_origins: Vec<String>,
-        /// Allow binding the external HTTP JSON-RPC API on non-loopback addresses.
-        #[arg(long)]
-        allow_remote_external_api: bool,
-    },
+    Run(RunArgs),
     /// Discover live signed TURN services advertised on the `turn_services` DHT registry via a
     /// running `rings` or `rings-turn-service` node.
     Lookup(LookupArgs),
@@ -110,6 +88,32 @@ pub enum Commands {
     /// Operator helper minting `turn://tkt-…:<pass>@host:port` stateless AEAD TURN lease tickets
     /// from `ticket_key` into RFC 5766 `username:credential` URLs and W3C `RTCIceServer` objects.
     Sign(SignArgs),
+}
+
+/// CLI arguments for `rings-turn-service run`.
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// Path to the `TurnServiceDaemonConfig` YAML file.
+    #[arg(short, long)]
+    config: PathBuf,
+    /// Optional root directory overriding `node.data_storage` and `node.measure_storage`.
+    #[arg(long)]
+    storage_path: Option<String>,
+    /// Optional storage capacity override applied when `--storage-path` is set.
+    #[arg(long)]
+    storage_capacity: Option<u32>,
+    /// Optional seed file or URL whose peers are appended to `node.bootstrap.peers`.
+    #[arg(long)]
+    bootstrap_seed: Option<String>,
+    /// Optional API authentication token file path override.
+    #[arg(long)]
+    api_token_path: Option<String>,
+    /// Optional allowed CORS origin(s) for the HTTP JSON-RPC endpoints.
+    #[arg(long = "api-allowed-origin")]
+    api_allowed_origins: Vec<String>,
+    /// Allow binding the external HTTP JSON-RPC API on non-loopback addresses.
+    #[arg(long)]
+    allow_remote_external_api: bool,
 }
 
 /// Shared connection arguments targeting a running `rings` or `rings-turn-service` node's internal
@@ -493,18 +497,9 @@ fn run_init_command(
 }
 
 /// Execute `rings-turn-service run`.
-#[allow(clippy::too_many_arguments)]
-async fn run_daemon_command(
-    config: PathBuf,
-    storage_path: Option<String>,
-    storage_capacity: Option<u32>,
-    bootstrap_seed: Option<String>,
-    api_token_path: Option<String>,
-    api_allowed_origins: Vec<String>,
-    allow_remote_external_api: bool,
-) -> anyhow::Result<()> {
-    let expanded_config = expand_home(&config)
-        .with_context(|| format!("expanding config path {}", config.display()))?;
+async fn run_daemon_command(args: RunArgs) -> anyhow::Result<()> {
+    let expanded_config = expand_home(&args.config)
+        .with_context(|| format!("expanding config path {}", args.config.display()))?;
     let config_path_str = expanded_config.to_string_lossy().to_string();
     let raw = fs::read_to_string(&expanded_config)
         .with_context(|| format!("reading config from {}", expanded_config.display()))?;
@@ -519,18 +514,18 @@ async fn run_daemon_command(
                 expanded_config.display()
             )
         })?;
-    if let Some(source) = bootstrap_seed {
+    if let Some(source) = args.bootstrap_seed {
         let seed = Seed::load(source.as_str())
             .await
             .with_context(|| format!("loading bootstrap seed {source}"))?;
         daemon_cfg.node.bootstrap.peers.extend(seed.peers);
     }
     let mut options = NativeNodeRunOptions::new(config_path_str, daemon_cfg.node);
-    options.storage_path = storage_path;
-    options.storage_capacity = storage_capacity;
-    options.api_token_path_override = api_token_path;
-    options.api_allowed_origins_override = api_allowed_origins;
-    options.allow_remote_external_api_override = allow_remote_external_api;
+    options.storage_path = args.storage_path;
+    options.storage_capacity = args.storage_capacity;
+    options.api_token_path_override = args.api_token_path;
+    options.api_allowed_origins_override = args.api_allowed_origins;
+    options.allow_remote_external_api_override = args.allow_remote_external_api;
     run_turn_service_daemon(options, daemon_cfg.turn_service).await
 }
 
@@ -586,7 +581,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
 /// Execute a `rings-turn-service` subcommand.
 pub async fn run_command(command: Commands) -> anyhow::Result<()> {
     let default_filter = match &command {
-        Commands::Init { .. } | Commands::Run { .. } => "info",
+        Commands::Init { .. } | Commands::Run(_) => "info",
         Commands::Lookup(_) | Commands::Ticket(_) | Commands::Sign(_) => "error",
     };
     let _ = tracing_subscriber::fmt()
@@ -602,26 +597,7 @@ pub async fn run_command(command: Commands) -> anyhow::Result<()> {
             delegatee_key,
             public_ip,
         } => run_init_command(output, delegatee_key, public_ip),
-        Commands::Run {
-            config,
-            storage_path,
-            storage_capacity,
-            bootstrap_seed,
-            api_token_path,
-            api_allowed_origins,
-            allow_remote_external_api,
-        } => {
-            run_daemon_command(
-                config,
-                storage_path,
-                storage_capacity,
-                bootstrap_seed,
-                api_token_path,
-                api_allowed_origins,
-                allow_remote_external_api,
-            )
-            .await
-        }
+        Commands::Run(args) => run_daemon_command(args).await,
         Commands::Lookup(args) => {
             let client = build_rpc_client(&args.client)?;
             let services = lookup_turn_services_via_rpc(&client, args.include_expired)

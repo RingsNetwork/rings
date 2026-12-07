@@ -51,7 +51,7 @@ impl NodeCommand {
 impl RunCommand {
     /// Run the node in the foreground until a signal or a service stops it.
     async fn run(mut self) -> anyhow::Result<()> {
-        let config_path = self.config_args.config.clone();
+        let config_path = std::mem::take(&mut self.config_args.config);
         let mut c = config::Config::read_fs(&config_path)?;
         apply_run_overrides(&mut c, &mut self, &config_path).await?;
         let mut options = NativeNodeRunOptions::new(config_path, c);
@@ -158,6 +158,7 @@ async fn apply_run_overrides(
     Ok(())
 }
 
+/// Parse CLI onion-exit target allow/deny strings into validated [`OnionExitTarget`]s.
 fn parse_onion_exit_targets(targets: Vec<String>) -> anyhow::Result<Vec<OnionExitTarget>> {
     let mut parsed = Vec::with_capacity(targets.len());
     for target in targets {
@@ -167,6 +168,7 @@ fn parse_onion_exit_targets(targets: Vec<String>) -> anyhow::Result<Vec<OnionExi
 }
 
 impl PubsubCommand {
+    /// Subscribe to a topic and relay stdin lines to the topic until EOF.
     async fn run(self) -> anyhow::Result<()> {
         let mut stdin = io::BufReader::new(io::stdin()).lines();
 
@@ -196,6 +198,7 @@ impl PubsubCommand {
 }
 
 impl ConnectCommand {
+    /// Execute a peer connection or manual handshake subcommand.
     async fn run(self) -> anyhow::Result<()> {
         match self {
             Self::Node(args) => {
@@ -265,6 +268,7 @@ impl ConnectCommand {
 }
 
 impl PeerCommand {
+    /// Execute a peer inspection or disconnection subcommand.
     async fn run(self) -> anyhow::Result<()> {
         match self {
             Self::List(args) => {
@@ -290,6 +294,7 @@ impl PeerCommand {
 }
 
 impl SendCommand {
+    /// Send an application message to a remote DID.
     async fn run(self) -> anyhow::Result<()> {
         match self {
             Self::Message(args) => {
@@ -310,6 +315,7 @@ impl SendCommand {
 }
 
 impl ServiceCommand {
+    /// Register or look up a named service on the DHT.
     async fn run(self) -> anyhow::Result<()> {
         match self {
             Self::Register(args) => {
@@ -335,6 +341,7 @@ impl ServiceCommand {
 }
 
 impl RegistryCommand {
+    /// Query a normalized DHT registry topic.
     async fn run(self) -> anyhow::Result<()> {
         match self {
             Self::Lookup(args) => {
@@ -351,6 +358,7 @@ impl RegistryCommand {
 }
 
 impl OnionCommand {
+    /// Inspect onion exit descriptors or invoke a 1-stage Kleisli onion loop.
     async fn run(self) -> anyhow::Result<()> {
         match self {
             Self::Exits(args) => {
@@ -387,6 +395,7 @@ impl OnionCommand {
 }
 
 impl InitCommand {
+    /// Mint a fresh delegatee key, write a default node config, and initialize its API token.
     fn run(self) -> anyhow::Result<()> {
         let delegatee_key_path = self.delegation_args.new_delegation_then_write_to_fs()?;
         let stored_key_path =
@@ -401,6 +410,7 @@ impl InitCommand {
 }
 
 impl NewDelegationCommand {
+    /// Mint and atomically write a new delegatee signing key.
     fn run(self) -> anyhow::Result<()> {
         self.delegation_args.new_delegation_then_write_to_fs()?;
         Ok(())
@@ -408,6 +418,7 @@ impl NewDelegationCommand {
 }
 
 impl InspectCommand {
+    /// Query and display the running node's swarm inspection snapshot.
     async fn run(self) -> anyhow::Result<()> {
         self.client_args
             .new_client()
@@ -419,7 +430,9 @@ impl InspectCommand {
     }
 }
 
+/// Unit tests for node CLI parsing, overrides, and foreground lifecycle helpers.
 #[cfg(test)]
+#[allow(clippy::missing_docs_in_private_items)]
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;

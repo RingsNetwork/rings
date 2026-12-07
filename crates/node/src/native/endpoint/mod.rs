@@ -204,17 +204,17 @@ pub(crate) fn internal_router(
     });
     let status_state = Arc::new(StatusState { node });
 
-    #[allow(unused_mut)]
-    let mut router = Router::new()
+    let router = Router::new()
         .route("/", post(jsonrpc_io_handler).with_state(jsonrpc_state))
         .route("/status", get(status_handler).with_state(status_state));
     #[cfg(feature = "tun")]
-    if let Some(status) = gateway {
-        router = router.route(
+    let router = match gateway {
+        Some(status) => router.route(
             "/gateway/status",
             get(gateway_status_handler).with_state(Arc::new(GatewayStatusState { status })),
-        );
-    }
+        ),
+        None => router,
+    };
     #[cfg(not(feature = "tun"))]
     let _ = gateway;
     secure_router(router, security, ApiListener::Internal)

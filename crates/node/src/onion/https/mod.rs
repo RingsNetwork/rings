@@ -17,7 +17,9 @@
 //! headers, credentials policy, and extension host permissions still apply. A full arbitrary HTTPS
 //! exit must run in a browser-extension or native context that grants those fetch permissions.
 
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use bytes::Bytes;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use futures::channel::oneshot;
 use serde::Deserialize;
 use serde::Serialize;
@@ -33,6 +35,7 @@ pub(crate) use self::client::ONION_HTTPS_RESPONSE_TIMEOUT;
 use self::limits::checked_status_code;
 #[cfg(all(test, rings_native))]
 use self::limits::drive_cancellable_https_fetch;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use self::limits::https_response_body_limit;
 #[cfg(all(test, rings_native))]
 use self::limits::CancellableHttpsFetch;
@@ -40,7 +43,7 @@ use self::limits::CancellableHttpsFetch;
 use self::limits::FetchCancelTarget;
 #[cfg(all(test, rings_native))]
 use self::limits::FetchCancellationGuard;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 use self::native::execute_https_request;
 #[cfg(all(test, rings_native))]
 use self::native::is_native_transport_managed_header;
@@ -50,18 +53,26 @@ use self::native::native_fetch_with_timeout;
 use self::native::NativeHttpsEgress;
 use crate::error::Error;
 use crate::error::Result;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use crate::onion::exit_accounting::OnionExitAccounting;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use crate::onion::proxy::OnionProxyTarget;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use crate::onion::session::serve::OnionWorld;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use crate::onion::session::serve::OnionWorldReader;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use crate::onion::session::serve::OnionWorldWriter;
 use crate::onion::OnionExitFailure;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use crate::onion::OnionExitPolicy;
 
 /// The default and largest response body an exit fetches for one request.
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 const DEFAULT_HTTPS_RESPONSE_BODY_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The largest encoded request an exit buffers for one session.
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 const MAX_HTTPS_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 /// One HTTPS request of a fetch session; its authority is the session's target.
@@ -103,6 +114,7 @@ pub(crate) fn encode_request(request: &OnionHttpsRequest) -> Result<Vec<u8>> {
 }
 
 /// Encode an outcome, the world-to-client stream of a fetch.
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 pub(crate) fn encode_outcome(outcome: &OnionHttpsOutcome) -> Result<Vec<u8>> {
     rings_codec::serialize(outcome).map_err(|_| Error::EncodeError)
 }
@@ -114,6 +126,7 @@ pub(crate) fn decode_outcome(bytes: &[u8]) -> Result<OnionHttpsOutcome> {
 
 /// Where a fetch world's requests leave: the platform's fetch, or a test's function of the
 /// target and the request.
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 #[derive(Clone, Copy)]
 pub(crate) enum OnionHttpsEgress {
     /// The platform's fetch (`native` or `browser`).
@@ -124,6 +137,7 @@ pub(crate) enum OnionHttpsEgress {
 }
 
 /// The fetch world of an `https` exit: a session's request, fetched once its stream ends.
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 pub(crate) struct OnionHttpsWorld {
     /// The exit policy targets are admitted under.
     policy: OnionExitPolicy,
@@ -133,6 +147,7 @@ pub(crate) struct OnionHttpsWorld {
     egress: OnionHttpsEgress,
 }
 
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 impl OnionHttpsWorld {
     /// The fetch world of an exit under `policy` and `accounting`, fetching through the platform.
     pub(crate) const fn new(policy: OnionExitPolicy, accounting: OnionExitAccounting) -> Self {
@@ -154,6 +169,7 @@ impl OnionHttpsWorld {
 }
 
 /// The write half of a fetch: it buffers the encoded request and hands it over at `fin`.
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 pub(crate) struct OnionHttpsWriter {
     /// The request bytes so far.
     request: Vec<u8>,
@@ -162,6 +178,7 @@ pub(crate) struct OnionHttpsWriter {
 }
 
 /// The read half of a fetch: it waits for the request, fetches, and serves the encoded outcome.
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 pub(crate) struct OnionHttpsReader {
     /// The session's target, the fetch's authority.
     target: OnionProxyTarget,
@@ -177,6 +194,7 @@ pub(crate) struct OnionHttpsReader {
     outcome: Bytes,
 }
 
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 #[cfg_attr(rings_browser, async_trait::async_trait(?Send))]
 #[cfg_attr(rings_native, async_trait::async_trait)]
 impl OnionWorld for OnionHttpsWorld {
@@ -202,6 +220,7 @@ impl OnionWorld for OnionHttpsWorld {
     }
 }
 
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 #[cfg_attr(rings_browser, async_trait::async_trait(?Send))]
 #[cfg_attr(rings_native, async_trait::async_trait)]
 impl OnionWorldWriter for OnionHttpsWriter {
@@ -221,6 +240,7 @@ impl OnionWorldWriter for OnionHttpsWriter {
     }
 }
 
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 #[cfg_attr(rings_browser, async_trait::async_trait(?Send))]
 #[cfg_attr(rings_native, async_trait::async_trait)]
 impl OnionWorldReader for OnionHttpsReader {
@@ -249,8 +269,10 @@ impl OnionWorldReader for OnionHttpsReader {
     }
 }
 
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 impl OnionHttpsReader {
     /// Fetch `request` at the session's target through the reader's egress.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     async fn fetch(&self, request: &OnionHttpsRequest) -> Result<OnionHttpsResponse> {
         match self.egress {
             OnionHttpsEgress::Platform => {
@@ -266,6 +288,7 @@ impl OnionHttpsReader {
 /// body chunks against the policy's byte budget as they arrive, and refusing past it: the
 /// budget holds across every concurrent fetch, and these are the reader's own records (every
 /// world records what it reads; the session shell records only writes).
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 async fn fetch(
     target: &OnionProxyTarget,
     request: &OnionHttpsRequest,
@@ -292,6 +315,7 @@ async fn fetch(
 ///
 /// The validated session target is the sole authority source, and message framing / hop-by-hop
 /// headers belong to the exit's HTTP client (`reqwest` on native, `fetch` on browser).
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 pub(crate) fn is_transport_managed_header(name: &str) -> bool {
     [
         "host",
@@ -355,6 +379,7 @@ mod tests;
 #[cfg(rings_browser)]
 mod browser;
 mod client;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 mod limits;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 mod native;

@@ -366,8 +366,28 @@ fn execute_mint(args: &MintArgs) -> Result<String, String> {
     }
 }
 
+/// Algebraic error type returned by `rings-turn` CLI entrypoints.
+#[derive(Debug, thiserror::Error)]
+pub enum TurnCliError {
+    /// Invalid command-line or server configuration.
+    #[error("invalid rings-turn configuration: {0}")]
+    InvalidConfig(String),
+    /// Failure while minting stateless TURN lease credentials.
+    #[error("failed to mint TURN credentials: {0}")]
+    Mint(String),
+    /// Failure while starting the TURN server listener.
+    #[error("failed to start rings-turn server: {0}")]
+    Start(#[source] crate::TurnError),
+    /// Failure while closing the TURN server on shutdown.
+    #[error("error while closing rings-turn server: {0}")]
+    Close(#[source] crate::TurnError),
+    /// Failure writing CLI output to stdout.
+    #[error("failed to write minted TURN URL to stdout: {0}")]
+    Output(#[source] std::io::Error),
+}
+
 /// Execute the parsed standalone `rings-turn` CLI invocation.
-pub async fn run_cli(cli: Cli) -> std::result::Result<(), String> {
+pub async fn run_cli(cli: Cli) -> std::result::Result<(), TurnCliError> {
     let default_level = if cli.command.is_some() {
         "error"
     } else {
@@ -383,27 +403,27 @@ pub async fn run_cli(cli: Cli) -> std::result::Result<(), String> {
 }
 
 /// Execute `rings-turn mint` and write the minted TURN URL(s) to stdout.
-pub fn run_mint(mint_args: &MintArgs) -> std::result::Result<(), String> {
+pub fn run_mint(mint_args: &MintArgs) -> std::result::Result<(), TurnCliError> {
     use std::io::Write as _;
 
     init_tracing("error");
-    let signed = execute_mint(mint_args)?;
+    let signed = execute_mint(mint_args).map_err(TurnCliError::Mint)?;
     let mut out = std::io::stdout().lock();
     out.write_all(signed.as_bytes())
         .and_then(|()| out.write_all(b"\n"))
-        .map_err(|error| format!("failed to write minted TURN URL to stdout: {error}"))
+        .map_err(TurnCliError::Output)
 }
 
 /// Run the standalone `rings-turn` server until Ctrl-C.
-pub async fn run_server(server_args: ServerArgs) -> std::result::Result<(), String> {
+pub async fn run_server(server_args: ServerArgs) -> std::result::Result<(), TurnCliError> {
     init_tracing("info");
     let (config, has_static_ticket_key) = server_args
         .into_config()
-        .map_err(|error| format!("invalid rings-turn configuration: {error}"))?;
+        .map_err(TurnCliError::InvalidConfig)?;
 
     let server = TurnServer::start(config)
         .await
-        .map_err(|error| format!("failed to start rings-turn server: {error}"))?;
+        .map_err(TurnCliError::Start)?;
 
     let turn_endpoint = format!("turn://{}", server.advertised_addr());
     if !has_static_ticket_key {
@@ -425,10 +445,7 @@ pub async fn run_server(server_args: ServerArgs) -> std::result::Result<(), Stri
     }
 
     tracing::info!("shutting down rings-turn server");
-    server
-        .close()
-        .await
-        .map_err(|error| format!("error while closing rings-turn server: {error}"))
+    server.close().await.map_err(TurnCliError::Close)
 }
 
 /// Initialize stderr tracing subscriber once with `default_level` fallback.

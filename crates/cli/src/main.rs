@@ -1,5 +1,8 @@
 //! Unified Rings Network command-line entrypoint (`rings-cli`).
 
+#![deny(missing_docs)]
+#![deny(clippy::missing_docs_in_private_items)]
+
 #[cfg(not(any(feature = "node", feature = "tui", feature = "turn")))]
 compile_error!("rings-cli requires at least one feature: `node`, `tui`, or `turn`");
 
@@ -13,11 +16,14 @@ use rings_node::logging::init_logging;
 
 /// Top-level command-line parser composing enabled feature subcommands.
 mod cli;
+/// Node-specific CLI argument definitions.
 #[cfg(feature = "node")]
 mod node_cli;
+/// Node-specific subcommand execution handlers.
 #[cfg(feature = "node")]
 mod node_exec;
 
+/// Parse CLI arguments, build the selected Tokio runtime, and execute the command.
 fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
 
@@ -26,6 +32,7 @@ fn main() -> anyhow::Result<()> {
     runtime.block_on(run(cli))
 }
 
+/// Dispatch the top-level parsed CLI command to its feature handler.
 async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         #[cfg(feature = "node")]
@@ -44,20 +51,19 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
 #[cfg(feature = "turn")]
 impl TurnSubcommand {
+    /// Execute this TURN subcommand.
     async fn run(self) -> anyhow::Result<()> {
         match self {
-            Self::Server(args) => rings_turn::cli::run_server(*args)
-                .await
-                .map_err(|error| anyhow::anyhow!("{error}")),
-            Self::Mint(args) => {
-                rings_turn::cli::run_mint(&args).map_err(|error| anyhow::anyhow!("{error}"))
-            }
+            Self::Server(args) => Ok(rings_turn::cli::run_server(*args).await?),
+            Self::Mint(args) => Ok(rings_turn::cli::run_mint(&args)?),
             Self::Service(service_cmd) => rings_turn_service::cli::run_command(service_cmd).await,
         }
     }
 }
 
+/// Unit tests covering optional `tui` and `turn` CLI subcommand parsing.
 #[cfg(all(test, any(feature = "tui", feature = "turn")))]
+#[allow(clippy::missing_docs_in_private_items)]
 mod feature_cli_tests {
     use clap::Parser;
 

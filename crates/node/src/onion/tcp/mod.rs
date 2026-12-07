@@ -20,31 +20,49 @@
 
 use std::time::Duration;
 
+#[cfg(any(test, feature = "exit"))]
 use bytes::Bytes;
+#[cfg(any(test, feature = "exit"))]
 use bytes::BytesMut;
 use futures::future::select;
 use futures::future::Either;
 use futures::pin_mut;
+#[cfg(any(test, feature = "exit"))]
 use tokio::io::AsyncReadExt;
+#[cfg(any(test, feature = "exit"))]
 use tokio::io::AsyncWriteExt;
+#[cfg(any(test, feature = "exit"))]
 use tokio::net::tcp::OwnedReadHalf;
+#[cfg(any(test, feature = "exit"))]
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpStream;
+#[cfg(any(test, feature = "exit"))]
 use tokio::time::timeout;
+#[cfg(any(test, feature = "exit"))]
 use tokio::time::Instant;
 
+#[cfg(any(test, feature = "exit"))]
 use crate::error::Error;
+#[cfg(any(test, feature = "exit"))]
 use crate::error::Result;
 use crate::extension::transport::RELAY_IDLE_TIMEOUT;
+#[cfg(any(test, feature = "exit"))]
 use crate::onion::exit_accounting::OnionExitAccounting;
 use crate::onion::session::dial::OnionClientStream;
+#[cfg(any(test, feature = "exit"))]
 use crate::onion::session::serve::OnionWorld;
+#[cfg(any(test, feature = "exit"))]
 use crate::onion::session::serve::OnionWorldReader;
+#[cfg(any(test, feature = "exit"))]
 use crate::onion::session::serve::OnionWorldWriter;
 use crate::onion::session::witness::OnionSessionWitness;
+#[cfg(any(test, feature = "exit"))]
 use crate::onion::target::resolve_public_target;
+#[cfg(any(test, feature = "exit"))]
 use crate::onion::OnionExitPolicy;
+#[cfg(any(test, feature = "exit"))]
 use crate::onion::OnionProxyTarget;
+#[cfg(any(test, feature = "exit"))]
 use crate::onion::OnionRouteError;
 
 /// Duplex stream adapter bridging an onion TCP session to `tokio::io`.
@@ -58,14 +76,17 @@ use pump::OnionPumpEnd;
 const TCP_BUF: usize = 30_000;
 
 /// Longest wait for a target to connect.
+#[cfg(any(test, feature = "exit"))]
 const TCP_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The quantum a connect result is delayed to, so a client learns the resolver's and the
 /// target's timing only to this resolution.
+#[cfg(any(test, feature = "exit"))]
 const TCP_OPEN_RESPONSE_QUANTUM_MS: u128 = 250;
 
 /// The instant a connect result that took `now − opened_at` is released at: the next multiple
 /// of the quantum after `opened_at`, at least one quantum.
+#[cfg(any(test, feature = "exit"))]
 fn open_response_deadline(opened_at: Instant, now: Instant) -> Instant {
     let elapsed_ms = now.saturating_duration_since(opened_at).as_millis();
     let quanta = elapsed_ms.div_ceil(TCP_OPEN_RESPONSE_QUANTUM_MS).max(1);
@@ -77,6 +98,7 @@ fn open_response_deadline(opened_at: Instant, now: Instant) -> Instant {
 }
 
 /// Connect the first public address of `target` that answers.
+#[cfg(any(test, feature = "exit"))]
 async fn connect(target: &OnionProxyTarget) -> Result<TcpStream> {
     let addresses = resolve_public_target(target).await?;
     let mut last = None;
@@ -93,11 +115,13 @@ async fn connect(target: &OnionProxyTarget) -> Result<TcpStream> {
 }
 
 /// The failure of the `tcp` world at its target, named as the onion `tcp` layer's.
+#[cfg(any(test, feature = "exit"))]
 fn tcp_target(reason: String) -> Error {
     Error::OnionRouteError(OnionRouteError::TcpTarget(reason))
 }
 
 /// The socket world of a `tcp` exit, whose reads are recorded against the exit's byte policy.
+#[cfg(any(test, feature = "exit"))]
 pub(crate) struct OnionTcpWorld {
     /// The policy whose byte budget the reads are recorded against.
     policy: OnionExitPolicy,
@@ -105,6 +129,7 @@ pub(crate) struct OnionTcpWorld {
     accounting: OnionExitAccounting,
 }
 
+#[cfg(any(test, feature = "exit"))]
 impl OnionTcpWorld {
     /// The socket world recording its reads against `policy` in `accounting`.
     pub(crate) const fn new(policy: OnionExitPolicy, accounting: OnionExitAccounting) -> Self {
@@ -113,6 +138,7 @@ impl OnionTcpWorld {
 }
 
 /// The read half of a connected target, which records every byte it reads.
+#[cfg(any(test, feature = "exit"))]
 pub(crate) struct OnionTcpReader {
     /// The socket half.
     half: OwnedReadHalf,
@@ -125,6 +151,7 @@ pub(crate) struct OnionTcpReader {
 }
 
 /// The write half of a connected target.
+#[cfg(any(test, feature = "exit"))]
 pub(crate) struct OnionTcpWriter(OwnedWriteHalf);
 
 #[cfg(all(test, rings_native))]
@@ -152,6 +179,7 @@ impl OnionTcpWriter {
     }
 }
 
+#[cfg(any(test, feature = "exit"))]
 #[async_trait::async_trait]
 impl OnionWorld for OnionTcpWorld {
     type Reader = OnionTcpReader;
@@ -179,6 +207,7 @@ impl OnionWorld for OnionTcpWorld {
     }
 }
 
+#[cfg(any(test, feature = "exit"))]
 #[async_trait::async_trait]
 impl OnionWorldReader for OnionTcpReader {
     /// Read up to `max` bytes and record them against the byte policy; a spent budget is a
@@ -203,6 +232,7 @@ impl OnionWorldReader for OnionTcpReader {
     }
 }
 
+#[cfg(any(test, feature = "exit"))]
 #[async_trait::async_trait]
 impl OnionWorldWriter for OnionTcpWriter {
     async fn write(&mut self, bytes: Bytes) -> Result<()> {

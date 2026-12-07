@@ -9,16 +9,20 @@ use rings_node::logging::LogLevel;
 #[cfg(feature = "node")]
 pub(crate) use crate::node_cli::NodeCommand;
 
+/// Top-level `rings` command-line arguments.
 #[derive(Parser, Debug)]
 #[command(about, version, author)]
 pub(crate) struct Cli {
+    /// Selected subcommand to execute.
     #[command(subcommand)]
     pub(crate) command: Command,
 
+    /// Logging verbosity for node subcommands.
     #[cfg(feature = "node")]
     #[arg(long, default_value_t = LogLevel::default(), value_enum, env)]
     pub(crate) log_level: LogLevel,
 
+    /// Tokio runtime scheduler flavor for this process.
     #[arg(
         long,
         value_enum,
@@ -29,13 +33,17 @@ pub(crate) struct Cli {
     pub(crate) runtime: RuntimeFlavor,
 }
 
+/// Supported Tokio runtime scheduler flavors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum RuntimeFlavor {
+    /// Multi-threaded work-stealing scheduler.
     MultiThread,
+    /// Single-threaded current-thread scheduler.
     CurrentThread,
 }
 
 impl RuntimeFlavor {
+    /// Build a configured Tokio runtime for this scheduler flavor.
     pub(crate) fn build(self) -> std::io::Result<tokio::runtime::Runtime> {
         match self {
             Self::MultiThread => tokio::runtime::Builder::new_multi_thread()
@@ -48,15 +56,19 @@ impl RuntimeFlavor {
     }
 }
 
+/// Top-level `rings` subcommands assembled from enabled Cargo features.
 #[derive(Subcommand, Debug)]
 #[command(rename_all = "kebab-case")]
 pub(crate) enum Command {
+    /// Rings P2P node daemon and JSON-RPC client subcommands.
     #[cfg(feature = "node")]
     #[command(flatten)]
     Node(NodeCommand),
+    /// Interactive terminal UI for monitoring and controlling a running node.
     #[cfg(feature = "tui")]
     #[command(about = "Launches the interactive Rings Terminal User Interface (TUI).")]
     Tui(Box<rings_tui::config::TuiArgs>),
+    /// Standalone TURN server, overlay TURN service, and TURN ticket client subcommands.
     #[cfg(feature = "turn")]
     #[command(
         about = "Runs the Rings TURN server, TURN overlay service, or TURN ticket client commands.",
@@ -65,6 +77,7 @@ pub(crate) enum Command {
     Turn(TurnSubcommand),
 }
 
+/// Subcommands grouped under `rings turn`.
 #[cfg(feature = "turn")]
 #[derive(Subcommand, Debug)]
 #[command(rename_all = "kebab-case")]

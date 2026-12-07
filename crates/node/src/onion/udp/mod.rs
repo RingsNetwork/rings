@@ -26,7 +26,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 #[cfg(rings_native)]
 use std::sync::atomic::Ordering;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 use std::sync::Arc;
 #[cfg(rings_native)]
 use std::sync::Mutex as SyncMutex;
@@ -37,9 +37,9 @@ use std::time::Duration;
 use bytes::Bytes;
 #[cfg(rings_native)]
 use bytes::BytesMut;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 use rings_core::utils::SharedClock;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 use tokio::net::UdpSocket;
 #[cfg(rings_native)]
 use tokio::sync::Mutex as AsyncMutex;
@@ -47,13 +47,13 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::Notify;
 #[cfg(rings_native)]
 use tokio::time::timeout;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 use tokio::time::Instant;
 use url::Url;
 
 use crate::error::Error;
 use crate::error::Result;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 use crate::onion::exit_accounting::OnionExitAccounting;
 #[cfg(rings_native)]
 use crate::onion::session::dial::OnionClientStream;
@@ -65,13 +65,13 @@ use crate::onion::session::dial::OnionStreamReceiver;
 use crate::onion::session::dial::OnionStreamSender;
 #[cfg(rings_native)]
 use crate::onion::session::dial::ONION_SESSION_OPEN_TIMEOUT;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 use crate::onion::session::serve::OnionWorld;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 use crate::onion::session::serve::OnionWorldReader;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 use crate::onion::session::serve::OnionWorldWriter;
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 use crate::onion::OnionExitPolicy;
 use crate::onion::OnionProxyTarget;
 use crate::onion::OnionRouteError;
@@ -269,23 +269,23 @@ fn parse_ip_from_endpoint_hint(raw: &str) -> Option<IpAddr> {
 pub const MAX_OUTBOUND_DATAGRAMS_PER_SEC: u32 = 2_048;
 
 /// Maximum time allowed for binding a UDP exit socket during session open.
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 const UDP_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Timing quantum in milliseconds to which UDP open responses are rounded.
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 const UDP_OPEN_RESPONSE_QUANTUM_MS: u128 = 250;
 
 /// Maximum ephemeral bind attempts when searching for an even UDP port.
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 const MAX_EVEN_PORT_EPHEMERAL_TRIES: usize = 64;
 
 /// Receive buffer size in bytes for inbound OS UDP datagrams.
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 const MAX_UDP_RECV_DATAGRAM_BYTES: usize = MAX_ONION_UDP_PAYLOAD_BYTES;
 
 /// Maximum buffered reassembly bytes permitted on the exit write half.
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 const MAX_WRITER_REASSEMBLY_BYTES: usize =
     (MAX_ONION_UDP_FRAME_BYTES + ONION_UDP_FRAME_LEN_BYTES) * 4;
 
@@ -301,7 +301,7 @@ fn udp_target(reason: String) -> Error {
 }
 
 /// Compute the next quantized release deadline after `opened_at` for an open response at `now`.
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 fn open_response_deadline(opened_at: Instant, now: Instant) -> Instant {
     let elapsed_ms = now.saturating_duration_since(opened_at).as_millis();
     let quanta = elapsed_ms.div_ceil(UDP_OPEN_RESPONSE_QUANTUM_MS).max(1);
@@ -313,14 +313,14 @@ fn open_response_deadline(opened_at: Instant, now: Instant) -> Instant {
 }
 
 /// Convert a peer `SocketAddr` into an [`OnionProxyTarget`] for exit-policy matching.
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 fn socket_addr_target(addr: SocketAddr) -> Option<OnionProxyTarget> {
     let host = addr.ip().to_string();
     OnionProxyTarget::new(&host, addr.port()).ok()
 }
 
 /// Bind a local OS [`UdpSocket`] honoring `mode`'s address family, even-port constraint, and `config`.
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 async fn bind_udp_socket(mode: OnionUdpBindMode, config: &OnionUdpBindConfig) -> Result<UdpSocket> {
     let bind_ip: IpAddr = if mode.is_ipv6() {
         IpAddr::V6(config.bind_ipv6)
@@ -374,7 +374,7 @@ async fn bind_udp_socket(mode: OnionUdpBindMode, config: &OnionUdpBindConfig) ->
 }
 
 /// Native OS socket world of an `onion::udp` exit.
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 pub(crate) struct OnionUdpWorld {
     /// Exit policy enforced on bind modes and per-datagram peer addresses.
     policy: OnionExitPolicy,
@@ -386,7 +386,7 @@ pub(crate) struct OnionUdpWorld {
     clock: SharedClock,
 }
 
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 impl OnionUdpWorld {
     /// Construct an `onion::udp` exit world under `policy`, `accounting`, `config`, and `clock`.
     pub(crate) fn new(
@@ -453,7 +453,7 @@ impl OnionUdpWorld {
 }
 
 /// Per-second outbound datagram counter enforcing [`MAX_OUTBOUND_DATAGRAMS_PER_SEC`].
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct OutboundDatagramWindow {
     /// Active 1-second clock bucket (`now_ms / 1_000`).
@@ -462,7 +462,7 @@ struct OutboundDatagramWindow {
     count: u32,
 }
 
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 impl OutboundDatagramWindow {
     /// Admit one outbound datagram at `now_ms`, returning `false` if the per-second cap is reached.
     fn try_admit(&mut self, now_ms: u128) -> bool {
@@ -481,7 +481,7 @@ impl OutboundDatagramWindow {
 
 /// Read half of an `onion::udp` exit session, emitting [`OnionUdpServerFrame::Bound`] followed by
 /// pinhole-admitted [`OnionUdpServerFrame::RecvDatagram`] frames.
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 pub(crate) struct OnionUdpReader {
     /// Shared bound OS UDP socket.
     socket: Arc<UdpSocket>,
@@ -505,7 +505,7 @@ pub(crate) struct OnionUdpReader {
 
 /// Write half of an `onion::udp` exit session, applying [`OnionUdpClientFrame::AllowPeerIp`]
 /// pinholes and sending [`OnionUdpClientFrame::SendDatagram`] payloads.
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 pub(crate) struct OnionUdpWriter {
     /// Shared bound OS UDP socket.
     socket: Arc<UdpSocket>,
@@ -525,7 +525,7 @@ pub(crate) struct OnionUdpWriter {
     rate_window: OutboundDatagramWindow,
 }
 
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 #[async_trait::async_trait]
 impl OnionWorld for OnionUdpWorld {
     type Reader = OnionUdpReader;
@@ -546,7 +546,7 @@ impl OnionWorld for OnionUdpWorld {
     }
 }
 
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 #[async_trait::async_trait]
 impl OnionWorldReader for OnionUdpReader {
     async fn read(&mut self, max: usize) -> Result<Option<Bytes>> {
@@ -590,7 +590,7 @@ impl OnionWorldReader for OnionUdpReader {
     }
 }
 
-#[cfg(rings_native)]
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 #[async_trait::async_trait]
 impl OnionWorldWriter for OnionUdpWriter {
     async fn write(&mut self, bytes: Bytes) -> Result<()> {
