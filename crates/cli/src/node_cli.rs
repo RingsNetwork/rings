@@ -299,6 +299,7 @@ pub(crate) struct RunCommand {
     pub advertise_onion_relay: bool,
 
     /// Advertise onion exit.
+    #[cfg(feature = "exit")]
     #[arg(
         long,
         action = ArgAction::SetTrue,
@@ -311,6 +312,7 @@ pub(crate) struct RunCommand {
     pub advertise_onion_exit: bool,
 
     /// Onion exit service to serve: tcp, https, or udp. May be repeated.
+    #[cfg(feature = "exit")]
     #[arg(
         long,
         value_parser = parse_onion_exit_service,
@@ -320,6 +322,7 @@ pub(crate) struct RunCommand {
     pub onion_exit_service: Vec<OnionServiceName>,
 
     /// Allow-list target for onion exit policy. May be repeated.
+    #[cfg(feature = "exit")]
     #[arg(
         long,
         help = "Allow-list target for onion exit policy. May be repeated.",
@@ -328,6 +331,7 @@ pub(crate) struct RunCommand {
     pub onion_exit_allow_target: Vec<String>,
 
     /// Deny-list target for onion exit policy. May be repeated.
+    #[cfg(feature = "exit")]
     #[arg(
         long,
         help = "Deny-list target for onion exit policy. May be repeated.",
@@ -336,18 +340,22 @@ pub(crate) struct RunCommand {
     pub onion_exit_deny_target: Vec<String>,
 
     /// Maximum onion sessions this exit will serve.
+    #[cfg(feature = "exit")]
     #[arg(long, help = "Maximum onion sessions this exit will serve", env)]
     pub onion_exit_max_sessions: Option<u32>,
 
     /// Maximum bytes per minute this exit will serve.
+    #[cfg(feature = "exit")]
     #[arg(long, help = "Maximum bytes per minute this exit will serve", env)]
     pub onion_exit_max_bytes_per_minute: Option<u64>,
 
     /// Onion-exit registry heartbeat interval in seconds.
+    #[cfg(feature = "exit")]
     #[arg(long, help = "Onion-exit registry heartbeat interval in seconds", env)]
     pub onion_exit_heartbeat_interval_secs: Option<u64>,
 
     /// Onion-exit registry descriptor TTL in seconds.
+    #[cfg(feature = "exit")]
     #[arg(long, help = "Onion-exit registry descriptor TTL in seconds", env)]
     pub onion_exit_ttl_secs: Option<u64>,
 

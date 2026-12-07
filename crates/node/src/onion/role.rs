@@ -444,4 +444,16 @@ mod tests {
         assert!(!OnionRole::<u8, u8>::Client.registers_relay());
         assert!(OnionRole::<u8, u8>::Relay.registers_relay());
     }
+
+    #[cfg(all(rings_native, not(feature = "exit")))]
+    #[test]
+    fn test_runtime_interprets_rejects_all_exits_without_exit_feature() {
+        for service in [
+            OnionServiceName::tcp(),
+            OnionServiceName::udp(),
+            OnionServiceName::https(),
+        ] {
+            assert!(!runtime_interprets(&service));
+        }
+    }
 }

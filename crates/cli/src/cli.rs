@@ -69,7 +69,7 @@ pub(crate) enum Command {
     #[command(about = "Launches the interactive Rings Terminal User Interface (TUI).")]
     Tui(Box<rings_tui::config::TuiArgs>),
     /// Standalone TURN server, overlay TURN service, and TURN ticket client subcommands.
-    #[cfg(feature = "turn")]
+    #[cfg(any(feature = "turn-server", feature = "turn-service"))]
     #[command(
         about = "Runs the Rings TURN server, TURN overlay service, or TURN ticket client commands.",
         subcommand
@@ -78,15 +78,18 @@ pub(crate) enum Command {
 }
 
 /// Subcommands grouped under `rings turn`.
-#[cfg(feature = "turn")]
+#[cfg(any(feature = "turn-server", feature = "turn-service"))]
 #[derive(Subcommand, Debug)]
 #[command(rename_all = "kebab-case")]
 pub(crate) enum TurnSubcommand {
     /// Start the standalone RFC 5766 stateless TURN server (`rings-turn`).
+    #[cfg(feature = "turn-server")]
     Server(Box<rings_turn::cli::ServerArgs>),
     /// Mint a `turn://tkt-...:<credential>@host:port` stateless AEAD lease URL from `--ticket-key`.
+    #[cfg(feature = "turn-server")]
     Mint(rings_turn::cli::MintArgs),
     /// Overlay TURN service daemon and ticket client commands (`rings-turn-service`).
+    #[cfg(feature = "turn-service")]
     #[command(flatten)]
     Service(rings_turn_service::cli::Commands),
 }

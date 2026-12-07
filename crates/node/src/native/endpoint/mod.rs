@@ -97,7 +97,7 @@ struct ObservabilityStatusResponse {
 pub type OptionalGatewayStatus = Option<GatewayStatusHandle>;
 /// Placeholder gateway status slot when built without the `tun` feature.
 #[cfg(not(feature = "tun"))]
-pub type OptionalGatewayStatus = Option<()>;
+pub type OptionalGatewayStatus = Option<std::convert::Infallible>;
 
 /// Gateway status endpoint state.
 #[cfg(feature = "tun")]

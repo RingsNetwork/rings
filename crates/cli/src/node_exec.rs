@@ -8,6 +8,7 @@ use rings_node::native::api_auth::load_or_create_api_token;
 use rings_node::native::config;
 use rings_node::native::daemon::run_foreground_node;
 use rings_node::native::daemon::NativeNodeRunOptions;
+#[cfg(feature = "exit")]
 use rings_node::onion::OnionExitTarget;
 use rings_node::provider::OnionInvokeRpcRequest;
 use rings_node::seed::Seed;
@@ -53,7 +54,15 @@ impl RunCommand {
     async fn run(mut self) -> anyhow::Result<()> {
         let config_path = std::mem::take(&mut self.config_args.config);
         let mut c = config::Config::read_fs(&config_path)?;
-        apply_run_overrides(&mut c, &mut self, &config_path).await?;
+        let bootstrap_seed = match self.bootstrap_seed.take() {
+            Some(source) => Some(
+                Seed::load(source.as_str())
+                    .await
+                    .with_context(|| format!("loading bootstrap seed {source}"))?,
+            ),
+            None => None,
+        };
+        apply_run_overrides(&mut c, &mut self, bootstrap_seed, &config_path)?;
         let mut options = NativeNodeRunOptions::new(config_path, c);
         options.storage_path = self.storage_path;
         options.storage_capacity = self.storage_capacity;
@@ -65,10 +74,11 @@ impl RunCommand {
     }
 }
 
-/// Apply the run's command-line overrides to the configuration read from `config_path`.
-async fn apply_run_overrides(
+/// Apply pure command-line overrides and an optional loaded bootstrap seed onto `c`.
+fn apply_run_overrides(
     c: &mut config::Config,
     args: &mut RunCommand,
+    bootstrap_seed: Option<Seed>,
     config_path: &str,
 ) -> anyhow::Result<()> {
     if let Some(ice_servers) = args.ice_servers.take() {
@@ -86,10 +96,7 @@ async fn apply_run_overrides(
     if let Some(stabilize_interval) = args.stabilize_interval.take() {
         c.stabilize_interval = stabilize_interval;
     }
-    if let Some(source) = args.bootstrap_seed.take() {
-        let seed = Seed::load(source.as_str())
-            .await
-            .with_context(|| format!("loading bootstrap seed {source}"))?;
+    if let Some(seed) = bootstrap_seed {
         c.bootstrap.peers.extend(seed.peers);
     }
     if let Some(proxy_url) = args.remote_rpc_proxy_url.take() {
@@ -104,32 +111,8 @@ async fn apply_run_overrides(
     if args.advertise_onion_relay {
         c.advertise_onion_relay = true;
     }
-    if args.advertise_onion_exit {
-        c.advertise_onion_exit = true;
-    }
-    if !args.onion_exit_service.is_empty() {
-        c.onion_exit_services = std::mem::take(&mut args.onion_exit_service);
-    }
-    if !args.onion_exit_allow_target.is_empty() {
-        c.onion_exit_policy.allowed_targets =
-            parse_onion_exit_targets(std::mem::take(&mut args.onion_exit_allow_target))?;
-    }
-    if !args.onion_exit_deny_target.is_empty() {
-        c.onion_exit_policy.denied_targets =
-            parse_onion_exit_targets(std::mem::take(&mut args.onion_exit_deny_target))?;
-    }
-    if let Some(max_sessions) = args.onion_exit_max_sessions.take() {
-        c.onion_exit_policy.max_sessions = max_sessions;
-    }
-    if let Some(max_bytes_per_minute) = args.onion_exit_max_bytes_per_minute.take() {
-        c.onion_exit_policy.max_bytes_per_minute = max_bytes_per_minute;
-    }
-    if let Some(interval_secs) = args.onion_exit_heartbeat_interval_secs.take() {
-        c.onion_exit_heartbeat_interval_secs = interval_secs;
-    }
-    if let Some(ttl_secs) = args.onion_exit_ttl_secs.take() {
-        c.onion_exit_ttl_secs = ttl_secs;
-    }
+    #[cfg(feature = "exit")]
+    apply_exit_overrides(c, args)?;
     #[cfg(feature = "proxy")]
     if let Some(addr) = args.onion_http_proxy_addr.take() {
         c.onion_http_proxy_addr = Some(addr);
@@ -158,7 +141,40 @@ async fn apply_run_overrides(
     Ok(())
 }
 
+/// Apply onion-exit CLI overrides onto `c`.
+#[cfg(feature = "exit")]
+fn apply_exit_overrides(c: &mut config::Config, args: &mut RunCommand) -> anyhow::Result<()> {
+    if args.advertise_onion_exit {
+        c.advertise_onion_exit = true;
+    }
+    if !args.onion_exit_service.is_empty() {
+        c.onion_exit_services = std::mem::take(&mut args.onion_exit_service);
+    }
+    if !args.onion_exit_allow_target.is_empty() {
+        c.onion_exit_policy.allowed_targets =
+            parse_onion_exit_targets(std::mem::take(&mut args.onion_exit_allow_target))?;
+    }
+    if !args.onion_exit_deny_target.is_empty() {
+        c.onion_exit_policy.denied_targets =
+            parse_onion_exit_targets(std::mem::take(&mut args.onion_exit_deny_target))?;
+    }
+    if let Some(max_sessions) = args.onion_exit_max_sessions.take() {
+        c.onion_exit_policy.max_sessions = max_sessions;
+    }
+    if let Some(max_bytes_per_minute) = args.onion_exit_max_bytes_per_minute.take() {
+        c.onion_exit_policy.max_bytes_per_minute = max_bytes_per_minute;
+    }
+    if let Some(interval_secs) = args.onion_exit_heartbeat_interval_secs.take() {
+        c.onion_exit_heartbeat_interval_secs = interval_secs;
+    }
+    if let Some(ttl_secs) = args.onion_exit_ttl_secs.take() {
+        c.onion_exit_ttl_secs = ttl_secs;
+    }
+    Ok(())
+}
+
 /// Parse CLI onion-exit target allow/deny strings into validated [`OnionExitTarget`]s.
+#[cfg(feature = "exit")]
 fn parse_onion_exit_targets(targets: Vec<String>) -> anyhow::Result<Vec<OnionExitTarget>> {
     let mut parsed = Vec::with_capacity(targets.len());
     for target in targets {
@@ -629,8 +645,8 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn test_run_remote_rpc_proxy_url_override_applies_to_config() {
+    #[test]
+    fn test_run_remote_rpc_proxy_url_override_applies_to_config() {
         let parsed = parse_without_log_level_env([
             "rings",
             "run",
@@ -646,9 +662,7 @@ mod tests {
         }) = parsed
         {
             assert!(
-                super::apply_run_overrides(&mut cfg, &mut run_args, "config.yaml")
-                    .await
-                    .is_ok()
+                super::apply_run_overrides(&mut cfg, &mut run_args, None, "config.yaml").is_ok()
             );
         }
         assert_eq!(

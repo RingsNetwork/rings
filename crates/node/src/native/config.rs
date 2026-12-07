@@ -201,7 +201,7 @@ fn default_gateway_unix_helper_socket() -> String {
 #[cfg(not(feature = "tun"))]
 fn deserialize_disabled_gateway_section<'de, D>(
     deserializer: D,
-) -> std::result::Result<Option<()>, D::Error>
+) -> std::result::Result<Option<std::convert::Infallible>, D::Error>
 where D: serde::Deserializer<'de> {
     let Some(section) =
         Option::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
@@ -218,6 +218,28 @@ where D: serde::Deserializer<'de> {
         ));
     }
     Ok(None)
+}
+
+#[cfg(all(test, not(feature = "tun")))]
+#[allow(clippy::missing_docs_in_private_items)]
+mod disabled_tun_config_tests {
+    use super::Config;
+
+    #[test]
+    fn disabled_gateway_section_is_accepted_and_enabled_fails_closed() {
+        let base = Config::new("delegatee_key");
+        let yaml = serde_saphyr::to_string(&base);
+        assert!(yaml.is_ok());
+        if let Ok(yaml) = yaml {
+            let with_disabled = format!("{yaml}\ngateway:\n  enabled: false\n");
+            let parsed: std::result::Result<Config, _> = serde_saphyr::from_str(&with_disabled);
+            assert!(parsed.is_ok());
+
+            let with_enabled = format!("{yaml}\ngateway:\n  enabled: true\n");
+            let rejected: std::result::Result<Config, _> = serde_saphyr::from_str(&with_enabled);
+            assert!(rejected.is_err());
+        }
+    }
 }
 
 /// Builds the default storage path under the user home directory.
@@ -332,7 +354,7 @@ pub struct Config {
         deserialize_with = "deserialize_disabled_gateway_section",
         skip_serializing
     )]
-    pub gateway: Option<()>,
+    pub gateway: Option<std::convert::Infallible>,
     /// Managed bootstrap targets `rings run` keeps reachable for the life of the process.
     #[serde(default)]
     pub bootstrap: BootstrapConfig,

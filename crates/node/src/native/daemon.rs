@@ -265,7 +265,7 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
         _ => None,
     };
     #[cfg(not(feature = "tun"))]
-    let gateway_runner: Option<()> = None;
+    let gateway_runner: OptionalGatewayRunner = None;
     #[cfg(feature = "tun")]
     let gateway_status: OptionalGatewayStatus = gateway_runner
         .as_ref()
@@ -390,7 +390,7 @@ fn run_storage_configs(
 type OptionalServiceOffer = Option<ServiceOffer>;
 /// Placeholder service offer slot when built without the `dns` feature.
 #[cfg(not(feature = "dns"))]
-type OptionalServiceOffer = Option<()>;
+type OptionalServiceOffer = Option<std::convert::Infallible>;
 
 /// Open the run's stores and build its [`Node`] over them, announcing `service_offer` through
 /// DNS relays when there is one and applying `hooks`.
@@ -475,7 +475,7 @@ impl<T: 'static> Future for OwnedTask<T> {
 pub type OptionalGatewayRunner = Option<NativeGatewayRunner>;
 /// Placeholder gateway runner slot when built without the `tun` feature.
 #[cfg(not(feature = "tun"))]
-pub type OptionalGatewayRunner = Option<()>;
+pub type OptionalGatewayRunner = Option<std::convert::Infallible>;
 
 /// Start the gateway task, if one is configured, and wait for its startup barrier.
 #[doc(hidden)]

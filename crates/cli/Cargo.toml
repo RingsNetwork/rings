@@ -28,7 +28,9 @@ dns = ["node", "rings-node/dns"]
 proxy = ["node", "rings-node/proxy"]
 exit = ["node", "rings-node/exit"]
 tui = ["dep:rings-tui"]
-turn = ["dep:rings-turn", "dep:rings-turn-service"]
+turn = ["turn-server", "turn-service"]
+turn-server = ["dep:rings-turn"]
+turn-service = ["dep:rings-turn-service"]
 
 [dependencies]
 anyhow = "1.0.45"

@@ -3,13 +3,20 @@
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
 
-#[cfg(not(any(feature = "node", feature = "tui", feature = "turn")))]
-compile_error!("rings-cli requires at least one feature: `node`, `tui`, or `turn`");
+#[cfg(not(any(
+    feature = "node",
+    feature = "tui",
+    feature = "turn-server",
+    feature = "turn-service"
+)))]
+compile_error!(
+    "rings-cli requires at least one feature: `node`, `tui`, `turn-server`, or `turn-service`"
+);
 
 use clap::Parser;
 use cli::Cli;
 use cli::Command;
-#[cfg(feature = "turn")]
+#[cfg(any(feature = "turn-server", feature = "turn-service"))]
 use cli::TurnSubcommand;
 #[cfg(feature = "node")]
 use rings_node::logging::init_logging;
@@ -44,25 +51,31 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Tui(args) => rings_tui::run_from_args(*args)
             .await
             .map_err(|error| anyhow::anyhow!("{error}")),
-        #[cfg(feature = "turn")]
+        #[cfg(any(feature = "turn-server", feature = "turn-service"))]
         Command::Turn(cmd) => cmd.run().await,
     }
 }
 
-#[cfg(feature = "turn")]
+#[cfg(any(feature = "turn-server", feature = "turn-service"))]
 impl TurnSubcommand {
     /// Execute this TURN subcommand.
     async fn run(self) -> anyhow::Result<()> {
         match self {
+            #[cfg(feature = "turn-server")]
             Self::Server(args) => Ok(rings_turn::cli::run_server(*args).await?),
+            #[cfg(feature = "turn-server")]
             Self::Mint(args) => Ok(rings_turn::cli::run_mint(&args)?),
+            #[cfg(feature = "turn-service")]
             Self::Service(service_cmd) => rings_turn_service::cli::run_command(service_cmd).await,
         }
     }
 }
 
 /// Unit tests covering optional `tui` and `turn` CLI subcommand parsing.
-#[cfg(all(test, any(feature = "tui", feature = "turn")))]
+#[cfg(all(
+    test,
+    any(feature = "tui", feature = "turn-server", feature = "turn-service")
+))]
 #[allow(clippy::missing_docs_in_private_items)]
 mod feature_cli_tests {
     use clap::Parser;
@@ -83,9 +96,9 @@ mod feature_cli_tests {
         ));
     }
 
-    #[cfg(feature = "turn")]
+    #[cfg(feature = "turn-server")]
     #[test]
-    fn turn_subcommands_parse() {
+    fn turn_server_subcommand_parses() {
         let server = Cli::try_parse_from(["rings", "turn", "server", "--listen", "127.0.0.1:3478"]);
         assert!(matches!(
             server,
@@ -94,7 +107,11 @@ mod feature_cli_tests {
                 ..
             })
         ));
+    }
 
+    #[cfg(feature = "turn-service")]
+    #[test]
+    fn turn_service_subcommands_parse() {
         let lookup = Cli::try_parse_from(["rings", "turn", "lookup", "--json"]);
         assert!(matches!(
             lookup,
