@@ -105,15 +105,15 @@ where
         );
 
         for b in values {
-            let ab = a.clone().try_join(b.clone());
-            let ba = b.clone().try_join(a.clone());
-            assert_eq!(ab.is_ok(), ba.is_ok());
-            if let (Ok(ab_val), Ok(ba_val)) = (ab, ba) {
-                assert_eq!(ab_val, ba_val);
+            let join_ab = a.clone().try_join(b.clone());
+            let join_rev = b.clone().try_join(a.clone());
+            assert_eq!(join_ab.is_ok(), join_rev.is_ok());
+            if let (Ok(lhs_join), Ok(rhs_join)) = (join_ab, join_rev) {
+                assert_eq!(lhs_join, rhs_join);
 
                 for c in values {
                     if let Ok(bc_val) = b.clone().try_join(c.clone()) {
-                        let lhs = ab_val.clone().try_join(c.clone());
+                        let lhs = lhs_join.clone().try_join(c.clone());
                         let rhs = a.clone().try_join(bc_val);
                         assert_eq!(lhs.is_ok(), rhs.is_ok());
                         if let (Ok(l), Ok(r)) = (lhs, rhs) {
