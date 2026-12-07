@@ -19,6 +19,21 @@ use crate::online::OnlineNodeType;
 #[cfg(all(rings_native, feature = "proxy"))]
 pub mod http;
 
+/// Default deadline for receiving a complete CONNECT header.
+pub const DEFAULT_CONNECT_HEADER_TIMEOUT_SECS: u64 = 10;
+/// Default concurrent connection bound for the native CONNECT ingress.
+pub const DEFAULT_MAX_CONNECT_CONNECTIONS: usize = 1024;
+
+/// Return the default CONNECT header deadline in seconds.
+pub const fn default_connect_header_timeout_secs() -> u64 {
+    DEFAULT_CONNECT_HEADER_TIMEOUT_SECS
+}
+
+/// Return the default native CONNECT ingress concurrency bound.
+pub const fn default_max_connect_connections() -> usize {
+    DEFAULT_MAX_CONNECT_CONNECTIONS
+}
+
 /// Proxy protocol requested by the client ingress.
 ///
 /// The protocol fixes the world-facing symbol, `TcpConnect ↦ tcp` and `HttpsProxy ↦ https`:

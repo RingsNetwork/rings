@@ -212,6 +212,10 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
     )?;
     #[cfg(feature = "proxy")]
     let onion_http_proxy = onion_http_proxy_options(&c)?;
+    #[cfg(not(feature = "proxy"))]
+    if c.onion_http_proxy_addr.is_some() {
+        anyhow::bail!("onion_http_proxy_addr requires building with the `proxy` Cargo feature");
+    }
     let (data_storage, measure_storage) =
         run_storage_configs(options.storage_path, options.storage_capacity, &c);
     #[cfg(feature = "dns")]

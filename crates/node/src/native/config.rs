@@ -194,6 +194,32 @@ fn default_gateway_unix_helper_socket() -> String {
     get_storage_location(".rings", "gateway-helper.sock")
 }
 
+/// Deserialize the `gateway:` section when compiled without the `tun` feature.
+///
+/// Accepts an absent or disabled (`enabled: false` / omitted) section written by `rings init`,
+/// while failing closed if `enabled: true`.
+#[cfg(not(feature = "tun"))]
+fn deserialize_disabled_gateway_section<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<()>, D::Error>
+where D: serde::Deserializer<'de> {
+    let Some(section) =
+        Option::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
+    else {
+        return Ok(None);
+    };
+    if section
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(serde::de::Error::custom(
+            "gateway.enabled = true requires building with the `tun` Cargo feature",
+        ));
+    }
+    Ok(None)
+}
+
 /// Builds the default storage path under the user home directory.
 pub fn get_storage_location<P>(prefix: P, path: P) -> String
 where P: AsRef<std::path::Path> {
@@ -281,16 +307,13 @@ pub struct Config {
     #[serde(default = "crate::onion::default_onion_exit_policy")]
     pub onion_exit_policy: OnionExitPolicy,
     /// Optional local HTTP CONNECT proxy listener address.
-    #[cfg(feature = "proxy")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onion_http_proxy_addr: Option<String>,
     /// Timeout for reading HTTP CONNECT headers in seconds.
-    #[cfg(feature = "proxy")]
-    #[serde(default = "crate::onion::proxy::http::default_connect_header_timeout_secs")]
+    #[serde(default = "crate::onion::proxy::default_connect_header_timeout_secs")]
     pub onion_http_proxy_header_timeout_secs: u64,
     /// Maximum simultaneous HTTP CONNECT proxy connections.
-    #[cfg(feature = "proxy")]
-    #[serde(default = "crate::onion::proxy::http::default_max_connect_connections")]
+    #[serde(default = "crate::onion::proxy::default_max_connect_connections")]
     pub onion_http_proxy_max_connections: usize,
     /// Native TUN gateway section; `rings init` writes it disabled, and it starts a gateway in
     /// the same foreground lifecycle only under `enabled: true` or `--gateway`. Older configs
@@ -302,6 +325,14 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub gateway: Option<NativeGatewayConfig>,
+    /// Disabled-only placeholder for the `gateway:` section when built without `tun`.
+    #[cfg(not(feature = "tun"))]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_disabled_gateway_section",
+        skip_serializing
+    )]
+    pub gateway: Option<()>,
     /// Managed bootstrap targets `rings run` keeps reachable for the life of the process.
     #[serde(default)]
     pub bootstrap: BootstrapConfig,
@@ -433,16 +464,15 @@ impl Config {
             onion_exit_ttl_secs: crate::onion::default_onion_exit_ttl_secs(),
             onion_exit_services: crate::onion::default_onion_exit_services(),
             onion_exit_policy: crate::onion::default_onion_exit_policy(),
-            #[cfg(feature = "proxy")]
             onion_http_proxy_addr: None,
-            #[cfg(feature = "proxy")]
             onion_http_proxy_header_timeout_secs:
-                crate::onion::proxy::http::default_connect_header_timeout_secs(),
-            #[cfg(feature = "proxy")]
-            onion_http_proxy_max_connections:
-                crate::onion::proxy::http::default_max_connect_connections(),
+                crate::onion::proxy::default_connect_header_timeout_secs(),
+            onion_http_proxy_max_connections: crate::onion::proxy::default_max_connect_connections(
+            ),
             #[cfg(feature = "tun")]
             gateway: Some(NativeGatewayConfig::disabled_default()),
+            #[cfg(not(feature = "tun"))]
+            gateway: None,
             bootstrap: BootstrapConfig::default(),
             #[cfg(feature = "dns")]
             services: None,
