@@ -31,28 +31,28 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         #[cfg(feature = "node")]
         Command::Node(cmd) => {
             init_logging(cli.log_level);
-            node_exec::run(cmd).await
+            cmd.run().await
         }
         #[cfg(feature = "tui")]
         Command::Tui(args) => rings_tui::run_from_args(*args)
             .await
             .map_err(|error| anyhow::anyhow!("{error}")),
         #[cfg(feature = "turn")]
-        Command::Turn(cmd) => run_turn(cmd).await,
+        Command::Turn(cmd) => cmd.run().await,
     }
 }
 
 #[cfg(feature = "turn")]
-async fn run_turn(cmd: TurnSubcommand) -> anyhow::Result<()> {
-    match cmd {
-        TurnSubcommand::Server(args) => rings_turn::cli::run_server(*args)
-            .await
-            .map_err(|error| anyhow::anyhow!("{error}")),
-        TurnSubcommand::Mint(args) => {
-            rings_turn::cli::run_mint(&args).map_err(|error| anyhow::anyhow!("{error}"))
-        }
-        TurnSubcommand::Service(service_cmd) => {
-            rings_turn_service::cli::run_command(service_cmd).await
+impl TurnSubcommand {
+    async fn run(self) -> anyhow::Result<()> {
+        match self {
+            Self::Server(args) => rings_turn::cli::run_server(*args)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}")),
+            Self::Mint(args) => {
+                rings_turn::cli::run_mint(&args).map_err(|error| anyhow::anyhow!("{error}"))
+            }
+            Self::Service(service_cmd) => rings_turn_service::cli::run_command(service_cmd).await,
         }
     }
 }

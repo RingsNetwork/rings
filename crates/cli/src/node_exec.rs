@@ -16,58 +16,53 @@ use tokio::io;
 use tokio::io::AsyncBufReadExt;
 
 use crate::node_cli::payload_arg_or_stdin;
-use crate::node_cli::ClientArgs;
 use crate::node_cli::ConnectCommand;
 use crate::node_cli::InitCommand;
+use crate::node_cli::InspectCommand;
+use crate::node_cli::NewDelegationCommand;
 use crate::node_cli::NodeCommand;
 use crate::node_cli::OnionCommand;
 use crate::node_cli::PeerCommand;
+use crate::node_cli::PubsubCommand;
 use crate::node_cli::RegistryCommand;
 use crate::node_cli::RunCommand;
 use crate::node_cli::SendCommand;
 use crate::node_cli::ServiceCommand;
 
-/// Dispatch a parsed [`NodeCommand`].
-pub(crate) async fn run(command: NodeCommand) -> anyhow::Result<()> {
-    match command {
-        NodeCommand::Run(args) => foreground_run(*args).await,
-        NodeCommand::Pubsub(args) => pubsub_run(args.client_args, args.topic).await,
-        NodeCommand::Connect(cmd) => run_connect(cmd).await,
-        NodeCommand::Peer(cmd) => run_peer(cmd).await,
-        NodeCommand::Send(cmd) => run_send(cmd).await,
-        NodeCommand::Service(cmd) => run_service(cmd).await,
-        NodeCommand::Registry(cmd) => run_registry(cmd).await,
-        NodeCommand::Onion(cmd) => run_onion(cmd).await,
-        NodeCommand::Init(args) => run_init(args),
-        NodeCommand::NewDelegation(args) => {
-            args.delegation_args.new_delegation_then_write_to_fs()?;
-            Ok(())
-        }
-        NodeCommand::Inspect(args) => {
-            args.client_args
-                .new_client()
-                .await?
-                .inspect()
-                .await?
-                .display();
-            Ok(())
+impl NodeCommand {
+    /// Dispatch this node subcommand to its own handler.
+    pub(crate) async fn run(self) -> anyhow::Result<()> {
+        match self {
+            Self::Run(args) => args.run().await,
+            Self::Pubsub(args) => args.run().await,
+            Self::Connect(cmd) => cmd.run().await,
+            Self::Peer(cmd) => cmd.run().await,
+            Self::Send(cmd) => cmd.run().await,
+            Self::Service(cmd) => cmd.run().await,
+            Self::Registry(cmd) => cmd.run().await,
+            Self::Onion(cmd) => cmd.run().await,
+            Self::Init(args) => args.run(),
+            Self::NewDelegation(args) => args.run(),
+            Self::Inspect(args) => args.run().await,
         }
     }
 }
 
-/// Run the node in the foreground until a signal or a service stops it.
-async fn foreground_run(mut args: RunCommand) -> anyhow::Result<()> {
-    let config_path = args.config_args.config.clone();
-    let mut c = config::Config::read_fs(&config_path)?;
-    apply_run_overrides(&mut c, &mut args, &config_path).await?;
-    let mut options = NativeNodeRunOptions::new(config_path, c);
-    options.storage_path = args.storage_path;
-    options.storage_capacity = args.storage_capacity;
-    options.reassembly_limits = args.reassembly_profile.limits();
-    options.api_token_path_override = args.api_token_path;
-    options.api_allowed_origins_override = args.api_allowed_origins;
-    options.allow_remote_external_api_override = args.allow_remote_external_api;
-    run_foreground_node(options, ()).await
+impl RunCommand {
+    /// Run the node in the foreground until a signal or a service stops it.
+    async fn run(mut self) -> anyhow::Result<()> {
+        let config_path = self.config_args.config.clone();
+        let mut c = config::Config::read_fs(&config_path)?;
+        apply_run_overrides(&mut c, &mut self, &config_path).await?;
+        let mut options = NativeNodeRunOptions::new(config_path, c);
+        options.storage_path = self.storage_path;
+        options.storage_capacity = self.storage_capacity;
+        options.reassembly_limits = self.reassembly_profile.limits();
+        options.api_token_path_override = self.api_token_path;
+        options.api_allowed_origins_override = self.api_allowed_origins;
+        options.allow_remote_external_api_override = self.allow_remote_external_api;
+        run_foreground_node(options, ()).await
+    }
 }
 
 /// Apply the run's command-line overrides to the configuration read from `config_path`.
@@ -171,221 +166,257 @@ fn parse_onion_exit_targets(targets: Vec<String>) -> anyhow::Result<Vec<OnionExi
     Ok(parsed)
 }
 
-async fn pubsub_run(client_args: ClientArgs, topic: String) -> anyhow::Result<()> {
-    let mut stdin = io::BufReader::new(io::stdin()).lines();
+impl PubsubCommand {
+    async fn run(self) -> anyhow::Result<()> {
+        let mut stdin = io::BufReader::new(io::stdin()).lines();
 
-    let client = client_args.new_client().await?;
-    let stream = client.subscribe_topic(topic.clone()).await;
-    pin_mut!(stream);
+        let client = self.client_args.new_client().await?;
+        let stream = client.subscribe_topic(self.topic.clone()).await;
+        pin_mut!(stream);
 
-    loop {
-        tokio::select! {
-            line = stdin.next_line() => {
-                match line? {
-                    Some(line) => {
-                        client.publish_message_to_topic(&topic, &line).await?;
+        loop {
+            tokio::select! {
+                line = stdin.next_line() => {
+                    match line? {
+                        Some(line) => {
+                            client.publish_message_to_topic(&self.topic, &line).await?;
+                        }
+                        None => return Ok(()),
                     }
-                    None => return Ok(()),
+                }
+                msg = stream.next() => {
+                    match msg {
+                        Some(msg) => println!("{msg}"),
+                        None => return Ok(()),
+                    }
                 }
             }
-            msg = stream.next() => {
-                match msg {
-                    Some(msg) => println!("{msg}"),
-                    None => return Ok(()),
-                }
+        }
+    }
+}
+
+impl ConnectCommand {
+    async fn run(self) -> anyhow::Result<()> {
+        match self {
+            Self::Node(args) => {
+                let remote_api_token = args
+                    .remote_api_token_file
+                    .as_deref()
+                    .map(load_api_token_file)
+                    .transpose()?
+                    .map(|token| token.into_secret());
+                args.client_args
+                    .new_client()
+                    .await?
+                    .connect_peer_via_http_with_token(args.node_url.as_str(), remote_api_token)
+                    .await?
+                    .display();
+                Ok(())
+            }
+            Self::Did(args) => {
+                args.client_args
+                    .new_client()
+                    .await?
+                    .connect_with_did(args.did.as_str())
+                    .await?
+                    .display();
+                Ok(())
+            }
+            Self::Seed(args) => {
+                args.client_args
+                    .new_client()
+                    .await?
+                    .connect_with_seed(args.source.as_str())
+                    .await?
+                    .display();
+                Ok(())
+            }
+            Self::Offer(args) => {
+                args.client_args
+                    .new_client()
+                    .await?
+                    .create_offer(args.did.as_str())
+                    .await?
+                    .display();
+                Ok(())
+            }
+            Self::Answer(args) => {
+                let offer = payload_arg_or_stdin(args.offer.as_str())?;
+                args.client_args
+                    .new_client()
+                    .await?
+                    .answer_offer(offer.as_str())
+                    .await?
+                    .display();
+                Ok(())
+            }
+            Self::Accept(args) => {
+                let answer = payload_arg_or_stdin(args.answer.as_str())?;
+                args.client_args
+                    .new_client()
+                    .await?
+                    .accept_answer(answer.as_str())
+                    .await?
+                    .display();
+                Ok(())
             }
         }
     }
 }
 
-async fn run_connect(cmd: ConnectCommand) -> anyhow::Result<()> {
-    match cmd {
-        ConnectCommand::Node(args) => {
-            let remote_api_token = args
-                .remote_api_token_file
-                .as_deref()
-                .map(load_api_token_file)
-                .transpose()?
-                .map(|token| token.into_secret());
-            args.client_args
-                .new_client()
-                .await?
-                .connect_peer_via_http_with_token(args.node_url.as_str(), remote_api_token)
-                .await?
-                .display();
-            Ok(())
-        }
-        ConnectCommand::Did(args) => {
-            args.client_args
-                .new_client()
-                .await?
-                .connect_with_did(args.did.as_str())
-                .await?
-                .display();
-            Ok(())
-        }
-        ConnectCommand::Seed(args) => {
-            args.client_args
-                .new_client()
-                .await?
-                .connect_with_seed(args.source.as_str())
-                .await?
-                .display();
-            Ok(())
-        }
-        ConnectCommand::Offer(args) => {
-            args.client_args
-                .new_client()
-                .await?
-                .create_offer(args.did.as_str())
-                .await?
-                .display();
-            Ok(())
-        }
-        ConnectCommand::Answer(args) => {
-            let offer = payload_arg_or_stdin(args.offer.as_str())?;
-            args.client_args
-                .new_client()
-                .await?
-                .answer_offer(offer.as_str())
-                .await?
-                .display();
-            Ok(())
-        }
-        ConnectCommand::Accept(args) => {
-            let answer = payload_arg_or_stdin(args.answer.as_str())?;
-            args.client_args
-                .new_client()
-                .await?
-                .accept_answer(answer.as_str())
-                .await?
-                .display();
-            Ok(())
+impl PeerCommand {
+    async fn run(self) -> anyhow::Result<()> {
+        match self {
+            Self::List(args) => {
+                args.client_args
+                    .new_client()
+                    .await?
+                    .list_peers()
+                    .await?
+                    .display();
+                Ok(())
+            }
+            Self::Disconnect(args) => {
+                args.client_args
+                    .new_client()
+                    .await?
+                    .disconnect(args.address.as_str())
+                    .await?
+                    .display();
+                Ok(())
+            }
         }
     }
 }
 
-async fn run_peer(cmd: PeerCommand) -> anyhow::Result<()> {
-    match cmd {
-        PeerCommand::List(args) => {
-            args.client_args
-                .new_client()
-                .await?
-                .list_peers()
-                .await?
-                .display();
-            Ok(())
-        }
-        PeerCommand::Disconnect(args) => {
-            args.client_args
-                .new_client()
-                .await?
-                .disconnect(args.address.as_str())
-                .await?
-                .display();
-            Ok(())
+impl SendCommand {
+    async fn run(self) -> anyhow::Result<()> {
+        match self {
+            Self::Message(args) => {
+                args.client_args
+                    .new_client()
+                    .await?
+                    .send_message(
+                        args.to_did.as_str(),
+                        args.namespace.as_str(),
+                        args.data.as_str(),
+                    )
+                    .await?
+                    .display();
+                Ok(())
+            }
         }
     }
 }
 
-async fn run_send(cmd: SendCommand) -> anyhow::Result<()> {
-    match cmd {
-        SendCommand::Message(args) => {
-            args.client_args
-                .new_client()
-                .await?
-                .send_message(
-                    args.to_did.as_str(),
-                    args.namespace.as_str(),
-                    args.data.as_str(),
-                )
-                .await?
-                .display();
-            Ok(())
+impl ServiceCommand {
+    async fn run(self) -> anyhow::Result<()> {
+        match self {
+            Self::Register(args) => {
+                args.client_args
+                    .new_client()
+                    .await?
+                    .register_service(args.name.as_str())
+                    .await?
+                    .display();
+                Ok(())
+            }
+            Self::Lookup(args) => {
+                args.client_args
+                    .new_client()
+                    .await?
+                    .lookup_service(args.name.as_str())
+                    .await?
+                    .display();
+                Ok(())
+            }
         }
     }
 }
 
-async fn run_service(cmd: ServiceCommand) -> anyhow::Result<()> {
-    match cmd {
-        ServiceCommand::Register(args) => {
-            args.client_args
-                .new_client()
-                .await?
-                .register_service(args.name.as_str())
-                .await?
-                .display();
-            Ok(())
-        }
-        ServiceCommand::Lookup(args) => {
-            args.client_args
-                .new_client()
-                .await?
-                .lookup_service(args.name.as_str())
-                .await?
-                .display();
-            Ok(())
+impl RegistryCommand {
+    async fn run(self) -> anyhow::Result<()> {
+        match self {
+            Self::Lookup(args) => {
+                args.client_args
+                    .new_client()
+                    .await?
+                    .lookup_registry(args.topic.as_str(), args.json)
+                    .await?
+                    .display();
+                Ok(())
+            }
         }
     }
 }
 
-async fn run_registry(cmd: RegistryCommand) -> anyhow::Result<()> {
-    match cmd {
-        RegistryCommand::Lookup(args) => {
-            args.client_args
-                .new_client()
-                .await?
-                .lookup_registry(args.topic.as_str(), args.json)
-                .await?
-                .display();
-            Ok(())
+impl OnionCommand {
+    async fn run(self) -> anyhow::Result<()> {
+        match self {
+            Self::Exits(args) => {
+                let service = args.service.as_ref().map(|svc| svc.as_str());
+                args.client_args
+                    .new_client()
+                    .await?
+                    .lookup_onion_exits(service, args.include_expired, args.json)
+                    .await?
+                    .display();
+                Ok(())
+            }
+            Self::Invoke(args) => {
+                let eligible_dids = (!args.eligible_dids.is_empty()).then_some(args.eligible_dids);
+                let req = OnionInvokeRpcRequest {
+                    shape: args.shape,
+                    backend: args.backend,
+                    constants_base64: args.constants_base64,
+                    input_base64: args.input_base64,
+                    eligible_dids,
+                    eligible_stages: None,
+                    timeout_ms: args.timeout_ms,
+                };
+                args.client_args
+                    .new_client()
+                    .await?
+                    .onion_invoke(&req, args.json)
+                    .await?
+                    .display();
+                Ok(())
+            }
         }
     }
 }
 
-async fn run_onion(cmd: OnionCommand) -> anyhow::Result<()> {
-    match cmd {
-        OnionCommand::Exits(args) => {
-            let service = args.service.as_ref().map(|svc| svc.as_str());
-            args.client_args
-                .new_client()
-                .await?
-                .lookup_onion_exits(service, args.include_expired, args.json)
-                .await?
-                .display();
-            Ok(())
-        }
-        OnionCommand::Invoke(args) => {
-            let eligible_dids = (!args.eligible_dids.is_empty()).then_some(args.eligible_dids);
-            let req = OnionInvokeRpcRequest {
-                shape: args.shape,
-                backend: args.backend,
-                constants_base64: args.constants_base64,
-                input_base64: args.input_base64,
-                eligible_dids,
-                eligible_stages: None,
-                timeout_ms: args.timeout_ms,
-            };
-            args.client_args
-                .new_client()
-                .await?
-                .onion_invoke(&req, args.json)
-                .await?
-                .display();
-            Ok(())
-        }
+impl InitCommand {
+    fn run(self) -> anyhow::Result<()> {
+        let delegatee_key_path = self.delegation_args.new_delegation_then_write_to_fs()?;
+        let stored_key_path =
+            config::Config::key_path_for_config(delegatee_key_path, &self.location)?;
+        let config = config::Config::new(stored_key_path);
+        let p = config.write_fs(&self.location)?;
+        load_or_create_api_token(&p, config.api_token_path.as_deref())?;
+        println!("Your config file has saved to: {p}");
+        println!("API authentication token file initialized.");
+        Ok(())
     }
 }
 
-fn run_init(args: InitCommand) -> anyhow::Result<()> {
-    let delegatee_key_path = args.delegation_args.new_delegation_then_write_to_fs()?;
-    let stored_key_path = config::Config::key_path_for_config(delegatee_key_path, &args.location)?;
-    let config = config::Config::new(stored_key_path);
-    let p = config.write_fs(&args.location)?;
-    load_or_create_api_token(&p, config.api_token_path.as_deref())?;
-    println!("Your config file has saved to: {p}");
-    println!("API authentication token file initialized.");
-    Ok(())
+impl NewDelegationCommand {
+    fn run(self) -> anyhow::Result<()> {
+        self.delegation_args.new_delegation_then_write_to_fs()?;
+        Ok(())
+    }
+}
+
+impl InspectCommand {
+    async fn run(self) -> anyhow::Result<()> {
+        self.client_args
+            .new_client()
+            .await?
+            .inspect()
+            .await?
+            .display();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
