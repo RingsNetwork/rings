@@ -1,19 +1,19 @@
 # Upgrading to Rings 1.0
 
-This document describes the `1.0.0-pre.16` contracts and the coordinated wire-8 cutover from
+This document describes the `1.0.0-pre.17` contracts and the coordinated wire-8 cutover from
 `1.0.0-pre.14` and earlier releases.
 Compatibility with earlier wire protocols, serialized session keys, and persistent store formats
 is not provided. Deploy matching native and browser versions with fresh storage namespaces and
 new hybrid session delegations. Old retained application data must be handled separately; this
 release does not migrate it.
 
-## Release 1.0.0-pre.16
+## Release 1.0.0-pre.17
 
 This release introduces post-quantum root accounts, hybrid session signatures and KEM keys,
 multi-step connection handshakes, KEM-Sphinx onion headers, sealed mail, and stateless TURN
 tickets. It also fixes retained E2E key selection during rotation, link-key installation racing
 with connection retirement, and premature TURN ticket-key retirement. All published Rust crates
-and the `@ringsnetwork/rings-node` npm package use version `1.0.0-pre.16`.
+and the `@ringsnetwork/rings-node` npm package use version `1.0.0-pre.17`.
 
 ## Current Contracts
 
