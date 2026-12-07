@@ -291,7 +291,7 @@ impl SwarmTransport {
     /// Test-only helper: complete `attempt`'s pending initiator KEM offer with a synthetic
     /// responder encapsulation and install the resulting [`LinkSessionKeys`] so direct-activation
     /// lifecycle tests exercise the real fail-closed link-encryption path.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "dummy"))]
     pub(super) fn install_synthetic_link_keys_for_test(
         &self,
         attempt: PendingConnectionAttempt,
