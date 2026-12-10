@@ -233,7 +233,13 @@ impl OnionLinkSender {
     }
 
     /// Record that `link` actively participates in `onion-circuit`, waking a dormant emitter.
+    ///
+    /// When the link sender's idle floor is [`OnionIdleFloor::OFF`], idle lanes never emit cover
+    /// cells and `peer_participates` has no observable effect, so activation is a lock-free no-op.
     pub(crate) fn activate(&self, link: OnionLink) -> Result<()> {
+        if self.floor == OnionIdleFloor::OFF {
+            return Ok(());
+        }
         lock(&self.state)?.activate_peer(link.peer);
         Ok(())
     }

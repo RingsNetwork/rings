@@ -145,12 +145,12 @@ pub(super) fn plan(
     floor: OnionIdleFloor,
     now_us: u128,
 ) -> Plan {
-    if !credited {
-        return Plan::WaitCredit;
-    }
     let active = is_active(clock, queued, now_us);
     if !active && floor == OnionIdleFloor::OFF {
         return Plan::WaitUntil(u128::MAX);
+    }
+    if !credited {
+        return Plan::WaitCredit;
     }
     let Some((start_us, units)) = clock.last_start else {
         return Plan::Emit;
