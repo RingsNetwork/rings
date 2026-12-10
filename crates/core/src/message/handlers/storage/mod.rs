@@ -9,13 +9,13 @@ use futures::future::join_all;
 use rerouted::LookupPlacement;
 use rerouted::OperatePlacement;
 
+use crate::dht::entry::AdmittedEntry;
 use crate::dht::entry::Entry;
 use crate::dht::entry::EntryOperation;
 use crate::dht::entry::PlacedEntryOperation;
 use crate::dht::entry::PlacementMiss;
 use crate::dht::entry::SyncedEntryAck;
 use crate::dht::relay_holder::is_unplaced_hold;
-use crate::dht::ChordStorageRepair;
 use crate::dht::ChordStorageSync;
 use crate::dht::Did;
 use crate::dht::OperateRoute;
@@ -107,48 +107,41 @@ async fn reset_storage_relay_destination(
         .await
 }
 
-/// Repair the misses a remote lookup observed for `entry`, whose reply `introducer` delivered;
-/// a handler runs it, so each repair is only queued.
+/// Repair the misses a remote lookup observed for an already-admitted `admitted` entry, whose
+/// reply `introducer` delivered; a handler runs it, so each repair is only queued.
 async fn repair_observed_storage_misses(
     transport: Arc<SwarmTransport>,
-    entry: Entry,
+    admitted: AdmittedEntry,
     introducer: Principal,
     redundancy: u16,
 ) -> Result<()> {
-    let misses = transport.take_storage_misses(entry.did, redundancy)?;
+    let misses = transport.take_storage_misses(admitted.as_entry().did, redundancy)?;
     let repair = transport
         .dht
-        .read_repair_entry(entry, introducer, &misses, redundancy)
+        .read_repair_admitted_entry(admitted, introducer, &misses, redundancy)
         .await?;
     run_storage_repair_transport_effects(&transport, &transport.protocol_egress(), repair).await
 }
 
-/// Cache `entry`, a reply to the lookup round of `(resource, redundancy)`, and count it as the
-/// round's answer iff the cache now serves it.
+/// Cache an already-admitted `admitted` reply to the lookup round of `(resource, redundancy)` at
+/// `now_ms`, and count it as the round's answer iff the cache now serves it.
 ///
 /// Law (an answer is what a reader can read): the reply marker advances only for a value the
 /// cache serves at this clock. A carrier read just before its retention bound and cached just
 /// after it (or under a clock up to σ ahead) is admitted, since an unstable remove or register
 /// holds it live, but it is served as absent; counting it would end a fetcher's wait on a cache
 /// that holds nothing to read while another placement's reply may still be in flight.
-async fn cache_lookup_reply(
+async fn cache_admitted_lookup_reply_at(
     transport: &SwarmTransport,
     resource: Did,
     redundancy: u16,
-    entry: Entry,
-) -> Result<()> {
-    cache_lookup_reply_at(transport, resource, redundancy, entry, transport.now_ms()).await
-}
-
-/// Cache `entry` at `now_ms` and mark the lookup round answered if the cache serves it at the read epoch.
-async fn cache_lookup_reply_at(
-    transport: &SwarmTransport,
-    resource: Did,
-    redundancy: u16,
-    entry: Entry,
+    admitted: AdmittedEntry,
     now_ms: u128,
 ) -> Result<()> {
-    transport.dht.local_cache_put_at(entry, now_ms).await?;
+    transport
+        .dht
+        .local_cache_put_admitted_at(admitted, now_ms)
+        .await?;
     let read_ms = transport.dht.read_epoch_ms_for(now_ms);
     if transport
         .dht
@@ -180,12 +173,20 @@ pub(crate) async fn admit_storage_lookup_reply(
                 "found entry does not match lookup resource or data kind".to_string(),
             ));
         }
-        cache_lookup_reply_at(&transport, resource, redundancy, data.clone(), now_ms).await?;
-        repair_observed_storage_misses(transport, data, introducer, redundancy).await?;
+        let admitted = data.validate_admissible_at(now_ms, transport.dht.network_id())?;
+        cache_admitted_lookup_reply_at(&transport, resource, redundancy, admitted.clone(), now_ms)
+            .await?;
+        repair_observed_storage_misses(transport, admitted, introducer, redundancy).await?;
     } else if !misses.is_empty() {
         let read_ms = transport.dht.read_epoch_ms_for(now_ms);
         if let Some(entry) = transport.dht.local_cache_held(resource, read_ms).await? {
-            repair_observed_storage_misses(transport, entry, introducer, redundancy).await?;
+            repair_observed_storage_misses(
+                transport,
+                AdmittedEntry::stored(entry),
+                introducer,
+                redundancy,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -238,9 +239,17 @@ async fn handle_storage_fetch_act_inner(
 ) -> Result<()> {
     match act {
         PeerRingAction::SomeEntry(evidence) => {
+            let now_ms = transport.now_ms();
+            let admitted = AdmittedEntry::stored(evidence.entry);
             if mark_local_answered {
-                cache_lookup_reply(&transport, resource, redundancy, evidence.entry.clone())
-                    .await?;
+                cache_admitted_lookup_reply_at(
+                    &transport,
+                    resource,
+                    redundancy,
+                    admitted.clone(),
+                    now_ms,
+                )
+                .await?;
             } else {
                 // Local replica hit while remote placements are also being queried: seed the
                 // fetch cache without advancing the answer clock prematurely, so the caller
@@ -248,13 +257,13 @@ async fn handle_storage_fetch_act_inner(
                 // back to this cached local value if every remote placement misses or fails).
                 transport
                     .dht
-                    .local_cache_put_at(evidence.entry.clone(), transport.now_ms())
+                    .local_cache_put_admitted_at(admitted.clone(), now_ms)
                     .await?;
             }
             let misses = evidence.misses;
             let repair = transport
                 .dht
-                .read_repair_entry(evidence.entry, Principal::Local, &misses, redundancy)
+                .read_repair_admitted_entry(admitted, Principal::Local, &misses, redundancy)
                 .await?;
             run_storage_repair_transport_effects(&transport, sender, repair).await?;
         }

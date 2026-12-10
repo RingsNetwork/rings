@@ -147,6 +147,52 @@ impl PeerRing {
         }
     }
 
+    /// Repair a single observed lookup `miss` with an already-admitted `entry` by joining locally
+    /// (without re-verifying admission proofs) or emitting a targeted additive copy.
+    async fn copy_admitted_entry_to_observed_miss(
+        &self,
+        now_ms: u128,
+        miss: PlacementMiss,
+        admitted: &AdmittedEntry,
+        introducer: Principal,
+        redundancy: u16,
+    ) -> Result<PeerRingAction> {
+        let placed = PlacedEntry::new(miss.key, admitted.as_entry().clone());
+        placed.validate_placement(redundancy)?;
+        if miss.owner == self.did {
+            self.join_admitted_storage_entry(now_ms, placed.key, admitted.clone(), introducer)
+                .await?;
+            Ok(PeerRingAction::None)
+        } else {
+            Ok(PeerRingAction::sync_entries_for_repair(
+                StorageSyncDestination::PhysicalOwner(miss.owner),
+                vec![placed],
+            ))
+        }
+    }
+
+    /// Repair observed lookup `misses` for an already-admitted `entry` without re-verifying its
+    /// admission proofs on locally owned misses.
+    pub(crate) async fn read_repair_admitted_entry(
+        &self,
+        admitted: AdmittedEntry,
+        introducer: Principal,
+        misses: &[PlacementMiss],
+        redundancy: u16,
+    ) -> Result<PeerRingAction> {
+        let now_ms = self.read_epoch_ms();
+        let mut actions = Vec::new();
+        for miss in misses.iter().copied() {
+            let action = self
+                .copy_admitted_entry_to_observed_miss(
+                    now_ms, miss, &admitted, introducer, redundancy,
+                )
+                .await?;
+            push_action(&mut actions, action);
+        }
+        Ok(PeerRingAction::from(actions))
+    }
+
     /// Repair a single observed lookup `miss` by joining locally or emitting a targeted additive copy.
     async fn copy_entry_to_observed_miss(
         &self,

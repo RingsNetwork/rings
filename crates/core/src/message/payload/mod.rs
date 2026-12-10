@@ -658,16 +658,26 @@ impl MessagePayload {
     ) -> bool {
         let proofs_valid = match (&self.forwarder, authorization) {
             (None, PacketSlots::OriginOnly(origin_auth)) => {
-                verify_message_under(&self.transaction, network_id, now_ms, origin_auth)
+                let signed_hash = self.transaction.signed_hash();
+                self.transaction.verification.verify_live_under(
+                    SigningDomain::new(TRANSACTION_DOMAIN_TAG, network_id),
+                    &signed_hash,
+                    now_ms,
+                    origin_auth,
+                )
             }
             (Some(ForwarderProof::LinkMac(mac)), PacketSlots::OriginOnly(origin_auth)) => {
-                mac.hop_did() != self.transaction.origin()
-                    && verify_message_under(&self.transaction, network_id, now_ms, origin_auth)
-                    && mac.verify_authenticated_at(
-                        network_id,
-                        &self.transaction.signed_hash(),
+                if mac.hop_did() == self.transaction.origin() {
+                    false
+                } else {
+                    let signed_hash = self.transaction.signed_hash();
+                    self.transaction.verification.verify_live_under(
+                        SigningDomain::new(TRANSACTION_DOMAIN_TAG, network_id),
+                        &signed_hash,
                         now_ms,
-                    )
+                        origin_auth,
+                    ) && mac.verify_authenticated_at(network_id, &signed_hash, now_ms)
+                }
             }
             (
                 Some(ForwarderProof::Signature(forwarder)),
@@ -676,14 +686,22 @@ impl MessagePayload {
                     hop: hop_auth,
                 },
             ) => {
-                forwarder.delegation != self.transaction.verification.delegation
-                    && verify_message_under(&self.transaction, network_id, now_ms, origin_auth)
-                    && forwarder.verify_live_under(
+                if forwarder.delegation == self.transaction.verification.delegation {
+                    false
+                } else {
+                    let signed_hash = self.transaction.signed_hash();
+                    self.transaction.verification.verify_live_under(
+                        SigningDomain::new(TRANSACTION_DOMAIN_TAG, network_id),
+                        &signed_hash,
+                        now_ms,
+                        origin_auth,
+                    ) && forwarder.verify_live_under(
                         SigningDomain::new(PAYLOAD_DOMAIN_TAG, network_id),
-                        &self.transaction.signed_hash(),
+                        &signed_hash,
                         now_ms,
                         hop_auth,
                     )
+                }
             }
             _ => false,
         };

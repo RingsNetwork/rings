@@ -1193,45 +1193,50 @@ impl PeerRing {
         .await
     }
 
-    /// Whether this node's own data write `op` is authorized against any live entry already held
-    /// in its local fetch cache (#1179).
-    pub(crate) async fn local_cache_can_observe(
-        &self,
-        op: &EntryOperation,
-        now_ms: u128,
-    ) -> Result<bool> {
-        match op.kind().is_relay_inbox() {
-            true => Ok(false),
-            false => Ok(op
-                .validate_data_write_on_local(
-                    self.local_cache_held(op.entry().did, now_ms)
-                        .await?
-                        .as_ref(),
-                    self.did,
-                )
-                .is_ok()),
-        }
-    }
-
-    /// Observe this node's own write `op` in its local fetch cache iff [`Self::local_cache_can_observe`]
-    /// admits it at `now_ms` (#1179).
+    /// Observe this node's own write `op` in its local fetch cache at `now_ms` (#1179).
     pub(crate) async fn local_cache_observe_write_at(
         &self,
         op: EntryOperation,
         now_ms: u128,
     ) -> Result<()> {
-        match self.local_cache_can_observe(&op, now_ms).await? {
-            true => self.local_cache_observe_write(op).await,
-            false => Ok(()),
+        if op.kind().is_relay_inbox()
+            || op
+                .validate_data_write(now_ms, self.network_id(), self.did, Principal::Local)
+                .is_err()
+        {
+            return Ok(());
+        }
+        let key = op.entry().did.to_string();
+        let _transition = self.cache_transition.lock().await;
+        match operate_live_entry(
+            &CarrierStore::Whole(&self.cache),
+            &key,
+            op,
+            self.did,
+            Principal::Local,
+            now_ms,
+        )
+        .await
+        {
+            Ok(Some(stored)) => {
+                self.observe_admitted_entry_hlc(&stored);
+                Ok(())
+            }
+            Ok(None) | Err(Error::DataEntryWriteUnauthorized) => Ok(()),
+            Err(err) => Err(err),
         }
     }
-    /// Join a fetched entry into the cache at `now_ms`.
-    pub(crate) async fn local_cache_put_at(&self, entry: Entry, now_ms: u128) -> Result<()> {
-        if entry.kind.is_relay_inbox() {
+
+    /// Join an already-admitted fetched entry into the cache at `now_ms`.
+    pub(crate) async fn local_cache_put_admitted_at(
+        &self,
+        admitted: AdmittedEntry,
+        now_ms: u128,
+    ) -> Result<()> {
+        if admitted.kind().is_relay_inbox() {
             return Err(Error::RelayInboxOperationNotAllowed);
         }
-        let key = entry.did.to_string();
-        let admitted = entry.validate_admissible_at(now_ms, self.network_id())?;
+        let key = admitted.as_entry().did.to_string();
         let _transition = self.cache_transition.lock().await;
         let stored = join_live_entry(
             &CarrierStore::Whole(&self.cache),
@@ -1243,6 +1248,15 @@ impl PeerRing {
         .await?;
         self.observe_admitted_entry_hlc(&stored);
         Ok(())
+    }
+
+    /// Join a fetched entry into the cache at `now_ms`.
+    pub(crate) async fn local_cache_put_at(&self, entry: Entry, now_ms: u128) -> Result<()> {
+        if entry.kind.is_relay_inbox() {
+            return Err(Error::RelayInboxOperationNotAllowed);
+        }
+        let admitted = entry.validate_admissible_at(now_ms, self.network_id())?;
+        self.local_cache_put_admitted_at(admitted, now_ms).await
     }
 
     /// Read a cached entry at `now_ms`, as a lookup serves it.
@@ -1285,33 +1299,7 @@ impl ChordStorageCache<PeerRingAction> for PeerRing {
     /// dots this writer observed and asked to remove. An operation the admission law refuses,
     /// which no owner applies, and a relay inbox, which no lookup reads, are not observed.
     async fn local_cache_observe_write(&self, op: EntryOperation) -> Result<()> {
-        let now_ms = self.epoch_ms();
-        if op.kind().is_relay_inbox()
-            || op
-                .validate_data_write(now_ms, self.network_id(), self.did, Principal::Local)
-                .is_err()
-        {
-            return Ok(());
-        }
-        let key = op.entry().did.to_string();
-        let _transition = self.cache_transition.lock().await;
-        match operate_live_entry(
-            &CarrierStore::Whole(&self.cache),
-            &key,
-            op,
-            self.did,
-            Principal::Local,
-            now_ms,
-        )
-        .await
-        {
-            Ok(Some(stored)) => {
-                self.observe_admitted_entry_hlc(&stored);
-                Ok(())
-            }
-            Ok(None) | Err(Error::DataEntryWriteUnauthorized) => Ok(()),
-            Err(err) => Err(err),
-        }
+        self.local_cache_observe_write_at(op, self.epoch_ms()).await
     }
 
     /// Read a cached entry, as a lookup serves it.
