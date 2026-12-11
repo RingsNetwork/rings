@@ -4265,21 +4265,17 @@ impl TurnServer {
                         && peer_address.get_from(&decoded_msg).is_ok()
                     {
                         let dst = SocketAddr::new(peer_address.ip, peer_address.port);
-                        if peer_policy.is_allowed_addr(dst) {
-                            let now_ms = clock.now_ms();
-                            if let Some(alloc) =
-                                get_active_allocation(&book, &five_tuple, now_ms).await
-                            {
-                                let permitted = {
-                                    let mut guard =
-                                        book.lock().unwrap_or_else(PoisonError::into_inner);
-                                    guard
-                                        .core
-                                        .has_permission(&alloc.tuple_key, dst.ip(), now_ms)
-                                };
-                                if permitted {
-                                    alloc.enqueue_payload_to_peer(&data.0, dst);
-                                }
+                        let now_ms = clock.now_ms();
+                        if let Some(alloc) = get_active_allocation(&book, &five_tuple, now_ms).await
+                        {
+                            let permitted = {
+                                let mut guard = book.lock().unwrap_or_else(PoisonError::into_inner);
+                                guard
+                                    .core
+                                    .has_permission(&alloc.tuple_key, dst.ip(), now_ms)
+                            };
+                            if permitted {
+                                alloc.enqueue_payload_to_peer(&data.0, dst);
                             }
                         }
                     }

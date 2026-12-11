@@ -220,7 +220,11 @@ impl OnionUdpBindConfig {
 
     /// Return whether `ip` is permitted as a peer or advertised IP under this configuration.
     pub fn allows_peer_ip(&self, ip: IpAddr) -> bool {
-        !ip.is_unspecified() && (self.allow_private_peers || rings_network_policy::is_public_ip(ip))
+        if self.allow_private_peers {
+            rings_network_policy::is_valid_local_or_public_ip(ip)
+        } else {
+            rings_network_policy::is_public_ip(ip)
+        }
     }
 
     /// Resolve the externally reachable IP address to report for a bound socket of `ipv6` family.

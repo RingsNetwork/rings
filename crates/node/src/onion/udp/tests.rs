@@ -107,6 +107,19 @@ fn test_bind_config_endpoint_hint_and_public_ip_enforcement() {
         public_v6_cfg.resolve_advertised_ip(true).unwrap(),
         IpAddr::V6("2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap())
     );
+
+    // Even when allow_private_peers is enabled, multicast, broadcast, unspecified, and Class E
+    // addresses are rejected (#1420).
+    let mut private_allowed = OnionUdpBindConfig::new();
+    private_allowed.allow_private_peers = true;
+    assert!(private_allowed.allows_peer_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert!(private_allowed.allows_peer_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+    assert!(private_allowed.allows_peer_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    assert!(!private_allowed.allows_peer_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+    assert!(!private_allowed.allows_peer_ip(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))));
+    assert!(!private_allowed.allows_peer_ip(IpAddr::V4(Ipv4Addr::BROADCAST)));
+    assert!(!private_allowed.allows_peer_ip(IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1))));
+    assert!(!private_allowed.allows_peer_ip(IpAddr::V6("ff02::1".parse::<Ipv6Addr>().unwrap())));
 }
 
 #[cfg(rings_native)]

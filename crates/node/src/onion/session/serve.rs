@@ -112,8 +112,9 @@ const ONION_EXIT_SESSION_INBOUND: usize = 256;
 const ONION_EXIT_SESSION_TICK: Duration = Duration::from_secs(10);
 
 /// Maximum duration one exit world open operation may stay pending before failing the session
-/// closed (`Q = 30 s`, matching [`super::dial::ONION_SESSION_OPEN_TIMEOUT`]'s 30 s world-open budget).
-const ONION_EXIT_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+/// closed (`31 s`, strictly exceeding `TCP_OPEN_TIMEOUT = 30 s` plus the 250 ms timing-quantum pad
+/// so slow or timed-out TCP opens still finish timing quantization).
+const ONION_EXIT_OPEN_TIMEOUT: Duration = Duration::from_secs(31);
 
 /// Maximum duration one exit world write or shutdown operation may stay pending before failing
 /// the session closed.
