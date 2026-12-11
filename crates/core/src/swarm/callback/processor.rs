@@ -279,6 +279,7 @@ impl InboundProcessor {
                     return Err(e);
                 }
             };
+        let mut precomputed_signed_hash = None;
         if let Some(attempt) = bound_attempt {
             let bound_peer = attempt.peer();
             if payload.last_hop_signer() != bound_peer {
@@ -289,12 +290,19 @@ impl InboundProcessor {
                 )));
             }
             if let Some(keys) = self.logical.transport.link_keys.session(attempt) {
-                payload.authenticate_link_mac(self.logical.transport.network_id, &keys);
+                precomputed_signed_hash =
+                    payload.authenticate_link_mac(self.logical.transport.network_id, &keys);
             }
         }
         let network_id = self.logical.transport.network_id;
         let now_ms = self.now_ms();
-        if !payload.verify_transaction_and_payload_at(network_id, now_ms) {
+        let full_slots = payload.full_verification_slots();
+        if !payload.verify_transaction_and_payload_with_hash_under_at(
+            network_id,
+            now_ms,
+            full_slots,
+            precomputed_signed_hash,
+        ) {
             log_inbound_verification_failure(peer, &payload, uncompressed_bytes);
             if !super::inner::origin_expired_in_flight(network_id, &payload, now_ms) {
                 self.record_receive_failure(peer, authentication).await;
@@ -363,8 +371,14 @@ pub(super) fn prepare_resolved_frame(
     payload: MessagePayload,
     wire_bytes: usize,
     authorization: PacketSlots<DelegatorAuthorization>,
+    precomputed_signed_hash: Option<[u8; 32]>,
 ) -> crate::error::Result<PreparedInboundFrame> {
-    if !payload.verify_transaction_and_payload_under_at(network_id, now_ms, authorization) {
+    if !payload.verify_transaction_and_payload_with_hash_under_at(
+        network_id,
+        now_ms,
+        authorization,
+        precomputed_signed_hash,
+    ) {
         log_inbound_verification_failure(peer, &payload, wire_bytes);
         return Err(crate::error::Error::InvalidMessage(
             "message verification failed or message expired".to_string(),

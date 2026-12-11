@@ -185,10 +185,11 @@ impl MailDescriptor {
         )
         .into_iter()
         .next()?;
-        let encryption_key = descriptor.encryption_key_at(network_id, now_ms)?;
+        // `latest_valid_by_did` already verified signature, delegation, liveness, network_id, and
+        // `descriptor_verify_body_binding` (KEM commitment) at `(network_id, now_ms)`.
         Some(MailRecipient {
             did,
-            encryption_key,
+            encryption_key: descriptor.body.kem_public_key,
         })
     }
 }

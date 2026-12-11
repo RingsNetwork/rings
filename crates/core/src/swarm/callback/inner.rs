@@ -401,6 +401,7 @@ impl BoundCallback {
         payload: MessagePayload,
         wire_len: usize,
         authorization: PacketSlots<DelegatorAuthorization>,
+        precomputed_signed_hash: Option<[u8; 32]>,
     ) -> Result<Option<PreparedInboundFrame>, TransportCallbackError> {
         let network_id = self.processor.logical.transport.network_id;
         let now_ms = self.processor.now_ms();
@@ -413,7 +414,15 @@ impl BoundCallback {
             );
             return Ok(None);
         }
-        match prepare_resolved_frame(network_id, now_ms, peer, payload, wire_len, authorization) {
+        match prepare_resolved_frame(
+            network_id,
+            now_ms,
+            peer,
+            payload,
+            wire_len,
+            authorization,
+            precomputed_signed_hash,
+        ) {
             Ok(prepared) => Ok(Some(prepared)),
             Err(error) => {
                 self.processor.record_receive_failure_now(peer).await;

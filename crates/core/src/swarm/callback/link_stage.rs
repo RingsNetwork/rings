@@ -242,14 +242,20 @@ impl BoundCallback {
             ))
             .into());
         }
-        if let Some(keys) = link_keys {
-            payload.authenticate_link_mac(self.processor.logical.transport.network_id, keys);
-        }
+        let precomputed_signed_hash = link_keys.and_then(|keys| {
+            payload.authenticate_link_mac(self.processor.logical.transport.network_id, keys)
+        });
         // A slot that resolved from this link's lessor table carries an established delegator
         // authorization (`SlotEncoding::delegator_authorization`).
         let authorization = encoding.map(SlotEncoding::delegator_authorization);
         let Some(prepared) = self
-            .verify_frame(peer, payload, lease.uncompressed_bytes, authorization)
+            .verify_frame(
+                peer,
+                payload,
+                lease.uncompressed_bytes,
+                authorization,
+                precomputed_signed_hash,
+            )
             .await?
         else {
             return Ok(());
@@ -281,7 +287,7 @@ impl BoundCallback {
         };
         let authorization = payload.full_verification_slots();
         let Some(prepared) = self
-            .verify_frame(peer, payload, lease.uncompressed_bytes, authorization)
+            .verify_frame(peer, payload, lease.uncompressed_bytes, authorization, None)
             .await?
         else {
             return Ok(());

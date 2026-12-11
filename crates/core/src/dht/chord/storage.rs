@@ -541,7 +541,7 @@ impl PeerRing {
         let local = live_entry(&store, &key, now_ms, Projection::ReturnedOnly).await?;
         store
             .enforces_data_provenance(incoming.kind)
-            .then(|| incoming.validate_data_sync_on_local(local.as_ref()))
+            .then(|| Entry::validate_local_for_data_sync(local.as_ref()))
             .transpose()?;
         let stored = match local {
             Some(local) => local.join(incoming)?,
