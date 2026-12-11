@@ -637,6 +637,15 @@ impl AdmittedEntry {
         &self.0
     }
 
+    /// Check that this already-admitted entry is still live at `now_ms` without re-verifying
+    /// cryptographic proofs or projecting its retention bound before join.
+    pub(crate) fn check_live_at(&self, now_ms: u128) -> Result<()> {
+        if !self.0.is_live_at(now_ms) {
+            return Err(Error::EntryNotLive);
+        }
+        Ok(())
+    }
+
     /// The admitted value, owned.
     pub(crate) fn into_entry(self) -> Entry {
         self.0

@@ -160,6 +160,7 @@ impl PeerRing {
         let placed = PlacedEntry::new(miss.key, admitted.as_entry().clone());
         placed.validate_placement(redundancy)?;
         if miss.owner == self.did {
+            admitted.check_live_at(now_ms)?;
             self.join_admitted_storage_entry(now_ms, placed.key, admitted.clone(), introducer)
                 .await?;
             Ok(PeerRingAction::None)

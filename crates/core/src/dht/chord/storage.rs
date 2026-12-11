@@ -1236,6 +1236,7 @@ impl PeerRing {
         if admitted.kind().is_relay_inbox() {
             return Err(Error::RelayInboxOperationNotAllowed);
         }
+        admitted.check_live_at(now_ms)?;
         let key = admitted.as_entry().did.to_string();
         let _transition = self.cache_transition.lock().await;
         let stored = join_live_entry(
