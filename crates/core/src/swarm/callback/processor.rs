@@ -413,6 +413,7 @@ pub(crate) fn prepare_transport_frame_lane_for_test(
         payload,
         uncompressed_bytes,
         authorization,
+        None,
     )
     .map(|prepared| prepared.lane)
 }
