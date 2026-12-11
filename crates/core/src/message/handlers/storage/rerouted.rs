@@ -19,6 +19,7 @@
 
 use std::sync::Arc;
 
+use crate::dht::entry::AdmittedEntry;
 use crate::dht::entry::EntryLookupKey;
 use crate::dht::entry::PlacedEntryOperation;
 use crate::dht::LookupSettlement;
@@ -76,18 +77,20 @@ impl Placement for LookupPlacement {
     async fn settle(&self, transport: &Arc<SwarmTransport>, local: LookupSettlement) -> Result<()> {
         match local {
             LookupSettlement::Found(entry) => {
-                let entry = *entry;
+                let admitted = AdmittedEntry::stored(*entry);
+                let now_ms = transport.now_ms();
                 // As every reply: counted as the round's answer only once the cache serves it.
-                super::cache_lookup_reply(
+                super::cache_admitted_lookup_reply_at(
                     transport,
                     self.query.resource,
                     self.redundancy,
-                    entry.clone(),
+                    admitted.clone(),
+                    now_ms,
                 )
                 .await?;
                 super::repair_observed_storage_misses(
                     transport.clone(),
-                    entry,
+                    admitted,
                     Principal::Local,
                     self.redundancy,
                 )

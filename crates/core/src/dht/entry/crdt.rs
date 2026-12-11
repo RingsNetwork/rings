@@ -334,10 +334,9 @@ impl DataTopicBuffer {
         insert_max(removes, element, dot);
     }
 
-    /// Record `(element, dot)` into `removes` and `co_removes`, preferring signed removes over
-    /// unsigned removes for the same `(element, actor)`.
-    pub(super) fn insert_remove_with_proofs(
-        removes: &mut BTreeMap<ElementDigest, EntryDot>,
+    /// Record `(element, dot)` into `co_removes`, preferring signed removes over unsigned removes
+    /// for the same `(element, actor)`.
+    fn insert_co_remove_with_proofs(
         co_removes: &mut BTreeMap<ElementDigest, BTreeMap<Did, EntryDot>>,
         proofs: &BTreeMap<super::provenance::DataProofKey, super::provenance::SignedDataMutation>,
         element: ElementDigest,
@@ -353,6 +352,18 @@ impl DataTopicBuffer {
         if replace {
             actors.insert(actor, dot);
         }
+    }
+
+    /// Record `(element, dot)` into `removes` and `co_removes`, preferring signed removes over
+    /// unsigned removes for the same `(element, actor)`.
+    pub(super) fn insert_remove_with_proofs(
+        removes: &mut BTreeMap<ElementDigest, EntryDot>,
+        co_removes: &mut BTreeMap<ElementDigest, BTreeMap<Did, EntryDot>>,
+        proofs: &BTreeMap<super::provenance::DataProofKey, super::provenance::SignedDataMutation>,
+        element: ElementDigest,
+        dot: EntryDot,
+    ) {
+        Self::insert_co_remove_with_proofs(co_removes, proofs, element, dot);
         insert_max(removes, element, dot);
     }
 
@@ -468,7 +479,7 @@ impl DataTopicBuffer {
             }
         }
         for (&element, &dot) in removes {
-            Self::insert_remove_with_proofs(&mut BTreeMap::new(), co_removes, proofs, element, dot);
+            Self::insert_co_remove_with_proofs(co_removes, proofs, element, dot);
         }
         if !proofs.is_empty() {
             co_registers.retain(|&actor, &mut floor| has_register_proof(proofs, actor, floor));
