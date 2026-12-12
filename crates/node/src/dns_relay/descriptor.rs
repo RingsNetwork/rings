@@ -36,7 +36,6 @@ use serde::Serialize;
 use crate::descriptor::latest_valid_by_did;
 use crate::descriptor::sign_descriptor_body;
 use crate::descriptor::RegistryElement;
-use crate::descriptor::SignedDescriptor;
 use crate::descriptor::SignedDescriptorBody;
 
 /// Message family of the service descriptor signature.
@@ -200,47 +199,6 @@ impl ServiceDescriptor {
     }
 }
 
-impl SignedDescriptor for ServiceDescriptor {
-    type Body = ServiceDescriptorBody;
-
-    fn descriptor_did(&self) -> Did {
-        self.body.did
-    }
-
-    fn descriptor_public_key(&self) -> &VerificationPublicKey {
-        &self.body.public_key
-    }
-
-    fn descriptor_network_id(&self) -> u32 {
-        self.body.network_id
-    }
-
-    fn descriptor_signature(&self) -> &MessageVerification {
-        &self.signature
-    }
-
-    fn descriptor_heartbeat_at_ms(&self) -> u128 {
-        self.heartbeat_at_ms
-    }
-
-    fn descriptor_expires_at_ms(&self) -> u64 {
-        self.body.expires_at_ms
-    }
-
-    fn descriptor_fresh_for_ms(&self) -> u64 {
-        self.body.fresh_for_ms
-    }
-
-    fn descriptor_signing_data(&self) -> Result<Vec<u8>> {
-        self.body.signing_data()
-    }
-
-    fn heard_at(self, heartbeat_at_ms: u128) -> Self {
-        Self {
-            heartbeat_at_ms,
-            ..self
-        }
-    }
-}
+crate::descriptor::impl_signed_descriptor!(nested ServiceDescriptor, body = ServiceDescriptorBody);
 
 impl RegistryElement for ServiceDescriptor {}

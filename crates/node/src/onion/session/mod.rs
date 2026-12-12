@@ -70,12 +70,6 @@ impl OnionSessionId {
         Self(bytes)
     }
 
-    /// A uniform session id drawn from the system entropy source.
-    #[allow(dead_code)]
-    pub(crate) fn random() -> Self {
-        Self::from_rng(&mut rings_core::utils::SystemEntropy)
-    }
-
     /// The session id with `bytes`.
     #[cfg(all(test, rings_native))]
     pub(crate) const fn new(bytes: [u8; ONION_SESSION_ID_BYTES]) -> Self {

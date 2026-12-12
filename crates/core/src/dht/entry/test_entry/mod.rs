@@ -339,14 +339,30 @@ fn test_crdt_constructors_normalize_carrier_invariants() -> Result<()> {
     let live_dot = EntryDot::for_index(version(11), 0)?;
     values.insert(live.clone(), live_dot);
 
-    let buffer = DataTopicBuffer::new(Some(register), values, BTreeMap::new());
+    let buffer = DataTopicBuffer::normalize(
+        Some(register),
+        BTreeMap::from([(register.actor, register)]),
+        values,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
     assert_eq!(buffer.values.len(), 2);
     assert!(!buffer.values.contains_key(&stale_same_actor));
     assert!(buffer.values.contains_key(&cross_actor));
     assert!(buffer.values.contains_key(&live));
 
     let removes = BTreeMap::from([(ElementDigest::of(&live), live_dot)]);
-    let tombstoned = DataTopicBuffer::new(buffer.register, buffer.values, removes);
+    let tombstoned = DataTopicBuffer::normalize(
+        buffer.register,
+        buffer.co_registers,
+        buffer.values,
+        buffer.co_values,
+        removes,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
     assert_eq!(tombstoned.values.len(), 1);
     assert!(tombstoned.values.contains_key(&cross_actor));
     assert_eq!(

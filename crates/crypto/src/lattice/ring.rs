@@ -362,66 +362,81 @@ impl MlKemNtt {
     const ZETA: u64 = 17;
 }
 
+/// Shared Cooley-Tukey forward NTT butterfly traversal for 256-coefficient rings.
+fn ntt_forward(coeffs: &[u64], q: u64, zeta: u64, rev_bits: u32, min_len: usize) -> Box<[u64]> {
+    let mut a = coeffs.to_vec();
+    let mut k = 0usize;
+    let mut len = 128usize;
+    while len >= min_len {
+        let mut start = 0usize;
+        while start < 256 {
+            k += 1;
+            let z = pow_mod(zeta, bit_reverse(k, rev_bits) as u64, q);
+            for j in start..(start + len) {
+                let rhs = a.get(j + len).copied().unwrap_or(0);
+                let lhs = a.get(j).copied().unwrap_or(0);
+                let t = mul_mod(z, rhs, q);
+                if let Some(slot) = a.get_mut(j + len) {
+                    *slot = sub_mod(lhs, t, q);
+                }
+                if let Some(slot) = a.get_mut(j) {
+                    *slot = add_mod(lhs, t, q);
+                }
+            }
+            start += 2 * len;
+        }
+        len >>= 1;
+    }
+    a.into_boxed_slice()
+}
+
+/// Shared Gentleman-Sande inverse NTT butterfly traversal for 256-coefficient rings.
+fn ntt_inverse(
+    ntt: &[u64],
+    q: u64,
+    zeta: u64,
+    rev_bits: u32,
+    min_len: usize,
+    inv_scale: u64,
+) -> Vec<u64> {
+    let mut a = ntt.to_vec();
+    let mut len = min_len;
+    while len <= 128 {
+        let mut k = 128 / len;
+        let mut start = 0usize;
+        while start < 256 {
+            let z_inv = inv_mod_prime(pow_mod(zeta, bit_reverse(k, rev_bits) as u64, q), q);
+            k += 1;
+            for j in start..(start + len) {
+                let u = a.get(j).copied().unwrap_or(0);
+                let v = a.get(j + len).copied().unwrap_or(0);
+                if let Some(slot) = a.get_mut(j) {
+                    *slot = add_mod(u, v, q);
+                }
+                if let Some(slot) = a.get_mut(j + len) {
+                    *slot = mul_mod(sub_mod(u, v, q), z_inv, q);
+                }
+            }
+            start += 2 * len;
+        }
+        len <<= 1;
+    }
+    let scale = inv_mod_prime(inv_scale, q);
+    for c in &mut a {
+        *c = mul_mod(*c, scale, q);
+    }
+    a
+}
+
 impl NttDomain<MlKemRing> for MlKemNtt {
     type Ntt = Box<[u64]>;
 
     fn to_ntt(poly: &MlKemRing) -> Self::Ntt {
-        let mut a = poly.coeffs().to_vec();
-        let mut k = 0usize;
-        let mut len = 128usize;
-        while len >= 2 {
-            let mut start = 0usize;
-            while start < 256 {
-                k += 1;
-                let z = pow_mod(Self::ZETA, bit_reverse(k, 7) as u64, Self::Q);
-                for j in start..(start + len) {
-                    let rhs = a.get(j + len).copied().unwrap_or(0);
-                    let lhs = a.get(j).copied().unwrap_or(0);
-                    let t = mul_mod(z, rhs, Self::Q);
-                    if let Some(slot) = a.get_mut(j + len) {
-                        *slot = sub_mod(lhs, t, Self::Q);
-                    }
-                    if let Some(slot) = a.get_mut(j) {
-                        *slot = add_mod(lhs, t, Self::Q);
-                    }
-                }
-                start += 2 * len;
-            }
-            len >>= 1;
-        }
-        a.into_boxed_slice()
+        ntt_forward(poly.coeffs(), Self::Q, Self::ZETA, 7, 2)
     }
 
     fn from_ntt(ntt: &Self::Ntt) -> MlKemRing {
-        let mut a = ntt.to_vec();
-        let mut len = 2usize;
-        while len <= 128 {
-            let mut k = 128 / len;
-            let mut start = 0usize;
-            while start < 256 {
-                let z_inv = inv_mod_prime(
-                    pow_mod(Self::ZETA, bit_reverse(k, 7) as u64, Self::Q),
-                    Self::Q,
-                );
-                k += 1;
-                for j in start..(start + len) {
-                    let u = a.get(j).copied().unwrap_or(0);
-                    let v = a.get(j + len).copied().unwrap_or(0);
-                    if let Some(slot) = a.get_mut(j) {
-                        *slot = add_mod(u, v, Self::Q);
-                    }
-                    if let Some(slot) = a.get_mut(j + len) {
-                        *slot = mul_mod(sub_mod(u, v, Self::Q), z_inv, Self::Q);
-                    }
-                }
-                start += 2 * len;
-            }
-            len <<= 1;
-        }
-        let inv_128 = inv_mod_prime(128, Self::Q);
-        for c in &mut a {
-            *c = mul_mod(*c, inv_128, Self::Q);
-        }
+        let a = ntt_inverse(ntt, Self::Q, Self::ZETA, 7, 2, 128);
         MlKemRing::from_coeffs(&a)
     }
 
@@ -472,62 +487,11 @@ impl NttDomain<MlDsaRing> for MlDsaNtt {
     type Ntt = Box<[u64]>;
 
     fn to_ntt(poly: &MlDsaRing) -> Self::Ntt {
-        let mut a = poly.coeffs().to_vec();
-        let mut k = 0usize;
-        let mut len = 128usize;
-        while len >= 1 {
-            let mut start = 0usize;
-            while start < 256 {
-                k += 1;
-                let z = pow_mod(Self::ZETA, bit_reverse(k, 8) as u64, Self::Q);
-                for j in start..(start + len) {
-                    let rhs = a.get(j + len).copied().unwrap_or(0);
-                    let lhs = a.get(j).copied().unwrap_or(0);
-                    let t = mul_mod(z, rhs, Self::Q);
-                    if let Some(slot) = a.get_mut(j + len) {
-                        *slot = sub_mod(lhs, t, Self::Q);
-                    }
-                    if let Some(slot) = a.get_mut(j) {
-                        *slot = add_mod(lhs, t, Self::Q);
-                    }
-                }
-                start += 2 * len;
-            }
-            len >>= 1;
-        }
-        a.into_boxed_slice()
+        ntt_forward(poly.coeffs(), Self::Q, Self::ZETA, 8, 1)
     }
 
     fn from_ntt(ntt: &Self::Ntt) -> MlDsaRing {
-        let mut a = ntt.to_vec();
-        let mut len = 1usize;
-        while len <= 128 {
-            let mut k = 128 / len;
-            let mut start = 0usize;
-            while start < 256 {
-                let z_inv = inv_mod_prime(
-                    pow_mod(Self::ZETA, bit_reverse(k, 8) as u64, Self::Q),
-                    Self::Q,
-                );
-                k += 1;
-                for j in start..(start + len) {
-                    let u = a.get(j).copied().unwrap_or(0);
-                    let v = a.get(j + len).copied().unwrap_or(0);
-                    if let Some(slot) = a.get_mut(j) {
-                        *slot = add_mod(u, v, Self::Q);
-                    }
-                    if let Some(slot) = a.get_mut(j + len) {
-                        *slot = mul_mod(sub_mod(u, v, Self::Q), z_inv, Self::Q);
-                    }
-                }
-                start += 2 * len;
-            }
-            len <<= 1;
-        }
-        let inv_256 = inv_mod_prime(256, Self::Q);
-        for c in &mut a {
-            *c = mul_mod(*c, inv_256, Self::Q);
-        }
+        let a = ntt_inverse(ntt, Self::Q, Self::ZETA, 8, 1, 256);
         MlDsaRing::from_coeffs(&a)
     }
 

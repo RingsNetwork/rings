@@ -320,3 +320,101 @@ where D: SignedDescriptor + RegistryElement {
         })
         .collect()
 }
+
+/// Generate standard [`SignedDescriptor`] accessor and `heard_at` implementations for node
+/// descriptor types with either flat fields or a nested `body` field.
+macro_rules! impl_signed_descriptor {
+    (flat $ty:ty, body = $body:ty $(, { $($extra:tt)* })?) => {
+        impl crate::descriptor::SignedDescriptor for $ty {
+            type Body = $body;
+
+            fn descriptor_did(&self) -> rings_core::dht::Did {
+                self.did
+            }
+
+            fn descriptor_public_key(&self) -> &rings_core::ecc::VerificationPublicKey {
+                &self.public_key
+            }
+
+            fn descriptor_network_id(&self) -> u32 {
+                self.network_id
+            }
+
+            fn descriptor_signature(&self) -> &rings_core::message::MessageVerification {
+                &self.signature
+            }
+
+            fn descriptor_heartbeat_at_ms(&self) -> u128 {
+                self.heartbeat_at_ms
+            }
+
+            fn descriptor_expires_at_ms(&self) -> u64 {
+                self.expires_at_ms
+            }
+
+            fn descriptor_fresh_for_ms(&self) -> u64 {
+                self.fresh_for_ms
+            }
+
+            fn descriptor_signing_data(&self) -> rings_core::error::Result<Vec<u8>> {
+                self.signing_data()
+            }
+
+            fn heard_at(self, heartbeat_at_ms: u128) -> Self {
+                Self {
+                    heartbeat_at_ms,
+                    ..self
+                }
+            }
+
+            $($($extra)*)?
+        }
+    };
+    (nested $ty:ty, body = $body:ty $(, { $($extra:tt)* })?) => {
+        impl crate::descriptor::SignedDescriptor for $ty {
+            type Body = $body;
+
+            fn descriptor_did(&self) -> rings_core::dht::Did {
+                self.body.did
+            }
+
+            fn descriptor_public_key(&self) -> &rings_core::ecc::VerificationPublicKey {
+                &self.body.public_key
+            }
+
+            fn descriptor_network_id(&self) -> u32 {
+                self.body.network_id
+            }
+
+            fn descriptor_signature(&self) -> &rings_core::message::MessageVerification {
+                &self.signature
+            }
+
+            fn descriptor_heartbeat_at_ms(&self) -> u128 {
+                self.heartbeat_at_ms
+            }
+
+            fn descriptor_expires_at_ms(&self) -> u64 {
+                self.body.expires_at_ms
+            }
+
+            fn descriptor_fresh_for_ms(&self) -> u64 {
+                self.body.fresh_for_ms
+            }
+
+            fn descriptor_signing_data(&self) -> rings_core::error::Result<Vec<u8>> {
+                self.body.signing_data()
+            }
+
+            fn heard_at(self, heartbeat_at_ms: u128) -> Self {
+                Self {
+                    heartbeat_at_ms,
+                    ..self
+                }
+            }
+
+            $($($extra)*)?
+        }
+    };
+}
+pub(crate) use impl_signed_descriptor;

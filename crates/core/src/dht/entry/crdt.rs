@@ -396,58 +396,6 @@ impl DataTopicBuffer {
         insert_max(values, value, dot);
     }
 
-    /// Normalize a carrier: drop what the reset floor or a covering remove shadows.
-    #[allow(dead_code)]
-    pub(super) fn new(
-        register: Option<EntryVersion>,
-        values: BTreeMap<Bytes, EntryDot>,
-        removes: BTreeMap<ElementDigest, EntryDot>,
-    ) -> Self {
-        let mut co_values = BTreeMap::<Bytes, BTreeMap<Did, EntryDot>>::new();
-        for (value, dot) in &values {
-            if !dot.version.actor.is_default() {
-                insert_max(
-                    co_values.entry(value.clone()).or_default(),
-                    dot.version.actor,
-                    *dot,
-                );
-            }
-        }
-        Self::with_co_values(register, values, co_values, removes)
-    }
-
-    /// Normalize a carrier with explicit per-actor add dots `co_values`.
-    pub(super) fn with_co_values(
-        register: Option<EntryVersion>,
-        values: BTreeMap<Bytes, EntryDot>,
-        co_values: BTreeMap<Bytes, BTreeMap<Did, EntryDot>>,
-        removes: BTreeMap<ElementDigest, EntryDot>,
-    ) -> Self {
-        let mut co_registers = BTreeMap::new();
-        if let Some(floor) = register {
-            if !floor.actor.is_default() {
-                co_registers.insert(floor.actor, floor);
-            }
-        }
-        let mut co_removes = BTreeMap::<ElementDigest, BTreeMap<Did, EntryDot>>::new();
-        for (&element, &dot) in &removes {
-            insert_max(
-                co_removes.entry(element).or_default(),
-                dot.version.actor,
-                dot,
-            );
-        }
-        Self::normalize(
-            register,
-            co_registers,
-            values,
-            co_values,
-            removes,
-            co_removes,
-            BTreeMap::new(),
-        )
-    }
-
     /// Merge attributed primary values/removes into `co_values`/`co_removes` and strip unproven
     /// items whenever `proofs` is non-empty.
     fn merge_and_filter_proven(

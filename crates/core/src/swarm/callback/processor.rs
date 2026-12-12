@@ -4,7 +4,6 @@ use std::sync::Mutex;
 use futures::lock::Mutex as FuturesMutex;
 
 use super::inbound;
-use super::inbound::ReassemblyClock;
 use super::logical::Arrival;
 use super::pre_admission::PreAdmissionHold;
 use super::HeldInboundFrame;
@@ -26,6 +25,7 @@ use crate::message::ReplayWindow;
 use crate::swarm::session_link::DelegationLessor;
 use crate::swarm::transport::PendingConnectionAttempt;
 use crate::swarm::transport::SwarmTransport;
+use crate::utils::SharedClock;
 
 /// Log diagnostic details when an inbound message fails cryptographic verification or has expired.
 fn log_inbound_verification_failure(
@@ -52,7 +52,7 @@ impl InboundProcessor<WeakLogical> {
     /// The connection stage of one connection over `transport`, as the connection keeps it
     /// (the release law of [`WeakLogical`]), judging reassembly timeouts by `reassembly_clock`,
     /// with no connection attempt bound yet and empty holds.
-    pub(super) fn new(transport: &Arc<SwarmTransport>, reassembly_clock: ReassemblyClock) -> Self {
+    pub(super) fn new(transport: &Arc<SwarmTransport>, reassembly_clock: SharedClock) -> Self {
         let reassembler = MessageReassembler::with_limits(transport.reassembly_limits());
         Self {
             logical: WeakLogical::new(transport),
