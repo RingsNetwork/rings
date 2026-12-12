@@ -52,7 +52,6 @@ use rings_core::dht::Did;
 use rings_core::message::SlotRoster;
 use rings_core::utils::SharedClock;
 use rings_core::utils::SharedRng;
-use rings_core::utils::SystemClock;
 use rings_runtime::MaybeSendSync;
 
 use super::admission::OnionAdmissionLink;
@@ -248,33 +247,10 @@ impl OnionLinkWitness {
 }
 
 impl OnionCircuitShell {
-    /// A shell over the node's epoch, with a link table of `2·𝓡` for the connection
-    /// registry capacity `registry_capacity`, sharing `slot_roster` with the node's `PeerRing`
-    /// and `tags` and `link_sender` with the node's sessions.
-    #[allow(dead_code)]
-    pub(crate) fn new(
-        relays: bool,
-        epoch: OnionProcessEpochCell,
-        registry_capacity: NonZeroUsize,
-        slot_roster: Arc<SlotRoster>,
-        tags: OnionClientTags,
-        link_sender: OnionLinkSender,
-        algebra: OnionAlgebra,
-    ) -> Self {
-        Self::new_with_capabilities(
-            relays,
-            epoch,
-            registry_capacity,
-            slot_roster,
-            tags,
-            link_sender,
-            algebra,
-            Arc::new(SystemClock),
-            SharedRng::system(),
-        )
-    }
-
-    /// [`Self::new`] with explicit `clock` and `rng` capabilities for deterministic replay.
+    /// Build a shell over the node's epoch with explicit `clock` and `rng` capabilities for
+    /// deterministic replay, with a link table of `2·𝓡` for the connection registry capacity
+    /// `registry_capacity`, sharing `slot_roster` with the node's `PeerRing` and `tags` and
+    /// `link_sender` with the node's sessions.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_capabilities(
         relays: bool,

@@ -63,8 +63,9 @@ pub(crate) const fn inbound_peer_capacity_for_test() -> usize {
 }
 
 use inbound::InboundMailbox;
-use inbound::ReassemblyClock;
 use pre_admission::PreAdmissionHold;
+
+use crate::utils::SharedClock;
 
 /// Delivery of payloads addressed to this node that did not arrive over a connection (messages
 /// drained from this node's relay inbox), through the logical stage of the inbound pipeline:
@@ -175,7 +176,7 @@ pub(super) struct InboundProcessor<L = LogicalInbound> {
     /// chunks took (#932).
     reassembler: Arc<FuturesMutex<MessageReassembler<Option<inbound::HeldCharge>>>>,
     /// Clock used for chunk reassembly freshness and expiration sweeps.
-    reassembly_clock: ReassemblyClock,
+    reassembly_clock: SharedClock,
     /// Pending connection attempt bound to this callback, if any.
     pending_attempt: Arc<Mutex<Option<PendingConnectionAttempt>>>,
     /// Verified frames that arrived before this end admitted the connection; bounded by the

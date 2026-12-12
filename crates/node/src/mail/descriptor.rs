@@ -185,60 +185,20 @@ impl MailDescriptor {
         )
         .into_iter()
         .next()?;
-        let encryption_key = descriptor.encryption_key_at(network_id, now_ms)?;
+        // `latest_valid_by_did` already verified signature, delegation, liveness, network_id, and
+        // `descriptor_verify_body_binding` (KEM commitment) at `(network_id, now_ms)`.
         Some(MailRecipient {
             did,
-            encryption_key,
+            encryption_key: descriptor.body.kem_public_key,
         })
     }
 }
 
-impl SignedDescriptor for MailDescriptor {
-    type Body = MailDescriptorBody;
-
-    fn descriptor_did(&self) -> Did {
-        self.body.did
-    }
-
-    fn descriptor_public_key(&self) -> &VerificationPublicKey {
-        &self.body.public_key
-    }
-
-    fn descriptor_network_id(&self) -> u32 {
-        self.body.network_id
-    }
-
-    fn descriptor_signature(&self) -> &MessageVerification {
-        &self.signature
-    }
-
-    fn descriptor_heartbeat_at_ms(&self) -> u128 {
-        self.heartbeat_at_ms
-    }
-
-    fn descriptor_expires_at_ms(&self) -> u64 {
-        self.body.expires_at_ms
-    }
-
-    fn descriptor_fresh_for_ms(&self) -> u64 {
-        self.body.fresh_for_ms
-    }
-
-    fn descriptor_signing_data(&self) -> Result<Vec<u8>> {
-        self.body.signing_data()
-    }
-
-    fn heard_at(self, heartbeat_at_ms: u128) -> Self {
-        Self {
-            heartbeat_at_ms,
-            ..self
-        }
-    }
-
+crate::descriptor::impl_signed_descriptor!(nested MailDescriptor, body = MailDescriptorBody, {
     fn descriptor_verify_body_binding(&self) -> bool {
         self.body.kem_public_key.commitment_digest()
             == self.signature.delegation.delegatee_kem_digest()
     }
-}
+});
 
 impl RegistryElement for MailDescriptor {}

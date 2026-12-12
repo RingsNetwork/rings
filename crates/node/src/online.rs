@@ -358,48 +358,7 @@ impl OnlineNodeDescriptor {
     }
 }
 
-impl SignedDescriptor for OnlineNodeDescriptor {
-    type Body = OnlineNodeDescriptorBody;
-
-    fn descriptor_did(&self) -> Did {
-        self.did
-    }
-
-    fn descriptor_public_key(&self) -> &VerificationPublicKey {
-        &self.public_key
-    }
-
-    fn descriptor_network_id(&self) -> u32 {
-        self.network_id
-    }
-
-    fn descriptor_signature(&self) -> &MessageVerification {
-        &self.signature
-    }
-
-    fn descriptor_heartbeat_at_ms(&self) -> u128 {
-        self.heartbeat_at_ms
-    }
-
-    fn descriptor_expires_at_ms(&self) -> u64 {
-        self.expires_at_ms
-    }
-
-    fn descriptor_fresh_for_ms(&self) -> u64 {
-        self.fresh_for_ms
-    }
-
-    fn descriptor_signing_data(&self) -> Result<Vec<u8>> {
-        self.signing_data()
-    }
-
-    fn heard_at(self, heartbeat_at_ms: u128) -> Self {
-        Self {
-            heartbeat_at_ms,
-            ..self
-        }
-    }
-}
+crate::descriptor::impl_signed_descriptor!(flat OnlineNodeDescriptor, body = OnlineNodeDescriptorBody);
 
 impl RegistryElement for OnlineNodeDescriptor {}
 

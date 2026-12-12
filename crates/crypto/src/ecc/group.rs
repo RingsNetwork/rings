@@ -464,7 +464,8 @@ impl<C: CurveScalarField> AlgebraField for Scalar<C> {
 // multiplication, equality, and point conversion. Keeping that pattern in one
 // macro makes each supported curve a short declaration while preserving the
 // explicit algebraic operations at the trait boundary.
-macro_rules! impl_curve_group_adapter {
+/// Implement [`CurveGroup`] and [`CurveScalarField`] operations for a curve marker type.
+macro_rules! impl_curve_group_ops {
     (
         $curve:ty {
             point: $point:ty,
@@ -563,6 +564,25 @@ macro_rules! impl_curve_group_adapter {
                 $random_scalar
             }
         }
+    };
+}
+
+/// Implement [`CurveGroup`], [`CurveScalarField`], and projective `From` conversions for a curve.
+macro_rules! impl_curve_group_adapter {
+    (
+        $curve:ty {
+            point: $point:ty,
+            scalar: $scalar:ty,
+            $($rest:tt)*
+        }
+    ) => {
+        impl_curve_group_ops! {
+            $curve {
+                point: $point,
+                scalar: $scalar,
+                $($rest)*
+            }
+        }
 
         impl From<$point> for Point<$curve> {
             fn from(point: $point) -> Self {
@@ -578,78 +598,27 @@ macro_rules! impl_curve_group_adapter {
     };
 }
 
-impl CurveGroup for Secp256k1 {
-    type Point = K256ProjectivePoint;
-    type Scalar = K256Scalar;
-
-    fn identity() -> Self::Point {
-        K256ProjectivePoint::IDENTITY
-    }
-
-    fn generator() -> Self::Point {
-        K256ProjectivePoint::GENERATOR
-    }
-
-    fn add(lhs: &Self::Point, rhs: &Self::Point) -> Self::Point {
-        *lhs + *rhs
-    }
-
-    fn neg(point: &Self::Point) -> Self::Point {
-        -*point
-    }
-
-    fn mul(point: &Self::Point, scalar: &Self::Scalar) -> Self::Point {
-        *point * *scalar
-    }
-
-    fn eq(lhs: &Self::Point, rhs: &Self::Point) -> bool {
-        lhs == rhs
-    }
-
-    fn zeroize_scalar(scalar: &mut Self::Scalar) {
-        scalar.zeroize();
-    }
-}
-
-impl CurveScalarField for Secp256k1 {
-    fn scalar_zero() -> Self::Scalar {
-        K256Scalar::ZERO
-    }
-
-    fn scalar_one() -> Self::Scalar {
-        K256Scalar::ONE
-    }
-
-    fn scalar_is_zero(scalar: &Self::Scalar) -> bool {
-        bool::from(scalar.is_zero())
-    }
-
-    fn scalar_add(lhs: &Self::Scalar, rhs: &Self::Scalar) -> Self::Scalar {
-        *lhs + *rhs
-    }
-
-    fn scalar_sub(lhs: &Self::Scalar, rhs: &Self::Scalar) -> Self::Scalar {
-        *lhs - *rhs
-    }
-
-    fn scalar_neg(scalar: &Self::Scalar) -> Self::Scalar {
-        -*scalar
-    }
-
-    fn scalar_mul(lhs: &Self::Scalar, rhs: &Self::Scalar) -> Self::Scalar {
-        *lhs * *rhs
-    }
-
-    fn scalar_inverse(scalar: &Self::Scalar) -> Option<Self::Scalar> {
-        scalar.invert().into_option()
-    }
-
-    fn scalar_eq(lhs: &Self::Scalar, rhs: &Self::Scalar) -> bool {
-        lhs == rhs
-    }
-
-    fn random_scalar_with_rng(rng: &mut impl RngCore) -> Self::Scalar {
-        *uniform_nonzero_scalar::<k256::Secp256k1>(rng)
+impl_curve_group_ops! {
+    Secp256k1 {
+        point: K256ProjectivePoint,
+        scalar: K256Scalar,
+        identity: K256ProjectivePoint::IDENTITY,
+        generator: K256ProjectivePoint::GENERATOR,
+        random_scalar: |rng| { *uniform_nonzero_scalar::<k256::Secp256k1>(rng) },
+        add: |lhs: &K256ProjectivePoint, rhs: &K256ProjectivePoint| *lhs + *rhs,
+        neg: |point: &K256ProjectivePoint| -*point,
+        mul: |point: &K256ProjectivePoint, scalar: &K256Scalar| *point * *scalar,
+        eq: |lhs: &K256ProjectivePoint, rhs: &K256ProjectivePoint| lhs == rhs,
+        scalar_zero: K256Scalar::ZERO,
+        scalar_one: K256Scalar::ONE,
+        scalar_is_zero: |scalar: &K256Scalar| bool::from(scalar.is_zero()),
+        scalar_add: |lhs: &K256Scalar, rhs: &K256Scalar| *lhs + *rhs,
+        scalar_sub: |lhs: &K256Scalar, rhs: &K256Scalar| *lhs - *rhs,
+        scalar_neg: |scalar: &K256Scalar| -*scalar,
+        scalar_mul: |lhs: &K256Scalar, rhs: &K256Scalar| *lhs * *rhs,
+        scalar_inverse: |scalar: &K256Scalar| scalar.invert().into_option(),
+        scalar_eq: |lhs: &K256Scalar, rhs: &K256Scalar| lhs == rhs,
+        scalar_zeroize: |scalar: &mut K256Scalar| scalar.zeroize(),
     }
 }
 

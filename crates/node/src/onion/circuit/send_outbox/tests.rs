@@ -815,6 +815,12 @@ fn test_idle_floor_off_emits_only_during_dwell_and_then_parks() {
         plan(LinkClock::default(), false, true, floor, 0),
         Plan::WaitUntil(u128::MAX)
     );
+    // Regression (#1420): an idle lane with OnionIdleFloor::OFF parks immediately even when
+    // uncredited, instead of subscribing to credit notifications only to park again.
+    assert_eq!(
+        plan(LinkClock::default(), false, false, floor, 0),
+        Plan::WaitUntil(u128::MAX)
+    );
     let t = 5_000_000;
     let starts = schedule(&[t], floor, t + ONION_LINK_DWELL_US + 5_000_000);
     assert!(starts.contains(&(t, true)));

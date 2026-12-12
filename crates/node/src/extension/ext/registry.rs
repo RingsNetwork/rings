@@ -325,11 +325,6 @@ impl Core {
         Ok(self.upgrade_session_keys()?.current())
     }
 
-    /// This node's active session delegatee public key.
-    pub(crate) fn delegatee_public_key(&self) -> Result<rings_core::ecc::PublicKey<33>> {
-        Ok(self.active_delegatee_key()?.delegatee_public_key())
-    }
-
     /// This node's active session delegatee DID, or `self.did()` if the node is closed.
     pub(crate) fn delegatee_did(&self) -> Did {
         self.session_keys
@@ -352,27 +347,6 @@ impl Core {
             .map_err(|err| Error::ExtensionError(err.to_string()))?;
         self.upgrade_swarm()?
             .send_message(ApplicationData::App(AppMessage::new(proto, payload)), to)
-            .await
-            .map_err(Error::SendMessage)?;
-        Ok(())
-    }
-
-    /// [`Self::send`] signing the transaction with a caller-pinned `delegatee` session key.
-    pub(crate) async fn send_with_delegatee(
-        &self,
-        to: Did,
-        namespace: &str,
-        payload: Bytes,
-        delegatee: &rings_core::delegation::DelegateeKey,
-    ) -> Result<()> {
-        let proto = ProtocolId::from_namespace(namespace)
-            .map_err(|err| Error::ExtensionError(err.to_string()))?;
-        self.upgrade_swarm()?
-            .send_message_with_delegatee(
-                ApplicationData::App(AppMessage::new(proto, payload)),
-                to,
-                delegatee,
-            )
             .await
             .map_err(Error::SendMessage)?;
         Ok(())

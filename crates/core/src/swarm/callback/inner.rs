@@ -12,7 +12,6 @@ use rings_transport::core::transport::TransportConnectionState;
 
 use super::inbound::InboundMailbox;
 use super::inbound::InboundSubmission;
-use super::inbound::ReassemblyClock;
 use super::pre_admission::Arrival;
 use super::processor::prepare_resolved_frame;
 use super::BoundCallback;
@@ -35,6 +34,7 @@ use crate::swarm::detached::run_detached_or_inline;
 use crate::swarm::session_link::expired_within_grace;
 use crate::swarm::transport::PendingConnectionAttempt;
 use crate::swarm::transport::SwarmTransport;
+use crate::utils::SharedClock;
 
 /// Hand one event to the callback `$callback` bound to its transport for the event, or drop it
 /// once the transport is gone (the release law of [`WeakLogical`](super::WeakLogical)).
@@ -56,14 +56,14 @@ impl SwarmTransportCallback {
     /// Create the transport callback of one connection of `transport`, which it keeps weakly
     /// (the release law of [`WeakLogical`](super::WeakLogical)).
     pub fn new(transport: Arc<SwarmTransport>) -> Self {
-        let clock = ReassemblyClock::from_clock(transport.clock().clone());
+        let clock = transport.clock().clone();
         Self::new_with_reassembly_clock(&transport, clock)
     }
 
     /// Construct a transport callback using an explicit `reassembly_clock`.
     fn new_with_reassembly_clock(
         transport: &Arc<SwarmTransport>,
-        reassembly_clock: ReassemblyClock,
+        reassembly_clock: SharedClock,
     ) -> Self {
         let inbound_capacity = transport.inbound_capacity();
         let processor = InboundProcessor::new(transport, reassembly_clock.clone());
@@ -78,7 +78,10 @@ impl SwarmTransportCallback {
         transport: Arc<SwarmTransport>,
         now_ms: Arc<Mutex<u128>>,
     ) -> Self {
-        Self::new_with_reassembly_clock(&transport, ReassemblyClock::controlled(now_ms))
+        Self::new_with_reassembly_clock(
+            &transport,
+            Arc::new(crate::utils::ManualClock::from_shared(now_ms)),
+        )
     }
 
     /// This callback bound to its transport for one event: `None` once the transport is gone.
@@ -401,6 +404,7 @@ impl BoundCallback {
         payload: MessagePayload,
         wire_len: usize,
         authorization: PacketSlots<DelegatorAuthorization>,
+        precomputed_signed_hash: Option<[u8; 32]>,
     ) -> Result<Option<PreparedInboundFrame>, TransportCallbackError> {
         let network_id = self.processor.logical.transport.network_id;
         let now_ms = self.processor.now_ms();
@@ -413,7 +417,15 @@ impl BoundCallback {
             );
             return Ok(None);
         }
-        match prepare_resolved_frame(network_id, now_ms, peer, payload, wire_len, authorization) {
+        match prepare_resolved_frame(
+            network_id,
+            now_ms,
+            peer,
+            payload,
+            wire_len,
+            authorization,
+            precomputed_signed_hash,
+        ) {
             Ok(prepared) => Ok(Some(prepared)),
             Err(error) => {
                 self.processor.record_receive_failure_now(peer).await;

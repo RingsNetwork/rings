@@ -171,7 +171,7 @@ impl ScopedStorage<'_> {
             retract_version,
         )?;
         operate_entry(self.transport, operation.clone(), self.attempts()).await?;
-        dht.local_cache_observe_write_at(operation, now_ms).await
+        dht.local_cache_observe_write(operation).await
     }
 
     /// [`Self::operate_observed`] whose remote placements ask their owners for a store report
@@ -204,7 +204,7 @@ impl ScopedStorage<'_> {
         let receipt =
             operate_entry_reported(self.transport, operation.clone(), self.attempts(), quorum)
                 .await?;
-        dht.local_cache_observe_write_at(operation, now_ms).await?;
+        dht.local_cache_observe_write(operation).await?;
         Ok(receipt)
     }
 

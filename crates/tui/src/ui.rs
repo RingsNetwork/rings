@@ -2658,12 +2658,13 @@ fn stateful_table_state(selected: usize, row_count: usize, offset: &mut usize) -
         .with_offset(*offset)
 }
 
-/// Register mouse hit targets for visible data rows of a generic table widget.
-fn register_table_row_hits(
+/// Register mouse hit targets for visible data rows of a bordered table widget.
+fn register_row_hits(
     hit_map: &mut crate::action::HitMap,
     table_area: Rect,
     row_count: usize,
     row_offset: usize,
+    make_target: impl Fn(usize) -> ClickTarget,
 ) {
     // Border top (1) + Header row (1) = 2 rows offset inside `table_area`.
     let first_data_y = table_area.y.saturating_add(2);
@@ -2683,9 +2684,25 @@ fn register_table_row_hits(
                 width: table_area.width.saturating_sub(2),
                 height: 1,
             },
-            ClickTarget::TableRow(row_offset.saturating_add(visible_idx)),
+            make_target(row_offset.saturating_add(visible_idx)),
         );
     }
+}
+
+/// Register mouse hit targets for visible data rows of a generic table widget.
+fn register_table_row_hits(
+    hit_map: &mut crate::action::HitMap,
+    table_area: Rect,
+    row_count: usize,
+    row_offset: usize,
+) {
+    register_row_hits(
+        hit_map,
+        table_area,
+        row_count,
+        row_offset,
+        ClickTarget::TableRow,
+    );
 }
 
 /// Register mouse hit targets for visible rows of the command execution log table.
@@ -2695,26 +2712,13 @@ fn register_log_row_hits(
     row_count: usize,
     row_offset: usize,
 ) {
-    let first_data_y = table_area.y.saturating_add(2);
-    let max_y = table_area
-        .y
-        .saturating_add(table_area.height.saturating_sub(1));
-    let visible_rows = row_count.saturating_sub(row_offset);
-    for visible_idx in 0..visible_rows {
-        let y = first_data_y.saturating_add(u16::try_from(visible_idx).unwrap_or(u16::MAX));
-        if y >= max_y {
-            break;
-        }
-        hit_map.register(
-            Rect {
-                x: table_area.x.saturating_add(1),
-                y,
-                width: table_area.width.saturating_sub(2),
-                height: 1,
-            },
-            ClickTarget::LogRow(row_offset.saturating_add(visible_idx)),
-        );
-    }
+    register_row_hits(
+        hit_map,
+        table_area,
+        row_count,
+        row_offset,
+        ClickTarget::LogRow,
+    );
 }
 
 /// Wrap `text` into visual lines of at most `max_width` terminal display columns, breaking on word

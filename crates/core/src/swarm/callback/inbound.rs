@@ -50,8 +50,6 @@ mod capacity;
 mod lane;
 /// Inbound chunk reassembly execution and expiration sweeping.
 mod reassembly;
-mod reassembly_clock;
-
 use self::capacity::memory_reservation;
 pub(super) use self::capacity::HeldCharge;
 pub(crate) use self::capacity::InboundCapacity;
@@ -62,6 +60,7 @@ pub(crate) use self::capacity::InboundRequest;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) use self::capacity::InboundResource;
 pub(crate) use self::lane::InboundLane;
+use crate::utils::SharedClock;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) const INBOUND_MODEL_LANES: usize = INBOUND_LANE_COUNT;
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -73,7 +72,6 @@ pub(crate) const INBOUND_MODEL_PEER_BYTES: usize = INBOUND_PEER_BYTE_CAPACITY;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) const INBOUND_MODEL_PEER_EVENTS: usize = INBOUND_PEER_CAPACITY;
 use self::lane::INBOUND_LANE_COUNT;
-pub(super) use self::reassembly_clock::ReassemblyClock;
 
 /// Total logical events retained across queued and executing lane work.
 const INBOUND_MAILBOX_CAPACITY: usize = 256;
@@ -301,7 +299,7 @@ impl InboundMailbox {
     pub(super) fn spawn(
         processor: InboundProcessor<WeakLogical>,
         capacity: Arc<InboundCapacity>,
-        reassembly_clock: ReassemblyClock,
+        reassembly_clock: SharedClock,
     ) -> Self {
         let stop = StopSource::new();
         let stop_token = stop.token();
@@ -773,7 +771,7 @@ pub(super) const fn peer_capacity() -> usize {
 async fn run_reassembly_sweeper(
     processor: InboundProcessor<WeakLogical>,
     stop: StopToken,
-    reassembly_clock: ReassemblyClock,
+    reassembly_clock: SharedClock,
     cleanup_passes: Arc<GenerationWitness>,
 ) {
     let mut next_cleanup = Instant::now() + REASSEMBLY_CLEANUP_INTERVAL;
@@ -829,7 +827,7 @@ async fn run_reassembly_sweeper(
 /// transport has been dropped.
 async fn cleanup_expired_reassembly(
     processor: &InboundProcessor<WeakLogical>,
-    reassembly_clock: &ReassemblyClock,
+    reassembly_clock: &SharedClock,
     cleanup_passes: &GenerationWitness,
     next_cleanup: &mut Instant,
 ) -> bool {
@@ -848,7 +846,7 @@ async fn cleanup_expired_reassembly(
 /// authenticated peer cannot erase an incomplete-message penalty by closing early.
 async fn finish_reassembly_after_close(
     processor: &InboundProcessor<WeakLogical>,
-    reassembly_clock: &ReassemblyClock,
+    reassembly_clock: &SharedClock,
     cleanup_passes: &GenerationWitness,
 ) {
     if !processor.prepare_reassembly_for_close().await {

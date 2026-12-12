@@ -3172,6 +3172,119 @@ async fn handle_authenticated_refresh(
     }
 }
 
+/// Reserve a pinhole control-queue slot on `alloc`, install `peer_ips` into `book` at `now_ms`,
+/// close any expired allocation outside the lock, and emit the corresponding authenticated STUN
+/// error response if reservation or installation fails (releasing the permit before awaiting).
+#[allow(clippy::too_many_arguments)]
+async fn reserve_and_install_permissions<'a>(
+    conn: &Arc<dyn Conn + Send + Sync>,
+    src_addr: SocketAddr,
+    m: &Message,
+    mi_key: &[u8],
+    book: &SyncMutex<ServerAllocationBook>,
+    alloc: &'a Arc<ManagedAllocation>,
+    peer_ips: &[IpAddr],
+    now_ms: u128,
+) -> Option<mpsc::Permit<'a, AllocationPinholeJob>> {
+    let pinhole_permit = match alloc.try_reserve_pinhole_slot() {
+        Ok(permit) => permit,
+        Err(PinholeEnqueueError::Full) => {
+            send_authenticated_error(
+                conn,
+                src_addr,
+                m,
+                CODE_INSUFFICIENT_CAPACITY,
+                b"Control Queue Full",
+                None,
+                mi_key.to_vec(),
+            )
+            .await;
+            return None;
+        }
+        Err(PinholeEnqueueError::Closed) => {
+            send_authenticated_error(
+                conn,
+                src_addr,
+                m,
+                CODE_ALLOC_MISMATCH,
+                b"Relay Session Closed",
+                None,
+                mi_key.to_vec(),
+            )
+            .await;
+            return None;
+        }
+    };
+
+    let (perm_res, to_close) = {
+        let mut guard = book.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_current = guard
+            .by_tuple
+            .get(&alloc.five_tuple)
+            .is_some_and(|cur| cur.open_id == alloc.open_id);
+        if !is_current {
+            (
+                Err(CorePermissionError::AllocationMismatch {
+                    expired_open_id: None,
+                }),
+                Vec::new(),
+            )
+        } else {
+            let res = guard.core.install_permissions(
+                &alloc.tuple_key,
+                peer_ips,
+                PERMISSION_TIMEOUT.as_millis(),
+                now_ms,
+            );
+            let removed = match res {
+                Err(CorePermissionError::AllocationMismatch {
+                    expired_open_id: Some(open_id),
+                }) => guard.take_open_ids(&[open_id]),
+                Err(CorePermissionError::AllocationMismatch {
+                    expired_open_id: None,
+                }) => {
+                    guard.allocate_responses.remove(&alloc.five_tuple);
+                    Vec::new()
+                }
+                Ok(()) | Err(CorePermissionError::QuotaExceeded) => Vec::new(),
+            };
+            (res, removed)
+        }
+    };
+    close_allocations(to_close).await;
+    match perm_res {
+        Ok(()) => Some(pinhole_permit),
+        Err(CorePermissionError::AllocationMismatch { .. }) => {
+            drop(pinhole_permit);
+            send_authenticated_error(
+                conn,
+                src_addr,
+                m,
+                CODE_ALLOC_MISMATCH,
+                b"Allocation Mismatch",
+                None,
+                mi_key.to_vec(),
+            )
+            .await;
+            None
+        }
+        Err(CorePermissionError::QuotaExceeded) => {
+            drop(pinhole_permit);
+            send_authenticated_error(
+                conn,
+                src_addr,
+                m,
+                CODE_INSUFFICIENT_CAPACITY,
+                b"Permission Quota Reached",
+                None,
+                mi_key.to_vec(),
+            )
+            .await;
+            None
+        }
+    }
+}
+
 /// Processes an authenticated RFC 5766 `CreatePermission` request for one or more peer IPs.
 #[allow(clippy::too_many_arguments)]
 async fn handle_authenticated_create_permission(
@@ -3258,104 +3371,21 @@ async fn handle_authenticated_create_permission(
         candidate_ips.push(peer_addr.ip);
     }
 
-    let pinhole_permit = match alloc.try_reserve_pinhole_slot() {
-        Ok(permit) => permit,
-        Err(PinholeEnqueueError::Full) => {
-            send_authenticated_error(
-                conn,
-                src_addr,
-                m,
-                CODE_INSUFFICIENT_CAPACITY,
-                b"Control Queue Full",
-                None,
-                mi_key,
-            )
-            .await;
-            return;
-        }
-        Err(PinholeEnqueueError::Closed) => {
-            send_authenticated_error(
-                conn,
-                src_addr,
-                m,
-                CODE_ALLOC_MISMATCH,
-                b"Relay Session Closed",
-                None,
-                mi_key,
-            )
-            .await;
-            return;
-        }
-    };
-
     let now_ms = clock.now_ms();
-    let (perm_res, to_close) = {
-        let mut guard = book.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_current = guard
-            .by_tuple
-            .get(&alloc.five_tuple)
-            .is_some_and(|cur| cur.open_id == alloc.open_id);
-        if !is_current {
-            (
-                Err(CorePermissionError::AllocationMismatch {
-                    expired_open_id: None,
-                }),
-                Vec::new(),
-            )
-        } else {
-            let res = guard.core.install_permissions(
-                &alloc.tuple_key,
-                &candidate_ips,
-                PERMISSION_TIMEOUT.as_millis(),
-                now_ms,
-            );
-            let removed = match res {
-                Err(CorePermissionError::AllocationMismatch {
-                    expired_open_id: Some(open_id),
-                }) => guard.take_open_ids(&[open_id]),
-                Err(CorePermissionError::AllocationMismatch {
-                    expired_open_id: None,
-                }) => {
-                    guard.allocate_responses.remove(&alloc.five_tuple);
-                    Vec::new()
-                }
-                Ok(()) | Err(CorePermissionError::QuotaExceeded) => Vec::new(),
-            };
-            (res, removed)
-        }
+    let Some(pinhole_permit) = reserve_and_install_permissions(
+        conn,
+        src_addr,
+        m,
+        &mi_key,
+        book,
+        alloc,
+        &candidate_ips,
+        now_ms,
+    )
+    .await
+    else {
+        return;
     };
-    close_allocations(to_close).await;
-    match perm_res {
-        Ok(()) => {}
-        Err(CorePermissionError::AllocationMismatch { .. }) => {
-            drop(pinhole_permit);
-            send_authenticated_error(
-                conn,
-                src_addr,
-                m,
-                CODE_ALLOC_MISMATCH,
-                b"Allocation Mismatch",
-                None,
-                mi_key,
-            )
-            .await;
-            return;
-        }
-        Err(CorePermissionError::QuotaExceeded) => {
-            drop(pinhole_permit);
-            send_authenticated_error(
-                conn,
-                src_addr,
-                m,
-                CODE_INSUFFICIENT_CAPACITY,
-                b"Permission Quota Reached",
-                None,
-                mi_key,
-            )
-            .await;
-            return;
-        }
-    }
 
     let built = {
         let mut resp = Message::new();
@@ -3462,103 +3492,20 @@ async fn handle_authenticated_channel_bind(
         return;
     }
 
-    let pinhole_permit = match alloc.try_reserve_pinhole_slot() {
-        Ok(permit) => permit,
-        Err(PinholeEnqueueError::Full) => {
-            send_authenticated_error(
-                conn,
-                src_addr,
-                m,
-                CODE_INSUFFICIENT_CAPACITY,
-                b"Control Queue Full",
-                None,
-                mi_key,
-            )
-            .await;
-            return;
-        }
-        Err(PinholeEnqueueError::Closed) => {
-            send_authenticated_error(
-                conn,
-                src_addr,
-                m,
-                CODE_ALLOC_MISMATCH,
-                b"Relay Session Closed",
-                None,
-                mi_key,
-            )
-            .await;
-            return;
-        }
+    let Some(pinhole_permit) = reserve_and_install_permissions(
+        conn,
+        src_addr,
+        m,
+        &mi_key,
+        book,
+        alloc,
+        &[target_sock.ip()],
+        now_ms,
+    )
+    .await
+    else {
+        return;
     };
-
-    let (perm_res, to_close) = {
-        let mut guard = book.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_current = guard
-            .by_tuple
-            .get(&alloc.five_tuple)
-            .is_some_and(|cur| cur.open_id == alloc.open_id);
-        if !is_current {
-            (
-                Err(CorePermissionError::AllocationMismatch {
-                    expired_open_id: None,
-                }),
-                Vec::new(),
-            )
-        } else {
-            let res = guard.core.install_permissions(
-                &alloc.tuple_key,
-                &[target_sock.ip()],
-                PERMISSION_TIMEOUT.as_millis(),
-                now_ms,
-            );
-            let removed = match res {
-                Err(CorePermissionError::AllocationMismatch {
-                    expired_open_id: Some(open_id),
-                }) => guard.take_open_ids(&[open_id]),
-                Err(CorePermissionError::AllocationMismatch {
-                    expired_open_id: None,
-                }) => {
-                    guard.allocate_responses.remove(&alloc.five_tuple);
-                    Vec::new()
-                }
-                Ok(()) | Err(CorePermissionError::QuotaExceeded) => Vec::new(),
-            };
-            (res, removed)
-        }
-    };
-    close_allocations(to_close).await;
-    match perm_res {
-        Ok(()) => {}
-        Err(CorePermissionError::AllocationMismatch { .. }) => {
-            drop(pinhole_permit);
-            send_authenticated_error(
-                conn,
-                src_addr,
-                m,
-                CODE_ALLOC_MISMATCH,
-                b"Allocation Mismatch",
-                None,
-                mi_key,
-            )
-            .await;
-            return;
-        }
-        Err(CorePermissionError::QuotaExceeded) => {
-            drop(pinhole_permit);
-            send_authenticated_error(
-                conn,
-                src_addr,
-                m,
-                CODE_INSUFFICIENT_CAPACITY,
-                b"Permission Quota Reached",
-                None,
-                mi_key,
-            )
-            .await;
-            return;
-        }
-    }
 
     let built = {
         let mut resp = Message::new();
@@ -4265,21 +4212,17 @@ impl TurnServer {
                         && peer_address.get_from(&decoded_msg).is_ok()
                     {
                         let dst = SocketAddr::new(peer_address.ip, peer_address.port);
-                        if peer_policy.is_allowed_addr(dst) {
-                            let now_ms = clock.now_ms();
-                            if let Some(alloc) =
-                                get_active_allocation(&book, &five_tuple, now_ms).await
-                            {
-                                let permitted = {
-                                    let mut guard =
-                                        book.lock().unwrap_or_else(PoisonError::into_inner);
-                                    guard
-                                        .core
-                                        .has_permission(&alloc.tuple_key, dst.ip(), now_ms)
-                                };
-                                if permitted {
-                                    alloc.enqueue_payload_to_peer(&data.0, dst);
-                                }
+                        let now_ms = clock.now_ms();
+                        if let Some(alloc) = get_active_allocation(&book, &five_tuple, now_ms).await
+                        {
+                            let permitted = {
+                                let mut guard = book.lock().unwrap_or_else(PoisonError::into_inner);
+                                guard
+                                    .core
+                                    .has_permission(&alloc.tuple_key, dst.ip(), now_ms)
+                            };
+                            if permitted {
+                                alloc.enqueue_payload_to_peer(&data.0, dst);
                             }
                         }
                     }

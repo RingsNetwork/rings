@@ -921,6 +921,16 @@ impl Entry {
         false
     }
 
+    /// Check only the live-local half of [`Self::validate_data_sync_on_local`] when the incoming
+    /// carrier has already passed [`Self::check_admissible_at`] (which already ran
+    /// `validate_data_sync_structure`, `RequiredCarrierProofs::of`, and `verify_bijection`).
+    pub(crate) fn validate_local_for_data_sync(local: Option<&Self>) -> Result<()> {
+        if local.is_some_and(Self::has_unproven_data_removals) {
+            return Err(Error::DataEntryWriteUnauthorized);
+        }
+        Ok(())
+    }
+
     /// Validate a synced or fetched data carrier `self` against the live carrier `local` currently
     /// held at the slot (#1179, #1220).
     ///
@@ -929,9 +939,7 @@ impl Entry {
     /// and fails closed if `local` still holds an unmigrated pre-cutover removal or reset floor
     /// before its stability horizon.
     pub(crate) fn validate_data_sync_on_local(&self, local: Option<&Self>) -> Result<()> {
-        if local.is_some_and(Self::has_unproven_data_removals) {
-            return Err(Error::DataEntryWriteUnauthorized);
-        }
+        Self::validate_local_for_data_sync(local)?;
         self.validate_data_sync_structure()?;
         let required = RequiredCarrierProofs::of(self)?;
         required.verify_bijection(self.did, &self.crdt.proofs)

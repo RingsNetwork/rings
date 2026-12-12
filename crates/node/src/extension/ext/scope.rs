@@ -120,25 +120,6 @@ impl Scope {
         self.core.active_delegatee_key()
     }
 
-    /// This node's active session delegatee public key.
-    #[allow(dead_code)]
-    pub(crate) fn delegatee_public_key(&self) -> Result<rings_core::ecc::PublicKey<33>> {
-        self.core.delegatee_public_key()
-    }
-
-    /// Put a message on the overlay to `to` under this scope's namespace, signed by `delegatee`.
-    #[allow(dead_code)]
-    pub(crate) async fn send_with_delegatee(
-        &self,
-        to: Did,
-        payload: Bytes,
-        delegatee: &rings_core::delegation::DelegateeKey,
-    ) -> Result<()> {
-        self.core
-            .send_with_delegatee(to, self.namespace.as_str(), payload, delegatee)
-            .await
-    }
-
     /// Synchronously admit an overlay send to `to` under this scope's namespace, signed by `delegatee`.
     pub(crate) fn try_send_with_delegatee(
         &self,
@@ -245,23 +226,6 @@ impl EffectScope {
     /// This node's active session delegatee key.
     pub(crate) fn active_delegatee_key(&self) -> Result<rings_core::delegation::DelegateeKey> {
         self.scope.active_delegatee_key()
-    }
-
-    /// This node's active session delegatee public key.
-    #[allow(dead_code)]
-    pub(crate) fn delegatee_public_key(&self) -> Result<rings_core::ecc::PublicKey<33>> {
-        self.scope.delegatee_public_key()
-    }
-
-    /// Put a message on the overlay under this effect's namespace, signed by `delegatee`.
-    #[allow(dead_code)]
-    pub(crate) async fn send_with_delegatee(
-        &self,
-        to: Did,
-        payload: Bytes,
-        delegatee: &rings_core::delegation::DelegateeKey,
-    ) -> Result<()> {
-        self.scope.send_with_delegatee(to, payload, delegatee).await
     }
 
     /// Best-effort synchronous overlay send signed by `delegatee` for off-gate protocol replies

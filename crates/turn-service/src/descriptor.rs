@@ -39,7 +39,6 @@ use rings_node::registration::LeaseTerms;
 use rings_node::registration::RegistrationContext;
 use rings_node::registration::RegistrationTask;
 use rings_node::registration::TimingKeys;
-use rings_turn::extract_turn_server_kem_pubkey;
 use rings_turn::format_turn_server_url;
 use serde::Deserialize;
 use serde::Serialize;
@@ -66,7 +65,7 @@ pub const DEFAULT_TURN_SERVICE_TTL: Duration = Duration::from_secs(90);
 /// documentation/benchmarking, multicast, or a local/single-label domain name.
 pub fn validate_turn_service_endpoint(
     turn_url: &str,
-    server_kem_pubkey: &Secp256k1MlKem768PublicKey,
+    _server_kem_pubkey: &Secp256k1MlKem768PublicKey,
 ) -> Result<String> {
     let trimmed = turn_url.trim();
     let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
@@ -145,14 +144,6 @@ pub fn validate_turn_service_endpoint(
         None => canonical_host.to_string(),
     };
     let canonical_url = format!("{scheme}://{canonical_authority}{canonical_query}");
-
-    let formatted = format_turn_server_url(&canonical_url, server_kem_pubkey)
-        .map_err(|e| Error::InvalidConfig(format!("invalid TURN server_kem_pubkey: {e}")))?;
-    if extract_turn_server_kem_pubkey(&formatted).as_ref() != Some(server_kem_pubkey) {
-        return Err(Error::InvalidConfig(
-            "failed to round-trip TURN server_kem_pubkey in turn_url".to_string(),
-        ));
-    }
     Ok(canonical_url)
 }
 
