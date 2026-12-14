@@ -46,7 +46,7 @@ pub(crate) use provenance::reset_provenance_hashes;
 pub(crate) use provenance::DataProofKey;
 use provenance::RetractionWitness;
 pub use provenance::SignedDataMutation;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) use provenance::SignedMutationTarget;
 pub(crate) use retention::AdmittedEntry;
 

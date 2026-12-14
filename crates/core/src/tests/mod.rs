@@ -472,7 +472,7 @@ pub fn ring_topology_converged(nodes: &[&Swarm]) -> Result<bool> {
             .next()
             .unwrap_or(node.did());
         let expected_predecessor = topology::predecessor(&members, node.did());
-        let observed_predecessor = node.dht().topology_state()?.predecessor;
+        let observed_predecessor = node.dht().topology_state()?.predecessor();
         if node.dht().successors().min()? != expected_successor
             || observed_predecessor != expected_predecessor
         {

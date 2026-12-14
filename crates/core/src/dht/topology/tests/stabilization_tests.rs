@@ -60,7 +60,7 @@ fn test_multi_predecessor_rectification_retains_sub_ring_predecessors_and_supers
     let initial = state(c, vec![d, a], None, vec![None; 6], 0);
     let after_b = step(
         &initial,
-        TopologyEvent::Notify { predecessor: b },
+        TopologyEvent::NotifyWithinTopology { predecessor: b },
         DEFAULT_SUCCESSOR_CAPACITY,
     )
     .state;
@@ -70,7 +70,7 @@ fn test_multi_predecessor_rectification_retains_sub_ring_predecessors_and_supers
     // Closer joiner `E(40)` supersedes `B(30)`.
     let after_e = step(
         &after_b,
-        TopologyEvent::Notify { predecessor: e },
+        TopologyEvent::NotifyWithinTopology { predecessor: e },
         DEFAULT_SUCCESSOR_CAPACITY,
     )
     .state;
@@ -80,7 +80,7 @@ fn test_multi_predecessor_rectification_retains_sub_ring_predecessors_and_supers
     // Sub-ring predecessor `B(30)` re-notifies on its next tick and is retained behind `E(40)`.
     let converged = step(
         &after_e,
-        TopologyEvent::Notify { predecessor: b },
+        TopologyEvent::NotifyWithinTopology { predecessor: b },
         DEFAULT_SUCCESSOR_CAPACITY,
     )
     .state;

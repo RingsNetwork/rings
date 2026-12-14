@@ -25,6 +25,7 @@ use crate::callback::NodeFramePool;
 use crate::core::callback::TransportCallback;
 use crate::core::pool::ChannelPool;
 use crate::core::transport::ConnectionInterface;
+use crate::core::transport::ConnectionInterfaceExt;
 use crate::core::transport::ConnectionStateCell;
 use crate::error::Error;
 use crate::ice_server::parse_ice_servers_or_warn;

@@ -6,6 +6,7 @@ use bytes::Bytes;
 
 use super::super::provenance_hashes_computed;
 use super::super::reset_provenance_hashes;
+#[cfg(not(target_family = "wasm"))]
 use super::super::DataProofKey;
 use super::super::ElementDigest;
 use super::super::Entry;

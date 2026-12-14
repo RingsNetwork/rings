@@ -906,7 +906,9 @@ impl PeerRing {
     /// Apply a predecessor candidate only when it is consistent with the current topology.
     pub(crate) fn notify_within_topology(&self, did: Did) -> Result<Option<Did>> {
         let (_, predecessor) = self.transition(|state, _| {
-            let step = self.step(state, TopologyEvent::Notify { predecessor: did });
+            let step = self.step(state, TopologyEvent::NotifyWithinTopology {
+                predecessor: did,
+            });
             let pred = step.state.predecessor();
             (step, pred)
         })?;

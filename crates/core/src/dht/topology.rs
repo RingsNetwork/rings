@@ -446,6 +446,11 @@ pub enum TopologyEvent {
         /// Candidate predecessor.
         predecessor: Did,
     },
+    /// Apply a predecessor candidate only when it is consistent with the current topology.
+    NotifyWithinTopology {
+        /// Candidate predecessor.
+        predecessor: Did,
+    },
     /// Record passive 1-hop bridge hints for unconfirmed peers advertised by an
     /// admitted topology reporter (`reporter`).
     RecordBridgedPeers {
@@ -1065,6 +1070,18 @@ fn step_event(state: &TopologyState, event: TopologyEvent, capacity: usize) -> T
         } => step_admit(state, peer, deferred_proof, now_ms, capacity),
         TopologyEvent::Remove { peer, successor } => step_remove(state, peer, successor, capacity),
         TopologyEvent::Notify { predecessor } => {
+            let next_predecessor =
+                rectify_predecessor(state.local, state.predecessor(), predecessor);
+            let predecessors = next_predecessor.into_iter().collect();
+            TopologyStep {
+                state: TopologyState {
+                    predecessors,
+                    ..state.clone()
+                },
+                actions: Vec::new(),
+            }
+        }
+        TopologyEvent::NotifyWithinTopology { predecessor } => {
             let predecessors = rectify_predecessors_in(state, predecessor, capacity);
             let mut next_state = TopologyState {
                 predecessors,
