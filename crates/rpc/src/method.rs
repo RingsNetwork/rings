@@ -82,21 +82,18 @@ impl Method {
         }
     }
 
-    /// Return the authorization class a listener must demand before executing this method.
+    /// Return the single canonical exposure and credential classification for this method.
     ///
-    /// Only the two halves of the HTTP handshake are `Public`: `nodeDid` reveals the DID the
-    /// caller is about to address, and `answerOffer` admits a session whose offer already carries
-    /// a signature bound to the peer DID, so neither is guarded by the listener credential. Every
-    /// Return the credential class of this method.
-    ///
-    /// Only the HTTP handshake (`nodeDid`, `answerOffer`, and `acceptAnswer`) is `Public`: `nodeDid`
-    /// identifies the peer to dial, `answerOffer` is guarded by its signed payload, and
-    /// `acceptAnswer` is guarded by a live pending `transport_id` and its signed payload. Every
-    /// other method reads node status, reads a registry, or controls the node, and is `Gated`.
-    pub fn authorization_class(&self) -> AuthorizationClass {
+    /// Both [`Self::authorization_class`] and [`Self::is_external_allowed`] are pure projections
+    /// of this classification, preventing listener allowlists and credential policies from
+    /// diverging.
+    pub const fn surface(&self) -> RpcSurface {
         match self {
             Method::NodeDid | Method::AnswerOffer | Method::AcceptAnswer => {
-                AuthorizationClass::Public
+                RpcSurface::PublicExternal
+            }
+            Method::LookupOnlineNodes | Method::LookupOnionExits | Method::NodeInfo => {
+                RpcSurface::GatedExternal
             }
             Method::ConnectPeerViaHttp
             | Method::ConnectWithDid
@@ -111,13 +108,42 @@ impl Method {
             | Method::FetchTopicMessages
             | Method::RegisterService
             | Method::LookupService
-            | Method::LookupOnlineNodes
-            | Method::LookupOnionExits
-            | Method::NodeInfo
             | Method::PeerMeasurement
-            | Method::ListPeerMeasurements => AuthorizationClass::Gated,
+            | Method::ListPeerMeasurements => RpcSurface::InternalOnly,
         }
     }
+
+    /// Return whether this method is exposed on the external RPC handler surface.
+    pub const fn is_external_allowed(&self) -> bool {
+        matches!(
+            self.surface(),
+            RpcSurface::PublicExternal | RpcSurface::GatedExternal
+        )
+    }
+
+    /// Return the credential class of this method.
+    ///
+    /// Only the HTTP handshake (`nodeDid`, `answerOffer`, and `acceptAnswer`) is `Public`: `nodeDid`
+    /// identifies the peer to dial, `answerOffer` is guarded by its signed payload, and
+    /// `acceptAnswer` is guarded by a live pending `transport_id` and its signed payload. Every
+    /// other method reads node status, reads a registry, or controls the node, and is `Gated`.
+    pub const fn authorization_class(&self) -> AuthorizationClass {
+        match self.surface() {
+            RpcSurface::PublicExternal => AuthorizationClass::Public,
+            RpcSurface::GatedExternal | RpcSurface::InternalOnly => AuthorizationClass::Gated,
+        }
+    }
+}
+
+/// Canonical exposure and credential surface for a [`Method`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcSurface {
+    /// Exposed on the external listener without a Bearer credential (HTTP handshake).
+    PublicExternal,
+    /// Exposed on the external listener, requiring a Bearer credential.
+    GatedExternal,
+    /// Exposed only on the internal listener, requiring a Bearer credential.
+    InternalOnly,
 }
 
 /// Maximum number of JSON-RPC calls admitted in an unauthenticated `Public` batch request.

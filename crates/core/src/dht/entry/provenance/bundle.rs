@@ -265,10 +265,10 @@ pub(super) fn encode_proof_bundle(proofs: &[SignedDataMutation]) -> Result<Vec<u
         };
         let batch_index = u32::try_from(batch_pos).unwrap_or(u32::MAX);
         items.push(WireProofItem {
-            key: mutation.key,
+            key: mutation.key(),
             batch_index,
             leaf_index: mutation.leaf_index,
-            witness_dot: mutation.witness_dot,
+            witness_dot: mutation.witness_dot(),
             merkle_siblings: mutation.merkle_siblings.clone(),
         });
     }
@@ -340,7 +340,7 @@ pub(in crate::dht::entry) fn encode_proof_bundle_bounded(
     let mut actor_groups: Vec<Vec<SignedDataMutation>> = Vec::new();
     let mut actor_index: BTreeMap<Did, usize> = BTreeMap::new();
     for mutation in proofs {
-        let actor = mutation.key.actor();
+        let actor = mutation.target.actor();
         if let Some(&idx) = actor_index.get(&actor) {
             if let Some(group) = actor_groups.get_mut(idx) {
                 group.push(mutation.clone());
@@ -457,14 +457,14 @@ pub(in crate::dht::entry) fn decode_proof_bundle(raw: &[u8]) -> Result<Vec<Signe
         if let Some(used) = batch_used.get_mut(batch_idx) {
             *used = true;
         }
-        out.push(SignedDataMutation {
-            key: item.key,
-            claim: *claim,
-            leaf_index: item.leaf_index,
-            witness_dot: item.witness_dot,
-            merkle_siblings: item.merkle_siblings,
-            proof: proof.clone(),
-        });
+        out.push(SignedDataMutation::try_from_parts(
+            item.key,
+            *claim,
+            item.leaf_index,
+            item.witness_dot,
+            item.merkle_siblings,
+            proof.clone(),
+        )?);
     }
     if batch_used.iter().any(|used| !*used) {
         return Err(Error::DataEntryWriteUnauthorized);
@@ -490,7 +490,11 @@ mod tests {
         };
         let digest_byte = u8::try_from((index % 250) + 1).unwrap_or(1);
         SignedDataMutation {
-            key: DataProofKey::Add(ElementDigest([digest_byte; 32]), actor),
+            target: super::super::SignedMutationTarget::ElementAdd {
+                digest: ElementDigest([digest_byte; 32]),
+                actor,
+                is_reset: false,
+            },
             claim: DataMutationClaim {
                 did: Did::from(11_u32),
                 kind: DataMutationOpKind::Append,
@@ -499,7 +503,6 @@ mod tests {
                 merkle_root: [digest_byte; 32],
             },
             leaf_index: 0,
-            witness_dot: None,
             merkle_siblings: Vec::new(),
             proof: MessageVerification {
                 delegation,

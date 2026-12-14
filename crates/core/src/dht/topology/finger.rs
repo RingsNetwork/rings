@@ -26,7 +26,7 @@
 //!      local                  remote
 //!       |                       |
 //!       v                       v
-//! [apply_result]       [emit FindSuccessorForFix]
+//! [apply_result]       [emit FindSuccessor(Fix)]
 //!                               |
 //!                               v
 //!                 [authenticated lookup result]
@@ -59,7 +59,8 @@ use crate::dht::FingerFixRequest;
 /// attempt), this transition records the exact request token before resolving
 /// the lookup target. A locally resolved
 /// target is applied immediately; a remote target emits exactly one
-/// [`TopologyAction::FindSuccessorForFix`] carrying the same token. Isolated
+/// [`TopologyAction::FindSuccessor`] with [`super::FindSuccessorPurpose::Fix`] carrying the same
+/// token. Isolated
 /// nodes and states with no due work are returned without network actions.
 pub(super) fn advance(state: &TopologyState, now_ms: u64, request_id: uuid::Uuid) -> TopologyStep {
     // Isolation supplies no evidence that an empty range is globally empty.
@@ -97,7 +98,11 @@ pub(super) fn advance(state: &TopologyState, now_ms: u64, request_id: uuid::Uuid
         },
         FindSuccessorStep::Remote { next, did } => TopologyStep {
             state: prepared,
-            actions: vec![TopologyAction::FindSuccessorForFix { next, did, request }],
+            actions: vec![TopologyAction::FindSuccessor {
+                next,
+                did,
+                purpose: super::FindSuccessorPurpose::Fix(request),
+            }],
         },
     }
 }

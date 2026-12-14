@@ -132,17 +132,165 @@ pub(crate) struct DataMutationClaim {
     pub(crate) merkle_root: [u8; 32],
 }
 
+/// Validated 4-case sum type eliminating the 14 illegal
+/// `(DataProofKey, DataMutationOpKind, Option<EntryDot>)` cross-terms in [`SignedDataMutation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum SignedMutationTarget {
+    /// Reset floor attestation (`DataProofKey::Register`, `DataMutationOpKind::Reset`, no dot).
+    RegisterReset {
+        /// Author DID.
+        actor: Did,
+    },
+    /// Element addition attestation (`DataProofKey::Add`, `Reset | Append`, no dot).
+    ElementAdd {
+        /// Element digest.
+        digest: ElementDigest,
+        /// Author DID.
+        actor: Did,
+        /// Whether this add belongs to a `Reset` (`true`) or `Append` (`false`) batch.
+        is_reset: bool,
+    },
+    /// Dot-targeted retraction (`DataProofKey::Remove`, `DataMutationOpKind::Retract`, `Some(dot)`).
+    RemoveByDot {
+        /// Element digest.
+        digest: ElementDigest,
+        /// Author DID.
+        actor: Did,
+        /// Retracted dot witness.
+        witness_dot: EntryDot,
+    },
+    /// Value-targeted retraction (`DataProofKey::Remove`, `DataMutationOpKind::Retract`, `None`).
+    RemoveByValue {
+        /// Element digest.
+        digest: ElementDigest,
+        /// Author DID.
+        actor: Did,
+    },
+}
+
+impl SignedMutationTarget {
+    /// Construct a validated target from flat wire fields, rejecting the 14 illegal cross-terms.
+    pub(crate) fn try_from_wire(
+        key: DataProofKey,
+        op_kind: DataMutationOpKind,
+        witness_dot: Option<EntryDot>,
+    ) -> Result<Self> {
+        match (key, op_kind, witness_dot) {
+            (DataProofKey::Register(actor), DataMutationOpKind::Reset, None) => {
+                Ok(Self::RegisterReset { actor })
+            }
+            (DataProofKey::Add(digest, actor), DataMutationOpKind::Reset, None) => {
+                Ok(Self::ElementAdd {
+                    digest,
+                    actor,
+                    is_reset: true,
+                })
+            }
+            (DataProofKey::Add(digest, actor), DataMutationOpKind::Append, None) => {
+                Ok(Self::ElementAdd {
+                    digest,
+                    actor,
+                    is_reset: false,
+                })
+            }
+            (
+                DataProofKey::Remove(digest, actor),
+                DataMutationOpKind::Retract,
+                Some(witness_dot),
+            ) => Ok(Self::RemoveByDot {
+                digest,
+                actor,
+                witness_dot,
+            }),
+            (DataProofKey::Remove(digest, actor), DataMutationOpKind::Retract, None) => {
+                Ok(Self::RemoveByValue { digest, actor })
+            }
+            _ => Err(Error::DataEntryWriteUnauthorized),
+        }
+    }
+
+    /// Project the flat [`DataProofKey`] for wire encoding and map indexing.
+    pub(crate) const fn key(self) -> DataProofKey {
+        match self {
+            Self::RegisterReset { actor } => DataProofKey::Register(actor),
+            Self::ElementAdd { digest, actor, .. } => DataProofKey::Add(digest, actor),
+            Self::RemoveByDot { digest, actor, .. } | Self::RemoveByValue { digest, actor } => {
+                DataProofKey::Remove(digest, actor)
+            }
+        }
+    }
+
+    /// Project the optional retracted dot witness for wire encoding.
+    pub(crate) const fn witness_dot(self) -> Option<EntryDot> {
+        match self {
+            Self::RemoveByDot { witness_dot, .. } => Some(witness_dot),
+            Self::RegisterReset { .. } | Self::ElementAdd { .. } | Self::RemoveByValue { .. } => {
+                None
+            }
+        }
+    }
+
+    /// Project the attributed author DID.
+    pub(crate) const fn actor(self) -> Did {
+        self.key().actor()
+    }
+}
+
+/// Wire-compatible serde representation of [`SignedDataMutation`] (`WIRE_VERSION = 8`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WireSignedDataMutation {
+    /// Per-actor CRDT slot attested by this mutation proof.
+    key: DataProofKey,
+    /// Batch claim signed by `proof`.
+    claim: DataMutationClaim,
+    /// Leaf index of this item inside `claim`'s Merkle tree.
+    leaf_index: u32,
+    /// Optional retracted dot witness for dot-targeted retractions.
+    witness_dot: Option<EntryDot>,
+    /// Merkle inclusion sibling hashes from leaf to `claim.merkle_root`.
+    merkle_siblings: Vec<[u8; 32]>,
+    /// Delegated session signature over `claim` under [`DATA_MUTATION_DOMAIN_TAG`].
+    proof: MessageVerification,
+}
+
+impl TryFrom<WireSignedDataMutation> for SignedDataMutation {
+    type Error = Error;
+
+    fn try_from(wire: WireSignedDataMutation) -> Result<Self> {
+        Self::try_from_parts(
+            wire.key,
+            wire.claim,
+            wire.leaf_index,
+            wire.witness_dot,
+            wire.merkle_siblings,
+            wire.proof,
+        )
+    }
+}
+
+impl From<SignedDataMutation> for WireSignedDataMutation {
+    fn from(value: SignedDataMutation) -> Self {
+        Self {
+            key: value.target.key(),
+            claim: value.claim,
+            leaf_index: value.leaf_index,
+            witness_dot: value.target.witness_dot(),
+            merkle_siblings: value.merkle_siblings,
+            proof: value.proof,
+        }
+    }
+}
+
 /// Cryptographic author attestation over a Swarm-originated [`EntryKind::Data`](super::EntryKind::Data) mutation (#1220).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "WireSignedDataMutation", into = "WireSignedDataMutation")]
 pub struct SignedDataMutation {
-    /// Per-actor CRDT slot attested by this mutation proof.
-    pub(crate) key: DataProofKey,
+    /// Validated 4-case mutation target eliminating illegal `(key, claim.kind, witness_dot)` cross-terms.
+    pub(crate) target: SignedMutationTarget,
     /// Batch claim signed by `proof`.
     pub(crate) claim: DataMutationClaim,
     /// Leaf index of this item inside `claim`'s Merkle tree.
     pub(crate) leaf_index: u32,
-    /// Optional retracted dot witness for dot-targeted retractions.
-    pub(crate) witness_dot: Option<EntryDot>,
     /// Merkle inclusion sibling hashes from leaf to `claim.merkle_root`.
     pub(crate) merkle_siblings: Vec<[u8; 32]>,
     /// Delegated session signature over `claim` under [`DATA_MUTATION_DOMAIN_TAG`].
@@ -160,10 +308,10 @@ impl Ord for SignedDataMutation {
         if self == other {
             return Ordering::Equal;
         }
-        self.key
-            .cmp(&other.key)
+        self.key()
+            .cmp(&other.key())
             .then_with(|| self.effective_version().cmp(&other.effective_version()))
-            .then_with(|| self.witness_dot.cmp(&other.witness_dot))
+            .then_with(|| self.witness_dot().cmp(&other.witness_dot()))
             .then_with(|| self.claim.cmp(&other.claim))
             .then_with(|| self.proof.ts_ms.cmp(&other.proof.ts_ms))
             .then_with(|| self.proof.ttl_ms.cmp(&other.proof.ttl_ms))
@@ -179,18 +327,45 @@ impl Ord for SignedDataMutation {
 }
 
 impl SignedDataMutation {
+    /// Construct a validated [`SignedDataMutation`] from flat wire components.
+    pub(crate) fn try_from_parts(
+        key: DataProofKey,
+        claim: DataMutationClaim,
+        leaf_index: u32,
+        witness_dot: Option<EntryDot>,
+        merkle_siblings: Vec<[u8; 32]>,
+        proof: MessageVerification,
+    ) -> Result<Self> {
+        let target = SignedMutationTarget::try_from_wire(key, claim.kind, witness_dot)?;
+        Ok(Self {
+            target,
+            claim,
+            leaf_index,
+            merkle_siblings,
+            proof,
+        })
+    }
+
+    /// Return the per-actor CRDT slot attested by this mutation proof.
+    pub(crate) const fn key(&self) -> DataProofKey {
+        self.target.key()
+    }
+
+    /// Return the optional retracted dot witness for dot-targeted retractions.
+    pub(crate) const fn witness_dot(&self) -> Option<EntryDot> {
+        self.target.witness_dot()
+    }
+
     /// Effective version ordered during CRDT proof tie-breaking.
     fn effective_version(&self) -> EntryVersion {
-        self.witness_dot.map_or(self.claim.version, |d| d.version)
+        self.witness_dot().map_or(self.claim.version, |d| d.version)
     }
 
     /// Return whether this proof structurally attests the reset floor `floor`.
     pub(crate) fn matches_register(&self, floor: EntryVersion) -> bool {
         !floor.actor.is_default()
-            && self.key == DataProofKey::Register(floor.actor)
-            && self.claim.kind == DataMutationOpKind::Reset
+            && self.target == SignedMutationTarget::RegisterReset { actor: floor.actor }
             && self.claim.version == floor
-            && self.witness_dot.is_none()
             && self.merkle_siblings.is_empty()
             && self.claim.leaf_count <= MAX_MERKLE_LEAVES
             && (self.claim.leaf_count > 0 || self.claim.merkle_root == [0u8; 32])
@@ -199,12 +374,14 @@ impl SignedDataMutation {
     /// Return whether this proof structurally attests the element addition `(digest, dot)`.
     pub(crate) fn matches_add(&self, digest: ElementDigest, dot: EntryDot) -> bool {
         !dot.version.actor.is_default()
-            && self.key == DataProofKey::Add(digest, dot.version.actor)
             && matches!(
-                self.claim.kind,
-                DataMutationOpKind::Reset | DataMutationOpKind::Append
+                self.target,
+                SignedMutationTarget::ElementAdd {
+                    digest: target_digest,
+                    actor,
+                    ..
+                } if target_digest == digest && actor == dot.version.actor
             )
-            && self.witness_dot.is_none()
             && self.claim.version == dot.version
             && self.leaf_index == dot.index
             && verify_merkle_inclusion(
@@ -221,14 +398,16 @@ impl SignedDataMutation {
         let actor = remove_dot.version.actor;
         if actor.is_default()
             || digest == ElementDigest([0u8; 32])
-            || self.key != DataProofKey::Remove(digest, actor)
-            || self.claim.kind != DataMutationOpKind::Retract
             || !self.claim.version.is_authored_by(actor)
         {
             return false;
         }
-        match self.witness_dot {
-            Some(dot) => {
+        match self.target {
+            SignedMutationTarget::RemoveByDot {
+                digest: target_digest,
+                actor: target_actor,
+                witness_dot: dot,
+            } if target_digest == digest && target_actor == actor => {
                 dot == remove_dot
                     && verify_merkle_inclusion(
                         merkle_leaf_element_dot(digest.0, dot),
@@ -238,7 +417,10 @@ impl SignedDataMutation {
                         self.claim.merkle_root,
                     )
             }
-            None => {
+            SignedMutationTarget::RemoveByValue {
+                digest: target_digest,
+                actor: target_actor,
+            } if target_digest == digest && target_actor == actor => {
                 usize::try_from(remove_dot.index).is_ok_and(|idx| idx < ENTRY_DATA_MAX_LEN)
                     && remove_dot.version <= self.claim.version
                     && verify_merkle_inclusion(
@@ -249,6 +431,7 @@ impl SignedDataMutation {
                         self.claim.merkle_root,
                     )
             }
+            _ => false,
         }
     }
 }
@@ -264,7 +447,7 @@ fn verify_proof_timestamps(proofs: &[SignedDataMutation], now_ms: u128) -> Resul
             || item.claim.version.logical_time_ms > max_ts
             || item.claim.version.counter > MAX_ADMITTED_HLC_COUNTER
             || item
-                .witness_dot
+                .witness_dot()
                 .is_some_and(|dot| dot.version.counter > MAX_ADMITTED_HLC_COUNTER)
         {
             return Err(Error::EntryVersionAheadOfClock);
@@ -286,11 +469,11 @@ fn verify_proof_batch_signatures(
     let mut verified_batches: BTreeMap<(Did, DataMutationClaim), Vec<&MessageVerification>> =
         BTreeMap::new();
     for item in proofs {
-        let actor = item.key.actor();
+        let actor = item.target.actor();
         if actor.is_default()
             || !item.claim.version.is_authored_by(actor)
             || item
-                .witness_dot
+                .witness_dot()
                 .is_some_and(|dot| !dot.version.is_authored_by(actor))
             || item.claim.did != carrier_did
             || item.claim.leaf_count > MAX_MERKLE_LEAVES
@@ -385,16 +568,17 @@ impl RequiredCarrierProofs {
         }
         let mut seen_keys = BTreeSet::new();
         for item in proofs {
-            let actor = item.key.actor();
+            let key = item.key();
+            let actor = key.actor();
             if actor.is_default()
                 || item.claim.did != carrier_did
                 || item.proof.delegation.delegator_did() != actor
-                || !seen_keys.insert(item.key)
+                || !seen_keys.insert(key)
             {
                 return Err(Error::DataEntryWriteUnauthorized);
             }
-            let _ = canonical_proof_slot(item.key, item.witness_dot)?;
-            let matched = match item.key {
+            let _ = canonical_proof_slot(key, item.witness_dot())?;
+            let matched = match key {
                 DataProofKey::Register(reg_actor) => self
                     .registers
                     .get(&reg_actor)
@@ -457,10 +641,8 @@ impl<'a> RetractionWitness<'a> {
         if !entry.crdt.proofs.is_empty() {
             let mut bounds = BTreeMap::new();
             for item in &entry.crdt.proofs {
-                if let DataProofKey::Remove(digest, _) = item.key {
-                    if item.witness_dot.is_none() {
-                        insert_max(&mut bounds, digest, item.claim.version);
-                    }
+                if let SignedMutationTarget::RemoveByValue { digest, .. } = item.target {
+                    insert_max(&mut bounds, digest, item.claim.version);
                 }
             }
             return Self::BoundedValues {
@@ -611,13 +793,16 @@ fn verify_dot_tombstone_proofs(entry: &Entry, writer: Did) -> Result<()> {
     }
     let mut seen_digests = BTreeSet::new();
     for item in &entry.crdt.proofs {
-        let (DataProofKey::Remove(digest, key_actor), Some(dot)) = (item.key, item.witness_dot)
+        let SignedMutationTarget::RemoveByDot {
+            digest,
+            actor: key_actor,
+            witness_dot: dot,
+        } = item.target
         else {
             return Err(Error::DataEntryWriteUnauthorized);
         };
         if key_actor != writer
             || digest == ElementDigest([0u8; 32])
-            || item.claim.kind != DataMutationOpKind::Retract
             || !item.claim.version.is_authored_by(writer)
             || required_by_digest.get(&digest).copied() != Some(dot)
             || !seen_digests.insert(digest)
@@ -645,13 +830,15 @@ fn verify_value_tombstone_proofs(entry: &Entry, writer: Did) -> Result<()> {
     }
     let mut seen_digests = BTreeSet::new();
     for item in &entry.crdt.proofs {
-        let DataProofKey::Remove(digest, key_actor) = item.key else {
+        let SignedMutationTarget::RemoveByValue {
+            digest,
+            actor: key_actor,
+        } = item.target
+        else {
             return Err(Error::DataEntryWriteUnauthorized);
         };
         if key_actor != writer
             || digest == ElementDigest([0u8; 32])
-            || item.witness_dot.is_some()
-            || item.claim.kind != DataMutationOpKind::Retract
             || !item.claim.version.is_authored_by(writer)
             || !unique_digests.contains(&digest)
             || !seen_digests.insert(digest)
@@ -678,7 +865,7 @@ impl EntryOperation {
             .register
             .map(|r| r.actor)
             .or_else(|| entry.crdt.dots.first().map(|d| d.version.actor))
-            .or_else(|| entry.crdt.proofs.first().map(|p| p.key.actor()))
+            .or_else(|| entry.crdt.proofs.first().map(|p| p.target.actor()))
             .unwrap_or_default();
         (!candidate.is_default())
             .then_some(candidate)
@@ -787,7 +974,7 @@ impl Entry {
                 .crdt
                 .proofs
                 .iter()
-                .all(|proof| proof.key.actor() == writer)
+                .all(|proof| proof.target.actor() == writer)
     }
 
     /// Whether an `Overwrite` carrier satisfies the reset envelope invariant for `introducer`:
@@ -891,12 +1078,13 @@ impl Entry {
         }
         let mut proofs_by_key = BTreeMap::new();
         for item in &self.crdt.proofs {
-            let actor = item.key.actor();
+            let key = item.key();
+            let actor = key.actor();
             if !actor.is_default()
                 && item.claim.did == self.did
                 && item.proof.delegation.delegator_did() == actor
             {
-                proofs_by_key.insert(item.key, item);
+                proofs_by_key.insert(key, item);
             }
         }
         for floor in self.register_floors() {

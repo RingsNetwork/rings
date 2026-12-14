@@ -32,7 +32,6 @@ use crate::crypto::hybrid::sig::HYBRID_SIGNATURE_BYTES;
 use crate::dht::Did;
 #[cfg(test)]
 use crate::ecc::keccak256;
-use crate::ecc::keys::AccountVerifier;
 use crate::ecc::keys::SigningSecretKey;
 use crate::ecc::PublicKey;
 use crate::ecc::SecretKey;
@@ -370,9 +369,9 @@ impl DelegateeKey {
         self.delegation.delegatee_did()
     }
 
-    /// Get the delegator account verifier from this delegation.
-    pub fn delegator_verifier(&self) -> AccountVerifier {
-        self.delegation.delegator_verifier()
+    /// Borrow the authorizing delegator [`Account`].
+    pub const fn delegator(&self) -> &Account {
+        self.delegation.delegator()
     }
 
     /// Borrow the hybrid session signing public key (`1,345` bytes).

@@ -88,7 +88,7 @@ fn test_topology_transitions_serialize_remove_and_notify() -> Result<()> {
     let state = node.topology_state()?;
     assert!(!state.successors.contains(&removed));
     assert!(!state.fingers.contains(&Some(removed)));
-    assert_eq!(state.predecessor, Some(predecessor));
+    assert_eq!(state.predecessor(), Some(predecessor));
     Ok(())
 }
 
@@ -154,7 +154,7 @@ fn test_topology_snapshot_waits_for_complete_transition_commit() -> Result<()> {
 
     assert!(!state.successors.contains(&removed));
     assert!(!state.fingers.contains(&Some(removed)));
-    assert_ne!(state.predecessor, Some(removed));
+    assert_ne!(state.predecessor(), Some(removed));
     Ok(())
 }
 

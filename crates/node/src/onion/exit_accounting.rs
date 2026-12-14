@@ -23,10 +23,10 @@ use rings_core::dht::Did;
 use rings_core::utils::SharedClock;
 use rings_core::utils::SystemClock;
 
+use super::quota_gate::WindowedQuotaGate;
+use super::quota_gate::WindowedQuotaLease;
 use super::OnionExitPolicy;
-use crate::error::Error;
 use crate::error::Result;
-use crate::peer_quota::PeerQuota;
 use crate::sync_lock::lock;
 
 /// The byte policy's window.
@@ -47,7 +47,7 @@ const HARD_MAX_SESSIONS_PER_PREVIOUS_HOP: u32 = 64;
 #[derive(Clone)]
 pub(crate) struct OnionExitAccounting {
     /// The counters, shared by every lease.
-    limiter: Arc<Mutex<ExitLimiter>>,
+    limiter: Arc<Mutex<WindowedQuotaGate>>,
     /// Injected epoch clock capability for byte-window accounting.
     #[cfg(any(test, not(rings_native), feature = "exit"))]
     clock: SharedClock,
@@ -59,45 +59,8 @@ impl Default for OnionExitAccounting {
     }
 }
 
-/// The counters of an exit's accounting.
-struct ExitLimiter {
-    /// Live sessions, in total and per previous hop.
-    session_quota: PeerQuota,
-    /// The start of the byte window.
-    window_start_ms: u128,
-    /// World bytes recorded in the window.
-    bytes_this_window: u64,
-}
-
-impl Default for ExitLimiter {
-    fn default() -> Self {
-        Self {
-            session_quota: PeerQuota::new(
-                HARD_MAX_ACTIVE_SESSIONS as usize,
-                HARD_MAX_SESSIONS_PER_PREVIOUS_HOP as usize,
-            ),
-            window_start_ms: 0,
-            bytes_this_window: 0,
-        }
-    }
-}
-
 /// The lease of one admitted session; dropping it releases the session's slot.
-pub(crate) struct OnionExitLease {
-    /// The counters it releases into.
-    limiter: Arc<Mutex<ExitLimiter>>,
-    /// The previous hop the session is counted against.
-    previous_hop: Did,
-}
-
-impl Drop for OnionExitLease {
-    fn drop(&mut self) {
-        if let Ok(mut limiter) = self.limiter.lock() {
-            let released = limiter.session_quota.release(self.previous_hop);
-            debug_assert!(released);
-        }
-    }
-}
+pub(crate) type OnionExitLease = WindowedQuotaLease;
 
 impl OnionExitAccounting {
     /// Construct an exit accounting gate driven by `clock`.
@@ -105,7 +68,11 @@ impl OnionExitAccounting {
         #[cfg(not(any(test, not(rings_native), feature = "exit")))]
         let _ = clock;
         Self {
-            limiter: Arc::new(Mutex::new(ExitLimiter::default())),
+            limiter: Arc::new(Mutex::new(WindowedQuotaGate::new(
+                HARD_MAX_ACTIVE_SESSIONS,
+                HARD_MAX_SESSIONS_PER_PREVIOUS_HOP,
+                EXIT_LIMIT_WINDOW_MS,
+            ))),
             #[cfg(any(test, not(rings_native), feature = "exit"))]
             clock,
         }
@@ -121,25 +88,14 @@ impl OnionExitAccounting {
     ///
     /// # Errors
     ///
-    /// [`Error::NoPermission`] if the exit's session bound or the hop's share is full.
+    /// [`crate::error::Error::NoPermission`] if the exit's session bound or the hop's share is
+    /// full.
     pub(crate) fn admit(
         &self,
         policy: &OnionExitPolicy,
         previous_hop: Did,
     ) -> Result<OnionExitLease> {
-        let mut limiter = lock(&self.limiter)?;
-        let max_sessions = effective_limit(policy.max_sessions, HARD_MAX_ACTIVE_SESSIONS);
-        if limiter.session_quota.total() >= max_sessions as usize {
-            return Err(Error::NoPermission);
-        }
-        limiter
-            .session_quota
-            .reserve(previous_hop)
-            .map_err(|_| Error::NoPermission)?;
-        Ok(OnionExitLease {
-            limiter: Arc::clone(&self.limiter),
-            previous_hop,
-        })
+        WindowedQuotaGate::admit_slot(&self.limiter, policy.max_sessions, previous_hop)
     }
 
     /// Record `bytes` world bytes at `now` under the per-minute policy window; a refused record
@@ -147,7 +103,7 @@ impl OnionExitAccounting {
     ///
     /// # Errors
     ///
-    /// [`Error::NoPermission`] once the window's budget is spent.
+    /// [`crate::error::Error::NoPermission`] once the window's budget is spent.
     pub(crate) fn record_bytes(
         &self,
         policy: &OnionExitPolicy,
@@ -158,14 +114,7 @@ impl OnionExitAccounting {
             return Ok(());
         }
         let mut limiter = lock(&self.limiter)?;
-        limiter.refresh_byte_window(now_ms);
-        let next = limiter
-            .bytes_this_window
-            .checked_add(bytes)
-            .filter(|next| *next <= policy.max_bytes_per_minute)
-            .ok_or(Error::NoPermission)?;
-        limiter.bytes_this_window = next;
-        Ok(())
+        limiter.record_units(policy.max_bytes_per_minute, bytes, now_ms)
     }
 
     /// The bytes still available at `now` in the current window, or `None` for an unlimited
@@ -184,12 +133,7 @@ impl OnionExitAccounting {
             return Ok(None);
         }
         let mut limiter = lock(&self.limiter)?;
-        limiter.refresh_byte_window(now_ms);
-        Ok(Some(
-            policy
-                .max_bytes_per_minute
-                .saturating_sub(limiter.bytes_this_window),
-        ))
+        Ok(limiter.remaining_units(policy.max_bytes_per_minute, now_ms))
     }
 }
 
@@ -198,30 +142,12 @@ impl OnionExitAccounting {
     #[cfg(all(test, rings_native))]
     pub(crate) fn recorded_bytes_for_test(&self, now_ms: u128) -> Result<u64> {
         let mut limiter = lock(&self.limiter)?;
-        limiter.refresh_byte_window(now_ms);
-        Ok(limiter.bytes_this_window)
+        Ok(limiter.window_used_at(now_ms))
     }
 }
 
-impl ExitLimiter {
-    /// Start a new byte window at `now` once the current one has passed.
-    fn refresh_byte_window(&mut self, now_ms: u128) {
-        if now_ms.saturating_sub(self.window_start_ms) >= EXIT_LIMIT_WINDOW_MS {
-            self.window_start_ms = now_ms;
-            self.bytes_this_window = 0;
-        }
-    }
-}
-
-/// The session bound: `0` means the descriptor chose no smaller one; it never lifts the hard
-/// bound.
-const fn effective_limit(requested: u32, hard_limit: u32) -> u32 {
-    if requested == 0 || requested > hard_limit {
-        hard_limit
-    } else {
-        requested
-    }
-}
+#[cfg(test)]
+use super::quota_gate::effective_limit;
 
 #[cfg(test)]
 mod tests {

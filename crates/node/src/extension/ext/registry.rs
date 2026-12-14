@@ -45,7 +45,6 @@ use super::Transition;
 use super::Wire;
 use crate::error::Error;
 use crate::error::Result;
-use crate::onion::OnionEntryGuards;
 use crate::processor::Node;
 use crate::processor::SessionKeyRing;
 use crate::sync_lock::lock;
@@ -135,17 +134,15 @@ pub(crate) trait Handler {
 /// keep a copy and feed events back via [`inject`](Core::inject). Not handed to extension
 /// shells — they get a namespace-scoped [`Scope`] instead.
 ///
-/// Holds [`Swarm`], [`SessionKeyRing`], and [`OnionEntryGuards`] weakly so background tasks
-/// spawned onto [`NodeTasks`] never form an `Arc` cycle that keeps the swarm, its application
-/// outlet, or file / browser IndexedDB locks alive after the last [`Node`] handle is dropped.
+/// Holds [`Swarm`] and [`SessionKeyRing`] weakly so background tasks spawned onto [`NodeTasks`]
+/// never form an `Arc` cycle that keeps the swarm, its application outlet, or file / browser
+/// IndexedDB locks alive after the last [`Node`] handle is dropped.
 #[derive(Clone)]
 pub(crate) struct Core {
     /// Weak reference to the node's [`Swarm`] to avoid `Arc` cycles.
     swarm: std::sync::Weak<Swarm>,
     /// Weak reference to the node's [`SessionKeyRing`] to avoid `Arc` cycles.
     session_keys: std::sync::Weak<SessionKeyRing>,
-    /// Weak reference to the node's [`OnionEntryGuards`] to avoid `Arc` cycles.
-    onion_entry_guards: std::sync::Weak<OnionEntryGuards>,
     /// Retained only when constructed standalone via [`Extensions::new`] without an enclosing
     /// [`Node`] owner. [`Node`] builds its internal registry via [`Extensions::for_node_parts`] so
     /// spawned protocol tasks never form a strong `Arc<Node>` cycle.
@@ -156,16 +153,6 @@ pub(crate) struct Core {
     network_id: u32,
     /// Task supervisor onto which extension and engine tasks are spawned.
     tasks: NodeTasks,
-    /// Shared connection-slot roster exposed by the DHT.
-    slot_roster: Arc<rings_core::message::SlotRoster>,
-    /// Configured onion routing role for this node.
-    onion_role: crate::onion::OnionRole<crate::onion::OnionExitOffer>,
-    /// Minimum idle cover-traffic floor for onion links.
-    onion_idle_floor: crate::onion::circuit::OnionIdleFloor,
-    /// UDP bind and peer-IP admission settings for native onion exits.
-    onion_udp_bind_config: crate::onion::OnionUdpBindConfig,
-    /// Process epoch cell for onion circuit keying.
-    onion_process_epoch: crate::onion::OnionProcessEpochCell,
     /// Shared clock injected into the node.
     clock: rings_core::utils::SharedClock,
     /// Shared RNG injected into the node.
@@ -233,11 +220,6 @@ impl Core {
             .map_err(Error::InternalError)
     }
 
-    /// The node's shared connection-slot roster (`PeerRing::edges`, #1183).
-    pub(crate) fn slot_roster(&self) -> Arc<rings_core::message::SlotRoster> {
-        Arc::clone(&self.slot_roster)
-    }
-
     /// This node's active session key followed by any retained unexpired previous keys at
     /// `now_ms` (#1153, #1223).
     pub(crate) fn decryption_keys_at(
@@ -276,33 +258,6 @@ impl Core {
             route,
         )
         .await
-    }
-
-    /// This process's onion role (#834 D2).
-    pub(crate) fn onion_role(&self) -> &crate::onion::OnionRole<crate::onion::OnionExitOffer> {
-        &self.onion_role
-    }
-
-    /// The cover floor of this node's idle onion links (#880).
-    pub(crate) fn onion_idle_floor(&self) -> crate::onion::circuit::OnionIdleFloor {
-        self.onion_idle_floor
-    }
-
-    /// Socket binding and peer-IP admission settings for native `onion::udp` exits.
-    pub(crate) fn onion_udp_bind_config(&self) -> crate::onion::OnionUdpBindConfig {
-        self.onion_udp_bind_config
-    }
-
-    /// The onion process epoch cell of this node (#834 D2).
-    pub(crate) fn onion_process_epoch(&self) -> crate::onion::OnionProcessEpochCell {
-        self.onion_process_epoch.clone()
-    }
-
-    /// The entry-guard manager shared across this node's onion route builders.
-    pub(crate) fn onion_entry_guards(&self) -> Result<Arc<OnionEntryGuards>> {
-        self.onion_entry_guards
-            .upgrade()
-            .ok_or_else(|| Error::ExtensionError("node is closed".to_string()))
     }
 
     /// Network identifier of this node's swarm.
@@ -726,48 +681,28 @@ impl Extensions {
     /// Standalone empty registry over `node` (retaining `node` for unit-test callers that drop
     /// their local `Arc<Node>` while exercising [`Extensions`] directly).
     pub fn new(node: Arc<Node>) -> Self {
-        let mut ext = Self::for_node_parts(
-            &node.swarm,
-            node.session_keys_arc(),
-            node.onion_entry_guards_ref(),
-            node.tasks().clone(),
-            node.onion_role(),
-            node.onion_idle_floor(),
-            node.onion_udp_bind_config(),
-            node.onion_process_epoch(),
-        );
+        let mut ext =
+            Self::for_node_parts(&node.swarm, node.session_keys_arc(), node.tasks().clone());
         ext.core._standalone_owner = Some(node);
         ext
     }
 
-    /// Empty registry referencing [`Swarm`], [`SessionKeyRing`], and [`OnionEntryGuards`] weakly so
-    /// [`Node`] owns its [`Extensions`] directly without forming an `Arc` cycle or keeping file /
-    /// IndexedDB stores locked after [`Node`] drops.
-    #[allow(clippy::too_many_arguments)]
+    /// Empty registry referencing [`Swarm`] and [`SessionKeyRing`] weakly so [`Node`] owns its
+    /// [`Extensions`] directly without forming an `Arc` cycle or keeping file / IndexedDB stores
+    /// locked after [`Node`] drops.
     pub(crate) fn for_node_parts(
         swarm: &Arc<Swarm>,
         session_keys: &Arc<SessionKeyRing>,
-        onion_entry_guards: &Arc<OnionEntryGuards>,
         tasks: NodeTasks,
-        onion_role: &crate::onion::OnionRole<crate::onion::OnionExitOffer>,
-        onion_idle_floor: crate::onion::circuit::OnionIdleFloor,
-        onion_udp_bind_config: crate::onion::OnionUdpBindConfig,
-        onion_process_epoch: crate::onion::OnionProcessEpochCell,
     ) -> Self {
         Self {
             core: Core {
                 swarm: Arc::downgrade(swarm),
                 session_keys: Arc::downgrade(session_keys),
-                onion_entry_guards: Arc::downgrade(onion_entry_guards),
                 _standalone_owner: None,
                 did: swarm.did(),
                 network_id: swarm.network_id(),
                 tasks,
-                slot_roster: Arc::clone(swarm.dht().edges()),
-                onion_role: onion_role.clone(),
-                onion_idle_floor,
-                onion_udp_bind_config,
-                onion_process_epoch,
                 clock: swarm.clock().clone(),
                 rng: swarm.rng().clone(),
                 handlers: Arc::new(RwLock::new(HashMap::new())),

@@ -185,9 +185,10 @@ impl TryFrom<&PeerRing> for TopoInfo {
 
     fn try_from(dht: &PeerRing) -> Result<Self> {
         let state = dht.topology_state()?;
+        let predecessor = state.predecessor();
         Ok(Self {
             successors: state.successors,
-            predecessor: state.predecessor,
+            predecessor,
             predecessors: state.predecessors,
             relay_custody: dht.relay_custody(),
         })

@@ -1,18 +1,18 @@
 //! Algebraic and API laws of the construction, independent of the reference vectors.
 
+use core::num::NonZeroUsize;
+
 use super::witness;
 use super::Stream;
 use crate::block::Block;
 use crate::tbc::Subkeys;
 use crate::Aez;
 use crate::DecryptError;
-use crate::EncryptError;
 use crate::ExpansionExceedsBuffer;
 use crate::Inauthentic;
 use crate::KeyError;
 use crate::Subkey;
 use crate::Tweak;
-use crate::ZeroExpansion;
 use crate::KEY_BYTES;
 
 /// Byte lengths every sweep covers: all of AEZ-tiny, the tiny/core boundary, and the first
@@ -110,34 +110,15 @@ witness! {
         let components: [&[u8]; 1] = [&nonce];
         let tweak = Tweak::new(&components);
         for expansion in EXPANSIONS {
+            let nz = NonZeroUsize::new(expansion).unwrap();
             for length in SWEEP_LENGTHS {
                 let message = stream.bytes(length);
                 let mut buffer = message.clone();
                 buffer.extend(stream.bytes(expansion));
-                aez.encrypt(tweak, expansion, &mut buffer).unwrap();
-                let plaintext = aez.decrypt(tweak, expansion, &mut buffer).unwrap();
+                aez.encrypt(tweak, nz, &mut buffer).unwrap();
+                let plaintext = aez.decrypt(tweak, nz, &mut buffer).unwrap();
                 assert_eq!(plaintext, message.as_slice(), "τ={expansion} |M|={length}");
             }
-        }
-    }
-
-    /// Law: `expansion == 0` is refused by `encrypt` and `decrypt` with buffer untouched,
-    /// forcing callers that want unauthenticated `τ = 0` to name `encipher` / `decipher`.
-    fn zero_expansion_is_refused_untouched() {
-        let aez = keyed(&mut Stream::new(0x5eed_0005));
-        for length in [0usize, 1, 15, 16, 48] {
-            let original = vec![0x5au8; length];
-            let mut buffer = original.clone();
-            assert_eq!(
-                aez.encrypt(Tweak::EMPTY, 0, &mut buffer),
-                Err(EncryptError::ZeroExpansion(ZeroExpansion))
-            );
-            assert_eq!(buffer, original);
-            assert_eq!(
-                aez.decrypt(Tweak::EMPTY, 0, &mut buffer).map(|_| ()),
-                Err(DecryptError::ZeroExpansion(ZeroExpansion))
-            );
-            assert_eq!(buffer, original);
         }
     }
 
@@ -145,15 +126,16 @@ witness! {
     fn buffers_shorter_than_the_expansion_are_refused_untouched() {
         let aez = keyed(&mut Stream::new(0x5eed_0005));
         let original = [7u8; 15];
-        let refusal = ExpansionExceedsBuffer { length: 15, expansion: 16 };
+        let expansion = NonZeroUsize::new(16).unwrap();
+        let refusal = ExpansionExceedsBuffer { length: 15, expansion };
         let mut buffer = original;
         assert_eq!(
-            aez.encrypt(Tweak::EMPTY, 16, &mut buffer),
-            Err(EncryptError::ExpansionExceedsBuffer(refusal))
+            aez.encrypt(Tweak::EMPTY, expansion, &mut buffer),
+            Err(refusal)
         );
         assert_eq!(buffer, original);
         assert_eq!(
-            aez.decrypt(Tweak::EMPTY, 16, &mut buffer).map(|_| ()),
+            aez.decrypt(Tweak::EMPTY, expansion, &mut buffer).map(|_| ()),
             Err(DecryptError::Truncated(refusal))
         );
         assert_eq!(buffer, original);
@@ -163,9 +145,10 @@ witness! {
     fn tweak_components_are_positional() {
         let aez = keyed(&mut Stream::new(0x5eed_0006));
         let (a, b, ab): (&[u8], &[u8], &[u8]) = (b"alpha", b"beta", b"alphabeta");
+        let expansion = NonZeroUsize::new(16).unwrap();
         let encrypt = |components: &[&[u8]]| {
             let mut buffer = vec![0u8; 48];
-            aez.encrypt(Tweak::new(components), 16, &mut buffer).unwrap();
+            aez.encrypt(Tweak::new(components), expansion, &mut buffer).unwrap();
             buffer
         };
         let (forward, backward, joined) = (encrypt(&[a, b]), encrypt(&[b, a]), encrypt(&[ab]));
@@ -186,13 +169,14 @@ witness! {
                 let value = stream.bytes(width);
                 let mut slot = value.clone();
                 slot.resize(width + 16, 0);
-                consumer.encrypt(Tweak::EMPTY, 16, &mut slot).unwrap();
+                let expansion = NonZeroUsize::new(16).unwrap();
+                consumer.encrypt(Tweak::EMPTY, expansion, &mut slot).unwrap();
                 path.iter().rev().for_each(|relay| relay.encipher(Tweak::EMPTY, &mut slot));
                 for relay in &path {
                     relay.decipher(Tweak::EMPTY, &mut slot);
                     assert_eq!(slot.len(), width + 16);
                 }
-                let recovered = consumer.decrypt(Tweak::EMPTY, 16, &mut slot).unwrap();
+                let recovered = consumer.decrypt(Tweak::EMPTY, expansion, &mut slot).unwrap();
                 assert_eq!(recovered, value.as_slice(), "width {width}, {relays} relays");
             }
         }
@@ -203,12 +187,13 @@ witness! {
         let mut stream = Stream::new(0x5eed_0008);
         let (consumer, relay) = (keyed(&mut stream), keyed(&mut stream));
         let mut slot = stream.bytes(32 + 16);
-        consumer.encrypt(Tweak::EMPTY, 16, &mut slot).unwrap();
+        let expansion = NonZeroUsize::new(16).unwrap();
+        consumer.encrypt(Tweak::EMPTY, expansion, &mut slot).unwrap();
         relay.encipher(Tweak::EMPTY, &mut slot);
         slot[5] ^= 0x10;
         relay.decipher(Tweak::EMPTY, &mut slot);
         assert_eq!(
-            consumer.decrypt(Tweak::EMPTY, 16, &mut slot).map(|_| ()),
+            consumer.decrypt(Tweak::EMPTY, expansion, &mut slot).map(|_| ()),
             Err(DecryptError::Inauthentic(Inauthentic))
         );
     }

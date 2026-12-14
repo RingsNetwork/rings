@@ -193,7 +193,7 @@ impl RemovalRecord {
             .crdt
             .proofs
             .iter()
-            .filter(|proof| !proof.key.is_element_add())
+            .filter(|proof| !proof.key().is_element_add())
             .cloned()
             .collect::<Vec<_>>();
         for dot in EntryCrdt::encode_proof_dots(&remove_proofs) {
@@ -285,7 +285,7 @@ fn element_side(value: &Entry) -> Entry {
         .crdt
         .proofs
         .iter()
-        .filter(|proof| proof.key.is_element_add())
+        .filter(|proof| proof.key().is_element_add())
         .cloned()
         .collect();
     Entry {
@@ -328,7 +328,7 @@ fn glue(
     }
     let mut proofs = elements.crdt.proofs;
     proofs.extend(remove_side.crdt.proofs);
-    proofs.sort_by_key(|p| p.key);
+    proofs.sort_by_key(|p| p.key());
     Ok(Some(Entry {
         crdt: EntryCrdt {
             register: remove_side.crdt.register,

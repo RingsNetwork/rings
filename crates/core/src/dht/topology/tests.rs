@@ -115,9 +115,10 @@ fn test_admit_step_updates_successors_fingers_and_connect_action() {
     ]);
     assert_eq!(next.actions, vec![
         TopologyAction::QuerySuccessorList(peer),
-        TopologyAction::FindSuccessorForConnect {
+        TopologyAction::FindSuccessor {
             next: peer,
-            did: local
+            did: local,
+            purpose: FindSuccessorPurpose::Connect
         },
         TopologyAction::SuccessorHeadChanged(peer),
     ]);
@@ -207,7 +208,7 @@ fn test_remove_step_removes_peer_from_every_topology_slot() {
     );
 
     assert!(next.state.successors.is_empty());
-    assert_eq!(next.state.predecessor, None);
+    assert_eq!(next.state.predecessor(), None);
     assert_eq!(next.state.fingers, vec![None, None]);
     assert!(next.actions.is_empty());
 }
@@ -358,9 +359,10 @@ fn test_admit_step_commits_join_and_pending_fingers_in_one_state() {
     ]);
     assert_eq!(next.actions, vec![
         TopologyAction::QuerySuccessorList(peer),
-        TopologyAction::FindSuccessorForConnect {
+        TopologyAction::FindSuccessor {
             next: peer,
-            did: local
+            did: local,
+            purpose: FindSuccessorPurpose::Connect
         },
         TopologyAction::SuccessorHeadChanged(peer),
     ]);
@@ -453,10 +455,10 @@ fn test_fix_finger_step_emits_correlated_remote_action() {
         .set_verified_for_test(&[true, true, true, false]);
     let next = step(&current, advance(1_000), DEFAULT_SUCCESSOR_CAPACITY);
 
-    assert_eq!(next.actions, vec![TopologyAction::FindSuccessorForFix {
+    assert_eq!(next.actions, vec![TopologyAction::FindSuccessor {
         next: next_hop,
         did: Did::power_of_two(3),
-        request: fix_request(3, request_id(1_000))
+        purpose: FindSuccessorPurpose::Fix(fix_request(3, request_id(1_000))),
     }]);
 }
 
@@ -479,10 +481,10 @@ fn test_fix_finger_step_queries_local_relative_probe() {
         .set_verified_for_test(&[true, true, true, false]);
     let next = step(&current, advance(1_000), DEFAULT_SUCCESSOR_CAPACITY);
 
-    assert_eq!(next.actions, vec![TopologyAction::FindSuccessorForFix {
+    assert_eq!(next.actions, vec![TopologyAction::FindSuccessor {
         next: next_hop,
         did: local + Did::power_of_two(3),
-        request: fix_request(3, request_id(1_000))
+        purpose: FindSuccessorPurpose::Fix(fix_request(3, request_id(1_000))),
     }]);
 }
 
@@ -630,10 +632,13 @@ fn test_local_successor_range_waits_for_stabilization_instead_of_routing_around_
         },
         DEFAULT_SUCCESSOR_CAPACITY,
     );
-    assert!(stabilized
-        .actions
-        .iter()
-        .all(|action| !matches!(action, TopologyAction::FindSuccessorForFix { .. })));
+    assert!(stabilized.actions.iter().all(|action| !matches!(
+        action,
+        TopologyAction::FindSuccessor {
+            purpose: FindSuccessorPurpose::Fix(_),
+            ..
+        }
+    )));
     assert_eq!(
         stabilized.state.finger_convergence.verified_for_test(),
         vec![true, true, true, true]
@@ -786,10 +791,10 @@ fn test_fix_finger_step_forwards_to_successor_head_when_fingers_are_sparse() {
         .set_verified_for_test(&[true, true, true, false]);
     let next = step(&current, advance(1_000), DEFAULT_SUCCESSOR_CAPACITY);
 
-    assert_eq!(next.actions, vec![TopologyAction::FindSuccessorForFix {
+    assert_eq!(next.actions, vec![TopologyAction::FindSuccessor {
         next: successor,
         did: Did::power_of_two(3),
-        request: fix_request(3, request_id(1_000))
+        purpose: FindSuccessorPurpose::Fix(fix_request(3, request_id(1_000))),
     }]);
 }
 
@@ -985,7 +990,7 @@ fn test_rectify_never_adopts_the_local_node_as_predecessor() {
         TopologyEvent::Notify { predecessor: local },
         DEFAULT_SUCCESSOR_CAPACITY,
     );
-    assert_eq!(notified_by_itself.state.predecessor, Some(did(5)));
+    assert_eq!(notified_by_itself.state.predecessor(), Some(did(5)));
     assert!(is_responsible_for(&notified_by_itself.state, did(7)));
 }
 

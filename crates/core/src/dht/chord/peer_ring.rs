@@ -395,7 +395,7 @@ impl PeerRing {
     /// its predecessor or one of its successors.
     pub(crate) fn names_previous_owner(&self, node: Did) -> Result<bool> {
         self.with_topology_state(|state| {
-            state.predecessor == Some(node)
+            state.predecessor() == Some(node)
                 || state.predecessors.contains(&node)
                 || state.successors.contains(&node)
         })
@@ -613,7 +613,7 @@ impl PeerRing {
                 let chain_neighbour = previous == Some(sender) || next == Some(sender);
                 let (_, acted) = self.transition(|state, _| {
                     match (
-                        state.predecessor == Some(sender) || state.predecessors.contains(&sender),
+                        state.predecessor() == Some(sender) || state.predecessors.contains(&sender),
                         state.successors.contains(&sender),
                     ) {
                         (false, false) => (
@@ -810,7 +810,6 @@ impl Drop for PredecessorGuard<'_> {
     fn drop(&mut self) {
         if self.mutated {
             if let Ok(mut guard) = self.ring.lock_topology() {
-                guard.state.predecessor = self.value;
                 guard.state.predecessors = self.value.into_iter().collect();
             }
         }
@@ -849,7 +848,7 @@ impl PeerRing {
 
     /// Borrow a test `Option<Did>` predecessor projection from the committed topology state.
     pub(crate) fn lock_predecessor(&self) -> Result<PredecessorGuard<'_>> {
-        let value = self.lock_topology()?.state.predecessor;
+        let value = self.lock_topology()?.state.predecessor();
         Ok(PredecessorGuard {
             ring: self,
             value,
@@ -890,7 +889,7 @@ impl Chord<PeerRingAction> for PeerRing {
     fn notify(&self, did: Did) -> Result<Did> {
         let (_, predecessor) = self.transition(|state, _| {
             let step = self.step(state, TopologyEvent::Notify { predecessor: did });
-            let pred = step.state.predecessor;
+            let pred = step.state.predecessor();
             (step, pred)
         })?;
         predecessor.ok_or(Error::PeerRingInvalidAction)
@@ -907,10 +906,8 @@ impl PeerRing {
     /// Apply a predecessor candidate only when it is consistent with the current topology.
     pub(crate) fn notify_within_topology(&self, did: Did) -> Result<Option<Did>> {
         let (_, predecessor) = self.transition(|state, _| {
-            let step = self.step(state, TopologyEvent::NotifyWithinTopology {
-                predecessor: did,
-            });
-            let pred = step.state.predecessor;
+            let step = self.step(state, TopologyEvent::Notify { predecessor: did });
+            let pred = step.state.predecessor();
             (step, pred)
         })?;
         Ok(predecessor)

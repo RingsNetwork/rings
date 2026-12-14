@@ -121,10 +121,11 @@ pub(crate) fn seal(
         )
         .for_each(|(byte, padded)| *byte = padded);
     // `|slot| = C_b ≥ τ` by the class invariant, so `encrypt` has its authenticator room.
-    let _ = keys
-        .consumer()
-        .aez()
-        .encrypt(Tweak::EMPTY, ONION_CARRY_AUTHENTICATOR_BYTES, slot);
+    let _ = keys.consumer().aez().encrypt(
+        Tweak::EMPTY,
+        core::num::NonZeroUsize::MIN.saturating_add(ONION_CARRY_AUTHENTICATOR_BYTES - 1),
+        slot,
+    );
     keys.relays()
         .iter()
         .rev()
@@ -157,7 +158,12 @@ pub(super) fn open(
         .ok_or(OnionOpenError::Inauthentic)
         .and_then(|slot| {
             key.aez()
-                .decrypt(Tweak::EMPTY, ONION_CARRY_AUTHENTICATOR_BYTES, slot)
+                .decrypt(
+                    Tweak::EMPTY,
+                    core::num::NonZeroUsize::MIN
+                        .saturating_add(ONION_CARRY_AUTHENTICATOR_BYTES - 1),
+                    slot,
+                )
                 .map_err(|_| OnionOpenError::Inauthentic)
         })?;
     let length = message

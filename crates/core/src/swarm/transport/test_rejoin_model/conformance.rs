@@ -83,7 +83,7 @@ fn model_projection(
     let node = &state.nodes[&observer];
     Projection {
         successors: node.topology.successors.clone(),
-        predecessor: node.topology.predecessor,
+        predecessor: node.topology.predecessor(),
         fingers: node.topology.fingers.clone(),
         admitted: node.lifecycles.active_attempt(peer),
         storage_repair,
@@ -94,9 +94,10 @@ fn model_projection(
 /// request, so the next observation sees only what the next step requests.
 fn production_projection(transport: &SwarmTransport, peer: Did) -> Result<Projection> {
     let topology = transport.dht.topology_state()?;
+    let predecessor = topology.predecessor();
     Ok(Projection {
         successors: topology.successors,
-        predecessor: topology.predecessor,
+        predecessor,
         fingers: topology.fingers,
         admitted: transport.active_attempt(peer)?,
         storage_repair: transport.claim_storage_repair(),

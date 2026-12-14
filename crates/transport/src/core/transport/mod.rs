@@ -16,9 +16,11 @@ pub use interface::custom_frame_wire;
 pub(crate) use interface::stored_max_message_size;
 pub use interface::BoxedTransport;
 pub use interface::ConnectionInterface;
+pub use interface::ConnectionInterfaceExt;
 pub use interface::DynConnection;
 pub use interface::DynTransportInterface;
 pub use interface::HandshakeStep;
+pub use interface::IceCredentialRotation;
 #[cfg(any(
     feature = "dummy",
     feature = "native-webrtc",

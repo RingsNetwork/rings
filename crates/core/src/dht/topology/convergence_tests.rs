@@ -56,7 +56,10 @@ fn state(
 /// violates the fixture's single-emission contract.
 fn emitted_finger_request(output: &TopologyStep) -> FingerFixRequest {
     match output.actions.as_slice() {
-        [TopologyAction::FindSuccessorForFix { request, .. }] => *request,
+        [TopologyAction::FindSuccessor {
+            purpose: FindSuccessorPurpose::Fix(request),
+            ..
+        }] => *request,
         actions => panic!("expected exactly one finger lookup action, got {actions:?}"),
     }
 }
@@ -116,7 +119,10 @@ fn converge_with_oracle(mut current: TopologyState, all: &[Did]) -> (TopologySta
             .saturating_mul(FINGER_LOOKUP_MIN_INTERVAL_MS);
         let advanced = step(&current, advance(now_ms), DEFAULT_SUCCESSOR_CAPACITY);
         let request = match advanced.actions.as_slice() {
-            [TopologyAction::FindSuccessorForFix { request, .. }] => Some(*request),
+            [TopologyAction::FindSuccessor {
+                purpose: FindSuccessorPurpose::Fix(request),
+                ..
+            }] => Some(*request),
             [] => None,
             actions => {
                 assert!(
@@ -775,7 +781,10 @@ fn test_periodic_revalidation_marks_a_range_without_emitting_a_lookup() {
         advanced
             .actions
             .iter()
-            .filter(|action| matches!(action, TopologyAction::FindSuccessorForFix { .. }))
+            .filter(|action| matches!(action, TopologyAction::FindSuccessor {
+                purpose: FindSuccessorPurpose::Fix(_),
+                ..
+            }))
             .count(),
         1
     );
@@ -960,7 +969,10 @@ fn test_cancelled_finger_lookup_still_obeys_the_per_node_rate_limit() {
     assert_eq!(
         due.actions
             .iter()
-            .filter(|action| matches!(action, TopologyAction::FindSuccessorForFix { .. }))
+            .filter(|action| matches!(action, TopologyAction::FindSuccessor {
+                purpose: FindSuccessorPurpose::Fix(_),
+                ..
+            }))
             .count(),
         1
     );
@@ -1022,7 +1034,10 @@ fn test_persistent_send_failures_have_a_capped_exponential_emission_bound() {
         assert_eq!(
             due.actions
                 .iter()
-                .filter(|action| matches!(action, TopologyAction::FindSuccessorForFix { .. }))
+                .filter(|action| matches!(action, TopologyAction::FindSuccessor {
+                    purpose: FindSuccessorPurpose::Fix(_),
+                    ..
+                }))
                 .count(),
             1
         );
@@ -1092,7 +1107,10 @@ fn test_proved_progress_resets_failure_backoff() {
         next_range
             .actions
             .iter()
-            .filter(|action| matches!(action, TopologyAction::FindSuccessorForFix { .. }))
+            .filter(|action| matches!(action, TopologyAction::FindSuccessor {
+                purpose: FindSuccessorPurpose::Fix(_),
+                ..
+            }))
             .count(),
         1
     );

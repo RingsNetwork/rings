@@ -475,16 +475,8 @@ impl NodeBuilder {
         ));
         let tasks = NodeTasks::new();
         let tasks_drop_guard = Arc::new(TasksDropGuard(tasks.clone()));
-        let extensions = crate::extension::ext::Extensions::for_node_parts(
-            &swarm,
-            &session_keys,
-            &onion_entry_guards,
-            tasks.clone(),
-            &self.onion_role,
-            self.onion_idle_floor,
-            onion_udp_bind_config,
-            onion_process_epoch.clone(),
-        );
+        let extensions =
+            crate::extension::ext::Extensions::for_node_parts(&swarm, &session_keys, tasks.clone());
         let e2e_inbox: Arc<crate::extension::protocols::e2e::E2eInbox> = Arc::default();
         extensions.register(
             crate::extension::protocols::e2e::E2eProtocol,

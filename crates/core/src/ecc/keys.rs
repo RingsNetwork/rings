@@ -6,8 +6,9 @@
 //! - [`SigningSecretKey`] owns account-signing secret material.
 //! - [`VerificationPublicKey`] owns the explicit public key needed by
 //!   non-recoverable signature schemes.
-//! - [`AccountVerifier`] is the session-facing verifier. Recoverable schemes
-//!   can use a DID plus algorithm; non-recoverable schemes carry a public key.
+//! - [`crate::delegation::Account`] is the canonical session-facing verifier:
+//!   recoverable schemes carry a DID, and non-recoverable schemes carry an
+//!   explicit public key.
 //!
 //! ElGamal encryption keys live in [`crate::ecc::elgamal`], where they can be
 //! parameterized by any finite cyclic group. Keeping encryption keys out of this
@@ -36,7 +37,6 @@ use serde::Serialize;
 use zeroize::Zeroize;
 
 use super::signers;
-use super::BoxedPublicKey;
 use super::PublicKey;
 use super::PublicKeyAddress;
 use super::SecretKey;
@@ -87,22 +87,15 @@ pub enum VerificationPublicKey {
     SlhDsaSha2_128s(SlhDsa128sPublicKey),
 }
 
-/// Public verifier for an account signature.
-///
-/// Recoverable signature schemes can use DID/address plus algorithm, while
-/// non-recoverable schemes must carry the explicit public key.
-#[derive(Deserialize, Serialize, Debug, Clone, Eq, PartialEq)]
-pub enum AccountVerifier {
-    /// Recoverable signature schemes can identify the account by DID/address.
-    Recoverable {
-        /// Recoverable signature algorithm.
-        algorithm: SignatureAlgorithm,
-        /// Account DID.
-        did: Did,
-    },
-    /// Non-recoverable schemes must carry the public key.
-    PublicKey(VerificationPublicKey),
-}
+/// Validated secp256r1 (P-256) signing secret key (`1 <= scalar < n_p256`).
+#[derive(Deserialize, Serialize, Clone, Eq, PartialEq)]
+#[serde(try_from = "SecretKey", into = "SecretKey")]
+pub struct Secp256r1SecretKey(SecretKey);
+
+/// Validated BLS12-381 signing secret key whose HKDF-derived `Fr` scalar is non-zero.
+#[derive(Deserialize, Serialize, Clone, Eq, PartialEq)]
+#[serde(try_from = "SecretKey", into = "SecretKey")]
+pub struct Bls12381SecretKey(SecretKey);
 
 /// Ed25519 signing seed.
 #[derive(Deserialize, Serialize, Clone, Eq, PartialEq)]
@@ -118,15 +111,114 @@ pub enum SigningSecretKey {
     /// BIP-137 signing key.
     Bip137(SecretKey),
     /// secp256r1 signing key.
-    Secp256r1(SecretKey),
+    Secp256r1(Secp256r1SecretKey),
     /// Ed25519 signing key.
     Ed25519(Ed25519SecretKey),
     /// BLS12-381 signing key.
-    Bls12381(SecretKey),
+    Bls12381(Bls12381SecretKey),
     /// NIST FIPS 204 `ML-DSA-44` signing key (heap-boxed, zeroized on drop).
     MlDsa44(MlDsa44SecretKey),
     /// NIST FIPS 205 `SLH-DSA-SHA2-128s` signing key (heap-boxed, zeroized on drop).
     SlhDsaSha2_128s(SlhDsa128sSecretKey),
+}
+
+impl std::fmt::Debug for Secp256r1SecretKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Secp256r1SecretKey")
+            .field(&"<redacted>")
+            .finish()
+    }
+}
+
+impl TryFrom<SecretKey> for Secp256r1SecretKey {
+    type Error = Error;
+
+    fn try_from(secret_key: SecretKey) -> Result<Self> {
+        signers::secp256r1::public_key(&secret_key)?;
+        Ok(Self(secret_key))
+    }
+}
+
+impl From<Secp256r1SecretKey> for SecretKey {
+    fn from(value: Secp256r1SecretKey) -> Self {
+        value.0
+    }
+}
+
+impl Secp256r1SecretKey {
+    /// Generate a random validated secp256r1 signing secret key from an explicit cryptographic RNG.
+    pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self> {
+        for _ in 0..16 {
+            let candidate = SecretKey::random_with_rng(rng);
+            if let Ok(key) = Self::try_from(candidate) {
+                return Ok(key);
+            }
+        }
+        Err(CryptoError::PrivateKeyBadFormat.into())
+    }
+
+    /// Generate a random validated secp256r1 signing secret key.
+    pub fn random() -> Result<Self> {
+        Self::random_with_rng(&mut SystemEntropy)
+    }
+
+    /// Derive the compressed 33-byte secp256r1 public verification key.
+    pub fn public_key(&self) -> Result<PublicKey<33>> {
+        Ok(signers::secp256r1::public_key(&self.0)?)
+    }
+
+    /// Sign raw message bytes with this secp256r1 secret key.
+    pub fn sign_raw(&self, msg: &[u8]) -> Result<[u8; 64]> {
+        Ok(signers::secp256r1::sign(
+            &self.0,
+            &signers::secp256r1::hash(msg),
+        )?)
+    }
+}
+
+impl std::fmt::Debug for Bls12381SecretKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Bls12381SecretKey")
+            .field(&"<redacted>")
+            .finish()
+    }
+}
+
+impl TryFrom<SecretKey> for Bls12381SecretKey {
+    type Error = Error;
+
+    fn try_from(secret_key: SecretKey) -> Result<Self> {
+        signers::bls::public_key(&secret_key)?;
+        Ok(Self(secret_key))
+    }
+}
+
+impl From<Bls12381SecretKey> for SecretKey {
+    fn from(value: Bls12381SecretKey) -> Self {
+        value.0
+    }
+}
+
+impl Bls12381SecretKey {
+    /// Generate a random validated BLS12-381 signing secret key from an explicit cryptographic RNG.
+    pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self> {
+        Self::try_from(signers::bls::random_sk_with_rng(rng)?)
+    }
+
+    /// Generate a random validated BLS12-381 signing secret key.
+    pub fn random() -> Result<Self> {
+        Self::random_with_rng(&mut SystemEntropy)
+    }
+
+    /// Derive the 48-byte BLS12-381 G1 public verification key.
+    pub fn public_key(&self) -> Result<PublicKey<48>> {
+        Ok(signers::bls::public_key(&self.0)?)
+    }
+
+    /// Sign raw message bytes with this BLS12-381 secret key.
+    pub fn sign_raw(&self, msg: &[u8]) -> Result<[u8; 96]> {
+        Ok(signers::bls::sign(&self.0, msg)?.0)
+    }
 }
 
 impl std::fmt::Debug for Ed25519SecretKey {
@@ -172,9 +264,9 @@ impl SignatureAlgorithm {
 
     /// The length of this algorithm's signatures, in bytes: 65 for every recoverable one.
     ///
-    /// Law: an [`AccountVerifier`] accepts a signature of exactly this length and no other, so
-    /// every delegation that verified (built or admitted) carries a signature of its
-    /// algorithm's length, at most `7,856` bytes (`SLH-DSA-SHA2-128s`), the bound the chunk
+    /// Law: an [`Account`](crate::delegation::Account) accepts a signature of exactly this length
+    /// and no other, so every delegation that verified (built or admitted) carries a signature of
+    /// its algorithm's length, at most `7,856` bytes (`SLH-DSA-SHA2-128s`), the bound the chunk
     /// envelope reserve assumes.
     pub const fn signature_len(self) -> usize {
         match self {
@@ -189,7 +281,7 @@ impl SignatureAlgorithm {
     /// `Ok` when `sig` has this algorithm's signature length: the length gate of an explicit
     /// public key, which no signer reads when only the key is returned. A verification refuses
     /// any other length by its signer's own gate (see [`VerificationPublicKey::verify`]).
-    fn check_signature_len(self, sig: &[u8]) -> Result<()> {
+    pub(crate) fn check_signature_len(self, sig: &[u8]) -> Result<()> {
         if sig.len() == self.signature_len() {
             return Ok(());
         }
@@ -293,135 +385,6 @@ impl VerificationPublicKey {
     }
 }
 
-impl AccountVerifier {
-    /// Parse a legacy session account pair into an account verifier.
-    pub fn from_account_parts(account_entity: &str, account_type: &str) -> Result<Self> {
-        match account_type {
-            "secp256k1" => Ok(Self::Recoverable {
-                algorithm: SignatureAlgorithm::Secp256k1,
-                did: account_entity.parse()?,
-            }),
-            "eip191" => Ok(Self::Recoverable {
-                algorithm: SignatureAlgorithm::Eip191,
-                did: account_entity.parse()?,
-            }),
-            "bip137" => Ok(Self::Recoverable {
-                algorithm: SignatureAlgorithm::Bip137,
-                did: account_entity.parse()?,
-            }),
-            "secp256r1" => {
-                let public_key = PublicKey::from_hex_string(account_entity)?;
-                let verifying_key = public_key.ct_try_into_secp256r1_pubkey();
-                if !bool::from(verifying_key.is_some()) || verifying_key.unwrap().is_err() {
-                    return Err(CryptoError::InvalidPublicKey.into());
-                }
-                Ok(Self::PublicKey(VerificationPublicKey::Secp256r1(
-                    public_key,
-                )))
-            }
-            "ed25519" => {
-                let public_key = PublicKey::try_from_b58t(account_entity)?;
-                signers::ed25519::validate_public_key(public_key)?;
-                Ok(Self::PublicKey(VerificationPublicKey::Ed25519(public_key)))
-            }
-            "bls12-381" | "bls12381" => {
-                let public_key = public_key_from_b58m_exact(account_entity)?;
-                signers::bls::validate_public_key(public_key)?;
-                Ok(Self::PublicKey(VerificationPublicKey::Bls12381(public_key)))
-            }
-            "ml-dsa-44" | "mldsa44" => {
-                let bytes = crate::base58_check::decode(account_entity)
-                    .map_err(|_| CryptoError::PublicKeyBadFormat)?;
-                let public_key = BoxedPublicKey::from_exact_u8(&bytes)?;
-                Ok(Self::PublicKey(VerificationPublicKey::MlDsa44(public_key)))
-            }
-            "slh-dsa-sha2-128s" | "slhdsa128s" => {
-                let public_key = public_key_from_b58m_exact(account_entity)?;
-                Ok(Self::PublicKey(VerificationPublicKey::SlhDsaSha2_128s(
-                    public_key,
-                )))
-            }
-            _ => Err(Error::UnknownAccount),
-        }
-    }
-
-    /// Signature algorithm for this account verifier.
-    pub fn algorithm(&self) -> SignatureAlgorithm {
-        match self {
-            Self::Recoverable { algorithm, .. } => *algorithm,
-            Self::PublicKey(public_key) => public_key.algorithm(),
-        }
-    }
-
-    /// Verify an account signature.
-    ///
-    /// Post: `false` for a signature that is not its algorithm's length
-    /// ([`SignatureAlgorithm::signature_len`]), by the one length gate of its signer (see
-    /// [`VerificationPublicKey::verify`]).
-    pub fn verify(&self, msg: &[u8], sig: impl AsRef<[u8]>) -> bool {
-        let sig = sig.as_ref();
-        let (algorithm, did) = match self {
-            Self::PublicKey(public_key) => return public_key.verify(msg, sig),
-            Self::Recoverable { algorithm, did } => (*algorithm, (*did).into()),
-        };
-        match algorithm {
-            SignatureAlgorithm::Secp256k1 => signers::secp256k1::verify(msg, &did, sig),
-            SignatureAlgorithm::Eip191 => signers::eip191::verify(msg, &did, sig),
-            SignatureAlgorithm::Bip137 => signers::bip137::verify(msg, &did, sig),
-            SignatureAlgorithm::Secp256r1
-            | SignatureAlgorithm::Ed25519
-            | SignatureAlgorithm::Bls12381
-            | SignatureAlgorithm::MlDsa44
-            | SignatureAlgorithm::SlhDsaSha2_128s => false,
-        }
-    }
-
-    /// Recover or return the explicit public verification key for this verifier.
-    pub fn verification_key_from_signature(
-        &self,
-        msg: &[u8],
-        sig: impl AsRef<[u8]>,
-    ) -> Result<VerificationPublicKey> {
-        match self {
-            Self::Recoverable {
-                algorithm: SignatureAlgorithm::Secp256k1,
-                ..
-            } => Ok(VerificationPublicKey::Secp256k1(
-                signers::secp256k1::recover(msg, sig.as_ref())?,
-            )),
-            Self::Recoverable {
-                algorithm: SignatureAlgorithm::Eip191,
-                ..
-            } => Ok(VerificationPublicKey::Eip191(signers::eip191::recover(
-                msg,
-                sig.as_ref(),
-            )?)),
-            Self::Recoverable {
-                algorithm: SignatureAlgorithm::Bip137,
-                ..
-            } => Ok(VerificationPublicKey::Bip137(signers::bip137::recover(
-                msg,
-                sig.as_ref(),
-            )?)),
-            Self::Recoverable { .. } => Err(Error::UnknownAccount),
-            Self::PublicKey(public_key) => {
-                public_key.algorithm().check_signature_len(sig.as_ref())?;
-                Ok(public_key.clone())
-            }
-        }
-    }
-}
-
-impl AccountVerifier {
-    /// DID represented by this verifier.
-    pub fn did(&self) -> Did {
-        match self {
-            Self::Recoverable { did, .. } => *did,
-            Self::PublicKey(public_key) => public_key.did(),
-        }
-    }
-}
-
 impl Ed25519SecretKey {
     /// Generate a random Ed25519 signing seed from an explicit cryptographic RNG.
     pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Self {
@@ -474,11 +437,9 @@ impl SigningSecretKey {
                 out.extend_from_slice(&signature[..64]);
                 out
             }
-            Self::Secp256r1(sk) => {
-                signers::secp256r1::sign(sk, &signers::secp256r1::hash(msg))?.to_vec()
-            }
+            Self::Secp256r1(sk) => sk.sign_raw(msg)?.to_vec(),
             Self::Ed25519(sk) => sk.sign_raw(msg)?.to_vec(),
-            Self::Bls12381(sk) => signers::bls::sign(sk, msg)?.0.to_vec(),
+            Self::Bls12381(sk) => sk.sign_raw(msg)?.to_vec(),
             Self::MlDsa44(sk) => sk.sign(msg)?.to_vec(),
             Self::SlhDsaSha2_128s(sk) => sk.sign(msg)?.to_vec(),
         })
@@ -516,9 +477,24 @@ impl SigningSecretKey {
         Self::Ed25519(Ed25519SecretKey::random())
     }
 
+    /// Generate a secp256r1 signing secret key from an explicit cryptographic RNG.
+    pub fn random_secp256r1_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self> {
+        Secp256r1SecretKey::random_with_rng(rng).map(Self::Secp256r1)
+    }
+
+    /// Generate a secp256r1 signing secret key.
+    pub fn random_secp256r1() -> Result<Self> {
+        Secp256r1SecretKey::random().map(Self::Secp256r1)
+    }
+
+    /// Build a secp256r1 signing key after validating that the scalar is within the P-256 order.
+    pub fn try_secp256r1(secret_key: SecretKey) -> Result<Self> {
+        Secp256r1SecretKey::try_from(secret_key).map(Self::Secp256r1)
+    }
+
     /// Generate a BLS12-381 signing secret key from an explicit cryptographic RNG.
     pub fn random_bls12381_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self> {
-        Ok(signers::bls::random_sk_with_rng(rng).map(Self::Bls12381)?)
+        Bls12381SecretKey::random_with_rng(rng).map(Self::Bls12381)
     }
 
     /// Generate a BLS12-381 signing secret key.
@@ -528,8 +504,7 @@ impl SigningSecretKey {
 
     /// Build a BLS12-381 signing key after validating that the scalar is usable.
     pub fn try_bls12381(secret_key: SecretKey) -> Result<Self> {
-        signers::bls::public_key(&secret_key)?;
-        Ok(Self::Bls12381(secret_key))
+        Bls12381SecretKey::try_from(secret_key).map(Self::Bls12381)
     }
 }
 
@@ -554,21 +529,13 @@ impl SigningSecretKey {
             Self::Secp256k1(sk) => VerificationPublicKey::Secp256k1(sk.pubkey()),
             Self::Eip191(sk) => VerificationPublicKey::Eip191(sk.pubkey()),
             Self::Bip137(sk) => VerificationPublicKey::Bip137(sk.pubkey()),
-            Self::Secp256r1(sk) => {
-                VerificationPublicKey::Secp256r1(signers::secp256r1::public_key(sk)?)
-            }
+            Self::Secp256r1(sk) => VerificationPublicKey::Secp256r1(sk.public_key()?),
             Self::Ed25519(sk) => VerificationPublicKey::Ed25519(sk.public_key()?),
-            Self::Bls12381(sk) => VerificationPublicKey::Bls12381(signers::bls::public_key(sk)?),
+            Self::Bls12381(sk) => VerificationPublicKey::Bls12381(sk.public_key()?),
             Self::MlDsa44(sk) => VerificationPublicKey::MlDsa44(sk.public_key()?),
             Self::SlhDsaSha2_128s(sk) => VerificationPublicKey::SlhDsaSha2_128s(sk.public_key()),
         })
     }
-}
-
-/// Decode a Base58Check-encoded public key requiring an exact `SIZE`-byte payload.
-fn public_key_from_b58m_exact<const SIZE: usize>(value: &str) -> Result<PublicKey<SIZE>> {
-    let bytes = crate::base58_check::decode(value).map_err(|_| CryptoError::PublicKeyBadFormat)?;
-    Ok(PublicKey::from_exact_u8(&bytes)?)
 }
 
 #[cfg(test)]
@@ -577,17 +544,15 @@ mod tests {
     use rand_hc::Hc128Rng;
 
     use super::*;
+    use crate::delegation::Account;
 
     #[test]
-    fn test_recoverable_account_verifier_verifies_and_recovers_key() {
+    fn test_recoverable_account_verifies_and_recovers_key() {
         let secret =
             SecretKey::try_from("65860affb4b570dba06db294aa7c676f68e04a5bf2721243ad3cbc05a79c68c0")
                 .unwrap();
         let did: Did = secret.address().into();
-        let reference = AccountVerifier::Recoverable {
-            algorithm: SignatureAlgorithm::Secp256k1,
-            did,
-        };
+        let reference = Account::Secp256k1(did);
         let msg = b"delegation proof";
         let sig = secret.sign_raw(msg).unwrap();
 
@@ -599,16 +564,9 @@ mod tests {
         );
     }
 
-    /// The verifier of `secret`: by DID for a recoverable algorithm, by public key otherwise.
-    fn verifier_of(secret: &SigningSecretKey) -> AccountVerifier {
-        let public_key = secret.public_key().unwrap();
-        match public_key.algorithm().is_recoverable() {
-            true => AccountVerifier::Recoverable {
-                algorithm: public_key.algorithm(),
-                did: public_key.did(),
-            },
-            false => AccountVerifier::PublicKey(public_key),
-        }
+    /// The canonical account verifier of `secret`.
+    fn account_of(secret: &SigningSecretKey) -> Account {
+        Account::from(secret.public_key().unwrap())
     }
 
     /// The signature length law (#933): every signer produces its algorithm's length, and every
@@ -620,8 +578,8 @@ mod tests {
         let secrets = [
             SigningSecretKey::Secp256k1(secret.clone()),
             SigningSecretKey::Eip191(secret.clone()),
-            SigningSecretKey::Bip137(secret.clone()),
-            SigningSecretKey::Secp256r1(secret),
+            SigningSecretKey::Bip137(secret),
+            SigningSecretKey::random_secp256r1().unwrap(),
             SigningSecretKey::random_ed25519(),
             SigningSecretKey::random_bls12381().unwrap(),
             SigningSecretKey::random_ml_dsa_44(),
@@ -629,7 +587,8 @@ mod tests {
         ];
         let msg = b"signature length law";
         for secret in secrets {
-            let verifier = verifier_of(&secret);
+            let verifier = account_of(&secret);
+            let public_key = secret.public_key().unwrap();
             let expected = verifier.algorithm().signature_len();
             let sig = secret.sign_raw(msg).unwrap();
             assert_eq!(sig.len(), expected, "{}", secret.algorithm());
@@ -641,8 +600,8 @@ mod tests {
             ];
             for bad in malformed {
                 assert!(!verifier.verify(msg, &bad));
-                if let AccountVerifier::PublicKey(key) = &verifier {
-                    assert!(!key.verify(msg, &bad));
+                if !verifier.algorithm().is_recoverable() {
+                    assert!(!public_key.verify(msg, &bad));
                 }
                 assert!(matches!(
                     verifier.verification_key_from_signature(msg, &bad),
@@ -663,10 +622,7 @@ mod tests {
                 .unwrap(),
         );
         let did = secret.public_key().unwrap().did();
-        let reference = AccountVerifier::Recoverable {
-            algorithm: SignatureAlgorithm::Bip137,
-            did,
-        };
+        let reference = Account::BIP137(did);
         let msg = b"bitcoin delegation proof";
         let sig = secret.sign_raw(msg).unwrap();
 
@@ -685,7 +641,7 @@ mod tests {
         let secret = SigningSecretKey::random_bls12381().unwrap();
         let public_key = secret.public_key().unwrap();
         let did = public_key.did();
-        let reference = AccountVerifier::PublicKey(public_key.clone());
+        let reference = Account::from(public_key.clone());
         let msg = b"bls delegation proof";
         let sig = secret.sign_raw(msg).unwrap();
 
@@ -704,8 +660,8 @@ mod tests {
         };
         let encoded = base58_monero::encode_check(&pk.0).unwrap();
         assert_eq!(
-            AccountVerifier::from_account_parts(&encoded, "bls12-381").unwrap(),
-            AccountVerifier::PublicKey(VerificationPublicKey::Bls12381(pk))
+            Account::from_account_parts(&encoded, "bls12-381").unwrap(),
+            Account::Bls12381(pk)
         );
     }
 
@@ -714,7 +670,7 @@ mod tests {
         let secret = SigningSecretKey::random_ed25519();
         let public_key = secret.public_key().unwrap();
         let did = public_key.did();
-        let reference = AccountVerifier::PublicKey(public_key.clone());
+        let reference = Account::from(public_key.clone());
         let msg = b"ed25519 delegation proof";
         let sig = secret.sign_raw(msg).unwrap();
 
@@ -732,9 +688,8 @@ mod tests {
             unreachable!("random_ed25519 returns an Ed25519 verification key");
         };
         assert_eq!(
-            AccountVerifier::from_account_parts(&pk.to_base58_string().unwrap(), "ed25519")
-                .unwrap(),
-            AccountVerifier::PublicKey(VerificationPublicKey::Ed25519(pk))
+            Account::from_account_parts(&pk.to_base58_string().unwrap(), "ed25519").unwrap(),
+            Account::Ed25519(pk)
         );
     }
 
@@ -774,15 +729,16 @@ mod tests {
 
         assert_eq!(ed.transcript_bytes(), expected_transcript);
         assert_ne!(secp.did(), ed.did());
-        assert_eq!(ed.did(), AccountVerifier::PublicKey(ed.clone()).did());
+        assert_eq!(ed.did(), Account::from(ed.clone()).did());
     }
 
     #[test]
     fn test_secp256r1_secret_derives_p256_public_key() {
-        let secret = SigningSecretKey::Secp256r1(
+        let secret = SigningSecretKey::try_secp256r1(
             SecretKey::try_from("2544acda37415a476d42312969926dc48e529867036cec71922d4177ea9c1038")
                 .unwrap(),
-        );
+        )
+        .unwrap();
         let expected = PublicKey::<33>::from_hex_string(
             "17a6afd392fcbe4ac9270a599a9c5732c4f838ce35ea2234d389d8f0c367f3f5dcab906352e27289002c7f2c96039ddce7c1b5aad8b87ba94984d4c8b4f95702",
         )

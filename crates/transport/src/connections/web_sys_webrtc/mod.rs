@@ -1104,13 +1104,6 @@ impl TransportInterface for WebSysWebrtcTransport {
         self.pool.safely_remove_if_current(connection).await
     }
 
-    async fn close_dyn_connection_if_current(
-        &self,
-        connection: &ConnectionRef<crate::core::transport::DynConnection>,
-    ) -> Result<bool> {
-        self.pool.safely_remove_if_current(connection).await
-    }
-
     fn connection(&self, cid: &str) -> Result<ConnectionRef<Self::Connection>> {
         self.pool.connection(cid)
     }
@@ -1121,6 +1114,22 @@ impl TransportInterface for WebSysWebrtcTransport {
 
     fn validate_inbound_handshake(&self, step_index: u8, payload: &[u8]) -> Result<()> {
         validate_inbound_sdp_step(step_index, payload)
+    }
+
+    fn ice_credential_rotation(
+        &self,
+    ) -> Option<&dyn crate::core::transport::IceCredentialRotation> {
+        Some(self)
+    }
+}
+
+impl crate::core::transport::IceCredentialRotation for WebSysWebrtcTransport {
+    fn session_credentials(&self) -> String {
+        WebSysWebrtcTransport::session_credentials(self)
+    }
+
+    fn commit_prepared_ice_servers(&self, raw: String, parsed: Vec<IceServer>) {
+        WebSysWebrtcTransport::commit_prepared_ice_servers(self, raw, parsed);
     }
 }
 

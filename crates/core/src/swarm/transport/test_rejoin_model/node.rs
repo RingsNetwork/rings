@@ -298,8 +298,7 @@ impl NodeState {
                 TopologyAction::Notify(successor) => {
                     effects.extend(self.message_to(successor, ProtocolMessage::NotifyPredecessor));
                 }
-                TopologyAction::FindSuccessorForConnect { .. }
-                | TopologyAction::FindSuccessorForFix { .. }
+                TopologyAction::FindSuccessor { .. }
                 | TopologyAction::QuerySuccessorList(_)
                 | TopologyAction::SuccessorHeadChanged(_) => {}
             }
@@ -559,7 +558,7 @@ impl NodeState {
                     let report = ProtocolMessage::TopologyReport {
                         request_id,
                         successors: self.topology.successors.clone(),
-                        predecessor: self.topology.predecessor,
+                        predecessor: self.topology.predecessor(),
                     };
                     effects.extend(self.message_to(via.peer(), report));
                 }
@@ -731,7 +730,7 @@ fn replacement_evidence(
 fn slots(topology: &TopologyState) -> (&[Did], Option<Did>, &[Option<Did>]) {
     (
         topology.successors.as_slice(),
-        topology.predecessor,
+        topology.predecessor(),
         topology.fingers.as_slice(),
     )
 }

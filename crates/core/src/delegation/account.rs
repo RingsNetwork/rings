@@ -1,17 +1,19 @@
+use rings_crypto::error::CryptoError;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::crypto::lattice::ml_dsa::MlDsa44PublicKey;
 use crate::crypto::slh_dsa::SlhDsa128sPublicKey;
 use crate::dht::Did;
-use crate::ecc::keys::AccountVerifier;
 use crate::ecc::keys::SignatureAlgorithm;
 use crate::ecc::keys::VerificationPublicKey;
+use crate::ecc::signers;
+use crate::ecc::BoxedPublicKey;
 use crate::ecc::PublicKey;
 use crate::error::Error;
 use crate::error::Result;
 
-/// An external account identity that can act as a delegator.
+/// An external account identity that can act as a delegator and verify account signatures.
 ///
 /// Rings supports recoverable signatures identified by DID and non-recoverable signatures
 /// identified by their verification public key, including both classical Web3/WebAuthn wallet
@@ -40,73 +42,134 @@ impl TryFrom<(String, String)> for Account {
     type Error = Error;
 
     fn try_from((account_entity, account_type): (String, String)) -> Result<Self> {
-        match AccountVerifier::from_account_parts(&account_entity, &account_type)? {
-            AccountVerifier::Recoverable {
-                algorithm: SignatureAlgorithm::Secp256k1,
-                did,
-            } => Ok(Account::Secp256k1(did)),
-            AccountVerifier::Recoverable {
-                algorithm: SignatureAlgorithm::Eip191,
-                did,
-            } => Ok(Account::EIP191(did)),
-            AccountVerifier::Recoverable {
-                algorithm: SignatureAlgorithm::Bip137,
-                did,
-            } => Ok(Account::BIP137(did)),
-            AccountVerifier::PublicKey(VerificationPublicKey::Secp256r1(pk)) => {
-                Ok(Account::Secp256r1(pk))
-            }
-            AccountVerifier::PublicKey(VerificationPublicKey::Ed25519(pk)) => {
-                Ok(Account::Ed25519(pk))
-            }
-            AccountVerifier::PublicKey(VerificationPublicKey::Bls12381(pk)) => {
-                Ok(Account::Bls12381(pk))
-            }
-            AccountVerifier::PublicKey(VerificationPublicKey::MlDsa44(pk)) => {
-                Ok(Account::MlDsa44(pk))
-            }
-            AccountVerifier::PublicKey(VerificationPublicKey::SlhDsaSha2_128s(pk)) => {
-                Ok(Account::SlhDsaSha2_128s(pk))
-            }
-            _ => Err(Error::UnknownAccount),
-        }
+        Self::from_account_parts(&account_entity, &account_type)
     }
 }
 
 impl Account {
-    /// Return the [`Did`] represented by this account.
-    pub fn did(&self) -> Did {
-        self.account_verifier().did()
+    /// Parse an `(account_entity, account_type)` pair into a validated [`Account`].
+    pub fn from_account_parts(account_entity: &str, account_type: &str) -> Result<Self> {
+        match account_type {
+            "secp256k1" => Ok(Self::Secp256k1(account_entity.parse()?)),
+            "eip191" => Ok(Self::EIP191(account_entity.parse()?)),
+            "bip137" => Ok(Self::BIP137(account_entity.parse()?)),
+            "secp256r1" => {
+                let public_key = PublicKey::from_hex_string(account_entity)?;
+                let verifying_key = public_key.ct_try_into_secp256r1_pubkey();
+                match Option::from(verifying_key) {
+                    Some(Ok(_)) => Ok(Self::Secp256r1(public_key)),
+                    _ => Err(CryptoError::InvalidPublicKey.into()),
+                }
+            }
+            "ed25519" => {
+                let public_key = PublicKey::try_from_b58t(account_entity)?;
+                signers::ed25519::validate_public_key(public_key)?;
+                Ok(Self::Ed25519(public_key))
+            }
+            "bls12-381" | "bls12381" => {
+                let public_key = public_key_from_b58m_exact(account_entity)?;
+                signers::bls::validate_public_key(public_key)?;
+                Ok(Self::Bls12381(public_key))
+            }
+            "ml-dsa-44" | "mldsa44" => {
+                let bytes = crate::base58_check::decode(account_entity)
+                    .map_err(|_| CryptoError::PublicKeyBadFormat)?;
+                let public_key = BoxedPublicKey::from_exact_u8(&bytes)?;
+                Ok(Self::MlDsa44(public_key))
+            }
+            "slh-dsa-sha2-128s" | "slhdsa128s" => {
+                let public_key = public_key_from_b58m_exact(account_entity)?;
+                Ok(Self::SlhDsaSha2_128s(public_key))
+            }
+            _ => Err(Error::UnknownAccount),
+        }
     }
 
-    /// Return the typed [`AccountVerifier`] for this account.
-    pub fn account_verifier(&self) -> AccountVerifier {
+    /// Signature algorithm for this account.
+    pub const fn algorithm(&self) -> SignatureAlgorithm {
         match self {
-            Self::Secp256k1(did) => AccountVerifier::Recoverable {
-                algorithm: SignatureAlgorithm::Secp256k1,
-                did: *did,
-            },
-            Self::EIP191(did) => AccountVerifier::Recoverable {
-                algorithm: SignatureAlgorithm::Eip191,
-                did: *did,
-            },
-            Self::BIP137(did) => AccountVerifier::Recoverable {
-                algorithm: SignatureAlgorithm::Bip137,
-                did: *did,
-            },
-            Self::Secp256r1(pk) => {
-                AccountVerifier::PublicKey(VerificationPublicKey::Secp256r1(*pk))
-            }
-            Self::Ed25519(pk) => AccountVerifier::PublicKey(VerificationPublicKey::Ed25519(*pk)),
-            Self::Bls12381(pk) => AccountVerifier::PublicKey(VerificationPublicKey::Bls12381(*pk)),
-            Self::MlDsa44(pk) => {
-                AccountVerifier::PublicKey(VerificationPublicKey::MlDsa44(pk.clone()))
-            }
-            Self::SlhDsaSha2_128s(pk) => {
-                AccountVerifier::PublicKey(VerificationPublicKey::SlhDsaSha2_128s(*pk))
+            Self::Secp256k1(_) => SignatureAlgorithm::Secp256k1,
+            Self::Secp256r1(_) => SignatureAlgorithm::Secp256r1,
+            Self::EIP191(_) => SignatureAlgorithm::Eip191,
+            Self::BIP137(_) => SignatureAlgorithm::Bip137,
+            Self::Ed25519(_) => SignatureAlgorithm::Ed25519,
+            Self::Bls12381(_) => SignatureAlgorithm::Bls12381,
+            Self::MlDsa44(_) => SignatureAlgorithm::MlDsa44,
+            Self::SlhDsaSha2_128s(_) => SignatureAlgorithm::SlhDsaSha2_128s,
+        }
+    }
+
+    /// Return the explicit [`VerificationPublicKey`] for non-recoverable accounts.
+    fn explicit_verification_key(&self) -> Option<VerificationPublicKey> {
+        match self {
+            Self::Secp256k1(_) | Self::EIP191(_) | Self::BIP137(_) => None,
+            Self::Secp256r1(pk) => Some(VerificationPublicKey::Secp256r1(*pk)),
+            Self::Ed25519(pk) => Some(VerificationPublicKey::Ed25519(*pk)),
+            Self::Bls12381(pk) => Some(VerificationPublicKey::Bls12381(*pk)),
+            Self::MlDsa44(pk) => Some(VerificationPublicKey::MlDsa44(pk.clone())),
+            Self::SlhDsaSha2_128s(pk) => Some(VerificationPublicKey::SlhDsaSha2_128s(*pk)),
+        }
+    }
+
+    /// Return the [`Did`] represented by this account.
+    pub fn did(&self) -> Did {
+        match self {
+            Self::Secp256k1(did) | Self::EIP191(did) | Self::BIP137(did) => *did,
+            Self::Secp256r1(pk) => VerificationPublicKey::Secp256r1(*pk).did(),
+            Self::Ed25519(pk) => VerificationPublicKey::Ed25519(*pk).did(),
+            Self::Bls12381(pk) => VerificationPublicKey::Bls12381(*pk).did(),
+            Self::MlDsa44(pk) => VerificationPublicKey::MlDsa44(pk.clone()).did(),
+            Self::SlhDsaSha2_128s(pk) => VerificationPublicKey::SlhDsaSha2_128s(*pk).did(),
+        }
+    }
+
+    /// Verify an account signature.
+    ///
+    /// Post: `false` for a signature that is not its algorithm's length
+    /// ([`SignatureAlgorithm::signature_len`]).
+    pub fn verify(&self, msg: &[u8], sig: impl AsRef<[u8]>) -> bool {
+        let sig = sig.as_ref();
+        match self {
+            Self::Secp256k1(did) => signers::secp256k1::verify(msg, &(*did).into(), sig),
+            Self::EIP191(did) => signers::eip191::verify(msg, &(*did).into(), sig),
+            Self::BIP137(did) => signers::bip137::verify(msg, &(*did).into(), sig),
+            other => other
+                .explicit_verification_key()
+                .is_some_and(|key| key.verify(msg, sig)),
+        }
+    }
+
+    /// Recover or return the explicit [`VerificationPublicKey`] for this account.
+    pub fn verification_key_from_signature(
+        &self,
+        msg: &[u8],
+        sig: impl AsRef<[u8]>,
+    ) -> Result<VerificationPublicKey> {
+        let sig = sig.as_ref();
+        match self {
+            Self::Secp256k1(_) => Ok(VerificationPublicKey::Secp256k1(
+                signers::secp256k1::recover(msg, sig)?,
+            )),
+            Self::EIP191(_) => Ok(VerificationPublicKey::Eip191(signers::eip191::recover(
+                msg, sig,
+            )?)),
+            Self::BIP137(_) => Ok(VerificationPublicKey::Bip137(signers::bip137::recover(
+                msg, sig,
+            )?)),
+            other => {
+                other.algorithm().check_signature_len(sig)?;
+                other
+                    .explicit_verification_key()
+                    .ok_or(Error::UnknownAccount)
             }
         }
     }
+}
+
+/// Decode a Base58Check-encoded public key requiring an exact `SIZE`-byte payload.
+fn public_key_from_b58m_exact<const SIZE: usize>(value: &str) -> Result<PublicKey<SIZE>> {
+    let bytes = crate::base58_check::decode(value).map_err(|_| CryptoError::PublicKeyBadFormat)?;
+    Ok(PublicKey::from_exact_u8(&bytes)?)
 }
 
 impl From<Did> for Account {

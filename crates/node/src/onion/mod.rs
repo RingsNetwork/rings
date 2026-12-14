@@ -63,6 +63,7 @@ mod loop_shape;
 pub mod native;
 pub mod pipeline;
 pub mod proxy;
+pub(crate) mod quota_gate;
 mod role;
 pub mod route;
 pub(crate) mod runtime;

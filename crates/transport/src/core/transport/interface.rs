@@ -140,17 +140,6 @@ pub trait ConnectionInterface: 'static {
     /// polluting the core object-safe trait with backend-specific methods.
     fn as_any(&self) -> &dyn Any;
 
-    /// Send the custom `payload` to the remote peer on the default lane, for its
-    /// `on_admitted_message` callback.
-    ///
-    /// The returned `Result` reflects whether the bytes were accepted into the local send buffer.
-    /// The [`DeliveryFuture`] resolves later to `Ok(())` once flushed to the link or `Err(..)` if
-    /// the link closed while buffered.
-    async fn send_message(&self, payload: Bytes) -> Result<DeliveryFuture, Self::Error> {
-        self.send_message_with_permit(payload, ChannelLane::default(), SendPermit::always())
-            .await
-    }
-
     /// Send `payload` on `lane` only if `permit` holds at the final cancellable backend boundary.
     ///
     /// External backends should delegate directly to
@@ -190,16 +179,6 @@ pub trait ConnectionInterface: 'static {
     /// Return one coherent `(phase, channel_open)` product-state snapshot.
     fn connection_state_snapshot(&self) -> ConnectionStateSnapshot;
 
-    /// Return the current connection phase from [`Self::connection_state_snapshot`].
-    fn connection_state(&self) -> TransportConnectionState {
-        self.connection_state_snapshot().state()
-    }
-
-    /// Return whether every outbound payload lane on this connection is currently open.
-    fn channel_is_open(&self) -> bool {
-        self.connection_state_snapshot().channel_open()
-    }
-
     /// Return the maximum wire frame size in bytes this connection can transmit in a single frame
     /// (`MIN_MAX_MESSAGE_SIZE <= max_message_size <= MAX_CHANNEL_MESSAGE_SIZE`).
     fn max_message_size(&self) -> usize;
@@ -210,6 +189,35 @@ pub trait ConnectionInterface: 'static {
     /// - Pass `inbound = Some(bytes)` upon receiving a peer handshake payload to advance and
     ///   produce the next [`HandshakeStep`].
     async fn handshake_step(&self, inbound: Option<Bytes>) -> Result<HandshakeStep, Self::Error>;
+
+    /// Wait until all payload lanes become open after handshake completion.
+    async fn wait_for_channel_open(&self) -> Result<(), Self::Error>;
+
+    /// Close and permanently retire this connection generation.
+    async fn close(&self) -> Result<(), Self::Error>;
+}
+
+/// Derived convenience methods implemented purely in terms of the minimal [`ConnectionInterface`]
+/// basis.
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
+pub trait ConnectionInterfaceExt: ConnectionInterface {
+    /// Send the custom `payload` to the remote peer on the default lane, for its
+    /// `on_admitted_message` callback.
+    async fn send_message(&self, payload: Bytes) -> Result<DeliveryFuture, Self::Error> {
+        self.send_message_with_permit(payload, ChannelLane::default(), SendPermit::always())
+            .await
+    }
+
+    /// Return the current connection phase from [`ConnectionInterface::connection_state_snapshot`].
+    fn connection_state(&self) -> TransportConnectionState {
+        self.connection_state_snapshot().state()
+    }
+
+    /// Return whether every outbound payload lane on this connection is currently open.
+    fn channel_is_open(&self) -> bool {
+        self.connection_state_snapshot().channel_open()
+    }
 
     /// Convenience adapter for 2-step offer/answer callers: start initiator step `0` and return
     /// the non-final outbound offer bytes.
@@ -252,12 +260,17 @@ pub trait ConnectionInterface: 'static {
             }
         }
     }
+}
 
-    /// Wait until all payload lanes become open after handshake completion.
-    async fn wait_for_channel_open(&self) -> Result<(), Self::Error>;
+impl<T: ConnectionInterface + ?Sized> ConnectionInterfaceExt for T {}
 
-    /// Close and permanently retire this connection generation.
-    async fn close(&self) -> Result<(), Self::Error>;
+/// Optional capability for transports that maintain rotatable ICE server credentials.
+pub trait IceCredentialRotation: MaybeSendSync {
+    /// Return the currently committed raw session credential / ICE server string.
+    fn session_credentials(&self) -> String;
+
+    /// Atomically commit a pre-validated `(raw_credentials, parsed_ice_servers)` pair.
+    fn commit_prepared_ice_servers(&self, raw: String, parsed: Vec<crate::ice_server::IceServer>);
 }
 
 /// Type-erased [`ConnectionInterface`] trait object (`Send + Sync` on native, unconstrained in
@@ -290,21 +303,6 @@ pub trait TransportInterface: 'static {
         connection: &ConnectionRef<Self::Connection>,
     ) -> Result<bool, Self::Error>;
 
-    /// Close a type-erased `connection` reference only if its physical allocation still owns its
-    /// connection-id slot.
-    async fn close_dyn_connection_if_current(
-        &self,
-        connection: &ConnectionRef<DynConnection>,
-    ) -> Result<bool, Self::Error> {
-        let Ok(current) = self.connection(connection.cid()) else {
-            return Ok(false);
-        };
-        if !connection.same_allocation(&current) {
-            return Ok(false);
-        }
-        self.close_connection_if_current(&current).await
-    }
-
     /// Look up the active connection reference for `cid`.
     fn connection(&self, cid: &str) -> Result<ConnectionRef<Self::Connection>, Self::Error>;
 
@@ -332,6 +330,11 @@ pub trait TransportInterface: 'static {
         _payload: &[u8],
     ) -> Result<(), Self::Error> {
         Ok(())
+    }
+
+    /// Optional ICE credential rotation capability for transports that carry traversal servers.
+    fn ice_credential_rotation(&self) -> Option<&dyn IceCredentialRotation> {
+        None
     }
 }
 
@@ -380,6 +383,11 @@ pub trait DynTransportInterface: 'static {
     fn validate_inbound_handshake(&self, _step_index: u8, _payload: &[u8]) -> Result<(), Error> {
         Ok(())
     }
+
+    /// Optional ICE credential rotation capability for transports that carry traversal servers.
+    fn ice_credential_rotation(&self) -> Option<&dyn IceCredentialRotation> {
+        None
+    }
 }
 
 #[cfg_attr(target_family = "wasm", async_trait(?Send))]
@@ -406,7 +414,13 @@ where
         &self,
         connection: &ConnectionRef<DynConnection>,
     ) -> Result<bool, Error> {
-        TransportInterface::close_dyn_connection_if_current(self, connection).await
+        let Ok(current) = TransportInterface::connection(self, connection.cid()) else {
+            return Ok(false);
+        };
+        if !connection.same_allocation(&current) {
+            return Ok(false);
+        }
+        TransportInterface::close_connection_if_current(self, &current).await
     }
 
     fn dyn_connection(&self, cid: &str) -> Result<ConnectionRef<DynConnection>, Error> {
@@ -428,6 +442,10 @@ where
 
     fn validate_inbound_handshake(&self, step_index: u8, payload: &[u8]) -> Result<(), Error> {
         TransportInterface::validate_inbound_handshake(self, step_index, payload)
+    }
+
+    fn ice_credential_rotation(&self) -> Option<&dyn IceCredentialRotation> {
+        TransportInterface::ice_credential_rotation(self)
     }
 }
 

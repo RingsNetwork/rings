@@ -20,11 +20,11 @@ use std::sync::Mutex;
 use rings_core::dht::Did;
 
 use super::invoke_descriptor::OnionInvokePolicy;
+use super::quota_gate::WindowedQuotaGate;
+use super::quota_gate::WindowedQuotaLease;
 use super::signature::OnionBackendName;
 use super::signature::OnionInvokeShape;
-use crate::error::Error;
 use crate::error::Result;
-use crate::peer_quota::PeerQuota;
 use crate::sync_lock::lock;
 
 /// Per-minute rate window in milliseconds.
@@ -41,59 +41,12 @@ type SymbolKey = (OnionInvokeShape, OnionBackendName);
 #[derive(Clone, Default)]
 pub(crate) struct OnionInvokeAccounting {
     /// Per-`(shape, backend)` concurrency and rate-limit buckets.
-    buckets: Arc<Mutex<BTreeMap<SymbolKey, Arc<Mutex<InvokeBucket>>>>>,
-}
-
-/// Concurrency and sliding-minute rate-limit state for one `(shape, backend)` bucket.
-struct InvokeBucket {
-    /// Active concurrency slots tracked globally and per previous hop.
-    concurrency: PeerQuota,
-    /// Start timestamp in milliseconds of the current one-minute rate window.
-    window_start_ms: u128,
-    /// Number of invocations admitted during the current rate window.
-    invocations_this_window: u64,
-}
-
-impl Default for InvokeBucket {
-    fn default() -> Self {
-        Self {
-            concurrency: PeerQuota::new(
-                HARD_MAX_CONCURRENT_INVOCATIONS as usize,
-                HARD_MAX_INVOCATIONS_PER_PREVIOUS_HOP as usize,
-            ),
-            window_start_ms: 0,
-            invocations_this_window: 0,
-        }
-    }
-}
-
-impl InvokeBucket {
-    /// Reset the per-minute invocation counter when `now_ms` enters a new window.
-    fn refresh_window(&mut self, now_ms: u128) {
-        if now_ms.saturating_sub(self.window_start_ms) >= INVOKE_LIMIT_WINDOW_MS {
-            self.window_start_ms = now_ms;
-            self.invocations_this_window = 0;
-        }
-    }
+    buckets: Arc<Mutex<BTreeMap<SymbolKey, Arc<Mutex<WindowedQuotaGate>>>>>,
 }
 
 /// RAII lease held for the lifetime of one admitted `invoke` evaluation (including its `L(f)`
 /// release wait); dropping it frees its concurrency slot.
-pub(crate) struct OnionInvokeLease {
-    /// Quota bucket owning the reserved concurrency slot.
-    bucket: Arc<Mutex<InvokeBucket>>,
-    /// Previous-hop peer DID against which the slot was reserved.
-    previous_hop: Did,
-}
-
-impl Drop for OnionInvokeLease {
-    fn drop(&mut self) {
-        if let Ok(mut bucket) = self.bucket.lock() {
-            let released = bucket.concurrency.release(self.previous_hop);
-            debug_assert!(released);
-        }
-    }
-}
+pub(crate) type OnionInvokeLease = WindowedQuotaLease;
 
 impl OnionInvokeAccounting {
     /// Admit one invocation of `(shape, backend)` arriving from `previous_hop` at `now_ms` under
@@ -101,8 +54,8 @@ impl OnionInvokeAccounting {
     ///
     /// # Errors
     ///
-    /// [`Error::NoPermission`] when `(shape, backend)`'s concurrency bound, previous-hop share, or
-    /// per-minute rate limit is exhausted.
+    /// [`crate::error::Error::NoPermission`] when `(shape, backend)`'s concurrency bound,
+    /// previous-hop share, or per-minute rate limit is exhausted.
     pub(crate) fn admit(
         &self,
         shape: OnionInvokeShape,
@@ -113,47 +66,21 @@ impl OnionInvokeAccounting {
     ) -> Result<OnionInvokeLease> {
         let bucket = {
             let mut buckets = lock(&self.buckets)?;
-            Arc::clone(
-                buckets
-                    .entry((shape, backend.clone()))
-                    .or_insert_with(|| Arc::new(Mutex::new(InvokeBucket::default()))),
-            )
+            Arc::clone(buckets.entry((shape, backend.clone())).or_insert_with(|| {
+                Arc::new(Mutex::new(WindowedQuotaGate::new(
+                    HARD_MAX_CONCURRENT_INVOCATIONS,
+                    HARD_MAX_INVOCATIONS_PER_PREVIOUS_HOP,
+                    INVOKE_LIMIT_WINDOW_MS,
+                )))
+            }))
         };
-        let mut guard = lock(&bucket)?;
-        let max_concurrent =
-            effective_limit(policy.max_concurrent, HARD_MAX_CONCURRENT_INVOCATIONS);
-        if guard.concurrency.total() >= max_concurrent as usize {
-            return Err(Error::NoPermission);
-        }
-        guard.refresh_window(now_ms);
-        let next_count = if policy.max_invocations_per_minute == 0 {
-            guard.invocations_this_window.saturating_add(1)
-        } else {
-            guard
-                .invocations_this_window
-                .checked_add(1)
-                .filter(|next| *next <= policy.max_invocations_per_minute)
-                .ok_or(Error::NoPermission)?
-        };
-        guard
-            .concurrency
-            .reserve(previous_hop)
-            .map_err(|_| Error::NoPermission)?;
-        guard.invocations_this_window = next_count;
-        drop(guard);
-        Ok(OnionInvokeLease {
-            bucket,
+        WindowedQuotaGate::admit_slot_and_charge_one(
+            &bucket,
+            policy.max_concurrent,
+            policy.max_invocations_per_minute,
             previous_hop,
-        })
-    }
-}
-
-/// Clamp `requested` concurrency to `hard_limit`, treating `0` as the hard limit.
-const fn effective_limit(requested: u32, hard_limit: u32) -> u32 {
-    if requested == 0 || requested > hard_limit {
-        hard_limit
-    } else {
-        requested
+            now_ms,
+        )
     }
 }
 

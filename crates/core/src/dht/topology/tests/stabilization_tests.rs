@@ -60,31 +60,31 @@ fn test_multi_predecessor_rectification_retains_sub_ring_predecessors_and_supers
     let initial = state(c, vec![d, a], None, vec![None; 6], 0);
     let after_b = step(
         &initial,
-        TopologyEvent::NotifyWithinTopology { predecessor: b },
+        TopologyEvent::Notify { predecessor: b },
         DEFAULT_SUCCESSOR_CAPACITY,
     )
     .state;
-    assert_eq!(after_b.predecessor, Some(b));
+    assert_eq!(after_b.predecessor(), Some(b));
     assert_eq!(after_b.predecessors, vec![b]);
 
     // Closer joiner `E(40)` supersedes `B(30)`.
     let after_e = step(
         &after_b,
-        TopologyEvent::NotifyWithinTopology { predecessor: e },
+        TopologyEvent::Notify { predecessor: e },
         DEFAULT_SUCCESSOR_CAPACITY,
     )
     .state;
-    assert_eq!(after_e.predecessor, Some(e));
+    assert_eq!(after_e.predecessor(), Some(e));
     assert_eq!(after_e.predecessors, vec![e]);
 
     // Sub-ring predecessor `B(30)` re-notifies on its next tick and is retained behind `E(40)`.
     let converged = step(
         &after_e,
-        TopologyEvent::NotifyWithinTopology { predecessor: b },
+        TopologyEvent::Notify { predecessor: b },
         DEFAULT_SUCCESSOR_CAPACITY,
     )
     .state;
-    assert_eq!(converged.predecessor, Some(e));
+    assert_eq!(converged.predecessor(), Some(e));
     assert_eq!(converged.predecessors, vec![e, b]);
     assert!(converged.references(e));
     assert!(converged.references(b));
@@ -215,7 +215,7 @@ fn test_two_node_predecessor_is_pruned_when_ring_expands() {
     )
     .state;
     assert_eq!(expanded.successors, vec![head, third]);
-    assert_eq!(expanded.predecessor, None);
+    assert_eq!(expanded.predecessor(), None);
     assert!(expanded.predecessors.is_empty());
 }
 

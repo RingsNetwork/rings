@@ -378,19 +378,9 @@ impl Node {
         self.onion_entry_guards.as_ref()
     }
 
-    /// Borrows this node's shared [`OnionEntryGuards`] `Arc`.
-    pub(crate) const fn onion_entry_guards_ref(&self) -> &Arc<OnionEntryGuards> {
-        &self.onion_entry_guards
-    }
-
     /// Return the onion symbols this process registers (#834 D2).
     pub const fn onion_role(&self) -> &OnionRole<OnionExitOffer> {
         &self.onion_role
-    }
-
-    /// Return the cover floor of this node's idle onion links (#880).
-    pub(crate) const fn onion_idle_floor(&self) -> OnionIdleFloor {
-        self.onion_idle_floor
     }
 
     /// Return the socket binding and peer-IP admission settings for native `onion::udp` exits.
@@ -434,6 +424,18 @@ impl Node {
         self.core().send(to, namespace, payload).await
     }
 
+    /// Assemble the node-owned onion configuration passed to [`OnionRuntime::install`].
+    pub(crate) fn onion_runtime_config(&self) -> crate::onion::runtime::OnionRuntimeConfig {
+        crate::onion::runtime::OnionRuntimeConfig {
+            slot_roster: Arc::clone(self.swarm.dht().edges()),
+            entry_guards: Arc::clone(&self.onion_entry_guards),
+            role: self.onion_role.clone(),
+            idle_floor: self.onion_idle_floor,
+            udp_bind_config: self.onion_udp_bind_config,
+            process_epoch: self.onion_process_epoch.clone(),
+        }
+    }
+
     /// This node's onion runtime, installed in [`Self::extensions`] on first use and shared by
     /// all clones of this node.
     pub(crate) fn onion_runtime(&self) -> Result<OnionRuntime> {
@@ -441,7 +443,7 @@ impl Node {
         if let Some(runtime) = slot.as_ref() {
             return Ok(runtime.clone());
         }
-        let runtime = OnionRuntime::install(&self.extensions)?;
+        let runtime = OnionRuntime::install(&self.extensions, self.onion_runtime_config())?;
         *slot = Some(runtime.clone());
         Ok(runtime)
     }

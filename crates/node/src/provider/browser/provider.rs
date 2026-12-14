@@ -10,12 +10,12 @@ use std::sync::Arc;
 use js_sys;
 use js_sys::Uint8Array;
 use rings_core::consts::REMOVAL_STORE_MAX_REMOVES;
+use rings_core::delegation::Account;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::entry;
 use rings_core::dht::Did;
 use rings_core::dht::EntryStorage;
 use rings_core::dht::RemovalStorage;
-use rings_core::ecc::AccountVerifier;
 use rings_core::ecc::PublicKey;
 use rings_core::message::ReplayStorage;
 use rings_core::message::TRANSACTION_REPLAY_STORE_MAX_RECORDS;
@@ -731,7 +731,7 @@ fn get_did(address: &str, addr_type: AddressType) -> Result<Did, JsError> {
         AddressType::DEFAULT => {
             Did::from_str(address).map_err(|_| JsError::new("invalid address"))?
         }
-        AddressType::Ed25519 => AccountVerifier::from_account_parts(address, "ed25519")
+        AddressType::Ed25519 => Account::from_account_parts(address, "ed25519")
             .map_err(|_| JsError::new("invalid address"))?
             .did(),
     };

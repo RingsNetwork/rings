@@ -221,28 +221,29 @@ fn test_floor_bounds_proof_supremum_conflicting_retract_and_restart_floor() -> R
         actor: Did::from(u32::MAX),
         operation: Did::from(u32::MAX),
     };
-    let widest_mutation = SignedDataMutation {
-        key: DataProofKey::Remove(ElementDigest([0xff; 32]), Did::from(u32::MAX)),
-        claim: DataMutationClaim {
+    let widest_mutation = SignedDataMutation::try_from_parts(
+        DataProofKey::Remove(ElementDigest([0xff; 32]), Did::from(u32::MAX)),
+        DataMutationClaim {
             did: Did::from(u32::MAX),
             kind: DataMutationOpKind::Retract,
             version: widest_version,
             leaf_count: 1024,
             merkle_root: [0xff; 32],
         },
-        leaf_index: 1023,
-        witness_dot: Some(EntryDot {
+        1023,
+        Some(EntryDot {
             version: widest_version,
             index: u32::MAX,
         }),
-        merkle_siblings: vec![[0xff; 32]; MAX_MERKLE_PROOF_DEPTH],
-        proof: MessageVerification {
+        vec![[0xff; 32]; MAX_MERKLE_PROOF_DEPTH],
+        MessageVerification {
             delegation: Delegation::widest_for_test(),
             ttl_ms: u64::MAX,
             ts_ms: u64::MAX,
             sig: vec![0xff; crate::crypto::hybrid::sig::HYBRID_SIGNATURE_BYTES],
         },
-    };
+    )
+    .expect("valid widest remove mutation");
     let one_encoded = super::super::provenance::encode_proof_bundle_bounded(
         std::slice::from_ref(&widest_mutation),
         MAX_PROOF_BUNDLE_BYTES,

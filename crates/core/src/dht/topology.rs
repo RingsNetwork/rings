@@ -123,9 +123,8 @@ pub struct TopologyState {
     pub local: Did,
     /// Known successors, ordered by clockwise distance from `local`.
     pub successors: Vec<Did>,
-    /// Known primary predecessor.
-    pub predecessor: Option<Did>,
     /// Bounded multi-predecessor list ordered by descending clockwise distance from `local`.
+    /// The primary predecessor is canonically `predecessors.first().copied()`.
     pub predecessors: Vec<Did>,
     /// Sparse/no-wrap finger table.
     pub fingers: Vec<Option<Did>>,
@@ -188,13 +187,17 @@ impl TopologyState {
         Self {
             local,
             successors,
-            predecessor,
             predecessors,
             fingers,
             bridged: BTreeMap::new(),
             finger_convergence,
             pending_stabilization: None,
         }
+    }
+
+    /// Return the canonical primary predecessor (`self.predecessors.first().copied()`).
+    pub fn predecessor(&self) -> Option<Did> {
+        self.predecessors.first().copied()
     }
 
     /// Construct an empty initial topology state with `finger_table_size` clamped to
@@ -331,7 +334,6 @@ impl TopologyState {
         self.successors
             .iter()
             .copied()
-            .chain(self.predecessor)
             .chain(self.predecessors.iter().copied())
             .chain(self.fingers.iter().flatten().copied())
             .filter(move |peer| *peer != self.local)
@@ -345,7 +347,6 @@ impl TopologyState {
     /// nothing themselves.
     pub(crate) fn routes_equal(&self, other: &Self) -> bool {
         self.successors == other.successors
-            && self.predecessor == other.predecessor
             && self.predecessors == other.predecessors
             && self.fingers == other.fingers
             && self.bridged == other.bridged
@@ -438,15 +439,10 @@ pub enum TopologyEvent {
         /// Successor-list transition justified by the caller's evidence.
         successor: SuccessorRemoval,
     },
-    /// HMCC/Zave notify input: one candidate predecessor notified this node.
-    Notify {
-        /// Candidate predecessor.
-        predecessor: Did,
-    },
-    /// Topology-validated multi-predecessor notify input: retains up to `capacity`
+    /// Topology-validated predecessor notify input: retains up to `capacity`
     /// sub-ring predecessors behind the primary predecessor while superseding stale
     /// predecessors when a strictly closer predecessor joins.
-    NotifyWithinTopology {
+    Notify {
         /// Candidate predecessor.
         predecessor: Did,
     },
@@ -594,27 +590,26 @@ pub enum SuccessorRemoval {
     PromoteReplacements(Vec<Did>),
 }
 
+/// Post-lookup continuation policy for [`TopologyAction::FindSuccessor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindSuccessorPurpose {
+    /// Connect to the discovered successor.
+    Connect,
+    /// Refine a finger-table range bound to `request`.
+    Fix(FingerFixRequest),
+}
+
 /// Pure topology side effect emitted by a transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopologyAction {
-    /// Ask `next` to find `did` and report with the connect handler.
-    FindSuccessorForConnect {
+    /// Ask `next` to find `did` and apply `purpose` to the report.
+    FindSuccessor {
         /// Next hop.
         next: Did,
         /// DID being searched.
         did: Did,
-    },
-    /// Ask `next` to find `did` and report with the finger-fix handler.
-    FindSuccessorForFix {
-        /// Next hop.
-        next: Did,
-        /// DID being searched.
-        did: Did,
-        /// Token the report must echo before it may update the range.
-        ///
-        /// It binds the outbound routing action to the reserved slot and lookup
-        /// generation recorded in the next topology state.
-        request: FingerFixRequest,
+        /// Continuation policy for the report.
+        purpose: FindSuccessorPurpose,
     },
     /// Query this improved successor for its successor list.
     QuerySuccessorList(Did),
@@ -645,15 +640,19 @@ impl TopologyAction {
         use super::PeerRingRemoteAction as RemoteAction;
 
         match self {
-            Self::FindSuccessorForConnect { next, did } => {
-                PeerRingAction::RemoteAction(next, RemoteAction::FindSuccessorForConnect(did))
-            }
-            Self::FindSuccessorForFix { next, did, request } => {
-                PeerRingAction::RemoteAction(next, RemoteAction::FindSuccessorForFix {
-                    did,
-                    request,
-                })
-            }
+            Self::FindSuccessor {
+                next,
+                did,
+                purpose: FindSuccessorPurpose::Connect,
+            } => PeerRingAction::RemoteAction(next, RemoteAction::FindSuccessorForConnect(did)),
+            Self::FindSuccessor {
+                next,
+                did,
+                purpose: FindSuccessorPurpose::Fix(request),
+            } => PeerRingAction::RemoteAction(next, RemoteAction::FindSuccessorForFix {
+                did,
+                request,
+            }),
             Self::QuerySuccessorList(did) => {
                 PeerRingAction::RemoteAction(did, RemoteAction::QueryForSuccessorList)
             }
@@ -840,7 +839,7 @@ fn closest_preceding_finger(state: &TopologyState, target: &BigUint) -> Option<D
 /// has successors but has not yet learned its predecessor is uninformed, not responsible for
 /// the whole ring.
 pub fn is_responsible_for(state: &TopologyState, id: Did) -> bool {
-    match state.predecessor {
+    match state.predecessor() {
         Some(predecessor) => {
             id != predecessor && dist(predecessor, id) <= dist(predecessor, state.local)
         }
@@ -928,9 +927,10 @@ fn step_admit(
     if inserted || (!previously_referenced && next_state.references(peer)) {
         actions.push(TopologyAction::QuerySuccessorList(peer));
     }
-    actions.push(TopologyAction::FindSuccessorForConnect {
+    actions.push(TopologyAction::FindSuccessor {
         next: peer,
         did: state.local,
+        purpose: FindSuccessorPurpose::Connect,
     });
     TopologyStep {
         state: next_state,
@@ -996,24 +996,14 @@ fn step_remove(
         // the previous topology.
         finger_convergence.invalidate_all_evidence();
     }
-    let mut predecessors: Vec<Did> = state
+    let predecessors: Vec<Did> = state
         .predecessors
         .iter()
         .copied()
         .filter(|&did| did != peer)
         .collect();
-    let predecessor = state
-        .predecessor
-        .filter(|&did| did != peer)
-        .or_else(|| predecessors.first().copied());
-    if let Some(pred) = predecessor {
-        if !predecessors.contains(&pred) {
-            predecessors.insert(0, pred);
-        }
-    }
     let mut next_state = TopologyState {
         successors: next_successors,
-        predecessor,
         predecessors,
         fingers,
         finger_convergence,
@@ -1075,22 +1065,8 @@ fn step_event(state: &TopologyState, event: TopologyEvent, capacity: usize) -> T
         } => step_admit(state, peer, deferred_proof, now_ms, capacity),
         TopologyEvent::Remove { peer, successor } => step_remove(state, peer, successor, capacity),
         TopologyEvent::Notify { predecessor } => {
-            let next_predecessor = rectify_predecessor(state.local, state.predecessor, predecessor);
-            let predecessors = next_predecessor.into_iter().collect();
-            TopologyStep {
-                state: TopologyState {
-                    predecessor: next_predecessor,
-                    predecessors,
-                    ..state.clone()
-                },
-                actions: Vec::new(),
-            }
-        }
-        TopologyEvent::NotifyWithinTopology { predecessor } => {
             let predecessors = rectify_predecessors_in(state, predecessor, capacity);
-            let next_predecessor = predecessors.first().copied();
             let mut next_state = TopologyState {
-                predecessor: next_predecessor,
                 predecessors,
                 ..state.clone()
             };

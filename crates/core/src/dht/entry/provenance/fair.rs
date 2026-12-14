@@ -189,7 +189,7 @@ pub(in crate::dht::entry) fn matches_surviving_carrier_slot(
     surviving_registers: &BTreeMap<Did, EntryVersion>,
     surviving_removes: &BTreeMap<(ElementDigest, Did), EntryDot>,
 ) -> bool {
-    match proof.key {
+    match proof.key() {
         DataProofKey::Add(digest, actor) => surviving_adds
             .get(&(digest, actor))
             .is_some_and(|dot| proof.matches_add(digest, *dot)),
