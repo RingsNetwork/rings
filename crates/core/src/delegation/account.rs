@@ -53,14 +53,7 @@ impl Account {
             "secp256k1" => Ok(Self::Secp256k1(account_entity.parse()?)),
             "eip191" => Ok(Self::EIP191(account_entity.parse()?)),
             "bip137" => Ok(Self::BIP137(account_entity.parse()?)),
-            "secp256r1" => {
-                let public_key = PublicKey::from_hex_string(account_entity)?;
-                let verifying_key = public_key.ct_try_into_secp256r1_pubkey();
-                match Option::from(verifying_key) {
-                    Some(Ok(_)) => Ok(Self::Secp256r1(public_key)),
-                    _ => Err(CryptoError::InvalidPublicKey.into()),
-                }
-            }
+            "secp256r1" => parse_secp256r1_account(account_entity),
             "ed25519" => {
                 let public_key = PublicKey::try_from_b58t(account_entity)?;
                 signers::ed25519::validate_public_key(public_key)?;
@@ -71,12 +64,7 @@ impl Account {
                 signers::bls::validate_public_key(public_key)?;
                 Ok(Self::Bls12381(public_key))
             }
-            "ml-dsa-44" | "mldsa44" => {
-                let bytes = crate::base58_check::decode(account_entity)
-                    .map_err(|_| CryptoError::PublicKeyBadFormat)?;
-                let public_key = BoxedPublicKey::from_exact_u8(&bytes)?;
-                Ok(Self::MlDsa44(public_key))
-            }
+            "ml-dsa-44" | "mldsa44" => parse_ml_dsa_44_account(account_entity),
             "slh-dsa-sha2-128s" | "slhdsa128s" => {
                 let public_key = public_key_from_b58m_exact(account_entity)?;
                 Ok(Self::SlhDsaSha2_128s(public_key))
@@ -164,6 +152,24 @@ impl Account {
             }
         }
     }
+}
+
+/// Decode and curve-validate a hex-encoded compressed secp256r1 public key.
+fn parse_secp256r1_account(account_entity: &str) -> Result<Account> {
+    let public_key = PublicKey::from_hex_string(account_entity)?;
+    // Validate the SEC1 point lies on P-256 before admitting it into `Account::Secp256r1`.
+    match Option::from(public_key.ct_try_into_secp256r1_pubkey()) {
+        Some(Ok(_)) => Ok(Account::Secp256r1(public_key)),
+        _ => Err(CryptoError::InvalidPublicKey.into()),
+    }
+}
+
+/// Decode a Base58Check-encoded ML-DSA-44 public key into a heap-boxed carrier.
+fn parse_ml_dsa_44_account(account_entity: &str) -> Result<Account> {
+    let bytes =
+        crate::base58_check::decode(account_entity).map_err(|_| CryptoError::PublicKeyBadFormat)?;
+    let public_key = BoxedPublicKey::from_exact_u8(&bytes)?;
+    Ok(Account::MlDsa44(public_key))
 }
 
 /// Decode a Base58Check-encoded public key requiring an exact `SIZE`-byte payload.

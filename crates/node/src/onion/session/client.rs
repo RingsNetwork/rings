@@ -270,6 +270,8 @@ impl OnionClientSession {
         now_ms: u128,
         frame: OnionFrame,
     ) -> Result<Vec<OnionClientEvent>, OnionSequenceGap> {
+        // Any reply from `h` proves the exit already bound the target, so later forward frames
+        // stop carrying `T`.
         if self.phase == ClientReplyPhase::AwaitingReply {
             self.phase = ClientReplyPhase::AwaitingDecision;
         }
@@ -287,7 +289,8 @@ impl OnionClientSession {
             OnionFrame::Fin { sequence, .. } => (sequence, OnionStreamFrame::Fin { target: None }),
             // `h` never sends credit; one that does is ignored.
             OnionFrame::Credit { .. } => return Ok(Vec::new()),
-            // Applied on arrival: nothing before it that is still missing will count.
+            // Applied on arrival: nothing before it that is still missing will count. An abort
+            // before the open outcome is decided reports `Refused`; after that, `Aborted`.
             OnionFrame::Abort { .. } => {
                 let decided = self.phase.is_decided();
                 self.phase = ClientReplyPhase::Aborted;

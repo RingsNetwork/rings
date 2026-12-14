@@ -73,6 +73,27 @@ impl WindowedQuotaGate {
         }
     }
 
+    /// Reject when active global slots have reached `effective_limit(requested_max, hard_max)`.
+    fn check_global_capacity(&self, requested_max: u32) -> Result<()> {
+        let limit = effective_limit(requested_max, self.hard_max_concurrent);
+        if self.concurrency.total() >= limit as usize {
+            return Err(Error::NoPermission);
+        }
+        Ok(())
+    }
+
+    /// Compute the next window usage after charging `units`, enforcing `max_per_window` (`0` =
+    /// unlimited).
+    fn checked_next_window_used(&self, units: u64, max_per_window: u64) -> Result<u64> {
+        if max_per_window == 0 {
+            return Ok(self.window_used.saturating_add(units));
+        }
+        self.window_used
+            .checked_add(units)
+            .filter(|next| *next <= max_per_window)
+            .ok_or(Error::NoPermission)
+    }
+
     /// Reserve one concurrency slot for `previous_hop` under `requested_max` (clamped by
     /// `self.hard_max_concurrent`).
     ///
@@ -85,10 +106,7 @@ impl WindowedQuotaGate {
         previous_hop: Did,
     ) -> Result<WindowedQuotaLease> {
         let mut guard = lock(gate)?;
-        let limit = effective_limit(requested_max, guard.hard_max_concurrent);
-        if guard.concurrency.total() >= limit as usize {
-            return Err(Error::NoPermission);
-        }
+        guard.check_global_capacity(requested_max)?;
         guard
             .concurrency
             .reserve(previous_hop)
@@ -113,20 +131,11 @@ impl WindowedQuotaGate {
         now_ms: u128,
     ) -> Result<WindowedQuotaLease> {
         let mut guard = lock(gate)?;
-        let limit = effective_limit(requested_max, guard.hard_max_concurrent);
-        if guard.concurrency.total() >= limit as usize {
-            return Err(Error::NoPermission);
-        }
+        guard.check_global_capacity(requested_max)?;
         guard.refresh_window(now_ms);
-        let next_used = if max_per_window == 0 {
-            guard.window_used.saturating_add(1)
-        } else {
-            guard
-                .window_used
-                .checked_add(1)
-                .filter(|next| *next <= max_per_window)
-                .ok_or(Error::NoPermission)?
-        };
+        // Validate the window budget before reserving the slot, and commit `window_used` only
+        // after `reserve` succeeds so a rejected admission never leaks quota.
+        let next_used = guard.checked_next_window_used(1, max_per_window)?;
         guard
             .concurrency
             .reserve(previous_hop)
@@ -154,12 +163,7 @@ impl WindowedQuotaGate {
             return Ok(());
         }
         self.refresh_window(now_ms);
-        let next = self
-            .window_used
-            .checked_add(units)
-            .filter(|next| *next <= max_per_window)
-            .ok_or(Error::NoPermission)?;
-        self.window_used = next;
+        self.window_used = self.checked_next_window_used(units, max_per_window)?;
         Ok(())
     }
 

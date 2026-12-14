@@ -463,6 +463,8 @@ impl OnionExitSession {
     /// Reply the open ack `data(0, 0, ε)` if it is pending and a block is available.
     fn flush_ack(&mut self, now_ms: u128, effects: &mut Vec<OnionExitEffect>) {
         if self.phase == OnionExitPhase::PendingAck && !self.pool.is_empty(now_ms) {
+            // Transition to `Acked` before `reply_frame` so `last_reply_ms` is initialized and
+            // updated in lockstep with the outgoing ack frame.
             self.phase = OnionExitPhase::Acked {
                 last_reply_ms: now_ms,
             };
@@ -561,6 +563,7 @@ impl OnionExitSession {
             return;
         }
         self.held.clear();
+        // Clear any pending `EofHeld` so an aborted session never reports `completed_cleanly`.
         self.world_read = WorldReadState::Active;
         self.reply_frame(now_ms, |sequence| OnionFrame::Abort { sequence }, effects);
         self.close(effects);

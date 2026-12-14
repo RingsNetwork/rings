@@ -175,6 +175,9 @@ impl SignedMutationTarget {
         op_kind: DataMutationOpKind,
         witness_dot: Option<EntryDot>,
     ) -> Result<Self> {
+        // A `Reset` batch attests both the `RegisterReset` floor and its initial `ElementAdd`
+        // items; `Retract` requires `DataProofKey::Remove` with an optional dot witness. All
+        // remaining 14 `(key, op_kind, witness_dot)` cross-terms are illegal and rejected here.
         match (key, op_kind, witness_dot) {
             (DataProofKey::Register(actor), DataMutationOpKind::Reset, None) => {
                 Ok(Self::RegisterReset { actor })

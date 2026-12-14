@@ -73,6 +73,36 @@ fn reference() -> Vec<Vector> {
     vectors
 }
 
+/// Verify `encrypt` and `decrypt` against a `τ > 0` reference vector.
+fn assert_authenticated_vector(
+    aez: &Aez,
+    tweak: Tweak<'_>,
+    expansion: NonZeroUsize,
+    vector: &Vector,
+    index: usize,
+) {
+    let mut buffer = vector.message.clone();
+    // Prefill the authenticator slot with a non-zero sentinel to prove `encrypt` overwrites it.
+    buffer.resize(vector.message.len() + expansion.get(), 0xa5);
+    aez.encrypt(tweak, expansion, &mut buffer).unwrap();
+    assert_eq!(buffer, vector.ciphertext, "encrypt, vector {index}");
+    let plaintext = aez.decrypt(tweak, expansion, &mut buffer).unwrap();
+    assert_eq!(
+        plaintext,
+        vector.message.as_slice(),
+        "decrypt, vector {index}"
+    );
+}
+
+/// Verify `encipher` and `decipher` against a `τ = 0` reference vector.
+fn assert_unauthenticated_vector(aez: &Aez, tweak: Tweak<'_>, vector: &Vector, index: usize) {
+    let mut buffer = vector.message.clone();
+    aez.encipher(tweak, &mut buffer);
+    assert_eq!(buffer, vector.ciphertext, "encipher, vector {index}");
+    aez.decipher(tweak, &mut buffer);
+    assert_eq!(buffer, vector.message, "decipher, vector {index}");
+}
+
 witness! {
     /// Law: `encrypt = Encrypt_ref` and `decrypt = Decrypt_ref` on every `τ > 0` vector (for any
     /// initial slot content), and `encipher` / `decipher` agree with `Encrypt_ref` / `Decrypt_ref`
@@ -81,18 +111,9 @@ witness! {
         for (index, vector) in reference().iter().enumerate() {
             vector.with(|aez, tweak| {
                 if let Some(expansion) = NonZeroUsize::new(vector.expansion) {
-                    let mut buffer = vector.message.clone();
-                    buffer.resize(vector.message.len() + vector.expansion, 0xa5);
-                    aez.encrypt(tweak, expansion, &mut buffer).unwrap();
-                    assert_eq!(buffer, vector.ciphertext, "encrypt, vector {index}");
-                    let plaintext = aez.decrypt(tweak, expansion, &mut buffer).unwrap();
-                    assert_eq!(plaintext, vector.message.as_slice(), "decrypt, vector {index}");
+                    assert_authenticated_vector(aez, tweak, expansion, vector, index);
                 } else {
-                    let mut buffer = vector.message.clone();
-                    aez.encipher(tweak, &mut buffer);
-                    assert_eq!(buffer, vector.ciphertext, "encipher, vector {index}");
-                    aez.decipher(tweak, &mut buffer);
-                    assert_eq!(buffer, vector.message, "decipher, vector {index}");
+                    assert_unauthenticated_vector(aez, tweak, vector, index);
                 }
             });
         }
