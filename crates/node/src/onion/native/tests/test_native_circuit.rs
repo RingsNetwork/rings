@@ -29,11 +29,13 @@ use crate::tests::exit_descriptor::ExitDescriptorFixture;
 #[tokio::test]
 async fn test_install_rejects_duplicate_namespace_instead_of_splitting_runtime() -> Result<()> {
     let processor = Arc::new(crate::tests::native::prepare_processor().await);
+    let config = processor.onion_runtime_config();
+    let config2 = processor.onion_runtime_config();
     let extensions = Extensions::new(processor);
-    let _runtime = OnionRuntime::install(&extensions)?;
+    let _runtime = OnionRuntime::install(&extensions, config)?;
 
     assert!(matches!(
-        OnionRuntime::install(&extensions),
+        OnionRuntime::install(&extensions, config2),
         Err(Error::ExtensionError(_))
     ));
     Ok(())
@@ -86,8 +88,9 @@ fn test_native_algebra_registers_exactly_the_offered_services() -> Result<()> {
 #[tokio::test]
 async fn test_open_tcp_stream_with_class_rejects_non_tcp_route() -> Result<()> {
     let processor = Arc::new(crate::tests::native::prepare_processor().await);
+    let config = processor.onion_runtime_config();
     let extensions = Extensions::new(Arc::clone(&processor));
-    let handle = NativeOnionCircuitHandle::new(OnionRuntime::install(&extensions)?);
+    let handle = NativeOnionCircuitHandle::new(OnionRuntime::install(&extensions, config)?);
     let policy =
         OnionExitPolicy::from_target_strings(vec!["example.com:443".to_string()], Vec::new())?;
     let descriptor = ExitDescriptorFixture {

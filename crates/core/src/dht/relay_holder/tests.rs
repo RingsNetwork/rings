@@ -304,7 +304,7 @@ impl Ring {
                     neighborhood.forget(departed.did);
                 }
                 let state = self.state(i);
-                for peer in state.successors.iter().chain(state.predecessor.iter()) {
+                for peer in state.successors.iter().chain(state.predecessor().iter()) {
                     let declared = self.nodes[self.index(*peer)].holds;
                     neighborhood.observe(*peer, RelayCustody::of(declared));
                 }

@@ -1,11 +1,6 @@
 //! Transport network configuration and UDP port range invariants (#1291).
 
 use std::fmt;
-#[cfg(any(
-    all(feature = "dummy", not(target_family = "wasm")),
-    all(feature = "native-webrtc", not(target_family = "wasm")),
-    all(feature = "web-sys-webrtc", target_family = "wasm")
-))]
 use std::sync::Arc;
 
 use crate::core::transport::SharedTransport;
@@ -310,77 +305,36 @@ impl TransportNetworkConfig {
         )?))
     }
 
-    /// Inspect the currently committed session-bound credential string on a built-in transport
-    /// (`WebrtcTransport`, `DummyTransport`, or `WebSysWebrtcTransport`), returning `None` for
-    /// custom external transports that do not carry ICE server state.
+    /// Inspect the currently committed session-bound credential string on any transport
+    /// implementing [`crate::core::transport::IceCredentialRotation`], returning `None` for
+    /// transports that do not carry rotatable ICE server state.
     pub fn session_credentials_of(transport: &SharedTransport) -> Option<String> {
-        let any = transport.as_any();
-        #[cfg(all(feature = "native-webrtc", not(target_family = "wasm")))]
-        if let Some(webrtc) = any.downcast_ref::<crate::connections::WebrtcTransport>() {
-            return Some(webrtc.session_credentials());
-        }
-        #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
-        if let Some(dummy) = any.downcast_ref::<crate::connections::DummyTransport>() {
-            return Some(dummy.session_credentials());
-        }
-        #[cfg(all(feature = "web-sys-webrtc", target_family = "wasm"))]
-        if let Some(web_sys) = any.downcast_ref::<crate::connections::WebSysWebrtcTransport>() {
-            return Some(web_sys.session_credentials());
-        }
-        let _ = any;
-        None
+        transport
+            .ice_credential_rotation()
+            .map(crate::core::transport::IceCredentialRotation::session_credentials)
     }
 
-    /// Phase-1 preparation for two-phase session-key rotation on a built-in ICE-backed transport:
-    /// strictly parses `credentials` into `Vec<IceServer>` and verifies that `transport` is a
-    /// supported built-in backend **before** mutating any state, returning an infallible phase-2
-    /// commit closure that atomically swaps `(raw_credentials, parsed_ice_servers)`.
+    /// Phase-1 preparation for two-phase session-key rotation on an ICE-backed transport:
+    /// strictly parses `credentials` into `Vec<IceServer>` and verifies that `transport` exposes
+    /// [`crate::core::transport::IceCredentialRotation`] **before** mutating any state, returning
+    /// an infallible phase-2 commit closure that atomically swaps
+    /// `(raw_credentials, parsed_ice_servers)`.
     pub fn prepare_ice_server_rotation(
         transport: &SharedTransport,
         credentials: String,
     ) -> crate::error::Result<Box<dyn FnOnce()>> {
         let parsed = crate::ice_server::parse_ice_servers_strict(&credentials)?;
-        let any = transport.as_any();
-        #[cfg(all(feature = "native-webrtc", not(target_family = "wasm")))]
-        if any.is::<crate::connections::WebrtcTransport>() {
-            let handle = Arc::clone(transport);
-            return Ok(Box::new(move || {
-                if let Some(webrtc) = handle
-                    .as_any()
-                    .downcast_ref::<crate::connections::WebrtcTransport>()
-                {
-                    webrtc.commit_prepared_ice_servers(credentials, parsed);
-                }
-            }));
+        if transport.ice_credential_rotation().is_none() {
+            return Err(crate::error::Error::UnsupportedOperation(
+                "transport backend does not support ICE server credential rotation".to_string(),
+            ));
         }
-        #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
-        if any.is::<crate::connections::DummyTransport>() {
-            let handle = Arc::clone(transport);
-            return Ok(Box::new(move || {
-                if let Some(dummy) = handle
-                    .as_any()
-                    .downcast_ref::<crate::connections::DummyTransport>()
-                {
-                    dummy.commit_prepared_ice_servers(credentials, parsed);
-                }
-            }));
-        }
-        #[cfg(all(feature = "web-sys-webrtc", target_family = "wasm"))]
-        if any.is::<crate::connections::WebSysWebrtcTransport>() {
-            let handle = Arc::clone(transport);
-            return Ok(Box::new(move || {
-                if let Some(web_sys) = handle
-                    .as_any()
-                    .downcast_ref::<crate::connections::WebSysWebrtcTransport>()
-                {
-                    web_sys.commit_prepared_ice_servers(credentials, parsed);
-                }
-            }));
-        }
-        let _ = (any, parsed);
-        Err(crate::error::Error::UnsupportedOperation(
-            "transport backend does not support ICE server credential rotation".to_string(),
-        ))
+        let handle = Arc::clone(transport);
+        Ok(Box::new(move || {
+            if let Some(rotator) = handle.ice_credential_rotation() {
+                rotator.commit_prepared_ice_servers(credentials, parsed);
+            }
+        }))
     }
 }
 

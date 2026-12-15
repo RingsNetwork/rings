@@ -335,7 +335,7 @@ impl PeerRing {
                 let candidate = self.lock_relay_next_holder()?.holder;
                 self.with_relay_view(|state, neighborhood| {
                     let previous = state
-                        .predecessor
+                        .predecessor()
                         .filter(|&predecessor| !neighborhood.holds(predecessor))
                         .and_then(|_| neighborhood.nearest_previous_holder(state))
                         .filter(|&peer| peer != state.local && !state.successors.contains(&peer));
@@ -545,7 +545,7 @@ impl PeerRing {
                 .holds_relay_mail()
                 .then(|| {
                     self.with_relay_view(|state, neighborhood| {
-                        let covers_ring = state.predecessor.is_some_and(|predecessor| {
+                        let covers_ring = state.predecessor().is_some_and(|predecessor| {
                             state.successors.last() == Some(&predecessor)
                         });
                         (!covers_ring && neighborhood.all_successors_storage_less(state))

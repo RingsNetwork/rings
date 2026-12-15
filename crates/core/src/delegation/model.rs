@@ -7,7 +7,6 @@ use super::Account;
 use crate::consts::TS_OFFSET_TOLERANCE_MS;
 use crate::crypto::hybrid::sig::Secp256k1MlDsa44PublicKey;
 use crate::dht::Did;
-use crate::ecc::keys::AccountVerifier;
 #[cfg(test)]
 use crate::ecc::keys::SignatureAlgorithm;
 use crate::ecc::keys::VerificationPublicKey;
@@ -41,10 +40,9 @@ pub(super) fn pack_delegation(
     ts_ms: u64,
     ttl_ms: u64,
 ) -> String {
-    let verifier = delegator.account_verifier();
     pack_delegation_parts(
-        verifier.algorithm().as_str(),
-        verifier.did(),
+        delegator.algorithm().as_str(),
+        delegator.did(),
         delegatee_did,
         session_keys_digest,
         ts_ms,
@@ -179,7 +177,7 @@ impl Delegation {
         ts_ms: u64,
         delegator_signature: Vec<u8>,
     ) -> Result<Self> {
-        let expected_sig_len = delegator.account_verifier().algorithm().signature_len();
+        let expected_sig_len = delegator.algorithm().signature_len();
         if delegator_signature.len() != expected_sig_len {
             return Err(Error::Crypto(
                 rings_crypto::error::CryptoError::VerifySignatureFailed,
@@ -287,7 +285,6 @@ impl Delegation {
         let auth_bytes = self.pack();
         if !self
             .delegator
-            .account_verifier()
             .verify(&auth_bytes, &self.delegator_signature)
         {
             return Err(Error::Crypto(
@@ -383,13 +380,7 @@ impl Delegation {
     /// Get the typed delegator verification public key from this delegation proof.
     pub fn delegator_verification_pubkey(&self) -> Result<VerificationPublicKey> {
         self.delegator
-            .account_verifier()
             .verification_key_from_signature(&self.pack(), &self.delegator_signature)
-    }
-
-    /// Get the typed account verifier.
-    pub fn delegator_verifier(&self) -> AccountVerifier {
-        self.delegator.account_verifier()
     }
 
     /// Borrow the authorizing [`Account`].
@@ -399,7 +390,7 @@ impl Delegation {
 
     /// Get the DID of the delegator that authorized this delegation.
     pub fn delegator_did(&self) -> Did {
-        self.delegator.account_verifier().did()
+        self.delegator.did()
     }
 }
 

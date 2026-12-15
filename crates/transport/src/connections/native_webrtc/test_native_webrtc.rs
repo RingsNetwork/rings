@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::transport::ConnectionInterfaceExt;
 
 fn valid_test_range() -> UdpPortRange {
     match UdpPortRange::new(49160, 49200) {

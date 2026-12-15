@@ -135,9 +135,7 @@ async fn test_onion_udp_world_pinhole_gate_and_even_port_bind() -> Result<()> {
         clock,
     );
 
-    let (mut reader, mut writer) = world
-        .open(&OnionUdpBindMode::Ipv4EvenPort.to_target())
-        .await?;
+    let (mut reader, mut writer) = world.open(&OnionUdpBindMode::Ipv4EvenPort).await?;
     let mut initial_buf = BytesMut::new();
     let first_chunk = reader.read(1024).await?.expect("initial Bound frame");
     initial_buf.extend_from_slice(&first_chunk);
@@ -346,12 +344,18 @@ async fn test_onion_udp_world_admits_port_restricted_policy_and_enforces_per_dat
         clock,
     );
 
-    // Session-open admission (`admits_open` + `world.open`) must accept `0.0.0.0:1` under `*:port`.
-    let bind_target = OnionUdpBindMode::Ipv4AnyPort.to_target();
-    assert!(world.admits_open(&policy, &bind_target));
-    assert!(!world.admits_open(&policy, &OnionProxyTarget::parse_authority("127.0.0.1:53")?));
+    // Session-open admission (`admits_open` + `world.open`) must accept `Ipv4AnyPort` under `*:port`,
+    // while `OnionUdpBindMode::parse_raw` refuses non-sentinel authorities like `127.0.0.1:53`.
+    let bind_mode = OnionUdpBindMode::Ipv4AnyPort;
+    assert!(world.admits_open(&policy, &bind_mode));
+    assert!(
+        <OnionUdpBindMode as crate::onion::session::serve::OnionWorldTarget>::parse_raw(
+            b"127.0.0.1:53"
+        )
+        .is_none()
+    );
 
-    let (mut reader, mut writer) = world.open(&bind_target).await?;
+    let (mut reader, mut writer) = world.open(&bind_mode).await?;
     let first_chunk = reader.read(1024).await?.expect("initial Bound frame");
     let mut initial_buf = BytesMut::from(first_chunk.as_ref());
     let Some(OnionUdpServerFrame::Bound { local_addr }) =

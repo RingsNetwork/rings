@@ -21,17 +21,17 @@ mod tbc;
 #[cfg(test)]
 mod tests;
 
+use core::num::NonZeroUsize;
+
 use zeroize::Zeroize;
 
 use crate::block::Block;
 use crate::cipher::Direction;
 pub use crate::error::DecryptError;
-pub use crate::error::EncryptError;
 pub use crate::error::ExpansionExceedsBuffer;
 pub use crate::error::Inauthentic;
 pub use crate::error::KeyError;
 pub use crate::error::Subkey;
-pub use crate::error::ZeroExpansion;
 use crate::tbc::Subkeys;
 pub use crate::tbc::KEY_BYTES;
 
@@ -94,26 +94,20 @@ impl Aez {
     ///
     /// # Errors
     ///
-    /// - [`EncryptError::ZeroExpansion`] if `expansion == 0`; use [`Self::encipher`] instead.
-    /// - [`EncryptError::ExpansionExceedsBuffer`] if the buffer is shorter than `τ`.
-    ///
-    /// In both error cases the buffer is untouched.
+    /// - [`ExpansionExceedsBuffer`] if the buffer is shorter than `τ`; the buffer is untouched.
     pub fn encrypt(
         &self,
         tweak: Tweak<'_>,
-        expansion: usize,
+        expansion: NonZeroUsize,
         buffer: &mut [u8],
-    ) -> Result<(), EncryptError> {
-        if expansion == 0 {
-            return Err(EncryptError::ZeroExpansion(ZeroExpansion));
-        }
+    ) -> Result<(), ExpansionExceedsBuffer> {
         split_authenticator(buffer, expansion)?;
         buffer
             .iter_mut()
             .rev()
-            .take(expansion)
+            .take(expansion.get())
             .for_each(|byte| *byte = 0);
-        self.transform(tweak, expansion, Direction::Encipher, buffer);
+        self.transform(tweak, expansion.get(), Direction::Encipher, buffer);
         Ok(())
     }
 
@@ -123,22 +117,18 @@ impl Aez {
     ///
     /// # Errors
     ///
-    /// - [`DecryptError::ZeroExpansion`] if `expansion == 0`; the buffer is untouched.
     /// - [`DecryptError::Truncated`] if `|C| < τ`; the buffer is untouched.
     /// - [`DecryptError::Inauthentic`] if the deciphered authenticator is not `0^τ`. The
     ///   whole buffer is zeroized, so no unverified plaintext is released.
     pub fn decrypt<'b>(
         &self,
         tweak: Tweak<'_>,
-        expansion: usize,
+        expansion: NonZeroUsize,
         buffer: &'b mut [u8],
     ) -> Result<&'b mut [u8], DecryptError> {
-        if expansion == 0 {
-            return Err(DecryptError::ZeroExpansion(ZeroExpansion));
-        }
         split_authenticator(buffer, expansion)?;
-        self.transform(tweak, expansion, Direction::Decipher, buffer);
-        if !is_zero(buffer.iter().rev().take(expansion)) {
+        self.transform(tweak, expansion.get(), Direction::Decipher, buffer);
+        if !is_zero(buffer.iter().rev().take(expansion.get())) {
             buffer.zeroize();
             return Err(DecryptError::Inauthentic(Inauthentic));
         }
@@ -186,11 +176,11 @@ impl Aez {
 /// [`ExpansionExceedsBuffer`] if the buffer is shorter than `τ`.
 fn split_authenticator(
     buffer: &mut [u8],
-    expansion: usize,
+    expansion: NonZeroUsize,
 ) -> Result<(&mut [u8], &mut [u8]), ExpansionExceedsBuffer> {
     let length = buffer.len();
     length
-        .checked_sub(expansion)
+        .checked_sub(expansion.get())
         .and_then(|message| buffer.split_at_mut_checked(message))
         .ok_or(ExpansionExceedsBuffer { length, expansion })
 }

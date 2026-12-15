@@ -228,7 +228,7 @@ fn test_the_widest_delegation_bounds_every_account() {
         next_widest_account(Some(account))
     });
     for account in accounts {
-        let signature_len = account.account_verifier().algorithm().signature_len();
+        let signature_len = account.algorithm().signature_len();
         let delegation = Delegation {
             delegator: account,
             delegator_signature: vec![u8::MAX; signature_len],

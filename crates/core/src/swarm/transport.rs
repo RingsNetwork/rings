@@ -12,6 +12,7 @@ use futures::lock::Mutex as FuturesMutex;
 use rings_transport::connection_ref::ConnectionRef;
 use rings_transport::core::pool::ChannelLane;
 use rings_transport::core::transport::ConnectionInterface;
+use rings_transport::core::transport::ConnectionInterfaceExt;
 use rings_transport::core::transport::DynConnection;
 use rings_transport::core::transport::LaneCreditReservation;
 use rings_transport::core::transport::LaneCreditView;

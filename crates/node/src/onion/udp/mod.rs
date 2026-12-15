@@ -407,12 +407,11 @@ impl OnionUdpWorld {
         }
     }
 
-    /// Bind an OS UDP socket for `target`'s bind mode and construct the paired reader and writer halves.
+    /// Bind an OS UDP socket for `mode` and construct the paired reader and writer halves.
     async fn bind_session(
         &self,
-        target: &OnionProxyTarget,
+        mode: OnionUdpBindMode,
     ) -> Result<(OnionUdpReader, OnionUdpWriter)> {
-        let mode = OnionUdpBindMode::from_target(target)?;
         if !self.policy.allows_udp_bind(mode) {
             return Err(Error::NoPermission);
         }
@@ -530,18 +529,27 @@ pub(crate) struct OnionUdpWriter {
 }
 
 #[cfg(all(rings_native, any(test, feature = "exit")))]
+impl super::session::serve::OnionWorldTarget for OnionUdpBindMode {
+    fn parse_raw(raw: &[u8]) -> Option<Self> {
+        let proxy_target = OnionProxyTarget::parse_raw(raw)?;
+        Self::from_target(&proxy_target).ok()
+    }
+
+    fn admitted_by(&self, policy: &OnionExitPolicy) -> bool {
+        policy.allows_udp_bind(*self)
+    }
+}
+
+#[cfg(all(rings_native, any(test, feature = "exit")))]
 #[async_trait::async_trait]
 impl OnionWorld for OnionUdpWorld {
+    type Target = OnionUdpBindMode;
     type Reader = OnionUdpReader;
     type Writer = OnionUdpWriter;
 
-    fn admits_open(&self, policy: &OnionExitPolicy, target: &OnionProxyTarget) -> bool {
-        OnionUdpBindMode::from_target(target).is_ok_and(|mode| policy.allows_udp_bind(mode))
-    }
-
-    async fn open(&self, target: &OnionProxyTarget) -> Result<(Self::Reader, Self::Writer)> {
+    async fn open(&self, mode: &OnionUdpBindMode) -> Result<(Self::Reader, Self::Writer)> {
         let opened_at = Instant::now();
-        let outcome = match timeout(UDP_OPEN_TIMEOUT, self.bind_session(target)).await {
+        let outcome = match timeout(UDP_OPEN_TIMEOUT, self.bind_session(*mode)).await {
             Ok(res) => res,
             Err(_) => Err(Error::OnionRouteError(OnionRouteError::UdpOpenTimedOut)),
         };

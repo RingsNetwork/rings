@@ -212,7 +212,7 @@ pub fn route_toward(state: &TopologyState, aim: Did, linked: impl Fn(Did) -> boo
 /// is its bootstrap. A successor entry without a link cannot hand an answer on, so it is
 /// skipped.
 pub fn reply_via(state: &TopologyState, linked: impl Fn(Did) -> bool) -> Option<Did> {
-    if state.predecessor.is_some() {
+    if state.predecessor().is_some() {
         return None;
     }
     state

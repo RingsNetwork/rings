@@ -50,7 +50,7 @@ fn hybrid_delegatee_supports_all_eight_classical_and_pq_account_delegators() {
         SigningSecretKey::Secp256k1(k256.clone()),
         SigningSecretKey::Eip191(k256.clone()),
         SigningSecretKey::Bip137(k256.clone()),
-        SigningSecretKey::Secp256r1(k256),
+        SigningSecretKey::try_secp256r1(k256).expect("p256 key"),
         SigningSecretKey::random_ed25519_with_rng(&mut rng),
         SigningSecretKey::random_bls12381().expect("bls keygen"),
         SigningSecretKey::random_ml_dsa_44_with_rng(&mut rng),

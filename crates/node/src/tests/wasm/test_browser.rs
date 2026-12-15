@@ -234,7 +234,7 @@ async fn test_get_address_from_hex_pubkey() {
 async fn test_get_address() {
     let raw_account = "9z1ZTaGocNSAu3DSqGKR6Dqt214X4dXucVd6C53EgqBK";
     let expect_address =
-        rings_core::ecc::AccountVerifier::from_account_parts(raw_account, "ed25519")
+        rings_core::delegation::Account::from_account_parts(raw_account, "ed25519")
             .unwrap()
             .did()
             .to_string();

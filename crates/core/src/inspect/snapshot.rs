@@ -131,7 +131,7 @@ impl DHTInspect {
             .unwrap_or_default();
         let predecessor = topology
             .as_ref()
-            .and_then(|state| state.predecessor)
+            .and_then(|state| state.predecessor())
             .map(|predecessor| predecessor.to_string());
         let finger_table = topology
             .map(|state| {

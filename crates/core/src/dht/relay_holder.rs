@@ -546,15 +546,15 @@ impl RelayNeighborhood {
         from: Did,
         previous: Vec<PreviousHolder>,
     ) -> bool {
-        let admitted_sender = state.predecessor == Some(from)
+        let admitted_sender = state.predecessor() == Some(from)
             || (state.predecessors.contains(&from)
                 && state
-                    .predecessor
+                    .predecessor()
                     .is_some_and(|primary| !self.holds(primary))
                 && self
                     .passed
                     .as_ref()
-                    .is_none_or(|existing| Some(existing.from) != state.predecessor));
+                    .is_none_or(|existing| Some(existing.from) != state.predecessor()));
         admitted_sender
             .then(|| previous.first().copied())
             .flatten()
@@ -680,7 +680,7 @@ impl RelayNeighborhood {
     /// holder itself, with this node as its head, and a storage-less one lies on its run.
     fn previous_holders_in(&self, state: &TopologyState) -> Option<&Passed> {
         let passed = self.passed.as_ref()?;
-        let primary = state.predecessor?;
+        let primary = state.predecessor()?;
         let sender = if passed.from == primary {
             primary
         } else if !self.holds(primary)
@@ -712,7 +712,7 @@ impl RelayNeighborhood {
                 .take_while(|holder| *holder != state.local)
                 .find(|holder| self.chains(*holder)),
             None => state
-                .predecessor
+                .predecessor()
                 .filter(|predecessor| self.chains(*predecessor)),
         }
     }
@@ -731,7 +731,7 @@ impl RelayNeighborhood {
         let passed = self.previous_holders_in(state);
         match (
             passed.map(|passed| passed.previous.as_slice()),
-            state.predecessor,
+            state.predecessor(),
         ) {
             (Some(previous), _) => {
                 for (at, link) in previous.iter().enumerate().rev() {
@@ -752,7 +752,7 @@ impl RelayNeighborhood {
                         });
                     }
                 }
-                if let Some(primary) = state.predecessor.filter(|&primary| {
+                if let Some(primary) = state.predecessor().filter(|&primary| {
                     passed.is_some_and(|p| p.from != primary)
                         && !self.holds(primary)
                         && nodes.last().is_none_or(|last| last.did != primary)
@@ -781,7 +781,7 @@ impl RelayNeighborhood {
         // predecessor covers every node of the ring.
         let whole_ring = passed.is_some_and(|passed| passed.closed)
             || state
-                .predecessor
+                .predecessor()
                 .is_some_and(|predecessor| state.successors.last() == Some(&predecessor));
         if whole_ring {
             return segment.knowing_every_holder();
@@ -801,7 +801,7 @@ impl RelayNeighborhood {
         leaving: Did,
     ) -> RelaySegment {
         let mut segment = self.segment(state, local_holds);
-        (state.predecessor.is_none()
+        (state.predecessor().is_none()
             && leaving != state.local
             && !segment.nodes.iter().any(|node| node.did == leaving))
         .then(|| {
@@ -875,7 +875,7 @@ impl RelayNeighborhood {
         match (
             self.previous_holders_in(state)
                 .and_then(|passed| passed.previous.first()),
-            state.predecessor,
+            state.predecessor(),
         ) {
             (Some(previous), Some(last))
                 if !self.holds(last)

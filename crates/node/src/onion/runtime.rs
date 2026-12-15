@@ -68,15 +68,33 @@ pub(crate) struct OnionRuntime {
     registered_services: std::collections::BTreeSet<OnionServiceName>,
 }
 
+/// Node-owned onion configuration passed directly into [`OnionRuntime::install`], keeping
+/// [`crate::extension::ext::Core`] orthogonal to onion-layer configuration and state.
+pub(crate) struct OnionRuntimeConfig {
+    /// Shared connection-slot roster exposed by the DHT (`PeerRing::edges`).
+    pub(crate) slot_roster: Arc<rings_core::message::SlotRoster>,
+    /// Shared entry-guard manager for this node's onion route builders.
+    pub(crate) entry_guards: Arc<OnionEntryGuards>,
+    /// Configured onion routing role for this node.
+    pub(crate) role: super::OnionRole<OnionExitOffer>,
+    /// Minimum idle cover-traffic floor for onion links.
+    pub(crate) idle_floor: super::circuit::OnionIdleFloor,
+    /// UDP bind and peer-IP admission settings for native onion exits.
+    pub(crate) udp_bind_config: super::OnionUdpBindConfig,
+    /// Process epoch cell for onion circuit keying.
+    pub(crate) process_epoch: super::OnionProcessEpochCell,
+}
+
 impl OnionRuntime {
-    /// Install the data plane of the processor behind `extensions`.
-    pub(crate) fn install(extensions: &Extensions) -> Result<Self> {
+    /// Install the data plane of the processor behind `extensions` using `config`.
+    pub(crate) fn install(extensions: &Extensions, config: OnionRuntimeConfig) -> Result<Self> {
         let core = extensions.core();
         let clock = core.clock().clone();
-        let udp_bind_config = core.onion_udp_bind_config();
-        Self::install_with(extensions, |accounting, link_sender| {
+        let udp_bind_config = config.udp_bind_config;
+        let exit_offer = config.role.exit().cloned();
+        Self::install_with(extensions, config, |accounting, link_sender| {
             exit_algebra_with_clock_and_udp(
-                core.onion_role().exit(),
+                exit_offer.as_ref(),
                 accounting,
                 link_sender,
                 clock,
@@ -90,16 +108,17 @@ impl OnionRuntime {
     /// registered on the runtime.
     pub(crate) fn install_with(
         extensions: &Extensions,
+        config: OnionRuntimeConfig,
         algebra: impl FnOnce(&OnionExitAccounting, &OnionLinkSender) -> OnionAlgebra,
     ) -> Result<Self> {
         let core = extensions.core();
         let clock = core.clock().clone();
         let rng = core.rng().clone();
-        let link_sender = OnionLinkSender::new_with_rng(core.onion_idle_floor(), rng.clone());
+        let link_sender = OnionLinkSender::new_with_rng(config.idle_floor, rng.clone());
         let tags = OnionClientTags::default();
         let accounting = OnionExitAccounting::new_with_clock(clock.clone());
         let invokes = OnionInvokeRegistry::new_with_clock(
-            core.onion_role().invoke(),
+            config.role.invoke(),
             link_sender.clone(),
             clock.clone(),
         );
@@ -107,10 +126,10 @@ impl OnionRuntime {
             .ok_or_else(|| Error::InvalidConfig("connection registry of capacity 0".to_string()))?;
         let built_algebra = algebra(&accounting, &link_sender).with_invokes(invokes.clone());
         let shell = OnionCircuitShell::new_with_capabilities(
-            core.onion_role().registers_relay(),
-            core.onion_process_epoch(),
+            config.role.registers_relay(),
+            config.process_epoch,
             capacity,
-            core.slot_roster(),
+            config.slot_roster,
             tags.clone(),
             link_sender.clone(),
             built_algebra,
@@ -133,7 +152,7 @@ impl OnionRuntime {
                 tracing::warn!(%error, "onion data plane could not reconcile its link table");
             }
         })?;
-        let entry_guards = core.onion_entry_guards()?;
+        let entry_guards = config.entry_guards;
         let network_id = core.network_id();
         Ok(Self {
             scope,
@@ -478,20 +497,23 @@ mod tests {
             ),
         ] {
             let processor = Arc::new(prepare_processor_with_onion_role(role).await);
+            let config = processor.onion_runtime_config();
             let extensions = Extensions::new(processor);
-            let runtime = OnionRuntime::install(&extensions)?;
+            let runtime = OnionRuntime::install(&extensions, config)?;
             assert!(extensions.contains(ONION_CIRCUIT_NAMESPACE));
             assert_eq!(runtime.registered_services, expected);
         }
 
         // `install_with` installs the caller-chosen algebra even on a `Client` processor.
         let client = Arc::new(prepare_processor_with_onion_role(OnionRole::Client).await);
+        let client_config = client.onion_runtime_config();
         let custom_extensions = Extensions::new(client);
         let custom_offer = OnionExitOffer::new([OnionServiceName::https()], policy)?;
-        let custom_runtime =
-            OnionRuntime::install_with(&custom_extensions, |accounting, link_sender| {
-                exit_algebra(Some(&custom_offer), accounting, link_sender)
-            })?;
+        let custom_runtime = OnionRuntime::install_with(
+            &custom_extensions,
+            client_config,
+            |accounting, link_sender| exit_algebra(Some(&custom_offer), accounting, link_sender),
+        )?;
         assert_eq!(
             custom_runtime.registered_services,
             BTreeSet::from([OnionServiceName::https()])

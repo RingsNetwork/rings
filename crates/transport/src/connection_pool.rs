@@ -8,6 +8,7 @@ use rings_runtime::MaybeSendSync;
 
 use crate::connection_ref::ConnectionRef;
 use crate::core::transport::ConnectionInterface;
+use crate::core::transport::ConnectionInterfaceExt;
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::core::transport::ConnectionStateSnapshot;
 #[cfg(all(test, not(target_family = "wasm")))]

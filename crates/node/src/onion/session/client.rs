@@ -128,6 +128,42 @@ pub(crate) enum OnionClientFailure {
 #[error("session sequence space exhausted")]
 pub(crate) struct OnionSequenceExhausted;
 
+/// Exact lifecycle phase of an [`OnionClientSession`], eliminating the 11 illegal states of
+/// the former 4-boolean product.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientReplyPhase {
+    /// No reply has arrived yet (`T` is still carried on forward frames).
+    AwaitingReply,
+    /// At least one reply arrived (`T` cleared), awaiting the first in-order reply to decide open.
+    AwaitingDecision,
+    /// The open succeeded (`Opened`) and the reply direction is still active.
+    Open,
+    /// The world's `fin` was released cleanly; the reply direction is over.
+    Ended,
+    /// The exit aborted (or refused via `Abort`); every subsequent reply is ignored.
+    Aborted,
+}
+
+impl ClientReplyPhase {
+    /// Whether any reply has arrived (`T` no longer needs to be sent on forward frames).
+    const fn has_replied(self) -> bool {
+        !matches!(self, Self::AwaitingReply)
+    }
+
+    /// Whether the open outcome has already been decided by a first in-order reply or `Abort`.
+    const fn is_decided(self) -> bool {
+        matches!(self, Self::Open | Self::Ended | Self::Aborted)
+    }
+
+    /// Whether the reply direction is still expecting frames (silence deadline active).
+    const fn expects_replies(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingReply | Self::AwaitingDecision | Self::Open
+        )
+    }
+}
+
 /// The client's machine of one session; see the module documentation.
 #[derive(Debug)]
 pub(crate) struct OnionClientSession {
@@ -135,16 +171,10 @@ pub(crate) struct OnionClientSession {
     target: Bytes,
     /// The sequence of the next forward frame; `None` once spent.
     forward: Option<OnionSequence>,
-    /// Whether any reply of the session has arrived: `T` stops.
-    replied: bool,
-    /// Whether the open has been decided by the first released reply.
-    decided: bool,
+    /// Current reply-direction lifecycle phase.
+    phase: ClientReplyPhase,
     /// The `h`-to-client direction.
     replies: OnionReorder<OnionStreamFrame>,
-    /// Whether `h` aborted: every later reply is ignored.
-    aborted: bool,
-    /// Whether the world's `fin` was released: the reply direction is over.
-    ended: bool,
     /// The arrival of the last frame of the session, or its creation before any.
     heard_ms: u128,
 }
@@ -156,11 +186,8 @@ impl OnionClientSession {
         Self {
             target,
             forward: Some(OnionSequence::FIRST),
-            replied: false,
-            decided: false,
+            phase: ClientReplyPhase::AwaitingReply,
             replies: OnionReorder::default(),
-            aborted: false,
-            ended: false,
             heard_ms: now_ms,
         }
     }
@@ -173,7 +200,7 @@ impl OnionClientSession {
     /// The most stream bytes the next `data` frame can carry in `class`: less the target while
     /// `T` is still set.
     pub(crate) fn data_capacity(&self, class: OnionLoopClass) -> usize {
-        if self.replied {
+        if self.phase.has_replied() {
             OnionFrame::data_capacity(class)
         } else {
             OnionFrame::data_capacity_with_target(class, &self.target).unwrap_or(0)
@@ -189,7 +216,7 @@ impl OnionClientSession {
         let sequence = self.advance()?;
         Ok(OnionFrame::Data {
             sequence,
-            target: (!self.replied).then(|| self.target.clone()),
+            target: (!self.phase.has_replied()).then(|| self.target.clone()),
             payload,
         })
     }
@@ -203,7 +230,7 @@ impl OnionClientSession {
         let sequence = self.advance()?;
         Ok(OnionFrame::Fin {
             sequence,
-            target: (!self.replied).then(|| self.target.clone()),
+            target: (!self.phase.has_replied()).then(|| self.target.clone()),
         })
     }
 
@@ -243,9 +270,13 @@ impl OnionClientSession {
         now_ms: u128,
         frame: OnionFrame,
     ) -> Result<Vec<OnionClientEvent>, OnionSequenceGap> {
-        self.replied = true;
+        // Any reply from `h` proves the exit already bound the target, so later forward frames
+        // stop carrying `T`.
+        if self.phase == ClientReplyPhase::AwaitingReply {
+            self.phase = ClientReplyPhase::AwaitingDecision;
+        }
         self.heard_ms = now_ms;
-        if self.aborted {
+        if self.phase == ClientReplyPhase::Aborted {
             return Ok(Vec::new());
         }
         let (sequence, frame) = match frame {
@@ -258,10 +289,11 @@ impl OnionClientSession {
             OnionFrame::Fin { sequence, .. } => (sequence, OnionStreamFrame::Fin { target: None }),
             // `h` never sends credit; one that does is ignored.
             OnionFrame::Credit { .. } => return Ok(Vec::new()),
-            // Applied on arrival: nothing before it that is still missing will count.
+            // Applied on arrival: nothing before it that is still missing will count. An abort
+            // before the open outcome is decided reports `Refused`; after that, `Aborted`.
             OnionFrame::Abort { .. } => {
-                self.aborted = true;
-                let decided = std::mem::replace(&mut self.decided, true);
+                let decided = self.phase.is_decided();
+                self.phase = ClientReplyPhase::Aborted;
                 return Ok(vec![if decided {
                     OnionClientEvent::Aborted
                 } else {
@@ -300,15 +332,18 @@ impl OnionClientSession {
     /// The instant `heard + Δ` at which a silent session fails, or `None` once its reply
     /// direction is over (`h` aborted, or the world's `fin` arrived), since no frame follows.
     pub(crate) fn deadline_ms(&self) -> Option<u128> {
-        (!self.aborted && !self.ended)
+        self.phase
+            .expects_replies()
             .then(|| self.heard_ms.saturating_add(ONION_SESSION_DEADLINE_MS))
     }
 
     /// The meaning of one in-order reply: the first decides the open; a later empty `data` is
     /// `h`'s echo, heard but not stream bytes.
     fn interpret(&mut self, frame: OnionStreamFrame) -> Option<OnionClientEvent> {
-        let first = !self.decided;
-        self.decided = true;
+        let first = !self.phase.is_decided();
+        if first {
+            self.phase = ClientReplyPhase::Open;
+        }
         match (first, frame) {
             (true, OnionStreamFrame::Data { .. }) => Some(OnionClientEvent::Opened),
             (true, OnionStreamFrame::Fin { .. }) => Some(OnionClientEvent::Refused),
@@ -316,7 +351,7 @@ impl OnionClientSession {
                 (!payload.is_empty()).then_some(OnionClientEvent::Data(payload))
             }
             (false, OnionStreamFrame::Fin { .. }) => {
-                self.ended = true;
+                self.phase = ClientReplyPhase::Ended;
                 Some(OnionClientEvent::Fin)
             }
         }

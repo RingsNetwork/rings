@@ -654,7 +654,7 @@ impl DataTopicBuffer {
             );
         }
         for proof in &remove_side.crdt.proofs {
-            insert_max(&mut self.proofs, proof.key, proof.clone());
+            insert_max(&mut self.proofs, proof.key(), proof.clone());
         }
         let max_floor = unattributed_floor
             .into_iter()

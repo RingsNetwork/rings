@@ -26,6 +26,7 @@ use crate::core::credit::LANE_CREDIT_WINDOW;
 use crate::core::frame::encode_custom_frame;
 use crate::core::pool::ChannelLane;
 use crate::core::transport::ConnectionInterface;
+use crate::core::transport::ConnectionInterfaceExt;
 use crate::core::transport::IrrevocableSendGuard;
 use crate::core::transport::SendPermit;
 use crate::core::transport::TransportConnectionState;
@@ -421,7 +422,7 @@ async fn test_pending_dummy_close_fences_an_irrevocable_dispatch_synchronously()
         tokio::spawn(async move { connection.close().await })
     };
     wait_until("dummy retirement state gate", || {
-        ConnectionInterface::connection_state(&*connection) == TransportConnectionState::Closed
+        ConnectionInterfaceExt::connection_state(&*connection) == TransportConnectionState::Closed
     })
     .await;
     assert!(!closer.is_finished());
@@ -472,14 +473,14 @@ async fn test_cancelling_pending_close_completes_physical_retirement() {
         tokio::spawn(async move { local.close().await })
     };
     wait_until("synchronous retirement fence", || {
-        ConnectionInterface::connection_state(&*local) == TransportConnectionState::Closed
+        ConnectionInterfaceExt::connection_state(&*local) == TransportConnectionState::Closed
     })
     .await;
     closer.abort();
     let _cancelled = closer.await;
 
     wait_until("cancelled close callbacks and remote retirement", || {
-        ConnectionInterface::connection_state(&*remote) == TransportConnectionState::Closed
+        ConnectionInterfaceExt::connection_state(&*remote) == TransportConnectionState::Closed
             && local_peer_closed.load(Ordering::Acquire) == 1
             && local_data_closed.load(Ordering::Acquire) == 1
     })
@@ -524,7 +525,7 @@ fn test_irrevocable_retirement_drop_outside_runtime_is_panic_free() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(guard)));
     assert!(result.is_ok());
     assert_eq!(
-        ConnectionInterface::connection_state(&*connection),
+        ConnectionInterfaceExt::connection_state(&*connection),
         TransportConnectionState::Closed
     );
     assert!(CONNS.get(&connection.rand_id).is_none());
@@ -571,7 +572,7 @@ async fn test_failed_irrevocable_dummy_dispatch_retires_connection_and_rejects_l
     assert!(acceptance.is_irrevocable());
     assert!(!acceptance.is_accepted());
     assert_eq!(
-        ConnectionInterface::connection_state(&*local),
+        ConnectionInterfaceExt::connection_state(&*local),
         TransportConnectionState::Closed
     );
     assert!(CONNS.get(&local.rand_id).is_none());

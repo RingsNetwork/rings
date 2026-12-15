@@ -1652,10 +1652,10 @@ async fn test_issue_1220_signed_data_mutation_authenticates_swarm_sync_and_local
             candidate_dot,
         )];
         if let Some(proof) = replayed_proof_attack.crdt.proofs.first_mut() {
-            proof.key = crate::dht::entry::DataProofKey::Remove(
-                crate::dht::entry::ElementDigest::of(&Bytes::from("v-keep")),
-                victim,
-            );
+            proof.target = crate::dht::entry::SignedMutationTarget::RemoveByValue {
+                digest: crate::dht::entry::ElementDigest::of(&Bytes::from("v-keep")),
+                actor: victim,
+            };
         }
         assert!(matches!(
             owner

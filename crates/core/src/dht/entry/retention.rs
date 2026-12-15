@@ -294,7 +294,7 @@ impl Entry {
             .crdt
             .proofs
             .into_iter()
-            .filter(|proof| !proof.key.is_element_add())
+            .filter(|proof| !proof.key().is_element_add())
             .collect();
         Self {
             data: Vec::new(),

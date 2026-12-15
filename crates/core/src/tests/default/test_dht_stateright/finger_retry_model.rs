@@ -178,7 +178,11 @@ impl FingerRetryState {
         // merely waits or cleans up must not burn request identity space.
         let mut emitted = false;
         for action in output.actions {
-            if let TopologyAction::FindSuccessorForFix { request, .. } = action {
+            if let TopologyAction::FindSuccessor {
+                purpose: crate::dht::topology::FindSuccessorPurpose::Fix(request),
+                ..
+            } = action
+            {
                 next.emissions
                     .push((request.request_id(), now_ms, self.run_generation));
                 emitted = true;

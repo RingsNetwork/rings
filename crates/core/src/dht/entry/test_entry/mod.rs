@@ -178,7 +178,7 @@ fn test_data_topic_buffer_join_commutes_across_distinct_same_timestamp_proofs() 
     assert!(!op1.crdt.proofs.is_empty());
     assert_eq!(op1.crdt.proofs.len(), proofs2.len());
     for (p1, p2) in op1.crdt.proofs.iter().zip(proofs2.iter_mut()) {
-        p2.key = p1.key;
+        p2.target = p1.target;
         p2.claim = p1.claim;
         let p2_ref: &provenance::SignedDataMutation = p2;
         assert_ne!(p1, p2_ref);

@@ -182,6 +182,7 @@ impl OnionTcpWriter {
 #[cfg(any(test, feature = "exit"))]
 #[async_trait::async_trait]
 impl OnionWorld for OnionTcpWorld {
+    type Target = OnionProxyTarget;
     type Reader = OnionTcpReader;
     type Writer = OnionTcpWriter;
 

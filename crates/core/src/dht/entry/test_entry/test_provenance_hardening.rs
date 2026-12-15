@@ -6,6 +6,7 @@ use bytes::Bytes;
 
 use super::super::provenance_hashes_computed;
 use super::super::reset_provenance_hashes;
+#[cfg(not(target_family = "wasm"))]
 use super::super::DataProofKey;
 use super::super::ElementDigest;
 use super::super::Entry;
@@ -386,7 +387,12 @@ fn test_structural_bounds_proof_dedup_and_single_pass_payload_hashing() -> Resul
     // Tampering with one co-author proof's key fails validation cleanly.
     let mut tampered = carrier;
     if let Some(last_proof) = tampered.crdt.proofs.last_mut() {
-        last_proof.key = DataProofKey::Add(ElementDigest([0x99; 32]), last_proof.key.actor());
+        last_proof.target = crate::dht::entry::provenance::SignedMutationTarget::ElementAdd {
+            digest: ElementDigest([0x99; 32]),
+            actor: last_proof.target.actor(),
+            is_reset: last_proof.claim.kind
+                == crate::dht::entry::provenance::DataMutationOpKind::Reset,
+        };
     }
     assert!(matches!(
         tampered.validate_admissible_at(NOW_MS + 20, TEST_NETWORK_ID),
@@ -457,9 +463,13 @@ fn test_dot_retract_digest_binding_expired_delegatee_and_same_ms_hlc_retract() -
         element: keep_digest,
         dot: temp_dot,
     }];
-    swapped.crdt.proofs.retain(|p| !p.key.is_element_add());
+    swapped.crdt.proofs.retain(|p| !p.key().is_element_add());
     if let Some(rem_proof) = swapped.crdt.proofs.first_mut() {
-        rem_proof.key = DataProofKey::Remove(keep_digest, actor);
+        rem_proof.target = crate::dht::entry::provenance::SignedMutationTarget::RemoveByDot {
+            digest: keep_digest,
+            actor,
+            witness_dot: temp_dot,
+        };
     }
     assert!(matches!(
         swapped.validate_admissible_at(NOW_MS + 12, TEST_NETWORK_ID),
@@ -640,14 +650,14 @@ fn test_retract_claim_actor_binding_and_cache_capacity_error_propagation() -> Re
             &claim_bytes,
             now_ms,
         )?;
-        let forged_proof = SignedDataMutation {
-            key: DataProofKey::Remove(ElementDigest(digest), attacker_did),
-            claim: forged_claim,
-            leaf_index: 0,
-            witness_dot: Some(attacker_dot),
-            merkle_siblings: Vec::new(),
-            proof: sig,
-        };
+        let forged_proof = SignedDataMutation::try_from_parts(
+            DataProofKey::Remove(ElementDigest(digest), attacker_did),
+            forged_claim,
+            0,
+            Some(attacker_dot),
+            Vec::new(),
+            sig,
+        )?;
 
         let mut forged_tomb_entry = with_retention(
             Entry::new(topic, vec![payload.clone()], EntryKind::Data),

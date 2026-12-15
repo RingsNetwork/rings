@@ -11,7 +11,6 @@ use super::bundle::merkle_leaf_element;
 use super::bundle::merkle_leaf_element_dot;
 use super::DataMutationClaim;
 use super::DataMutationOpKind;
-use super::DataProofKey;
 use super::SignedDataMutation;
 use super::DATA_MUTATION_DOMAIN_TAG;
 use crate::delegation::DelegateeKey;
@@ -31,7 +30,7 @@ use crate::message::MessageSigner;
 fn dedup_proofs_by_slot(proofs: Vec<SignedDataMutation>) -> Result<Vec<SignedDataMutation>> {
     let mut by_slot = BTreeMap::new();
     for item in proofs {
-        let slot = canonical_proof_slot(item.key, item.witness_dot)?;
+        let slot = canonical_proof_slot(item.key(), item.witness_dot())?;
         insert_max(&mut by_slot, slot, item);
     }
     Ok(by_slot.into_values().collect())
@@ -97,19 +96,21 @@ fn sign_overwrite_proofs(
         let sig = signer.sign_at(DATA_MUTATION_DOMAIN_TAG, &bytes, now_ms)?;
         let mut proofs = Vec::with_capacity(elements.len().saturating_add(1));
         proofs.push(SignedDataMutation {
-            key: DataProofKey::Register(actor),
+            target: super::SignedMutationTarget::RegisterReset { actor },
             claim,
             leaf_index: 0,
-            witness_dot: None,
             merkle_siblings: Vec::new(),
             proof: sig.clone(),
         });
         for (idx, (elem, merkle_siblings)) in elements.into_iter().zip(branches).enumerate() {
             proofs.push(SignedDataMutation {
-                key: DataProofKey::Add(ElementDigest(elem), actor),
+                target: super::SignedMutationTarget::ElementAdd {
+                    digest: ElementDigest(elem),
+                    actor,
+                    is_reset: true,
+                },
                 claim,
                 leaf_index: u32::try_from(idx).unwrap_or(u32::MAX),
-                witness_dot: None,
                 merkle_siblings,
                 proof: sig.clone(),
             });
@@ -147,10 +148,13 @@ fn sign_extend_proofs(
             .zip(branches)
             .enumerate()
             .map(|(idx, (elem, merkle_siblings))| SignedDataMutation {
-                key: DataProofKey::Add(ElementDigest(elem), actor),
+                target: super::SignedMutationTarget::ElementAdd {
+                    digest: ElementDigest(elem),
+                    actor,
+                    is_reset: false,
+                },
                 claim,
                 leaf_index: u32::try_from(idx).unwrap_or(u32::MAX),
-                witness_dot: None,
                 merkle_siblings,
                 proof: sig.clone(),
             })
@@ -202,10 +206,13 @@ fn sign_dot_tombstone_proofs(
         .zip(branches)
         .enumerate()
         .map(|(idx, ((elem, dot), merkle_siblings))| SignedDataMutation {
-            key: DataProofKey::Remove(ElementDigest(elem), actor),
+            target: super::SignedMutationTarget::RemoveByDot {
+                digest: ElementDigest(elem),
+                actor,
+                witness_dot: dot,
+            },
             claim,
             leaf_index: u32::try_from(idx).unwrap_or(u32::MAX),
-            witness_dot: Some(dot),
             merkle_siblings,
             proof: sig.clone(),
         })
@@ -250,10 +257,12 @@ fn sign_value_tombstone_proofs(
         .zip(branches)
         .enumerate()
         .map(|(idx, (elem, merkle_siblings))| SignedDataMutation {
-            key: DataProofKey::Remove(ElementDigest(elem), actor),
+            target: super::SignedMutationTarget::RemoveByValue {
+                digest: ElementDigest(elem),
+                actor,
+            },
             claim,
             leaf_index: u32::try_from(idx).unwrap_or(u32::MAX),
-            witness_dot: None,
             merkle_siblings,
             proof: sig.clone(),
         })

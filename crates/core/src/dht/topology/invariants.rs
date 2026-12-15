@@ -76,7 +76,7 @@ impl TopologyState {
             .copied()
             .map(|pred| dist(self.local, pred))
             .collect::<Vec<_>>();
-        self.predecessor != Some(self.local)
+        self.predecessor() != Some(self.local)
             && self.predecessors.iter().all(|&pred| pred != self.local)
             && distances
                 .iter()
@@ -138,7 +138,7 @@ impl TopologyState {
     /// the finger clause ranges over the slots this state actually carries.
     pub(crate) fn is_chord_fixpoint_of(&self, members: &[Did], capacity: usize) -> bool {
         self.successors == successors(members, self.local, capacity)
-            && self.predecessor == predecessor(members, self.local)
+            && self.predecessor() == predecessor(members, self.local)
             && self
                 .fingers
                 .iter()

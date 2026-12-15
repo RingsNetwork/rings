@@ -109,7 +109,7 @@ fn applied(replica: &Option<Entry>, op: &EntryOperation, now_ms: u128) -> Result
         .register
         .map(|r| r.actor)
         .or_else(|| op.entry().crdt.dots.first().map(|d| d.version.actor))
-        .or_else(|| op.entry().crdt.proofs.first().map(|p| p.key.actor()))
+        .or_else(|| op.entry().crdt.proofs.first().map(|p| p.key().actor()))
         .unwrap_or(Did::from(OWNER));
     local.operate(now_ms, op.clone(), actor)
 }

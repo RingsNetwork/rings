@@ -1,13 +1,13 @@
 //! Equality with the AEZ v5 reference implementation on the committed known-answer vectors
 //! (`vectors/reference.txt`, emitted by `vectors/generate.c` over the official `ref/` code).
 
+use core::num::NonZeroUsize;
+
 use super::witness;
 use crate::Aez;
 use crate::DecryptError;
-use crate::EncryptError;
 use crate::Inauthentic;
 use crate::Tweak;
-use crate::ZeroExpansion;
 use crate::KEY_BYTES;
 
 /// The fixture: one vector per line, `key nonce ad tau message ciphertext`.
@@ -73,36 +73,47 @@ fn reference() -> Vec<Vector> {
     vectors
 }
 
+/// Verify `encrypt` and `decrypt` against a `τ > 0` reference vector.
+fn assert_authenticated_vector(
+    aez: &Aez,
+    tweak: Tweak<'_>,
+    expansion: NonZeroUsize,
+    vector: &Vector,
+    index: usize,
+) {
+    let mut buffer = vector.message.clone();
+    // Prefill the authenticator slot with a non-zero sentinel to prove `encrypt` overwrites it.
+    buffer.resize(vector.message.len() + expansion.get(), 0xa5);
+    aez.encrypt(tweak, expansion, &mut buffer).unwrap();
+    assert_eq!(buffer, vector.ciphertext, "encrypt, vector {index}");
+    let plaintext = aez.decrypt(tweak, expansion, &mut buffer).unwrap();
+    assert_eq!(
+        plaintext,
+        vector.message.as_slice(),
+        "decrypt, vector {index}"
+    );
+}
+
+/// Verify `encipher` and `decipher` against a `τ = 0` reference vector.
+fn assert_unauthenticated_vector(aez: &Aez, tweak: Tweak<'_>, vector: &Vector, index: usize) {
+    let mut buffer = vector.message.clone();
+    aez.encipher(tweak, &mut buffer);
+    assert_eq!(buffer, vector.ciphertext, "encipher, vector {index}");
+    aez.decipher(tweak, &mut buffer);
+    assert_eq!(buffer, vector.message, "decipher, vector {index}");
+}
+
 witness! {
     /// Law: `encrypt = Encrypt_ref` and `decrypt = Decrypt_ref` on every `τ > 0` vector (for any
     /// initial slot content), and `encipher` / `decipher` agree with `Encrypt_ref` / `Decrypt_ref`
-    /// on every `τ = 0` vector while `encrypt` / `decrypt` refuse `τ = 0`.
+    /// on every `τ = 0` vector.
     fn encrypt_and_decrypt_agree_with_the_reference_code() {
         for (index, vector) in reference().iter().enumerate() {
             vector.with(|aez, tweak| {
-                if vector.expansion == 0 {
-                    let mut buffer = vector.message.clone();
-                    assert_eq!(
-                        aez.encrypt(tweak, 0, &mut buffer),
-                        Err(EncryptError::ZeroExpansion(ZeroExpansion)),
-                        "encrypt zero refusal, vector {index}"
-                    );
-                    assert_eq!(
-                        aez.decrypt(tweak, 0, &mut buffer).map(|_| ()),
-                        Err(DecryptError::ZeroExpansion(ZeroExpansion)),
-                        "decrypt zero refusal, vector {index}"
-                    );
-                    aez.encipher(tweak, &mut buffer);
-                    assert_eq!(buffer, vector.ciphertext, "encipher, vector {index}");
-                    aez.decipher(tweak, &mut buffer);
-                    assert_eq!(buffer, vector.message, "decipher, vector {index}");
+                if let Some(expansion) = NonZeroUsize::new(vector.expansion) {
+                    assert_authenticated_vector(aez, tweak, expansion, vector, index);
                 } else {
-                    let mut buffer = vector.message.clone();
-                    buffer.resize(vector.message.len() + vector.expansion, 0xa5);
-                    aez.encrypt(tweak, vector.expansion, &mut buffer).unwrap();
-                    assert_eq!(buffer, vector.ciphertext, "encrypt, vector {index}");
-                    let plaintext = aez.decrypt(tweak, vector.expansion, &mut buffer).unwrap();
-                    assert_eq!(plaintext, vector.message.as_slice(), "decrypt, vector {index}");
+                    assert_unauthenticated_vector(aez, tweak, vector, index);
                 }
             });
         }
@@ -113,12 +124,13 @@ witness! {
     /// probability `2^−8` by design, so those vectors are excluded.)
     fn single_bit_changes_are_rejected_and_zeroized() {
         for (index, vector) in reference().iter().enumerate().filter(|(_, v)| v.expansion >= 4) {
+            let expansion = NonZeroUsize::new(vector.expansion).unwrap();
             let stride = vector.ciphertext.len().div_ceil(8).max(1);
             for position in (0..vector.ciphertext.len()).step_by(stride) {
                 vector.with(|aez, tweak| {
                     let mut buffer = vector.ciphertext.clone();
                     buffer[position] ^= 1 << (position % 8);
-                    let result = aez.decrypt(tweak, vector.expansion, &mut buffer).map(|_| ());
+                    let result = aez.decrypt(tweak, expansion, &mut buffer).map(|_| ());
                     assert_eq!(
                         result,
                         Err(DecryptError::Inauthentic(Inauthentic)),

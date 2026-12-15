@@ -64,7 +64,7 @@ fn test_multi_predecessor_rectification_retains_sub_ring_predecessors_and_supers
         DEFAULT_SUCCESSOR_CAPACITY,
     )
     .state;
-    assert_eq!(after_b.predecessor, Some(b));
+    assert_eq!(after_b.predecessor(), Some(b));
     assert_eq!(after_b.predecessors, vec![b]);
 
     // Closer joiner `E(40)` supersedes `B(30)`.
@@ -74,7 +74,7 @@ fn test_multi_predecessor_rectification_retains_sub_ring_predecessors_and_supers
         DEFAULT_SUCCESSOR_CAPACITY,
     )
     .state;
-    assert_eq!(after_e.predecessor, Some(e));
+    assert_eq!(after_e.predecessor(), Some(e));
     assert_eq!(after_e.predecessors, vec![e]);
 
     // Sub-ring predecessor `B(30)` re-notifies on its next tick and is retained behind `E(40)`.
@@ -84,7 +84,7 @@ fn test_multi_predecessor_rectification_retains_sub_ring_predecessors_and_supers
         DEFAULT_SUCCESSOR_CAPACITY,
     )
     .state;
-    assert_eq!(converged.predecessor, Some(e));
+    assert_eq!(converged.predecessor(), Some(e));
     assert_eq!(converged.predecessors, vec![e, b]);
     assert!(converged.references(e));
     assert!(converged.references(b));
@@ -215,7 +215,7 @@ fn test_two_node_predecessor_is_pruned_when_ring_expands() {
     )
     .state;
     assert_eq!(expanded.successors, vec![head, third]);
-    assert_eq!(expanded.predecessor, None);
+    assert_eq!(expanded.predecessor(), None);
     assert!(expanded.predecessors.is_empty());
 }
 

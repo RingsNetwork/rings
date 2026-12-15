@@ -214,6 +214,14 @@ impl ExternalRpcHandler {
             data: None,
         })?;
 
+        if !method.is_external_allowed() {
+            return Err(Error {
+                code: ErrorCode::InvalidRequest,
+                message: format!("method {} is not allowed", method.as_str()),
+                data: None,
+            });
+        }
+
         match method {
             Method::AnswerOffer => {
                 let req = serde_json::from_value::<AnswerOfferRequest>(params)

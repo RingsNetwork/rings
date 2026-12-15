@@ -79,13 +79,13 @@ pub fn successor_head(state: &TopologyState) -> Option<Did> {
 /// and length 1 on a 2-node ring where `predecessor == successor_head`.
 pub fn leave_targets(state: &TopologyState) -> Vec<Did> {
     state
-        .predecessor
+        .predecessor()
         .into_iter()
         .chain(successor_head(state))
         .chain(state.predecessors.iter().copied())
         .filter(|&candidate| candidate != state.local)
         .fold(
-            Vec::with_capacity(state.predecessors.len().saturating_add(2)),
+            Vec::with_capacity(state.predecessors.len().saturating_add(1)),
             |mut targets, candidate| {
                 push_unique(&mut targets, candidate);
                 targets
@@ -103,7 +103,7 @@ impl TopologyState {
     /// Whether `self` represents a two-node wrapping ring with `head`: `predecessor` is either
     /// absent or `head`, and no referenced topology slot names a peer other than `head`.
     fn is_two_node_ring_with(&self, head: Did) -> bool {
-        self.predecessor.is_none_or(|pred| pred == head)
+        self.predecessor().is_none_or(|pred| pred == head)
             && self.referenced_slots().all(|peer| peer == head)
     }
 
@@ -150,7 +150,7 @@ pub fn can_rectify_predecessor(state: &TopologyState, candidate: Did) -> bool {
 /// Correct predecessor value after one topology-aware rectify transition.
 pub fn rectify_predecessor_in(state: &TopologyState, candidate: Did) -> Option<Did> {
     let current = state
-        .predecessor
+        .predecessor()
         .filter(|&cur| can_rectify_predecessor(state, cur));
     Some(candidate)
         .filter(|&cand| can_rectify_predecessor(state, cand))
@@ -181,7 +181,6 @@ pub fn rectify_predecessors_in(state: &TopologyState, candidate: Did, capacity: 
         .predecessors
         .iter()
         .copied()
-        .chain(state.predecessor)
         .filter(|&peer| can_rectify_predecessor(state, peer))
         .fold(Vec::new(), |mut acc, peer| {
             push_unique(&mut acc, peer);
@@ -208,7 +207,7 @@ pub fn rectify_predecessors_in(state: &TopologyState, candidate: Did, capacity: 
     }
 }
 
-/// Re-validate and prune `state.predecessor` and `state.predecessors` against the updated
+/// Re-validate and prune `state.predecessors` against the updated
 /// topology (`can_rectify_predecessor`), retiring any predecessor that now lies inside
 /// `(local, head)` or equals `head` after a two-node ring expands.
 pub(super) fn prune_predecessors(state: &mut TopologyState, capacity: usize) {
@@ -216,7 +215,6 @@ pub(super) fn prune_predecessors(state: &mut TopologyState, capacity: usize) {
         .predecessors
         .iter()
         .copied()
-        .chain(state.predecessor)
         .filter(|&peer| can_rectify_predecessor(state, peer))
         .fold(Vec::new(), |mut acc, peer| {
             push_unique(&mut acc, peer);
@@ -224,7 +222,6 @@ pub(super) fn prune_predecessors(state: &mut TopologyState, capacity: usize) {
         });
     valid.sort_by_key(|&peer| std::cmp::Reverse(dist(state.local, peer)));
     valid.truncate(capacity);
-    state.predecessor = valid.first().copied();
     state.predecessors = valid;
 }
 

@@ -67,7 +67,8 @@ impl LoopNode {
     ) -> Result<Self> {
         let processor = Arc::new(prepare_processor_with_onion_role(role).await);
         let provider = Arc::new(Provider::from_processor(Arc::clone(&processor)));
-        let runtime = OnionRuntime::install_with(&provider.extensions(), algebra)?;
+        let config = processor.onion_runtime_config();
+        let runtime = OnionRuntime::install_with(&provider.extensions(), config, algebra)?;
         provider.set_backend()?;
         Ok(Self { processor, runtime })
     }
@@ -204,6 +205,7 @@ pub(super) struct EchoWriter(Option<mpsc::UnboundedSender<Bytes>>);
 
 #[async_trait::async_trait]
 impl OnionWorld for EchoWorld {
+    type Target = OnionProxyTarget;
     type Reader = EchoReader;
     type Writer = EchoWriter;
 
@@ -259,6 +261,7 @@ pub(super) struct SourceWriter;
 
 #[async_trait::async_trait]
 impl OnionWorld for SourceWorld {
+    type Target = OnionProxyTarget;
     type Reader = SourceReader;
     type Writer = SourceWriter;
 

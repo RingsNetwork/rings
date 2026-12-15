@@ -15,6 +15,7 @@ use super::WebrtcTransport;
 use crate::connection_ref::ConnectionRef;
 use crate::core::callback::TransportCallback;
 use crate::core::transport::ConnectionInterface;
+use crate::core::transport::ConnectionInterfaceExt;
 use crate::core::transport::TransportInterface;
 use crate::error::Result;
 

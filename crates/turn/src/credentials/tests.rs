@@ -82,7 +82,7 @@ fn turn_ticket_authority_supports_all_eight_account_schemes_including_ml_dsa_and
         SigningSecretKey::Secp256k1(secp.clone()),
         SigningSecretKey::Eip191(secp.clone()),
         SigningSecretKey::Bip137(secp.clone()),
-        SigningSecretKey::Secp256r1(secp),
+        SigningSecretKey::random_secp256r1().unwrap(),
         SigningSecretKey::random_ed25519(),
         SigningSecretKey::random_bls12381().unwrap(),
         SigningSecretKey::random_ml_dsa_44(),

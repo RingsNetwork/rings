@@ -120,22 +120,46 @@ const ONION_EXIT_OPEN_TIMEOUT: Duration = Duration::from_secs(31);
 /// the session closed.
 const ONION_EXIT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The world one symbol's sessions talk to: sockets for `tcp`, a fetch for `https`.
+/// Target descriptor parsed from raw canonical wire bytes by an [`OnionWorld`].
+pub(crate) trait OnionWorldTarget: std::fmt::Debug + MaybeSendSync + Sized {
+    /// Parse raw canonical target authority bytes into this world's typed target.
+    fn parse_raw(raw: &[u8]) -> Option<Self>;
+
+    /// Check whether `policy` admits opening this target.
+    fn admitted_by(&self, policy: &OnionExitPolicy) -> bool;
+}
+
+impl OnionWorldTarget for OnionProxyTarget {
+    fn parse_raw(raw: &[u8]) -> Option<Self> {
+        std::str::from_utf8(raw)
+            .ok()
+            .and_then(|authority| Self::parse_authority(authority).ok())
+    }
+
+    fn admitted_by(&self, policy: &OnionExitPolicy) -> bool {
+        policy.allows_target(self)
+    }
+}
+
+/// The world one symbol's sessions talk to: sockets for `tcp`, a fetch for `https`, UDP bind
+/// modes for `udp`.
 #[cfg_attr(rings_browser, async_trait::async_trait(?Send))]
 #[cfg_attr(rings_native, async_trait::async_trait)]
 pub(crate) trait OnionWorld: MaybeSendSync + 'static {
+    /// Typed open target parsed from canonical wire authority bytes.
+    type Target: OnionWorldTarget;
     /// The world's read half.
     type Reader: OnionWorldReader;
     /// The world's write half.
     type Writer: OnionWorldWriter;
 
     /// Whether `policy` admits opening a session of this world at `target`.
-    fn admits_open(&self, policy: &OnionExitPolicy, target: &OnionProxyTarget) -> bool {
-        policy.allows_target(target)
+    fn admits_open(&self, policy: &OnionExitPolicy, target: &Self::Target) -> bool {
+        target.admitted_by(policy)
     }
 
     /// Open the world at `target`, already admitted by the exit policy.
-    async fn open(&self, target: &OnionProxyTarget) -> Result<(Self::Reader, Self::Writer)>;
+    async fn open(&self, target: &Self::Target) -> Result<(Self::Reader, Self::Writer)>;
 }
 
 /// The read half of one session's world. It records every byte it reads against the exit's
@@ -827,11 +851,9 @@ async fn open<W: OnionWorld>(
     shared: &OnionExitShared<W>,
     target: &[u8],
 ) -> Option<OnionOpenWorld<W>> {
-    let target = std::str::from_utf8(target)
-        .ok()
-        .and_then(|authority| OnionProxyTarget::parse_authority(authority).ok())?;
+    let target = W::Target::parse_raw(target)?;
     if !shared.world.admits_open(&shared.policy, &target) {
-        tracing::debug!(target = %target.authority(), "onion exit policy refuses a target");
+        tracing::debug!(?target, "onion exit policy refuses a target");
         return None;
     }
     let open_fut = shared.world.open(&target).fuse();
@@ -848,11 +870,11 @@ async fn open<W: OnionWorld>(
             pending_writes: VecDeque::new(),
         }),
         Some(Err(error)) => {
-            tracing::debug!(target = %target.authority(), %error, "onion exit world refused");
+            tracing::debug!(?target, %error, "onion exit world refused");
             None
         }
         None => {
-            tracing::debug!(target = %target.authority(), "onion exit world open timed out");
+            tracing::debug!(?target, "onion exit world open timed out");
             None
         }
     }
@@ -910,6 +932,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl OnionWorld for CountingWorld {
+        type Target = OnionProxyTarget;
         type Reader = Empty;
         type Writer = Empty;
 
@@ -1194,6 +1217,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl OnionWorld for PendingWriteWorld {
+        type Target = OnionProxyTarget;
         type Reader = Empty;
         type Writer = PendingWriter;
 
@@ -1511,6 +1535,7 @@ mod tests {
 
         #[async_trait::async_trait]
         impl OnionWorld for StalledSocketWorld {
+            type Target = OnionProxyTarget;
             type Reader = OnionTcpReader;
             type Writer = OnionTcpWriter;
 

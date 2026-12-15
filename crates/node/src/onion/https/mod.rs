@@ -198,6 +198,7 @@ pub(crate) struct OnionHttpsReader {
 #[cfg_attr(rings_browser, async_trait::async_trait(?Send))]
 #[cfg_attr(rings_native, async_trait::async_trait)]
 impl OnionWorld for OnionHttpsWorld {
+    type Target = OnionProxyTarget;
     type Reader = OnionHttpsReader;
     type Writer = OnionHttpsWriter;
 

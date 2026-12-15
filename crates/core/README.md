@@ -51,7 +51,7 @@ Core authenticates, replay-checks, and delivers application payloads through its
 
 # Migration Notes
 
-- `Delegation::delegator_pubkey()` now only returns legacy secp256k1-compatible account public keys. For secp256r1, Ed25519, BLS12-381, ML-DSA-44, and SLH-DSA-SHA2-128s accounts, use `Delegation::delegator_verification_pubkey()` or `Delegation::delegator_verifier()`.
+- `Delegation::delegator_pubkey()` now only returns legacy secp256k1-compatible account public keys. For secp256r1, Ed25519, BLS12-381, ML-DSA-44, and SLH-DSA-SHA2-128s accounts, use `Delegation::delegator_verification_pubkey()` or `Delegation::delegator()`.
 
 # Features
 

@@ -46,6 +46,8 @@ pub(crate) use provenance::reset_provenance_hashes;
 pub(crate) use provenance::DataProofKey;
 use provenance::RetractionWitness;
 pub use provenance::SignedDataMutation;
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) use provenance::SignedMutationTarget;
 pub(crate) use retention::AdmittedEntry;
 
 /// DHT storage entry categories.
@@ -508,7 +510,7 @@ impl Entry {
     fn raw_buffer(&self) -> Result<DataTopicBuffer> {
         let mut proofs = BTreeMap::new();
         for proof in &self.crdt.proofs {
-            insert_max(&mut proofs, proof.key, proof.clone());
+            insert_max(&mut proofs, proof.key(), proof.clone());
         }
         let mut register = None;
         let mut co_registers = BTreeMap::new();
@@ -805,11 +807,13 @@ impl Entry {
                 let digest = ElementDigest(crate::ecc::keccak256(value.as_ref()));
                 let key = DataProofKey::Remove(digest, actor);
                 let Some(exact) = other.crdt.proofs.iter().find(|p| {
-                    p.key == key && p.claim.did == self.did && p.claim.version.is_authored_by(actor)
+                    p.key() == key
+                        && p.claim.did == self.did
+                        && p.claim.version.is_authored_by(actor)
                 }) else {
                     continue;
                 };
-                let auth_dot = match exact.witness_dot {
+                let auth_dot = match exact.witness_dot() {
                     Some(dot) => dot,
                     None => EntryDot {
                         version: exact.claim.version,

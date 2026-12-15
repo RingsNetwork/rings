@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rings_transport::core::callback::TransportCallback;
+#[cfg(feature = "browser_chrome_test")]
 use rings_transport::core::transport::ConnectionInterface;
+use rings_transport::core::transport::ConnectionInterfaceExt;
 use rings_transport::core::transport::SharedTransport;
 use rings_transport::core::transport::TransportConnectionState;
 use wasm_bindgen::JsValue;

@@ -148,12 +148,26 @@ enum OnionExitPhase {
     Unbound,
     /// The world is being opened.
     Opening,
-    /// The world is open; `acked` once `data(0, 0, ε)` has been replied.
-    Open {
-        /// Whether the open ack has left.
-        acked: bool,
+    /// The world is open, waiting for credit to send the open ack `data(0, 0, ε)`.
+    PendingAck,
+    /// The world is open and the open ack has left; carries the echo rule's `last_reply_ms`.
+    Acked {
+        /// Departure timestamp of the last reply in milliseconds.
+        last_reply_ms: u128,
     },
     /// The session is over; every later input is ignored.
+    Closed,
+}
+
+/// World-to-client read-direction state, eliminating the illegal `(eof_held, read_closed)`
+/// cross-term.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WorldReadState {
+    /// The world stream is still open for reading.
+    Active,
+    /// The world reached EOF and its `fin` reply is waiting to drain behind held bytes / credit.
+    EofHeld,
+    /// The world's `fin` has been replied.
     Closed,
 }
 
@@ -181,19 +195,14 @@ pub(crate) struct OnionExitSession {
     reply: Option<OnionSequence>,
     /// World bytes read and not yet replied, in order.
     held: VecDeque<Bytes>,
-    /// Whether the world's stream has ended and its `fin` is not yet replied.
-    eof_held: bool,
-    /// Whether the world's stream has ended (`fin` replied).
-    read_closed: bool,
+    /// World-to-client read-direction state.
+    world_read: WorldReadState,
     /// Whether the client's stream has ended (`fin` applied).
     write_closed: bool,
     /// The arrival of the last forward loop.
     last_forward_ms: u128,
     /// The arrival of the first forward loop.
     created_ms: u128,
-    /// The departure of the last reply, the echo rule's state; meaningful once acked, since
-    /// the ack is the first reply.
-    last_reply_ms: u128,
 }
 
 impl OnionExitSession {
@@ -221,12 +230,10 @@ impl OnionExitSession {
             pool,
             reply: Some(OnionSequence::FIRST),
             held: VecDeque::new(),
-            eof_held: false,
-            read_closed: false,
+            world_read: WorldReadState::Active,
             write_closed: false,
             last_forward_ms: now_ms,
             created_ms: now_ms,
-            last_reply_ms: now_ms,
         }
     }
 
@@ -238,7 +245,7 @@ impl OnionExitSession {
     /// Whether both directions of the session's stream ended cleanly (`fin` from the client and
     /// `fin` replied for the world's `eof`).
     pub(crate) const fn completed_cleanly(&self) -> bool {
-        self.read_closed && self.write_closed
+        matches!(self.world_read, WorldReadState::Closed) && self.write_closed
     }
 
     /// Whether the session has gone `V` without a forward loop at `now`.
@@ -307,7 +314,7 @@ impl OnionExitSession {
             return effects;
         }
         if opened {
-            self.phase = OnionExitPhase::Open { acked: false };
+            self.phase = OnionExitPhase::PendingAck;
             self.flush_ack(now_ms, &mut effects);
         } else {
             self.abort(now_ms, &mut effects);
@@ -320,8 +327,8 @@ impl OnionExitSession {
     /// ended, world bytes still held, or `Q_{h,ς} = ∅`, Invariant Credit).
     pub(crate) fn reply_capacity(&mut self, now_ms: u128) -> Option<usize> {
         match self.phase {
-            OnionExitPhase::Open { acked: true }
-                if !self.read_closed && !self.eof_held && self.held.is_empty() =>
+            OnionExitPhase::Acked { .. }
+                if self.world_read == WorldReadState::Active && self.held.is_empty() =>
             {
                 self.pool.least_class(now_ms).map(OnionFrame::data_capacity)
             }
@@ -333,13 +340,15 @@ impl OnionExitSession {
     /// there is (Law Totality).
     pub(crate) fn world(&mut self, now_ms: u128, read: OnionWorldRead) -> Vec<OnionExitEffect> {
         let mut effects = Vec::new();
-        if !matches!(self.phase, OnionExitPhase::Open { acked: true }) || self.read_closed {
+        if !matches!(self.phase, OnionExitPhase::Acked { .. })
+            || self.world_read == WorldReadState::Closed
+        {
             return effects;
         }
         match read {
             OnionWorldRead::Bytes(bytes) if bytes.is_empty() => {}
             OnionWorldRead::Bytes(bytes) => self.held.push_back(bytes),
-            OnionWorldRead::Eof => self.eof_held = true,
+            OnionWorldRead::Eof => self.world_read = WorldReadState::EofHeld,
         }
         self.drain(now_ms, &mut effects);
         effects
@@ -360,7 +369,7 @@ impl OnionExitSession {
         } else if self.forward.expire(now_ms).is_err() {
             self.abort(now_ms, &mut effects);
         } else if now_ms.saturating_sub(self.last_forward_ms) >= ONION_ADMISSION_WINDOW_MS
-            || (self.read_closed && self.write_closed)
+            || self.completed_cleanly()
         {
             self.close(&mut effects);
         }
@@ -437,7 +446,7 @@ impl OnionExitSession {
             (_, OnionStreamFrame::Fin { .. }) => {
                 self.write_closed = true;
                 effects.push(OnionExitEffect::ShutdownWrite);
-                if self.read_closed {
+                if self.world_read == WorldReadState::Closed {
                     self.close(effects);
                 }
             }
@@ -453,8 +462,12 @@ impl OnionExitSession {
 
     /// Reply the open ack `data(0, 0, ε)` if it is pending and a block is available.
     fn flush_ack(&mut self, now_ms: u128, effects: &mut Vec<OnionExitEffect>) {
-        if self.phase == (OnionExitPhase::Open { acked: false }) && !self.pool.is_empty(now_ms) {
-            self.phase = OnionExitPhase::Open { acked: true };
+        if self.phase == OnionExitPhase::PendingAck && !self.pool.is_empty(now_ms) {
+            // Transition to `Acked` before `reply_frame` so `last_reply_ms` is initialized and
+            // updated in lockstep with the outgoing ack frame.
+            self.phase = OnionExitPhase::Acked {
+                last_reply_ms: now_ms,
+            };
             self.reply_frame(
                 now_ms,
                 |sequence| OnionFrame::Data {
@@ -470,7 +483,7 @@ impl OnionExitSession {
     /// Reply the held world bytes, each block carrying at most its own capacity, and then the
     /// held end of stream, while blocks last (see the module diagram).
     fn drain(&mut self, now_ms: u128, effects: &mut Vec<OnionExitEffect>) {
-        if !matches!(self.phase, OnionExitPhase::Open { acked: true }) {
+        if !matches!(self.phase, OnionExitPhase::Acked { .. }) {
             return;
         }
         while let Some(capacity) = self.pool.least_class(now_ms).map(OnionFrame::data_capacity) {
@@ -494,9 +507,11 @@ impl OnionExitSession {
                 effects,
             );
         }
-        if self.held.is_empty() && self.eof_held && !self.pool.is_empty(now_ms) {
-            self.eof_held = false;
-            self.read_closed = true;
+        if self.held.is_empty()
+            && self.world_read == WorldReadState::EofHeld
+            && !self.pool.is_empty(now_ms)
+        {
+            self.world_read = WorldReadState::Closed;
             self.reply_frame(
                 now_ms,
                 |sequence| OnionFrame::Fin {
@@ -516,9 +531,11 @@ impl OnionExitSession {
     /// the ack, after the world's `fin`, or with `Q_{h,ς} = ∅` (the loop's block was refused),
     /// since a reply that cannot leave would close the session.
     fn echo(&mut self, now_ms: u128, effects: &mut Vec<OnionExitEffect>) {
-        let quiet = self.phase == (OnionExitPhase::Open { acked: true })
-            && !self.read_closed
-            && now_ms.saturating_sub(self.last_reply_ms) >= ONION_SESSION_ECHO_HORIZON_MS
+        let quiet = matches!(
+            self.phase,
+            OnionExitPhase::Acked { last_reply_ms }
+                if now_ms.saturating_sub(last_reply_ms) >= ONION_SESSION_ECHO_HORIZON_MS
+        ) && self.world_read != WorldReadState::Closed
             && !self.pool.is_empty(now_ms);
         if quiet {
             self.reply_frame(
@@ -541,12 +558,13 @@ impl OnionExitSession {
         if self.is_closed() {
             return;
         }
-        if self.read_closed {
+        if self.world_read == WorldReadState::Closed {
             self.close(effects);
             return;
         }
         self.held.clear();
-        self.eof_held = false;
+        // Clear any pending `EofHeld` so an aborted session never reports `completed_cleanly`.
+        self.world_read = WorldReadState::Active;
         self.reply_frame(now_ms, |sequence| OnionFrame::Abort { sequence }, effects);
         self.close(effects);
     }
@@ -566,7 +584,9 @@ impl OnionExitSession {
         };
         let frame = frame(sequence);
         self.reply = sequence.next();
-        self.last_reply_ms = now_ms;
+        if let OnionExitPhase::Acked { last_reply_ms } = &mut self.phase {
+            *last_reply_ms = now_ms;
+        }
         effects.push(OnionExitEffect::Reply {
             frame,
             surb: Box::new(surb),

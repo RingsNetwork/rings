@@ -130,13 +130,12 @@ impl TurnClientProof {
                 Ok((delegation.delegator_did(), cap_ms))
             }
             Self::Account { account, signature } => {
-                let verifier = account.account_verifier();
-                if !verifier.verify(transcript, signature) {
+                if !account.verify(transcript, signature) {
                     return Err(Error::Crypto(
                         rings_core::crypto::error::CryptoError::VerifySignatureFailed,
                     ));
                 }
-                Ok((verifier.did(), u64::MAX))
+                Ok((account.did(), u64::MAX))
             }
         }
     }
