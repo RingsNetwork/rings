@@ -70,7 +70,7 @@ impl RemoteRpcProxy {
     /// Kleisli validation pipeline (scheme -> authority/path/query/fragment -> host/port ->
     /// native proxy builder).
     pub fn parse(url: &str) -> Result<Self> {
-        reqwest::Url::parse(url)
+        let parsed = reqwest::Url::parse(url)
             .map_err(|error| Error::InvalidConfig(format!("invalid remote_rpc_proxy_url: {error}")))
             .and_then(|parsed| {
                 matches!(parsed.scheme(), "http" | "https")
@@ -104,9 +104,10 @@ impl RemoteRpcProxy {
                             "remote_rpc_proxy_url must include a host and usable port".to_string(),
                         )
                     })
-            })
-            .and_then(Self::validate_native_proxy)
-            .map(Self)
+            })?;
+        #[cfg(rings_native)]
+        let parsed = Self::validate_native_proxy(parsed)?;
+        Ok(Self(parsed))
     }
 
     /// Validates that `parsed` can construct a `reqwest::Proxy` on native targets.
@@ -115,13 +116,6 @@ impl RemoteRpcProxy {
         reqwest::Proxy::all(parsed.as_str())
             .map(|_| parsed)
             .map_err(|error| Error::InvalidConfig(format!("invalid remote_rpc_proxy_url: {error}")))
-    }
-
-    /// Passes `parsed` through unchanged on non-native targets where `reqwest::Proxy` is unused.
-    #[cfg(not(rings_native))]
-    #[allow(clippy::unnecessary_wraps)]
-    const fn validate_native_proxy(parsed: reqwest::Url) -> Result<reqwest::Url> {
-        Ok(parsed)
     }
 
     /// The proxy URL as a string.

@@ -246,23 +246,45 @@ impl OnionLinkWitness {
     }
 }
 
+/// Configuration for [`OnionCircuitShell::new_with_capabilities`].
+pub(crate) struct OnionCircuitShellConfig {
+    /// Whether this node registers as an onion relay.
+    pub(crate) relays: bool,
+    /// Current onion process epoch cell.
+    pub(crate) epoch: OnionProcessEpochCell,
+    /// Connection registry capacity bounding the link table.
+    pub(crate) registry_capacity: NonZeroUsize,
+    /// Shared slot roster from `PeerRing`.
+    pub(crate) slot_roster: Arc<SlotRoster>,
+    /// Client tag table shared with sessions.
+    pub(crate) tags: OnionClientTags,
+    /// Outbound onion link sender.
+    pub(crate) link_sender: OnionLinkSender,
+    /// Installed onion exit algebra.
+    pub(crate) algebra: OnionAlgebra,
+    /// Explicit clock capability.
+    pub(crate) clock: SharedClock,
+    /// Explicit RNG capability.
+    pub(crate) rng: SharedRng,
+}
+
 impl OnionCircuitShell {
     /// Build a shell over the node's epoch with explicit `clock` and `rng` capabilities for
     /// deterministic replay, with a link table of `2·𝓡` for the connection registry capacity
     /// `registry_capacity`, sharing `slot_roster` with the node's `PeerRing` and `tags` and
     /// `link_sender` with the node's sessions.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_with_capabilities(
-        relays: bool,
-        epoch: OnionProcessEpochCell,
-        registry_capacity: NonZeroUsize,
-        slot_roster: Arc<SlotRoster>,
-        tags: OnionClientTags,
-        link_sender: OnionLinkSender,
-        algebra: OnionAlgebra,
-        clock: SharedClock,
-        rng: SharedRng,
-    ) -> Self {
+    pub(crate) fn new_with_capabilities(config: OnionCircuitShellConfig) -> Self {
+        let OnionCircuitShellConfig {
+            relays,
+            epoch,
+            registry_capacity,
+            slot_roster,
+            tags,
+            link_sender,
+            algebra,
+            clock,
+            rng,
+        } = config;
         let filter_key = OnionReplayFilterKey::from_rng(&mut rng.lock_rng());
         let admission = OnionAdmissionState::new(epoch.get(), filter_key, registry_capacity)
             .with_slot_roster(slot_roster);

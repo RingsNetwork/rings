@@ -3,6 +3,7 @@
 //! configuration does.
 
 #![allow(
+    clippy::allow_attributes,
     clippy::expect_used,
     clippy::indexing_slicing,
     clippy::panic,

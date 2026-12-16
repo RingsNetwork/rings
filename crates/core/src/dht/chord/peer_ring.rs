@@ -387,7 +387,7 @@ impl PeerRing {
 
     /// This ring with `storage` as the store of the data namespace's remove sides (#920).
     pub fn with_removal_storage(mut self, storage: RemovalStorage) -> Self {
-        self.removal_storage = Arc::new(storage);
+        self.removal_storage = rings_runtime::shared(storage);
         self
     }
 

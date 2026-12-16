@@ -221,7 +221,7 @@ impl OnionInvokeRegistry {
             .unwrap_or_default();
         Self {
             offered_policies: Arc::new(offered_policies),
-            entries: Arc::new(RwLock::new(BTreeMap::new())),
+            entries: rings_runtime::shared(RwLock::new(BTreeMap::new())),
             accounting: OnionInvokeAccounting::default(),
             link_sender,
             clock,

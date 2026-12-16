@@ -310,10 +310,6 @@ pub fn encode_custom_frame(payload: Bytes) -> Option<Bytes> {
 }
 
 /// Encode a transport-private [`LaneSignal`] credit control frame (`tag = 4`).
-#[cfg_attr(
-    not(any(feature = "native-webrtc", feature = "web-sys-webrtc", test)),
-    allow(dead_code)
-)]
 pub(crate) fn encode_credit_frame(signal: &LaneSignal) -> rings_codec::Result<Bytes> {
     let body = rings_codec::serialize(signal)?;
     let mut wire = Vec::with_capacity(FRAME_HEADER_LEN.saturating_add(body.len()));

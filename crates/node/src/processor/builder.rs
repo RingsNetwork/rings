@@ -233,7 +233,7 @@ impl NodeBuilder {
 
     /// Set the measure for the processor.
     pub fn measure(mut self, implement: PeriodicMeasure) -> Self {
-        self.measure = Some(Arc::new(implement));
+        self.measure = Some(rings_runtime::shared(implement));
         self
     }
 
@@ -450,7 +450,7 @@ impl NodeBuilder {
         swarm_builder = swarm_builder.relay_replication(relay_replication);
         swarm_builder = swarm_builder.origin_quota(self.origin_quota);
         let observer: rings_core::swarm::observer::SharedSwarmObserver = match self.observer {
-            Some(extra) => Arc::new(ChainedObserver {
+            Some(extra) => rings_runtime::shared(ChainedObserver {
                 first: observability.clone(),
                 second: extra,
             }),
@@ -463,13 +463,13 @@ impl NodeBuilder {
             let implementation: MeasureImpl = measure.clone();
             swarm_builder = swarm_builder.measure(implementation);
         }
-        let swarm = Arc::new(swarm_builder.build());
+        let swarm = rings_runtime::shared(swarm_builder.build());
         let local_did = swarm.did();
         let session_keys = Arc::new(SessionKeyRing::new_with_rng(
             delegatee_key,
             &mut swarm.rng().lock_rng(),
         ));
-        let onion_entry_guards = Arc::new(OnionEntryGuards::new_for_did(
+        let onion_entry_guards = rings_runtime::shared(OnionEntryGuards::new_for_did(
             onion_entry_guard_storage,
             local_did,
         ));
@@ -506,8 +506,10 @@ impl NodeBuilder {
             extensions,
             dispatch_drops: Arc::default(),
             e2e_inbox,
-            custom_rpc: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
-            onion_runtime: Arc::new(std::sync::Mutex::new(None)),
+            custom_rpc: rings_runtime::shared(std::sync::Mutex::new(
+                std::collections::BTreeMap::new(),
+            )),
+            onion_runtime: rings_runtime::shared(std::sync::Mutex::new(None)),
             #[cfg(all(feature = "browser", target_family = "wasm"))]
             onion_directory_endpoint: Arc::new(std::sync::Mutex::new(None)),
         })

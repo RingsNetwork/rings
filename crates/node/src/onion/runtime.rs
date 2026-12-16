@@ -126,15 +126,17 @@ impl OnionRuntime {
             .ok_or_else(|| Error::InvalidConfig("connection registry of capacity 0".to_string()))?;
         let built_algebra = algebra(&accounting, &link_sender).with_invokes(invokes.clone());
         let shell = OnionCircuitShell::new_with_capabilities(
-            config.role.registers_relay(),
-            config.process_epoch,
-            capacity,
-            config.slot_roster,
-            tags.clone(),
-            link_sender.clone(),
-            built_algebra,
-            clock.clone(),
-            rng.clone(),
+            crate::onion::circuit::OnionCircuitShellConfig {
+                relays: config.role.registers_relay(),
+                epoch: config.process_epoch,
+                registry_capacity: capacity,
+                slot_roster: config.slot_roster,
+                tags: tags.clone(),
+                link_sender: link_sender.clone(),
+                algebra: built_algebra,
+                clock: clock.clone(),
+                rng: rng.clone(),
+            },
         );
         #[cfg(all(test, rings_native))]
         let links = shell.link_witness();
@@ -337,7 +339,7 @@ impl OnionPipelineHandle {
 
 /// `⟦−⟧` of the offer: one session interpretation per offered service this platform
 /// interprets, all sharing the exit accounting and the link sender.
-#[allow(dead_code)]
+#[cfg(all(test, rings_native))]
 pub(super) fn exit_algebra(
     offer: Option<&OnionExitOffer>,
     accounting: &OnionExitAccounting,
@@ -352,6 +354,7 @@ pub(super) fn exit_algebra(
 }
 
 /// [`exit_algebra`] driven by an explicit `clock` capability.
+#[cfg(all(test, rings_native))]
 pub(super) fn exit_algebra_with_clock(
     offer: Option<&OnionExitOffer>,
     accounting: &OnionExitAccounting,

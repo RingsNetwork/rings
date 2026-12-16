@@ -143,7 +143,7 @@ async fn test_run_signing_horizon_renews_in_process_across_multiple_horizons_and
     let delegatee_key_path = root.join("delegatee_key");
     fs::write(
         &delegator_key_path,
-        format!("# rings init secret key\n0x{}\n", delegator.to_string()),
+        format!("# rings init secret key\n0x{delegator}\n"),
     )
     .expect("write delegator key");
     assert_eq!(

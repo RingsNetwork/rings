@@ -462,6 +462,7 @@ mod tests {
     use rings_node::native::daemon::await_task_cleanup;
     use rings_node::native::daemon::spawn_processor;
     use rings_node::native::daemon::start_gateway;
+    use rings_node::native::daemon::ForegroundExitTasks;
     use rings_node::native::daemon::OwnedTask;
     use rings_node::processor::ProcessorBuilder;
     use rings_node::processor::ProcessorConfig;
@@ -610,11 +611,13 @@ mod tests {
         await_foreground_exit_with_signal(
             async { Ok(()) },
             stop,
-            tasks,
-            gateway_task,
-            processor_task,
-            processor,
-            false,
+            ForegroundExitTasks {
+                tasks,
+                gateway_task,
+                processor_task,
+                node: processor,
+                gateway_configured: false,
+            },
             &mut (),
         )
         .await?;

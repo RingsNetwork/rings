@@ -1,6 +1,9 @@
 #![deny(missing_docs, warnings)]
 #![deny(clippy::missing_docs_in_private_items)]
-#![cfg_attr(test, allow(clippy::missing_docs_in_private_items))]
+#![cfg_attr(
+    test,
+    allow(clippy::allow_attributes, clippy::missing_docs_in_private_items)
+)]
 //! Deterministic generator for the Rings geometric construction mark.
 //!
 //! The geometry and palette are derived from a small set of dimensionless

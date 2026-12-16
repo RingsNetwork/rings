@@ -595,13 +595,14 @@ impl SwarmTransport {
     /// answer toward clearing a suspicion of `provider` for relay custody, on time iff it came
     /// within the chain timeout (#1070, `Law (Clearing)`). Returns whether that probe was the
     /// outstanding one.
-    #[allow(dead_code)]
+    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(crate) fn answer_liveness_probe(&self, provider: Did, nonce: u64) -> Result<bool> {
         self.answer_liveness_probe_at(provider, nonce, self.now_ms_i64())
     }
 
     /// Record a `Pong(nonce)` answer from `provider` at `now_ms`, returning whether it matched the
     /// active generation's outstanding probe.
+    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(crate) fn answer_liveness_probe_at(
         &self,
         provider: Did,

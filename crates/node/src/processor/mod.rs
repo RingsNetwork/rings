@@ -525,7 +525,7 @@ impl Node {
         observer: Option<Arc<dyn BackendObserver>>,
         stop: StopToken,
     ) -> Result<impl Future<Output = ()> + 'static> {
-        let router = Arc::new(NamespaceRouter::new(
+        let router = rings_runtime::shared(NamespaceRouter::new(
             self.extensions.core(),
             self.dispatch_drops(),
             observer,
@@ -591,7 +591,7 @@ impl Node {
 
     /// Run maintenance and registration loops for the generation holding the lifecycle lock.
     async fn run_listener_generation(&self, stop: StopToken) {
-        let stabilizer = Arc::new(self.swarm.stabilizer());
+        let stabilizer = rings_runtime::shared(self.swarm.stabilizer());
         if self.registration_tasks.is_empty() {
             stabilizer.wait_with(self.stabilize_interval, stop).await;
         } else {

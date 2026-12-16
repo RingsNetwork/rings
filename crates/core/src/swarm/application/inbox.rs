@@ -153,7 +153,7 @@ impl ApplicationOutlet {
     /// Creates an unclaimed, empty outlet.
     pub(crate) fn new() -> Self {
         Self {
-            inner: Arc::new(OutletInner {
+            inner: rings_runtime::shared(OutletInner {
                 mode: Mutex::new(OutletMode::Unclaimed {
                     facts: SharedPeerFactQueue::new(APPLICATION_INBOX_LIMITS),
                 }),

@@ -64,6 +64,7 @@ use serde::Serialize;
 pub(crate) use shell::OnionAlgebra;
 pub(crate) use shell::OnionApplicationInput;
 pub(crate) use shell::OnionCircuitShell;
+pub(crate) use shell::OnionCircuitShellConfig;
 pub(crate) use shell::OnionInterpretation;
 #[cfg(all(test, rings_native))]
 pub(crate) use shell::OnionLinkWitness;

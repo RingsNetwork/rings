@@ -441,15 +441,15 @@ impl Model for BridgeModel {
                 {
                     // Mutant #1 (Review Bug #3): consumes ticket via `begin_allocate` on first try,
                     // then drops the pending registration before yielding!
-                    let step = s.core.begin_allocate(
+                    let step = s.core.begin_allocate(rings_turn::AllocateRequest {
                         tuple,
                         tx_id,
-                        username.clone(),
-                        ticket_sid,
-                        ALLOC_LIFETIME_MS,
-                        s.now_ms.saturating_add(ALLOC_LIFETIME_MS * 10),
-                        s.now_ms,
-                    );
+                        username: username.clone(),
+                        ticket_session_id: ticket_sid,
+                        lifetime_ms: ALLOC_LIFETIME_MS,
+                        hard_deadline_ms: s.now_ms.saturating_add(ALLOC_LIFETIME_MS * 10),
+                        now_ms: s.now_ms,
+                    });
                     for &exp_id in step.expired_open_ids() {
                         self.initiate_close(&mut s, exp_id);
                     }
@@ -485,15 +485,15 @@ impl Model for BridgeModel {
                         });
                     }
                 } else {
-                    let step = s.core.begin_allocate(
+                    let step = s.core.begin_allocate(rings_turn::AllocateRequest {
                         tuple,
                         tx_id,
                         username,
-                        ticket_sid,
-                        ALLOC_LIFETIME_MS,
-                        s.now_ms.saturating_add(ALLOC_LIFETIME_MS * 10),
-                        s.now_ms,
-                    );
+                        ticket_session_id: ticket_sid,
+                        lifetime_ms: ALLOC_LIFETIME_MS,
+                        hard_deadline_ms: s.now_ms.saturating_add(ALLOC_LIFETIME_MS * 10),
+                        now_ms: s.now_ms,
+                    });
                     for &exp_id in step.expired_open_ids() {
                         self.initiate_close(&mut s, exp_id);
                     }

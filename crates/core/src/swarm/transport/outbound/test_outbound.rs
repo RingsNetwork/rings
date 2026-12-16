@@ -465,7 +465,7 @@ fn test_shutdown_closes_channel_without_worker_owned_sender() {
     let (sender, mut receiver) = mailbox::channel();
     let stop = StopSource::new();
     let handle = OutboundPeerHandle {
-        state: Arc::new(OutboundPeerState {
+        state: rings_runtime::shared(OutboundPeerState {
             #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
             peer: Did::from(42_u32),
             sender,
@@ -607,7 +607,7 @@ fn test_final_handle_drop_requests_stop_before_channel_close() {
     let (sender, mut receiver) = mailbox::channel();
     let stop = StopSource::new();
     let handle = OutboundPeerHandle {
-        state: Arc::new(OutboundPeerState {
+        state: rings_runtime::shared(OutboundPeerState {
             #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
             peer: Did::from(42_u32),
             sender,

@@ -193,15 +193,17 @@ async fn relay_tcp_with_timeouts(
         0
     });
     let (local_read_open, local_write_open) = pump_tcp_halves(
-        &key,
-        from_opener,
-        sent,
+        TcpPumpConfig {
+            key: &key,
+            from_opener,
+            initial_sent: sent,
+            idle_timeout,
+            reorder_deadline,
+        },
         &mut local_read,
         &mut local_write,
         &mut outbound_rx,
         &cancel,
-        idle_timeout,
-        reorder_deadline,
         |frame| send_frame(&scope, peer, frame),
     )
     .await;
@@ -225,20 +227,29 @@ async fn relay_tcp_with_timeouts(
     }
 }
 
+/// Session framing and timeout parameters for [`pump_tcp_halves`].
+struct TcpPumpConfig<'a> {
+    /// Relay session key.
+    key: &'a SessionKey,
+    /// Whether this side initiated the relayed TCP session.
+    from_opener: bool,
+    /// Initial sequence offset already sent in the preamble.
+    initial_sent: u64,
+    /// Idle read/write timeout duration.
+    idle_timeout: Duration,
+    /// Out-of-order stream gap deadline.
+    reorder_deadline: Duration,
+}
+
 /// Pump both directions of a relayed stream without ever awaiting a nested `write_all` inside a
 /// `select!` branch: partial writes are tracked in [`OutboundWrites`], so cancellation, idle and
 /// blocked-write deadlines, and `local_read` remain responsive when `local_write` stalls.
-#[allow(clippy::too_many_arguments)]
 async fn pump_tcp_halves<R, W, F, Fut>(
-    key: &SessionKey,
-    from_opener: bool,
-    mut sent: u64,
+    config: TcpPumpConfig<'_>,
     local_read: &mut R,
     local_write: &mut W,
     outbound_rx: &mut mpsc::Receiver<Outbound>,
     cancel: &CancellationToken,
-    idle_timeout: Duration,
-    reorder_deadline: Duration,
     mut emit_frame: F,
 ) -> (bool, bool)
 where
@@ -247,6 +258,13 @@ where
     F: FnMut(Frame) -> Fut,
     Fut: std::future::Future<Output = crate::error::Result<()>>,
 {
+    let TcpPumpConfig {
+        key,
+        from_opener,
+        initial_sent: mut sent,
+        idle_timeout,
+        reorder_deadline,
+    } = config;
     let session = key.session;
     let mut local_read_open = true;
     let mut local_write_open = true;
@@ -646,15 +664,17 @@ mod tests {
         let (read_open, write_open) = tokio::time::timeout(
             Duration::from_millis(500),
             pump_tcp_halves(
-                &key,
-                false,
-                0,
+                TcpPumpConfig {
+                    key: &key,
+                    from_opener: false,
+                    initial_sent: 0,
+                    idle_timeout: Duration::from_millis(30),
+                    reorder_deadline: Duration::from_secs(60),
+                },
                 &mut local_read,
                 &mut local_write,
                 &mut outbound_rx,
                 &cancel,
-                Duration::from_millis(30),
-                Duration::from_secs(60),
                 |_frame| async { Ok(()) },
             ),
         )
@@ -697,15 +717,17 @@ mod tests {
 
         let pump = crate::test_support::TestTask::spawn(async move {
             pump_tcp_halves(
-                &key,
-                false,
-                0,
+                TcpPumpConfig {
+                    key: &key,
+                    from_opener: false,
+                    initial_sent: 0,
+                    idle_timeout: Duration::from_secs(5),
+                    reorder_deadline: Duration::from_secs(60),
+                },
                 &mut local_read,
                 &mut local_write,
                 &mut outbound_rx,
                 &cancel,
-                Duration::from_secs(5),
-                Duration::from_secs(60),
                 |frame| {
                     let _ = emitted_tx.send(frame);
                     async { Ok(()) }

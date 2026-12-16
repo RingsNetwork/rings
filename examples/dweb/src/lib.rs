@@ -9,7 +9,7 @@
 //! Wire: a `dweb` message is JSON — `{"kind":"req","path":"/"}` or
 //! `{"kind":"res","path":"/","body":"<html…>"}`.
 #![deny(clippy::missing_docs_in_private_items)]
-#![cfg_attr(test, allow(clippy::missing_docs_in_private_items))]
+#![cfg_attr(test, allow(clippy::allow_attributes, clippy::missing_docs_in_private_items))]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -94,7 +94,6 @@ const APP_ICE_SERVERS: &str = "stun://stun.l.google.com:19302";
 
 /// [`build_node`] with explicit ICE servers and an optional observer chained after the
 /// node's own, so a test can run host-only and observe swarm activity.
-#[allow(clippy::arc_with_non_send_sync)]
 async fn build_node_with(
     storage_name: &str,
     ice_servers: &str,
@@ -126,9 +125,9 @@ async fn build_node_with(
         Some(observer) => builder.observer(observer),
         None => builder,
     };
-    let node = Arc::new(builder.build().expect("build node"));
+    let node = rings_node::prelude::rings_runtime::shared(builder.build().expect("build node"));
     let listening = node.clone();
-    let provider = Arc::new(Provider::from_node(node));
+    let provider = rings_node::prelude::rings_runtime::shared(Provider::from_node(node));
     provider.set_backend().expect("install backend");
 
     let (listen_abort, listen_registration) = AbortHandle::new_pair();

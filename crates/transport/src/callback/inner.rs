@@ -455,7 +455,6 @@ impl InnerTransportCallback {
     /// `Err(Error::ConnectionReleased(_))` once the physical connection has permanently closed.
     /// Returns [`Error::CreditPumpUnavailable`] if the runtime cannot schedule the driver tasks.
     #[cfg(rings_transport_runtime)]
-    #[allow(clippy::disallowed_methods)]
     pub fn spawn_credit_driver<S, Fut>(&self, send_control: S) -> Result<()>
     where
         S: Fn(Bytes, ChannelLane) -> Fut + Clone + rings_runtime::MaybeSendSync + 'static,

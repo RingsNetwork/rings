@@ -71,6 +71,7 @@ use futures::FutureExt;
 use futures::StreamExt;
 use rings_core::dht::Did;
 use rings_core::utils::SharedClock;
+#[cfg(all(test, rings_native))]
 use rings_core::utils::SystemClock;
 use rings_runtime::MaybeSend;
 use rings_runtime::MaybeSendSync;
@@ -330,7 +331,7 @@ pub(crate) struct OnionExitSessions<W> {
 impl<W: OnionWorld> OnionExitSessions<W> {
     /// The sessions of one symbol over `world`, under `policy` and the node's `accounting`,
     /// replying through `link_sender`.
-    #[allow(dead_code)]
+    #[cfg(all(test, rings_native))]
     pub(crate) fn new(
         world: W,
         policy: OnionExitPolicy,

@@ -4,6 +4,7 @@
 #![cfg_attr(
     test,
     allow(
+        clippy::allow_attributes,
         clippy::expect_used,
         clippy::indexing_slicing,
         clippy::missing_docs_in_private_items,
@@ -98,6 +99,8 @@ pub use error::Result;
 pub use error::TurnError;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use relay_backend::ActiveAllocationSpec;
+#[cfg(feature = "server")]
+pub use relay_backend::AllocateRequest;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use relay_backend::BeginAllocateOutcome;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
@@ -3162,7 +3165,15 @@ mod tests {
             protocol: 17,
         };
         let BeginAllocateOutcome::StartOpen { open_id } = core
-            .begin_allocate(tuple, [7u8; 12], "u".to_string(), None, 1_000, 10_000, 100)
+            .begin_allocate(crate::relay_backend::AllocateRequest {
+                tuple,
+                tx_id: [7u8; 12],
+                username: "u".to_string(),
+                ticket_session_id: None,
+                lifetime_ms: 1_000,
+                hard_deadline_ms: 10_000,
+                now_ms: 100,
+            })
             .outcome
         else {
             panic!("expected StartOpen");
@@ -3461,43 +3472,43 @@ mod tests {
 
         // Unknown ticket is rejected as RejectTicketUnknown.
         assert_eq!(
-            core.begin_allocate(
+            core.begin_allocate(crate::relay_backend::AllocateRequest {
                 tuple,
-                [2u8; 12],
-                "u-unknown".to_string(),
-                Some([9u8; 16]),
-                1_000,
-                10_000,
-                1_200,
-            )
+                tx_id: [2u8; 12],
+                username: "u-unknown".to_string(),
+                ticket_session_id: Some([9u8; 16]),
+                lifetime_ms: 1_000,
+                hard_deadline_ms: 10_000,
+                now_ms: 1_200,
+            })
             .outcome,
             BeginAllocateOutcome::RejectTicketUnknown
         );
 
         // Expired reserved ticket returns RejectTicketExpired on first Allocate, then prunes it.
         assert_eq!(
-            core.begin_allocate(
+            core.begin_allocate(crate::relay_backend::AllocateRequest {
                 tuple,
-                [3u8; 12],
-                "u-expired".to_string(),
-                Some(expired_sid),
-                1_000,
-                10_000,
-                1_501,
-            )
+                tx_id: [3u8; 12],
+                username: "u-expired".to_string(),
+                ticket_session_id: Some(expired_sid),
+                lifetime_ms: 1_000,
+                hard_deadline_ms: 10_000,
+                now_ms: 1_501,
+            })
             .outcome,
             BeginAllocateOutcome::RejectTicketExpired
         );
         assert_eq!(
-            core.begin_allocate(
+            core.begin_allocate(crate::relay_backend::AllocateRequest {
                 tuple,
-                [4u8; 12],
-                "u-expired".to_string(),
-                Some(expired_sid),
-                1_000,
-                10_000,
-                1_502,
-            )
+                tx_id: [4u8; 12],
+                username: "u-expired".to_string(),
+                ticket_session_id: Some(expired_sid),
+                lifetime_ms: 1_000,
+                hard_deadline_ms: 10_000,
+                now_ms: 1_502,
+            })
             .outcome,
             BeginAllocateOutcome::RejectTicketUnknown
         );
@@ -3506,15 +3517,15 @@ mod tests {
         let valid_sid = [5u8; 16];
         core.reserve_ticket(valid_sid, 2_000, 1_600).unwrap();
         assert!(matches!(
-            core.begin_allocate(
+            core.begin_allocate(crate::relay_backend::AllocateRequest {
                 tuple,
-                [5u8; 12],
-                "u-valid".to_string(),
-                Some(valid_sid),
-                1_000,
-                10_000,
-                2_000,
-            )
+                tx_id: [5u8; 12],
+                username: "u-valid".to_string(),
+                ticket_session_id: Some(valid_sid),
+                lifetime_ms: 1_000,
+                hard_deadline_ms: 10_000,
+                now_ms: 2_000,
+            })
             .outcome,
             BeginAllocateOutcome::StartOpen { .. }
         ));
@@ -3766,15 +3777,15 @@ mod tests {
             protocol: 17,
         };
         let BeginAllocateOutcome::StartOpen { open_id } = core
-            .begin_allocate(
+            .begin_allocate(crate::relay_backend::AllocateRequest {
                 tuple,
-                [1u8; 12],
-                "u".to_string(),
-                None,
-                60_000,
-                120_000,
-                1_000,
-            )
+                tx_id: [1u8; 12],
+                username: "u".to_string(),
+                ticket_session_id: None,
+                lifetime_ms: 60_000,
+                hard_deadline_ms: 120_000,
+                now_ms: 1_000,
+            })
             .outcome
         else {
             panic!("expected StartOpen");
@@ -3847,15 +3858,15 @@ mod tests {
 
         // Occupy the sole allocation slot with tuple_a.
         let BeginAllocateOutcome::StartOpen { open_id: open_a } = core
-            .begin_allocate(
-                tuple_a,
-                [1u8; 12],
-                "a".to_string(),
-                None,
-                60_000,
-                120_000,
-                1_000,
-            )
+            .begin_allocate(crate::relay_backend::AllocateRequest {
+                tuple: tuple_a,
+                tx_id: [1u8; 12],
+                username: "a".to_string(),
+                ticket_session_id: None,
+                lifetime_ms: 60_000,
+                hard_deadline_ms: 120_000,
+                now_ms: 1_000,
+            })
             .outcome
         else {
             panic!("expected StartOpen for tuple_a");
@@ -3874,15 +3885,15 @@ mod tests {
         let sid = [0xAB; 16];
         core.reserve_ticket(sid, 5_000, 1_100).unwrap();
         assert_eq!(
-            core.begin_allocate(
-                tuple_b,
-                [2u8; 12],
-                "b".to_string(),
-                Some(sid),
-                60_000,
-                120_000,
-                1_200,
-            )
+            core.begin_allocate(crate::relay_backend::AllocateRequest {
+                tuple: tuple_b,
+                tx_id: [2u8; 12],
+                username: "b".to_string(),
+                ticket_session_id: Some(sid),
+                lifetime_ms: 60_000,
+                hard_deadline_ms: 120_000,
+                now_ms: 1_200,
+            })
             .outcome,
             BeginAllocateOutcome::RejectInsufficientCapacity
         );
@@ -3894,15 +3905,15 @@ mod tests {
             open_id: open_a
         });
         assert!(matches!(
-            core.begin_allocate(
-                tuple_b,
-                [3u8; 12],
-                "b".to_string(),
-                Some(sid),
-                60_000,
-                120_000,
-                1_400,
-            )
+            core.begin_allocate(crate::relay_backend::AllocateRequest {
+                tuple: tuple_b,
+                tx_id: [3u8; 12],
+                username: "b".to_string(),
+                ticket_session_id: Some(sid),
+                lifetime_ms: 60_000,
+                hard_deadline_ms: 120_000,
+                now_ms: 1_400,
+            })
             .outcome,
             BeginAllocateOutcome::StartOpen { .. }
         ));

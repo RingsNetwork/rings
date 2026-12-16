@@ -87,10 +87,9 @@ impl Decoder for Bytes {
     }
 }
 
-#[allow(clippy::to_string_trait_impl)]
-impl ToString for Encoded {
-    fn to_string(&self) -> String {
-        self.deref().to_owned()
+impl std::fmt::Display for Encoded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.deref())
     }
 }
 

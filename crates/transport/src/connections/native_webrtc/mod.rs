@@ -525,44 +525,57 @@ pub struct WebrtcTransport {
     runtime_handle: std::sync::RwLock<Option<tokio::runtime::Handle>>,
 }
 
+/// Initial dependencies passed to [`WebrtcConnection::new`].
+struct WebrtcConnectionInit {
+    /// Underlying `RTCPeerConnection`.
+    webrtc_conn: RTCPeerConnection,
+    /// ICE servers configured on this connection.
+    configured_ice_servers: Vec<IceServer>,
+    /// Shared transport-level ICE state.
+    transport_ice_state: Arc<std::sync::RwLock<(String, Vec<IceServer>)>>,
+    /// Optional advertised external IP address.
+    external_address: Option<String>,
+    /// Optional UDP port range for ICE candidates.
+    udp_port_range: Option<UdpPortRange>,
+    /// Pool of tracked data channels.
+    webrtc_data_channel: Arc<ChannelPool<TrackedChannel>>,
+    /// State-change notifier for data channels.
+    webrtc_data_channel_state_notifier: Notifier,
+    /// Shared connection lifecycle state cell.
+    connection_state: ConnectionStateCell,
+    /// Additional host candidates injected into SDP.
+    sdp_extra_host_candidates: Vec<String>,
+    /// Optional TURN-over-TCP bridge guard.
+    turn_tcp_bridge: Option<TurnTcpBridgeGuard>,
+    /// Inner transport callback handler.
+    callback: Arc<InnerTransportCallback>,
+}
+
 impl WebrtcConnection {
     /// Construct a [`WebrtcConnection`] wrapping a freshly created `RTCPeerConnection` and its channels.
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        webrtc_conn: RTCPeerConnection,
-        configured_ice_servers: Vec<IceServer>,
-        transport_ice_state: Arc<std::sync::RwLock<(String, Vec<IceServer>)>>,
-        external_address: Option<String>,
-        udp_port_range: Option<UdpPortRange>,
-        webrtc_data_channel: Arc<ChannelPool<TrackedChannel>>,
-        webrtc_data_channel_state_notifier: Notifier,
-        connection_state: ConnectionStateCell,
-        sdp_extra_host_candidates: Vec<String>,
-        turn_tcp_bridge: Option<TurnTcpBridgeGuard>,
-        callback: Arc<InnerTransportCallback>,
-    ) -> Self {
+    fn new(init: WebrtcConnectionInit) -> Self {
         let cancel_token = CancellationToken::new();
         let retirement_fence =
-            NativeRetirementFence::new(connection_state.clone(), cancel_token.clone());
+            NativeRetirementFence::new(init.connection_state.clone(), cancel_token.clone());
         Self {
-            webrtc_conn: Arc::new(std::sync::RwLock::new(Arc::new(webrtc_conn))),
-            configured_ice_servers: std::sync::RwLock::new(configured_ice_servers),
-            transport_ice_state,
-            external_address,
-            udp_port_range,
+            webrtc_conn: Arc::new(std::sync::RwLock::new(Arc::new(init.webrtc_conn))),
+            configured_ice_servers: std::sync::RwLock::new(init.configured_ice_servers),
+            transport_ice_state: init.transport_ice_state,
+            external_address: init.external_address,
+            udp_port_range: init.udp_port_range,
             negotiation_started: AtomicBool::new(false),
             handshake_state: SdpHandshakeState::new(),
             reconfigure_lock: Arc::new(Mutex::new(())),
-            webrtc_data_channel,
-            webrtc_data_channel_state_notifier,
-            connection_state,
+            webrtc_data_channel: init.webrtc_data_channel,
+            webrtc_data_channel_state_notifier: init.webrtc_data_channel_state_notifier,
+            connection_state: init.connection_state,
             cancel_token,
             retirement_fence,
-            sdp_extra_host_candidates: std::sync::RwLock::new(sdp_extra_host_candidates),
-            turn_tcp_bridge: Arc::new(std::sync::Mutex::new(turn_tcp_bridge)),
+            sdp_extra_host_candidates: std::sync::RwLock::new(init.sdp_extra_host_candidates),
+            turn_tcp_bridge: Arc::new(std::sync::Mutex::new(init.turn_tcp_bridge)),
             remote_max_message_size: Arc::new(AtomicUsize::new(0)),
             physical_close_completed: PhysicalCloseCompletion::new(),
-            callback,
+            callback: init.callback,
         }
     }
 
@@ -1567,19 +1580,19 @@ impl TransportInterface for WebrtcTransport {
         //
         // Construct the Connection
         //
-        let conn = WebrtcConnection::new(
+        let conn = WebrtcConnection::new(WebrtcConnectionInit {
             webrtc_conn,
             configured_ice_servers,
-            Arc::clone(&self.ice_state),
-            self.external_address.clone(),
-            self.udp_port_range,
-            channel_pool,
+            transport_ice_state: Arc::clone(&self.ice_state),
+            external_address: self.external_address.clone(),
+            udp_port_range: self.udp_port_range,
+            webrtc_data_channel: channel_pool,
             webrtc_data_channel_state_notifier,
             connection_state,
             sdp_extra_host_candidates,
             turn_tcp_bridge,
-            Arc::clone(&inner_cb),
-        );
+            callback: Arc::clone(&inner_cb),
+        });
 
         let connection = self.pool.safely_insert(cid, conn).await?;
         let spawned = CreditIndex::ALL.into_iter().all(|index| {

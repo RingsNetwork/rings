@@ -639,7 +639,7 @@ mod tests {
     #[test]
     fn test_changing_delivery_sets_preserve_repair_progress_across_stabilizers() -> Result<()> {
         let session = DelegateeKey::new_with_seckey(&SecretKey::random())?;
-        let swarm = Arc::new(
+        let swarm = rings_runtime::shared(
             SwarmBuilder::new(
                 0,
                 crate::tests::test_transport("stun://stun.l.google.com:19302"),
@@ -669,7 +669,7 @@ mod tests {
     #[test]
     fn test_deferred_delivery_rotates_without_losing_its_retry() -> Result<()> {
         let session = DelegateeKey::new_with_seckey(&SecretKey::random())?;
-        let swarm = Arc::new(
+        let swarm = rings_runtime::shared(
             SwarmBuilder::new(
                 0,
                 crate::tests::test_transport("stun://stun.l.google.com:19302"),
@@ -721,7 +721,7 @@ mod tests {
 
         let clock = Arc::new(ManualClock::new(1_000_000));
         let session = DelegateeKey::new_with_seckey(&SecretKey::random())?;
-        let swarm = Arc::new(
+        let swarm = rings_runtime::shared(
             SwarmBuilder::new(
                 0,
                 crate::tests::test_transport("stun://stun.l.google.com:19302"),
@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn test_repair_cooldown_map_is_bounded() -> Result<()> {
         let session = DelegateeKey::new_with_seckey(&SecretKey::random())?;
-        let swarm = Arc::new(
+        let swarm = rings_runtime::shared(
             SwarmBuilder::new(
                 0,
                 crate::tests::test_transport("stun://stun.l.google.com:19302"),
@@ -861,7 +861,7 @@ mod tests {
     #[cfg_attr(not(target_family = "wasm"), tokio::test)]
     async fn test_deferred_repair_delivery_is_not_recorded_in_cooldown() -> Result<()> {
         let session = DelegateeKey::new_with_seckey(&SecretKey::random())?;
-        let swarm = Arc::new(
+        let swarm = rings_runtime::shared(
             SwarmBuilder::new(
                 0,
                 crate::tests::test_transport("stun://stun.l.google.com:19302"),

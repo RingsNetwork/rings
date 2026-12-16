@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use rings_core::delegation::DelegateeKey;
 use rings_core::ecc::SecretKey;
 use wasm_bindgen::JsValue;
@@ -92,7 +90,7 @@ async fn test_browser_constructor_admits_only_roles_it_can_interpret() {
 #[wasm_bindgen_test]
 async fn test_browser_listen_installs_the_runtime_of_a_relay() {
     let processor = prepare_processor_with_onion_role(OnionRole::Relay).await;
-    let provider = Provider::from_processor(Arc::new(processor));
+    let provider = Provider::from_processor(rings_runtime::shared(processor));
     provider.set_backend().expect("install backend");
     assert!(!provider.extensions().contains(ONION_CIRCUIT_NAMESPACE));
 

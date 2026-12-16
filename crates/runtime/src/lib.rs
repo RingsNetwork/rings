@@ -2,6 +2,7 @@
 #![cfg_attr(
     test,
     allow(
+        clippy::allow_attributes,
         clippy::expect_used,
         clippy::indexing_slicing,
         clippy::missing_docs_in_private_items,
@@ -45,6 +46,7 @@ with_executor! {
     pub use task_set::TaskSet;
 }
 
+pub use bound::shared;
 pub use bound::MaybeSend;
 pub use bound::MaybeSendSync;
 pub use timer::sleep;

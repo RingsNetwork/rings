@@ -33,11 +33,7 @@ use crate::MEASUREMENT_SNAPSHOT_VERSION;
 /// and snapshot state bounded under identity rotation. Only authenticated peer
 /// observations can establish new records; locally addressed failures for
 /// unknown identities cannot consume this capacity.
-#[allow(
-    clippy::unwrap_used,
-    reason = "the non-zero integer literal is validated during const evaluation"
-)]
-pub const DEFAULT_MAX_RETAINED_PEERS: NonZeroUsize = NonZeroUsize::new(16_384).unwrap();
+pub const DEFAULT_MAX_RETAINED_PEERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(16_384 - 1);
 
 /// Pure credit and reliability state for one peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

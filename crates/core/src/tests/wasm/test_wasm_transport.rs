@@ -344,7 +344,7 @@ fn start_browser_maintenance(
 ) -> Vec<futures::channel::oneshot::Receiver<()>> {
     let mut completions = Vec::new();
     for node in nodes {
-        let stabilizer = Arc::new(node.stabilizer());
+        let stabilizer = rings_runtime::shared(node.stabilizer());
         let token = stop.token();
         let (completed, completion) = futures::channel::oneshot::channel();
         wasm_bindgen_futures::spawn_local(async move {
