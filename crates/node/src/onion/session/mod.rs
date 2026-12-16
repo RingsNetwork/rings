@@ -33,10 +33,13 @@
 
 pub(crate) mod client;
 pub(crate) mod dial;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 pub(crate) mod exit;
 pub(crate) mod frame;
 pub(crate) mod order;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 pub(crate) mod pool;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 pub(crate) mod serve;
 pub(crate) mod witness;
 
@@ -48,6 +51,9 @@ use sha2::Sha256;
 
 use crate::onion::sphinx::layer::OnionArguments;
 use crate::onion::sphinx::layer::ONION_ARGUMENT_BYTES;
+
+/// `Q_max = 256`, the most reply blocks one session's pool holds (D8).
+pub(crate) const ONION_SURB_POOL_CAPACITY: usize = 256;
 
 /// Bytes of a session id `ς`.
 const ONION_SESSION_ID_BYTES: usize = 16;
@@ -123,6 +129,7 @@ impl OnionSessionArguments {
 
     /// The left inverse of [`Self::encode`]: `None` unless the padding is `0^16`, so every
     /// session application has exactly one encoding.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) fn decode(arguments: &OnionArguments) -> Option<Self> {
         let bytes = arguments.as_bytes();
         let (session, rest) = bytes.split_first_chunk::<ONION_SESSION_ID_BYTES>()?;

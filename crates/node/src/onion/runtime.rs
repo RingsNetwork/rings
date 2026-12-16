@@ -33,6 +33,7 @@ use super::session::dial;
 use super::session::dial::OnionClientStream;
 use super::session::dial::OnionSessionRequest;
 #[cfg(any(not(rings_native), feature = "exit"))]
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use super::session::serve::OnionExitSessions;
 use super::signature::OnionBackendName;
 use super::signature::OnionInvokeShape;

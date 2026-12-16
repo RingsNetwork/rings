@@ -17,23 +17,33 @@
 //! concurrent sessions and fetches.
 
 use std::sync::Arc;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use std::sync::Mutex;
 
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use rings_core::dht::Did;
 use rings_core::utils::SharedClock;
 use rings_core::utils::SystemClock;
 
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use super::quota_gate::WindowedQuotaGate;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use super::quota_gate::WindowedQuotaLease;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use super::OnionExitPolicy;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use crate::error::Result;
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 use crate::sync_lock::lock;
 
 /// The byte policy's window.
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 const EXIT_LIMIT_WINDOW_MS: u128 = 60_000;
 /// The most sessions an exit serves at once, whatever its policy asks.
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 const HARD_MAX_ACTIVE_SESSIONS: u32 = 1_024;
 /// The most sessions whose opening loops arrived from one previous hop.
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 const HARD_MAX_SESSIONS_PER_PREVIOUS_HOP: u32 = 64;
 
 /// Shared accounting gate for onion exits (see the module diagram).
@@ -47,6 +57,7 @@ const HARD_MAX_SESSIONS_PER_PREVIOUS_HOP: u32 = 64;
 #[derive(Clone)]
 pub(crate) struct OnionExitAccounting {
     /// The counters, shared by every lease.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     limiter: Arc<Mutex<WindowedQuotaGate>>,
     /// Injected epoch clock capability for byte-window accounting.
     #[cfg(any(test, not(rings_native), feature = "exit"))]
@@ -60,6 +71,7 @@ impl Default for OnionExitAccounting {
 }
 
 /// The lease of one admitted session; dropping it releases the session's slot.
+#[cfg(any(test, not(rings_native), feature = "exit"))]
 pub(crate) type OnionExitLease = WindowedQuotaLease;
 
 impl OnionExitAccounting {
@@ -68,6 +80,7 @@ impl OnionExitAccounting {
         #[cfg(not(any(test, not(rings_native), feature = "exit")))]
         let _ = clock;
         Self {
+            #[cfg(any(test, not(rings_native), feature = "exit"))]
             limiter: Arc::new(Mutex::new(WindowedQuotaGate::new(
                 HARD_MAX_ACTIVE_SESSIONS,
                 HARD_MAX_SESSIONS_PER_PREVIOUS_HOP,
@@ -90,6 +103,7 @@ impl OnionExitAccounting {
     ///
     /// [`crate::error::Error::NoPermission`] if the exit's session bound or the hop's share is
     /// full.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) fn admit(
         &self,
         policy: &OnionExitPolicy,
@@ -104,6 +118,7 @@ impl OnionExitAccounting {
     /// # Errors
     ///
     /// [`crate::error::Error::NoPermission`] once the window's budget is spent.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) fn record_bytes(
         &self,
         policy: &OnionExitPolicy,

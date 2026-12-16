@@ -34,6 +34,7 @@ pub(crate) enum OutboundWireFrame {
     /// A custom or canonical protocol frame (`tag in 0..=3` or `5`).
     Custom(Bytes),
     /// A credit signal frame (`tag = 4`) emitted by this end's WebRTC credit pump.
+    #[cfg(any(feature = "native-webrtc", feature = "web-sys-webrtc", test))]
     Signal(Bytes),
 }
 
@@ -45,10 +46,11 @@ pub(crate) enum OutboundWireFrame {
 ))]
 impl OutboundWireFrame {
     /// Consume this frame and return its final wire bytes without copying.
-    #[cfg(any(feature = "native-webrtc", feature = "web-sys-webrtc", test))]
     pub(crate) fn into_wire_bytes(self) -> Bytes {
         match self {
-            Self::Custom(wire) | Self::Signal(wire) => wire,
+            Self::Custom(wire) => wire,
+            #[cfg(any(feature = "native-webrtc", feature = "web-sys-webrtc", test))]
+            Self::Signal(wire) => wire,
         }
     }
 }

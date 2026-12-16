@@ -51,7 +51,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
 use super::frame::OnionSequence;
-use super::pool::ONION_SURB_POOL_CAPACITY;
+use super::ONION_SURB_POOL_CAPACITY;
 use crate::onion::circuit::ONION_ADMISSION_WINDOW_MS;
 
 /// The reorder window `W = Q_max`, in frames.
@@ -144,6 +144,7 @@ impl<F> OnionReorder<F> {
     /// # Errors
     ///
     /// [`OnionSequenceGap`] if the direction has already failed, or fails at `now`.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) fn mark(
         &mut self,
         now_ms: u128,
