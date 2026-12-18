@@ -97,6 +97,6 @@ extension (`extension-assets/webview_frame.html`) share the primitives in `crate
 
 ## Embed the node in your own page
 
-For your own application, skip the console and use the npm package directly; [Build for
-Wasm](build-for-wasm.md) covers the package and a custom build, and
+For your own application, skip the console and build the WebAssembly bindings from source;
+[Build for Wasm](build-for-wasm.md) covers the custom build and browser `Provider` API, and
 [Connect Rings Network](introduction/connect-rings-network.md) the ways a browser node joins.

@@ -16,7 +16,7 @@ From a Native node CLI:
 rings connect node https://node.rings.rs
 ```
 
-From a Browser node (`@ringsnetwork/rings-node`):
+From a Browser node (Wasm `Provider`):
 
 ```javascript
 await provider.connect_peer_via_http("https://node.rings.rs")
