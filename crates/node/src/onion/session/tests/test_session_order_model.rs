@@ -628,3 +628,237 @@ fn test_each_session_order_mutant_is_refuted() {
         );
     }
 }
+
+// ===========================================================================
+// Part 3: Composed `OnionReorder` + `OnionForwardBudget` + `OnionExitAccounting`
+//         Stateright model (#1431)
+// ===========================================================================
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ComposedMutant {
+    /// Charges `max_bytes_per_minute` only after `OnionReorder` releases frames in order,
+    /// allowing withheld out-of-order frames to bypass byte-rate accounting (#1431).
+    ChargeOnlyOnRelease,
+    /// Omits `OnionForwardBudget` enforcement on out-of-order arrivals.
+    IgnoreForwardByteCap,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ComposedAction {
+    /// Arrive a forward `Data` frame `(seq, bytes)` for the session.
+    Arrive(u32, usize),
+    /// Bury (close/abort) the session, which must release all buffered bytes.
+    Bury,
+}
+
+#[derive(Clone, Default)]
+struct ComposedForwardBudgetModel {
+    mutant: Option<ComposedMutant>,
+    max_steps: usize,
+}
+
+#[derive(Debug, Default)]
+struct ComposedSummary {
+    buffered_within_cap: bool,
+    rate_bounded_on_arrival: bool,
+    clean_on_bury: bool,
+    saw_withheld_refusal: bool,
+}
+
+const COMPOSED_SESSION_CAP: usize = 8;
+const COMPOSED_GLOBAL_CAP: usize = 10;
+const COMPOSED_RATE_CAP: u64 = 10;
+
+fn replay_composed_forward_budget(
+    history: &[ComposedAction],
+    mutant: Option<ComposedMutant>,
+) -> ComposedSummary {
+    use crate::onion::exit_accounting::OnionExitAccounting;
+    use crate::onion::session::serve::OnionForwardBudget;
+    use crate::onion::session::OnionSessionId;
+    use crate::onion::OnionExitPolicy;
+
+    let session = OnionSessionId::new([7u8; 16]);
+    let mut reorder = OnionReorder::<usize>::default();
+    let mut budget = OnionForwardBudget::with_limits(COMPOSED_SESSION_CAP, COMPOSED_GLOBAL_CAP);
+    let accounting = OnionExitAccounting::default();
+    let policy = OnionExitPolicy {
+        max_bytes_per_minute: COMPOSED_RATE_CAP,
+        ..OnionExitPolicy::default()
+    };
+
+    let mut summary = ComposedSummary {
+        buffered_within_cap: true,
+        rate_bounded_on_arrival: true,
+        clean_on_bury: true,
+        saw_withheld_refusal: false,
+    };
+    let mut admitted_bytes_in_window: u64 = 0;
+    let mut buried = false;
+
+    for &step in history {
+        match step {
+            ComposedAction::Arrive(seq, bytes) => {
+                if buried {
+                    continue;
+                }
+                let rate_ok = if mutant == Some(ComposedMutant::ChargeOnlyOnRelease) {
+                    true
+                } else {
+                    accounting
+                        .record_bytes(&policy, bytes as u64, BASE_MS)
+                        .is_ok()
+                };
+                let budget_ok = if mutant == Some(ComposedMutant::IgnoreForwardByteCap) {
+                    true
+                } else {
+                    budget.try_reserve_inbound(session, bytes)
+                };
+                if !rate_ok || !budget_ok {
+                    summary.saw_withheld_refusal = true;
+                    budget.release_session(session);
+                    reorder = OnionReorder::default();
+                    buried = true;
+                    continue;
+                }
+                admitted_bytes_in_window = admitted_bytes_in_window.saturating_add(bytes as u64);
+                if mutant != Some(ComposedMutant::IgnoreForwardByteCap) {
+                    budget.move_inbound_to_driver(session, bytes);
+                }
+                match reorder.accept(BASE_MS, OnionSequence::new(seq), bytes) {
+                    Ok(released) => {
+                        if mutant == Some(ComposedMutant::ChargeOnlyOnRelease) {
+                            for released_bytes in released {
+                                let _ = accounting.record_bytes(
+                                    &policy,
+                                    released_bytes as u64,
+                                    BASE_MS,
+                                );
+                            }
+                        }
+                        let pending = reorder.pending_bytes(|b| *b);
+                        budget.set_driver_bytes(session, pending);
+                        if pending > COMPOSED_SESSION_CAP
+                            || budget.global_bytes() > COMPOSED_GLOBAL_CAP
+                        {
+                            summary.buffered_within_cap = false;
+                        }
+                        if admitted_bytes_in_window > COMPOSED_RATE_CAP {
+                            summary.rate_bounded_on_arrival = false;
+                        }
+                    }
+                    Err(_) => {
+                        budget.release_session(session);
+                        buried = true;
+                    }
+                }
+            }
+            ComposedAction::Bury => {
+                budget.release_session(session);
+                reorder = OnionReorder::default();
+                buried = true;
+                if budget.global_bytes() != 0 {
+                    summary.clean_on_bury = false;
+                }
+            }
+        }
+    }
+    summary
+}
+
+impl Model for ComposedForwardBudgetModel {
+    type State = Vec<ComposedAction>;
+    type Action = ComposedAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![Vec::new()]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        if state.len() >= self.max_steps {
+            return;
+        }
+        // Include out-of-order `seq = 1, 2` without `seq = 0` so withheld frames stay buffered.
+        for seq in 0..=2 {
+            actions.push(ComposedAction::Arrive(seq, 4));
+            actions.push(ComposedAction::Arrive(seq, 6));
+        }
+        actions.push(ComposedAction::Bury);
+    }
+
+    fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = state.clone();
+        next.push(action);
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::<Self>::always(
+                "buffered reorder bytes never exceed session or global cap",
+                |model, state| {
+                    replay_composed_forward_budget(state, model.mutant).buffered_within_cap
+                },
+            ),
+            Property::<Self>::always(
+                "admitted forward bytes never exceed max_bytes_per_minute even when withheld",
+                |model, state| {
+                    replay_composed_forward_budget(state, model.mutant).rate_bounded_on_arrival
+                },
+            ),
+            Property::<Self>::always(
+                "burying a session releases all buffered bytes",
+                |model, state| replay_composed_forward_budget(state, model.mutant).clean_on_bury,
+            ),
+            Property::<Self>::sometimes(
+                "withheld out-of-order frames trigger refusal",
+                |model, state| {
+                    replay_composed_forward_budget(state, model.mutant).saw_withheld_refusal
+                },
+            ),
+        ]
+    }
+}
+
+/// Composed Stateright model verifying `OnionReorder` + `OnionForwardBudget` + `OnionExitAccounting`
+/// together, and refuting mutants that charge only on release or omit forward byte caps (#1431).
+#[test]
+fn test_composed_onion_forward_budget_stateright_model() {
+    ComposedForwardBudgetModel {
+        mutant: None,
+        max_steps: 4,
+    }
+    .checker()
+    .spawn_bfs()
+    .join()
+    .assert_properties();
+
+    for (mutant, expected_law) in [
+        (
+            ComposedMutant::ChargeOnlyOnRelease,
+            "admitted forward bytes never exceed max_bytes_per_minute even when withheld",
+        ),
+        (
+            ComposedMutant::IgnoreForwardByteCap,
+            "buffered reorder bytes never exceed session or global cap",
+        ),
+    ] {
+        let checker = ComposedForwardBudgetModel {
+            mutant: Some(mutant),
+            max_steps: 4,
+        }
+        .checker()
+        .spawn_bfs()
+        .join();
+        let failed: Vec<&str> = checker
+            .discoveries()
+            .into_iter()
+            .filter(|(name, _)| *name == expected_law)
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            failed.contains(&expected_law),
+            "{mutant:?} must be refuted by `{expected_law}`"
+        );
+    }
+}

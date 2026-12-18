@@ -46,6 +46,9 @@ pub(crate) struct PendingReplication {
     upstream: Did,
     /// The next member it was last forwarded to, `None` while the next member is unresolved.
     downstream: Option<Did>,
+    /// Whether full hold bytes were already resent to `downstream` after a `StoreOutcome::Refused`.
+    /// Limits immediate refusal-triggered resends to one per downstream target (#1442).
+    bytes_resent: bool,
 }
 
 impl PendingReplication {
@@ -53,6 +56,7 @@ impl PendingReplication {
     fn clear_downstream_if(&mut self, target: Did) {
         if self.downstream == Some(target) {
             self.downstream = None;
+            self.bytes_resent = false;
         }
     }
 }
@@ -434,6 +438,7 @@ impl PeerRing {
             hold,
             upstream,
             downstream: next,
+            bytes_resent: false,
         });
         drop(replications);
         match next {
@@ -658,18 +663,23 @@ impl PeerRing {
         })
     }
 
-    /// The hold `digest`, iff this node forwarded it to `member`, which asks for its bytes
-    /// (`RelayCarrierRefused` of a forward that carried the digest alone).
+    /// The hold `digest`, iff this node forwarded it to `member` and has not already resent its
+    /// full bytes to `member` (`RelayCarrierRefused` of a forward that carried the digest alone).
+    /// Subsequent refusals defer to periodic repair to prevent amplification (#1442).
     pub(crate) fn refused_relay_replica(
         &self,
         digest: OperationDigest,
         member: Did,
     ) -> Result<Option<EntryOperation>> {
-        Ok(self
-            .lock_relay_replications()?
-            .get(&digest)
-            .filter(|pending| pending.downstream == Some(member))
-            .map(|pending| pending.hold.clone()))
+        let mut replications = self.lock_relay_replications()?;
+        let Some(pending) = replications.get_mut(&digest) else {
+            return Ok(None);
+        };
+        if pending.downstream != Some(member) || pending.bytes_resent {
+            return Ok(None);
+        }
+        pending.bytes_resent = true;
+        Ok(Some(pending.hold.clone()))
     }
 
     /// The hold `digest`, iff this node forwards it: a forward of its digest alone is known.

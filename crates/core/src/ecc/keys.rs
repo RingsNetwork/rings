@@ -98,8 +98,14 @@ pub struct Secp256r1SecretKey(SecretKey);
 pub struct Bls12381SecretKey(SecretKey);
 
 /// Ed25519 signing seed.
-#[derive(Deserialize, Serialize, Clone, Eq, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Eq)]
 pub struct Ed25519SecretKey([u8; 32]);
+
+impl PartialEq for Ed25519SecretKey {
+    fn eq(&self, other: &Self) -> bool {
+        subtle::ConstantTimeEq::ct_eq(self.0.as_slice(), other.0.as_slice()).into()
+    }
+}
 
 /// Secret key used for account signatures.
 #[derive(Deserialize, Serialize, Clone, Eq, PartialEq)]

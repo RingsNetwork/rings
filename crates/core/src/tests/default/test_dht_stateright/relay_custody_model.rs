@@ -825,4 +825,56 @@ mod tests {
             "BFS must reach terminal quiescent state after rejecting all adversarial inputs"
         );
     }
+
+    /// Adversarial boundary laws (#1434, #1442):
+    /// 1. `references_peer` excludes arbitrary remote DIDs not in local topology so remote
+    ///    `RelayCustodyRoute::Declare` floods cannot trigger repair amplification or evict
+    ///    `next_holder`.
+    /// 2. `refused_relay_replica` emits full bytes at most once per downstream member, preventing
+    ///    repeated `StoreOutcome::Refused` bandwidth amplification.
+    #[test]
+    fn test_relay_custody_adversarial_declare_and_refused_amplification_laws() {
+        let fixture = RelayRingFixture::new();
+        let rings = RelayRings::new();
+        let remote_attacker = Did::from(999u32);
+        assert!(
+            !rings.h0.references_peer(remote_attacker).unwrap(),
+            "unconnected remote peer must not be referenced by topology"
+        );
+        assert!(
+            rings.h0.references_peer(x_did()).unwrap(),
+            "adjacent successor must be referenced by topology"
+        );
+
+        // Seed a pending replication from h0 to h1 (direct successor) and verify
+        // `refused_relay_replica` yields the full EntryOperation at most once (#1442).
+        let h0_direct = PeerRing::new_with_storage(h0_did(), 1, Box::new(MemStorage::new()))
+            .with_relay_replication(RelayReplication {
+                replicas: 2,
+                age_gate_ms: 0,
+            })
+            .with_relay_storage(Box::new(MemStorage::new()));
+        h0_direct.admit_connected(h1_did(), None).unwrap();
+        h0_direct
+            .observe_relay_custody(h1_did(), RelayCustody::Holds)
+            .unwrap();
+        let digest = fixture.hold_digest;
+        let step = h0_direct
+            .replicate_relay_hold(digest, fixture.hold_op.clone(), h0_did())
+            .unwrap();
+        assert!(matches!(step, ReplicationStep::Forward { to, .. } if to == h1_did()));
+
+        let first_resend = h0_direct.refused_relay_replica(digest, h1_did()).unwrap();
+        assert!(
+            first_resend.is_some(),
+            "first Refused from downstream must resend full bytes once"
+        );
+        for _ in 0..4 {
+            let repeated = h0_direct.refused_relay_replica(digest, h1_did()).unwrap();
+            assert!(
+                repeated.is_none(),
+                "repeated Refused from the same downstream must not amplify resends"
+            );
+        }
+    }
 }

@@ -22,6 +22,17 @@ ignore = [
     # AVX-512 backend is compiled only on nightly rustc, whereas Rings builds exclusively on pinned
     # stable rustc (1.97.0); upgrade once the patched release clears cargo-cooldown-check.
     { id = "RUSTSEC-2026-0620", reason = "4.1.3 AVX-512 backend requires nightly rustc; Rings builds on stable 1.97.0; upgrade after cooldown" },
+    # heapless 0.9.3 unsoundness advisories (RUSTSEC-2026-0574..0582): pulled transitively only
+    # through smoltcp 0.14.0 in rings-tun/rings-node; tracked in #1445 until smoltcp updates.
+    { id = "RUSTSEC-2026-0574", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
+    { id = "RUSTSEC-2026-0575", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
+    { id = "RUSTSEC-2026-0576", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
+    { id = "RUSTSEC-2026-0577", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
+    { id = "RUSTSEC-2026-0578", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
+    { id = "RUSTSEC-2026-0579", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
+    { id = "RUSTSEC-2026-0580", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
+    { id = "RUSTSEC-2026-0581", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
+    { id = "RUSTSEC-2026-0582", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
 ]
 
 [licenses]

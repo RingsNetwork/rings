@@ -981,3 +981,30 @@ async fn test_recovery_waits_for_a_cancelled_backends_late_commit() -> Result<()
     .await?;
     Ok(())
 }
+
+/// Physical byte refinement (#1429): every packed `PROOF_BUNDLE_DIGEST` chunk in a
+/// `RemovalRecord` encodes within `REMOVAL_PROOF_CHUNK_WIRE_MAX`, so the compile-time bound
+/// `REMOVAL_STORE_MAX_REMOVES * REMOVAL_STORED_ITEM_WIRE_MAX + REMOVAL_STORE_MAX_PROOF_CHUNKS * REMOVAL_PROOF_CHUNK_WIRE_MAX <= DHT_REMOVAL_STORAGE_CAPACITY`
+/// holds over actual production encodings.
+#[test]
+fn test_removal_record_proof_chunk_wire_size_refines_physical_bound() -> Result<()> {
+    let now_ms = get_epoch_ms();
+    let topic = Did::from(512u32);
+    let carrier = removes_only_carrier(topic, 8, now_ms, "proof-wire-bound")?;
+    let record = RemovalRecord::for_test(&carrier, Principal::Slot(0))
+        .ok_or(Error::DataEntryWriteUnauthorized)?;
+    assert!(
+        record.removes.len() > 8,
+        "expected packed PROOF_BUNDLE_DIGEST chunks alongside logical tombstones"
+    );
+    for chunk in &record.removes {
+        let encoded = rings_codec::serialize(chunk).map_err(Error::CodecSerialize)?;
+        assert!(
+            encoded.len() <= crate::consts::REMOVAL_PROOF_CHUNK_WIRE_MAX,
+            "ChargedRemove wire size {} exceeded REMOVAL_PROOF_CHUNK_WIRE_MAX {}",
+            encoded.len(),
+            crate::consts::REMOVAL_PROOF_CHUNK_WIRE_MAX,
+        );
+    }
+    Ok(())
+}

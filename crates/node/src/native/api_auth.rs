@@ -285,40 +285,57 @@ fn create_api_token(path: &Path) -> std::io::Result<String> {
     Ok(token)
 }
 
-/// Verifies file permissions, reads, trims, and validates an API token from `path`.
+/// Verifies file permissions on the opened descriptor, reads, trims, and validates an API token
+/// from `path`. Uses `O_NOFOLLOW` on Unix to avoid symlink TOCTOU between metadata check and read (#1444).
 fn read_api_token(path: PathBuf) -> Result<LoadedApiToken, ApiSecurityError> {
-    ensure_private_permissions(&path)?;
-    let secret = fs::read_to_string(&path)
-        .map_err(|source| ApiSecurityError::TokenFileIo {
-            path: path.clone(),
-            source,
-        })?
-        .trim()
-        .to_string();
+    let raw = read_private_token_file(&path)?;
+    let secret = raw.trim().to_string();
     validate_token(&secret)?;
     Ok(LoadedApiToken { path, secret })
 }
 
-/// Verifies that `path` has no group or other permission bits set on Unix.
+/// Opens `path` without following symlinks on Unix, verifies private `0600` permissions on the
+/// open file descriptor, and reads its UTF-8 contents.
 #[cfg(unix)]
-fn ensure_private_permissions(path: &Path) -> Result<(), ApiSecurityError> {
-    let metadata = fs::metadata(path).map_err(|source| ApiSecurityError::TokenFileIo {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if metadata.permissions().mode() & 0o077 == 0 {
-        Ok(())
-    } else {
-        Err(ApiSecurityError::InsecureTokenPermissions {
+fn read_private_token_file(path: &Path) -> Result<String, ApiSecurityError> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|source| ApiSecurityError::TokenFileIo {
             path: path.to_path_buf(),
-        })
+            source,
+        })?;
+    let metadata = file
+        .metadata()
+        .map_err(|source| ApiSecurityError::TokenFileIo {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(ApiSecurityError::InsecureTokenPermissions {
+            path: path.to_path_buf(),
+        });
     }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .map_err(|source| ApiSecurityError::TokenFileIo {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(contents)
 }
 
-/// No-op permission check on non-Unix platforms.
+/// Reads an API token file on non-Unix platforms.
 #[cfg(not(unix))]
-fn ensure_private_permissions(_path: &Path) -> Result<(), ApiSecurityError> {
-    Ok(())
+fn read_private_token_file(path: &Path) -> Result<String, ApiSecurityError> {
+    fs::read_to_string(path).map_err(|source| ApiSecurityError::TokenFileIo {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Checks that `token` meets the minimum length and contains no whitespace.

@@ -127,7 +127,10 @@ impl Account {
         }
     }
 
-    /// Recover or return the explicit [`VerificationPublicKey`] for this account.
+    /// Recover or return the verified [`VerificationPublicKey`] for this account.
+    ///
+    /// Checks that recoverable keys match the claimed DID and that explicit keys verify `sig`
+    /// over `msg`, so callers never receive an unverified or DID-mismatched key (#1440).
     pub fn verification_key_from_signature(
         &self,
         msg: &[u8],
@@ -135,23 +138,38 @@ impl Account {
     ) -> Result<VerificationPublicKey> {
         let sig = sig.as_ref();
         match self {
-            Self::Secp256k1(_) => Ok(VerificationPublicKey::Secp256k1(
-                signers::secp256k1::recover(msg, sig)?,
-            )),
-            Self::EIP191(_) => Ok(VerificationPublicKey::Eip191(signers::eip191::recover(
-                msg, sig,
-            )?)),
-            Self::BIP137(_) => Ok(VerificationPublicKey::Bip137(signers::bip137::recover(
-                msg, sig,
-            )?)),
+            Self::Secp256k1(did) => {
+                let recovered = recover_matching_did(*did, signers::secp256k1::recover(msg, sig)?)?;
+                Ok(VerificationPublicKey::Secp256k1(recovered))
+            }
+            Self::EIP191(did) => {
+                let recovered = recover_matching_did(*did, signers::eip191::recover(msg, sig)?)?;
+                Ok(VerificationPublicKey::Eip191(recovered))
+            }
+            Self::BIP137(did) => {
+                let recovered = recover_matching_did(*did, signers::bip137::recover(msg, sig)?)?;
+                Ok(VerificationPublicKey::Bip137(recovered))
+            }
             other => {
                 other.algorithm().check_signature_len(sig)?;
-                other
+                let key = other
                     .explicit_verification_key()
-                    .ok_or(Error::UnknownAccount)
+                    .ok_or(Error::UnknownAccount)?;
+                if !key.verify(msg, sig) {
+                    return Err(Error::Crypto(CryptoError::VerifySignatureFailed));
+                }
+                Ok(key)
             }
         }
     }
+}
+
+/// Ensure a recovered secp256k1-family key derives the claimed `expected_did`.
+fn recover_matching_did(expected_did: Did, recovered: PublicKey<33>) -> Result<PublicKey<33>> {
+    if recovered.address() != expected_did.into() {
+        return Err(Error::Crypto(CryptoError::VerifySignatureFailed));
+    }
+    Ok(recovered)
 }
 
 /// Decode and curve-validate a hex-encoded compressed secp256r1 public key.

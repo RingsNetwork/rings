@@ -110,12 +110,14 @@ impl RewriteContext {
                 rewrite_html_element(element, &html_state)?;
                 if !injected.get() {
                     if let Some(tag) = bootstrap.as_deref() {
-                        if element.tag_name().eq_ignore_ascii_case("head")
-                            || (inject_into_body && element.tag_name().eq_ignore_ascii_case("body"))
+                        let tag_name = element.tag_name();
+                        let local = xml_local_name(tag_name.as_str());
+                        if local.eq_ignore_ascii_case("head")
+                            || (inject_into_body && local.eq_ignore_ascii_case("body"))
                         {
                             element.prepend(tag, ContentType::Html);
                             injected.set(true);
-                        } else if element.tag_name().eq_ignore_ascii_case("script") {
+                        } else if local.eq_ignore_ascii_case("script") {
                             element.before(tag, ContentType::Html);
                             injected.set(true);
                         }
@@ -172,7 +174,8 @@ impl RewriteContext {
     /// Rewrite one CSS stylesheet body while enforcing an output byte budget `limit`.
     pub(crate) fn rewrite_css_with_limit(&self, css: &str, limit: usize) -> Result<String> {
         let imports = rewrite_css_imports(css, self, limit)?;
-        rewrite_css_urls(&imports, self, limit)
+        let image_sets = rewrite_css_image_sets(&imports, self, limit)?;
+        rewrite_css_urls(&image_sets, self, limit)
     }
 
     /// Rewrite one SVG document body, stripping active scripting, `foreignObject`, SMIL
@@ -344,7 +347,8 @@ where
     H: HandlerTypes,
 {
     let tag_name = element.tag_name();
-    let is_base = tag_name.eq_ignore_ascii_case("base");
+    let local_tag = xml_local_name(tag_name.as_str());
+    let is_base = local_tag.eq_ignore_ascii_case("base");
     // lol_html intentionally exposes the source spelling, including character references. HTML
     // semantics resolve those references before URL parsing, so decode exactly once at this
     // adapter boundary and keep the downstream URL/CSS/srcdoc transforms over semantic values.
@@ -359,7 +363,7 @@ where
             )
         })
         .collect();
-    let is_meta_refresh = tag_name.eq_ignore_ascii_case("meta")
+    let is_meta_refresh = local_tag.eq_ignore_ascii_case("meta")
         && attributes.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("http-equiv") && value.trim().eq_ignore_ascii_case("refresh")
         });
@@ -413,17 +417,34 @@ fn rewrite_style_text(
     Ok(())
 }
 
+/// Return the local part of an XML-qualified element or attribute name (after any `prefix:`).
+fn xml_local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
 /// Return whether an SVG element tag must be stripped because it can execute scripts or embed content.
 fn is_forbidden_svg_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case("script")
-        || tag.eq_ignore_ascii_case("foreignobject")
-        || tag.eq_ignore_ascii_case("iframe")
-        || tag.eq_ignore_ascii_case("embed")
-        || tag.eq_ignore_ascii_case("object")
-        || tag.eq_ignore_ascii_case("animate")
-        || tag.eq_ignore_ascii_case("set")
-        || tag.eq_ignore_ascii_case("animatemotion")
-        || tag.eq_ignore_ascii_case("animatetransform")
+    let local = xml_local_name(tag);
+    local.eq_ignore_ascii_case("script")
+        || local.eq_ignore_ascii_case("foreignobject")
+        || local.eq_ignore_ascii_case("iframe")
+        || local.eq_ignore_ascii_case("embed")
+        || local.eq_ignore_ascii_case("object")
+        || local.eq_ignore_ascii_case("animate")
+        || local.eq_ignore_ascii_case("set")
+        || local.eq_ignore_ascii_case("animatemotion")
+        || local.eq_ignore_ascii_case("animatetransform")
+}
+
+/// Strip ASCII control characters (`<= 0x20`) and tabs/newlines per WHATWG URL preprocessing,
+/// returning whether the resulting scheme is a forbidden active script scheme.
+fn has_forbidden_svg_href_scheme(value: &str) -> bool {
+    let normalized: String = value
+        .chars()
+        .filter(|ch| (*ch as u32) > 0x20)
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    normalized.starts_with("javascript:") || normalized.starts_with("vbscript:")
 }
 
 /// Strip `on*` event handlers and `javascript:` links from an SVG element.
@@ -443,13 +464,12 @@ where H: HandlerTypes {
         .collect();
     for (name, value) in attrs {
         let lower = name.to_ascii_lowercase();
-        if lower.starts_with("on") {
+        let local = xml_local_name(lower.as_str());
+        if lower.starts_with("on") || local.starts_with("on") {
             element.remove_attribute(name.as_str());
             continue;
         }
-        if (lower == "href" || lower == "xlink:href")
-            && value.trim().to_ascii_lowercase().starts_with("javascript:")
-        {
+        if local == "href" && has_forbidden_svg_href_scheme(value.as_str()) {
             element.remove_attribute(name.as_str());
         }
     }
@@ -458,18 +478,11 @@ where H: HandlerTypes {
 
 /// Return whether lowercased attribute `name` holds a single URL value.
 fn is_url_attribute(name: &str) -> bool {
-    matches!(
-        name,
-        "href"
-            | "src"
-            | "action"
-            | "poster"
-            | "data"
-            | "cite"
-            | "formaction"
-            | "manifest"
-            | "xlink:href"
-    )
+    xml_local_name(name) == "href"
+        || matches!(
+            name,
+            "src" | "action" | "poster" | "data" | "cite" | "formaction" | "manifest"
+        )
 }
 
 /// Return whether lowercased attribute `name` holds a `srcset` candidate list.
@@ -514,69 +527,190 @@ fn rewrite_url_list_value(value: &str, state: &HtmlRewriteState<'_>) -> Result<S
     Ok(rewritten.finish())
 }
 
-/// Find the first ASCII case-insensitive occurrence of `pattern` outside CSS comments, strings, and `url(...)` values.
-fn find_ascii_case_insensitive_outside_css_comments(input: &str, pattern: &str) -> Option<usize> {
-    let pattern = pattern.as_bytes();
-    (!pattern.is_empty()).then_some(())?;
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut in_unquoted_url = false;
+/// Skip a CSS `/* ... */` comment starting at `start`, returning the byte offset immediately
+/// after `*/` (or `bytes.len()` if unterminated), or `None` if `start` does not begin a comment.
+fn skip_css_comment(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'/') || bytes.get(start + 1) != Some(&b'*') {
+        return None;
+    }
+    let mut i = start + 2;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+/// Scan from `open_quote` (an opening `'` or `"`) to the byte index of its matching unescaped
+/// closing quote, returning `None` if the string is unterminated or broken by a CSS newline.
+fn find_css_string_close(bytes: &[u8], open_quote: usize) -> Option<usize> {
+    let quote = *bytes.get(open_quote)?;
+    let mut i = open_quote + 1;
     let mut escaped = false;
     while i < bytes.len() {
-        let b = bytes.get(i).copied()?;
+        let b = *bytes.get(i)?;
         if escaped {
             escaped = false;
-            i += 1;
-            continue;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == quote {
+            return Some(i);
+        } else if matches!(b, b'\n' | b'\r' | 0x0c) {
+            // Unescaped newlines terminate CSS string tokens (CSS Syntax Level 3 §4.3.4).
+            return None;
         }
-        if let Some(q) = quote {
-            if b == b'\\' {
-                escaped = true;
-            } else if b == q || b == b'\n' || b == b'\r' || b == 0x0c {
-                quote = None;
+        i += 1;
+    }
+    None
+}
+
+/// Consume a CSS hex escape (`\XXXXXX` plus one optional trailing whitespace or CRLF) starting at
+/// the first hex digit `hex_start`, returning `(decoded_char, next_pos)`.
+fn decode_css_hex_escape(bytes: &[u8], hex_start: usize) -> Option<(char, usize)> {
+    let mut value: u32 = 0;
+    let mut cursor = hex_start;
+    // CSS Syntax Level 3 §4.3.7 allows at most 6 hexadecimal digits per escape.
+    let max_end = hex_start.saturating_add(6).min(bytes.len());
+    while cursor < max_end {
+        let Some(&b) = bytes.get(cursor) else {
+            break;
+        };
+        let Some(digit) = char::from(b).to_digit(16) else {
+            break;
+        };
+        value = value.saturating_mul(16).saturating_add(digit);
+        cursor += 1;
+    }
+    if bytes.get(cursor) == Some(&b'\r') && bytes.get(cursor + 1) == Some(&b'\n') {
+        cursor += 2;
+    } else if bytes
+        .get(cursor)
+        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+    {
+        cursor += 1;
+    }
+    Some((char::from_u32(value)?, cursor))
+}
+
+/// Decode one CSS Syntax Level 3 identifier character (raw byte or backslash escape) at `pos`,
+/// returning `(decoded_char, next_pos)`.
+fn decode_css_ident_char(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
+    let first = *bytes.get(pos)?;
+    if first != b'\\' {
+        return Some((char::from(first), pos + 1));
+    }
+    let next = *bytes.get(pos + 1)?;
+    if matches!(next, b'\n' | b'\r' | 0x0c) {
+        return None;
+    }
+    if next.is_ascii_hexdigit() {
+        return decode_css_hex_escape(bytes, pos + 1);
+    }
+    Some((char::from(next), pos + 2))
+}
+
+/// Match an ASCII case-insensitive CSS identifier (allowing CSS backslash escapes) at `start`,
+/// returning the byte offset immediately after the matched identifier.
+fn match_css_ident_at(bytes: &[u8], start: usize, target: &[u8]) -> Option<usize> {
+    let mut cursor = start;
+    for &expected in target {
+        let (decoded, next) = decode_css_ident_char(bytes, cursor)?;
+        if !decoded.is_ascii() || !(decoded as u8).eq_ignore_ascii_case(&expected) {
+            return None;
+        }
+        cursor = next;
+    }
+    Some(cursor)
+}
+
+/// Match a CSS function call `<ident>(` (allowing backslash escapes in `<ident>`) at `start`,
+/// returning the byte offset immediately after `(`.
+fn match_css_function_at(bytes: &[u8], start: usize, names: &[&[u8]]) -> Option<usize> {
+    for name in names {
+        if let Some(after_ident) = match_css_ident_at(bytes, start, name) {
+            if bytes.get(after_ident) == Some(&b'(') {
+                return Some(after_ident + 1);
             }
-            i += 1;
-            continue;
         }
+    }
+    None
+}
+
+/// Match a CSS `@import` at-rule (allowing backslash escapes in `import`) at `start`,
+/// returning the byte offset immediately after the rule name.
+fn match_css_at_import_at(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'@') {
+        return None;
+    }
+    let end = match_css_ident_at(bytes, start + 1, b"import")?;
+    // Ensure the rule name is not a prefix of a longer identifier (e.g. `@important`).
+    if bytes
+        .get(end)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'\\'))
+    {
+        return None;
+    }
+    Some(end)
+}
+
+/// Skip any interleaved ASCII whitespace and `/* ... */` CSS comments at the start of `input`.
+fn skip_css_ws_and_comments(input: &str) -> usize {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        } else if let Some(after_comment) = skip_css_comment(bytes, i) {
+            i = after_comment;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Find the first CSS token matched by `matcher` outside CSS comments, strings, and unquoted
+/// `url(...)` values. Returns `(match_start, match_end)`.
+fn find_css_token_outside_comments(
+    input: &str,
+    matcher: impl Fn(&[u8], usize) -> Option<usize>,
+) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut in_unquoted_url = false;
+    while i < bytes.len() {
+        let b = bytes.get(i).copied()?;
         if in_unquoted_url {
             if b == b'\\' {
-                escaped = true;
-            } else if b == b')' {
+                // Skip escaped character inside unquoted url(...) (e.g. `\)`).
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b == b')' {
                 in_unquoted_url = false;
             }
             i += 1;
             continue;
         }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i < bytes.len() {
-                if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
+        if let Some(after_comment) = skip_css_comment(bytes, i) {
+            i = after_comment;
             continue;
         }
-        if bytes
-            .get(i..i.saturating_add(pattern.len()))
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(pattern))
-        {
-            return Some(i);
+        if let Some(end) = matcher(bytes, i) {
+            return Some((i, end));
         }
-        if bytes
-            .get(i..i.saturating_add(4))
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(b"url("))
-        {
-            i += 4;
+        // Unquoted `url(...)` arguments may contain `/*` sequences (e.g. `https://example.com/*/a`)
+        // that are URL path characters rather than CSS comments; track unquoted mode explicitly.
+        if let Some(after_url) = match_css_function_at(bytes, i, &[b"url"]) {
+            i = after_url;
             while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
                 i += 1;
             }
             if let Some(&next_b) = bytes.get(i) {
                 if matches!(next_b, b'\'' | b'"') {
-                    quote = Some(next_b);
-                    i += 1;
+                    i = find_css_string_close(bytes, i).map_or(bytes.len(), |end| end + 1);
                 } else if next_b != b')' {
                     in_unquoted_url = true;
                 }
@@ -584,22 +718,28 @@ fn find_ascii_case_insensitive_outside_css_comments(input: &str, pattern: &str) 
             continue;
         }
         if matches!(b, b'\'' | b'"') {
-            quote = Some(b);
-        } else if b == b'\\' {
-            escaped = true;
+            i = find_css_string_close(bytes, i).map_or(bytes.len(), |end| end + 1);
+            continue;
         }
-        i += 1;
+        i = if b == b'\\' {
+            i.saturating_add(2)
+        } else {
+            i + 1
+        };
     }
     None
 }
 
-/// Rewrite all CSS `url(...)` references in `input` within output byte budget `limit`.
+/// Rewrite all CSS `url(...)` references (including CSS-escaped `u\72 l(...)`) in `input` within
+/// output byte budget `limit`.
 fn rewrite_css_urls(input: &str, ctx: &RewriteContext, limit: usize) -> Result<String> {
     let mut output = BoundedString::new(input.len(), limit);
     let mut rest = input;
-    while let Some(index) = find_ascii_case_insensitive_outside_css_comments(rest, "url(") {
+    while let Some((index, open_end)) = find_css_token_outside_comments(rest, |bytes, pos| {
+        match_css_function_at(bytes, pos, &[b"url"])
+    }) {
         let (before, after_url) = split_at_checked(rest, index)?;
-        let (url_token, after_open) = split_at_checked(after_url, "url(".len())?;
+        let (url_token, after_open) = split_at_checked(after_url, open_end - index)?;
         output.push_str(before)?;
         output.push_str(url_token)?;
         let close_index = match find_css_url_end(after_open) {
@@ -634,6 +774,137 @@ fn rewrite_css_urls(input: &str, ctx: &RewriteContext, limit: usize) -> Result<S
     }
     output.push_str(rest)?;
     Ok(output.finish())
+}
+
+/// Locate the closing `)` of a balanced CSS function argument list starting immediately after `(`.
+fn find_balanced_css_paren_end(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes.get(i).copied()?;
+        if let Some(after_comment) = skip_css_comment(bytes, i) {
+            i = after_comment;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"') {
+            i = find_css_string_close(bytes, i).map_or(bytes.len(), |end| end + 1);
+            continue;
+        }
+        if b == b'\\' {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Emit `raw_url` wrapped in `quote_char`, rewriting it through `ctx` when applicable.
+fn emit_rewritten_quoted_url(
+    raw_url: &str,
+    quote_char: char,
+    ctx: &RewriteContext,
+    output: &mut BoundedString,
+) -> Result<()> {
+    output.push(quote_char)?;
+    if let Some(rewritten) = ctx.rewrite_url(raw_url)? {
+        output.push_str(rewritten.as_str())?;
+    } else {
+        output.push_str(raw_url)?;
+    }
+    output.push(quote_char)
+}
+
+/// Rewrite bare quoted image URLs inside `image-set(...)` and `-webkit-image-set(...)` calls.
+/// Nested `url(...)` arguments are left untouched for [`rewrite_css_urls`].
+fn rewrite_css_image_sets(input: &str, ctx: &RewriteContext, limit: usize) -> Result<String> {
+    let mut output = BoundedString::new(input.len(), limit);
+    let mut rest = input;
+    while let Some((index, open_end)) = find_css_token_outside_comments(rest, |bytes, pos| {
+        match_css_function_at(bytes, pos, &[b"image-set", b"-webkit-image-set"])
+    }) {
+        let (before, after_fn) = split_at_checked(rest, index)?;
+        let (fn_token, after_open) = split_at_checked(after_fn, open_end - index)?;
+        output.push_str(before)?;
+        output.push_str(fn_token)?;
+        let Some(close_index) = find_balanced_css_paren_end(after_open) else {
+            output.push_str(after_open)?;
+            return Ok(output.finish());
+        };
+        let (args, close_and_tail) = split_at_checked(after_open, close_index)?;
+        let (_, tail) = split_at_checked(close_and_tail, ')'.len_utf8())?;
+        rewrite_image_set_args(args, ctx, &mut output)?;
+        output.push(')')?;
+        rest = tail;
+    }
+    output.push_str(rest)?;
+    Ok(output.finish())
+}
+
+/// Rewrite top-level quoted URL strings inside an `image-set(...)` argument list while skipping
+/// nested function calls such as `url(...)` or `type("image/webp")`.
+fn rewrite_image_set_args(
+    args: &str,
+    ctx: &RewriteContext,
+    output: &mut BoundedString,
+) -> Result<()> {
+    let bytes = args.as_bytes();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut segment_start = 0usize;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if let Some(after_comment) = skip_css_comment(bytes, i) {
+            i = after_comment;
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"') {
+            let Some(close) = find_css_string_close(bytes, i) else {
+                break;
+            };
+            // Only top-level string literals (`paren_depth == 0`) are image-set URLs; nested
+            // strings such as `type("image/png")` or `url("...")` belong to inner functions.
+            if paren_depth == 0 {
+                let prefix = args
+                    .get(segment_start..i)
+                    .ok_or_else(|| WebviewError::Render("invalid UTF-8 boundary in CSS".into()))?;
+                let raw_url = args
+                    .get((i + 1)..close)
+                    .ok_or_else(|| WebviewError::Render("invalid UTF-8 boundary in CSS".into()))?;
+                output.push_str(prefix)?;
+                emit_rewritten_quoted_url(raw_url, char::from(b), ctx, output)?;
+                segment_start = close + 1;
+            }
+            i = close + 1;
+            continue;
+        }
+        i += 1;
+    }
+    if let Some(tail) = args.get(segment_start..) {
+        output.push_str(tail)?;
+    }
+    Ok(())
 }
 
 /// Termination outcome when scanning inside a CSS `url(...)` argument.
@@ -692,31 +963,31 @@ fn trim_css_url(raw_value: &str) -> (Option<char>, &str) {
     }
 }
 
-/// Rewrite string-form CSS `@import "..."` rules in `input` within output byte budget `limit`.
+/// Rewrite string-form CSS `@import "..."` rules (including hex-escaped `@import` and
+/// intervening comments) in `input` within output byte budget `limit`.
 fn rewrite_css_imports(input: &str, ctx: &RewriteContext, limit: usize) -> Result<String> {
     let mut output = BoundedString::new(input.len(), limit);
     let mut rest = input;
-    while let Some(index) = find_ascii_case_insensitive_outside_css_comments(rest, "@import") {
+    while let Some((index, token_end)) =
+        find_css_token_outside_comments(rest, match_css_at_import_at)
+    {
         let (before, after_import) = split_at_checked(rest, index)?;
-        let (import_token, after_token) = split_at_checked(after_import, "@import".len())?;
+        let (import_token, after_token) = split_at_checked(after_import, token_end - index)?;
         output.push_str(before)?;
         output.push_str(import_token)?;
-        let whitespace_len = after_token
-            .bytes()
-            .take_while(u8::is_ascii_whitespace)
-            .count();
-        let (whitespace, after_whitespace) = split_at_checked(after_token, whitespace_len)?;
-        output.push_str(whitespace)?;
-        let Some(quote) = after_whitespace
+        let trivia_len = skip_css_ws_and_comments(after_token);
+        let (trivia, after_trivia) = split_at_checked(after_token, trivia_len)?;
+        output.push_str(trivia)?;
+        let Some(quote) = after_trivia
             .chars()
             .next()
             .filter(|ch| matches!(ch, '"' | '\''))
         else {
-            rest = after_whitespace;
+            rest = after_trivia;
             continue;
         };
-        let Some(after_quote) = after_whitespace.strip_prefix(quote) else {
-            output.push_str(after_whitespace)?;
+        let Some(after_quote) = after_trivia.strip_prefix(quote) else {
+            output.push_str(after_trivia)?;
             return Ok(output.finish());
         };
         let Some((value, tail)) = after_quote.split_once(quote) else {
@@ -1221,6 +1492,51 @@ mod tests {
             "subsequent @import after unquoted url(/*) must not be swallowed as comment: {rewritten}"
         );
         assert!(rewritten.contains("/webview/https%3A%2F%2Fexample%2Ecom%2Flive%2Epng"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_svg_and_xhtml_strip_prefixed_active_tags_and_inject_bootstrap() -> Result<()> {
+        let ctx = context()?;
+        let svg = r#"<s:svg xmlns:s="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink">
+            <s:script>alert(1)</s:script>
+            <s:foreignObject><s:iframe src="https://evil.example/"/></s:foreignObject>
+            <s:a x:href="java&#x09;script:alert(1)"><s:image x:href="/pic.png" s:onload="evil()"/></s:a>
+            <s:a href="&#x01;javascript:alert(2)">x</s:a>
+        </s:svg>"#;
+        let rewritten_svg = ctx.rewrite_svg_with_limit(svg, usize::MAX)?;
+        assert_absent(&rewritten_svg, "s:script");
+        assert_absent(&rewritten_svg, "foreignObject");
+        assert_absent(&rewritten_svg, "javascript:");
+        assert_absent(&rewritten_svg, "onload=");
+        assert!(rewritten_svg.contains("/webview/https%3A%2F%2Fexample%2Ecom%2Fpic%2Epng"));
+
+        let xhtml_ctx = context()?.with_xhtml_bootstrap_script("window.__rings=1;");
+        let xhtml = r#"<h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:head/><h:body><h:script>1</h:script></h:body></h:html>"#;
+        let rewritten_xhtml = xhtml_ctx.rewrite_html_with_limit(xhtml, usize::MAX)?;
+        assert!(
+            rewritten_xhtml.contains("window.__rings=1;"),
+            "prefixed XHTML document must receive bootstrap: {rewritten_xhtml}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_css_rewrite_handles_escapes_comments_and_image_set() -> Result<()> {
+        let ctx = context()?;
+        let css = concat!(
+            r#"@\69 "#,
+            r#"mp"#,
+            r#"ort /* gap */ "a.css"; .x { background: u\72 l(https://example.com/u.png); "#,
+            r#"background-image: image-set("b.png" 1x, 'c.png' 2x type("image/png")); }"#,
+        );
+        let rewritten = ctx.rewrite_css(css)?;
+        assert!(rewritten.contains("/webview/https%3A%2F%2Fexample%2Ecom%2Fapp%2Fa%2Ecss"));
+        assert!(rewritten.contains("/webview/https%3A%2F%2Fexample%2Ecom%2Fu%2Epng"));
+        assert!(rewritten.contains("/webview/https%3A%2F%2Fexample%2Ecom%2Fapp%2Fb%2Epng"));
+        assert!(rewritten.contains("/webview/https%3A%2F%2Fexample%2Ecom%2Fapp%2Fc%2Epng"));
+        // `type("image/png")` is inside a nested function call and must stay intact.
+        assert!(rewritten.contains(r#"type("image/png")"#));
         Ok(())
     }
 
