@@ -58,6 +58,7 @@ private_intra_doc_links = "deny"
 redundant_explicit_links = "allow"
 
 [workspace.lints.clippy]
+allow_attributes = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"

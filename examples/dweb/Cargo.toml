@@ -25,3 +25,6 @@ yew = { version = "0.21", features = ["csr"] }
 [dev-dependencies]
 rings-test-support = { path = "../../crates/test-support", features = ["swarm-observer"] }
 wasm-bindgen-test = "=0.3.71"
+
+[lints.clippy]
+allow_attributes = "deny"

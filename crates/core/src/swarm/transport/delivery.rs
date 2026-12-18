@@ -464,7 +464,7 @@ fn build_transport_send_permit(
         }
     }
 
-    let ctx = Arc::new(FrameSendContext {
+    let ctx = rings_runtime::shared(FrameSendContext {
         admission: admitted.clone(),
         route: permit.clone(),
         stop: stop.clone(),

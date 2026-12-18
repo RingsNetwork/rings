@@ -100,6 +100,7 @@ impl WindowedQuotaGate {
     /// # Errors
     ///
     /// [`Error::NoPermission`] if the concurrency cap or per-hop share is full.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(super) fn admit_slot(
         gate: &Arc<Mutex<Self>>,
         requested_max: u32,
@@ -153,6 +154,7 @@ impl WindowedQuotaGate {
     /// # Errors
     ///
     /// [`Error::NoPermission`] if adding `units` would exceed `max_per_window`.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(super) fn record_units(
         &mut self,
         max_per_window: u64,

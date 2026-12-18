@@ -712,7 +712,6 @@ impl DataTopicBuffer {
     }
 
     /// Iterate over all surviving add dots held for `value` (`values` and `co_values`).
-    #[allow(dead_code)]
     pub(super) fn dots_for<'a>(&'a self, value: &'a Bytes) -> impl Iterator<Item = EntryDot> + 'a {
         self.values.get(value).copied().into_iter().chain(
             self.co_values

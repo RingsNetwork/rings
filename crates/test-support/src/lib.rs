@@ -16,7 +16,10 @@
 //! code runs on tokio and on the browser's event loop.
 
 #![deny(clippy::missing_docs_in_private_items)]
-#![cfg_attr(test, allow(clippy::missing_docs_in_private_items))]
+#![cfg_attr(
+    test,
+    allow(clippy::allow_attributes, clippy::missing_docs_in_private_items)
+)]
 
 pub mod activity;
 #[cfg(feature = "swarm-observer")]

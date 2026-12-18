@@ -285,6 +285,25 @@ pub struct TurnAllocationCore {
     active_allocations: BTreeMap<TurnFiveTupleKey, ActiveAllocationSpec>,
 }
 
+/// Parameters for reserving an allocation slot in [`TurnAllocationCore::begin_allocate`].
+#[derive(Debug, Clone)]
+pub struct AllocateRequest {
+    /// Client five-tuple identifying the allocation.
+    pub tuple: TurnFiveTupleKey,
+    /// STUN/TURN transaction identifier.
+    pub tx_id: [u8; 12],
+    /// Authenticated TURN username.
+    pub username: String,
+    /// Optional single-use delegation ticket session identifier.
+    pub ticket_session_id: Option<[u8; 16]>,
+    /// Requested allocation lifetime in milliseconds.
+    pub lifetime_ms: u128,
+    /// Hard session deadline in milliseconds.
+    pub hard_deadline_ms: u128,
+    /// Current clock timestamp in milliseconds.
+    pub now_ms: u128,
+}
+
 impl TurnAllocationCore {
     /// Construct a new allocation state machine with explicit capacity bounds.
     pub const fn new(
@@ -402,25 +421,25 @@ impl TurnAllocationCore {
     }
 
     /// Synchronously arbitrate an authenticated `Allocate` request before yielding to open a relay
-    /// session, binding the allocation to `hard_deadline_ms`.
+    /// session, binding the allocation to `request.hard_deadline_ms`.
     ///
     /// Enforces:
     /// - Idempotent replay on active `(tuple, tx_id, username)` and coalescing on pending
     ///   `(tuple, tx_id, username)` before consulting single-use `ticket_session_id` (Law 1).
     /// - Atomic `pending_opens.len() + active_allocations.len() <= max_allocations` reservation
     ///   before yielding (Law 6), without burning a single-use ticket on capacity rejection.
-    #[allow(clippy::too_many_arguments)]
-    pub fn begin_allocate(
+    pub fn begin_allocate(&mut self, request: AllocateRequest) -> BeginAllocateStep {
+        self.begin_allocate_with_busy_slots(request, 0)
+    }
+
+    /// Variant of [`Self::begin_allocate`] accounting for `extra_busy_slots` still held by
+    /// cancelling or closing relay sessions in the outer runtime.
+    pub fn begin_allocate_with_busy_slots(
         &mut self,
-        tuple: TurnFiveTupleKey,
-        tx_id: [u8; 12],
-        username: String,
-        ticket_session_id: Option<[u8; 16]>,
-        lifetime_ms: u128,
-        hard_deadline_ms: u128,
-        now_ms: u128,
+        request: AllocateRequest,
+        extra_busy_slots: usize,
     ) -> BeginAllocateStep {
-        self.begin_allocate_with_busy_slots(
+        let AllocateRequest {
             tuple,
             tx_id,
             username,
@@ -428,24 +447,7 @@ impl TurnAllocationCore {
             lifetime_ms,
             hard_deadline_ms,
             now_ms,
-            0,
-        )
-    }
-
-    /// Variant of [`Self::begin_allocate`] accounting for `extra_busy_slots` still held by
-    /// cancelling or closing relay sessions in the outer runtime.
-    #[allow(clippy::too_many_arguments)]
-    pub fn begin_allocate_with_busy_slots(
-        &mut self,
-        tuple: TurnFiveTupleKey,
-        tx_id: [u8; 12],
-        username: String,
-        ticket_session_id: Option<[u8; 16]>,
-        lifetime_ms: u128,
-        hard_deadline_ms: u128,
-        now_ms: u128,
-        extra_busy_slots: usize,
-    ) -> BeginAllocateStep {
+        } = request;
         // Capture any reserved ticket expiry BEFORE `prune_expired` removes expired reservations so
         // an expired ticket produces `RejectTicketExpired` rather than `RejectTicketUnknown`.
         let requested_ticket_expiry =

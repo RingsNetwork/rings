@@ -1,7 +1,7 @@
 //! Foreground Unix privilege boundary for Rings gateway interface and route configuration.
 
 #![deny(missing_docs)]
-#![cfg_attr(test, allow(clippy::expect_used))]
+#![cfg_attr(test, allow(clippy::allow_attributes, clippy::expect_used))]
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::num::ParseIntError;

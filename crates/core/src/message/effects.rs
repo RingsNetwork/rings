@@ -480,7 +480,7 @@ fn find_successor_effect<'payload>(
 }
 
 /// Lower one DHT leaf action directly into a transport effect.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn lower_dht_action<'payload>(
     act: &PeerRingAction,
     is_connected: impl Fn(Did) -> bool,

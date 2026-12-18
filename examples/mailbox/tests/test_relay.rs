@@ -12,6 +12,7 @@
 //! (`rings-node`, `processor::tests::test_dns_relay`); here the forward splices on the loopback.
 
 #![allow(
+    clippy::allow_attributes,
     clippy::expect_used,
     clippy::indexing_slicing,
     clippy::panic,

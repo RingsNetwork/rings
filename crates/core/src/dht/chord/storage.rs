@@ -829,8 +829,8 @@ impl PeerRing {
             {
                 PlacementLookup::Settled(LookupSettlement::Found(value)) => {
                     if !query_all_placements {
-                        return Ok(PeerRingAction::SomeEntry(EntryLookupEvidence::new(
-                            *value, misses,
+                        return Ok(PeerRingAction::SomeEntry(Box::new(
+                            EntryLookupEvidence::new(*value, misses),
                         )));
                     }
                     local_found = Some(match local_found {
@@ -848,7 +848,8 @@ impl PeerRing {
             }
         }
         if let Some(entry) = local_found {
-            let evidence = PeerRingAction::SomeEntry(EntryLookupEvidence::new(entry, misses));
+            let evidence =
+                PeerRingAction::SomeEntry(Box::new(EntryLookupEvidence::new(entry, misses)));
             if ret.is_empty() {
                 return Ok(evidence);
             }

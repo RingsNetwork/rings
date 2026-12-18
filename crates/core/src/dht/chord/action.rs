@@ -14,13 +14,13 @@ use crate::error::Error;
 use crate::error::Result;
 
 /// Describes either a completed peer-ring operation or work to continue remotely.
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum PeerRingAction {
     /// No result, the whole manipulation is done internally.
     None,
-    /// Found an entry together with lookup evidence.
-    SomeEntry(EntryLookupEvidence),
+    /// Found an entry together with lookup evidence. Boxed because the carried entry
+    /// dominates the size of every other variant.
+    SomeEntry(Box<EntryLookupEvidence>),
     /// Observed placement misses without a hit.
     EntryMisses(Vec<PlacementMiss>),
     /// Found some node.

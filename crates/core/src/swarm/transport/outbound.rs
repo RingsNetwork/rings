@@ -416,7 +416,7 @@ impl OutboundSchedulers {
         let capacity = registry.capacity(peer, &self.global_capacity);
         let (sender, receiver) = mailbox::channel();
         let stop = StopSource::new();
-        let state = Arc::new(OutboundPeerState {
+        let state = rings_runtime::shared(OutboundPeerState {
             #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
             peer,
             sender,

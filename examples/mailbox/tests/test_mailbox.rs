@@ -2,6 +2,7 @@
 //! from one mailbox to another through submission.
 
 #![allow(
+    clippy::allow_attributes,
     clippy::expect_used,
     clippy::indexing_slicing,
     clippy::panic,

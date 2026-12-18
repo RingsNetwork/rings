@@ -1,10 +1,10 @@
 #![doc = include_str!("../README.md")]
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
-#![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 #![cfg_attr(
     test,
     allow(
+        clippy::allow_attributes,
         clippy::expect_used,
         clippy::indexing_slicing,
         clippy::missing_docs_in_private_items,

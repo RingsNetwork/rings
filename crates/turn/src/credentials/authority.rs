@@ -560,13 +560,11 @@ pub fn generate_kem_secret_key(
     })
 }
 
-/// Internal infallible keygen helper used only by `Default` / `random` constructors with a bounded
-/// retry loop.
-#[allow(clippy::expect_used)]
+/// Internal infallible keygen helper used by `Default` / `random` constructors.
 pub(crate) fn generate_kem_secret_key_infallible(
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Secp256k1MlKem768SecretKey {
-    generate_kem_secret_key(rng).expect("CSPRNG Secp256k1MlKem768 key generation failed")
+    Secp256k1MlKem768SecretKey::generate_with_rng(rng)
 }
 
 /// Control-plane TURN ticket authority holding the server's `Secp256k1MlKem768SecretKey` and

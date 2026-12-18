@@ -106,10 +106,12 @@ pub fn raise_nofile_soft_limit() -> Option<(u64, u64)> {
                 }
             }
         }
-        #[allow(clippy::unnecessary_cast)]
-        let soft = lim.rlim_cur as u64;
-        #[allow(clippy::unnecessary_cast)]
-        let hard = lim.rlim_max as u64;
+        /// Convert platform `libc::rlim_t` (`u32` or `u64`) to `u64` without casts or redundant conversions.
+        fn rlim_to_u64(value: impl Into<u64>) -> u64 {
+            value.into()
+        }
+        let soft = rlim_to_u64(lim.rlim_cur);
+        let hard = rlim_to_u64(lim.rlim_max);
         if soft < MIN_RECOMMENDED_NOFILE_SOFT_LIMIT {
             tracing::warn!(
                 soft_limit = soft,
@@ -552,29 +554,48 @@ async fn await_foreground_exit<H: NativeDaemonHooks>(
     await_foreground_exit_with_signal(
         shutdown_signal(),
         stop,
-        tasks,
-        gateway_task,
-        processor_task,
-        node,
-        gateway_configured,
+        ForegroundExitTasks {
+            tasks,
+            gateway_task,
+            processor_task,
+            node,
+            gateway_configured,
+        },
         hooks,
     )
     .await
 }
 
+/// Owned tasks and daemon state awaited by [`await_foreground_exit_with_signal`].
+#[doc(hidden)]
+pub struct ForegroundExitTasks {
+    /// Background service tasks aborted immediately on shutdown.
+    pub tasks: JoinSet<anyhow::Result<()>>,
+    /// Gateway task.
+    pub gateway_task: OwnedTask<anyhow::Result<()>>,
+    /// Node processor task drained cooperatively on shutdown.
+    pub processor_task: OwnedTask<anyhow::Result<()>>,
+    /// Node handle used for graceful shutdown.
+    pub node: Arc<Node>,
+    /// Whether the gateway was configured for this daemon.
+    pub gateway_configured: bool,
+}
+
 /// Testable signal-injected variant of `await_foreground_exit`.
 #[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
 pub async fn await_foreground_exit_with_signal<H: NativeDaemonHooks>(
     shutdown: impl Future<Output = anyhow::Result<()>>,
     stop: StopSource,
-    mut tasks: JoinSet<anyhow::Result<()>>,
-    mut gateway_task: OwnedTask<anyhow::Result<()>>,
-    mut processor_task: OwnedTask<anyhow::Result<()>>,
-    node: Arc<Node>,
-    gateway_configured: bool,
+    foreground: ForegroundExitTasks,
     hooks: &mut H,
 ) -> anyhow::Result<()> {
+    let ForegroundExitTasks {
+        mut tasks,
+        mut gateway_task,
+        mut processor_task,
+        node,
+        gateway_configured,
+    } = foreground;
     enum ForegroundExit {
         Signal(anyhow::Result<()>),
         Service(Option<Result<anyhow::Result<()>, JoinError>>),

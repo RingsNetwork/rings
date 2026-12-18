@@ -705,7 +705,7 @@ impl Extensions {
                 tasks,
                 clock: swarm.clock().clone(),
                 rng: swarm.rng().clone(),
-                handlers: Arc::new(RwLock::new(HashMap::new())),
+                handlers: rings_runtime::shared(RwLock::new(HashMap::new())),
             },
         }
     }

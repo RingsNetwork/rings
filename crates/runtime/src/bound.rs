@@ -49,6 +49,15 @@ pub trait MaybeSendSync {}
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 impl<T: ?Sized> MaybeSendSync for T {}
 
+/// Wrap a value shared between tasks in an [`std::sync::Arc`].
+///
+/// On native targets `T` must be `Send + Sync` via [`MaybeSendSync`]. On single-threaded
+/// browser targets [`MaybeSendSync`] is unconstrained while keeping the same `Arc<T>` type
+/// across native and browser builds.
+pub fn shared<T: MaybeSendSync>(value: T) -> std::sync::Arc<T> {
+    std::sync::Arc::new(value)
+}
+
 /// A trait object that is `Send` on native and unconstrained in the browser.
 ///
 /// `maybe_send!(dyn Future<Output = ()> + 'static)` names the object type a native executor

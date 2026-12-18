@@ -2,6 +2,7 @@
 
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
+#![cfg_attr(test, allow(clippy::allow_attributes))]
 
 #[cfg(not(any(
     feature = "node",

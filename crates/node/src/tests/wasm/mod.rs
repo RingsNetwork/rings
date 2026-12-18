@@ -212,7 +212,7 @@ pub struct ObservedProvider {
 /// A provider whose extension backend records its peer transitions from creation on.
 pub async fn new_provider() -> ObservedProvider {
     let processor = prepare_processor().await;
-    let provider = Provider::from_processor(Arc::new(processor));
+    let provider = Provider::from_processor(rings_runtime::shared(processor));
     let (recorder, transitions) = peer_transitions();
     provider
         .serve_application(Some(Arc::new(recorder)))

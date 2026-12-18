@@ -2,6 +2,7 @@
 #![cfg_attr(
     test,
     allow(
+        clippy::allow_attributes,
         clippy::expect_used,
         clippy::indexing_slicing,
         clippy::missing_docs_in_private_items,

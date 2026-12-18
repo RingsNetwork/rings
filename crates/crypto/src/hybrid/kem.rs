@@ -484,10 +484,34 @@ impl Secp256k1MlKem768SecretKey {
 
     /// Generate a fresh hybrid decapsulation key from an explicit cryptographic RNG.
     pub fn random_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self> {
+        Ok(Self::generate_with_rng(rng))
+    }
+
+    /// Generate a fresh hybrid decapsulation key from an explicit cryptographic RNG without a
+    /// fallible re-parsing round-trip: `SecretKey::random_with_rng` always yields a valid non-zero
+    /// scalar and `DecapsulationKey768::from_seed` always yields a valid FIPS 203 encapsulation
+    /// key.
+    pub fn generate_with_rng(rng: &mut (impl RngCore + CryptoRng)) -> Self {
         let secp256k1 = SecretKey::random_with_rng(rng);
         let mut kem_seed = Zeroizing::new([0u8; ML_KEM_768_SEED_BYTES]);
         rng.fill_bytes(&mut *kem_seed);
-        Self::from_parts(secp256k1, &kem_seed)
+        let mut seed_arr = MlKemSeed::from(*kem_seed);
+        let dk = Box::new(DecapsulationKey768::from_seed(seed_arr));
+        seed_arr.zeroize();
+        let parsed_ek = Box::new(dk.encapsulation_key().clone());
+        let ek_bytes: [u8; ML_KEM_768_PUBLIC_KEY_BYTES] = dk.encapsulation_key().to_bytes().into();
+        let ml_kem_pk = MlKem768PublicKey::from_boxed(Box::new(ek_bytes));
+        let cached_pk = Box::new(Secp256k1MlKem768PublicKey {
+            secp256k1: secp256k1.pubkey(),
+            ml_kem_768: ml_kem_pk,
+            parsed_ek,
+        });
+        Self {
+            secp256k1,
+            ml_kem_seed: kem_seed,
+            ml_kem_dk: dk,
+            cached_pk,
+        }
     }
 
     /// Generate a fresh hybrid decapsulation key using [`SystemEntropy`].

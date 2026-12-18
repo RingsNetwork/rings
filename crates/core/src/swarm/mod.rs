@@ -314,7 +314,7 @@ impl Swarm {
     pub fn stabilizer(&self) -> Stabilizer {
         Stabilizer::new(
             self.transport.clone(),
-            Arc::new(SwarmInboxDelivery::new(self.transport.clone())),
+            rings_runtime::shared(SwarmInboxDelivery::new(self.transport.clone())),
         )
     }
 

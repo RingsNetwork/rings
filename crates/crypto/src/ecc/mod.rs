@@ -156,11 +156,10 @@ impl std::str::FromStr for SecretKey {
     }
 }
 
-#[allow(clippy::to_string_trait_impl)]
-impl ToString for SecretKey {
-    fn to_string(&self) -> String {
+impl std::fmt::Display for SecretKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let bytes = self.ser();
-        hex::encode(*bytes)
+        f.write_str(&hex::encode(*bytes))
     }
 }
 

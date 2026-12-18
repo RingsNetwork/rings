@@ -94,11 +94,13 @@ pub type AsyncSigner = Box<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<
 #[cfg(not(all(feature = "browser", target_family = "wasm")))]
 pub type AsyncSigner = Box<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>>;
 
+/// Synchronous signer callback.
+pub type SyncSigner = Box<dyn Fn(String) -> Result<Vec<u8>>>;
+
 /// Signer supporting either synchronous or asynchronous delegation signing.
-#[allow(clippy::type_complexity)]
 pub enum Signer {
     /// Synchronous signer closure.
-    Sync(Box<dyn Fn(String) -> Result<Vec<u8>>>),
+    Sync(SyncSigner),
     /// Asynchronous signer closure.
     Async(AsyncSigner),
 }
@@ -231,7 +233,7 @@ impl Provider {
             None => builder,
         };
 
-        Ok(Arc::new(builder.build()?))
+        Ok(rings_runtime::shared(builder.build()?))
     }
 
     /// Mints a new delegated session key for `account` using the supplied `signer`.

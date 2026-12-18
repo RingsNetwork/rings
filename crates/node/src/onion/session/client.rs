@@ -81,12 +81,11 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 
-use super::exit::OnionStreamFrame;
 use super::frame::OnionFrame;
 use super::frame::OnionSequence;
 use super::order::OnionReorder;
 use super::order::OnionSequenceGap;
-use super::pool::ONION_SURB_POOL_CAPACITY;
+use super::ONION_SURB_POOL_CAPACITY;
 use crate::onion::circuit::OnionExpiry;
 use crate::onion::circuit::ONION_ADMISSION_WINDOW_MS;
 use crate::onion::sphinx::cell::OnionCreditSurb;
@@ -164,6 +163,15 @@ impl ClientReplyPhase {
     }
 }
 
+/// Sequenced reply frame released by the client's reorder window (no target bytes).
+#[derive(Debug)]
+enum ClientReplyFrame {
+    /// Reply `data(n, 0, payload)`.
+    Data(Bytes),
+    /// Reply `fin(n)`.
+    Fin,
+}
+
 /// The client's machine of one session; see the module documentation.
 #[derive(Debug)]
 pub(crate) struct OnionClientSession {
@@ -174,7 +182,7 @@ pub(crate) struct OnionClientSession {
     /// Current reply-direction lifecycle phase.
     phase: ClientReplyPhase,
     /// The `h`-to-client direction.
-    replies: OnionReorder<OnionStreamFrame>,
+    replies: OnionReorder<ClientReplyFrame>,
     /// The arrival of the last frame of the session, or its creation before any.
     heard_ms: u128,
 }
@@ -282,11 +290,8 @@ impl OnionClientSession {
         let (sequence, frame) = match frame {
             OnionFrame::Data {
                 sequence, payload, ..
-            } => (sequence, OnionStreamFrame::Data {
-                target: None,
-                payload,
-            }),
-            OnionFrame::Fin { sequence, .. } => (sequence, OnionStreamFrame::Fin { target: None }),
+            } => (sequence, ClientReplyFrame::Data(payload)),
+            OnionFrame::Fin { sequence, .. } => (sequence, ClientReplyFrame::Fin),
             // `h` never sends credit; one that does is ignored.
             OnionFrame::Credit { .. } => return Ok(Vec::new()),
             // Applied on arrival: nothing before it that is still missing will count. An abort
@@ -339,18 +344,18 @@ impl OnionClientSession {
 
     /// The meaning of one in-order reply: the first decides the open; a later empty `data` is
     /// `h`'s echo, heard but not stream bytes.
-    fn interpret(&mut self, frame: OnionStreamFrame) -> Option<OnionClientEvent> {
+    fn interpret(&mut self, frame: ClientReplyFrame) -> Option<OnionClientEvent> {
         let first = !self.phase.is_decided();
         if first {
             self.phase = ClientReplyPhase::Open;
         }
         match (first, frame) {
-            (true, OnionStreamFrame::Data { .. }) => Some(OnionClientEvent::Opened),
-            (true, OnionStreamFrame::Fin { .. }) => Some(OnionClientEvent::Refused),
-            (false, OnionStreamFrame::Data { payload, .. }) => {
+            (true, ClientReplyFrame::Data(_)) => Some(OnionClientEvent::Opened),
+            (true, ClientReplyFrame::Fin) => Some(OnionClientEvent::Refused),
+            (false, ClientReplyFrame::Data(payload)) => {
                 (!payload.is_empty()).then_some(OnionClientEvent::Data(payload))
             }
-            (false, OnionStreamFrame::Fin { .. }) => {
+            (false, ClientReplyFrame::Fin) => {
                 self.phase = ClientReplyPhase::Ended;
                 Some(OnionClientEvent::Fin)
             }

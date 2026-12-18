@@ -1214,7 +1214,7 @@ async fn test_forward_payload_preserves_storage_route_next_hop_when_destination_
     let explicit_hop: Did = SecretKey::random().address().into();
     let destination: Did = SecretKey::random().address().into();
 
-    let dht = Arc::new(PeerRing::new_with_storage(
+    let dht = rings_runtime::shared(PeerRing::new_with_storage(
         forwarder_did,
         3,
         Box::new(MemStorage::new()),

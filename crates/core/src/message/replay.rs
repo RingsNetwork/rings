@@ -636,7 +636,7 @@ impl TransactionReplay {
     /// lazily on its first operation.
     #[cfg(test)]
     pub(crate) fn new_shared(storage: ReplayStorage) -> Arc<Self> {
-        Arc::new(Self::with_quota_for_test(
+        rings_runtime::shared(Self::with_quota_for_test(
             Some(storage),
             OriginQuotaConfig::default(),
         ))

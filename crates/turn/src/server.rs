@@ -525,21 +525,45 @@ struct ManagedAllocation {
     relay_permit: SyncMutex<Option<OwnedSemaphorePermit>>,
 }
 
+/// Initialization parameters for [`ManagedAllocation::new`].
+struct ManagedAllocationInit {
+    /// Monotonic open identifier for this allocation.
+    open_id: u64,
+    /// Client five-tuple.
+    five_tuple: FiveTuple,
+    /// Authenticated TURN username.
+    username: String,
+    /// Active ticket key lease pinning the ticket key while alive.
+    key_lease: TurnTicketKeyLease,
+    /// Relayed address allocated for this client.
+    relay_addr: SocketAddr,
+    /// Client-facing TURN listener connection.
+    client_conn: Arc<dyn Conn + Send + Sync>,
+    /// Backend datagram relay socket.
+    relay_conn: Arc<dyn TurnDatagramRelay>,
+    /// Granted allocation lifetime.
+    lifetime: Duration,
+    /// Optional TCP authentication witness channel.
+    tcp_authenticated_tx: Option<watch::Sender<Option<u64>>>,
+    /// Semaphore permit bounding concurrent relay allocations.
+    relay_permit: OwnedSemaphorePermit,
+}
+
 impl ManagedAllocation {
     /// Constructs a new [`ManagedAllocation`] and its paired worker channel receivers.
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        open_id: u64,
-        five_tuple: FiveTuple,
-        username: String,
-        key_lease: TurnTicketKeyLease,
-        relay_addr: SocketAddr,
-        client_conn: Arc<dyn Conn + Send + Sync>,
-        relay_conn: Arc<dyn TurnDatagramRelay>,
-        lifetime: Duration,
-        tcp_authenticated_tx: Option<watch::Sender<Option<u64>>>,
-        relay_permit: OwnedSemaphorePermit,
-    ) -> (Arc<Self>, AllocationWorkerReceivers) {
+    fn new(init: ManagedAllocationInit) -> (Arc<Self>, AllocationWorkerReceivers) {
+        let ManagedAllocationInit {
+            open_id,
+            five_tuple,
+            username,
+            key_lease,
+            relay_addr,
+            client_conn,
+            relay_conn,
+            lifetime,
+            tcp_authenticated_tx,
+            relay_permit,
+        } = init;
         if let Some(ref tx) = tcp_authenticated_tx {
             let _ = tx.send_replace(Some(open_id));
         }
@@ -1762,17 +1786,36 @@ async fn send_unauthenticated_error(
 }
 
 /// Allocates a client-bound nonce and sends a 401/438 STUN challenge error response.
-#[allow(clippy::too_many_arguments)]
+/// Parameters describing a STUN/TURN nonce challenge response.
+struct NonceChallenge<'a> {
+    /// Maximum cached nonces retained by the server.
+    max_nonces: usize,
+    /// TURN authentication realm.
+    realm: &'a str,
+    /// Client five-tuple bound to the issued nonce.
+    five_tuple: FiveTuple,
+    /// Incoming STUN/TURN request message.
+    m: &'a Message,
+    /// STUN error code to return.
+    code: ErrorCode,
+    /// STUN error reason phrase.
+    reason: &'a [u8],
+}
+
+/// Issue a STUN/TURN nonce challenge error response and cache the freshly minted nonce.
 async fn issue_nonce_challenge(
     conn: &Arc<dyn Conn + Send + Sync>,
     nonces: &Mutex<HashMap<String, (FiveTuple, Instant)>>,
-    max_nonces: usize,
-    realm: &str,
-    five_tuple: FiveTuple,
-    m: &Message,
-    code: ErrorCode,
-    reason: &[u8],
+    challenge: NonceChallenge<'_>,
 ) {
+    let NonceChallenge {
+        max_nonces,
+        realm,
+        five_tuple,
+        m,
+        code,
+        reason,
+    } = challenge;
     let src_addr = five_tuple.src_addr;
     prune_and_bound_nonces(nonces, max_nonces, true).await;
     let nonce = generate_nonce();
@@ -1804,29 +1847,44 @@ async fn issue_nonce_challenge(
 }
 
 /// Validates nonce, credentials, and `MESSAGE-INTEGRITY` for an incoming TURN request.
-#[allow(clippy::too_many_arguments)]
-async fn authenticate_turn_request(
-    conn: &Arc<dyn Conn + Send + Sync>,
-    nonces: &Mutex<HashMap<String, (FiveTuple, Instant)>>,
+/// Server-side authentication context for [`authenticate_turn_request`].
+struct TurnAuthContext<'a> {
+    /// Client-facing TURN connection.
+    conn: &'a Arc<dyn Conn + Send + Sync>,
+    /// Active nonce cache.
+    nonces: &'a Mutex<HashMap<String, (FiveTuple, Instant)>>,
+    /// Maximum cached nonces.
     max_nonces: usize,
-    auth_handler: &DelegationAuthHandler,
-    realm: &str,
+    /// Delegation authentication handler.
+    auth_handler: &'a DelegationAuthHandler,
+    /// TURN authentication realm.
+    realm: &'a str,
+}
+
+/// Authenticate an inbound TURN request, issuing a nonce challenge or error response on failure.
+async fn authenticate_turn_request(
+    ctx: TurnAuthContext<'_>,
     five_tuple: FiveTuple,
     expected_owner: Option<&str>,
     m: &Message,
 ) -> Option<(Username, VerifiedTurnAuth, Vec<u8>)> {
+    let TurnAuthContext {
+        conn,
+        nonces,
+        max_nonces,
+        auth_handler,
+        realm,
+    } = ctx;
     let src_addr = five_tuple.src_addr;
     if !m.contains(ATTR_MESSAGE_INTEGRITY) {
-        issue_nonce_challenge(
-            conn,
-            nonces,
+        issue_nonce_challenge(conn, nonces, NonceChallenge {
             max_nonces,
             realm,
             five_tuple,
             m,
-            CODE_UNAUTHORIZED,
-            b"Unauthorized",
-        )
+            code: CODE_UNAUTHORIZED,
+            reason: b"Unauthorized",
+        })
         .await;
         return None;
     }
@@ -1863,16 +1921,14 @@ async fn authenticate_turn_request(
         }
     };
     if !nonce_valid {
-        issue_nonce_challenge(
-            conn,
-            nonces,
+        issue_nonce_challenge(conn, nonces, NonceChallenge {
             max_nonces,
             realm,
             five_tuple,
             m,
-            CODE_STALE_NONCE,
-            b"Stale Nonce",
-        )
+            code: CODE_STALE_NONCE,
+            reason: b"Stale Nonce",
+        })
         .await;
         return None;
     }
@@ -2093,17 +2149,36 @@ async fn find_completed_deletion(
 }
 
 /// Records a completed `Refresh(0)` deletion response in the bounded per-tuple cache.
-#[allow(clippy::too_many_arguments)]
+/// Parameters for recording a completed zero-lifetime `Refresh` deletion response.
+struct CompletedDeletionRecord {
+    /// Deleted allocation five-tuple.
+    five_tuple: FiveTuple,
+    /// Owning TURN username.
+    username: String,
+    /// Ticket key lease pinned for cached retransmission replies.
+    key_lease: TurnTicketKeyLease,
+    /// STUN transaction identifier of the deletion request.
+    transaction_id: TransactionId,
+    /// Serialized authenticated `Refresh` success response bytes.
+    response_raw: Vec<u8>,
+    /// Maximum cached five-tuples retained.
+    max_tuples: usize,
+}
+
+/// Record a completed zero-lifetime `Refresh` deletion response for idempotent retransmission handling.
 async fn record_completed_deletion(
     completed_deletions: &Mutex<HashMap<FiveTuple, VecDeque<CompletedDeletionEntry>>>,
     nonces: &Mutex<HashMap<String, (FiveTuple, Instant)>>,
-    five_tuple: FiveTuple,
-    username: String,
-    key_lease: TurnTicketKeyLease,
-    transaction_id: TransactionId,
-    response_raw: Vec<u8>,
-    max_tuples: usize,
+    record: CompletedDeletionRecord,
 ) {
+    let CompletedDeletionRecord {
+        five_tuple,
+        username,
+        key_lease,
+        transaction_id,
+        response_raw,
+        max_tuples,
+    } = record;
     prune_completed_deletions(completed_deletions, nonces, max_tuples.saturating_sub(1)).await;
     let evicted_cutoffs = {
         let mut guard = completed_deletions.lock().await;
@@ -2360,28 +2435,71 @@ async fn allocation_outbound_worker(
 }
 
 /// Completes an asynchronous relay backend allocation, installs it in `book`, and replies to the client.
-#[allow(clippy::too_many_arguments)]
-async fn complete_async_allocate_open(
+/// Owned parameters for [`complete_async_allocate_open`].
+struct AsyncAllocateOpen {
+    /// Shared server allocation book.
     book: Arc<SyncMutex<ServerAllocationBook>>,
+    /// Server clock.
     clock: SharedClock,
-    mut shutdown_rx: watch::Receiver<bool>,
-    mut cancel_rx: watch::Receiver<bool>,
+    /// Server shutdown signal receiver.
+    shutdown_rx: watch::Receiver<bool>,
+    /// Per-open cancellation signal receiver.
+    cancel_rx: watch::Receiver<bool>,
+    /// Semaphore permit bounding concurrent relay opens.
     relay_permit: OwnedSemaphorePermit,
+    /// Backend relay factory.
     relay_factory: Arc<dyn TurnDatagramRelayFactory>,
+    /// Client-facing TURN socket.
     relay_turn_socket: Arc<dyn Conn + Send + Sync>,
+    /// Client five-tuple.
     five_tuple: FiveTuple,
+    /// Canonical five-tuple lookup key.
     tuple_key: TurnFiveTupleKey,
+    /// Reserved pending open identifier.
     open_id: u64,
+    /// Client source socket address.
     src_addr: SocketAddr,
+    /// Original `Allocate` STUN message.
     req_msg: Message,
+    /// Authenticated TURN username.
     username: String,
+    /// Active ticket key lease.
     key_lease: TurnTicketKeyLease,
+    /// Whether an IPv4 relay socket is requested.
     use_ipv4: bool,
+    /// Whether an even relay port is requested.
     need_even_port: bool,
+    /// Requested allocation lifetime.
     lifetime_duration: Duration,
+    /// Optional TCP authentication witness channel.
     tcp_authenticated_tx: Option<watch::Sender<Option<u64>>>,
+    /// Message-integrity HMAC key.
     mi_key: Vec<u8>,
-) {
+}
+
+/// Complete an asynchronous relay socket open and commit or roll back the pending allocation.
+async fn complete_async_allocate_open(open: AsyncAllocateOpen) {
+    let AsyncAllocateOpen {
+        book,
+        clock,
+        mut shutdown_rx,
+        mut cancel_rx,
+        relay_permit,
+        relay_factory,
+        relay_turn_socket,
+        five_tuple,
+        tuple_key,
+        open_id,
+        src_addr,
+        req_msg,
+        username,
+        key_lease,
+        use_ipv4,
+        need_even_port,
+        lifetime_duration,
+        tcp_authenticated_tx,
+        mi_key,
+    } = open;
     let open_res = if *shutdown_rx.borrow_and_update() || *cancel_rx.borrow_and_update() {
         None
     } else {
@@ -2479,18 +2597,18 @@ async fn complete_async_allocate_open(
                 resp.build(&setters).is_ok().then_some(resp.raw)
             };
 
-            let (alloc, worker_rxs) = ManagedAllocation::new(
+            let (alloc, worker_rxs) = ManagedAllocation::new(ManagedAllocationInit {
                 open_id,
                 five_tuple,
                 username,
                 key_lease,
-                relayed_addr,
-                Arc::clone(&relay_turn_socket),
+                relay_addr: relayed_addr,
+                client_conn: Arc::clone(&relay_turn_socket),
                 relay_conn,
-                granted_duration,
+                lifetime: granted_duration,
                 tcp_authenticated_tx,
                 relay_permit,
-            );
+            });
 
             let still_live = {
                 let mut guard = book.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2543,22 +2661,45 @@ async fn complete_async_allocate_open(
 }
 
 /// Processes an authenticated RFC 5766 `Allocate` request and initiates relay creation.
-#[allow(clippy::too_many_arguments)]
-async fn handle_authenticated_allocate(
-    conn: &Arc<dyn Conn + Send + Sync>,
-    book: &Arc<SyncMutex<ServerAllocationBook>>,
-    open_tasks: &mut JoinSet<()>,
-    clock: &SharedClock,
-    shutdown_rx: &watch::Receiver<bool>,
-    relay_factory: &Arc<dyn TurnDatagramRelayFactory>,
+/// Server context for [`handle_authenticated_allocate`].
+struct AllocateHandlerContext<'a> {
+    /// Client-facing TURN connection.
+    conn: &'a Arc<dyn Conn + Send + Sync>,
+    /// Shared server allocation book.
+    book: &'a Arc<SyncMutex<ServerAllocationBook>>,
+    /// Server clock.
+    clock: &'a SharedClock,
+    /// Server shutdown signal receiver.
+    shutdown_rx: &'a watch::Receiver<bool>,
+    /// Backend relay factory.
+    relay_factory: &'a Arc<dyn TurnDatagramRelayFactory>,
+    /// Maximum total session lifetime per allocation.
     max_allocation_session_lifetime: Duration,
+    /// Client five-tuple.
     five_tuple: FiveTuple,
+    /// Client source socket address.
     src_addr: SocketAddr,
+}
+
+/// Processes an authenticated RFC 5766 `Allocate` request and spawns its asynchronous relay open.
+async fn handle_authenticated_allocate(
+    ctx: AllocateHandlerContext<'_>,
+    open_tasks: &mut JoinSet<()>,
     m: &Message,
     username_attr: Username,
     verified_auth: &VerifiedTurnAuth,
     mi_key: Vec<u8>,
 ) {
+    let AllocateHandlerContext {
+        conn,
+        book,
+        clock,
+        shutdown_rx,
+        relay_factory,
+        max_allocation_session_lifetime,
+        five_tuple,
+        src_addr,
+    } = ctx;
     let mut requested_transport = RequestedTransport::default();
     if requested_transport.get_from(m).is_err() {
         send_authenticated_error(
@@ -2828,13 +2969,15 @@ async fn handle_authenticated_allocate(
             guard.core.max_allocations()
         };
         let alloc_step = guard.core.begin_allocate_with_busy_slots(
-            tuple_key,
-            m.transaction_id.0,
-            username_attr.text.clone(),
-            ticket_session_id,
-            lifetime_duration.as_millis(),
-            hard_deadline_ms,
-            now_ms,
+            crate::relay_backend::AllocateRequest {
+                tuple: tuple_key,
+                tx_id: m.transaction_id.0,
+                username: username_attr.text.clone(),
+                ticket_session_id,
+                lifetime_ms: lifetime_duration.as_millis(),
+                hard_deadline_ms,
+                now_ms,
+            },
             extra_busy_slots,
         );
         let expired = guard.take_open_ids(alloc_step.expired_open_ids());
@@ -2937,45 +3080,64 @@ async fn handle_authenticated_allocate(
                 .await;
                 return;
             };
-            open_tasks.spawn(complete_async_allocate_open(
-                Arc::clone(book),
-                Arc::clone(clock),
-                shutdown_rx.clone(),
+            open_tasks.spawn(complete_async_allocate_open(AsyncAllocateOpen {
+                book: Arc::clone(book),
+                clock: Arc::clone(clock),
+                shutdown_rx: shutdown_rx.clone(),
                 cancel_rx,
                 relay_permit,
-                Arc::clone(relay_factory),
+                relay_factory: Arc::clone(relay_factory),
                 relay_turn_socket,
                 five_tuple,
                 tuple_key,
                 open_id,
                 src_addr,
-                m.clone(),
-                username_attr.text,
-                verified_auth.key_lease.clone(),
+                req_msg: m.clone(),
+                username: username_attr.text,
+                key_lease: verified_auth.key_lease.clone(),
                 use_ipv4,
                 need_even_port,
                 lifetime_duration,
                 tcp_authenticated_tx,
                 mi_key,
-            ));
+            }));
         }
     }
 }
 
 /// Processes an authenticated RFC 5766 `Refresh` request, updating lifetime or deleting the allocation.
-#[allow(clippy::too_many_arguments)]
-async fn handle_authenticated_refresh(
-    conn: &Arc<dyn Conn + Send + Sync>,
-    book: &SyncMutex<ServerAllocationBook>,
-    clock: &SharedClock,
-    nonces: &Mutex<HashMap<String, (FiveTuple, Instant)>>,
-    completed_deletions: &Mutex<HashMap<FiveTuple, VecDeque<CompletedDeletionEntry>>>,
+/// Server context for [`handle_authenticated_refresh`].
+struct RefreshHandlerContext<'a> {
+    /// Client-facing TURN connection.
+    conn: &'a Arc<dyn Conn + Send + Sync>,
+    /// Shared server allocation book.
+    book: &'a SyncMutex<ServerAllocationBook>,
+    /// Server clock.
+    clock: &'a SharedClock,
+    /// Active nonce cache.
+    nonces: &'a Mutex<HashMap<String, (FiveTuple, Instant)>>,
+    /// Completed zero-lifetime deletion cache.
+    completed_deletions: &'a Mutex<HashMap<FiveTuple, VecDeque<CompletedDeletionEntry>>>,
+    /// Maximum allocations configured on the server.
     max_allocations: usize,
+}
+
+/// Processes an authenticated RFC 5766 `Refresh` request, updating lifetime or deleting the allocation.
+async fn handle_authenticated_refresh(
+    ctx: RefreshHandlerContext<'_>,
     alloc: Arc<ManagedAllocation>,
     username: &str,
     m: &Message,
     mi_key: Vec<u8>,
 ) {
+    let RefreshHandlerContext {
+        conn,
+        book,
+        clock,
+        nonces,
+        completed_deletions,
+        max_allocations,
+    } = ctx;
     let src_addr = alloc.five_tuple.src_addr;
     if alloc.username != username {
         send_authenticated_error(
@@ -3156,16 +3318,14 @@ async fn handle_authenticated_refresh(
     };
     if let Some(raw) = built {
         if response_lifetime.is_zero() {
-            record_completed_deletion(
-                completed_deletions,
-                nonces,
-                alloc.five_tuple,
-                alloc.username.clone(),
-                alloc.key_lease.clone(),
-                m.transaction_id,
-                raw.clone(),
-                max_allocations,
-            )
+            record_completed_deletion(completed_deletions, nonces, CompletedDeletionRecord {
+                five_tuple: alloc.five_tuple,
+                username: alloc.username.clone(),
+                key_lease: alloc.key_lease.clone(),
+                transaction_id: m.transaction_id,
+                response_raw: raw.clone(),
+                max_tuples: max_allocations,
+            })
             .await;
         }
         let _ = conn.send_to(&raw, src_addr).await;
@@ -3175,17 +3335,35 @@ async fn handle_authenticated_refresh(
 /// Reserve a pinhole control-queue slot on `alloc`, install `peer_ips` into `book` at `now_ms`,
 /// close any expired allocation outside the lock, and emit the corresponding authenticated STUN
 /// error response if reservation or installation fails (releasing the permit before awaiting).
-#[allow(clippy::too_many_arguments)]
-async fn reserve_and_install_permissions<'a>(
-    conn: &Arc<dyn Conn + Send + Sync>,
+/// Request context for [`reserve_and_install_permissions`].
+struct PermissionInstallContext<'a> {
+    /// Client-facing TURN connection.
+    conn: &'a Arc<dyn Conn + Send + Sync>,
+    /// Client source socket address.
     src_addr: SocketAddr,
-    m: &Message,
-    mi_key: &[u8],
-    book: &SyncMutex<ServerAllocationBook>,
+    /// Incoming STUN/TURN message.
+    m: &'a Message,
+    /// Message-integrity HMAC key.
+    mi_key: &'a [u8],
+    /// Shared server allocation book.
+    book: &'a SyncMutex<ServerAllocationBook>,
+}
+
+/// Reserve a pinhole control-queue slot on `alloc`, install `peer_ips` into `book` at `now_ms`,
+/// and send the appropriate authenticated TURN error on failure.
+async fn reserve_and_install_permissions<'a>(
+    ctx: PermissionInstallContext<'_>,
     alloc: &'a Arc<ManagedAllocation>,
     peer_ips: &[IpAddr],
     now_ms: u128,
 ) -> Option<mpsc::Permit<'a, AllocationPinholeJob>> {
+    let PermissionInstallContext {
+        conn,
+        src_addr,
+        m,
+        mi_key,
+        book,
+    } = ctx;
     let pinhole_permit = match alloc.try_reserve_pinhole_slot() {
         Ok(permit) => permit,
         Err(PinholeEnqueueError::Full) => {
@@ -3286,17 +3464,35 @@ async fn reserve_and_install_permissions<'a>(
 }
 
 /// Processes an authenticated RFC 5766 `CreatePermission` request for one or more peer IPs.
-#[allow(clippy::too_many_arguments)]
+/// Server context for [`handle_authenticated_create_permission`] and [`handle_authenticated_channel_bind`].
+struct AllocationPermissionContext<'a> {
+    /// Client-facing TURN connection.
+    conn: &'a Arc<dyn Conn + Send + Sync>,
+    /// Shared server allocation book.
+    book: &'a SyncMutex<ServerAllocationBook>,
+    /// Server clock.
+    clock: &'a SharedClock,
+    /// Relay peer IP policy.
+    peer_policy: RelayPeerPolicy,
+    /// Channel-bind lifetime override.
+    channel_bind_timeout: Duration,
+}
+
+/// Processes an authenticated RFC 5766 `CreatePermission` request for `alloc`.
 async fn handle_authenticated_create_permission(
-    conn: &Arc<dyn Conn + Send + Sync>,
-    book: &SyncMutex<ServerAllocationBook>,
-    clock: &SharedClock,
+    ctx: AllocationPermissionContext<'_>,
     alloc: &Arc<ManagedAllocation>,
     username: &str,
     m: &Message,
-    peer_policy: RelayPeerPolicy,
     mi_key: Vec<u8>,
 ) {
+    let AllocationPermissionContext {
+        conn,
+        book,
+        clock,
+        peer_policy,
+        channel_bind_timeout: _,
+    } = ctx;
     let src_addr = alloc.five_tuple.src_addr;
     if alloc.username != username {
         send_authenticated_error(
@@ -3373,11 +3569,13 @@ async fn handle_authenticated_create_permission(
 
     let now_ms = clock.now_ms();
     let Some(pinhole_permit) = reserve_and_install_permissions(
-        conn,
-        src_addr,
-        m,
-        &mi_key,
-        book,
+        PermissionInstallContext {
+            conn,
+            src_addr,
+            m,
+            mi_key: &mi_key,
+            book,
+        },
         alloc,
         &candidate_ips,
         now_ms,
@@ -3413,18 +3611,21 @@ async fn handle_authenticated_create_permission(
 }
 
 /// Processes an authenticated RFC 5766 `ChannelBind` request, installing permission and channel mapping.
-#[allow(clippy::too_many_arguments)]
+/// Processes an authenticated RFC 5766 `ChannelBind` request for `alloc`.
 async fn handle_authenticated_channel_bind(
-    conn: &Arc<dyn Conn + Send + Sync>,
-    book: &SyncMutex<ServerAllocationBook>,
-    clock: &SharedClock,
+    ctx: AllocationPermissionContext<'_>,
     alloc: &Arc<ManagedAllocation>,
     username: &str,
     m: &Message,
-    peer_policy: RelayPeerPolicy,
-    channel_bind_timeout: Duration,
     mi_key: Vec<u8>,
 ) {
+    let AllocationPermissionContext {
+        conn,
+        book,
+        clock,
+        peer_policy,
+        channel_bind_timeout,
+    } = ctx;
     let src_addr = alloc.five_tuple.src_addr;
     if alloc.username != username {
         send_authenticated_error(
@@ -3493,11 +3694,13 @@ async fn handle_authenticated_channel_bind(
     }
 
     let Some(pinhole_permit) = reserve_and_install_permissions(
-        conn,
-        src_addr,
-        m,
-        &mi_key,
-        book,
+        PermissionInstallContext {
+            conn,
+            src_addr,
+            m,
+            mi_key: &mi_key,
+            book,
+        },
         alloc,
         &[target_sock.ip()],
         now_ms,
@@ -3814,6 +4017,42 @@ impl TurnTicketMinter for TurnServer {
     }
 }
 
+/// Owned runtime state passed to [`TurnServer::read_loop`].
+struct ReadLoopContext {
+    /// Active TURN listener sockets.
+    listeners: Vec<Arc<RecordingConn>>,
+    /// Shared server allocation book.
+    book: Arc<SyncMutex<ServerAllocationBook>>,
+    /// Server clock.
+    clock: SharedClock,
+    /// Backend relay factory.
+    relay_factory: Arc<dyn TurnDatagramRelayFactory>,
+    /// Active nonce cache.
+    nonces: Arc<Mutex<HashMap<String, (FiveTuple, Instant)>>>,
+    /// Completed zero-lifetime deletion cache.
+    completed_deletions: CompletedDeletionCache,
+    /// Delegation authentication handler.
+    auth_handler: Arc<DelegationAuthHandler>,
+    /// TURN authentication realm.
+    realm: String,
+    /// Channel-bind lifetime override.
+    channel_bind_timeout: Duration,
+    /// Maximum total session lifetime per allocation.
+    max_allocation_session_lifetime: Duration,
+    /// Relay peer IP policy.
+    peer_policy: RelayPeerPolicy,
+    /// Maximum cached nonces.
+    max_nonces: usize,
+    /// Maximum concurrent allocations.
+    max_allocations: usize,
+    /// Start barrier receiver.
+    start_rx: watch::Receiver<bool>,
+    /// Shutdown signal receiver.
+    shutdown_rx: watch::Receiver<bool>,
+    /// Completion witness sender.
+    done_tx: watch::Sender<bool>,
+}
+
 impl TurnServer {
     /// Bind the UDP listener socket and start the TURN server with [`DelegationAuthHandler`].
     pub async fn start(config: TurnServerConfig) -> Result<Self> {
@@ -3955,24 +4194,24 @@ impl TurnServer {
             });
         }
 
-        tokio::spawn(Self::read_loop(
+        tokio::spawn(Self::read_loop(ReadLoopContext {
             listeners,
-            Arc::clone(&book),
-            Arc::clone(&clock),
+            book: Arc::clone(&book),
+            clock: Arc::clone(&clock),
             relay_factory,
-            Arc::clone(&nonces),
-            Arc::clone(&completed_deletions),
-            Arc::clone(&auth_handler),
-            config.realm.clone(),
+            nonces: Arc::clone(&nonces),
+            completed_deletions: Arc::clone(&completed_deletions),
+            auth_handler: Arc::clone(&auth_handler),
+            realm: config.realm.clone(),
             channel_bind_timeout,
             max_allocation_session_lifetime,
-            config.peer_policy,
-            config.max_nonces.max(1),
+            peer_policy: config.peer_policy,
+            max_nonces: config.max_nonces.max(1),
             max_allocations,
             start_rx,
             shutdown_rx,
             done_tx,
-        ));
+        }));
 
         Ok(Self {
             local_addr,
@@ -3991,25 +4230,25 @@ impl TurnServer {
     }
 
     /// Main server supervisor task spawning per-listener reader loops and coordinating shutdown.
-    #[allow(clippy::too_many_arguments)]
-    async fn read_loop(
-        listeners: Vec<Arc<RecordingConn>>,
-        book: Arc<SyncMutex<ServerAllocationBook>>,
-        clock: SharedClock,
-        relay_factory: Arc<dyn TurnDatagramRelayFactory>,
-        nonces: Arc<Mutex<HashMap<String, (FiveTuple, Instant)>>>,
-        completed_deletions: CompletedDeletionCache,
-        auth_handler: Arc<DelegationAuthHandler>,
-        realm: String,
-        channel_bind_timeout: Duration,
-        max_allocation_session_lifetime: Duration,
-        peer_policy: RelayPeerPolicy,
-        max_nonces: usize,
-        max_allocations: usize,
-        mut start_rx: watch::Receiver<bool>,
-        mut shutdown_rx: watch::Receiver<bool>,
-        done_tx: watch::Sender<bool>,
-    ) {
+    async fn read_loop(ctx: ReadLoopContext) {
+        let ReadLoopContext {
+            listeners,
+            book,
+            clock,
+            relay_factory,
+            nonces,
+            completed_deletions,
+            auth_handler,
+            realm,
+            channel_bind_timeout,
+            max_allocation_session_lifetime,
+            peer_policy,
+            max_nonces,
+            max_allocations,
+            mut start_rx,
+            mut shutdown_rx,
+            done_tx,
+        } = ctx;
         while !*start_rx.borrow_and_update() {
             if *shutdown_rx.borrow_and_update() {
                 for listener in &listeners {
@@ -4303,11 +4542,13 @@ impl TurnServer {
                 existing_alloc.as_ref().map(|alloc| alloc.username.clone())
             };
             let auth_res = authenticate_turn_request(
-                &recording_conn_dyn,
-                &nonces,
-                max_nonces,
-                &auth_handler,
-                &realm,
+                TurnAuthContext {
+                    conn: &recording_conn_dyn,
+                    nonces: &nonces,
+                    max_nonces,
+                    auth_handler: &auth_handler,
+                    realm: &realm,
+                },
                 five_tuple,
                 expected_owner.as_deref(),
                 &decoded_msg,
@@ -4323,15 +4564,17 @@ impl TurnServer {
             match decoded_msg.typ.method {
                 METHOD_ALLOCATE => {
                     handle_authenticated_allocate(
-                        &recording_conn_dyn,
-                        &book,
+                        AllocateHandlerContext {
+                            conn: &recording_conn_dyn,
+                            book: &book,
+                            clock: &clock,
+                            shutdown_rx: &shutdown_rx,
+                            relay_factory: &relay_factory,
+                            max_allocation_session_lifetime,
+                            five_tuple,
+                            src_addr: addr,
+                        },
                         &mut open_tasks,
-                        &clock,
-                        &shutdown_rx,
-                        &relay_factory,
-                        max_allocation_session_lifetime,
-                        five_tuple,
-                        addr,
                         &decoded_msg,
                         username_attr,
                         &verified_auth,
@@ -4369,12 +4612,14 @@ impl TurnServer {
                         continue;
                     };
                     handle_authenticated_refresh(
-                        &recording_conn_dyn,
-                        &book,
-                        &clock,
-                        &nonces,
-                        &completed_deletions,
-                        max_allocations,
+                        RefreshHandlerContext {
+                            conn: &recording_conn_dyn,
+                            book: &book,
+                            clock: &clock,
+                            nonces: &nonces,
+                            completed_deletions: &completed_deletions,
+                            max_allocations,
+                        },
                         alloc,
                         &username_attr.text,
                         &decoded_msg,
@@ -4397,13 +4642,16 @@ impl TurnServer {
                         continue;
                     };
                     handle_authenticated_create_permission(
-                        &recording_conn_dyn,
-                        &book,
-                        &clock,
+                        AllocationPermissionContext {
+                            conn: &recording_conn_dyn,
+                            book: &book,
+                            clock: &clock,
+                            peer_policy,
+                            channel_bind_timeout,
+                        },
                         &alloc,
                         &username_attr.text,
                         &decoded_msg,
-                        peer_policy,
                         mi_key,
                     )
                     .await;
@@ -4423,14 +4671,16 @@ impl TurnServer {
                         continue;
                     };
                     handle_authenticated_channel_bind(
-                        &recording_conn_dyn,
-                        &book,
-                        &clock,
+                        AllocationPermissionContext {
+                            conn: &recording_conn_dyn,
+                            book: &book,
+                            clock: &clock,
+                            peer_policy,
+                            channel_bind_timeout,
+                        },
                         &alloc,
                         &username_attr.text,
                         &decoded_msg,
-                        peer_policy,
-                        channel_bind_timeout,
                         mi_key,
                     )
                     .await;
@@ -4748,16 +4998,14 @@ mod tests {
         let deletions: Mutex<HashMap<_, std::collections::VecDeque<CompletedDeletionEntry>>> =
             Mutex::new(HashMap::new());
         let nonces = Mutex::new(HashMap::new());
-        record_completed_deletion(
-            &deletions,
-            &nonces,
+        record_completed_deletion(&deletions, &nonces, super::CompletedDeletionRecord {
             five_tuple,
-            creds.username.clone(),
-            auth.key_lease,
-            TransactionId::new(),
-            vec![1, 2, 3],
-            1,
-        )
+            username: creds.username.clone(),
+            key_lease: auth.key_lease,
+            transaction_id: TransactionId::new(),
+            response_raw: vec![1, 2, 3],
+            max_tuples: 1,
+        })
         .await;
         clock.set(11);
         handler.rotate_generated_ticket_key().unwrap();
@@ -4805,15 +5053,17 @@ mod tests {
         assert!(found.is_none());
         assert!(expired.is_empty());
 
-        let step = book.core.begin_allocate(
-            TurnFiveTupleKey::from(five_tuple),
-            [7u8; 12],
-            "ticket-user".to_string(),
-            Some(sid),
-            1_000,
-            10_000,
-            1_501,
-        );
+        let step = book
+            .core
+            .begin_allocate(crate::relay_backend::AllocateRequest {
+                tuple: TurnFiveTupleKey::from(five_tuple),
+                tx_id: [7u8; 12],
+                username: "ticket-user".to_string(),
+                ticket_session_id: Some(sid),
+                lifetime_ms: 1_000,
+                hard_deadline_ms: 10_000,
+                now_ms: 1_501,
+            });
         assert_eq!(step.outcome, BeginAllocateOutcome::RejectTicketExpired);
     }
 

@@ -16,12 +16,14 @@
 //! so a reply can never arrive before its entry.
 
 use std::slice;
+#[cfg(all(test, rings_native))]
 use std::sync::Arc;
 
 use futures::channel::oneshot;
 use rings_core::dht::Did;
 use rings_core::utils::SharedClock;
 use rings_core::utils::SharedRng;
+#[cfg(all(test, rings_native))]
 use rings_core::utils::SystemClock;
 
 use super::OnionClientTags;
@@ -62,7 +64,7 @@ pub(crate) struct OnionLoopClient {
 
 impl OnionLoopClient {
     /// The loop client of the node `local`.
-    #[allow(dead_code)]
+    #[cfg(all(test, rings_native))]
     pub(crate) fn new(local: Did, tags: OnionClientTags, link_sender: OnionLinkSender) -> Self {
         Self::new_with_capabilities(
             local,
