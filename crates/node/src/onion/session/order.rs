@@ -97,6 +97,7 @@ impl<F> Default for OnionReorder<F> {
 
 impl<F> OnionReorder<F> {
     /// Total bytes currently buffered in out-of-order `pending` frames according to `size_of`.
+    #[cfg(any(test, feature = "exit"))]
     pub(crate) fn pending_bytes(&self, size_of: impl Fn(&F) -> usize) -> usize {
         self.pending
             .values()
