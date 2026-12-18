@@ -218,8 +218,7 @@ impl TransportNetworkConfig {
         {
             // Browser wasm32 is single-threaded; `SharedTransport` unifies native and browser
             // behind `Arc<dyn DynTransportInterface>`.
-            #[allow(clippy::arc_with_non_send_sync)]
-            Arc::new(crate::connections::WebSysWebrtcTransport::new(
+            rings_runtime::shared(crate::connections::WebSysWebrtcTransport::new(
                 credentials,
                 self.endpoint_hint.clone(),
                 self.udp_port_range,
@@ -264,12 +263,12 @@ impl TransportNetworkConfig {
         }
         #[cfg(all(feature = "web-sys-webrtc", target_family = "wasm"))]
         {
-            #[allow(clippy::arc_with_non_send_sync)]
-            let transport = Arc::new(crate::connections::WebSysWebrtcTransport::new_strict(
-                credentials,
-                self.endpoint_hint.clone(),
-                self.udp_port_range,
-            )?);
+            let transport =
+                rings_runtime::shared(crate::connections::WebSysWebrtcTransport::new_strict(
+                    credentials,
+                    self.endpoint_hint.clone(),
+                    self.udp_port_range,
+                )?);
             Ok(transport)
         }
     }

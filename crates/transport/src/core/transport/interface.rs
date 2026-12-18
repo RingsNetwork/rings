@@ -23,21 +23,24 @@ use crate::error::Error;
 /// the credit pump via [`crate::core::frame::encode_credit_frame`], while [`Self::Custom`] carries
 /// bytes produced by [`encode_custom_frame`] (`tag in 0..=3` or `5`), so no public send path can
 /// ever emit a `CreditSignal` (`tag = 4`) frame.
+#[cfg(rings_transport_backend)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum OutboundWireFrame {
     /// A custom or canonical protocol frame (`tag in 0..=3` or `5`).
     Custom(Bytes),
     /// A credit signal frame (`tag = 4`) emitted by this end's WebRTC credit pump.
+    #[cfg(rings_transport_webrtc)]
     Signal(Bytes),
 }
 
+#[cfg(rings_transport_backend)]
 impl OutboundWireFrame {
     /// Consume this frame and return its final wire bytes without copying.
-    #[allow(dead_code)]
     pub(crate) fn into_wire_bytes(self) -> Bytes {
         match self {
-            Self::Custom(wire) | Self::Signal(wire) => wire,
+            Self::Custom(wire) => wire,
+            #[cfg(rings_transport_webrtc)]
+            Self::Signal(wire) => wire,
         }
     }
 }

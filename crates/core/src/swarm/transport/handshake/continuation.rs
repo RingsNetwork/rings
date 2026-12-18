@@ -26,6 +26,18 @@ use crate::message::ConnectNode;
 use crate::message::ConnectStep;
 use crate::swarm::callback::SwarmTransportCallback;
 
+/// Payload fields for building an even initiator continuation [`ConnectNode`].
+struct InitiatorContinuationStep {
+    /// Next even step index to emit.
+    next_even_step: u8,
+    /// Whether this continuation terminates the handshake.
+    final_step: bool,
+    /// Handshake session identifier.
+    sid: [u8; 16],
+    /// Serialized handshake step bytes.
+    bytes: Bytes,
+}
+
 impl SwarmTransport {
     /// Drive a responder step (`handshake_step(Some(inbound))`) for `attempt` on `conn`.
     pub(super) async fn advance_responder_step(
@@ -508,10 +520,12 @@ impl SwarmTransport {
                     conn,
                     peer,
                     answer_msg,
-                    next_even_step,
-                    true,
-                    sid,
-                    bytes,
+                    InitiatorContinuationStep {
+                        next_even_step,
+                        final_step: true,
+                        sid,
+                        bytes,
+                    },
                 )
                 .await
             }
@@ -521,10 +535,12 @@ impl SwarmTransport {
                     conn,
                     peer,
                     answer_msg,
-                    next_even_step,
-                    false,
-                    sid,
-                    bytes,
+                    InitiatorContinuationStep {
+                        next_even_step,
+                        final_step: false,
+                        sid,
+                        bytes,
+                    },
                 )
                 .await
             }
@@ -543,18 +559,20 @@ impl SwarmTransport {
     }
 
     /// Build a final or non-final even initiator continuation [`ConnectNode`].
-    #[allow(clippy::too_many_arguments)]
     async fn build_initiator_continuation(
         &self,
         attempt: PendingConnectionAttempt,
         conn: &SwarmConnection,
         peer: Did,
         answer_msg: &ConnectNode,
-        next_even_step: u8,
-        final_step: bool,
-        sid: [u8; 16],
-        bytes: Bytes,
+        step: InitiatorContinuationStep,
     ) -> Result<InitiatorReplyOutcome> {
+        let InitiatorContinuationStep {
+            next_even_step,
+            final_step,
+            sid,
+            bytes,
+        } = step;
         let next_step = match ConnectStep::continuation(next_even_step, final_step, sid) {
             Ok(next_step) => next_step,
             Err(err) => {

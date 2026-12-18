@@ -1,5 +1,4 @@
 //! Browser Provider implementation
-#![allow(non_snake_case, non_upper_case_globals, clippy::ptr_offset_with_cast)]
 use std::convert::TryFrom;
 use std::future::Future;
 use std::pin::Pin;
@@ -68,6 +67,27 @@ pub use onion_proxy::BrowserOnionProxyResponse;
 
 /// Default IndexedDB storage namespace for browser providers when none is supplied.
 const DEFAULT_BROWSER_STORAGE_NAME: &str = "rings-node";
+
+/// Target policy for [`Provider::new_https_exit_instance`].
+#[wasm_export]
+pub struct BrowserHttpsExitPolicy {
+    /// Allowed target host/port patterns.
+    allowed_targets: Vec<String>,
+    /// Denied target host/port patterns.
+    denied_targets: Vec<String>,
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+impl BrowserHttpsExitPolicy {
+    /// Create a browser HTTPS exit target policy from allow/deny target lists.
+    #[wasm_bindgen::prelude::wasm_bindgen(constructor)]
+    pub fn new(allowed_targets: Vec<String>, denied_targets: Vec<String>) -> Self {
+        Self {
+            allowed_targets,
+            denied_targets,
+        }
+    }
+}
 
 /// AddressType enum contains `DEFAULT` and `ED25519`.
 #[wasm_export]
@@ -296,7 +316,7 @@ impl Provider {
     /// make provider as an As arc ref
     pub fn as_ref(&self) -> ProviderRef {
         ProviderRef {
-            inner: Arc::new(self.clone()),
+            inner: rings_runtime::shared(self.clone()),
         }
     }
 }
@@ -341,7 +361,6 @@ impl Provider {
     }
 
     /// Create a browser provider that advertises an HTTPS onion exit with explicit target policy.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_https_exit_instance(
         network_id: u32,
         ice_servers: String,
@@ -349,13 +368,15 @@ impl Provider {
         account: String,
         account_type: String,
         signer: js_sys::Function,
-        allowed_targets: Vec<String>,
-        denied_targets: Vec<String>,
+        exit_policy: BrowserHttpsExitPolicy,
     ) -> js_sys::Promise {
         future_to_promise(async move {
             let signer = wrapped_signer(signer);
-            let policy = OnionExitPolicy::from_target_strings(allowed_targets, denied_targets)
-                .map_err(JsError::from)?;
+            let policy = OnionExitPolicy::from_target_strings(
+                exit_policy.allowed_targets,
+                exit_policy.denied_targets,
+            )
+            .map_err(JsError::from)?;
             policy.validate_browser_targets().map_err(JsError::from)?;
             let offer =
                 OnionExitOffer::new(https_onion_exit_services(), policy).map_err(JsError::from)?;

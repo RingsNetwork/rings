@@ -1,6 +1,9 @@
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
-#![cfg_attr(test, allow(clippy::missing_docs_in_private_items))]
+#![cfg_attr(
+    test,
+    allow(clippy::allow_attributes, clippy::missing_docs_in_private_items)
+)]
 //! Shared fail-closed admission predicates for network egress targets.
 //!
 //! URL admission and DNS resolution are separate proof obligations. This crate rejects

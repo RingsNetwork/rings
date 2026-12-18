@@ -13,6 +13,7 @@
 //! Rings overlay, is the node's own test (`rings-node`, `processor::tests::test_mail`).
 
 #![allow(
+    clippy::allow_attributes,
     clippy::expect_used,
     clippy::indexing_slicing,
     clippy::panic,

@@ -27,13 +27,11 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+pub(crate) use super::ONION_SURB_POOL_CAPACITY;
 use crate::onion::circuit::OnionExpiry;
 use crate::onion::sphinx::cell::OnionSurb;
 use crate::onion::sphinx::cell::ONION_SURB_BYTES;
 use crate::onion::sphinx::class::OnionLoopClass;
-
-/// `Q_max = 256`, the most reply blocks one session's pool holds (D8).
-pub(crate) const ONION_SURB_POOL_CAPACITY: usize = 256;
 
 /// `B_pool = 256 · 2,760 B = 706,560 B` (`≈ 690 KiB`), the byte budget of one session's pool.
 ///

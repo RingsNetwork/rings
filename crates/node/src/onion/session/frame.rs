@@ -41,7 +41,7 @@
 use bytes::Bytes;
 use zeroize::Zeroizing;
 
-use super::pool::ONION_SURB_POOL_CAPACITY;
+use super::ONION_SURB_POOL_CAPACITY;
 use crate::onion::sphinx::cell::OnionCreditSurb;
 use crate::onion::sphinx::cell::ONION_SURB_BYTES;
 use crate::onion::sphinx::class::OnionLoopClass;
@@ -176,6 +176,7 @@ pub(crate) enum OnionFrameError {
 impl OnionFrame {
     /// Whether the frame carries the session target `t` (`T` set): the frames that may open a
     /// session at `h`.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) const fn carries_target(&self) -> bool {
         matches!(
             self,
@@ -191,6 +192,7 @@ impl OnionFrame {
 
     /// Whether the frame is sequenced (`data`, `fin`, `abort`): a frame whose loss is a gap in
     /// its direction, unlike `credit`.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) const fn is_sequenced(&self) -> bool {
         !matches!(self, Self::Credit { .. })
     }

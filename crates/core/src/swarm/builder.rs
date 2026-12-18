@@ -236,19 +236,19 @@ impl SwarmBuilder {
             None => ring,
         };
         let ring = ring.with_relay_replication(self.relay_replication);
-        let dht = Arc::new(match self.relay_storage {
+        let dht = rings_runtime::shared(match self.relay_storage {
             Some(storage) => ring.with_relay_storage(storage),
             None => ring,
         });
 
         let observer = self.observer.unwrap_or_else(|| Arc::new(NoopSwarmObserver));
-        let transport = Arc::new(SwarmTransport::new(SwarmTransportParts {
+        let transport = rings_runtime::shared(SwarmTransport::new(SwarmTransportParts {
             network_id: self.network_id,
             transport: self.transport,
             delegatee_key: self.delegatee_key,
             dht: dht.clone(),
             measure: self.measure,
-            transaction_replay: Arc::new(
+            transaction_replay: rings_runtime::shared(
                 TransactionReplay::new_with_quota(
                     self.replay_storage,
                     self.origin_quota,

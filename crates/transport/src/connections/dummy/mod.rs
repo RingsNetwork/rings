@@ -609,6 +609,7 @@ enum FrameCount {
     /// A payload frame, counted toward the transport that owns the counter.
     Payload(Arc<AtomicUsize>),
     /// A credit frame.
+    #[cfg(rings_transport_webrtc)]
     Credit,
 }
 
@@ -640,9 +641,13 @@ fn complete_irrevocable_send<F: FnOnce()>(
             }
             DummySendTarget::Drop => {}
         }
-        if let FrameCount::Payload(dispatched) = count {
-            dispatched.fetch_add(1, Ordering::AcqRel);
-            SENT_COUNT.with(|sent| sent.set(sent.get() + 1));
+        match count {
+            FrameCount::Payload(dispatched) => {
+                dispatched.fetch_add(1, Ordering::AcqRel);
+                SENT_COUNT.with(|sent| sent.set(sent.get() + 1));
+            }
+            #[cfg(rings_transport_webrtc)]
+            FrameCount::Credit => {}
         }
         Ok(())
     })?;
@@ -726,6 +731,7 @@ impl FrameSink for DummyConnection {
         }
         let count = match &frame {
             OutboundWireFrame::Custom(_) => FrameCount::Payload(Arc::clone(&self.dispatched)),
+            #[cfg(rings_transport_webrtc)]
             OutboundWireFrame::Signal(_) => FrameCount::Credit,
         };
         let data = frame.into_wire_bytes();

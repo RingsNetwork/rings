@@ -481,9 +481,9 @@ enum LegacyE2eStoredStream {
     Sender {
         /// Historical `E2e` stream key.
         key: LegacyE2eStreamKey,
-        /// Leased sequence bound.
-        #[allow(dead_code)]
-        leased: u64,
+        /// Leased sequence bound (deserialized to match legacy wire schema, unused after migration).
+        #[serde(rename = "leased")]
+        _leased: u64,
     },
     /// Historical `E2e`-class receiver record.
     Receiver {
@@ -491,12 +491,12 @@ enum LegacyE2eStoredStream {
         key: LegacyE2eStreamKey,
         /// Receiver window state (must still satisfy `is_valid()`).
         state: Box<SequenceState>,
-        /// Historical relay custody.
-        #[allow(dead_code)]
-        custody: RelayCustody,
-        /// Historical stream charge.
-        #[allow(dead_code)]
-        charge: StreamCharge,
+        /// Historical relay custody (deserialized to match legacy wire schema, unused after migration).
+        #[serde(rename = "custody")]
+        _custody: RelayCustody,
+        /// Historical stream charge (deserialized to match legacy wire schema, unused after migration).
+        #[serde(rename = "charge")]
+        _charge: StreamCharge,
     },
 }
 

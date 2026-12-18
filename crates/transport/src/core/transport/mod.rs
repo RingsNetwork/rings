@@ -26,6 +26,12 @@ pub use interface::IceCredentialRotation;
     feature = "native-webrtc",
     feature = "web-sys-webrtc"
 ))]
+#[cfg(any(
+    feature = "native-webrtc",
+    feature = "web-sys-webrtc",
+    feature = "dummy",
+    test
+))]
 pub(crate) use interface::OutboundWireFrame;
 pub use interface::SharedTransport;
 pub use interface::TransportInterface;

@@ -493,6 +493,7 @@ impl OnionSurb {
     }
 
     /// Return the class `b` of the cell it produces.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) const fn class(&self) -> OnionLoopClass {
         self.class
     }
@@ -504,6 +505,7 @@ impl OnionSurb {
 
     /// Logical byte footprint of this reply block (`18,640` B for a full peeled header, `2,760` B
     /// for a compact `Credit` reply block), used to enforce SURB pool memory budgets.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) const fn footprint_bytes(&self) -> usize {
         match self.header {
             SurbHeader::Full(_) => ONION_FULL_SURB_BYTES,
@@ -583,6 +585,7 @@ impl OnionCreditSurb {
     }
 
     /// `next_υ`, the first relay of this compact credit reply block's return path.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
     pub(crate) const fn next(&self) -> Did {
         self.next
     }

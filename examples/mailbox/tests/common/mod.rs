@@ -2,6 +2,7 @@
 //! IMAP clients that speak the protocols line by line, as a mail client would.
 
 #![allow(
+    clippy::allow_attributes,
     dead_code,
     clippy::unwrap_used,
     clippy::expect_used,

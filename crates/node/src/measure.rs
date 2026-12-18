@@ -63,11 +63,7 @@ const PERSISTENCE_MIN_INTERVAL: Duration = Duration::from_secs(60);
 // later read could reset `evidence.sent` to 0 even though credit had grown — a flaky
 // `evidence.sent >= 1`. A production-sized window is never crossed within a test.
 /// Reliability epoch window duration in seconds.
-#[allow(
-    clippy::unwrap_used,
-    reason = "the non-zero integer literal is validated during const evaluation"
-)]
-const RELIABILITY_WINDOW: NonZeroU64 = NonZeroU64::new(3_600).unwrap();
+const RELIABILITY_WINDOW: NonZeroU64 = NonZeroU64::MIN.saturating_add(3_600 - 1);
 
 /// Shared peer-quality thresholds used by measurement and route selection.
 pub(crate) const fn peer_quality_thresholds() -> PeerQualityThresholds {
@@ -356,7 +352,7 @@ impl PeriodicMeasure {
         let dirty = reconciliation.is_adjusted() || pruning.removed_count() > 0;
         let next_prune_at = next_prune_time(&ledger, now);
         let (released_signal, released) = oneshot::channel();
-        let state = Arc::new(MeasureState {
+        let state = rings_runtime::shared(MeasureState {
             storage,
             runtime: Mutex::new(RuntimeLedger {
                 ledger,

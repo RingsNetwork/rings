@@ -496,7 +496,7 @@ impl DelegationArgs {
         }
 
         let rand_key = SecretKey::random();
-        println!("Your random ecdsa key is: {}", rand_key.to_string());
+        println!("Your random ecdsa key is: {rand_key}");
         Ok(rand_key)
     }
 }
