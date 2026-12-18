@@ -96,6 +96,14 @@ impl<F> Default for OnionReorder<F> {
 }
 
 impl<F> OnionReorder<F> {
+    /// Total bytes currently buffered in out-of-order `pending` frames according to `size_of`.
+    #[cfg(any(test, not(rings_native), feature = "exit"))]
+    pub(crate) fn pending_bytes(&self, size_of: impl Fn(&F) -> usize) -> usize {
+        self.pending
+            .values()
+            .fold(0usize, |acc, (frame, _)| acc.saturating_add(size_of(frame)))
+    }
+
     /// Accept frame `sequence` at `now`, returning the frames it releases, in order.
     ///
     /// # Errors

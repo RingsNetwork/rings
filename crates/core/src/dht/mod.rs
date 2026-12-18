@@ -67,6 +67,7 @@ pub(crate) use chord::ReplicaAcknowledgement;
 pub(crate) use chord::ReplicationStep;
 pub(crate) use chord::StorageKey;
 pub use chord::TopoInfo;
+pub(crate) use chord::REMOVAL_PROOF_CHUNK_SHARES;
 pub(crate) use chord::REMOVAL_SHARES;
 pub use did::Did;
 /// Correlation token used by asynchronous finger lookup reports.

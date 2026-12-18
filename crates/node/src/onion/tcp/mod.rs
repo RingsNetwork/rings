@@ -268,7 +268,18 @@ impl NativeOnionOpenStream {
     /// the session's `fin` resets `local` (see the module's fail-closed law).
     pub fn relay<S>(self, local: S)
     where S: OnionLocalStream {
-        let _ = self.relay_with(local, Some(RELAY_IDLE_TIMEOUT));
+        let _ = self.relay_with(local, Some(RELAY_IDLE_TIMEOUT), ());
+    }
+
+    /// Like [`Self::relay`], while holding `guard` inside the spawned relay task until the
+    /// duplex pump completes so connection semaphore permits bound active tunnels (#1439).
+    #[cfg(any(test, feature = "proxy"))]
+    pub(crate) fn relay_holding<S, G>(self, local: S, guard: G)
+    where
+        S: OnionLocalStream,
+        G: Send + 'static,
+    {
+        let _ = self.relay_with(local, Some(RELAY_IDLE_TIMEOUT), guard);
     }
 
     /// [`Self::relay`] for a boundary that owns the stream's idleness and cannot express a reset
@@ -279,7 +290,7 @@ impl NativeOnionOpenStream {
     #[cfg(any(test, feature = "tun"))]
     pub(crate) fn relay_witnessed<S>(self, local: S) -> OnionSessionWitness
     where S: OnionLocalStream {
-        self.relay_with(local, None)
+        self.relay_with(local, None, ())
     }
 
     /// Spawn the pump of `local` against the session, as a task of the session's node, with the
@@ -287,8 +298,16 @@ impl NativeOnionOpenStream {
     /// witness, then resets `local`. The node's stop ends the pump as failed, since its bytes
     /// did not end with the session's `fin`; with no executor to pump on, the session fails at
     /// once.
-    fn relay_with<S>(self, local: S, idle_timeout: Option<Duration>) -> OnionSessionWitness
-    where S: OnionLocalStream {
+    fn relay_with<S, G>(
+        self,
+        local: S,
+        idle_timeout: Option<Duration>,
+        guard: G,
+    ) -> OnionSessionWitness
+    where
+        S: OnionLocalStream,
+        G: Send + 'static,
+    {
         let witness = self.stream.witness();
         let Ok(spawner) = self.stream.tasks().spawner() else {
             witness.record_failed();
@@ -298,6 +317,7 @@ impl NativeOnionOpenStream {
         let recorded = witness.clone();
         let (sender, receiver) = self.stream.split();
         spawner.spawn_winding_down(move |stop| async move {
+            let _guard = guard;
             let mut local = local;
             let end = {
                 let pump = pump_tcp_duplex(&mut local, sender, receiver, idle_timeout);

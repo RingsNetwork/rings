@@ -586,3 +586,41 @@ async fn internal_router_serves_node_local_and_custom_rpc_while_external_refuses
         Some(&serde_json::Value::from(-32601))
     );
 }
+
+/// Zero-State-Before-Auth boundedness law (#1438): the external per-IP rate limiter caps each IP
+/// at `EXTERNAL_API_RATE_LIMIT_PER_IP` per window, resets after `EXTERNAL_API_RATE_WINDOW`, and
+/// keeps the table strictly `<= EXTERNAL_API_RATE_MAX_IPS` under spoofed-IP floods.
+#[test]
+fn external_rate_limiter_bounds_table_under_spoofed_ip_flood_and_caps_per_ip() {
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+    use std::net::Ipv4Addr;
+    use std::time::Instant;
+
+    let mut table = HashMap::new();
+    let start = Instant::now();
+    let client = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+
+    for _ in 0..super::EXTERNAL_API_RATE_LIMIT_PER_IP {
+        assert!(super::admit_ip_window(&mut table, client, start));
+    }
+    assert!(
+        !super::admit_ip_window(&mut table, client, start),
+        "request past per-IP rate cap must be rejected"
+    );
+    assert!(
+        super::admit_ip_window(&mut table, client, start + super::EXTERNAL_API_RATE_WINDOW),
+        "client must be admitted again once window rolls over"
+    );
+
+    // Flood with more distinct spoofed IPs than `EXTERNAL_API_RATE_MAX_IPS`.
+    for idx in 0..(super::EXTERNAL_API_RATE_MAX_IPS + 256) {
+        let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32 + idx as u32));
+        let _ = super::admit_ip_window(&mut table, ip, start);
+        assert!(
+            table.len() <= super::EXTERNAL_API_RATE_MAX_IPS,
+            "rate-limiter table exceeded cap: {}",
+            table.len()
+        );
+    }
+}

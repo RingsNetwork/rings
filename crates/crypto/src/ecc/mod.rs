@@ -142,9 +142,9 @@ impl TryFrom<PublicKey<33>> for K256AffinePoint {
 impl TryFrom<&str> for SecretKey {
     type Error = Error;
     fn try_from(s: &str) -> Result<Self> {
-        let key = hex::decode(s)?;
-        let key_arr: [u8; 32] = key.as_slice().try_into()?;
-        Self::from_bytes(key_arr)
+        let key = zeroize::Zeroizing::new(hex::decode(s)?);
+        let key_arr = zeroize::Zeroizing::new(<[u8; 32]>::try_from(key.as_slice())?);
+        Self::from_bytes(*key_arr)
     }
 }
 
@@ -188,7 +188,8 @@ impl<'de> Deserialize<'de> for SecretKey {
 impl Serialize for SecretKey {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where S: serde::Serializer {
-        serializer.serialize_str(self.to_string().as_str())
+        let encoded = zeroize::Zeroizing::new(self.to_string());
+        serializer.serialize_str(encoded.as_str())
     }
 }
 

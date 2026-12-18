@@ -315,8 +315,8 @@ pub unsafe extern "C" fn rings_node_request(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<*mut c_char> {
         let handle = unsafe { ProviderHandle::from_ptr(provider_ptr) }?;
 
-        let method = c_char_to_string(method)?;
-        let params = c_char_to_string(params)?;
+        let method = unsafe { c_char_to_string(method) }?;
+        let params = unsafe { c_char_to_string(params) }?;
         let params = serde_json::from_str(&params)?;
 
         let ret = if tokio::runtime::Handle::try_current().is_err() {
@@ -456,10 +456,10 @@ pub unsafe extern "C" fn rings_node_new_provider_with_callback(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> Result<*mut ProviderHandle> {
             let signer = signer.ok_or(Error::FFINulPtrError)?;
-            let ice = c_char_to_string(ice_server)?;
-            let acc = c_char_to_string(account)?;
-            let acc_ty = c_char_to_string(account_type)?;
-            let storage_root = PathBuf::from(c_char_to_string(storage_path)?);
+            let ice = unsafe { c_char_to_string(ice_server) }?;
+            let acc = unsafe { c_char_to_string(account) }?;
+            let acc_ty = unsafe { c_char_to_string(account_type) }?;
+            let storage_root = PathBuf::from(unsafe { c_char_to_string(storage_path) }?);
 
             spawn_ffi_handle(storage_root, move || async move {
                 let delegatee_key = Provider::mint_delegatee_key(
@@ -509,8 +509,9 @@ pub unsafe extern "C" fn rings_node_new_provider_with_serialized_config(
 ) -> *mut ProviderHandle {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> Result<*mut ProviderHandle> {
-            let config_text = zeroize::Zeroizing::new(c_char_to_string(serialized_config)?);
-            let storage_root = PathBuf::from(c_char_to_string(storage_path)?);
+            let config_text =
+                zeroize::Zeroizing::new(unsafe { c_char_to_string(serialized_config) }?);
+            let storage_root = PathBuf::from(unsafe { c_char_to_string(storage_path) }?);
             let parsed_config = NodeConfig::from_str(&config_text);
             // Zeroize the raw serialized config buffer immediately after parsing so session
             // secret key material does not linger on the heap.
@@ -547,7 +548,11 @@ pub unsafe extern "C" fn rings_node_new_provider_with_serialized_config(
 }
 
 /// Converts a non-null NUL-terminated C UTF-8 string pointer into an owned Rust `String`.
-fn c_char_to_string(ptr: *const c_char) -> Result<String> {
+///
+/// # Safety
+/// If `ptr` is non-null, it must point to a valid NUL-terminated C string readable for the
+/// duration of this call (#1444).
+unsafe fn c_char_to_string(ptr: *const c_char) -> Result<String> {
     if ptr.is_null() {
         return Err(Error::FFINulPtrError);
     }

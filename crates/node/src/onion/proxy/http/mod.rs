@@ -92,8 +92,7 @@ pub async fn run_onion_http_proxy(
         let options = options.clone();
         // A node task: the node's close ends a request still opening its session (#1085).
         tasks.spawn(async move {
-            let _permit = permit;
-            if let Err(error) = handle_connect(stream, processor, onion, options).await {
+            if let Err(error) = handle_connect(stream, processor, onion, options, permit).await {
                 tracing::warn!("onion HTTP proxy request from {peer_addr} failed: {error:?}");
             }
         })?;
@@ -106,6 +105,7 @@ async fn handle_connect(
     processor: Arc<Processor>,
     onion: NativeOnionCircuitHandle,
     options: OnionHttpProxyOptions,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     let target = match read_connect_target(&mut stream, options.header_timeout).await {
         Ok(target) => target,
@@ -116,7 +116,7 @@ async fn handle_connect(
     };
     let opened = onion.open_tcp_target(&processor, target).await;
     write_proxy_response(&mut stream, connect_status(opened.is_ok())).await?;
-    opened?.relay(stream);
+    opened?.relay_holding(stream, permit);
     Ok(())
 }
 

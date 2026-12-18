@@ -239,19 +239,15 @@ impl OnionRuntime {
         result
     }
 
-    /// Record a route success or timeout outcome against `guard` in entry-guard tracking.
+    /// Record a route success or first-hop timeout outcome against `guard` in entry-guard tracking.
+    ///
+    /// End-to-end timeouts (`OnionProxyRequestTimedOut`, `PipelineTimedOut`, `TcpOpenTimedOut`,
+    /// `UdpOpenTimedOut`) can be induced by downstream relays, exits, or external targets and
+    /// therefore must not permanently evict 30-day pinned entry guards (#1432).
     async fn record_guard_result<T>(&self, guard: rings_core::dht::Did, result: &Result<T>) {
         let outcome = match result {
             Ok(_) => Some(false),
-            Err(
-                Error::OnionProxyRequestTimedOut
-                | Error::OnionRouteError(
-                    OnionRouteError::PipelineTimedOut
-                    | OnionRouteError::LinkSendTimedOut
-                    | OnionRouteError::TcpOpenTimedOut
-                    | OnionRouteError::UdpOpenTimedOut,
-                ),
-            ) => Some(true),
+            Err(Error::OnionRouteError(OnionRouteError::LinkSendTimedOut)) => Some(true),
             Err(_) => None,
         };
         if let Some(timed_out) = outcome {

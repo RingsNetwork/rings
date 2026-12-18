@@ -453,3 +453,73 @@ fn bench_delegation_verification_by_authorization() {
         );
     }
 }
+
+/// Canonical encoding and DID-binding laws (#1433, #1440):
+/// 1. Flipping a BIP-137 header byte by `+/- 4` must fail verification so third parties cannot
+///    mutate `TransactionDigest` / `DelegationDigest`.
+/// 2. `Account::verification_key_from_signature` must reject both DID-mismatched recoverable
+///    signatures and invalid explicit-key signatures.
+#[test]
+fn test_signature_canonicality_and_did_binding_laws() {
+    use crate::ecc::Ed25519SecretKey;
+    use crate::ecc::SigningSecretKey;
+
+    let msg = b"rings-canonicality-and-did-binding";
+    let victim_key = SecretKey::random();
+    let attacker_key = SecretKey::random();
+    let victim_did: Did = victim_key.address().into();
+
+    // 1. BIP-137 header malleability (`v + 4`) is rejected.
+    let bip137_signing = SigningSecretKey::Bip137(victim_key);
+    let bip137_account = Account::BIP137(victim_did);
+    let bip137_sig = bip137_signing.sign_raw(msg).unwrap();
+    assert!(bip137_account.verify(msg, &bip137_sig));
+    assert!(bip137_account
+        .verification_key_from_signature(msg, &bip137_sig)
+        .is_ok());
+    let mut malleable = bip137_sig.clone();
+    malleable[0] += 4;
+    assert!(!bip137_account.verify(msg, &malleable));
+    assert!(bip137_account
+        .verification_key_from_signature(msg, &malleable)
+        .is_err());
+
+    // 2. Recoverable accounts reject attacker signatures claiming victim DID.
+    for (victim_account, attacker_signing) in [
+        (
+            Account::Secp256k1(victim_did),
+            SigningSecretKey::Secp256k1(attacker_key.clone()),
+        ),
+        (
+            Account::EIP191(victim_did),
+            SigningSecretKey::Eip191(attacker_key.clone()),
+        ),
+        (
+            Account::BIP137(victim_did),
+            SigningSecretKey::Bip137(attacker_key),
+        ),
+    ] {
+        let attacker_sig = attacker_signing.sign_raw(msg).unwrap();
+        assert!(
+            victim_account
+                .verification_key_from_signature(msg, &attacker_sig)
+                .is_err(),
+            "recoverable account must reject attacker signature under victim DID"
+        );
+    }
+
+    // 3. Explicit-key accounts reject corrupted signatures of matching length.
+    let ed_key = Ed25519SecretKey::from_bytes([0x42; 32]);
+    let ed_account = Account::Ed25519(ed_key.public_key().unwrap());
+    let mut ed_sig = SigningSecretKey::Ed25519(ed_key).sign_raw(msg).unwrap();
+    assert!(ed_account
+        .verification_key_from_signature(msg, &ed_sig)
+        .is_ok());
+    ed_sig[0] ^= 0xff;
+    assert!(
+        ed_account
+            .verification_key_from_signature(msg, &ed_sig)
+            .is_err(),
+        "explicit-key account must verify signature before returning key"
+    );
+}

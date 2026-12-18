@@ -187,7 +187,25 @@ impl HandleMsg<RelayCustodyRoute> for MessageHandler {
         }
         let origin = ctx.transaction.origin();
         match msg {
-            RelayCustodyRoute::Declare(custody) => self.dht.observe_relay_custody(origin, *custody),
+            RelayCustodyRoute::Declare(custody) => {
+                // Only directly connected peers or peers already referenced in local topology
+                // may declare relay custody; rejecting arbitrary remote declarations prevents
+                // chain-repair amplification, `next_holder` eviction, and `storage_less` bloat (#1434).
+                let known_peer = ctx.forwarder.is_none()
+                    && (self.transport.get_connection(origin).is_some()
+                        || self.dht.references_peer(origin)?);
+                if !known_peer {
+                    tracing::debug!(
+                        target: "rings_core::dht::relay_custody",
+                        local = %self.dht.did,
+                        %origin,
+                        forwarded = ctx.forwarder.is_some(),
+                        "ignoring RelayCustodyRoute::Declare from non-adjacent peer"
+                    );
+                    return Ok(());
+                }
+                self.dht.observe_relay_custody(origin, *custody)
+            }
             RelayCustodyRoute::AnnouncePrevious(previous) => {
                 match self
                     .dht

@@ -206,6 +206,14 @@ pub(crate) struct OnionExitSession {
 }
 
 impl OnionExitSession {
+    /// Total payload bytes currently buffered in the out-of-order forward reorder window (#1431).
+    pub(crate) fn pending_forward_bytes(&self) -> usize {
+        self.forward.pending_bytes(|frame| match frame {
+            OnionStreamFrame::Data { payload, .. } => payload.len(),
+            OnionStreamFrame::Fin { .. } => 0,
+        })
+    }
+
     /// A session for the digest `d` of `ā`, created by its first forward loop at `now`.
     #[cfg(test)]
     pub(crate) fn new(digest: OnionTargetDigest, now_ms: u128) -> Self {

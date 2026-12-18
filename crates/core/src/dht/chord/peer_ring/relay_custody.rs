@@ -219,6 +219,11 @@ impl PeerRing {
         })?
     }
 
+    /// Whether `peer` is currently referenced by local topology state.
+    pub(crate) fn references_peer(&self, peer: Did) -> Result<bool> {
+        self.with_topology_state(|state| state.references(peer))
+    }
+
     /// Record the declaration `peer` made in its connection handshake.
     pub(crate) fn observe_relay_custody(&self, peer: Did, custody: RelayCustody) -> Result<()> {
         if self.lock_relay_neighborhood()?.observe(peer, custody) {

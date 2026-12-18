@@ -24,14 +24,16 @@ pub const TRANSACTION_REPLAY_STORAGE_CAPACITY: u32 = 40 * 1024 * 1024;
 pub const RELAY_INBOX_STORAGE_CAPACITY: u32 = 64 * 1024 * 1024;
 /// Byte budget of each retained browser mail store (`mail-inbox` and `mail-records`).
 pub const MAIL_STORAGE_CAPACITY: u32 = 64 * 1024 * 1024;
-/// Byte budget of the store of the data namespace's remove sides (#920, #907): at least the
-/// `REMOVAL_STORE_MAX_REMOVES` items the accounting admits, each filed in at most
-/// `REMOVAL_STORED_ITEM_WIRE_MAX` bytes when every record holds one (about 19.6 MB). The store
-/// is retained and evicts nothing: a remove beyond the budget is refused, never another one
-/// evicted.
-pub const DHT_REMOVAL_STORAGE_CAPACITY: u32 = 24 * 1024 * 1024;
+/// Byte budget of the store of the data namespace's remove sides (#920, #907, #1429): at least
+/// `REMOVAL_STORE_MAX_REMOVES * REMOVAL_STORED_ITEM_WIRE_MAX` plus
+/// `REMOVAL_STORE_MAX_PROOF_CHUNKS * REMOVAL_PROOF_CHUNK_WIRE_MAX` (~85.5 MiB) so neither logical
+/// removes nor packed PQ/SLH-DSA proof-bundle chunks can exhaust the non-evicting store for
+/// honest slots within their floor.
+pub const DHT_REMOVAL_STORAGE_CAPACITY: u32 = 96 * 1024 * 1024;
 const _: () = assert!(
     rings_core::consts::REMOVAL_STORE_MAX_REMOVES
         * rings_core::consts::REMOVAL_STORED_ITEM_WIRE_MAX
+        + rings_core::consts::REMOVAL_STORE_MAX_PROOF_CHUNKS
+            * rings_core::consts::REMOVAL_PROOF_CHUNK_WIRE_MAX
         <= DHT_REMOVAL_STORAGE_CAPACITY as usize
 );

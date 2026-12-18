@@ -197,6 +197,13 @@ pub const REMOVAL_STORE_MAX_REMOVES: usize = crate::dht::REMOVAL_SHARES.bound(
 /// `REMOVAL_STORE_MAX_REMOVES · REMOVAL_STORED_ITEM_WIRE_MAX` bytes, about 13.9 MB; witnessed
 /// with equality by `test_carrier_wire_suprema_are_the_widest_encodings`.
 pub const REMOVAL_STORED_ITEM_WIRE_MAX: usize = 43 + 20 + 1 + 1 + ENTRY_TOMBSTONE_WIRE_MAX + 4;
+/// Maximum packed `PROOF_BUNDLE_DIGEST` chunks admitted across the removal store at the default
+/// successor capacity (`REMOVAL_PROOF_CHUNK_SHARES`, #1429).
+pub const REMOVAL_STORE_MAX_PROOF_CHUNKS: usize = crate::dht::REMOVAL_PROOF_CHUNK_SHARES.bound(
+    crate::dht::topology::edge_slots(crate::dht::topology::DEFAULT_SUCCESSOR_CAPACITY),
+);
+/// Maximum serialized byte size of one packed `PROOF_BUNDLE_DIGEST` chunk (`ChargedRemove`, #1429).
+pub const REMOVAL_PROOF_CHUNK_WIRE_MAX: usize = ENTRY_TOMBSTONE_WIRE_MAX + 4;
 /// Encoded bytes of one element's length prefix, at most: the varint of
 /// [`ENTRY_PAYLOAD_MAX_BYTES`].
 ///

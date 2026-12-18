@@ -8,10 +8,17 @@
 /// HTTP error type mapping handler failures to status codes.
 mod http_error;
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::time::Duration;
+use std::time::Instant;
 
 use axum::body::Bytes;
+use axum::extract::ConnectInfo;
 use axum::extract::FromRequest;
 use axum::extract::Query;
 use axum::extract::Request;
@@ -107,6 +114,88 @@ pub struct GatewayStatusState {
     status: GatewayStatusHandle,
 }
 
+/// Maximum request body size accepted by the unauthenticated external JSON-RPC listener (#1438).
+const EXTERNAL_API_MAX_BODY_BYTES: usize = 128 * 1024;
+/// Maximum concurrent in-flight requests on the external JSON-RPC listener (#1438).
+const EXTERNAL_API_MAX_CONCURRENCY: usize = 64;
+/// Maximum wall-clock duration for a single external JSON-RPC request (#1438).
+const EXTERNAL_API_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Sliding window duration for per-IP rate limiting on the external listener (#1438).
+const EXTERNAL_API_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum requests admitted per source IP per [`EXTERNAL_API_RATE_WINDOW`] (#1438).
+const EXTERNAL_API_RATE_LIMIT_PER_IP: u32 = 60;
+/// Maximum tracked source IPs in the external rate-limiter table (#1438).
+const EXTERNAL_API_RATE_MAX_IPS: usize = 4_096;
+
+/// Pure per-IP fixed-window rate-limiter state transition.
+///
+/// Keeps `table.len() <= EXTERNAL_API_RATE_MAX_IPS` by pruning expired windows first and evicting
+/// the oldest window if still full, ensuring bounded memory under spoofed-IP floods (#1438).
+fn admit_ip_window(table: &mut HashMap<IpAddr, (Instant, u32)>, ip: IpAddr, now: Instant) -> bool {
+    if table.len() >= EXTERNAL_API_RATE_MAX_IPS && !table.contains_key(&ip) {
+        table.retain(|_, (start, _)| {
+            now.checked_duration_since(*start).unwrap_or_default() < EXTERNAL_API_RATE_WINDOW
+        });
+        if table.len() >= EXTERNAL_API_RATE_MAX_IPS {
+            if let Some(oldest) = table
+                .iter()
+                .min_by_key(|(_, (start, _))| *start)
+                .map(|(k, _)| *k)
+            {
+                table.remove(&oldest);
+            }
+        }
+    }
+    let entry = table.entry(ip).or_insert((now, 0));
+    if now.checked_duration_since(entry.0).unwrap_or_default() >= EXTERNAL_API_RATE_WINDOW {
+        *entry = (now, 1);
+        return true;
+    }
+    if entry.1 >= EXTERNAL_API_RATE_LIMIT_PER_IP {
+        return false;
+    }
+    entry.1 = entry.1.saturating_add(1);
+    true
+}
+
+/// Bounded per-IP fixed-window rate limiter and concurrency gate for the external listener.
+#[derive(Clone)]
+struct ExternalGuards {
+    /// Limits concurrent in-flight external requests.
+    concurrency: Arc<tokio::sync::Semaphore>,
+    /// Tracks `(window_start, request_count)` per source IP.
+    per_ip: Arc<Mutex<HashMap<IpAddr, (Instant, u32)>>>,
+}
+
+impl ExternalGuards {
+    /// Construct fresh external listener guards with default limits.
+    fn new() -> Self {
+        Self {
+            concurrency: Arc::new(tokio::sync::Semaphore::new(EXTERNAL_API_MAX_CONCURRENCY)),
+            per_ip: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Enforce per-IP rate limit and concurrency semaphore on one incoming external request.
+    fn admit_request(
+        &self,
+        req: &Request,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, (StatusCode, &'static str)> {
+        if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+            let mut table = self.per_ip.lock().unwrap_or_else(PoisonError::into_inner);
+            if !admit_ip_window(&mut table, addr.ip(), Instant::now()) {
+                return Err((StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded"));
+            }
+        }
+        self.concurrency.clone().try_acquire_owned().map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "external RPC concurrency limit reached",
+            )
+        })
+    }
+}
+
 /// Security state of one listener: the node-wide credential policy and the listener's floor.
 #[derive(Clone)]
 struct ListenerSecurity {
@@ -114,6 +203,8 @@ struct ListenerSecurity {
     policy: Arc<ApiSecurity>,
     /// Listener classification determining the authorization floor.
     listener: ApiListener,
+    /// Optional DoS guards enabled on the public external listener.
+    external_guards: Option<ExternalGuards>,
 }
 
 /// A JSON-RPC body decoded exactly once by the security layer.
@@ -240,9 +331,17 @@ fn secure_router(router: Router, policy: Arc<ApiSecurity>, listener: ApiListener
         ApiListener::Internal => policy.cors_layer(),
         ApiListener::External => policy.external_cors_layer(),
     };
+    let external_guards = match listener {
+        ApiListener::Internal => None,
+        ApiListener::External => Some(ExternalGuards::new()),
+    };
     router
         .layer(axum::middleware::from_fn_with_state(
-            ListenerSecurity { policy, listener },
+            ListenerSecurity {
+                policy,
+                listener,
+                external_guards,
+            },
             enforce_api_security,
         ))
         .layer(cors)
@@ -259,12 +358,52 @@ async fn stamp_node_version(mut response: Response) -> Response {
     response
 }
 
-/// Apply the listener's authorization policy to one request.
+/// Read and decode a JSON-RPC request body once, enforcing the external size cap and timeout
+/// when `bounded` is true.
+async fn read_and_decode_jsonrpc(
+    body: axum::body::Body,
+    bounded: bool,
+) -> Result<DecodedJsonRpc, Box<Response>> {
+    if !bounded {
+        return Bytes::from_request(Request::new(body), &())
+            .await
+            .map(|bytes| DecodedJsonRpc::decode(bytes.as_ref()))
+            .map_err(|rejection| Box::new(rejection.into_response()));
+    }
+    match tokio::time::timeout(
+        EXTERNAL_API_REQUEST_TIMEOUT,
+        axum::body::to_bytes(body, EXTERNAL_API_MAX_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => Ok(DecodedJsonRpc::decode(bytes.as_ref())),
+        Ok(Err(_)) => Err(Box::new(
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeds external RPC limit",
+            )
+                .into_response(),
+        )),
+        Err(_) => Err(Box::new(
+            (StatusCode::REQUEST_TIMEOUT, "request body timed out").into_response(),
+        )),
+    }
+}
+
+/// Apply the listener's authorization policy and external DoS bounds to one request.
 async fn enforce_api_security(
     State(security): State<ListenerSecurity>,
     mut req: Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let _external_permit = match security.external_guards.as_ref() {
+        Some(guards) => match guards.admit_request(&req) {
+            Ok(permit) => Some(permit),
+            Err(rejection) => return rejection.into_response(),
+        },
+        None => None,
+    };
+    let bounded = security.external_guards.is_some();
     let authenticated = security.policy.authorizes(req.headers());
     let jsonrpc = is_jsonrpc_post(&req);
     let floor = if jsonrpc {
@@ -276,7 +415,7 @@ async fn enforce_api_security(
         return unauthorized();
     }
     if !jsonrpc {
-        return next.run(req).await;
+        return run_with_optional_timeout(bounded, next.run(req)).await;
     }
     if !has_json_content_type(&req) {
         return (
@@ -285,17 +424,30 @@ async fn enforce_api_security(
         )
             .into_response();
     }
-    let body = std::mem::take(req.body_mut());
-    let decoded = match Bytes::from_request(Request::new(body), &()).await {
-        Ok(bytes) => DecodedJsonRpc::decode(bytes.as_ref()),
-        Err(rejection) => return rejection.into_response(),
+    let decoded = match read_and_decode_jsonrpc(std::mem::take(req.body_mut()), bounded).await {
+        Ok(decoded) => decoded,
+        Err(response) => return *response,
     };
     let required = security.listener.required_authorization(decoded.request());
     if !required.satisfied_by(authenticated) {
         return unauthorized();
     }
     req.extensions_mut().insert(decoded);
-    next.run(req).await
+    run_with_optional_timeout(bounded, next.run(req)).await
+}
+
+/// Awaits `future`, enforcing [`EXTERNAL_API_REQUEST_TIMEOUT`] when `bounded` is true.
+async fn run_with_optional_timeout(
+    bounded: bool,
+    future: impl std::future::Future<Output = Response>,
+) -> Response {
+    if !bounded {
+        return future.await;
+    }
+    match tokio::time::timeout(EXTERNAL_API_REQUEST_TIMEOUT, future).await {
+        Ok(response) => response,
+        Err(_) => (StatusCode::GATEWAY_TIMEOUT, "request timed out").into_response(),
+    }
 }
 
 /// Builds a `401 Unauthorized` response advertising Bearer authentication.

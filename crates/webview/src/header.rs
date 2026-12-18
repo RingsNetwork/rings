@@ -13,6 +13,13 @@ pub fn gateway_content_security_policy() -> &'static str {
     include_str!("../gateway-content-security-policy.txt").trim_end()
 }
 
+/// Return the stricter Content-Security-Policy header for `image/svg+xml` responses, which do not
+/// receive the HTML runtime bootstrap and must remain script-free.
+#[must_use]
+pub fn svg_content_security_policy() -> &'static str {
+    "sandbox; default-src 'self' data: blob:; base-uri 'self'; connect-src 'none'; font-src 'self' data:; form-action 'none'; frame-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:; object-src 'none'; script-src 'none'; style-src 'self' data: 'unsafe-inline'; webrtc 'block'; worker-src 'none'"
+}
+
 /// Header policy for controlled webview documents.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HeaderPolicy {
@@ -87,9 +94,21 @@ impl HeaderPolicy {
             .into_iter()
             .filter_map(HeaderAction::into_header)
             .collect::<Vec<_>>();
+        let is_svg = headers.iter().any(|header| {
+            header.name.eq_ignore_ascii_case("content-type")
+                && header
+                    .value
+                    .split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("image/svg+xml"))
+        });
         headers.push(GatewayHeader::new(
             "Content-Security-Policy",
-            gateway_content_security_policy(),
+            if is_svg {
+                svg_content_security_policy()
+            } else {
+                gateway_content_security_policy()
+            },
         )?);
         headers.push(GatewayHeader::new("X-Content-Type-Options", "nosniff")?);
         GatewayResponse::new(response.status, headers, response.body)

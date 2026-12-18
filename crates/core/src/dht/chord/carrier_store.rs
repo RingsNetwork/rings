@@ -96,6 +96,17 @@ pub(crate) const REMOVAL_SHARES: Shares = Shares {
     custody: 16_384,
 };
 
+/// Orthogonal per-slot shares for packed [`PROOF_BUNDLE_DIGEST`] chunks persisted alongside
+/// remove sides (#1429). Keeps logical item counts in [`REMOVAL_SHARES`] exact while preventing a
+/// single slot with large PQ/SLH-DSA proof bundles from exhausting `DHT_REMOVAL_STORAGE_CAPACITY`.
+pub const REMOVAL_PROOF_CHUNK_SHARES: Shares = Shares {
+    floor: 1_024,
+    pool: 160_000,
+    local: 65_536,
+    inbox: 0,
+    custody: 160_000,
+};
+
 /// One remove of a remove side, with its charge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChargedRemove {
@@ -248,7 +259,7 @@ impl RemovalRecord {
         }
     }
 
-    /// Every item of this record: its principal and the instant it is stable.
+    /// Every logical unstable item of this record: its principal and the instant it is stable.
     fn items(&self) -> impl Iterator<Item = (Principal, u128)> + '_ {
         self.removes
             .iter()
@@ -259,6 +270,16 @@ impl RemovalRecord {
                     .iter()
                     .map(|register| (register.charge, stable_at(&register.version))),
             )
+    }
+
+    /// Every packed [`PROOF_BUNDLE_DIGEST`] chunk of this record: its principal and the latest
+    /// stability instant among the record's real removes and register (#1429).
+    fn proof_items(&self) -> impl Iterator<Item = (Principal, u128)> + '_ {
+        let proof_stable_at = self.items().map(|(_, at)| at).max().unwrap_or(0);
+        self.removes
+            .iter()
+            .filter(|remove| remove.tombstone.element == PROOF_BUNDLE_DIGEST)
+            .map(move |remove| (remove.charge, proof_stable_at))
     }
 
     /// Construct the [`RemovalRecord`] of a normalized carrier `value` in tests.
@@ -343,59 +364,79 @@ fn glue(
     }))
 }
 
+/// One charged removal item paired with its stability instant in milliseconds.
+type ChargedItem = (Principal, u128);
+
 /// The items one transition of a remove side changes: those that left and those it raised.
 struct ItemChanges {
-    /// The items `previous` held and `next` does not, unstable at the transition's instant.
-    left: Vec<(Principal, u128)>,
-    /// The items `next` holds and `previous` did not, unstable at that instant.
-    raised: Vec<(Principal, u128)>,
+    /// Logical items `previous` held and `next` does not, unstable at the transition's instant.
+    left: Vec<ChargedItem>,
+    /// Logical items `next` holds and `previous` did not, unstable at that instant.
+    raised: Vec<ChargedItem>,
+    /// Proof-bundle chunks `previous` held and `next` does not, unstable at the transition's instant.
+    proof_left: Vec<ChargedItem>,
+    /// Proof-bundle chunks `next` holds and `previous` did not, unstable at that instant.
+    proof_raised: Vec<ChargedItem>,
 }
 
 impl ItemChanges {
-    /// The multiset differences of the items of `previous` and `next` unstable at `now_ms`
-    /// (pure).
-    fn of(previous: Option<&RemovalRecord>, next: Option<&RemovalRecord>, now_ms: u128) -> Self {
+    /// Compute the multiset difference between two unstable item iterators.
+    fn diff_items(
+        previous: impl Iterator<Item = ChargedItem>,
+        next: impl Iterator<Item = ChargedItem>,
+        now_ms: u128,
+    ) -> (Vec<ChargedItem>, Vec<ChargedItem>) {
         let mut counts = BTreeMap::<(Principal, u128), isize>::new();
-        let unstable = |record: Option<&RemovalRecord>| {
-            record
-                .into_iter()
-                .flat_map(RemovalRecord::items)
-                .filter(|(_, at)| *at > now_ms)
-                .collect::<Vec<_>>()
-        };
-        for item in unstable(previous) {
+        for item in previous.filter(|(_, at)| *at > now_ms) {
             *counts.entry(item).or_default() -= 1;
         }
-        for item in unstable(next) {
+        for item in next.filter(|(_, at)| *at > now_ms) {
             *counts.entry(item).or_default() += 1;
         }
-        let mut changes = Self {
-            left: Vec::new(),
-            raised: Vec::new(),
-        };
+        let mut left = Vec::new();
+        let mut raised = Vec::new();
         for (item, count) in counts {
-            let into = match count < 0 {
-                true => &mut changes.left,
-                false => &mut changes.raised,
-            };
+            let into = if count < 0 { &mut left } else { &mut raised };
             into.extend(std::iter::repeat_n(item, count.unsigned_abs()));
         }
-        changes
+        (left, raised)
     }
 
-    /// Apply the changes to `accounting` at `now_ms`: forget the items that left, then admit
-    /// and charge each item raised, all or none.
-    ///
-    /// Post: on `Err(RemovalCapacityExhausted)` the accounting is as it was, but for the items
-    /// that became stable by `now_ms`, which it forgets either way.
-    fn apply(&self, accounting: &mut SlotAccounting, now_ms: u128) -> Result<()> {
+    /// The multiset differences of the logical items and proof chunks of `previous` and `next`
+    /// unstable at `now_ms` (pure).
+    fn of(previous: Option<&RemovalRecord>, next: Option<&RemovalRecord>, now_ms: u128) -> Self {
+        let (left, raised) = Self::diff_items(
+            previous.into_iter().flat_map(RemovalRecord::items),
+            next.into_iter().flat_map(RemovalRecord::items),
+            now_ms,
+        );
+        let (proof_left, proof_raised) = Self::diff_items(
+            previous.into_iter().flat_map(RemovalRecord::proof_items),
+            next.into_iter().flat_map(RemovalRecord::proof_items),
+            now_ms,
+        );
+        Self {
+            left,
+            raised,
+            proof_left,
+            proof_raised,
+        }
+    }
+
+    /// Apply one multiset delta to `accounting` at `now_ms`, all or none.
+    fn apply_one(
+        left: &[(Principal, u128)],
+        raised: &[(Principal, u128)],
+        accounting: &mut SlotAccounting,
+        now_ms: u128,
+    ) -> Result<()> {
         accounting.advance(now_ms);
-        for (principal, at) in self.left.iter() {
+        for (principal, at) in left.iter() {
             accounting.discharge(*principal, *at);
         }
-        for (index, (principal, at)) in self.raised.iter().enumerate() {
+        for (index, (principal, at)) in raised.iter().enumerate() {
             if let Err(refusal) = accounting.admit(*principal) {
-                Self::undo(&self.left, self.raised.iter().take(index), accounting);
+                Self::undo(left, raised.iter().take(index), accounting);
                 return Err(Error::RemovalCapacityExhausted {
                     introducer: *principal,
                     refusal,
@@ -406,10 +447,31 @@ impl ItemChanges {
         Ok(())
     }
 
-    /// Revert the changes applied to `accounting`: forget the raised items and charge the left
-    /// ones again, with no admission, since they held their places before.
-    fn revert(&self, accounting: &mut SlotAccounting) {
+    /// Apply both logical-item and proof-chunk deltas to `accounting` and `proof_accounting`
+    /// atomically at `now_ms`, all or none.
+    fn apply_both(
+        &self,
+        accounting: &mut SlotAccounting,
+        proof_accounting: &mut SlotAccounting,
+        now_ms: u128,
+    ) -> Result<()> {
+        Self::apply_one(&self.left, &self.raised, accounting, now_ms)?;
+        if let Err(err) = Self::apply_one(
+            &self.proof_left,
+            &self.proof_raised,
+            proof_accounting,
+            now_ms,
+        ) {
+            Self::undo(&self.left, self.raised.iter(), accounting);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Revert both logical-item and proof-chunk deltas.
+    fn revert_both(&self, accounting: &mut SlotAccounting, proof_accounting: &mut SlotAccounting) {
         Self::undo(&self.left, self.raised.iter(), accounting);
+        Self::undo(&self.proof_left, self.proof_raised.iter(), proof_accounting);
     }
 
     /// Forget the `raised` items and charge the `left` ones again.
@@ -447,10 +509,58 @@ struct DirtyElements {
 struct RemovalIndexInner {
     /// Whether the recovery pass has run: read without the lock once set.
     recovered: AtomicBool,
-    /// The items, under edge accounting with [`REMOVAL_SHARES`].
+    /// The logical items, under edge accounting with [`REMOVAL_SHARES`].
     accounting: TableAccounting,
+    /// Packed [`PROOF_BUNDLE_DIGEST`] chunks, under edge accounting with
+    /// [`REMOVAL_PROOF_CHUNK_SHARES`] (#1429).
+    proof_accounting: TableAccounting,
     /// Keys with an in-flight or incomplete cross-store (`R` then `E`) write.
     dirty_elements: Mutex<DirtyElements>,
+}
+
+impl RemovalIndexInner {
+    /// Lock `accounting` then `proof_accounting` in canonical order to prevent deadlocks and
+    /// run `f` against both tables atomically.
+    fn with_accounting_pair<R>(
+        &self,
+        f: impl FnOnce(&mut SlotAccounting, &mut SlotAccounting) -> R,
+    ) -> R {
+        let mut accounting = self.accounting.lock();
+        let mut proof_accounting = self.proof_accounting.lock();
+        f(&mut accounting, &mut proof_accounting)
+    }
+
+    /// Discharge every logical item and packed proof chunk of `record` from both accounting tables.
+    fn discharge_record(&self, record: &RemovalRecord) {
+        self.with_accounting_pair(|accounting, proof_accounting| {
+            for (principal, at) in record.items() {
+                accounting.discharge(principal, at);
+            }
+            for (principal, at) in record.proof_items() {
+                proof_accounting.discharge(principal, at);
+            }
+        });
+    }
+
+    /// Replace `previous` with `actual` in both accounting tables after an uncertain delete.
+    fn reconcile_deleted(&self, previous: &RemovalRecord, actual: Option<&RemovalRecord>) {
+        self.with_accounting_pair(|accounting, proof_accounting| {
+            for (principal, at) in previous.items() {
+                accounting.discharge(principal, at);
+            }
+            for (principal, at) in previous.proof_items() {
+                proof_accounting.discharge(principal, at);
+            }
+            if let Some(actual) = actual {
+                for (principal, at) in actual.items() {
+                    accounting.charge(principal, at);
+                }
+                for (principal, at) in actual.proof_items() {
+                    proof_accounting.charge(principal, at);
+                }
+            }
+        });
+    }
 }
 
 /// The accounting of a removal store, filled by the recovery pass on first use (the lock law of
@@ -489,6 +599,7 @@ impl RemovalIndex {
             inner: Arc::new(RemovalIndexInner {
                 recovered: AtomicBool::new(false),
                 accounting,
+                proof_accounting: TableAccounting::new(REMOVAL_PROOF_CHUNK_SHARES),
                 dirty_elements: Mutex::new(DirtyElements::default()),
             }),
             writes: FuturesMutex::new(None),
@@ -654,24 +765,35 @@ impl<'a> UnfinishedRemovalWrite<'a> {
         if actual == next {
             return;
         }
-        let mut accounting = self.inner.accounting.lock();
-        self.changes.revert(&mut accounting);
-        if actual != previous {
-            let actual_changes = ItemChanges::of(previous, actual, now_ms);
-            for (principal, at) in actual_changes.left {
-                accounting.discharge(principal, at);
-            }
-            for (principal, at) in actual_changes.raised {
-                accounting.charge(principal, at);
-            }
-        }
+        self.inner
+            .with_accounting_pair(|accounting, proof_accounting| {
+                self.changes.revert_both(accounting, proof_accounting);
+                if actual != previous {
+                    let actual_changes = ItemChanges::of(previous, actual, now_ms);
+                    for (principal, at) in actual_changes.left {
+                        accounting.discharge(principal, at);
+                    }
+                    for (principal, at) in actual_changes.raised {
+                        accounting.charge(principal, at);
+                    }
+                    for (principal, at) in actual_changes.proof_left {
+                        proof_accounting.discharge(principal, at);
+                    }
+                    for (principal, at) in actual_changes.proof_raised {
+                        proof_accounting.charge(principal, at);
+                    }
+                }
+            });
     }
 }
 
 impl Drop for UnfinishedRemovalWrite<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            self.changes.revert(&mut self.inner.accounting.lock());
+            self.inner
+                .with_accounting_pair(|accounting, proof_accounting| {
+                    self.changes.revert_both(accounting, proof_accounting);
+                });
             self.inner.recovered.store(false, Ordering::Release);
         }
     }
@@ -697,10 +819,7 @@ impl<'a> UnfinishedRemovalDelete<'a> {
     /// Disarm after `removals.remove` succeeded and discharge `previous`.
     fn complete(mut self, previous: &RemovalRecord) {
         self.completed = true;
-        let mut accounting = self.inner.accounting.lock();
-        for (principal, at) in previous.items() {
-            accounting.discharge(principal, at);
-        }
+        self.inner.discharge_record(previous);
     }
 
     /// Reconcile `inner.accounting` against `actual` read back after `removals.remove` errored.
@@ -709,15 +828,7 @@ impl<'a> UnfinishedRemovalDelete<'a> {
         if actual == Some(previous) {
             return;
         }
-        let mut accounting = self.inner.accounting.lock();
-        for (principal, at) in previous.items() {
-            accounting.discharge(principal, at);
-        }
-        if let Some(actual) = actual {
-            for (principal, at) in actual.items() {
-                accounting.charge(principal, at);
-            }
-        }
+        self.inner.reconcile_deleted(previous, actual);
     }
 }
 
@@ -802,10 +913,15 @@ impl CarrierStore<'_> {
             return Ok(());
         }
         let shares = index.inner.accounting.lock().shares();
+        let proof_shares = index.inner.proof_accounting.lock().shares();
         let mut rebuilt = SlotAccounting::new(shares);
+        let mut rebuilt_proofs = SlotAccounting::new(proof_shares);
         for (key, record) in removals.get_all().await? {
             for (principal, at) in record.items() {
                 rebuilt.charge(principal, at);
+            }
+            for (principal, at) in record.proof_items() {
+                rebuilt_proofs.charge(principal, at);
             }
             let Some(held) = elements.get(&key).await? else {
                 index.clear_dirty_if_idle(&key);
@@ -818,6 +934,7 @@ impl CarrierStore<'_> {
             index.clear_dirty_if_idle(&key);
         }
         *index.inner.accounting.lock() = rebuilt;
+        *index.inner.proof_accounting.lock() = rebuilt_proofs;
         index.inner.recovered.store(true, Ordering::Release);
         Ok(())
     }
@@ -916,7 +1033,11 @@ impl CarrierStore<'_> {
             }
             if next != previous {
                 let changes = ItemChanges::of(previous.as_ref(), next.as_ref(), now_ms);
-                changes.apply(&mut index.inner.accounting.lock(), now_ms)?;
+                index
+                    .inner
+                    .with_accounting_pair(|accounting, proof_accounting| {
+                        changes.apply_both(accounting, proof_accounting, now_ms)
+                    })?;
                 let write_guard = UnfinishedRemovalWrite::new(&index.inner, &changes);
                 element_sync.mark_removal_write();
                 let removals_cloned = Arc::clone(removals);

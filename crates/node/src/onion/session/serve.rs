@@ -109,6 +109,15 @@ const ONION_EXIT_MAX_SESSIONS: usize = 1_024;
 /// Forward loops buffered for one session driver: a full window of credit.
 const ONION_EXIT_SESSION_INBOUND: usize = 256;
 
+/// Maximum forward payload bytes buffered exit-wide across `inbound`, `OnionReorder`, and
+/// `pending_writes` (64 MiB, matching `OnionSurbBudget` and `OnionLinkSender`, #1431).
+const ONION_EXIT_GLOBAL_FORWARD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum forward payload bytes buffered for one exit session across `inbound`, `OnionReorder`,
+/// and `pending_writes` (16 MiB: accommodates one `MiB12` cell with headroom while bounding
+/// out-of-order / slow-reader memory pinning, #1431).
+const ONION_EXIT_SESSION_FORWARD_BYTES: usize = 16 * 1024 * 1024;
+
 /// The period of a session's tick: its idle and gap checks run at least this often.
 const ONION_EXIT_SESSION_TICK: Duration = Duration::from_secs(10);
 
@@ -222,6 +231,196 @@ enum OnionExitRoute {
     Drop,
 }
 
+/// Per-session split of buffered forward payload bytes between the `inbound` channel and the
+/// session driver (`OnionReorder.pending` + `pending_writes` + in-flight write).
+#[derive(Clone, Copy, Debug, Default)]
+struct SessionForwardBytes {
+    /// Bytes currently queued in the session's `inbound` channel.
+    inbound: usize,
+    /// Bytes currently buffered inside the session driver.
+    driver: usize,
+}
+
+impl SessionForwardBytes {
+    /// Total buffered forward bytes held by this session.
+    const fn total(self) -> usize {
+        self.inbound.saturating_add(self.driver)
+    }
+}
+
+/// Exit-wide and per-session byte budget over forward `Data` frames (#1431).
+pub(crate) struct OnionForwardBudget {
+    /// Total forward bytes currently buffered across all live sessions of this exit symbol.
+    global: usize,
+    /// Buffered forward bytes per live session.
+    per_session: HashMap<OnionSessionId, SessionForwardBytes>,
+    /// Per-session cap in bytes.
+    session_cap: usize,
+    /// Exit-wide cap in bytes.
+    global_cap: usize,
+}
+
+impl Default for OnionForwardBudget {
+    fn default() -> Self {
+        Self::with_limits(
+            ONION_EXIT_SESSION_FORWARD_BYTES,
+            ONION_EXIT_GLOBAL_FORWARD_BYTES,
+        )
+    }
+}
+
+impl OnionForwardBudget {
+    /// Construct a forward byte budget with explicit per-session and exit-wide caps.
+    pub(crate) fn with_limits(session_cap: usize, global_cap: usize) -> Self {
+        Self {
+            global: 0,
+            per_session: HashMap::new(),
+            session_cap,
+            global_cap,
+        }
+    }
+
+    /// Total buffered forward bytes currently held exit-wide.
+    #[cfg(all(test, rings_native))]
+    pub(crate) const fn global_bytes(&self) -> usize {
+        self.global
+    }
+
+    /// Reserve `bytes` entering `session`'s `inbound` queue if within both per-session and
+    /// exit-wide caps.
+    pub(crate) fn try_reserve_inbound(&mut self, session: OnionSessionId, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let current_session = self.per_session.get(&session).copied().unwrap_or_default();
+        if current_session.total().saturating_add(bytes) > self.session_cap
+            || self.global.saturating_add(bytes) > self.global_cap
+        {
+            return false;
+        }
+        let entry = self.per_session.entry(session).or_default();
+        entry.inbound = entry.inbound.saturating_add(bytes);
+        self.global = self.global.saturating_add(bytes);
+        true
+    }
+
+    /// Release `bytes` that failed to enter `session`'s `inbound` queue.
+    fn release_inbound(&mut self, session: OnionSessionId, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(entry) = self.per_session.get_mut(&session) {
+            let released = entry.inbound.min(bytes);
+            entry.inbound -= released;
+            self.global = self.global.saturating_sub(released);
+            if entry.total() == 0 {
+                self.per_session.remove(&session);
+            }
+        }
+    }
+
+    /// Account for `bytes` dequeued from `inbound` into `session`'s driver.
+    pub(crate) fn move_inbound_to_driver(&mut self, session: OnionSessionId, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(entry) = self.per_session.get_mut(&session) {
+            let moved = entry.inbound.min(bytes);
+            entry.inbound -= moved;
+            entry.driver = entry.driver.saturating_add(moved);
+        }
+    }
+
+    /// Reconcile `session`'s driver-held bytes down to `actual_driver_bytes` after frames are
+    /// written or discarded.
+    pub(crate) fn set_driver_bytes(&mut self, session: OnionSessionId, actual_driver_bytes: usize) {
+        if let Some(entry) = self.per_session.get_mut(&session) {
+            if entry.driver > actual_driver_bytes {
+                let released = entry.driver - actual_driver_bytes;
+                entry.driver = actual_driver_bytes;
+                self.global = self.global.saturating_sub(released);
+            }
+            if entry.total() == 0 {
+                self.per_session.remove(&session);
+            }
+        }
+    }
+
+    /// Release all buffered forward bytes held by `session` when it closes or is buried.
+    pub(crate) fn release_session(&mut self, session: OnionSessionId) {
+        if let Some(entry) = self.per_session.remove(&session) {
+            self.global = self.global.saturating_sub(entry.total());
+        }
+    }
+}
+
+/// Payload byte length of a forward frame (0 for non-data frames).
+fn frame_data_bytes(frame: &OnionFrame) -> usize {
+    match frame {
+        OnionFrame::Data { payload, .. } => payload.len(),
+        OnionFrame::Fin { .. } | OnionFrame::Credit { .. } | OnionFrame::Abort { .. } => 0,
+    }
+}
+
+/// Total payload bytes queued in `world.pending_writes`.
+fn world_pending_write_bytes<W: OnionWorld>(world: &Option<OnionOpenWorld<W>>) -> usize {
+    world.as_ref().map_or(0, |open| {
+        open.pending_writes.iter().fold(0usize, |acc, op| match op {
+            WorldWriteOp::Write(bytes) => acc.saturating_add(bytes.len()),
+            WorldWriteOp::Shutdown => acc,
+        })
+    })
+}
+
+/// Releases `session`'s forward byte budget if `drive` is dropped or cancelled mid-await.
+struct ForwardBudgetDropGuard<W> {
+    /// Shared session table owning `forward_budget`.
+    shared: Arc<OnionExitShared<W>>,
+    /// Session whose forward budget is released on drop.
+    session: OnionSessionId,
+}
+
+impl<W> Drop for ForwardBudgetDropGuard<W> {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = lock(&self.shared.sessions) {
+            sessions.forward_budget.release_session(self.session);
+        }
+    }
+}
+
+/// Account for a forward frame dequeued from `inbound` into `session`'s driver.
+fn note_driver_dequeued<W>(
+    shared: &OnionExitShared<W>,
+    session: OnionSessionId,
+    frame: &OnionFrame,
+) {
+    let bytes = frame_data_bytes(frame);
+    if bytes > 0 {
+        if let Ok(mut sessions) = lock(&shared.sessions) {
+            sessions
+                .forward_budget
+                .move_inbound_to_driver(session, bytes);
+        }
+    }
+}
+
+/// Reconcile `session`'s driver forward byte budget against actual buffered reorder + write bytes.
+fn reconcile_driver_forward_budget<W: OnionWorld>(
+    shared: &OnionExitShared<W>,
+    session: OnionSessionId,
+    machine: &OnionExitSession,
+    world: &Option<OnionOpenWorld<W>>,
+    in_flight_write_bytes: usize,
+) {
+    let buffered = machine
+        .pending_forward_bytes()
+        .saturating_add(world_pending_write_bytes(world))
+        .saturating_add(in_flight_write_bytes);
+    if let Ok(mut sessions) = lock(&shared.sessions) {
+        sessions.forward_budget.set_driver_bytes(session, buffered);
+    }
+}
+
 /// The exit's sessions of one symbol: the live ones, and the tombstones of the closed ones.
 #[derive(Default)]
 struct OnionExitTable {
@@ -229,6 +428,8 @@ struct OnionExitTable {
     live: HashMap<OnionSessionId, OnionExitSessionHandle>,
     /// Sessions closed less than `V` ago, with the instant each tombstone lapses.
     closed: HashMap<OnionSessionId, u128>,
+    /// Shared forward payload byte budget across all live sessions (#1431).
+    forward_budget: OnionForwardBudget,
 }
 
 impl OnionExitTable {
@@ -237,6 +438,7 @@ impl OnionExitTable {
     /// `ONION_EXIT_MAX_SESSIONS` and the newest closes are always buried.
     fn bury(&mut self, session: OnionSessionId, now_ms: u128) {
         self.live.remove(&session);
+        self.forward_budget.release_session(session);
         self.closed.retain(|_, lapse_ms| *lapse_ms > now_ms);
         if self.closed.len() >= ONION_EXIT_MAX_SESSIONS {
             let nearest = self
@@ -436,13 +638,38 @@ impl<W: OnionWorld> OnionInterpretation for OnionExitSessions<W> {
             }
             OnionExitRoute::Deliver => {}
         }
+        // Enforce per-minute byte rate and bounded forward-buffer memory BEFORE queueing so
+        // withheld out-of-order frames cannot pin memory or bypass `max_bytes_per_minute` (#1431).
+        let data_bytes = frame_data_bytes(&loop_input.frame);
+        if data_bytes > 0
+            && (!record(&self.shared, data_bytes, received_at_ms)
+                || !sessions
+                    .forward_budget
+                    .try_reserve_inbound(arguments.session, data_bytes))
+        {
+            tracing::debug!(
+                %from,
+                data_bytes,
+                "onion exit forward byte budget or rate cap exceeded; abort the session"
+            );
+            sessions.bury(arguments.session, received_at_ms);
+            drop(sessions);
+            self.answer_unheld(scope, loop_input);
+            return Ok(());
+        }
         let Some(handle) = sessions.live.get_mut(&arguments.session) else {
+            sessions
+                .forward_budget
+                .release_inbound(arguments.session, data_bytes);
             return Ok(());
         };
         match handle.inbound.try_send(loop_input) {
             Ok(()) => Ok(()),
             // The driver ended (closed, not yet buried): the session is unheld.
             Err(refused) if refused.is_disconnected() => {
+                sessions
+                    .forward_budget
+                    .release_inbound(arguments.session, data_bytes);
                 drop(sessions);
                 self.answer_unheld(scope, refused.into_inner());
                 Ok(())
@@ -451,6 +678,9 @@ impl<W: OnionWorld> OnionInterpretation for OnionExitSessions<W> {
             // stream's last, which no later frame would reveal as a gap, so the session is
             // closed and the loop answered with `abort`; unsequenced credit is only dropped.
             Err(refused) => {
+                sessions
+                    .forward_budget
+                    .release_inbound(arguments.session, data_bytes);
                 let input = refused.into_inner();
                 if input.frame.is_sequenced() {
                     tracing::debug!(%from, "onion exit session queue is full; abort the session");
@@ -556,6 +786,10 @@ async fn drive<W: OnionWorld>(
     mut inbound: mpsc::Receiver<OnionExitInput>,
     created_at_ms: u128,
 ) {
+    let _forward_budget_guard = ForwardBudgetDropGuard {
+        shared: Arc::clone(&shared),
+        session: arguments.session,
+    };
     let mut machine = OnionExitSession::new_with_budget(
         arguments.digest,
         created_at_ms,
@@ -564,16 +798,22 @@ async fn drive<W: OnionWorld>(
     let mut world: Option<OnionOpenWorld<W>> = None;
     let mut reading: Fuse<WorldRead<W::Reader>> = Fuse::terminated();
     let mut writing: Fuse<WorldWrite<W::Writer>> = Fuse::terminated();
+    let mut in_flight_write_bytes = 0usize;
     let mut closing_after_writes = false;
     let mut tick = Box::pin(session_sleep(tick_period(&shared)).fuse());
     loop {
         if writing.is_terminated() {
             let started = world.as_mut().and_then(|open| {
                 let op = open.pending_writes.pop_front()?;
+                let op_bytes = match &op {
+                    WorldWriteOp::Write(bytes) => bytes.len(),
+                    WorldWriteOp::Shutdown => 0,
+                };
                 let writer = open.writer.take()?;
-                Some(write_world(writer, op, write_timeout(&shared)))
+                Some((op_bytes, write_world(writer, op, write_timeout(&shared))))
             });
-            if let Some(write) = started {
+            if let Some((op_bytes, write)) = started {
+                in_flight_write_bytes = op_bytes;
                 writing = write.fuse();
             }
         }
@@ -601,12 +841,16 @@ async fn drive<W: OnionWorld>(
         let effects = futures::select! {
             input = inbound.next() => match input {
                 Some(input) if closing_after_writes => {
+                    note_driver_dequeued(&shared, arguments.session, &input.frame);
                     if matches!(input.frame, OnionFrame::Abort { .. }) {
                         break;
                     }
                     Vec::new()
                 }
-                Some(input) => machine.forward(input.received_at_ms, input.frame, *input.surb),
+                Some(input) => {
+                    note_driver_dequeued(&shared, arguments.session, &input.frame);
+                    machine.forward(input.received_at_ms, input.frame, *input.surb)
+                }
                 // Buried (a fate, or a full queue): fail closed, so `abort` leaves under a block
                 // the session holds, then end whatever the machine answers.
                 None => {
@@ -631,6 +875,7 @@ async fn drive<W: OnionWorld>(
                 }
             },
             (writer, ok) = writing => {
+                in_flight_write_bytes = 0;
                 if let Some(open) = world.as_mut() {
                     open.writer = Some(writer);
                 }
@@ -665,6 +910,13 @@ async fn drive<W: OnionWorld>(
             }
             PerformOutcome::CloseNow => break,
         }
+        reconcile_driver_forward_budget(
+            &shared,
+            arguments.session,
+            &machine,
+            &world,
+            in_flight_write_bytes,
+        );
     }
     drop(lease);
     if let Ok(mut sessions) = lock(&shared.sessions) {
@@ -730,11 +982,10 @@ async fn perform<W: OnionWorld>(
                 queue.extend(machine.opened(now_ms(shared), accepted));
             }
             OnionExitEffect::Write(bytes) => {
+                // `max_bytes_per_minute` is charged on frame entry in `evaluate()` so withheld
+                // out-of-order frames cannot bypass byte-rate accounting (#1431).
                 let queued = match world.as_mut() {
-                    Some(open)
-                        if open.pending_writes.len() < ONION_EXIT_SESSION_INBOUND
-                            && record(shared, bytes.len(), now_ms(shared)) =>
-                    {
+                    Some(open) if open.pending_writes.len() < ONION_EXIT_SESSION_INBOUND => {
                         open.pending_writes.push_back(WorldWriteOp::Write(bytes));
                         true
                     }
@@ -893,7 +1144,6 @@ fn record<W>(shared: &OnionExitShared<W>, bytes: usize, now_ms: u128) -> bool {
 
 #[cfg(all(test, rings_native))]
 mod tests {
-    use std::collections::HashMap;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
@@ -1074,10 +1324,7 @@ mod tests {
         assert!(table.is_buried(&session, 1_000 + ONION_ADMISSION_WINDOW_MS - 1));
         assert!(!table.is_buried(&session, 1_000 + ONION_ADMISSION_WINDOW_MS));
 
-        let mut full = OnionExitTable {
-            live: HashMap::new(),
-            closed: HashMap::new(),
-        };
+        let mut full = OnionExitTable::default();
         for index in 0..=ONION_EXIT_MAX_SESSIONS {
             let bytes = u128::try_from(index).expect("small").to_be_bytes();
             full.bury(

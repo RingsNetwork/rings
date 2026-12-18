@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
@@ -1625,46 +1624,201 @@ impl Conn for ScopedTcpPeerConn {
     }
 }
 
-/// Generates a random 128-bit hexadecimal STUN/TURN authentication nonce.
-fn generate_nonce() -> String {
-    let mut bytes = [0u8; 16];
-    rand::thread_rng().fill(&mut bytes);
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+/// Pure cryptographic encoding of the MAC input binding `(issued_ms, realm, five_tuple)`.
+/// Length-prefixing each variable field prevents boundary ambiguity between `realm`, `src_addr`,
+/// and `dst_addr`.
+fn encode_nonce_mac_input(issued_ms: u64, realm: &str, five_tuple: FiveTuple) -> Vec<u8> {
+    let mut input = Vec::with_capacity(8 + realm.len() + 48);
+    input.extend_from_slice(&issued_ms.to_be_bytes());
+    input.extend_from_slice(&(realm.len() as u32).to_be_bytes());
+    input.extend_from_slice(realm.as_bytes());
+    let src = five_tuple.src_addr.to_string();
+    let dst = five_tuple.dst_addr.to_string();
+    input.extend_from_slice(&(src.len() as u32).to_be_bytes());
+    input.extend_from_slice(src.as_bytes());
+    input.extend_from_slice(&(dst.len() as u32).to_be_bytes());
+    input.extend_from_slice(dst.as_bytes());
+    input.push(five_tuple.protocol.0);
+    input
 }
 
-/// Evicts expired nonces and trims the nonce table to fit within `max_nonces`.
-async fn prune_and_bound_nonces(
-    nonces: &Mutex<HashMap<String, (FiveTuple, Instant)>>,
-    max_nonces: usize,
-    reserve_one: bool,
-) {
-    let mut guard = nonces.lock().await;
-    if max_nonces == 0 {
-        guard.clear();
-        return;
+/// Pure 16-byte HKDF-SHA256 authentication tag for a stateless TURN challenge nonce.
+fn compute_nonce_tag(
+    key: &[u8; 32],
+    issued_ms: u64,
+    realm: &str,
+    five_tuple: FiveTuple,
+) -> [u8; 16] {
+    let input = encode_nonce_mac_input(issued_ms, realm, five_tuple);
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(key.as_slice()), &input);
+    let mut tag = [0u8; 16];
+    // 16 bytes <= 255 * 32, so HKDF-Expand is infallible.
+    let _ = hk.expand(b"rings-turn-nonce-v1", &mut tag);
+    tag
+}
+
+/// Pure encoder for a 48-char hex stateless nonce (`issued_ms_be || tag`).
+fn encode_stateless_nonce(
+    key: &[u8; 32],
+    issued_ms: u64,
+    realm: &str,
+    five_tuple: FiveTuple,
+) -> String {
+    let tag = compute_nonce_tag(key, issued_ms, realm, five_tuple);
+    let mut raw = [0u8; 24];
+    if let Some(prefix) = raw.get_mut(..8) {
+        prefix.copy_from_slice(&issued_ms.to_be_bytes());
     }
-    let now = Instant::now();
-    guard.retain(|_, (_, created_at)| {
-        now.checked_duration_since(*created_at).unwrap_or_default() < NONCE_LIFETIME
-    });
-    let target_cap = if reserve_one {
-        max_nonces.saturating_sub(1)
-    } else {
-        max_nonces
-    };
-    while guard.len() > target_cap {
-        let Some(oldest_key) = guard
-            .iter()
-            .min_by_key(|(_, (_, created_at))| *created_at)
-            .map(|(k, _)| k.clone())
-        else {
+    if let Some(suffix) = raw.get_mut(8..) {
+        suffix.copy_from_slice(&tag);
+    }
+    hex::encode(raw)
+}
+
+/// Pure verifier for a stateless challenge nonce: validates hex shape, constant-time MAC tag,
+/// and `[issued_ms, now_ms]` lifetime window, returning `Some(issued_ms)` on success.
+fn verify_stateless_nonce_pure(
+    key: &[u8; 32],
+    nonce: &str,
+    realm: &str,
+    five_tuple: FiveTuple,
+    now_ms: u64,
+    lifetime_ms: u64,
+) -> Option<u64> {
+    let raw = hex::decode(nonce).ok()?;
+    let raw_arr = <[u8; 24]>::try_from(raw.as_slice()).ok()?;
+    let ts_bytes = raw_arr.get(..8).and_then(|s| <[u8; 8]>::try_from(s).ok())?;
+    let tag_bytes = raw_arr.get(8..)?;
+    let issued_ms = u64::from_be_bytes(ts_bytes);
+    let expected = compute_nonce_tag(key, issued_ms, realm, five_tuple);
+    // Constant-time byte comparison avoids leaking tag prefix timing.
+    let diff = expected
+        .iter()
+        .zip(tag_bytes.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    if diff != 0 {
+        return None;
+    }
+    if issued_ms > now_ms || now_ms.saturating_sub(issued_ms) >= lifetime_ms {
+        return None;
+    }
+    Some(issued_ms)
+}
+
+/// Pure state transition updating the bounded per-tuple nonce revocation cutoff table.
+fn record_revocation_cutoff(
+    table: &mut HashMap<FiveTuple, u64>,
+    five_tuple: FiveTuple,
+    cutoff_ms: u64,
+    now_ms: u64,
+    lifetime_ms: u64,
+    max_revocations: usize,
+) {
+    table.retain(|_, &mut ts| now_ms.saturating_sub(ts) < lifetime_ms);
+    let entry = table.entry(five_tuple).or_insert(cutoff_ms);
+    if cutoff_ms > *entry {
+        *entry = cutoff_ms;
+    }
+    while table.len() > max_revocations {
+        let Some(oldest) = table.iter().min_by_key(|(_, &ts)| ts).map(|(k, _)| *k) else {
             break;
         };
-        guard.remove(&oldest_key);
+        table.remove(&oldest);
+    }
+}
+
+/// Stateless HMAC-authenticated STUN/TURN nonce issuer and verifier (#1435).
+///
+/// Unauthenticated challenge issuance allocates zero server state and never acquires a lock,
+/// eliminating global nonce-table eviction DoS. Only authenticated `completed_deletions`
+/// eviction records per-tuple revocation cutoffs in `revoked_before_ms` (bounded by `max_nonces`).
+struct TurnNonceAuthority {
+    /// Server-private 256-bit key zeroized on drop.
+    key: zeroize::Zeroizing<[u8; 32]>,
+    /// Monotonic epoch for elapsed-millisecond timestamps.
+    epoch: Instant,
+    /// Per-five-tuple revocation cutoffs (elapsed ms since `epoch`) recorded when
+    /// authenticated `completed_deletions` entries are evicted.
+    revoked_before_ms: Mutex<HashMap<FiveTuple, u64>>,
+    /// Upper bound on `revoked_before_ms` entries.
+    max_revocations: usize,
+}
+
+impl TurnNonceAuthority {
+    /// Create a new authority with a fresh CSPRNG key.
+    fn new(max_revocations: usize) -> Self {
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        rand::thread_rng().fill(key.as_mut());
+        Self {
+            key,
+            epoch: Instant::now(),
+            revoked_before_ms: Mutex::new(HashMap::new()),
+            max_revocations,
+        }
+    }
+
+    /// Monotonic milliseconds elapsed since `self.epoch`.
+    fn now_ms(&self) -> u64 {
+        self.instant_to_ms(Instant::now())
+    }
+
+    /// Convert `instant` to monotonic milliseconds since `self.epoch`.
+    fn instant_to_ms(&self, instant: Instant) -> u64 {
+        instant
+            .checked_duration_since(self.epoch)
+            .unwrap_or_default()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Issue a stateless challenge nonce bound to `(realm, five_tuple)`.
+    fn issue(&self, realm: &str, five_tuple: FiveTuple) -> String {
+        encode_stateless_nonce(&self.key, self.now_ms(), realm, five_tuple)
+    }
+
+    /// Verify a stateless challenge nonce against `(realm, five_tuple)`, expiry, and any
+    /// per-tuple revocation cutoff.
+    async fn verify(&self, nonce: &str, realm: &str, five_tuple: FiveTuple) -> bool {
+        let lifetime_ms: u64 = NONCE_LIFETIME.as_millis().try_into().unwrap_or(u64::MAX);
+        let Some(issued_ms) = verify_stateless_nonce_pure(
+            &self.key,
+            nonce,
+            realm,
+            five_tuple,
+            self.now_ms(),
+            lifetime_ms,
+        ) else {
+            return false;
+        };
+        let guard = self.revoked_before_ms.lock().await;
+        !guard
+            .get(&five_tuple)
+            .is_some_and(|&cutoff_ms| issued_ms <= cutoff_ms)
+    }
+
+    /// Revoke all nonces for `five_tuple` issued at or before `cutoff`.
+    async fn revoke_up_to(&self, five_tuple: FiveTuple, cutoff: Instant) {
+        if self.max_revocations == 0 {
+            return;
+        }
+        let cutoff_ms = self.instant_to_ms(cutoff);
+        let now_ms = self.now_ms();
+        let lifetime_ms: u64 = NONCE_LIFETIME.as_millis().try_into().unwrap_or(u64::MAX);
+        let mut guard = self.revoked_before_ms.lock().await;
+        record_revocation_cutoff(
+            &mut guard,
+            five_tuple,
+            cutoff_ms,
+            now_ms,
+            lifetime_ms,
+            self.max_revocations,
+        );
+    }
+
+    /// Return the current number of active revocation entries held in memory.
+    async fn len(&self) -> usize {
+        self.revoked_before_ms.lock().await.len()
     }
 }
 
@@ -1785,11 +1939,8 @@ async fn send_unauthenticated_error(
     }
 }
 
-/// Allocates a client-bound nonce and sends a 401/438 STUN challenge error response.
 /// Parameters describing a STUN/TURN nonce challenge response.
 struct NonceChallenge<'a> {
-    /// Maximum cached nonces retained by the server.
-    max_nonces: usize,
     /// TURN authentication realm.
     realm: &'a str,
     /// Client five-tuple bound to the issued nonce.
@@ -1802,14 +1953,13 @@ struct NonceChallenge<'a> {
     reason: &'a [u8],
 }
 
-/// Issue a STUN/TURN nonce challenge error response and cache the freshly minted nonce.
+/// Issue a stateless STUN/TURN nonce challenge error response.
 async fn issue_nonce_challenge(
     conn: &Arc<dyn Conn + Send + Sync>,
-    nonces: &Mutex<HashMap<String, (FiveTuple, Instant)>>,
+    nonces: &TurnNonceAuthority,
     challenge: NonceChallenge<'_>,
 ) {
     let NonceChallenge {
-        max_nonces,
         realm,
         five_tuple,
         m,
@@ -1817,12 +1967,7 @@ async fn issue_nonce_challenge(
         reason,
     } = challenge;
     let src_addr = five_tuple.src_addr;
-    prune_and_bound_nonces(nonces, max_nonces, true).await;
-    let nonce = generate_nonce();
-    nonces
-        .lock()
-        .await
-        .insert(nonce.clone(), (five_tuple, Instant::now()));
+    let nonce = nonces.issue(realm, five_tuple);
     let built = {
         let mut resp = Message::new();
         let setters: Vec<Box<dyn Setter>> = vec![
@@ -1846,15 +1991,12 @@ async fn issue_nonce_challenge(
     }
 }
 
-/// Validates nonce, credentials, and `MESSAGE-INTEGRITY` for an incoming TURN request.
 /// Server-side authentication context for [`authenticate_turn_request`].
 struct TurnAuthContext<'a> {
     /// Client-facing TURN connection.
     conn: &'a Arc<dyn Conn + Send + Sync>,
-    /// Active nonce cache.
-    nonces: &'a Mutex<HashMap<String, (FiveTuple, Instant)>>,
-    /// Maximum cached nonces.
-    max_nonces: usize,
+    /// Stateless nonce issuer/verifier and bounded revocation authority.
+    nonces: &'a TurnNonceAuthority,
     /// Delegation authentication handler.
     auth_handler: &'a DelegationAuthHandler,
     /// TURN authentication realm.
@@ -1871,14 +2013,12 @@ async fn authenticate_turn_request(
     let TurnAuthContext {
         conn,
         nonces,
-        max_nonces,
         auth_handler,
         realm,
     } = ctx;
     let src_addr = five_tuple.src_addr;
     if !m.contains(ATTR_MESSAGE_INTEGRITY) {
         issue_nonce_challenge(conn, nonces, NonceChallenge {
-            max_nonces,
             realm,
             five_tuple,
             m,
@@ -1888,8 +2028,6 @@ async fn authenticate_turn_request(
         .await;
         return None;
     }
-
-    prune_and_bound_nonces(nonces, max_nonces, false).await;
 
     let mut nonce_attr = Nonce::new(ATTR_NONCE, String::new());
     let mut realm_attr = Realm::new(ATTR_REALM, String::new());
@@ -1902,27 +2040,14 @@ async fn authenticate_turn_request(
         return None;
     }
 
-    let nonce_valid = {
-        let mut guard = nonces.lock().await;
-        match guard.get(&nonce_attr.text).copied() {
-            Some((owner_tuple, created_at)) if owner_tuple == five_tuple => {
-                if Instant::now()
-                    .checked_duration_since(created_at)
-                    .unwrap_or_default()
-                    < NONCE_LIFETIME
-                {
-                    true
-                } else {
-                    guard.remove(&nonce_attr.text);
-                    false
-                }
-            }
-            _ => false,
-        }
-    };
-    if !nonce_valid {
+    // Enforce exact realm match against the server's configured realm (#1443).
+    if realm_attr.text != realm {
+        send_unauthenticated_error(conn, src_addr, m, CODE_UNAUTHORIZED, b"Unauthorized").await;
+        return None;
+    }
+
+    if !nonces.verify(&nonce_attr.text, realm, five_tuple).await {
         issue_nonce_challenge(conn, nonces, NonceChallenge {
-            max_nonces,
             realm,
             five_tuple,
             m,
@@ -2072,19 +2197,14 @@ struct CompletedDeletionEntry {
 }
 
 /// Evicts nonces for `five_tuple` created at or before `cutoff`.
-async fn evict_nonces_up_to(
-    nonces: &Mutex<HashMap<String, (FiveTuple, Instant)>>,
-    five_tuple: FiveTuple,
-    cutoff: Instant,
-) {
-    let mut guard = nonces.lock().await;
-    guard.retain(|_, (owner_tuple, created_at)| *owner_tuple != five_tuple || *created_at > cutoff);
+async fn evict_nonces_up_to(nonces: &TurnNonceAuthority, five_tuple: FiveTuple, cutoff: Instant) {
+    nonces.revoke_up_to(five_tuple, cutoff).await;
 }
 
 /// Prunes expired and excess entries from `completed_deletions` and evicts their stale nonces.
 async fn prune_completed_deletions(
     completed_deletions: &Mutex<HashMap<FiveTuple, VecDeque<CompletedDeletionEntry>>>,
-    nonces: &Mutex<HashMap<String, (FiveTuple, Instant)>>,
+    nonces: &TurnNonceAuthority,
     max_tuples: usize,
 ) {
     let now = Instant::now();
@@ -2133,7 +2253,7 @@ async fn prune_completed_deletions(
 /// Looks up a cached `Refresh(0)` deletion response matching `(five_tuple, username, transaction_id)`.
 async fn find_completed_deletion(
     completed_deletions: &Mutex<HashMap<FiveTuple, VecDeque<CompletedDeletionEntry>>>,
-    nonces: &Mutex<HashMap<String, (FiveTuple, Instant)>>,
+    nonces: &TurnNonceAuthority,
     five_tuple: &FiveTuple,
     username: &str,
     transaction_id: TransactionId,
@@ -2168,7 +2288,7 @@ struct CompletedDeletionRecord {
 /// Record a completed zero-lifetime `Refresh` deletion response for idempotent retransmission handling.
 async fn record_completed_deletion(
     completed_deletions: &Mutex<HashMap<FiveTuple, VecDeque<CompletedDeletionEntry>>>,
-    nonces: &Mutex<HashMap<String, (FiveTuple, Instant)>>,
+    nonces: &TurnNonceAuthority,
     record: CompletedDeletionRecord,
 ) {
     let CompletedDeletionRecord {
@@ -3114,8 +3234,8 @@ struct RefreshHandlerContext<'a> {
     book: &'a SyncMutex<ServerAllocationBook>,
     /// Server clock.
     clock: &'a SharedClock,
-    /// Active nonce cache.
-    nonces: &'a Mutex<HashMap<String, (FiveTuple, Instant)>>,
+    /// Stateless nonce authority and revocation table.
+    nonces: &'a TurnNonceAuthority,
     /// Completed zero-lifetime deletion cache.
     completed_deletions: &'a Mutex<HashMap<FiveTuple, VecDeque<CompletedDeletionEntry>>>,
     /// Maximum allocations configured on the server.
@@ -3983,8 +4103,8 @@ pub struct TurnServer {
     max_reservation_ttl: Duration,
     /// Shared allocation state machine and active runtime allocation registry.
     book: Arc<SyncMutex<ServerAllocationBook>>,
-    /// Active STUN/TURN authentication nonces keyed by nonce string.
-    nonces: Arc<Mutex<HashMap<String, (FiveTuple, Instant)>>>,
+    /// Stateless STUN/TURN authentication nonce issuer/verifier and bounded revocation table.
+    nonces: Arc<TurnNonceAuthority>,
     /// Gate signaling paused listener tasks to begin accepting and reading packets.
     start_tx: watch::Sender<bool>,
     /// Shutdown signal broadcast to the main read loop and listener tasks.
@@ -4027,8 +4147,8 @@ struct ReadLoopContext {
     clock: SharedClock,
     /// Backend relay factory.
     relay_factory: Arc<dyn TurnDatagramRelayFactory>,
-    /// Active nonce cache.
-    nonces: Arc<Mutex<HashMap<String, (FiveTuple, Instant)>>>,
+    /// Stateless nonce issuer/verifier and bounded revocation authority.
+    nonces: Arc<TurnNonceAuthority>,
     /// Completed zero-lifetime deletion cache.
     completed_deletions: CompletedDeletionCache,
     /// Delegation authentication handler.
@@ -4041,8 +4161,6 @@ struct ReadLoopContext {
     max_allocation_session_lifetime: Duration,
     /// Relay peer IP policy.
     peer_policy: RelayPeerPolicy,
-    /// Maximum cached nonces.
-    max_nonces: usize,
     /// Maximum concurrent allocations.
     max_allocations: usize,
     /// Start barrier receiver.
@@ -4155,7 +4273,7 @@ impl TurnServer {
             max_reservations,
             max_permissions,
         )));
-        let nonces = Arc::new(Mutex::new(HashMap::new()));
+        let nonces = Arc::new(TurnNonceAuthority::new(config.max_nonces.max(1)));
         let completed_deletions: CompletedDeletionCache = Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
@@ -4206,7 +4324,6 @@ impl TurnServer {
             channel_bind_timeout,
             max_allocation_session_lifetime,
             peer_policy: config.peer_policy,
-            max_nonces: config.max_nonces.max(1),
             max_allocations,
             start_rx,
             shutdown_rx,
@@ -4243,7 +4360,6 @@ impl TurnServer {
             channel_bind_timeout,
             max_allocation_session_lifetime,
             peer_policy,
-            max_nonces,
             max_allocations,
             mut start_rx,
             mut shutdown_rx,
@@ -4399,10 +4515,7 @@ impl TurnServer {
                 }
                 close_allocations(removed).await;
                 completed_deletions.lock().await.remove(&five_tuple);
-                nonces
-                    .lock()
-                    .await
-                    .retain(|_, (tuple, _)| *tuple != five_tuple);
+                nonces.revoke_up_to(five_tuple, Instant::now()).await;
                 recording_conn.notify_tcp_peer_disconnect_processed(addr);
                 continue;
             }
@@ -4545,7 +4658,6 @@ impl TurnServer {
                 TurnAuthContext {
                     conn: &recording_conn_dyn,
                     nonces: &nonces,
-                    max_nonces,
                     auth_handler: &auth_handler,
                     realm: &realm,
                 },
@@ -4770,9 +4882,9 @@ impl TurnServer {
         Ok(self.auth_handler.issue_ice_servers(signer, &base_url)?)
     }
 
-    /// Return the current number of active challenge nonces held in memory.
+    /// Return the current number of active challenge nonce revocation entries held in memory.
     pub async fn active_nonce_count(&self) -> usize {
-        self.nonces.lock().await.len()
+        self.nonces.len().await
     }
 
     /// Query active TURN allocations managed by this server.
@@ -4997,7 +5109,7 @@ mod tests {
         };
         let deletions: Mutex<HashMap<_, std::collections::VecDeque<CompletedDeletionEntry>>> =
             Mutex::new(HashMap::new());
-        let nonces = Mutex::new(HashMap::new());
+        let nonces = super::TurnNonceAuthority::new(16);
         record_completed_deletion(&deletions, &nonces, super::CompletedDeletionRecord {
             five_tuple,
             username: creds.username.clone(),
@@ -5111,7 +5223,7 @@ mod tests {
             protocol: PROTO_UDP,
         };
         let deletions: CompletedDeletionCache = Arc::new(Mutex::new(HashMap::new()));
-        let nonces = Arc::new(Mutex::new(HashMap::new()));
+        let nonces = Arc::new(super::TurnNonceAuthority::new(16));
         // Insert an already-expired completed deletion entry holding the ticket key lease.
         {
             let mut guard = deletions.lock().await;
@@ -5139,6 +5251,67 @@ mod tests {
         assert!(
             handler.authority().open_ticket(&ticket).is_err(),
             "pruning expired completed_deletions entry must release its key lease"
+        );
+    }
+
+    /// Zero-State-Before-Auth & realm-binding laws (#1435, #1443):
+    /// 1. Issuing 5,000 unauthenticated challenge nonces from spoofed 5-tuples allocates zero
+    ///    server state (`len() == 0`) and never evicts a legitimate client's active nonce.
+    /// 2. A nonce issued for one realm or 5-tuple is rejected under any different realm or tuple.
+    /// 3. Authenticated revocation (`revoke_up_to`) invalidates prior nonces for that tuple only.
+    #[tokio::test]
+    async fn stateless_nonce_authority_is_zero_state_under_flood_and_binds_realm() {
+        let authority = super::TurnNonceAuthority::new(8);
+        let legit_tuple = FiveTuple {
+            src_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000),
+            dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3_478),
+            protocol: PROTO_UDP,
+        };
+        let legit_nonce = authority.issue("rings.rs", legit_tuple);
+        assert!(
+            authority
+                .verify(&legit_nonce, "rings.rs", legit_tuple)
+                .await
+        );
+        assert!(
+            !authority
+                .verify(&legit_nonce, "other.realm", legit_tuple)
+                .await,
+            "nonce must be bound to exact configured realm"
+        );
+
+        // Flood with 5,000 distinct spoofed source ports (far exceeding `max_revocations = 8`).
+        for i in 0..5_000u16 {
+            let spoofed = FiveTuple {
+                src_addr: SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i % 250) as u8)),
+                    10_000 + i,
+                ),
+                dst_addr: legit_tuple.dst_addr,
+                protocol: PROTO_UDP,
+            };
+            let _ = authority.issue("rings.rs", spoofed);
+        }
+        assert_eq!(
+            authority.len().await,
+            0,
+            "unauthenticated challenge flood must allocate zero revocation-table state"
+        );
+        assert!(
+            authority
+                .verify(&legit_nonce, "rings.rs", legit_tuple)
+                .await,
+            "unauthenticated flood must never evict a legitimate client's nonce"
+        );
+
+        authority
+            .revoke_up_to(legit_tuple, tokio::time::Instant::now())
+            .await;
+        assert!(
+            !authority
+                .verify(&legit_nonce, "rings.rs", legit_tuple)
+                .await,
+            "revoking up to now must invalidate earlier nonces for that tuple"
         );
     }
 }

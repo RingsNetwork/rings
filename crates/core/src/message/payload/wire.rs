@@ -899,39 +899,8 @@ impl LinkFrame {
                 let max_payload_bytes = max_uncompressed_wire_bytes
                     .saturating_sub(FRAME_HEADER_LEN)
                     .min(MAX_COMPRESSED_PAYLOAD_BYTES);
-                if body.is_empty() || body.len() >= max_payload_bytes {
-                    return Err(Error::InvalidMessage(
-                        "compressed payload frame body length is out of bounds".to_owned(),
-                    ));
-                }
-                let decompressed = lz4_flex::block::decompress_with_dict(
-                    body,
-                    max_payload_bytes,
-                    WIRE_COMPRESSION_DICT,
-                )
-                .map_err(|error| {
-                    Error::InvalidMessage(format!(
-                        "compressed payload frame failed LZ4 decompression: {error}"
-                    ))
-                })?;
-                if body.len() >= decompressed.len() {
-                    return Err(Error::InvalidMessage(
-                        "compressed payload frame did not shrink body".to_owned(),
-                    ));
-                }
-                let uncompressed_len = FRAME_HEADER_LEN
-                    .checked_add(decompressed.len())
-                    .ok_or(Error::MessageSizeOverflow)?;
-                let payload: Box<WirePayload<'static>> = rings_codec::deserialize(&decompressed)
-                    .map(Box::new)
-                    .map_err(Error::CodecDeserialize)?;
-                payload.validate_canonical()?;
-                if !payload.permits_wire_compression() {
-                    return Err(Error::InvalidMessage(
-                        "compressed payload frame carries a message category that forbids compression"
-                            .to_owned(),
-                    ));
-                }
+                let (payload, uncompressed_len) =
+                    decompress_compressed_payload_frame(body, max_payload_bytes)?;
                 Ok((Self::Payload(payload), uncompressed_len))
             }
             FrameKind::LinkControl => rings_codec::deserialize(body)
@@ -946,6 +915,60 @@ impl LinkFrame {
             )),
         }
     }
+}
+
+/// Decompress and canonically validate a [`FrameKind::CompressedPayload`] body using a reusable
+/// thread-local scratch buffer so malformed compressed frames never trigger per-packet 64 KiB
+/// heap allocations and zero-fills (#1441).
+fn decompress_compressed_payload_frame(
+    body: &[u8],
+    max_payload_bytes: usize,
+) -> Result<(Box<WirePayload<'static>>, usize)> {
+    if body.is_empty() || body.len() >= max_payload_bytes {
+        return Err(Error::InvalidMessage(
+            "compressed payload frame body length is out of bounds".to_owned(),
+        ));
+    }
+    std::thread_local! {
+        static LZ4_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    LZ4_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if scratch.len() < max_payload_bytes {
+            scratch.resize(max_payload_bytes, 0);
+        }
+        let dst = scratch
+            .get_mut(..max_payload_bytes)
+            .ok_or(Error::MessageSizeOverflow)?;
+        let written = lz4_flex::block::decompress_into_with_dict(body, dst, WIRE_COMPRESSION_DICT)
+            .map_err(|error| {
+                Error::InvalidMessage(format!(
+                    "compressed payload frame failed LZ4 decompression: {error}"
+                ))
+            })?;
+        // Reject non-shrinking compressed frames so compression cannot amplify wire budgets.
+        if body.len() >= written {
+            return Err(Error::InvalidMessage(
+                "compressed payload frame did not shrink body".to_owned(),
+            ));
+        }
+        let decompressed = scratch.get(..written).ok_or(Error::MessageSizeOverflow)?;
+        let uncompressed_len = FRAME_HEADER_LEN
+            .checked_add(written)
+            .ok_or(Error::MessageSizeOverflow)?;
+        let payload: Box<WirePayload<'static>> = rings_codec::deserialize(decompressed)
+            .map(Box::new)
+            .map_err(Error::CodecDeserialize)?;
+        payload.validate_canonical()?;
+        if !payload.permits_wire_compression() {
+            return Err(Error::InvalidMessage(
+                "compressed payload frame carries a message category that forbids compression"
+                    .to_owned(),
+            ));
+        }
+        Ok((payload, uncompressed_len))
+    })
 }
 
 /// Resolve a slot of a frame that travels outside any link: only an inline session resolves.

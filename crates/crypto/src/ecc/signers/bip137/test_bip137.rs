@@ -16,7 +16,14 @@ fn test_verify() {
     ];
     assert_eq!(sig.len(), 65);
 
-    let pk = self::recover(msg.as_bytes(), sig).unwrap();
+    let pk = self::recover(msg.as_bytes(), &sig).unwrap();
     assert_eq!(pk, pubkey);
     assert_eq!(pk.address(), pubkey.address());
+
+    // Flipping the header byte by +4 (27 -> 31) must be rejected so third parties cannot
+    // produce a second valid encoding of the same signature (#1433).
+    let mut malleable = sig;
+    malleable[0] += 4;
+    assert!(self::recover(msg.as_bytes(), &malleable).is_err());
+    assert!(!self::verify(msg.as_bytes(), &pubkey.address(), &malleable));
 }

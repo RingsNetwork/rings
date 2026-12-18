@@ -26,8 +26,11 @@ pub fn recover(msg: &[u8], sig: impl AsRef<[u8]>) -> Result<PublicKey<33>> {
     sig_byte.rotate_left(1);
     let hash = self::magic_hash(msg);
 
-    sig_byte[64] = super::recovery_id_from_v(sig_byte[64], 27)
-        .or_else(|_| super::recovery_id_from_v(sig_byte[64], 31))?;
+    // Canonicalize BIP-137 to the uncompressed P2PKH range `27..=30` (matching
+    // `SigningSecretKey::Bip137` and Rings' uncompressed-key address derivation).
+    // Accepting both `27..=30` and `31..=34` for the same recovery ID allows a third party
+    // to flip `v` by `±4`, mutating `TransactionDigest` / `DelegationDigest` (#1433).
+    sig_byte[64] = super::recovery_id_from_v(sig_byte[64], 27)?;
     crate::ecc::recover_hash(&hash, &sig_byte)
 }
 
