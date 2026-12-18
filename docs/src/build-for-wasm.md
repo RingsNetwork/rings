@@ -1,34 +1,11 @@
 # Build for Wasm
 
-We offer several ways to use Wasm Rings, including:
+We offer two ways to use Wasm Rings:
 
-1. Using Rings SDK
-2. Using Rings Browser Extension
-3. Build your custom-rings
+1. Using Rings Browser Extension
+2. Building `rings-node` for WebAssembly from source
 
-### Rings SDK
-
-To fetch the SDK from `npm`, just:
-
-```sh
-npm i @ringsnetwork/rings-node
-```
-
-If you want to use the latest version of Rings Network, you can also directly incorporate the latest version or a specific branch of Rings Network into your Node.js project by modifying `package.json`:
-
-```json
-"@ringsnetwork/rings-node": "https://github.com/RingsNetwork/rings.git#master"
-```
-
-As a developer, if you want to build local offline dependencies, use a git path in `package.json`:
-
-```json
-"@ringsnetwork/rings-node": "git+file:../rings#master"
-```
-
-Note: The reason for using a git path instead of a local path is that npm, after a certain version, no longer executes the prepare script in local path packages, and the package relies on the prepare script to help with wasm compilation.
-
-### JavaScript / TypeScript SDK Reference (`Provider`)
+### JavaScript / TypeScript API Reference (`Provider`)
 
 - **Constructors**:
   - `new Provider(network_id, ice_servers, stabilize_interval, account, account_type, signer)` — mints a session delegation via `async function signer(proof: string): Promise<Uint8Array>` (`eip191`, `secp256k1`, `bip137`, `ed25519`, `secp256r1`, `bls12-381`) and opens exclusive Web-Locked IndexedDB stores.
@@ -61,12 +38,6 @@ workspace examples do not re-enable native features:
 ```sh
 cargo build -p rings-node --lib --release --target wasm32-unknown-unknown --no-default-features --features browser
 wasm-bindgen --out-dir pkg --target web ./target/wasm32-unknown-unknown/release/rings_node.wasm
-```
-
-Or build the npm package layout with `wasm-pack` by passing the `crates/node` package directory (matching `npm run wasm_pack` in root `package.json`):
-
-```sh
-wasm-pack build crates/node --release --scope ringsnetwork -t web --no-default-features --features browser_default
 ```
 
 For core-only development, `cargo wasm` and `cargo test-wasm` select `rings-core`
