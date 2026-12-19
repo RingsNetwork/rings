@@ -314,7 +314,6 @@ fn prepare_node_with_ice_servers_and_measure(
     };
     let node = Node::build(builder);
 
-    println!("key: {:?}", key.to_string());
     println!("did: {:?}", node.did());
 
     Ok(node)

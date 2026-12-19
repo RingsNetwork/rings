@@ -302,7 +302,6 @@ mod tests {
             .dht_virtual_nodes(0),
         );
 
-        println!("key: {:?}", key.to_string());
         println!("did: {:?}", node.did());
 
         node

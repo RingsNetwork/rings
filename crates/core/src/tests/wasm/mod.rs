@@ -50,7 +50,6 @@ async fn prepare_node_with_storage_mode(key: SecretKey, mode: TestStorageMode) -
     };
     let swarm = rings_runtime::shared(builder.build());
 
-    println!("key: {:?}", key.to_string());
     println!("did: {:?}", swarm.did());
 
     swarm
