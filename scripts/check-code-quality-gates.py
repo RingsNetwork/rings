@@ -28,7 +28,21 @@ FN_DECL_RE = re.compile(
     r'(?:extern\s+(?:"[^"]+"\s+)?)?'
     r"fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
-CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^]]*\btest\b[^]]*\)\]")
+CFG_TEST_RE = re.compile(r"^\s*#\[cfg\((.*)\)\]\s*$", re.DOTALL)
+
+
+def is_positive_cfg_test(attr_text: str) -> bool:
+    """Return True if a `#[cfg(...)]` attribute enables a test-only item.
+
+    Strips `not(...)` clauses before checking for `test` so production-only
+    guards like `#[cfg(not(test))]` or `#[cfg(all(not(test), ...))]` are never
+    treated as test-only code.
+    """
+    match = CFG_TEST_RE.match(attr_text.strip())
+    if not match:
+        return False
+    positive = re.sub(r"\bnot\s*\([^)]*\)", "", match.group(1))
+    return re.search(r"\btest\b", positive) is not None
 
 
 @dataclass(frozen=True)
@@ -183,7 +197,7 @@ def cfg_test_attr_end(clean_lines: list[str], start: int) -> int | None:
         bracket_depth += line.count("[") - line.count("]")
         if bracket_depth <= 0:
             joined = " ".join(buf)
-            return j if CFG_TEST_RE.match(joined) else None
+            return j if is_positive_cfg_test(joined) else None
     return None
 
 
@@ -323,7 +337,7 @@ def check_library_manifest_anyhow(crate_dir: pathlib.Path, root: pathlib.Path) -
             continue
         if "dev-dependencies" in section:
             continue
-        if re.match(r"^anyhow\s*=", stripped) or re.search(r'"dep:anyhow"', stripped):
+        if re.match(r"^anyhow(?:\s*=|\.)", stripped) or re.search(r'"dep:anyhow"', stripped):
             hits.append(f"{rel}:{lineno}: library crate must not depend on `anyhow`")
     return hits
 

@@ -82,6 +82,27 @@ class CodeQualityGateTests(unittest.TestCase):
             GATE.is_test_or_vendor_path(pathlib.Path("crates/turn-service/src/tests_phase_b.rs"))
         )
 
+    def test_preserves_cfg_not_test_production_items(self) -> None:
+        src = "\n".join(
+            [
+                "#[cfg(not(test))]",
+                "pub fn prod_only() {",
+                "    let x = 1;",
+                "}",
+                "#[cfg(all(not(test), unix))]",
+                "pub fn prod_unix() {}",
+                "#[cfg(all(test, not(target_family = \"wasm\")))]",
+                "mod native_tests {",
+                "    fn helper() {}",
+                "}",
+            ]
+        )
+        prod = GATE.extract_prod_lines(src)
+        self.assertEqual(len(prod), 6)
+        self.assertTrue(any("prod_only" in raw for _, raw, _ in prod))
+        self.assertTrue(any("prod_unix" in raw for _, raw, _ in prod))
+        self.assertFalse(any("native_tests" in raw for _, raw, _ in prod))
+
     def test_detects_oversized_prod_function(self) -> None:
         body = ["    let x = 1;"] * 105
         src = "\n".join(["pub fn too_long() {", *body, "}"])

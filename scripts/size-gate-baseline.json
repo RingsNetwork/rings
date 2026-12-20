@@ -15,7 +15,7 @@
     "crates/core/src/utils/js_value.rs": 1282,
     "crates/node/src/extension/protocols/e2e/stream.rs": 1027,
     "crates/node/src/onion/circuit/admission/mod.rs": 1009,
-    "crates/node/src/onion/session/serve.rs": 1070,
+    "crates/node/src/onion/session/serve.rs": 1080,
     "crates/transport/src/connections/dummy/mod.rs": 1022,
     "crates/transport/src/connections/native_webrtc/mod.rs": 1650,
     "crates/transport/src/connections/native_webrtc/turn_tcp.rs": 1032,
