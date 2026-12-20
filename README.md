@@ -38,8 +38,6 @@ communicate over direct WebRTC datachannels with no application server in the da
 - **Browser:** open [rings.rs/#node](https://rings.rs/#node). Nothing to install.
 - **Native:** `curl -fsSL https://rings.rs/install.sh | sh`,
   then `rings init && rings run`. See [Installation](#installation).
-- **Web app:** `npm install @ringsnetwork/rings-node`, then follow the
-  [guide](https://rings.rs/#guide).
 
 ## Status
 

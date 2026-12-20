@@ -426,7 +426,7 @@ impl ClientArgs {
             .as_deref()
             .or(c.api_token_path.as_deref());
         let token = load_api_token(&self.config_args.config, configured_path)?;
-        Client::with_api_token(endpoint_url, token.into_secret())
+        Ok(Client::with_api_token(endpoint_url, token.into_secret())?)
     }
 }
 

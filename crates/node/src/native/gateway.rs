@@ -50,6 +50,20 @@ type PlatformTunnelControl = UnsupportedTunnelControl;
 /// Maximum allowed interval in seconds for refreshing gateway exit availability.
 const MAX_STATUS_REFRESH_SECS: u64 = 30;
 
+/// Typed failures returned by [`NativeGatewayRunner`].
+#[derive(Debug, thiserror::Error)]
+pub enum NativeGatewayError {
+    /// Underlying TUN gateway runtime or platform control error.
+    #[error("{0}")]
+    Gateway(#[from] GatewayError),
+    /// Node path or configuration error while preparing platform tunnel options.
+    #[error("{0}")]
+    Node(#[from] crate::error::Error),
+    /// Multiple gateway subsystems failed during execution or teardown.
+    #[error("{0}")]
+    Combined(String),
+}
+
 /// Prepared foreground gateway with a status capability available before platform setup.
 pub struct NativeGatewayRunner {
     /// Node processor used to query live Onion exit availability.
@@ -66,7 +80,7 @@ impl NativeGatewayRunner {
         processor: Arc<Processor>,
         onion: NativeOnionCircuitHandle,
         config: NativeGatewayConfig,
-    ) -> anyhow::Result<Self> {
+    ) -> std::result::Result<Self, NativeGatewayError> {
         validate_status_refresh_secs(config.status_refresh_secs)?;
         let connector = Arc::new(NativeOnionGatewayConnector::new(processor.clone(), onion));
         let runtime = GatewayRuntime::new(config.runtime.clone(), connector, rand::random())?;
@@ -87,7 +101,7 @@ impl NativeGatewayRunner {
         self,
         stop: StopToken,
         started: oneshot::Sender<()>,
-    ) -> anyhow::Result<()> {
+    ) -> std::result::Result<(), NativeGatewayError> {
         self.run_inner(stop, Some(started)).await
     }
 
@@ -96,7 +110,7 @@ impl NativeGatewayRunner {
         mut self,
         stop: StopToken,
         started: Option<oneshot::Sender<()>>,
-    ) -> anyhow::Result<()> {
+    ) -> std::result::Result<(), NativeGatewayError> {
         let mut control = self.platform_control()?;
         let EstablishedTunnel {
             mut device,
@@ -148,7 +162,7 @@ impl NativeGatewayRunner {
 
     /// Constructs the Windows tunnel controller from gateway configuration and environment.
     #[cfg(target_os = "windows")]
-    fn platform_control(&self) -> anyhow::Result<PlatformTunnelControl> {
+    fn platform_control(&self) -> std::result::Result<PlatformTunnelControl, NativeGatewayError> {
         let ledger = expand_home(&self.config.route_ledger_path)?;
         let mut options = NativeTunnelOptions::new(ledger);
         if let Some(interface_name) = self.config.interface_name.clone() {
@@ -165,14 +179,14 @@ impl NativeGatewayRunner {
 
     /// Constructs the Unix privileged-helper tunnel controller.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn platform_control(&self) -> anyhow::Result<PlatformTunnelControl> {
+    fn platform_control(&self) -> std::result::Result<PlatformTunnelControl, NativeGatewayError> {
         let socket_path = expand_home(&self.config.unix_helper_socket)?;
         Ok(UnixTunnelControl::new(UnixTunnelOptions::new(socket_path)))
     }
 
     /// Constructs a stub tunnel controller for unsupported platforms.
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    fn platform_control(&self) -> anyhow::Result<PlatformTunnelControl> {
+    fn platform_control(&self) -> std::result::Result<PlatformTunnelControl, NativeGatewayError> {
         Ok(UnsupportedTunnelControl::new())
     }
 }
@@ -308,7 +322,7 @@ fn combine_gateway_results(
     runtime: Result<(), GatewayError>,
     updater: Result<(), GatewayError>,
     cleanup: Result<(), GatewayError>,
-) -> anyhow::Result<()> {
+) -> std::result::Result<(), NativeGatewayError> {
     match (runtime, updater, cleanup) {
         (Ok(()), Ok(()), Ok(())) => Ok(()),
         (runtime, updater, cleanup) => {
@@ -323,7 +337,7 @@ fn combine_gateway_results(
             .flatten()
             .collect::<Vec<_>>()
             .join("; ");
-            Err(anyhow::anyhow!(failures))
+            Err(NativeGatewayError::Combined(failures))
         }
     }
 }

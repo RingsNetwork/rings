@@ -63,14 +63,6 @@ RUSTDOCFLAGS="-Dwarnings" cargo doc --all --no-deps
 RUSTDOCFLAGS="-Dwarnings" cargo doc -p rings-transport --no-default-features --no-deps
 ```
 
-For WASM SDK (`@ringsnetwork/rings-node`) changes:
-
-```sh
-npm ci --ignore-scripts
-npm run check:ts
-npm pack --dry-run
-```
-
 For documentation-book changes:
 
 ```sh

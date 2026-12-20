@@ -617,20 +617,59 @@ struct TurnDaemonHooks {
     onion_udp_factory: Option<Arc<OnionUdpRelayFactory>>,
 }
 
+/// Typed failures returned by [`run_turn_service_daemon`].
+#[cfg(all(
+    any(feature = "native", feature = "dummy"),
+    not(target_family = "wasm")
+))]
+#[derive(Debug, thiserror::Error)]
+pub enum TurnServiceDaemonError {
+    /// Validating the `turn_service` or `node` configuration failed.
+    #[error("{context}: {source}")]
+    Config {
+        /// Validation phase that failed.
+        context: &'static str,
+        /// Underlying node or descriptor error.
+        #[source]
+        source: Box<Error>,
+    },
+    /// Starting the local `rings-turn` server failed.
+    #[error("{context}: {source}")]
+    TurnServerStart {
+        /// Startup mode (`starting TurnServer` or `starting paused TurnServer`).
+        context: &'static str,
+        /// Underlying TURN server error.
+        #[source]
+        source: rings_turn::TurnError,
+    },
+    /// Closing the local `rings-turn` server on shutdown failed.
+    #[error("closing TurnServer failed: {0}")]
+    TurnServerClose(#[source] rings_turn::TurnError),
+    /// Running the foreground Rings node daemon failed.
+    #[error("{0}")]
+    NodeDaemon(#[from] rings_node::native::daemon::NativeDaemonError),
+}
+
 #[cfg(all(
     any(feature = "native", feature = "dummy"),
     not(target_family = "wasm")
 ))]
 #[async_trait]
 impl rings_node::native::daemon::NativeDaemonHooks for TurnDaemonHooks {
-    fn configure_builder(&mut self, mut builder: NodeBuilder) -> anyhow::Result<NodeBuilder> {
+    fn configure_builder(
+        &mut self,
+        mut builder: NodeBuilder,
+    ) -> std::result::Result<NodeBuilder, rings_node::native::daemon::NativeDaemonError> {
         if let Some(ref turn_invoke) = self.turn_invoke {
             builder = apply_turn_invoke_offer_to_builder(builder, turn_invoke.clone())?;
         }
         Ok(announce_turn_service(builder, self.offer.clone()))
     }
 
-    async fn configure_node(&mut self, node: &Arc<Node>) -> anyhow::Result<()> {
+    async fn configure_node(
+        &mut self,
+        node: &Arc<Node>,
+    ) -> std::result::Result<(), rings_node::native::daemon::NativeDaemonError> {
         if let Some(ref factory) = self.onion_udp_factory {
             factory.attach_node(node)?;
         }
@@ -655,12 +694,14 @@ impl rings_node::native::daemon::NativeDaemonHooks for TurnDaemonHooks {
         Ok(())
     }
 
-    async fn shutdown(&mut self) -> anyhow::Result<()> {
-        let result = self
-            .turn_server
-            .close()
-            .await
-            .map_err(|e| anyhow::anyhow!("closing TurnServer failed: {e}"));
+    async fn shutdown(
+        &mut self,
+    ) -> std::result::Result<(), rings_node::native::daemon::NativeDaemonError> {
+        let result = self.turn_server.close().await.map_err(|e| {
+            rings_node::native::daemon::NativeDaemonError::Hook(format!(
+                "closing TurnServer failed: {e}"
+            ))
+        });
         if let Some(factory) = self.onion_udp_factory.take() {
             factory.detach_provider();
         }
@@ -680,17 +721,25 @@ impl rings_node::native::daemon::NativeDaemonHooks for TurnDaemonHooks {
 pub async fn run_turn_service_daemon(
     options: rings_node::native::daemon::NativeNodeRunOptions,
     turn_service: TurnServiceConfig,
-) -> anyhow::Result<()> {
-    use anyhow::Context;
-
+) -> std::result::Result<(), TurnServiceDaemonError> {
     let turn_invoke = turn_service
         .onion_invoke_offer(options.config.advertise_onion_relay)
-        .context("validating turn_service onion invoke configuration")?;
-    let pc = rings_node::processor::ProcessorConfig::try_from(options.config.clone())
-        .context("validating node configuration")?;
+        .map_err(|source| TurnServiceDaemonError::Config {
+            context: "validating turn_service onion invoke configuration",
+            source: Box::new(source),
+        })?;
+    let pc = rings_node::processor::ProcessorConfig::try_from(options.config.clone()).map_err(
+        |source| TurnServiceDaemonError::Config {
+            context: "validating node configuration",
+            source: Box::new(source),
+        },
+    )?;
     let mut server_cfg = turn_service
         .to_turn_server_config(pc.clock().clone())
-        .context("building TurnServerConfig")?;
+        .map_err(|source| TurnServiceDaemonError::Config {
+            context: "building TurnServerConfig",
+            source: Box::new(source),
+        })?;
     let onion_udp_factory = if turn_service.multi_hop_onion_udp {
         let factory = OnionUdpRelayFactory::deferred(
             rings_node::onion::OnionLoopClass::DEFAULT,
@@ -705,17 +754,26 @@ pub async fn run_turn_service_daemon(
     let turn_server = Arc::new(if onion_udp_factory.is_some() {
         rings_turn::TurnServer::start_paused(server_cfg)
             .await
-            .context("starting paused TurnServer")?
+            .map_err(|source| TurnServiceDaemonError::TurnServerStart {
+                context: "starting paused TurnServer",
+                source,
+            })?
     } else {
         rings_turn::TurnServer::start(server_cfg)
             .await
-            .context("starting TurnServer")?
+            .map_err(|source| TurnServiceDaemonError::TurnServerStart {
+                context: "starting TurnServer",
+                source,
+            })?
     });
     let offer = match turn_service.service_offer(&turn_server) {
         Ok(offer) => offer,
-        Err(err) => {
+        Err(source) => {
             let _ = turn_server.close().await;
-            return Err(err.into());
+            return Err(TurnServiceDaemonError::Config {
+                context: "building TurnServiceOffer",
+                source: Box::new(source),
+            });
         }
     };
 
@@ -731,7 +789,7 @@ pub async fn run_turn_service_daemon(
     let close_res = server_cleanup.close().await;
     match (run_res, close_res) {
         (Ok(()), Ok(())) => Ok(()),
-        (Err(err), _) => Err(err),
-        (Ok(()), Err(err)) => Err(anyhow::anyhow!("closing TurnServer failed: {err}")),
+        (Err(err), _) => Err(TurnServiceDaemonError::NodeDaemon(err)),
+        (Ok(()), Err(err)) => Err(TurnServiceDaemonError::TurnServerClose(err)),
     }
 }

@@ -6,7 +6,7 @@ directly. *In progress* and *Planned* items are direction, not commitments.
 ## Milestones
 
 - **1.0: a stable network.** Delivers deterministic wire-versioned framing
-  (`"RINGS\0" ‖ wire_version`, `WIRE_VERSION = 6`), range-proved and non-transitive Chord
+  (`"RINGS\0" ‖ wire_version`, `WIRE_VERSION = 8`), range-proved and non-transitive Chord
   stabilization, CRDT removal stability, durable group-committed local stores and chain-replicated
   relay custody, fair slot-isolated admission and load bounds, and client-sealed Sphinx onion
   Kleisli pipelines (#834, #843, #880). Stabilizes the `1.0.x` public runtime contracts across the
@@ -26,8 +26,8 @@ directly. *In progress* and *Planned* items are direction, not commitments.
   binary `HandshakeStep` negotiation, WebRTC datachannels across native and browser peers
   (`webrtc = 0.17.3` + `web_sys`), built-in TURN-over-TCP & TURNS bridge (the built-in `turn_tcp` TURN-over-TCP/TLS bridge, #1287),
   quiet-window ICE settling (`#1288`), bounded static-dictionary LZ4 wire compression and compact
-  `WirePayload` encoding at `WIRE_VERSION = 6` (`480 B` max chunk envelope overhead, down from
-  `742 B`; `#1280`, `#1283`, `#1315`), 4-lane credit flow control, and independent liveness probes
+  `WirePayload` encoding at `WIRE_VERSION = 8` (`55 B` max chunk envelope overhead; `#1280`,
+  `#1283`, `#1315`, `#1368`), 4-lane credit flow control, and independent liveness probes
   (`crates/transport`).
 - **TURN & Onion TURN:** standalone stateless signature+ECDH RFC 5766 UDP/TCP TURN server
   (`rings-turn`) plus `rings-turn-service` publishing `TurnServiceDescriptor` to `turn_services`,
@@ -48,7 +48,7 @@ directly. *In progress* and *Planned* items are direction, not commitments.
   the selective TUN gateway (`crates/tun`) and onion WebView (`crates/webview`).
 - **Runtimes & tooling:** native daemon and `rings` CLI, `rings-tui` interactive terminal dashboard
   (`crates/tui`), JSON-RPC + `/status?view=observability`, C FFI (Python/Swift/Kotlin bindings),
-  browser provider (`@ringsnetwork/rings-node`), Chrome MV3 extension, and hosted console at
+  browser provider (`crates/node`), Chrome MV3 extension, and hosted console at
   [rings.rs](https://rings.rs/#node).
 - **Protocols:** pure `Protocol` + namespace-scoped `Interpret` shells (RFC #594), with
   built-in TCP/UDP relay tunnels, echo, authoritative DNS relay (`rings-dns-relay`), and SMTP/IMAP

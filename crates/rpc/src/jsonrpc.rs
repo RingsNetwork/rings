@@ -38,7 +38,7 @@ pub enum RpcError {
     JsonClientError(jsonrpc_core::Error),
     /// Failure to parse server response.
     #[error("Failed to parse server response as {0}: {1}")]
-    ParseError(String, Box<dyn std::error::Error + Send>),
+    ParseError(String, Box<dyn std::error::Error + Send + Sync>),
     /// Request timed out.
     #[error("Request timed out")]
     Timeout,
@@ -63,7 +63,7 @@ pub enum RpcError {
     BrowserTransport,
     /// Not rpc specific errors.
     #[error("{0}")]
-    Other(Box<dyn std::error::Error + Send>),
+    Other(Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// A wrap `Result` contains ClientError.

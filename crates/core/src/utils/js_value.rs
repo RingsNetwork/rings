@@ -459,6 +459,8 @@ impl ser::Serializer for PreservedAbiCapture {
     type SerializeStructVariant = ser::Impossible<JsValue, Self::Error>;
 
     fn serialize_u32(self, v: u32) -> std::result::Result<Self::Ok, Self::Error> {
+        // SAFETY: `PreservedAbiCapture` is only invoked by `serde_wasm_bindgen::preserve` on a
+        // live `JsValue` ABI index; cloning before `mem::forget` leaves the caller's handle valid.
         let val: JsValue = unsafe { FromWasmAbi::from_abi(v) };
         let cloned = val.clone();
         std::mem::forget(val);

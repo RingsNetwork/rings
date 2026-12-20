@@ -657,6 +657,11 @@ jobs:
       - name: Test CI selection and artifact reuse guards
         run: python3 scripts/test-ci-tests.py
 
+      - name: Check library anyhow ban and file/function size ratchet
+        run: |
+          python3 scripts/test-code-quality-gates.py
+          python3 scripts/check-code-quality-gates.py
+
       - name: Check typos
         uses: crate-ci/typos@37bb98842b0d8c4ffebdb75301a13db0267cef89 # v1.47.2
 

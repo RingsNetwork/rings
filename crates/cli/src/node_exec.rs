@@ -70,7 +70,7 @@ impl RunCommand {
         options.api_token_path_override = self.api_token_path;
         options.api_allowed_origins_override = self.api_allowed_origins;
         options.allow_remote_external_api_override = self.allow_remote_external_api;
-        run_foreground_node(options, ()).await
+        Ok(run_foreground_node(options, ()).await?)
     }
 }
 
@@ -637,7 +637,9 @@ mod tests {
         let (started, startup) = tokio::sync::oneshot::channel();
         drop(started);
         let mut task = OwnedTask::spawn(async {
-            Err(anyhow::anyhow!("gateway activation failed before startup"))
+            Err(rings_node::native::daemon::NativeDaemonError::Hook(
+                "gateway activation failed before startup".to_string(),
+            ))
         });
 
         let result = await_gateway_startup(true, startup, &mut task).await;
