@@ -1,6 +1,7 @@
 [package]
 name = "rings-algebra"
 description = "Algebraic structure traits and law witnesses for Rings"
+readme = "README.md"
 keywords = ["algebra", "cryptography", "lattice", "math", "rings"]
 categories = ["mathematics", "cryptography"]
 version.workspace = true

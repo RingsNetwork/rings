@@ -232,6 +232,21 @@ struct ExternalRpcMiddleware;
 struct InternalRpcMiddleware;
 
 /// Run the local JSON-RPC server over `node` (serving all standard
+/// Typed failures returned by the native HTTP JSON-RPC endpoint servers.
+#[derive(Debug, thiserror::Error)]
+pub enum NativeEndpointError {
+    /// Failed to parse the configured external listen address.
+    #[error("invalid HTTP API bind address: {0}")]
+    InvalidBindAddress(#[from] std::net::AddrParseError),
+    /// Listener security policy rejected the requested bind address.
+    #[error("HTTP API security policy error: {0}")]
+    Security(#[from] crate::native::api_auth::ApiSecurityError),
+    /// Binding or serving the TCP listener failed.
+    #[error("HTTP API I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Run the authenticated internal HTTP control API (JSON-RPC backed by
 /// [`rings_rpc::protos::rings_node_handler::InternalRpcHandler`] methods, built-in
 /// [`Node::request_internal`] methods such as `lookupRegistry` and `onionInvoke`, and
 /// hook-installed [`crate::node::LocalRpcMethod`] extensions) with an optional foreground-gateway
@@ -241,7 +256,7 @@ pub async fn run_internal_api_with_gateway(
     node: Arc<Node>,
     gateway: OptionalGatewayStatus,
     security: Arc<ApiSecurity>,
-) -> anyhow::Result<()> {
+) -> std::result::Result<(), NativeEndpointError> {
     let gateway_configured = gateway.is_some();
     let binding_addr = SocketAddr::from(([127, 0, 0, 1], port));
     println!("JSON-RPC endpoint: http://{binding_addr}");
@@ -258,7 +273,7 @@ pub async fn serve_internal_api_on_listener(
     node: Arc<Node>,
     gateway: OptionalGatewayStatus,
     security: Arc<ApiSecurity>,
-) -> anyhow::Result<()> {
+) -> std::result::Result<(), NativeEndpointError> {
     let axum_make_service = internal_router(node, gateway, security)
         .into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, axum_make_service).await?;
@@ -270,7 +285,7 @@ pub async fn run_external_api(
     addr: String,
     node: Arc<Node>,
     security: Arc<ApiSecurity>,
-) -> anyhow::Result<()> {
+) -> std::result::Result<(), NativeEndpointError> {
     let binding_addr: SocketAddr = addr.parse()?;
     security.validate_external_listener(binding_addr)?;
     let axum_make_service =

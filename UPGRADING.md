@@ -13,7 +13,7 @@ This release introduces post-quantum root accounts, hybrid session signatures an
 multi-step connection handshakes, KEM-Sphinx onion headers, sealed mail, and stateless TURN
 tickets. It also fixes retained E2E key selection during rotation, link-key installation racing
 with connection retirement, and premature TURN ticket-key retirement. All published Rust crates
-and the `@ringsnetwork/rings-node` npm package use version `1.0.0-pre.17.1`.
+use version `1.0.0-pre.17.1`.
 
 ## Current Contracts
 

@@ -63,6 +63,11 @@ pub use daemon::TurnServiceConfig;
     not(target_family = "wasm")
 ))]
 pub use daemon::TurnServiceDaemonConfig;
+#[cfg(all(
+    any(feature = "native", feature = "dummy"),
+    not(target_family = "wasm")
+))]
+pub use daemon::TurnServiceDaemonError;
 pub use descriptor::announce_turn_service;
 pub use descriptor::decode_turn_services_from_registry_response;
 pub use descriptor::lookup_turn_services;

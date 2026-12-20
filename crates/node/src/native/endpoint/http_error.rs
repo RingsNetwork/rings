@@ -27,9 +27,3 @@ impl From<axum::http::Error> for HttpError {
         HttpError::Internal
     }
 }
-
-impl From<anyhow::Error> for HttpError {
-    fn from(_: anyhow::Error) -> Self {
-        HttpError::Internal
-    }
-}

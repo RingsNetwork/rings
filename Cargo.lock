@@ -4752,7 +4752,6 @@ dependencies = [
 name = "rings-node"
 version = "1.0.0-pre.17.1"
 dependencies = [
- "anyhow",
  "arrayref",
  "async-stream",
  "async-trait",
@@ -4988,7 +4987,6 @@ dependencies = [
 name = "rings-turn-service"
 version = "1.0.0-pre.17.1"
 dependencies = [
- "anyhow",
  "async-trait",
  "base64 0.13.1",
  "bytes",
@@ -5013,6 +5011,7 @@ dependencies = [
  "stateright",
  "stun",
  "tempfile",
+ "thiserror 1.0.69",
  "tokio",
  "tracing",
  "tracing-subscriber",

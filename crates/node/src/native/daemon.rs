@@ -15,7 +15,6 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use anyhow::Context;
 use async_trait::async_trait;
 use rings_core::chunk::ReassemblyLimits;
 use rings_core::utils::get_epoch_ms;
@@ -38,7 +37,10 @@ use crate::native::bootstrap::BootstrapTargets;
 use crate::native::config;
 use crate::native::endpoint::run_external_api;
 use crate::native::endpoint::run_internal_api_with_gateway;
+use crate::native::endpoint::NativeEndpointError;
 use crate::native::endpoint::OptionalGatewayStatus;
+#[cfg(feature = "tun")]
+use crate::native::gateway::NativeGatewayError;
 #[cfg(feature = "tun")]
 use crate::native::gateway::NativeGatewayRunner;
 use crate::native::horizon::run_signing_horizon;
@@ -171,6 +173,108 @@ impl NativeNodeRunOptions {
     }
 }
 
+/// Typed failures returned by the native foreground daemon lifecycle and [`NativeDaemonHooks`].
+#[derive(Debug, thiserror::Error)]
+pub enum NativeDaemonError {
+    /// Core node, config, store, or extension failure.
+    #[error("{0}")]
+    Node(#[source] Box<crate::error::Error>),
+    /// API authentication token or origin-policy configuration failure.
+    #[error("{0}")]
+    ApiSecurity(#[from] crate::native::api_auth::ApiSecurityError),
+    /// Periodic measurement storage initialization failure.
+    #[error("{0}")]
+    Measure(#[from] crate::measure::MeasureRuntimeError),
+    /// DNS relay open/setup failure.
+    #[cfg(feature = "dns")]
+    #[error("{0}")]
+    DnsRelayOpen(#[source] Box<crate::dns_relay::OpenError>),
+    /// Running DNS relay server stopped with an error.
+    #[cfg(feature = "dns")]
+    #[error("DNS relay stopped: {0}")]
+    DnsRelay(#[from] rings_dns_relay::DnsRelayError),
+    /// Native HTTP JSON-RPC endpoint failure.
+    #[error("{context}: {source}")]
+    Endpoint {
+        /// Which HTTP API surface failed.
+        context: &'static str,
+        /// Underlying endpoint error.
+        #[source]
+        source: NativeEndpointError,
+    },
+    /// Foreground TUN gateway setup, loop, or teardown failure.
+    #[cfg(feature = "tun")]
+    #[error("{0}")]
+    Gateway(#[from] NativeGatewayError),
+    /// Configured `onion_http_proxy_addr` could not be parsed as a socket address.
+    #[cfg(feature = "proxy")]
+    #[error("invalid onion_http_proxy_addr: {0}")]
+    InvalidProxyAddress(#[from] std::net::AddrParseError),
+    /// Optional Cargo feature required by the active configuration is not compiled in.
+    #[error("{0}")]
+    FeatureDisabled(&'static str),
+    /// OS signal or process I/O failure.
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    /// Foreground task panicked or was cancelled unexpectedly.
+    #[error("{task} task failed: {source}")]
+    TaskJoin {
+        /// Human-readable task name.
+        task: &'static str,
+        /// Underlying Tokio join error.
+        #[source]
+        source: JoinError,
+    },
+    /// A long-lived foreground subsystem exited unexpectedly before shutdown was requested.
+    #[error("{0}")]
+    UnexpectedTaskExit(&'static str),
+    /// A shutdown step exceeded [`FOREGROUND_CLEANUP_TIMEOUT`].
+    #[error("{operation} did not finish within {timeout:?}")]
+    CleanupTimeout {
+        /// Name of the cleanup step that timed out.
+        operation: &'static str,
+        /// Configured shutdown budget.
+        timeout: Duration,
+    },
+    /// A foreground service task failed with an explicit context label.
+    #[error("{context}: {source}")]
+    Service {
+        /// Human-readable service name.
+        context: &'static str,
+        /// Underlying node error.
+        #[source]
+        source: Box<crate::error::Error>,
+    },
+    /// An external [`NativeDaemonHooks`] implementation returned a service-specific failure.
+    #[error("{0}")]
+    Hook(String),
+    /// Multiple foreground or shutdown errors occurred concurrently.
+    #[error("{0}")]
+    Combined(String),
+}
+
+impl From<crate::error::Error> for NativeDaemonError {
+    fn from(source: crate::error::Error) -> Self {
+        Self::Node(Box::new(source))
+    }
+}
+
+#[cfg(feature = "dns")]
+impl From<crate::dns_relay::OpenError> for NativeDaemonError {
+    fn from(source: crate::dns_relay::OpenError) -> Self {
+        Self::DnsRelayOpen(Box::new(source))
+    }
+}
+
+impl From<NativeEndpointError> for NativeDaemonError {
+    fn from(source: NativeEndpointError) -> Self {
+        Self::Endpoint {
+            context: "HTTP API",
+            source,
+        }
+    }
+}
+
 /// Extension hooks allowing external service binaries to attach custom DHT registrations,
 /// [`Node`] protocols or onion Kleisli backends, and cooperative shutdown steps onto the standard
 /// native node daemon lifecycle.
@@ -178,19 +282,25 @@ impl NativeNodeRunOptions {
 pub trait NativeDaemonHooks: Send + 'static {
     /// Customize [`NodeBuilder`] (e.g. via [`NodeBuilder::register_task`]) before the [`Node`] is
     /// constructed.
-    fn configure_builder(&mut self, builder: NodeBuilder) -> anyhow::Result<NodeBuilder> {
+    fn configure_builder(
+        &mut self,
+        builder: NodeBuilder,
+    ) -> std::result::Result<NodeBuilder, NativeDaemonError> {
         Ok(builder)
     }
 
     /// Install protocols, custom local RPC methods, or onion Kleisli backends on `node` before its
     /// application outlet is claimed and the listener starts.
-    async fn configure_node(&mut self, _node: &Arc<Node>) -> anyhow::Result<()> {
+    async fn configure_node(
+        &mut self,
+        _node: &Arc<Node>,
+    ) -> std::result::Result<(), NativeDaemonError> {
         Ok(())
     }
 
     /// Run service-specific cleanup after the foreground node listener and [`Node::close_owned`]
     /// have completed.
-    async fn shutdown(&mut self) -> anyhow::Result<()> {
+    async fn shutdown(&mut self) -> std::result::Result<(), NativeDaemonError> {
         Ok(())
     }
 }
@@ -201,7 +311,7 @@ impl NativeDaemonHooks for () {}
 pub async fn run_foreground_node<H: NativeDaemonHooks>(
     options: NativeNodeRunOptions,
     mut hooks: H,
-) -> anyhow::Result<()> {
+) -> std::result::Result<(), NativeDaemonError> {
     let _ = raise_nofile_soft_limit();
     let mut c = options.config;
     let pc = NodeConfig::try_from(c.clone())?;
@@ -216,7 +326,9 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
     let onion_http_proxy = onion_http_proxy_options(&c)?;
     #[cfg(not(feature = "proxy"))]
     if c.onion_http_proxy_addr.is_some() {
-        anyhow::bail!("onion_http_proxy_addr requires building with the `proxy` Cargo feature");
+        return Err(NativeDaemonError::FeatureDisabled(
+            "onion_http_proxy_addr requires building with the `proxy` Cargo feature",
+        ));
     }
     let (data_storage, measure_storage) =
         run_storage_configs(options.storage_path, options.storage_capacity, &c);
@@ -323,7 +435,7 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
             dns_relay
                 .run(dns_relay_stop.stopped())
                 .await
-                .context("DNS relay stopped")
+                .map_err(NativeDaemonError::from)
         });
     }
     #[cfg(feature = "proxy")]
@@ -333,7 +445,10 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
             tasks.spawn(async move {
                 run_onion_http_proxy(proxy_options, proxy_node, onion)
                     .await
-                    .context("Onion HTTP proxy stopped")
+                    .map_err(|source| NativeDaemonError::Service {
+                        context: "Onion HTTP proxy stopped",
+                        source: Box::new(source),
+                    })
             });
         }
         (_, onion) => drop(onion),
@@ -359,12 +474,14 @@ pub async fn run_foreground_node<H: NativeDaemonHooks>(
 async fn serve_application(
     service: impl Future<Output = ()>,
     stop: StopToken,
-) -> anyhow::Result<()> {
+) -> std::result::Result<(), NativeDaemonError> {
     service.await;
     if stop.should_stop() {
         Ok(())
     } else {
-        anyhow::bail!("application inbox closed unexpectedly")
+        Err(NativeDaemonError::UnexpectedTaskExit(
+            "application inbox closed unexpectedly",
+        ))
     }
 }
 
@@ -403,7 +520,7 @@ async fn build_node<H: NativeDaemonHooks>(
     reassembly_limits: ReassemblyLimits,
     service_offer: OptionalServiceOffer,
     hooks: &mut H,
-) -> anyhow::Result<Arc<Node>> {
+) -> std::result::Result<Arc<Node>, NativeDaemonError> {
     let stores = NodeStores::open(&data_storage, &measure_storage).await?;
     let measure =
         PeriodicMeasure::new_with_shared_clock(stores.measure, pc.clock().clone()).await?;
@@ -430,7 +547,9 @@ async fn build_node<H: NativeDaemonHooks>(
 
 /// The onion HTTP proxy the configuration asks for, if any.
 #[cfg(feature = "proxy")]
-fn onion_http_proxy_options(c: &config::Config) -> anyhow::Result<Option<OnionHttpProxyOptions>> {
+fn onion_http_proxy_options(
+    c: &config::Config,
+) -> std::result::Result<Option<OnionHttpProxyOptions>, NativeDaemonError> {
     let Some(addr) = c.onion_http_proxy_addr.as_deref() else {
         return Ok(None);
     };
@@ -484,19 +603,22 @@ pub type OptionalGatewayRunner = Option<std::convert::Infallible>;
 pub async fn start_gateway(
     runner: OptionalGatewayRunner,
     stop: StopToken,
-) -> anyhow::Result<OwnedTask<anyhow::Result<()>>> {
+) -> std::result::Result<OwnedTask<std::result::Result<(), NativeDaemonError>>, NativeDaemonError> {
     let configured = runner.is_some();
     let (started, startup) = tokio::sync::oneshot::channel();
     let mut task = OwnedTask::spawn(async move {
         #[cfg(feature = "tun")]
         match runner {
-            Some(runner) => runner.run_with_startup_barrier(stop, started).await,
-            None => std::future::pending::<anyhow::Result<()>>().await,
+            Some(runner) => runner
+                .run_with_startup_barrier(stop, started)
+                .await
+                .map_err(NativeDaemonError::from),
+            None => std::future::pending::<std::result::Result<(), NativeDaemonError>>().await,
         }
         #[cfg(not(feature = "tun"))]
         {
             let _ = (runner, stop, started);
-            std::future::pending::<anyhow::Result<()>>().await
+            std::future::pending::<std::result::Result<(), NativeDaemonError>>().await
         }
     });
     await_gateway_startup(configured, startup, &mut task).await?;
@@ -505,7 +627,7 @@ pub async fn start_gateway(
 
 /// Serve the internal API on port `internal` and the external API at `external`.
 fn spawn_apis(
-    tasks: &mut JoinSet<anyhow::Result<()>>,
+    tasks: &mut JoinSet<std::result::Result<(), NativeDaemonError>>,
     internal: u16,
     external: String,
     node: Arc<Node>,
@@ -517,24 +639,35 @@ fn spawn_apis(
     tasks.spawn(async move {
         run_internal_api_with_gateway(internal, internal_node, gateway_status, internal_security)
             .await
-            .context("internal API stopped")
+            .map_err(|source| NativeDaemonError::Endpoint {
+                context: "internal API stopped",
+                source,
+            })
     });
     tasks.spawn(async move {
         run_external_api(external, node, api_security)
             .await
-            .context("external API stopped")
+            .map_err(|source| NativeDaemonError::Endpoint {
+                context: "external API stopped",
+                source,
+            })
     });
 }
 
 /// Run the node's listener until `stop`; stopping before it is an error.
 #[doc(hidden)]
-pub fn spawn_processor(node: Arc<Node>, stop: StopToken) -> OwnedTask<anyhow::Result<()>> {
+pub fn spawn_processor(
+    node: Arc<Node>,
+    stop: StopToken,
+) -> OwnedTask<std::result::Result<(), NativeDaemonError>> {
     OwnedTask::spawn(async move {
         node.listen_with(stop.clone()).await;
         if stop.should_stop() {
             Ok(())
         } else {
-            anyhow::bail!("node processor listener stopped unexpectedly")
+            Err(NativeDaemonError::UnexpectedTaskExit(
+                "node processor listener stopped unexpectedly",
+            ))
         }
     })
 }
@@ -544,13 +677,13 @@ pub fn spawn_processor(node: Arc<Node>, stop: StopToken) -> OwnedTask<anyhow::Re
 /// and store release), and finally [`NativeDaemonHooks::shutdown`].
 async fn await_foreground_exit<H: NativeDaemonHooks>(
     stop: StopSource,
-    tasks: JoinSet<anyhow::Result<()>>,
-    gateway_task: OwnedTask<anyhow::Result<()>>,
-    processor_task: OwnedTask<anyhow::Result<()>>,
+    tasks: JoinSet<std::result::Result<(), NativeDaemonError>>,
+    gateway_task: OwnedTask<std::result::Result<(), NativeDaemonError>>,
+    processor_task: OwnedTask<std::result::Result<(), NativeDaemonError>>,
     node: Arc<Node>,
     gateway_configured: bool,
     hooks: &mut H,
-) -> anyhow::Result<()> {
+) -> std::result::Result<(), NativeDaemonError> {
     await_foreground_exit_with_signal(
         shutdown_signal(),
         stop,
@@ -570,11 +703,11 @@ async fn await_foreground_exit<H: NativeDaemonHooks>(
 #[doc(hidden)]
 pub struct ForegroundExitTasks {
     /// Background service tasks aborted immediately on shutdown.
-    pub tasks: JoinSet<anyhow::Result<()>>,
+    pub tasks: JoinSet<std::result::Result<(), NativeDaemonError>>,
     /// Gateway task.
-    pub gateway_task: OwnedTask<anyhow::Result<()>>,
+    pub gateway_task: OwnedTask<std::result::Result<(), NativeDaemonError>>,
     /// Node processor task drained cooperatively on shutdown.
-    pub processor_task: OwnedTask<anyhow::Result<()>>,
+    pub processor_task: OwnedTask<std::result::Result<(), NativeDaemonError>>,
     /// Node handle used for graceful shutdown.
     pub node: Arc<Node>,
     /// Whether the gateway was configured for this daemon.
@@ -584,11 +717,11 @@ pub struct ForegroundExitTasks {
 /// Testable signal-injected variant of `await_foreground_exit`.
 #[doc(hidden)]
 pub async fn await_foreground_exit_with_signal<H: NativeDaemonHooks>(
-    shutdown: impl Future<Output = anyhow::Result<()>>,
+    shutdown: impl Future<Output = std::result::Result<(), NativeDaemonError>>,
     stop: StopSource,
     foreground: ForegroundExitTasks,
     hooks: &mut H,
-) -> anyhow::Result<()> {
+) -> std::result::Result<(), NativeDaemonError> {
     let ForegroundExitTasks {
         mut tasks,
         mut gateway_task,
@@ -597,10 +730,10 @@ pub async fn await_foreground_exit_with_signal<H: NativeDaemonHooks>(
         gateway_configured,
     } = foreground;
     enum ForegroundExit {
-        Signal(anyhow::Result<()>),
-        Service(Option<Result<anyhow::Result<()>, JoinError>>),
-        Gateway(Result<anyhow::Result<()>, JoinError>),
-        Processor(Result<anyhow::Result<()>, JoinError>),
+        Signal(std::result::Result<(), NativeDaemonError>),
+        Service(Option<Result<std::result::Result<(), NativeDaemonError>, JoinError>>),
+        Gateway(Result<std::result::Result<(), NativeDaemonError>, JoinError>),
+        Processor(Result<std::result::Result<(), NativeDaemonError>, JoinError>),
     }
     let exit = tokio::select! {
         signal = shutdown => ForegroundExit::Signal(signal),
@@ -640,7 +773,10 @@ pub async fn await_foreground_exit_with_signal<H: NativeDaemonHooks>(
     let processor_close = node
         .close_owned_with_drain_timeout(FOREGROUND_CLEANUP_TIMEOUT)
         .await
-        .context("node close failed");
+        .map_err(|source| NativeDaemonError::Service {
+            context: "node close failed",
+            source: Box::new(source),
+        });
     combine_foreground_results(
         primary,
         gateway_cleanup,
@@ -657,7 +793,7 @@ fn configure_api_security(
     token_path_override: Option<String>,
     allowed_origin_overrides: Vec<String>,
     allow_remote_override: bool,
-) -> anyhow::Result<Arc<ApiSecurity>> {
+) -> std::result::Result<Arc<ApiSecurity>, NativeDaemonError> {
     if let Some(token_path) = token_path_override {
         config.api_token_path = Some(token_path);
     }
@@ -680,23 +816,28 @@ fn configure_api_security(
 
 /// Normalizes the exit outcome of a foreground service task from `JoinSet::join_next`.
 fn joined_service_result(
-    result: Option<Result<anyhow::Result<()>, JoinError>>,
-) -> anyhow::Result<()> {
+    result: Option<Result<std::result::Result<(), NativeDaemonError>, JoinError>>,
+) -> std::result::Result<(), NativeDaemonError> {
     match result {
         Some(Ok(result)) => result,
-        Some(Err(error)) => Err(anyhow::anyhow!("foreground service task failed: {error}")),
-        None => Err(anyhow::anyhow!("all foreground service tasks stopped")),
+        Some(Err(source)) => Err(NativeDaemonError::TaskJoin {
+            task: "foreground service",
+            source,
+        }),
+        None => Err(NativeDaemonError::UnexpectedTaskExit(
+            "all foreground service tasks stopped",
+        )),
     }
 }
 
 /// Normalizes a single joined task result, annotating join errors with `task`.
 fn joined_task_result(
-    result: Result<anyhow::Result<()>, JoinError>,
+    result: Result<std::result::Result<(), NativeDaemonError>, JoinError>,
     task: &'static str,
-) -> anyhow::Result<()> {
+) -> std::result::Result<(), NativeDaemonError> {
     match result {
         Ok(result) => result,
-        Err(error) => Err(anyhow::anyhow!("{task} task failed: {error}")),
+        Err(source) => Err(NativeDaemonError::TaskJoin { task, source }),
     }
 }
 
@@ -705,8 +846,8 @@ fn joined_task_result(
 pub async fn await_gateway_startup(
     configured: bool,
     startup: tokio::sync::oneshot::Receiver<()>,
-    gateway_task: &mut OwnedTask<anyhow::Result<()>>,
-) -> anyhow::Result<()> {
+    gateway_task: &mut OwnedTask<std::result::Result<(), NativeDaemonError>>,
+) -> std::result::Result<(), NativeDaemonError> {
     if !configured {
         return Ok(());
     }
@@ -719,55 +860,56 @@ pub async fn await_gateway_startup(
 /// Await `task` up to [`FOREGROUND_CLEANUP_TIMEOUT`], aborting on timeout.
 #[doc(hidden)]
 pub async fn await_task_cleanup(
-    task: &mut OwnedTask<anyhow::Result<()>>,
+    task: &mut OwnedTask<std::result::Result<(), NativeDaemonError>>,
     operation: &'static str,
-) -> anyhow::Result<()> {
+) -> std::result::Result<(), NativeDaemonError> {
     match tokio::time::timeout(FOREGROUND_CLEANUP_TIMEOUT, &mut *task).await {
         Ok(result) => joined_task_result(result, operation),
         Err(_) => {
             task.abort();
-            Err(anyhow::anyhow!(
-                "{operation} did not finish within {FOREGROUND_CLEANUP_TIMEOUT:?}"
-            ))
+            Err(NativeDaemonError::CleanupTimeout {
+                operation,
+                timeout: FOREGROUND_CLEANUP_TIMEOUT,
+            })
         }
     }
 }
 
-/// Aggregates all foreground run and shutdown cleanup errors into one combined result.
+/// Aggregates foreground run and shutdown cleanup errors without discarding typed identity
+/// when only a single failure occurred.
 fn combine_foreground_results(
-    primary: anyhow::Result<()>,
-    gateway_cleanup: anyhow::Result<()>,
-    processor_cleanup: anyhow::Result<()>,
-    processor_close: anyhow::Result<()>,
-    hooks_cleanup: anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let failures = [
-        primary.err().map(|error| format!("foreground: {error}")),
-        gateway_cleanup
-            .err()
-            .map(|error| format!("gateway cleanup: {error}")),
-        processor_cleanup
-            .err()
-            .map(|error| format!("processor cleanup: {error}")),
-        processor_close
-            .err()
-            .map(|error| format!("processor close: {error}")),
-        hooks_cleanup
-            .err()
-            .map(|error| format!("daemon hook shutdown: {error}")),
+    primary: std::result::Result<(), NativeDaemonError>,
+    gateway_cleanup: std::result::Result<(), NativeDaemonError>,
+    processor_cleanup: std::result::Result<(), NativeDaemonError>,
+    processor_close: std::result::Result<(), NativeDaemonError>,
+    hooks_cleanup: std::result::Result<(), NativeDaemonError>,
+) -> std::result::Result<(), NativeDaemonError> {
+    let mut errors = [
+        ("foreground", primary),
+        ("gateway cleanup", gateway_cleanup),
+        ("processor cleanup", processor_cleanup),
+        ("processor close", processor_close),
+        ("daemon hook shutdown", hooks_cleanup),
     ]
     .into_iter()
-    .flatten()
+    .filter_map(|(label, res)| res.err().map(|err| (label, err)))
     .collect::<Vec<_>>();
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(failures.join("; ")))
+    match errors.len() {
+        0 => Ok(()),
+        1 => Err(errors.remove(0).1),
+        _ => {
+            let summary = errors
+                .into_iter()
+                .map(|(label, error)| format!("{label}: {error}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(NativeDaemonError::Combined(summary))
+        }
     }
 }
 
 /// Waits for an OS termination signal (`SIGINT` or, on Unix, `SIGTERM`).
-async fn shutdown_signal() -> anyhow::Result<()> {
+async fn shutdown_signal() -> std::result::Result<(), NativeDaemonError> {
     #[cfg(unix)]
     {
         let mut terminate =

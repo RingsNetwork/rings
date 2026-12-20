@@ -1,6 +1,7 @@
 [package]
 name = "rings-crypto"
 description = "Elliptic-curve, post-quantum lattice, and stateless hash-based cryptography for Rings"
+readme = "README.md"
 keywords = ["cryptography", "ecc", "post-quantum", "ml-kem", "ml-dsa"]
 categories = ["cryptography", "wasm"]
 version.workspace = true

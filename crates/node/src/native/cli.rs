@@ -19,6 +19,7 @@ use futures::select;
 use futures::FutureExt;
 use futures::Stream;
 use rings_rpc::jsonrpc::Client as RpcClient;
+use rings_rpc::jsonrpc::RpcError;
 use rings_rpc::protos::rings_node::AcceptAnswerRequest;
 use rings_rpc::protos::rings_node::AnswerOfferRequest;
 use rings_rpc::protos::rings_node::ConnectPeerViaHttpRequest;
@@ -41,10 +42,35 @@ use crate::provider::LookupRegistryResponse;
 use crate::provider::OnionInvokeRpcRequest;
 use crate::provider::OnionInvokeRpcResponse;
 use crate::seed::Seed;
+use crate::util::loader::ResourceLoadError;
 use crate::util::loader::ResourceLoader;
 
-/// Alias about `Result<ClientOutput<T>, E>`.
-type Output<T> = anyhow::Result<ClientOutput<T>>;
+/// Typed failures returned by the native CLI JSON-RPC client wrapper.
+#[derive(Debug, thiserror::Error)]
+pub enum CliClientError {
+    /// Underlying JSON-RPC transport or server error.
+    #[error("{0}")]
+    Rpc(#[from] RpcError),
+    /// Loading a local or remote seed/resource document failed.
+    #[error("{0}")]
+    ResourceLoad(#[from] ResourceLoadError),
+    /// A counter-offer payload was passed where an answer was expected.
+    #[error(
+        "payload is a counter-offer (`ConnectStep::InitialOffer`), not an answer; \
+         answer it with `rings connect answer <counter_offer>` and pass the resulting answer \
+         to the peer's `rings connect accept`"
+    )]
+    CounterOfferPayload,
+    /// `node_info` succeeded without the expected `swarm` field.
+    #[error("node_info response did not include swarm info")]
+    MissingSwarmInfo,
+    /// Formatting a structured RPC response as JSON failed.
+    #[error("{0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Alias about `Result<ClientOutput<T>, CliClientError>`.
+type Output<T> = std::result::Result<ClientOutput<T>, CliClientError>;
 
 /// Wrap json_client send request between nodes or browsers.
 pub struct Client {
@@ -103,33 +129,32 @@ pub fn format_accept_answer_output(next_offer: Option<String>) -> Output<Option<
 
 /// Reject an encoded initiator `Message::Connect` counter-offer passed to `connect accept` with a
 /// clear operator message pointing to `rings connect answer`.
-pub fn ensure_accept_answer_is_not_counter_offer(answer: &str) -> anyhow::Result<()> {
+pub fn ensure_accept_answer_is_not_counter_offer(
+    answer: &str,
+) -> std::result::Result<(), CliClientError> {
     if matches!(
         OfferReplyKind::from_encoded_reply(answer),
         Ok(OfferReplyKind::CounterOffer)
     ) {
-        anyhow::bail!(
-            "payload is a counter-offer (`ConnectStep::InitialOffer`), not an answer; \
-             answer it with `rings connect answer <counter_offer>` and pass the resulting answer \
-             to the peer's `rings connect accept`"
-        );
+        return Err(CliClientError::CounterOfferPayload);
     }
     Ok(())
 }
 
 impl Client {
     /// Creates an unauthenticated JSON-RPC client targeting `endpoint_url`.
-    pub fn new(endpoint_url: &str) -> anyhow::Result<Self> {
-        let rpc_client =
-            RpcClient::new(endpoint_url).map_err(|error| anyhow::anyhow!("{error}"))?;
+    pub fn new(endpoint_url: &str) -> std::result::Result<Self, CliClientError> {
+        let rpc_client = RpcClient::new(endpoint_url)?;
         Ok(Self { client: rpc_client })
     }
 
     /// Creates a client for an endpoint protected by the supplied API Bearer token.
-    pub fn with_api_token(endpoint_url: &str, api_token: String) -> anyhow::Result<Self> {
-        let rpc_client = RpcClient::new(endpoint_url)
-            .and_then(|client| client.with_bearer_token(api_token))
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    pub fn with_api_token(
+        endpoint_url: &str,
+        api_token: String,
+    ) -> std::result::Result<Self, CliClientError> {
+        let rpc_client =
+            RpcClient::new(endpoint_url).and_then(|client| client.with_bearer_token(api_token))?;
         Ok(Self { client: rpc_client })
     }
 
@@ -158,8 +183,7 @@ impl Client {
                 url: url.to_string(),
                 api_token: remote_api_token,
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?
+            .await?
             .did;
 
         ClientOutput::ok(format!("Remote did: {peer_did}"), peer_did)
@@ -170,10 +194,7 @@ impl Client {
         let seed = Seed::load(source).await?;
         let req = seed.into_connect_with_seed_request();
 
-        self.client
-            .connect_with_seed(&req)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        self.client.connect_with_seed(&req).await?;
 
         ClientOutput::ok("Successful!".to_string(), ())
     }
@@ -184,8 +205,7 @@ impl Client {
             .connect_with_did(&ConnectWithDidRequest {
                 did: did.to_string(),
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+            .await?;
         ClientOutput::ok("Successful!".to_owned(), ())
     }
 
@@ -200,8 +220,7 @@ impl Client {
             .create_offer(&CreateOfferRequest {
                 did: did.to_string(),
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?
+            .await?
             .offer;
 
         ClientOutput::ok(offer.clone(), offer)
@@ -221,8 +240,7 @@ impl Client {
             .answer_offer(&AnswerOfferRequest {
                 offer: offer.to_string(),
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?
+            .await?
             .answer;
 
         format_answer_offer_output(answer)
@@ -241,22 +259,16 @@ impl Client {
             .accept_answer(&AcceptAnswerRequest {
                 answer: answer.to_string(),
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+            .await?;
 
         format_accept_answer_output(resp.next_offer)
     }
 
     /// Lists all connected peers and their status.
     ///
-    /// Returns an Output containing a formatted string representation of the list of peers if successful, or an anyhow::Error if an error occurred.
+    /// Returns an Output containing a formatted string representation of the list of peers if successful, or a [`CliClientError`] if an error occurred.
     pub async fn list_peers(&mut self) -> Output<()> {
-        let peers = self
-            .client
-            .list_peers(&ListPeersRequest {})
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?
-            .peers;
+        let peers = self.client.list_peers(&ListPeersRequest {}).await?.peers;
 
         let mut display = String::new();
         display.push_str("Did, Status\n");
@@ -278,8 +290,7 @@ impl Client {
             .disconnect(&DisconnectRequest {
                 did: did.to_string(),
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+            .await?;
 
         ClientOutput::ok("Done.".into(), ())
     }
@@ -294,8 +305,7 @@ impl Client {
                 // The wire field is base64 (binary-safe); encode the raw input bytes.
                 data: base64::encode(data.as_bytes()),
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+            .await?;
         ClientOutput::ok("Done.".into(), ())
     }
 
@@ -305,8 +315,7 @@ impl Client {
             .register_service(&RegisterServiceRequest {
                 name: name.to_string(),
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+            .await?;
         ClientOutput::ok("Done.".into(), ())
     }
 
@@ -317,8 +326,7 @@ impl Client {
             .lookup_service(&LookupServiceRequest {
                 name: name.to_string(),
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?
+            .await?
             .dids;
 
         ClientOutput::ok(dids.join("\n"), ())
@@ -331,8 +339,7 @@ impl Client {
                 topic: topic.to_string(),
                 data: data.to_string(),
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+            .await?;
         ClientOutput::ok("Done.".into(), ())
     }
 
@@ -383,13 +390,11 @@ impl Client {
         let swarm_info = self
             .client
             .node_info(&NodeInfoRequest {})
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?
+            .await?
             .swarm
-            .ok_or_else(|| anyhow::anyhow!("node_info response did not include swarm info"))?;
+            .ok_or(CliClientError::MissingSwarmInfo)?;
 
-        let display =
-            serde_json::to_string_pretty(&swarm_info).map_err(|e| anyhow::anyhow!("{}", e))?;
+        let display = serde_json::to_string_pretty(&swarm_info)?;
 
         ClientOutput::ok(display, swarm_info)
     }
@@ -408,11 +413,10 @@ impl Client {
         let resp: LookupRegistryResponse = self
             .client
             .call_raw_method("lookupRegistry", &serde_json::json!({ "topic": topic }))
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
 
         let display = if as_json {
-            serde_json::to_string_pretty(&resp).map_err(|e| anyhow::anyhow!("{e}"))?
+            serde_json::to_string_pretty(&resp)?
         } else {
             let mut lines = Vec::with_capacity(resp.elements.len().saturating_add(1));
             lines.push(format!(
@@ -444,11 +448,10 @@ impl Client {
                 service: service.unwrap_or_default().to_owned(),
                 include_expired,
             })
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
 
         let display = if as_json {
-            serde_json::to_string_pretty(&resp.exits).map_err(|e| anyhow::anyhow!("{e}"))?
+            serde_json::to_string_pretty(&resp.exits)?
         } else {
             let mut lines = Vec::with_capacity(resp.exits.len().saturating_add(1));
             lines.push("Did, Service, ExpiresAtMs, AllowedTargets".to_owned());
@@ -473,15 +476,11 @@ impl Client {
         request: &OnionInvokeRpcRequest,
         as_json: bool,
     ) -> Output<OnionInvokeRpcResponse> {
-        let resp: OnionInvokeRpcResponse = self
-            .client
-            .call_raw_method("onionInvoke", request)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let resp: OnionInvokeRpcResponse =
+            self.client.call_raw_method("onionInvoke", request).await?;
 
         if as_json {
-            let display =
-                serde_json::to_string_pretty(&resp).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let display = serde_json::to_string_pretty(&resp)?;
             ClientOutput::ok(display, resp)
         } else {
             let notice = format!(
@@ -495,7 +494,7 @@ impl Client {
 
 impl<T> ClientOutput<T> {
     /// Put display ahead to avoid moved value error.
-    pub fn ok(display: String, result: T) -> anyhow::Result<Self> {
+    pub fn ok(display: String, result: T) -> Output<T> {
         Ok(Self {
             result,
             display,
@@ -504,11 +503,7 @@ impl<T> ClientOutput<T> {
     }
 
     /// Construct a `ClientOutput` with an additional operator notice printed to stderr.
-    pub fn ok_with_stderr(
-        display: String,
-        result: T,
-        stderr_notice: String,
-    ) -> anyhow::Result<Self> {
+    pub fn ok_with_stderr(display: String, result: T, stderr_notice: String) -> Output<T> {
         Ok(Self {
             result,
             display,

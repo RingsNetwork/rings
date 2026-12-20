@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use anyhow::Context;
 use clap::ArgAction;
 use clap::Args;
 use clap::Parser;
@@ -33,13 +32,16 @@ use rings_node::onion::OnionProcessEpoch;
 use rings_node::processor::DelegationHorizon;
 use rings_node::seed::Seed;
 use rings_node::util::expand_home;
+use rings_node::util::loader::ResourceLoadError;
 use rings_node::util::loader::ResourceLoader;
 use rings_rpc::jsonrpc::Client as RpcClient;
+use rings_rpc::jsonrpc::RpcError;
 use rings_turn::TurnTicketKeyring;
 use rings_turn::TurnTicketSubject;
 use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 
+use crate::daemon::TurnServiceDaemonError;
 use crate::lookup_turn_services_via_rpc;
 use crate::mint_ice_servers_with_ticket_keyring;
 use crate::request_turn_ticket_via_rpc;
@@ -268,30 +270,133 @@ fn build_init_daemon_config(delegatee_key: PathBuf, public_ip: IpAddr) -> TurnSe
     }
 }
 
+/// Typed failures returned by the `rings-turn-service` CLI helpers and subcommands.
+#[derive(Debug, thiserror::Error)]
+pub enum TurnServiceCliError {
+    /// Invalid CLI flag or missing required configuration key.
+    #[error("{0}")]
+    InvalidArgument(String),
+    /// Filesystem or stdin I/O failure with context.
+    #[error("{context}: {source}")]
+    Io {
+        /// Operation that failed.
+        context: String,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// YAML deserialization failure with context.
+    #[error("{context}: {source}")]
+    Yaml {
+        /// Operation that failed.
+        context: String,
+        /// Underlying YAML deserialization error.
+        #[source]
+        source: Box<serde_saphyr::Error>,
+    },
+    /// YAML serialization failure with context.
+    #[error("{context}: {source}")]
+    YamlSerialize {
+        /// Operation that failed.
+        context: &'static str,
+        /// Underlying YAML serialization error.
+        #[source]
+        source: serde_saphyr::ser_error::Error,
+    },
+    /// JSON formatting failure.
+    #[error("{0}")]
+    Json(#[from] serde_json::Error),
+    /// Core delegation or crypto parsing/verification failure.
+    #[error("{context}: {source}")]
+    Core {
+        /// Operation that failed.
+        context: String,
+        /// Underlying core error.
+        #[source]
+        source: Box<rings_core::error::Error>,
+    },
+    /// Node configuration, path expansion, or API token failure.
+    #[error("{context}: {source}")]
+    Node {
+        /// Operation that failed.
+        context: String,
+        /// Underlying node error.
+        #[source]
+        source: Box<rings_node::error::Error>,
+    },
+    /// Loading a bootstrap seed document failed.
+    #[error("loading bootstrap seed {source_url}: {source}")]
+    BootstrapSeed {
+        /// Seed URL or file path.
+        source_url: String,
+        /// Underlying resource load error.
+        #[source]
+        source: ResourceLoadError,
+    },
+    /// API token loading or initialization failed.
+    #[error("{0}")]
+    ApiSecurity(#[from] rings_node::native::api_auth::ApiSecurityError),
+    /// Constructing or calling the JSON-RPC client failed.
+    #[error("{0}")]
+    Rpc(#[from] RpcError),
+    /// Parsing or using a `TurnTicketKeyring` failed.
+    #[error("{context}: {source}")]
+    Turn {
+        /// Operation that failed.
+        context: &'static str,
+        /// Underlying TURN credential error.
+        #[source]
+        source: Box<rings_core::error::Error>,
+    },
+    /// Foreground TURN service daemon failed.
+    #[error("{0}")]
+    Daemon(#[from] TurnServiceDaemonError),
+}
+
+impl From<rings_node::error::Error> for TurnServiceCliError {
+    fn from(source: rings_node::error::Error) -> Self {
+        Self::Node {
+            context: "rings-node operation failed".to_string(),
+            source: Box::new(source),
+        }
+    }
+}
+
 /// Load a [`NodeConfig`] from either a standalone `rings` `config.yaml` or the `node:` section of
 /// a `TurnServiceDaemonConfig` YAML file, resolving config-relative paths against its parent.
-fn load_node_config_any(config_path: &str) -> anyhow::Result<(PathBuf, NodeConfig)> {
-    let expanded = expand_home(Path::new(config_path))
-        .with_context(|| format!("expanding config path {config_path}"))?;
-    let raw = fs::read_to_string(&expanded)
-        .with_context(|| format!("reading config from {}", expanded.display()))?;
+fn load_node_config_any(
+    config_path: &str,
+) -> std::result::Result<(PathBuf, NodeConfig), TurnServiceCliError> {
+    let expanded =
+        expand_home(Path::new(config_path)).map_err(|source| TurnServiceCliError::Node {
+            context: format!("expanding config path {config_path}"),
+            source: Box::new(source),
+        })?;
+    let raw = fs::read_to_string(&expanded).map_err(|source| TurnServiceCliError::Io {
+        context: format!("reading config from {}", expanded.display()),
+        source,
+    })?;
     let mut node_cfg = match serde_saphyr::from_str::<NodeConfig>(&raw) {
         Ok(cfg) => cfg,
         Err(node_err) => match serde_saphyr::from_str::<TurnServiceDaemonConfig>(&raw) {
             Ok(daemon_cfg) => daemon_cfg.node,
             Err(_) => {
-                return Err(anyhow::Error::new(node_err)).with_context(|| {
-                    format!(
+                return Err(TurnServiceCliError::Yaml {
+                    context: format!(
                         "parsing {} as either rings config.yaml or TurnServiceDaemonConfig",
                         expanded.display()
-                    )
+                    ),
+                    source: Box::new(node_err),
                 });
             }
         },
     };
     node_cfg
         .resolve_paths_relative_to(&expanded)
-        .with_context(|| format!("resolving config-relative paths in {}", expanded.display()))?;
+        .map_err(|source| TurnServiceCliError::Node {
+            context: format!("resolving config-relative paths in {}", expanded.display()),
+            source: Box::new(source),
+        })?;
     Ok((expanded, node_cfg))
 }
 
@@ -299,21 +404,23 @@ fn load_node_config_any(config_path: &str) -> anyhow::Result<(PathBuf, NodeConfi
 ///
 /// When both `--endpoint-url` and an explicit `--api-token-path` that resolves without a config
 /// file are supplied, no YAML config file is required on disk.
-fn build_rpc_client(args: &NodeClientArgs) -> anyhow::Result<RpcClient> {
+fn build_rpc_client(args: &NodeClientArgs) -> std::result::Result<RpcClient, TurnServiceCliError> {
     if let (Some(endpoint_url), Some(token_path)) =
         (args.endpoint_url.as_deref(), args.api_token_path.as_deref())
     {
-        let expanded_token = expand_home(Path::new(token_path))
-            .with_context(|| format!("expanding API token path {token_path}"))?;
+        let expanded_token =
+            expand_home(Path::new(token_path)).map_err(|source| TurnServiceCliError::Node {
+                context: format!("expanding API token path {token_path}"),
+                source: Box::new(source),
+            })?;
         if expanded_token.is_absolute() || expanded_token.exists() {
-            let token = load_api_token_file(
-                expanded_token
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("API token path is not valid UTF-8"))?,
-            )?;
-            return RpcClient::new(endpoint_url)
-                .and_then(|client| client.with_bearer_token(token.into_secret()))
-                .map_err(|e| anyhow::anyhow!("{e}"));
+            let token = load_api_token_file(expanded_token.to_str().ok_or_else(|| {
+                TurnServiceCliError::InvalidArgument(
+                    "API token path is not valid UTF-8".to_string(),
+                )
+            })?)?;
+            return Ok(RpcClient::new(endpoint_url)
+                .and_then(|client| client.with_bearer_token(token.into_secret()))?);
         }
     }
 
@@ -328,65 +435,93 @@ fn build_rpc_client(args: &NodeClientArgs) -> anyhow::Result<RpcClient> {
         .as_deref()
         .or(node_cfg.api_token_path.as_deref());
     let token = load_api_token(cfg_str.as_ref(), configured_token_path)?;
-    RpcClient::new(endpoint_url)
-        .and_then(|client| client.with_bearer_token(token.into_secret()))
-        .map_err(|e| anyhow::anyhow!("{e}"))
+    Ok(RpcClient::new(endpoint_url)
+        .and_then(|client| client.with_bearer_token(token.into_secret()))?)
 }
 
 /// Read an argument string directly or from `stdin` when `-` is given.
-fn arg_or_stdin(raw: &str) -> anyhow::Result<String> {
+fn arg_or_stdin(raw: &str) -> std::result::Result<String, TurnServiceCliError> {
     if raw != "-" {
         return Ok(raw.to_string());
     }
     let mut buf = String::new();
     std::io::stdin()
         .read_to_string(&mut buf)
-        .context("reading ICE server specification from stdin")?;
+        .map_err(|source| TurnServiceCliError::Io {
+            context: "reading ICE server specification from stdin".to_string(),
+            source,
+        })?;
     Ok(buf.trim().to_string())
 }
 
 /// Load a [`DelegateeKey`] from an explicit path or from `--config`'s `delegatee_key` entry.
-fn load_delegatee_key_from_args(args: &SignArgs) -> anyhow::Result<DelegateeKey> {
+fn load_delegatee_key_from_args(
+    args: &SignArgs,
+) -> std::result::Result<DelegateeKey, TurnServiceCliError> {
     let key_path = match &args.delegatee_key {
-        Some(path) => expand_home(path)
-            .with_context(|| format!("expanding delegatee_key path {}", path.display()))?,
+        Some(path) => expand_home(path).map_err(|source| TurnServiceCliError::Node {
+            context: format!("expanding delegatee_key path {}", path.display()),
+            source: Box::new(source),
+        })?,
         None => {
             let (_cfg_path, node_cfg) = load_node_config_any(&args.config)?;
-            expand_home(Path::new(&node_cfg.delegatee_key)).with_context(|| {
-                format!("expanding delegatee_key path {}", node_cfg.delegatee_key)
+            expand_home(Path::new(&node_cfg.delegatee_key)).map_err(|source| {
+                TurnServiceCliError::Node {
+                    context: format!("expanding delegatee_key path {}", node_cfg.delegatee_key),
+                    source: Box::new(source),
+                }
             })?
         }
     };
-    let raw = fs::read_to_string(&key_path)
-        .with_context(|| format!("reading delegatee_key from {}", key_path.display()))?;
-    DelegateeKey::from_str(raw.trim())
-        .with_context(|| format!("parsing delegatee_key from {}", key_path.display()))
+    let raw = fs::read_to_string(&key_path).map_err(|source| TurnServiceCliError::Io {
+        context: format!("reading delegatee_key from {}", key_path.display()),
+        source,
+    })?;
+    DelegateeKey::from_str(raw.trim()).map_err(|source| TurnServiceCliError::Core {
+        context: format!("parsing delegatee_key from {}", key_path.display()),
+        source: Box::new(source),
+    })
 }
 
 /// Load a [`TurnTicketKeyring`] from `--ticket-key` or `turn_service.ticket_key` in `--config`.
-fn load_ticket_keyring_from_args(args: &SignArgs) -> anyhow::Result<TurnTicketKeyring> {
+fn load_ticket_keyring_from_args(
+    args: &SignArgs,
+) -> std::result::Result<TurnTicketKeyring, TurnServiceCliError> {
     if let Some(ref hex_key) = args.ticket_key {
-        return TurnTicketKeyring::from_hex_key(0, hex_key)
-            .context("parsing --ticket-key as 32-byte hex TurnTicketKeyring key");
+        return TurnTicketKeyring::from_hex_key(0, hex_key).map_err(|source| {
+            TurnServiceCliError::Turn {
+                context: "parsing --ticket-key as 32-byte hex TurnTicketKeyring key",
+                source: Box::new(source),
+            }
+        });
     }
-    let expanded = expand_home(Path::new(&args.config))
-        .with_context(|| format!("expanding config path {}", args.config))?;
-    let raw = fs::read_to_string(&expanded)
-        .with_context(|| format!("reading config from {}", expanded.display()))?;
-    let daemon_cfg: TurnServiceDaemonConfig = serde_saphyr::from_str(&raw).with_context(|| {
-        format!(
-            "parsing {} as TurnServiceDaemonConfig to read turn_service.ticket_key (or pass --ticket-key)",
-            expanded.display()
-        )
+    let expanded =
+        expand_home(Path::new(&args.config)).map_err(|source| TurnServiceCliError::Node {
+            context: format!("expanding config path {}", args.config),
+            source: Box::new(source),
+        })?;
+    let raw = fs::read_to_string(&expanded).map_err(|source| TurnServiceCliError::Io {
+        context: format!("reading config from {}", expanded.display()),
+        source,
     })?;
+    let daemon_cfg: TurnServiceDaemonConfig =
+        serde_saphyr::from_str(&raw).map_err(|source| TurnServiceCliError::Yaml {
+            context: format!(
+                "parsing {} as TurnServiceDaemonConfig to read turn_service.ticket_key (or pass --ticket-key)",
+                expanded.display()
+            ),
+            source: Box::new(source),
+        })?;
     let hex_key = daemon_cfg.turn_service.ticket_key.ok_or_else(|| {
-        anyhow::anyhow!(
+        TurnServiceCliError::InvalidArgument(format!(
             "turn_service.ticket_key is not set in {}; pass --ticket-key <64-hex-chars>",
             expanded.display()
-        )
+        ))
     })?;
-    TurnTicketKeyring::from_hex_key(0, &hex_key)
-        .context("parsing turn_service.ticket_key as 32-byte hex TurnTicketKeyring key")
+    TurnTicketKeyring::from_hex_key(0, &hex_key).map_err(|source| TurnServiceCliError::Turn {
+        context: "parsing turn_service.ticket_key as 32-byte hex TurnTicketKeyring key",
+        source: Box::new(source),
+    })
 }
 
 /// Format discovered [`TurnServiceDescriptor`]s according to CLI flags (`--json`, `--ice-servers`,
@@ -395,7 +530,7 @@ fn format_lookup_output(
     services: &[TurnServiceDescriptor],
     ice_servers_only: bool,
     as_json: bool,
-) -> anyhow::Result<String> {
+) -> std::result::Result<String, TurnServiceCliError> {
     if as_json {
         let mut items = Vec::with_capacity(services.len());
         for desc in services {
@@ -440,7 +575,7 @@ fn format_lookup_output(
 fn format_ticket_output(
     acquired: &AcquiredTurnTicket,
     as_json: bool,
-) -> anyhow::Result<(String, Option<String>)> {
+) -> std::result::Result<(String, Option<String>), TurnServiceCliError> {
     if as_json {
         let out = TicketJsonOutput {
             ice_url: acquired.ice_url.clone(),
@@ -465,29 +600,42 @@ fn run_init_command(
     output: PathBuf,
     delegatee_key: PathBuf,
     public_ip: IpAddr,
-) -> anyhow::Result<()> {
-    let expanded_output = expand_home(&output)
-        .with_context(|| format!("expanding output path {}", output.display()))?;
+) -> std::result::Result<(), TurnServiceCliError> {
+    let expanded_output = expand_home(&output).map_err(|source| TurnServiceCliError::Node {
+        context: format!("expanding output path {}", output.display()),
+        source: Box::new(source),
+    })?;
     if let Some(parent) = expanded_output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
     {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating config parent directory {}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|source| TurnServiceCliError::Io {
+            context: format!("creating config parent directory {}", parent.display()),
+            source,
+        })?;
     }
-    let stored_key = NodeConfig::key_path_for_config(&delegatee_key, &expanded_output)
-        .with_context(|| {
-            format!(
-                "normalizing delegatee_key {} against {}",
-                delegatee_key.display(),
-                expanded_output.display()
-            )
+    let stored_key =
+        NodeConfig::key_path_for_config(&delegatee_key, &expanded_output).map_err(|source| {
+            TurnServiceCliError::Node {
+                context: format!(
+                    "normalizing delegatee_key {} against {}",
+                    delegatee_key.display(),
+                    expanded_output.display()
+                ),
+                source: Box::new(source),
+            }
         })?;
     let daemon_cfg = build_init_daemon_config(PathBuf::from(stored_key), public_ip);
-    let yaml = serde_saphyr::to_string(&daemon_cfg)
-        .context("serializing TurnServiceDaemonConfig to YAML")?;
-    fs::write(&expanded_output, yaml)
-        .with_context(|| format!("writing config to {}", expanded_output.display()))?;
+    let yaml = serde_saphyr::to_string(&daemon_cfg).map_err(|source| {
+        TurnServiceCliError::YamlSerialize {
+            context: "serializing TurnServiceDaemonConfig to YAML",
+            source,
+        }
+    })?;
+    fs::write(&expanded_output, yaml).map_err(|source| TurnServiceCliError::Io {
+        context: format!("writing config to {}", expanded_output.display()),
+        source,
+    })?;
     load_or_create_api_token(&expanded_output, daemon_cfg.node.api_token_path.as_deref())?;
     tracing::info!(
         path = %expanded_output.display(),
@@ -497,27 +645,36 @@ fn run_init_command(
 }
 
 /// Execute `rings-turn-service run`.
-async fn run_daemon_command(args: RunArgs) -> anyhow::Result<()> {
-    let expanded_config = expand_home(&args.config)
-        .with_context(|| format!("expanding config path {}", args.config.display()))?;
+async fn run_daemon_command(args: RunArgs) -> std::result::Result<(), TurnServiceCliError> {
+    let expanded_config =
+        expand_home(&args.config).map_err(|source| TurnServiceCliError::Node {
+            context: format!("expanding config path {}", args.config.display()),
+            source: Box::new(source),
+        })?;
     let config_path_str = expanded_config.to_string_lossy().to_string();
-    let raw = fs::read_to_string(&expanded_config)
-        .with_context(|| format!("reading config from {}", expanded_config.display()))?;
-    let mut daemon_cfg: TurnServiceDaemonConfig = serde_saphyr::from_str(&raw)
-        .with_context(|| format!("parsing YAML config {}", expanded_config.display()))?;
+    let raw = fs::read_to_string(&expanded_config).map_err(|source| TurnServiceCliError::Io {
+        context: format!("reading config from {}", expanded_config.display()),
+        source,
+    })?;
+    let mut daemon_cfg: TurnServiceDaemonConfig =
+        serde_saphyr::from_str(&raw).map_err(|source| TurnServiceCliError::Yaml {
+            context: format!("parsing YAML config {}", expanded_config.display()),
+            source: Box::new(source),
+        })?;
     daemon_cfg
         .node
         .resolve_paths_relative_to(&expanded_config)
-        .with_context(|| {
-            format!(
+        .map_err(|source| TurnServiceCliError::Node {
+            context: format!(
                 "resolving config-relative paths in {}",
                 expanded_config.display()
-            )
+            ),
+            source: Box::new(source),
         })?;
-    if let Some(source) = args.bootstrap_seed {
-        let seed = Seed::load(source.as_str())
+    if let Some(source_url) = args.bootstrap_seed {
+        let seed = Seed::load(source_url.as_str())
             .await
-            .with_context(|| format!("loading bootstrap seed {source}"))?;
+            .map_err(|source| TurnServiceCliError::BootstrapSeed { source_url, source })?;
         daemon_cfg.node.bootstrap.peers.extend(seed.peers);
     }
     let mut options = NativeNodeRunOptions::new(config_path_str, daemon_cfg.node);
@@ -526,13 +683,17 @@ async fn run_daemon_command(args: RunArgs) -> anyhow::Result<()> {
     options.api_token_path_override = args.api_token_path;
     options.api_allowed_origins_override = args.api_allowed_origins;
     options.allow_remote_external_api_override = args.allow_remote_external_api;
-    run_turn_service_daemon(options, daemon_cfg.turn_service).await
+    run_turn_service_daemon(options, daemon_cfg.turn_service)
+        .await
+        .map_err(Into::into)
 }
 
 /// Execute `rings-turn-service sign`.
-fn run_sign_command(args: SignArgs) -> anyhow::Result<()> {
+fn run_sign_command(args: SignArgs) -> std::result::Result<(), TurnServiceCliError> {
     if args.ttl_secs == 0 {
-        anyhow::bail!("--ttl-secs must be greater than 0");
+        return Err(TurnServiceCliError::InvalidArgument(
+            "--ttl-secs must be greater than 0".to_string(),
+        ));
     }
     let raw_spec = arg_or_stdin(&args.ice_servers)?;
     let keyring = load_ticket_keyring_from_args(&args)?;
@@ -546,10 +707,17 @@ fn run_sign_command(args: SignArgs) -> anyhow::Result<()> {
             let delegation = delegatee_key.delegation();
             delegation
                 .verify_delegator_authorization_at(now_ms)
-                .context("validating delegatee_key authorization")?;
+                .map_err(|source| TurnServiceCliError::Core {
+                    context: "validating delegatee_key authorization".to_string(),
+                    source: Box::new(source),
+                })?;
             DelegationHorizon::of(&delegation)
                 .admitted_at(now_ms)
-                .context("delegatee_key expires too soon to mint TURN credentials safely")?;
+                .map_err(|source| TurnServiceCliError::Node {
+                    context: "delegatee_key expires too soon to mint TURN credentials safely"
+                        .to_string(),
+                    source: Box::new(source),
+                })?;
             let deleg_exp_ms = delegation.expires_at_ms();
             (
                 delegatee_key.delegator_did(),
@@ -564,7 +732,10 @@ fn run_sign_command(args: SignArgs) -> anyhow::Result<()> {
         TurnTicketSubject::PrincipalLease(principal_did),
         expires_at_u64,
     )
-    .context("minting stateless TURN lease credentials")?;
+    .map_err(|source| TurnServiceCliError::Node {
+        context: "minting stateless TURN lease credentials".to_string(),
+        source: Box::new(source),
+    })?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&signed)?);
     } else {
@@ -574,12 +745,12 @@ fn run_sign_command(args: SignArgs) -> anyhow::Result<()> {
 }
 
 /// Execute a parsed `rings-turn-service` CLI invocation.
-pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
+pub async fn run_cli(cli: Cli) -> std::result::Result<(), TurnServiceCliError> {
     run_command(cli.command).await
 }
 
 /// Execute a `rings-turn-service` subcommand.
-pub async fn run_command(command: Commands) -> anyhow::Result<()> {
+pub async fn run_command(command: Commands) -> std::result::Result<(), TurnServiceCliError> {
     let default_filter = match &command {
         Commands::Init { .. } | Commands::Run(_) => "info",
         Commands::Lookup(_) | Commands::Ticket(_) | Commands::Sign(_) => "error",
@@ -602,14 +773,19 @@ pub async fn run_command(command: Commands) -> anyhow::Result<()> {
             let client = build_rpc_client(&args.client)?;
             let services = lookup_turn_services_via_rpc(&client, args.include_expired)
                 .await
-                .context("looking up TURN services via running node")?;
+                .map_err(|source| TurnServiceCliError::Node {
+                    context: "looking up TURN services via running node".to_string(),
+                    source: Box::new(source),
+                })?;
             let out = format_lookup_output(&services, args.ice_servers, args.json)?;
             println!("{out}");
             Ok(())
         }
         Commands::Ticket(args) => {
             if args.ttl_secs == 0 {
-                anyhow::bail!("--ttl-secs must be greater than 0");
+                return Err(TurnServiceCliError::InvalidArgument(
+                    "--ttl-secs must be greater than 0".to_string(),
+                ));
             }
             let client = build_rpc_client(&args.client)?;
             let acquired = request_turn_ticket_via_rpc(
@@ -618,7 +794,10 @@ pub async fn run_command(command: Commands) -> anyhow::Result<()> {
                 args.target_did,
             )
             .await
-            .context("acquiring anonymous TURN ticket over onion invoke")?;
+            .map_err(|source| TurnServiceCliError::Node {
+                context: "acquiring anonymous TURN ticket over onion invoke".to_string(),
+                source: Box::new(source),
+            })?;
             let (stdout_text, stderr_notice) = format_ticket_output(&acquired, args.json)?;
             if let Some(notice) = stderr_notice {
                 eprintln!("{notice}");
