@@ -875,7 +875,8 @@ pub async fn await_task_cleanup(
     }
 }
 
-/// Aggregates all foreground run and shutdown cleanup errors into one combined result.
+/// Aggregates foreground run and shutdown cleanup errors without discarding typed identity
+/// when only a single failure occurred.
 fn combine_foreground_results(
     primary: std::result::Result<(), NativeDaemonError>,
     gateway_cleanup: std::result::Result<(), NativeDaemonError>,
@@ -883,28 +884,27 @@ fn combine_foreground_results(
     processor_close: std::result::Result<(), NativeDaemonError>,
     hooks_cleanup: std::result::Result<(), NativeDaemonError>,
 ) -> std::result::Result<(), NativeDaemonError> {
-    let failures = [
-        primary.err().map(|error| format!("foreground: {error}")),
-        gateway_cleanup
-            .err()
-            .map(|error| format!("gateway cleanup: {error}")),
-        processor_cleanup
-            .err()
-            .map(|error| format!("processor cleanup: {error}")),
-        processor_close
-            .err()
-            .map(|error| format!("processor close: {error}")),
-        hooks_cleanup
-            .err()
-            .map(|error| format!("daemon hook shutdown: {error}")),
+    let mut errors = [
+        ("foreground", primary),
+        ("gateway cleanup", gateway_cleanup),
+        ("processor cleanup", processor_cleanup),
+        ("processor close", processor_close),
+        ("daemon hook shutdown", hooks_cleanup),
     ]
     .into_iter()
-    .flatten()
+    .filter_map(|(label, res)| res.err().map(|err| (label, err)))
     .collect::<Vec<_>>();
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(NativeDaemonError::Combined(failures.join("; ")))
+    match errors.len() {
+        0 => Ok(()),
+        1 => Err(errors.remove(0).1),
+        _ => {
+            let summary = errors
+                .into_iter()
+                .map(|(label, error)| format!("{label}: {error}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(NativeDaemonError::Combined(summary))
+        }
     }
 }
 

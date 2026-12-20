@@ -317,27 +317,31 @@ async fn refresh_exit_availability(refresh: GatewayRefresh) -> Result<(), Gatewa
     }
 }
 
-/// Combines data-plane, status-updater, and teardown results without hiding any failure.
+/// Combines data-plane, status-updater, and teardown results without discarding typed identity
+/// when only a single failure occurred.
 fn combine_gateway_results(
     runtime: Result<(), GatewayError>,
     updater: Result<(), GatewayError>,
     cleanup: Result<(), GatewayError>,
 ) -> std::result::Result<(), NativeGatewayError> {
-    match (runtime, updater, cleanup) {
-        (Ok(()), Ok(()), Ok(())) => Ok(()),
-        (runtime, updater, cleanup) => {
-            let failures = [
-                runtime.err().map(|error| format!("data plane: {error}")),
-                updater
-                    .err()
-                    .map(|error| format!("status updater: {error}")),
-                cleanup.err().map(|error| format!("cleanup: {error}")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("; ");
-            Err(NativeGatewayError::Combined(failures))
+    let mut errors = [
+        ("data plane", runtime),
+        ("status updater", updater),
+        ("cleanup", cleanup),
+    ]
+    .into_iter()
+    .filter_map(|(label, res)| res.err().map(|err| (label, err)))
+    .collect::<Vec<_>>();
+    match errors.len() {
+        0 => Ok(()),
+        1 => Err(NativeGatewayError::Gateway(errors.remove(0).1)),
+        _ => {
+            let summary = errors
+                .into_iter()
+                .map(|(label, error)| format!("{label}: {error}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(NativeGatewayError::Combined(summary))
         }
     }
 }
