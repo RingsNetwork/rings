@@ -99,7 +99,6 @@
     "crates/tui/src/ui.rs::render_recent_events_table": 109,
     "crates/tui/src/ui.rs::wrap_text_for_width": 107,
     "crates/tun/src/bridge.rs::run_bridge": 152,
-    "crates/turn-service/src/tests_phase_b.rs::multi_hop_turn_over_onion_udp_preserves_middle_hop_blindness_and_tears_down_cleanly": 710,
     "crates/turn/src/server.rs::bind_listener_sockets": 173,
     "crates/turn/src/server.rs::complete_async_allocate_open": 181,
     "crates/turn/src/server.rs::handle_authenticated_allocate": 422,

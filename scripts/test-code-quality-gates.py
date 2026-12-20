@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import sys
 import tempfile
 import unittest
 
@@ -12,6 +13,8 @@ SCRIPT_PATH = pathlib.Path(__file__).with_name("check-code-quality-gates.py")
 SPEC = importlib.util.spec_from_file_location("check_code_quality_gates", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
 GATE = importlib.util.module_from_spec(SPEC)
+# Register in sys.modules before exec_module so Python 3.14+ dataclasses can resolve cls.__module__.
+sys.modules[SPEC.name] = GATE
 SPEC.loader.exec_module(GATE)
 
 
@@ -53,6 +56,31 @@ class CodeQualityGateTests(unittest.TestCase):
         prod = GATE.extract_prod_lines(src)
         self.assertEqual(len(prod), 3)
         self.assertEqual(GATE.measure_functions("crates/x/src/lib.rs", prod), {})
+
+    def test_strips_multiline_cfg_test_module_and_recognizes_tests_prefix(self) -> None:
+        body = ["    let x = 1;"] * 120
+        src = "\n".join(
+            [
+                "pub fn short_prod() {}",
+                "#[cfg(all(",
+                "    test,",
+                '    feature = "native"',
+                "))]",
+                "#[allow(",
+                "    clippy::unwrap_used",
+                ")]",
+                "mod tests {",
+                "    fn huge_test() {",
+                *body,
+                "    }",
+                "}",
+            ]
+        )
+        prod = GATE.extract_prod_lines(src)
+        self.assertEqual(len(prod), 1)
+        self.assertTrue(
+            GATE.is_test_or_vendor_path(pathlib.Path("crates/turn-service/src/tests_phase_b.rs"))
+        )
 
     def test_detects_oversized_prod_function(self) -> None:
         body = ["    let x = 1;"] * 105

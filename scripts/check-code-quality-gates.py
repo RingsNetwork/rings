@@ -48,6 +48,7 @@ def is_test_or_vendor_path(rel_path: pathlib.Path) -> bool:
     name = rel_path.name
     if (
         name.startswith("test_")
+        or name.startswith("tests_")
         or name.endswith("_test.rs")
         or name.endswith("_tests.rs")
         or name == "tests.rs"
@@ -167,6 +168,25 @@ def strip_rust_comments_and_strings(text: str) -> list[str]:
     return "".join(out).splitlines()
 
 
+def cfg_test_attr_end(clean_lines: list[str], start: int) -> int | None:
+    """If `clean_lines[start]` begins a `#[cfg(...test...)]` attribute (single- or multi-line),
+    return the 0-based index of the closing line; otherwise return None.
+    """
+    first = clean_lines[start].lstrip()
+    if not first.startswith("#[cfg("):
+        return None
+    buf = []
+    bracket_depth = 0
+    for j in range(start, len(clean_lines)):
+        line = clean_lines[j]
+        buf.append(line)
+        bracket_depth += line.count("[") - line.count("]")
+        if bracket_depth <= 0:
+            joined = " ".join(buf)
+            return j if CFG_TEST_RE.match(joined) else None
+    return None
+
+
 def extract_prod_lines(raw_text: str) -> list[tuple[int, str, str]]:
     """Return `(1-based lineno, raw_line, clean_line)` excluding `#[cfg(...test...)]` items."""
     raw_lines = raw_text.splitlines()
@@ -179,12 +199,21 @@ def extract_prod_lines(raw_text: str) -> list[tuple[int, str, str]]:
     n = len(raw_lines)
 
     while i < n:
-        if CFG_TEST_RE.match(clean_lines[i]):
+        attr_end = cfg_test_attr_end(clean_lines, i)
+        if attr_end is not None:
             # Skip attributes/blank lines attached to the #[cfg(test)] item.
-            j = i + 1
+            j = attr_end + 1
             while j < n:
                 s = clean_lines[j].strip()
                 if s == "" or s.startswith("#["):
+                    # Advance across multi-line attributes attached to the same test item.
+                    if s.startswith("#[") and s.count("[") > s.count("]"):
+                        depth_attr = s.count("[") - s.count("]")
+                        j += 1
+                        while j < n and depth_attr > 0:
+                            depth_attr += clean_lines[j].count("[") - clean_lines[j].count("]")
+                            j += 1
+                        continue
                     j += 1
                     continue
                 break
