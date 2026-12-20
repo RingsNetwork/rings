@@ -234,7 +234,7 @@ impl Client {
 
     /// Lists all connected peers and their status.
     ///
-    /// Returns an Output containing a formatted string representation of the list of peers if successful, or an anyhow::Error if an error occurred.
+    /// Returns [`ListPeersResponse`] if successful, or an [`RpcError`] if an error occurred.
     pub async fn list_peers(&self, req: &ListPeersRequest) -> Result<ListPeersResponse> {
         self.call_method(Method::ListPeers, req).await
     }
