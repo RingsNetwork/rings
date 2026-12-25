@@ -98,7 +98,7 @@ fn relayed_payload(
 
 /// A fresh session of a fresh account.
 fn session() -> Result<DelegateeKey> {
-    DelegateeKey::new_with_seckey(&SecretKey::random())
+    Ok(DelegateeKey::new_with_seckey(&SecretKey::random())?)
 }
 
 /// The frame a receiver decodes when `payload` is sent with its slots as `encoding` says.
@@ -116,7 +116,7 @@ fn received(
 
 /// `session` by reference.
 fn by_digest(session: &Delegation) -> Result<DelegationRef<'static>> {
-    session.digest().map(DelegationRef::Digest)
+    Ok(session.digest().map(DelegationRef::Digest)?)
 }
 
 /// How each slot of the frame a sender in state `sender` sends at `now_ms` for `payload`
@@ -177,7 +177,9 @@ fn admit(
     resolved: ResolvedFrame,
     now_ms: u128,
 ) -> Result<Vec<Confirmation>> {
-    let ResolvedFrame { payload, encoding } = resolved;
+    let ResolvedFrame {
+        payload, encoding, ..
+    } = resolved;
     assert!(payload.verify_transaction_and_payload(TEST_NETWORK_ID));
     receiver.admit_verified(&payload, encoding, now_ms)
 }

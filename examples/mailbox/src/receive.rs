@@ -58,6 +58,6 @@ pub async fn recipient(
         RecordAuthority::Retained,
     )
     .await
-    .map_err(RecipientError::Records)?;
+    .map_err(|e| RecipientError::Records(e.into()))?;
     Recipient::start(node, StoreInbox(store), records, DEFAULT_MAIL_POLL_INTERVAL)
 }

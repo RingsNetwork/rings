@@ -43,6 +43,21 @@ use version `1.0.0`.
   - `Delegation` verification enforces both ends of the validity window
     `[ts_ms - 3000 ms, ts_ms + ttl_ms]` under both initial (`Verify`) and cached (`Established`)
     authorization checks, rejecting post-dated delegations with `Error::DelegationNotYetValid`.
+- **Standalone layered crates & Rust API changes.**
+  - `rings-identity`, `rings-chunk`, `rings-storage`, and `rings-sphinx` are extracted as
+    standalone workspace crates with zero dependency on `rings-core` or `rings-node` (while
+    `rings-core` continues to re-export `did`, `delegation`, `chunk`, `storage`, and `utils` for
+    compatibility).
+  - `KvStorageInterface` and `KvStorageScan` (now defined in `rings-storage` and re-exported at
+    `rings_core::storage`) return `rings_storage::Result<T>` (`rings_storage::Error`) instead of
+    `rings_core::error::Result<T>`. Custom storage implementations must update their method
+    return types accordingly; `rings_core::error::Error` implements `From<rings_storage::Error>`.
+  - `rings-rpc` and `rings-tui` no longer depend on `rings-core`. Conversions from
+    `SwarmInspect`, `StorageInspect`, and `ConnectionInspect` into RPC DTOs are now exposed as
+    `rings_node::{swarm_info, storage_info, peer_info}` instead of `From<*Inspect>` impls on
+    `rings-rpc` types.
+  - `DelegatorAuthorization::Established` now requires an opaque `EstablishedDelegation` witness
+    minted by `Delegation::establish_authorization_at`.
 - **C FFI ABI (`crates/node/include/rings.h`).**
   `rings_node_new_provider_with_callback` takes an explicit capacity/written-length signer callback:
   `size_t (*signer)(const char *proof, char *out, size_t out_cap)` (`out_cap = 7856`). The callback

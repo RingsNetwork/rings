@@ -334,7 +334,11 @@ impl PeriodicMeasure {
     ) -> Result<Self, MeasureRuntimeError> {
         let spawner = Spawner::current()?;
         let storage = SharedMeasureStorage::from(storage);
-        let mut ledger = match storage.get(SNAPSHOT_KEY).await? {
+        let mut ledger = match storage
+            .get(SNAPSHOT_KEY)
+            .await
+            .map_err(rings_core::error::Error::from)?
+        {
             Some(snapshot) => MeasurementLedger::from_snapshot(snapshot)?,
             None => MeasurementLedger::new(),
         };
@@ -613,7 +617,7 @@ async fn persist_ledger_with_turn(
     let result = state.storage.put(SNAPSHOT_KEY, &snapshot).await;
     guard.armed = false;
     finish_ledger_persist(&mut lock_or_recover(&state.runtime), result.is_ok());
-    result.map_err(MeasureRuntimeError::from)
+    result.map_err(|e| MeasureRuntimeError::Storage(e.into()))
 }
 
 /// Flush the measurement ledger under `ledger_turn`.

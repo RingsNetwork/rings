@@ -87,7 +87,7 @@ async fn test_a_released_chunked_control_message_stays_ahead_of_later_control() 
     let later_frame = local_wire(noop_control_message(later), &pending.session, local)?;
     let frames = chunks
         .into_iter()
-        .map(|chunk| chunk.to_wire())
+        .map(|chunk| chunk.to_wire().map_err(Error::from))
         .chain([Ok(later_frame)])
         .collect::<Result<Vec<_>>>()?;
     let held = frames.len();

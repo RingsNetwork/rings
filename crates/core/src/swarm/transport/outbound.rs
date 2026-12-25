@@ -880,7 +880,10 @@ impl OutboundWorker {
             Some((OutboundFrame::Fragment(chunk), context)) => {
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
                 test_trace::record_emitted_fragment(self.peer, &chunk);
-                chunk.to_wire().map(|bytes| Some((bytes, context)))
+                chunk
+                    .to_wire()
+                    .map(|bytes| Some((bytes, context)))
+                    .map_err(Error::from)
             }
             Some((OutboundFrame::Control(control), context)) => {
                 control.to_wire().map(|bytes| Some((bytes, context)))

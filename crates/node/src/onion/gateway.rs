@@ -15,23 +15,26 @@ use crate::onion::session::witness::OnionSessionCondition;
 use crate::onion::session::witness::OnionSessionWitness;
 use crate::onion::tcp::OnionLocalStream;
 use crate::onion::OnionProxyTarget;
-use crate::processor::Processor;
+use crate::onion::OnionRouteProvider;
 
 /// The diagnostic a captured flow's reset carries when its session failed closed.
 const ONION_SESSION_FAILED: &str = "the onion session failed closed";
 
 /// Native connector that maps one captured target to one Rings Onion TCP stream.
 pub struct NativeOnionGatewayConnector {
-    /// Node processor used to resolve directory state and build onion routes.
-    processor: Arc<Processor>,
+    /// Route provider used to resolve directory state and build onion routes.
+    processor: Arc<dyn OnionRouteProvider>,
     /// Native onion circuit runtime handle used to open TCP sessions.
     onion: NativeOnionCircuitHandle,
 }
 
 impl NativeOnionGatewayConnector {
-    /// Bind a native processor and its installed Onion runtime: every captured flow opens a
+    /// Bind a native route provider and its installed Onion runtime: every captured flow opens a
     /// `tcp` session ([`NativeOnionCircuitHandle::open_tcp_target`]).
-    pub fn new(processor: Arc<Processor>, onion: NativeOnionCircuitHandle) -> Self {
+    pub fn new(
+        processor: Arc<impl OnionRouteProvider + 'static>,
+        onion: NativeOnionCircuitHandle,
+    ) -> Self {
         Self { processor, onion }
     }
 
@@ -71,7 +74,7 @@ impl OnionStreamConnector for NativeOnionGatewayConnector {
             .map_err(|error| Self::onion_error(flow, error))?;
         let opened = self
             .onion
-            .open_tcp_target(&self.processor, target)
+            .open_tcp_target(self.processor.as_ref(), target)
             .await
             .map_err(|error| Self::onion_error(flow, error))?;
         Ok(Box::new(NativeOnionStreamProbe(

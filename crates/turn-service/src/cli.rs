@@ -479,7 +479,7 @@ fn load_delegatee_key_from_args(
     })?;
     DelegateeKey::from_str(raw.trim()).map_err(|source| TurnServiceCliError::Core {
         context: format!("parsing delegatee_key from {}", key_path.display()),
-        source: Box::new(source),
+        source: Box::new(source.into()),
     })
 }
 
@@ -491,7 +491,7 @@ fn load_ticket_keyring_from_args(
         return TurnTicketKeyring::from_hex_key(0, hex_key).map_err(|source| {
             TurnServiceCliError::Turn {
                 context: "parsing --ticket-key as 32-byte hex TurnTicketKeyring key",
-                source: Box::new(source),
+                source: Box::new(source.into()),
             }
         });
     }
@@ -520,7 +520,7 @@ fn load_ticket_keyring_from_args(
     })?;
     TurnTicketKeyring::from_hex_key(0, &hex_key).map_err(|source| TurnServiceCliError::Turn {
         context: "parsing turn_service.ticket_key as 32-byte hex TurnTicketKeyring key",
-        source: Box::new(source),
+        source: Box::new(source.into()),
     })
 }
 
@@ -709,7 +709,7 @@ fn run_sign_command(args: SignArgs) -> std::result::Result<(), TurnServiceCliErr
                 .verify_delegator_authorization_at(now_ms)
                 .map_err(|source| TurnServiceCliError::Core {
                     context: "validating delegatee_key authorization".to_string(),
-                    source: Box::new(source),
+                    source: Box::new(source.into()),
                 })?;
             DelegationHorizon::of(&delegation)
                 .admitted_at(now_ms)

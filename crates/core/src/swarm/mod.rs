@@ -1,5 +1,4 @@
 #![deny(missing_docs)]
-
 //! This mod is the main entrance of swarm.
 
 pub mod application;
@@ -15,6 +14,7 @@ pub(crate) mod link_crypto;
 /// Non-blocking observation hooks for operator telemetry.
 pub mod observer;
 pub(crate) mod session_link;
+pub(crate) mod stabilization;
 /// The Swarm's storage API, at the application boundary.
 pub mod storage_api;
 /// Swarm transport facade, connection management, and message sending.
@@ -27,8 +27,8 @@ pub use builder::SwarmBuilder;
 /// The read-only view of one lane's send credit that [`Swarm::application_credit`] returns: the
 /// transport's type, re-exported so an application reads it through core alone.
 pub use rings_transport::core::transport::LaneCreditView;
-/// The instant from which a node can sign no frame with its own delegation (#1063).
 pub use session_link::signing_horizon_ms;
+pub use stabilization::Stabilizer;
 
 use self::callback::SwarmTransportCallback;
 use crate::delegation::DelegateeKey;
@@ -36,7 +36,6 @@ use crate::dht::Chord;
 use crate::dht::Did;
 use crate::dht::PeerRing;
 use crate::dht::PeerRingAction;
-use crate::dht::Stabilizer;
 use crate::ecc::VerificationPublicKey;
 use crate::error::Error;
 use crate::error::Result;
@@ -125,7 +124,8 @@ impl Swarm {
 
     /// Get the typed account verification public key.
     pub fn delegator_verification_pubkey(&self) -> Result<VerificationPublicKey> {
-        self.transport.delegation().delegator_verification_pubkey()
+        let d = self.transport.delegation();
+        Ok(d.delegator_verification_pubkey()?)
     }
 
     /// Return the session key this swarm currently signs with.

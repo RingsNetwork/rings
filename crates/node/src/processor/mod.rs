@@ -90,7 +90,7 @@ mod builder;
 mod config;
 /// Handshakes: by DID over the overlay, and over a peer's HTTP endpoint.
 pub(crate) mod handshake;
-mod horizon;
+use crate::horizon;
 /// Built-in and custom local JSON-RPC primitives directly on [`Node`].
 mod local_rpc;
 mod messaging;
@@ -127,8 +127,19 @@ pub use handshake::OfferReplyKind;
 pub use horizon::DelegationHorizon;
 pub(crate) use horizon::SessionKeyRing;
 pub use horizon::SigningState;
-pub(crate) use horizon::ONION_KEM_ROTATION_GRACE_MS;
 pub use horizon::SIGNING_HORIZON_LEAD_MS;
+
+impl crate::extension::ext::Extensions {
+    /// Standalone empty registry over `node` (retaining `node` for unit-test callers that drop
+    /// their local `Arc<Node>` while exercising [`Extensions`](crate::extension::ext::Extensions)
+    /// directly).
+    pub fn new(node: std::sync::Arc<Node>) -> Self {
+        let swarm = node.swarm.clone();
+        let session_keys = node.session_keys_arc().clone();
+        let tasks = node.tasks().clone();
+        Self::with_standalone_owner(&swarm, &session_keys, tasks, node)
+    }
+}
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 pub(crate) use local_rpc::BrowserDirectoryEndpoint;
 pub use local_rpc::LocalRpcMethod;
@@ -139,8 +150,6 @@ pub use local_rpc::OnionInvokeRpcResponse;
 pub use local_rpc::RegistryElementSnapshot;
 pub use local_rpc::SigningHorizonSnapshot;
 pub(crate) use registration_daemon::sleep_unless_stopped;
-pub(crate) use registry_lookup::refresh_onion_route_from_swarm;
-pub(crate) use storage::fetch_storage_entry_from_swarm_with_stop;
 pub(crate) use storage::stoppable_storage_error;
 
 /// Shared drop guard firing [`NodeTasks::stop`] only when the final [`Node`] clone drops.

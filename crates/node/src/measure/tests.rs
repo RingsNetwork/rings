@@ -90,7 +90,10 @@ impl GatedStorage {
 
 #[async_trait]
 impl KvStorageInterface<MeasurementSnapshot<Did>> for GatedStorage {
-    async fn get(&self, _key: &str) -> rings_core::error::Result<Option<MeasurementSnapshot<Did>>> {
+    async fn get(
+        &self,
+        _key: &str,
+    ) -> rings_core::storage::Result<Option<MeasurementSnapshot<Did>>> {
         Ok(lock_or_recover(&self.state.value).clone())
     }
 
@@ -98,7 +101,7 @@ impl KvStorageInterface<MeasurementSnapshot<Did>> for GatedStorage {
         &self,
         _key: &str,
         value: &MeasurementSnapshot<Did>,
-    ) -> rings_core::error::Result<()> {
+    ) -> rings_core::storage::Result<()> {
         let previous = self.state.writes.fetch_add(1, Ordering::SeqCst);
         self.state.write_permits.add_permits(1);
         if previous == 0 {
@@ -108,21 +111,23 @@ impl KvStorageInterface<MeasurementSnapshot<Did>> for GatedStorage {
         Ok(())
     }
 
-    async fn get_all(&self) -> rings_core::error::Result<Vec<(String, MeasurementSnapshot<Did>)>> {
+    async fn get_all(
+        &self,
+    ) -> rings_core::storage::Result<Vec<(String, MeasurementSnapshot<Did>)>> {
         Ok(Vec::new())
     }
 
-    async fn remove(&self, _key: &str) -> rings_core::error::Result<()> {
+    async fn remove(&self, _key: &str) -> rings_core::storage::Result<()> {
         *lock_or_recover(&self.state.value) = None;
         Ok(())
     }
 
-    async fn clear(&self) -> rings_core::error::Result<()> {
+    async fn clear(&self) -> rings_core::storage::Result<()> {
         *lock_or_recover(&self.state.value) = None;
         Ok(())
     }
 
-    async fn count(&self) -> rings_core::error::Result<u32> {
+    async fn count(&self) -> rings_core::storage::Result<u32> {
         Ok(u32::from(lock_or_recover(&self.state.value).is_some()))
     }
 }
@@ -131,7 +136,10 @@ struct FailingStorage;
 
 #[async_trait]
 impl KvStorageInterface<MeasurementSnapshot<Did>> for FailingStorage {
-    async fn get(&self, _key: &str) -> rings_core::error::Result<Option<MeasurementSnapshot<Did>>> {
+    async fn get(
+        &self,
+        _key: &str,
+    ) -> rings_core::storage::Result<Option<MeasurementSnapshot<Did>>> {
         Ok(None)
     }
 
@@ -139,25 +147,27 @@ impl KvStorageInterface<MeasurementSnapshot<Did>> for FailingStorage {
         &self,
         _key: &str,
         _value: &MeasurementSnapshot<Did>,
-    ) -> rings_core::error::Result<()> {
-        Err(CoreError::ServiceIOError(std::io::Error::other(
-            "store unavailable",
-        )))
+    ) -> rings_core::storage::Result<()> {
+        Err(rings_core::storage::Error::ServiceIOError(
+            std::io::Error::other("store unavailable"),
+        ))
     }
 
-    async fn get_all(&self) -> rings_core::error::Result<Vec<(String, MeasurementSnapshot<Did>)>> {
+    async fn get_all(
+        &self,
+    ) -> rings_core::storage::Result<Vec<(String, MeasurementSnapshot<Did>)>> {
         Ok(Vec::new())
     }
 
-    async fn remove(&self, _key: &str) -> rings_core::error::Result<()> {
+    async fn remove(&self, _key: &str) -> rings_core::storage::Result<()> {
         Ok(())
     }
 
-    async fn clear(&self) -> rings_core::error::Result<()> {
+    async fn clear(&self) -> rings_core::storage::Result<()> {
         Ok(())
     }
 
-    async fn count(&self) -> rings_core::error::Result<u32> {
+    async fn count(&self) -> rings_core::storage::Result<u32> {
         Ok(0)
     }
 }
@@ -201,7 +211,10 @@ impl TransientStorage {
 
 #[async_trait]
 impl KvStorageInterface<MeasurementSnapshot<Did>> for TransientStorage {
-    async fn get(&self, _key: &str) -> rings_core::error::Result<Option<MeasurementSnapshot<Did>>> {
+    async fn get(
+        &self,
+        _key: &str,
+    ) -> rings_core::storage::Result<Option<MeasurementSnapshot<Did>>> {
         Ok(lock_or_recover(&self.state.value).clone())
     }
 
@@ -209,33 +222,35 @@ impl KvStorageInterface<MeasurementSnapshot<Did>> for TransientStorage {
         &self,
         _key: &str,
         value: &MeasurementSnapshot<Did>,
-    ) -> rings_core::error::Result<()> {
+    ) -> rings_core::storage::Result<()> {
         let previous = self.state.attempts.fetch_add(1, Ordering::SeqCst);
         self.state.attempt_permits.add_permits(1);
         if previous < self.state.failures_before_success {
-            return Err(CoreError::ServiceIOError(std::io::Error::other(
-                "store unavailable",
-            )));
+            return Err(rings_core::storage::Error::ServiceIOError(
+                std::io::Error::other("store unavailable"),
+            ));
         }
         *lock_or_recover(&self.state.value) = Some(value.clone());
         Ok(())
     }
 
-    async fn get_all(&self) -> rings_core::error::Result<Vec<(String, MeasurementSnapshot<Did>)>> {
+    async fn get_all(
+        &self,
+    ) -> rings_core::storage::Result<Vec<(String, MeasurementSnapshot<Did>)>> {
         Ok(Vec::new())
     }
 
-    async fn remove(&self, _key: &str) -> rings_core::error::Result<()> {
+    async fn remove(&self, _key: &str) -> rings_core::storage::Result<()> {
         *lock_or_recover(&self.state.value) = None;
         Ok(())
     }
 
-    async fn clear(&self) -> rings_core::error::Result<()> {
+    async fn clear(&self) -> rings_core::storage::Result<()> {
         *lock_or_recover(&self.state.value) = None;
         Ok(())
     }
 
-    async fn count(&self) -> rings_core::error::Result<u32> {
+    async fn count(&self) -> rings_core::storage::Result<u32> {
         Ok(u32::from(lock_or_recover(&self.state.value).is_some()))
     }
 }
@@ -1144,7 +1159,7 @@ async fn slow_storage_writes_do_not_trigger_slow_async_lock_warnings() {
         async fn get(
             &self,
             _key: &str,
-        ) -> rings_core::error::Result<Option<MeasurementSnapshot<Did>>> {
+        ) -> rings_core::storage::Result<Option<MeasurementSnapshot<Did>>> {
             Ok(lock_or_recover(&self.value).clone())
         }
 
@@ -1152,7 +1167,7 @@ async fn slow_storage_writes_do_not_trigger_slow_async_lock_warnings() {
             &self,
             _key: &str,
             value: &MeasurementSnapshot<Did>,
-        ) -> rings_core::error::Result<()> {
+        ) -> rings_core::storage::Result<()> {
             tokio::time::sleep(Duration::from_millis(650)).await;
             self.writes.fetch_add(1, Ordering::SeqCst);
             *lock_or_recover(&self.value) = Some(value.clone());
@@ -1161,19 +1176,19 @@ async fn slow_storage_writes_do_not_trigger_slow_async_lock_warnings() {
 
         async fn get_all(
             &self,
-        ) -> rings_core::error::Result<Vec<(String, MeasurementSnapshot<Did>)>> {
+        ) -> rings_core::storage::Result<Vec<(String, MeasurementSnapshot<Did>)>> {
             Ok(Vec::new())
         }
 
-        async fn remove(&self, _key: &str) -> rings_core::error::Result<()> {
+        async fn remove(&self, _key: &str) -> rings_core::storage::Result<()> {
             Ok(())
         }
 
-        async fn clear(&self) -> rings_core::error::Result<()> {
+        async fn clear(&self) -> rings_core::storage::Result<()> {
             Ok(())
         }
 
-        async fn count(&self) -> rings_core::error::Result<u32> {
+        async fn count(&self) -> rings_core::storage::Result<u32> {
             Ok(0)
         }
     }

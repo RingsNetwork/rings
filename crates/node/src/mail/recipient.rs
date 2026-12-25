@@ -135,6 +135,7 @@ where K: KvStorageInterface<StoredMail> + MaybeSendSync
         self.store
             .put(&format!("mail-{}", mail.mail_id), &stored)
             .await
+            .map_err(Into::into)
     }
 }
 
@@ -603,14 +604,14 @@ where
             .records
             .get_all()
             .await
-            .map_err(RecipientError::Records)?
+            .map_err(|e| RecipientError::Records(e.into()))?
             .into_iter()
             .partition(|(_, record)| record.outlived_at(now_ms));
         for (name, _) in expired {
             self.records
                 .remove(&name)
                 .await
-                .map_err(RecipientError::Records)?;
+                .map_err(|e| RecipientError::Records(e.into()))?;
         }
         Ok(retained.into_iter().collect())
     }
@@ -626,7 +627,7 @@ where
         self.records
             .put(&name, &record)
             .await
-            .map_err(RecipientError::Records)?;
+            .map_err(|e| RecipientError::Records(e.into()))?;
         records.insert(name, record);
         Ok(())
     }

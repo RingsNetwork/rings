@@ -7,21 +7,21 @@ use std::sync::RwLock;
 
 use rand::CryptoRng;
 use rand::RngCore;
-use rings_core::crypto::hybrid::kem::Secp256k1MlKem768Ciphertext;
-use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
-use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
-use rings_core::delegation::Account;
-use rings_core::delegation::DelegateeKey;
-use rings_core::delegation::Delegation;
-use rings_core::dht::Did;
-use rings_core::ecc::keccak256;
-use rings_core::ecc::keys::SigningSecretKey;
-use rings_core::ecc::SecretKey;
-use rings_core::error::Error;
-use rings_core::error::Result;
-use rings_core::utils::SharedClock;
-use rings_core::utils::SystemClock;
-use rings_core::utils::SystemEntropy;
+use rings_crypto::ecc::keccak256;
+use rings_crypto::ecc::SecretKey;
+use rings_crypto::hybrid::kem::Secp256k1MlKem768Ciphertext;
+use rings_crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use rings_crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
+use rings_identity::delegation::Account;
+use rings_identity::delegation::DelegateeKey;
+use rings_identity::delegation::Delegation;
+use rings_identity::did::Did;
+use rings_identity::keys::SigningSecretKey;
+use rings_identity::utils::SharedClock;
+use rings_identity::utils::SystemClock;
+use rings_identity::utils::SystemEntropy;
+use rings_identity::Error;
+use rings_identity::Result;
 use serde::Deserialize;
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -132,7 +132,7 @@ impl TurnClientProof {
             Self::Account { account, signature } => {
                 if !account.verify(transcript, signature) {
                     return Err(Error::Crypto(
-                        rings_core::crypto::error::CryptoError::VerifySignatureFailed,
+                        rings_crypto::error::CryptoError::VerifySignatureFailed,
                     ));
                 }
                 Ok((account.did(), u64::MAX))
@@ -913,7 +913,7 @@ impl TurnTicketAuthority {
         let (did, auth_cap_ms) = auth.verify_at(&transcript, now_ms)?;
         if !is_admitted(did) {
             return Err(Error::Crypto(
-                rings_core::crypto::error::CryptoError::VerifySignatureFailed,
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
             ));
         }
         let requested_exp =
@@ -948,7 +948,7 @@ impl TurnTicketAuthority {
         let (did, auth_cap_ms) = auth.verify_at(&transcript, now_ms)?;
         if !is_admitted(did) {
             return Err(Error::Crypto(
-                rings_core::crypto::error::CryptoError::VerifySignatureFailed,
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
             ));
         }
         let mut exp = match ttl_ms {
@@ -1007,7 +1007,7 @@ impl TurnTicketMinter for TurnTicketAuthority {
     ) -> Result<IssuedTurnTicket> {
         if server_kem_pubkey != self.server_kem_pubkey() {
             return Err(Error::Crypto(
-                rings_core::crypto::error::CryptoError::InvalidPublicKey,
+                rings_crypto::error::CryptoError::InvalidPublicKey,
             ));
         }
         if request.intent.requires_reservation() {

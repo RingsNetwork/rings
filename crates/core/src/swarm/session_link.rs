@@ -77,6 +77,8 @@ use std::collections::VecDeque;
 
 use crate::delegation::Delegation;
 use crate::delegation::DelegationDigest;
+use crate::delegation::DelegatorAuthorization;
+use crate::delegation::EstablishedDelegation;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::DelegationRef;
@@ -234,10 +236,20 @@ impl DelegationTable<Option<Lease>> {
     }
 }
 
+/// Receiver-side lease annotation pairing a [`Lease`] with the opaque [`EstablishedDelegation`]
+/// witness minted when the delegation's delegator signature verified at admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeasedDelegation {
+    /// Active lease window on the receiver's clock.
+    lease: Lease,
+    /// Opaque witness proving the delegator signature for this delegation was verified.
+    witness: EstablishedDelegation,
+}
+
 /// The receiver's admission: a lease is never evicted before its grace ends.
-impl DelegationTable<Lease> {
-    /// Hold `delegation` under `digest` with `lease` if fewer than `room` entries are held once
-    /// every lease past its grace at `now_ms` is reclaimed. Post: `true` iff it was added.
+impl DelegationTable<LeasedDelegation> {
+    /// Hold `delegation` under `digest` with `annotation` if fewer than `room` entries are held
+    /// once every lease past its grace at `now_ms` is reclaimed. Post: `true` iff it was added.
     ///
     /// Pre: `digest = delegation.digest()`, the table does not hold `digest`, and
     /// `room <= capacity`.
@@ -246,11 +258,11 @@ impl DelegationTable<Lease> {
         room: usize,
         digest: DelegationDigest,
         delegation: Delegation,
-        lease: Lease,
+        annotation: LeasedDelegation,
         now_ms: u128,
     ) -> bool {
         if self.entries.len() >= room {
-            self.evict(|entry| entry.annotation.is_reclaimable_at(now_ms));
+            self.evict(|entry| entry.annotation.lease.is_reclaimable_at(now_ms));
         }
         if self.entries.len() >= room {
             return false;
@@ -258,7 +270,7 @@ impl DelegationTable<Lease> {
         self.entries.push_back(TableEntry {
             digest,
             delegation,
-            annotation: lease,
+            annotation,
         });
         true
     }
@@ -501,13 +513,16 @@ impl From<Confirmation> for LinkControl {
     }
 }
 
-/// A frame the receiver resolved: the self-contained payload, not yet verified, and how each
-/// active slot travelled, which is what [`DelegationLessor::admit_verified`] may learn from it.
+/// A frame the receiver resolved: the self-contained payload, not yet verified, how each
+/// active slot travelled, and the delegator authorization witness per slot.
 pub(crate) struct ResolvedFrame {
     /// The self-contained payload; not yet verified.
     pub(crate) payload: MessagePayload,
     /// How each active slot travelled.
     pub(crate) encoding: PacketSlots<SlotEncoding>,
+    /// Delegator authorization per active slot: `Verify` for inline slots and
+    /// `Established(witness)` for slots resolved from this link's lessor table.
+    pub(crate) authorization: PacketSlots<DelegatorAuthorization>,
 }
 
 /// What became of a frame on a link: resolved, or missed with the digests the table lacks.
@@ -522,8 +537,8 @@ pub(crate) enum Resolution {
 /// The receiving end of one link: the delegations it has carried inline, each under the lease
 /// this end granted. See the module documentation for the laws.
 pub(crate) struct DelegationLessor {
-    /// Delegations cached from inline frames together with the leases granted for them.
-    leases: DelegationTable<Lease>,
+    /// Delegations cached from inline frames together with their leases and verification witnesses.
+    leases: DelegationTable<LeasedDelegation>,
 }
 
 impl DelegationLessor {
@@ -551,6 +566,15 @@ impl DelegationLessor {
             return Resolution::Missed(missing);
         }
         let encoding = frame.delegation_refs().map(DelegationRef::encoding);
+        let authorization = frame.delegation_refs().map(|slot| match slot {
+            DelegationRef::Inline(_) => DelegatorAuthorization::Verify,
+            DelegationRef::Digest(digest) => self
+                .leases
+                .get(*digest)
+                .map_or(DelegatorAuthorization::Verify, |entry| {
+                    DelegatorAuthorization::Established(entry.annotation.witness)
+                }),
+        });
         let resolved = frame.resolve_on_link(link_peer, |delegation| match delegation {
             DelegationRef::Inline(delegation) => Ok(delegation.into_owned()),
             DelegationRef::Digest(digest) => self
@@ -560,7 +584,11 @@ impl DelegationLessor {
                 .ok_or(digest),
         });
         match resolved {
-            Ok(payload) => Resolution::Resolved(Box::new(ResolvedFrame { payload, encoding })),
+            Ok(payload) => Resolution::Resolved(Box::new(ResolvedFrame {
+                payload,
+                encoding,
+                authorization,
+            })),
             Err(digest) => Resolution::Missed(Digests::from([digest])),
         }
     }
@@ -587,10 +615,35 @@ impl DelegationLessor {
     /// Pre: `payload` verified at `now_ms`, so each of its delegations is a live, authorized
     /// delegation (and when `Forwarded`, `origin != hop`); `encoding` is the
     /// [`ResolvedFrame::encoding`] it was resolved with.
+    /// Test helper that mints authorization witnesses for `payload`'s delegations and delegates to
+    /// [`Self::admit_verified_with_witnesses`].
+    #[cfg(test)]
     pub(crate) fn admit_verified(
         &mut self,
         payload: &MessagePayload,
         encoding: PacketSlots<SlotEncoding>,
+        now_ms: u128,
+    ) -> Result<Vec<Confirmation>> {
+        let witnesses = match payload.delegations() {
+            PacketSlots::OriginOnly(delegation) => PacketSlots::OriginOnly(
+                delegation.establish_authorization_at(delegation.created_at_ms())?,
+            ),
+            PacketSlots::Forwarded { origin, hop } => PacketSlots::Forwarded {
+                origin: origin.establish_authorization_at(origin.created_at_ms())?,
+                hop: hop.establish_authorization_at(hop.created_at_ms())?,
+            },
+        };
+        self.admit_verified_with_witnesses(payload, encoding, witnesses, now_ms)
+    }
+
+    /// Learn from a frame that verified at `now_ms`, reusing the pre-verified
+    /// [`EstablishedDelegation`] `witnesses` produced during frame verification so no signature
+    /// verification runs under the session-link mutex.
+    pub(crate) fn admit_verified_with_witnesses(
+        &mut self,
+        payload: &MessagePayload,
+        encoding: PacketSlots<SlotEncoding>,
+        witnesses: PacketSlots<EstablishedDelegation>,
         now_ms: u128,
     ) -> Result<Vec<Confirmation>> {
         let origin_only_room = if payload.forwarder.is_some() {
@@ -598,43 +651,57 @@ impl DelegationLessor {
         } else {
             LESSOR_TABLE_CAPACITY
         };
-        let (first, second) = match (payload.delegations(), encoding) {
-            (PacketSlots::OriginOnly(delegation), PacketSlots::OriginOnly(enc)) => {
-                (Some((delegation, enc, origin_only_room)), None)
-            }
+        let (first, second) = match (payload.delegations(), encoding, witnesses) {
+            (
+                PacketSlots::OriginOnly(delegation),
+                PacketSlots::OriginOnly(enc),
+                PacketSlots::OriginOnly(witness),
+            ) => (Some((delegation, enc, witness, origin_only_room)), None),
             (
                 PacketSlots::Forwarded { origin, hop },
                 PacketSlots::Forwarded {
                     origin: origin_enc,
                     hop: hop_enc,
                 },
+                PacketSlots::Forwarded {
+                    origin: origin_witness,
+                    hop: hop_witness,
+                },
             ) => (
-                Some((origin, origin_enc, ORIGIN_SLOT_ROOM)),
-                Some((hop, hop_enc, LESSOR_TABLE_CAPACITY)),
+                Some((origin, origin_enc, origin_witness, ORIGIN_SLOT_ROOM)),
+                Some((hop, hop_enc, hop_witness, LESSOR_TABLE_CAPACITY)),
             ),
-            (PacketSlots::OriginOnly(_), PacketSlots::Forwarded { .. })
-            | (PacketSlots::Forwarded { .. }, PacketSlots::OriginOnly(_)) => (None, None),
+            _ => (None, None),
         };
         let mut confirm =
             Vec::with_capacity(usize::from(first.is_some()) + usize::from(second.is_some()));
-        for (delegation, encoding, room) in [first, second].into_iter().flatten() {
-            let digest = delegation.digest()?;
+        for (delegation, encoding, witness, room) in [first, second].into_iter().flatten() {
+            let digest = witness.digest();
             let granted = Lease::granted(delegation, now_ms);
             let lease = match (encoding, self.leases.get_mut(digest)) {
                 (SlotEncoding::Inline, Some(entry)) => {
-                    entry.annotation = entry.annotation.join(granted);
-                    Some(entry.annotation)
+                    entry.annotation.lease = entry.annotation.lease.join(granted);
+                    Some(entry.annotation.lease)
                 }
                 (SlotEncoding::Inline, None) => self
                     .leases
-                    .insert_within(room, digest, delegation.clone(), granted, now_ms)
+                    .insert_within(
+                        room,
+                        digest,
+                        delegation.clone(),
+                        LeasedDelegation {
+                            lease: granted,
+                            witness,
+                        },
+                        now_ms,
+                    )
                     .then_some(granted),
                 (SlotEncoding::Referenced, Some(entry)) => {
-                    let renewed = entry.annotation.join(granted);
-                    let renews =
-                        entry.annotation.wants_renewal_at(now_ms) && renewed != entry.annotation;
+                    let renewed = entry.annotation.lease.join(granted);
+                    let renews = entry.annotation.lease.wants_renewal_at(now_ms)
+                        && renewed != entry.annotation.lease;
                     renews.then(|| {
-                        entry.annotation = renewed;
+                        entry.annotation.lease = renewed;
                         renewed
                     })
                 }

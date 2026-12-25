@@ -235,19 +235,9 @@ impl OnionAdmissionUnits {
     }
 }
 
-/// Evidence of one charge, taken at `arrival_ms` by a state of this epoch; it is not bound to a
-/// particular cell or to its units (the shell's obligation, see the Charging law). It is affine: it
-/// is neither `Clone` nor `Copy`, only [`OnionAdmissionState::charge`] can build it, and
-/// [`OnionAdmissionState::admit`] consumes it. Dropping it settles an invalid `α` or a failed `γ`,
-/// which are already paid for.
-#[must_use = "a charged cell is admitted with its token, or dropped after an invalid α or γ"]
-#[derive(Debug)]
-pub(crate) struct OnionAdmissionCharge {
-    /// The cell's arrival: the monotone clock at its charge. The window is judged here.
-    arrival_ms: u128,
-    /// The epoch of the state that charged the cell.
-    epoch: OnionProcessEpoch,
-}
+mod proof;
+pub(crate) use proof::OnionAdmissionCharge;
+pub(crate) use proof::OnionAdmissionProof;
 
 /// One generation of an authenticated link from a sender DID, as the data plane numbers core's
 /// admissions of it. It is plain data, not a capability: the state keeps the set of live links.
@@ -978,7 +968,7 @@ impl OnionAdmissionState {
         now_ms: u128,
         charge: OnionAdmissionCharge,
         layer: OnionAdmissionLayer,
-    ) -> Result<(), OnionAdmissionRejection> {
+    ) -> Result<OnionAdmissionProof, OnionAdmissionRejection> {
         let OnionAdmissionCharge { arrival_ms, epoch } = charge;
         self.advance(now_ms);
         if layer.epoch != self.epoch || epoch != self.epoch {
@@ -992,7 +982,7 @@ impl OnionAdmissionState {
             return Err(OnionAdmissionRejection::Replayed);
         }
         self.replay.insert(layer.expiry, &probe);
-        Ok(())
+        Ok(OnionAdmissionProof::mint())
     }
 
     /// Advance the monotone clock to `max(now, clock)`, drop every filter whose `x` has passed,

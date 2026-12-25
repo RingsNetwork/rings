@@ -224,7 +224,7 @@ impl Entry {
     /// Generate did from topic.
     pub fn gen_did(topic: &str) -> Result<Did> {
         let hash: HashStr = topic.into();
-        let did = Did::from_str(&hash.inner());
+        let did = Did::from_str(&hash.inner()).map_err(Error::from);
         tracing::debug!("gen_did: topic: {}, did: {:?}", topic, did);
         did
     }
@@ -380,7 +380,7 @@ impl Entry {
             data,
         };
         let bytes = rings_codec::serialize(&digest).map_err(Error::CodecSerialize)?;
-        Did::try_from(HashStr::from_bytes(&bytes))
+        Ok(Did::try_from(HashStr::from_bytes(&bytes))?)
     }
 
     /// Compute the deterministic operation digest for `actor` writing `self.data`.

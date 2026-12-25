@@ -2,15 +2,15 @@
 
 use std::num::NonZeroU32;
 
+pub use rings_chunk::consts::MAX_CHUNK_ENVELOPE_OVERHEAD;
+pub use rings_chunk::consts::MIN_CHUNK_DATA;
+pub use rings_chunk::consts::TRANSPORT_MAX_SIZE;
+pub use rings_identity::consts::DEFAULT_DELEGATION_TTL_MS;
+pub use rings_identity::consts::DEFAULT_TTL_MS;
+pub use rings_identity::consts::MAX_TTL_MS;
+pub use rings_identity::consts::TS_OFFSET_TOLERANCE_MS;
 pub use rings_transport::core::transport::MIN_MAX_MESSAGE_SIZE;
 
-/// Default time-to-live in milliseconds, shared by message signatures and DHT entries.
-///
-/// A message proof is live for this long after its timestamp; a DHT entry stamped at the
-/// operation boundary is retained for this long after it was issued.
-pub const DEFAULT_TTL_MS: u64 = 600 * 1000;
-/// Maximum accepted time-to-live in milliseconds for message signatures and DHT entries.
-pub const MAX_TTL_MS: u64 = DEFAULT_TTL_MS * 10;
 /// Default retention in milliseconds of a relay inbox, the messages held for an offline peer.
 ///
 /// A peer that returns within this window after the last message held for it still receives the
@@ -19,8 +19,6 @@ pub const MAX_TTL_MS: u64 = DEFAULT_TTL_MS * 10;
 pub const DEFAULT_RELAY_INBOX_TTL_MS: u64 = 24 * 3600 * 1000;
 /// Maximum accepted retention in milliseconds of a relay inbox.
 pub const MAX_RELAY_INBOX_TTL_MS: u64 = DEFAULT_RELAY_INBOX_TTL_MS * 7;
-/// Accepted timestamp drift in milliseconds.
-pub const TS_OFFSET_TOLERANCE_MS: u128 = 3000;
 /// The forwards a fresh relay carrier holds, and the most any carrier can hold.
 ///
 /// A greedy Chord route over `N` nodes with a finger table spanning the identifier space takes
@@ -37,26 +35,6 @@ pub const LOCAL_CACHE_CAPACITY: NonZeroU32 = match NonZeroU32::new(1024) {
     Some(capacity) => capacity,
     None => unreachable!(),
 };
-/// Default session time-to-live in milliseconds.
-pub const DEFAULT_DELEGATION_TTL_MS: u64 = 30 * 24 * 3600 * 1000;
-/// Ceiling on one logical message, 60 MB. The transport channel frame size is not
-/// derived from it: the transport negotiates `max_message_size` per connection
-/// and the chunk layer sizes frames to that.
-pub const TRANSPORT_MAX_SIZE: usize = 60_000_000;
-/// Bytes reserved, per chunk, for the [`rings_transport::core::frame::FrameKind::Fragment`] link
-/// frame header and Postcard `Chunk` metadata around each fragment's payload slice (#1368).
-/// The chunk *data* size is the connection's negotiated `max_message_size` minus this reserve,
-/// so the wrapped on-wire message stays within the channel limit.
-///
-/// Derivation: the encoded size, less its chunk data, of the widest [`crate::chunk::Chunk`] frame
-/// emitted by [`crate::chunk::Chunk::to_wire`]: the 9-byte `LinkFrame` header (`"RINGS\0"` +
-/// `WIRE_VERSION` + `FrameKind::Fragment`), the `[position, total]` `[u32; 2]` header at the most
-/// chunks one message is cut into (`TRANSPORT_MAX_SIZE.div_ceil(MIN_CHUNK_DATA) = 58_594`, 3-byte
-/// Postcard varint each = 6), the varint length prefix of `MAX_CHANNEL_MESSAGE_SIZE` data bytes
-/// (3), the length-prefixed 16-byte `uuid::Uuid` (`1 + 16 = 17`), and `ts_ms` + `ttl_ms` at
-/// `u64::MAX` (10 bytes each = 20): `9 + 6 + 3 + 17 + 20 = 55`, witnessed with equality by
-/// `test_chunk_envelope_reserves_are_the_widest_framed_chunk`.
-pub const MAX_CHUNK_ENVELOPE_OVERHEAD: usize = 55;
 /// Bytes a whole `MessagePayload` `LinkFrame` encodes beyond its message's own encoding, at most:
 /// the envelope reserve of a payload sent unchunked, such as a storage hand-off batch.
 ///
@@ -102,12 +80,6 @@ const _: () = assert!(
         && MIN_MAX_MESSAGE_SIZE < 16_384,
     "MIN_MAX_MESSAGE_SIZE must match the widest keyed-link Message::Connect frame and stay below 16 KiB"
 );
-/// Smallest per-chunk *data* payload we are willing to produce. A peer that advertises a
-/// `max_message_size` so small that, after the envelope reserves, fewer than this many data bytes
-/// fit per chunk is rejected outright (`WireReserves::plan` returns `None`) rather than fragmenting a
-/// message into a huge number of near-empty chunks. This bounds the chunk count for any payload:
-/// at most `TRANSPORT_MAX_SIZE / MIN_CHUNK_DATA` chunks.
-pub const MIN_CHUNK_DATA: usize = 1024;
 /// Maximum number of encoded payloads kept in a data topic.
 pub const ENTRY_DATA_MAX_LEN: usize = 1024;
 /// Maximum number of secondary co-author add dots a data carrier may hold across all elements
@@ -247,3 +219,6 @@ const _: () = assert!(
     DATA_CARRIER_WIRE_MAX <= TRANSPORT_MAX_SIZE / 4 * 3,
     "a full carrier must fit one transport message with room for its envelope"
 );
+
+/// Maximum number of storage-repair deliveries issued per stabilization step.
+pub(crate) const STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP: usize = 1;

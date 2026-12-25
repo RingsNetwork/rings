@@ -293,7 +293,7 @@ impl OnionPipelineHandle {
     /// `pipeline.loop_class()` (#834 D4, L3).
     pub async fn invoke_pipeline(
         &self,
-        processor: &crate::processor::Processor,
+        processor: &(impl crate::onion::OnionRouteProvider + ?Sized),
         pipeline: &OnionInvokePipeline,
         input: &[u8],
     ) -> Result<Vec<u8>> {

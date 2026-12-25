@@ -26,8 +26,8 @@ use crate::onion::OnionLoopClass;
 use crate::onion::OnionProxyTarget;
 use crate::onion::OnionRoute;
 use crate::onion::OnionRouteError;
+use crate::onion::OnionRouteProvider;
 use crate::onion::OnionServiceName;
-use crate::processor::Processor;
 
 /// Native handle for TCP streams, HTTPS requests, and Kleisli pipelines over onion loops.
 #[derive(Clone)]
@@ -61,7 +61,7 @@ impl NativeOnionCircuitHandle {
     /// `pipeline.loop_class()` (#834 D4, L3).
     pub async fn invoke_pipeline(
         &self,
-        processor: &Processor,
+        processor: &(impl OnionRouteProvider + ?Sized),
         pipeline: &OnionInvokePipeline,
         input: &[u8],
     ) -> Result<Vec<u8>> {
@@ -106,7 +106,7 @@ impl NativeOnionCircuitHandle {
     /// at [`OnionLoopClass::DEFAULT`].
     pub async fn open_tcp_target(
         &self,
-        processor: &Processor,
+        processor: &(impl OnionRouteProvider + ?Sized),
         target: OnionProxyTarget,
     ) -> Result<NativeOnionOpenStream> {
         self.open_tcp_target_with_class(processor, target, OnionLoopClass::DEFAULT)
@@ -117,7 +117,7 @@ impl NativeOnionCircuitHandle {
     /// class `class` (`b`) over it.
     pub async fn open_tcp_target_with_class(
         &self,
-        processor: &Processor,
+        processor: &(impl OnionRouteProvider + ?Sized),
         target: OnionProxyTarget,
         class: OnionLoopClass,
     ) -> Result<NativeOnionOpenStream> {
@@ -171,7 +171,7 @@ impl NativeOnionCircuitHandle {
     /// datagram session at [`OnionLoopClass::DEFAULT`], awaiting the exit's bound endpoint.
     pub async fn open_udp_target(
         &self,
-        processor: &Processor,
+        processor: &(impl OnionRouteProvider + ?Sized),
         mode: OnionUdpBindMode,
     ) -> Result<NativeOnionUdpSession> {
         self.open_udp_target_with_class(processor, mode, OnionLoopClass::DEFAULT)
@@ -182,7 +182,7 @@ impl NativeOnionCircuitHandle {
     /// datagram session of loop class `class` (`b`), awaiting the exit's bound endpoint.
     pub async fn open_udp_target_with_class(
         &self,
-        processor: &Processor,
+        processor: &(impl OnionRouteProvider + ?Sized),
         mode: OnionUdpBindMode,
         class: OnionLoopClass,
     ) -> Result<NativeOnionUdpSession> {

@@ -41,7 +41,6 @@ use std::collections::HashSet;
 use crate::dht::finger::finger_lookup_backoff_ms;
 use crate::dht::finger::finger_proof_end;
 use crate::dht::finger::FINGER_LOOKUP_MIN_INTERVAL_MS;
-use crate::dht::finger_awaiting_report_deadline_for_test;
 use crate::dht::topology::stabilization_connection_budget;
 use crate::dht::topology::step;
 use crate::dht::topology::successor_head;
@@ -54,6 +53,7 @@ use crate::dht::topology::TopologyState;
 use crate::dht::topology::DEFAULT_SUCCESSOR_CAPACITY;
 use crate::dht::Did;
 use crate::dht::FingerFixRequest;
+use crate::swarm::stabilization::finger_awaiting_report_deadline_for_test;
 
 /// Search depth covering timeout, admission, retry, churn, and restart.
 ///

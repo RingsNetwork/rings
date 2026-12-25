@@ -292,9 +292,9 @@ async fn test_model_agrees_with_the_production_shell_on_an_unreferenced_close() 
 #[cfg(feature = "dummy")]
 #[tokio::test]
 async fn test_model_agrees_with_the_production_shell_on_the_unavailable_path() -> Result<()> {
-    use crate::dht::Stabilizer;
     use crate::swarm::callback::SwarmTransportCallback;
     use crate::swarm::inbox::SwarmInboxDelivery;
+    use crate::swarm::stabilization::Stabilizer;
     use crate::swarm::transport::tests::open_dummy_channel_before_transport_connected;
 
     /// Production admission of `peer` over a routable dummy transport.

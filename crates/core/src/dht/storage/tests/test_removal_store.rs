@@ -215,12 +215,16 @@ struct ParkingRemovals {
 
 #[async_trait]
 impl KvStorageInterface<RemovalRecord> for ParkingRemovals {
-    async fn get(&self, key: &str) -> Result<Option<RemovalRecord>> {
+    async fn get(&self, key: &str) -> rings_storage::Result<Option<RemovalRecord>> {
         self.inner.get(key).await
     }
 
-    async fn put(&self, key: &str, value: &RemovalRecord) -> Result<()> {
-        let gate = self.gate.lock().map_err(|_| Error::LockPoisoned)?.take();
+    async fn put(&self, key: &str, value: &RemovalRecord) -> rings_storage::Result<()> {
+        let gate = self
+            .gate
+            .lock()
+            .map_err(|_| rings_storage::Error::LockPoisoned)?
+            .take();
         if let Some((parked, release)) = gate {
             assert!(parked.send(()).is_ok(), "the test awaits the parked write");
             assert!(release.await.is_ok(), "the test releases the parked write");
@@ -228,19 +232,19 @@ impl KvStorageInterface<RemovalRecord> for ParkingRemovals {
         self.inner.put(key, value).await
     }
 
-    async fn get_all(&self) -> Result<Vec<(String, RemovalRecord)>> {
+    async fn get_all(&self) -> rings_storage::Result<Vec<(String, RemovalRecord)>> {
         self.inner.get_all().await
     }
 
-    async fn remove(&self, key: &str) -> Result<()> {
+    async fn remove(&self, key: &str) -> rings_storage::Result<()> {
         self.inner.remove(key).await
     }
 
-    async fn clear(&self) -> Result<()> {
+    async fn clear(&self) -> rings_storage::Result<()> {
         self.inner.clear().await
     }
 
-    async fn count(&self) -> Result<u32> {
+    async fn count(&self) -> rings_storage::Result<u32> {
         self.inner.count().await
     }
 }
@@ -289,8 +293,8 @@ async fn test_a_read_proceeds_while_a_remove_side_write_is_parked() -> Result<()
 }
 
 /// Construct a synthetic storage I/O error for fault injection.
-fn injected_io_error() -> Error {
-    Error::ServiceIOError(std::io::Error::other("injected storage error"))
+fn injected_io_error() -> rings_storage::Error {
+    rings_storage::Error::ServiceIOError(std::io::Error::other("injected storage error"))
 }
 
 /// Fault-injection state for [`FaultStorage`].
@@ -346,9 +350,12 @@ where V: Clone + serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 
 impl<V> KvStorageInterface<V> for FaultStorage<V>
 where V: Clone + serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static
 {
-    async fn get(&self, key: &str) -> Result<Option<V>> {
+    async fn get(&self, key: &str) -> rings_storage::Result<Option<V>> {
         let parked = {
-            let mut state = self.state.lock().map_err(|_| Error::LockPoisoned)?;
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| rings_storage::Error::LockPoisoned)?;
             if let Some((target, skip)) = state.fail_get_key.as_mut() {
                 if target == key {
                     if *skip == 0 {
@@ -372,7 +379,7 @@ where V: Clone + serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 
         self.inner.get(key).await
     }
 
-    async fn put(&self, key: &str, value: &V) -> Result<()> {
+    async fn put(&self, key: &str, value: &V) -> rings_storage::Result<()> {
         enum Action {
             FailUncommitted,
             CommitThenErr,
@@ -384,7 +391,10 @@ where V: Clone + serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 
             Normal,
         }
         let action = {
-            let mut state = self.state.lock().map_err(|_| Error::LockPoisoned)?;
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| rings_storage::Error::LockPoisoned)?;
             if let Some((commit_before_park, tx, rx)) = state.park_put.take() {
                 Action::Park {
                     commit_before_park,
@@ -426,11 +436,11 @@ where V: Clone + serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 
         }
     }
 
-    async fn get_all(&self) -> Result<Vec<(String, V)>> {
+    async fn get_all(&self) -> rings_storage::Result<Vec<(String, V)>> {
         self.inner.get_all().await
     }
 
-    async fn remove(&self, key: &str) -> Result<()> {
+    async fn remove(&self, key: &str) -> rings_storage::Result<()> {
         enum Action {
             CommitThenErr,
             Park {
@@ -441,7 +451,10 @@ where V: Clone + serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 
             Normal,
         }
         let action = {
-            let mut state = self.state.lock().map_err(|_| Error::LockPoisoned)?;
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| rings_storage::Error::LockPoisoned)?;
             if let Some((commit_before_park, tx, rx)) = state.park_remove.take() {
                 Action::Park {
                     commit_before_park,
@@ -479,11 +492,11 @@ where V: Clone + serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 
         }
     }
 
-    async fn clear(&self) -> Result<()> {
+    async fn clear(&self) -> rings_storage::Result<()> {
         self.inner.clear().await
     }
 
-    async fn count(&self) -> Result<u32> {
+    async fn count(&self) -> rings_storage::Result<u32> {
         self.inner.count().await
     }
 }

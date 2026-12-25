@@ -27,12 +27,12 @@ const FIXTURE_SESSION_TTL_MS: u64 = 86_400_000;
 /// The fixture session of the account key `account` over the delegatee key `delegatee`, both
 /// the scalar of their 64-digit hex form.
 fn fixture_session(account: &str, delegatee: &str) -> Result<DelegateeKey> {
-    DelegateeKey::from_test_keys(
+    Ok(DelegateeKey::from_test_keys(
         &SecretKey::try_from(account)?,
         SecretKey::try_from(delegatee)?,
         FIXTURE_DELEGATED_AT_MS,
         FIXTURE_SESSION_TTL_MS,
-    )
+    )?)
 }
 
 impl MessageFixture {

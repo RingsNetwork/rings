@@ -69,7 +69,7 @@ pub(crate) fn delegatee_key_with_ttl(ttl_ms: u64) -> Result<crate::delegation::D
     )
     .set_ttl(ttl_ms);
     let sig = account.sign(&builder.unsigned_proof()?)?.to_vec();
-    builder.set_delegator_signature(sig).build()
+    Ok(builder.set_delegator_signature(sig).build()?)
 }
 
 /// One SplitMix64 step: the deterministic generator behind every seeded test walk.

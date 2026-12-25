@@ -461,6 +461,8 @@ impl TransactionReplay {
             Ok(()) => storage.put_batch(&writes).await,
             Err(error) => Err(error),
         };
-        written.inspect_err(|_| self.count_persistence_failure())
+        written
+            .map_err(Error::from)
+            .inspect_err(|_| self.count_persistence_failure())
     }
 }

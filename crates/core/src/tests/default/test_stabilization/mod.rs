@@ -18,8 +18,6 @@ use crate::dht::entry::EntryKind;
 use crate::dht::Did;
 use crate::dht::EntryStorage;
 use crate::dht::PeerRingAction;
-#[cfg(all(feature = "dummy", not(target_family = "wasm")))]
-use crate::dht::StorageRepairOutcome;
 use crate::ecc::SecretKey;
 use crate::error::Error;
 use crate::error::Result;
@@ -30,6 +28,8 @@ use crate::measure::MeasurementEvent;
 use crate::measure::PeerQuality;
 use crate::measure::PeerQualityThresholds;
 use crate::storage::MemStorage;
+#[cfg(all(feature = "dummy", not(target_family = "wasm")))]
+use crate::swarm::stabilization::StorageRepairOutcome;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 use crate::swarm::transport::PEER_LIVENESS_TIMEOUT_MS;
 use crate::swarm::SwarmBuilder;

@@ -45,8 +45,7 @@ use super::Transition;
 use super::Wire;
 use crate::error::Error;
 use crate::error::Result;
-use crate::processor::Node;
-use crate::processor::SessionKeyRing;
+use crate::horizon::SessionKeyRing;
 use crate::sync_lock::lock;
 use crate::tasks::NodeTasks;
 
@@ -136,17 +135,17 @@ pub(crate) trait Handler {
 ///
 /// Holds [`Swarm`] and [`SessionKeyRing`] weakly so background tasks spawned onto [`NodeTasks`]
 /// never form an `Arc` cycle that keeps the swarm, its application outlet, or file / browser
-/// IndexedDB locks alive after the last [`Node`] handle is dropped.
+/// IndexedDB locks alive after the last [`crate::Node`] handle is dropped.
 #[derive(Clone)]
 pub(crate) struct Core {
     /// Weak reference to the node's [`Swarm`] to avoid `Arc` cycles.
     swarm: std::sync::Weak<Swarm>,
     /// Weak reference to the node's [`SessionKeyRing`] to avoid `Arc` cycles.
     session_keys: std::sync::Weak<SessionKeyRing>,
-    /// Retained only when constructed standalone via [`Extensions::new`] without an enclosing
-    /// [`Node`] owner. [`Node`] builds its internal registry via [`Extensions::for_node_parts`] so
-    /// spawned protocol tasks never form a strong `Arc<Node>` cycle.
-    _standalone_owner: Option<Arc<Node>>,
+    /// Retained only when constructed standalone via `Extensions::new` without an enclosing
+    /// owner. `Node` builds its internal registry via [`Extensions::for_node_parts`] so
+    /// spawned protocol tasks never form a strong `Arc` cycle.
+    _standalone_owner: Option<Arc<rings_runtime::maybe_send_sync!(dyn std::any::Any)>>,
     /// Local node DID.
     did: Did,
     /// Network identifier of the node's swarm.
@@ -244,20 +243,48 @@ impl Core {
             .unwrap_or_default()
     }
 
-    /// Refresh an active [`crate::onion::OnionRoute`]'s hop KEM and signing keys from the DHT
-    /// `ONLINE_NODES_TOPIC` and `ONION_EXITS_TOPIC` registries (#1404, #1410).
-    pub(crate) async fn refresh_onion_route(
+    /// DHT protocol mode of this node's live swarm, if still alive.
+    pub(crate) fn dht_protocol_mode(&self) -> Option<rings_core::message::DhtProtocolMode> {
+        self.swarm.upgrade().map(|swarm| swarm.dht_protocol_mode())
+    }
+
+    /// Fetch a DHT storage entry by `entry_key` with a bounded `timeout`, falling back to the
+    /// local storage cache if the peer set is empty or the network fetch times out.
+    pub(crate) async fn fetch_storage_entry_bounded(
         &self,
-        route: &crate::onion::OnionRoute,
-    ) -> Option<crate::onion::OnionRoute> {
+        entry_key: Did,
+        timeout: std::time::Duration,
+    ) -> Option<rings_core::dht::entry::Entry> {
+        use futures::future::Either;
+        use rings_core::lifecycle::StopSource;
+        use rings_core::message::ChordStorageInterfaceCacheChecker;
+
         let swarm = self.swarm.upgrade()?;
-        crate::processor::refresh_onion_route_from_swarm(
-            &swarm,
-            self.did,
-            self.clock.now_ms(),
-            route,
-        )
-        .await
+        if swarm.peer_dids().is_empty() {
+            return swarm.storage_check_cache(entry_key).await;
+        }
+        let stop = StopSource::new();
+        let token = stop.token();
+        let fetch = std::pin::pin!(
+            crate::swarm_storage::fetch_storage_entry_from_swarm_with_stop(
+                &swarm, entry_key, &token,
+            )
+        );
+        let timer = std::pin::pin!(async {
+            #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
+            if rings_core::dummy_simulation::epoch_ms_override().is_some() {
+                tokio::time::sleep(timeout).await;
+                return;
+            }
+            let _ = rings_runtime::sleep(timeout).await;
+        });
+        match futures::future::select(fetch, timer).await {
+            Either::Left((Ok(entry), _)) => entry,
+            Either::Left((Err(_), _)) | Either::Right(_) => {
+                stop.request_stop();
+                swarm.storage_check_cache(entry_key).await
+            }
+        }
     }
 
     /// Network identifier of this node's swarm.
@@ -669,7 +696,7 @@ where
 }
 
 /// Registry of `(Protocol, Interpret)` pairs by namespace, plus the router-internal `Core`.
-/// Cheaply cloneable and shared (interior mutability) so [`Node`] and its inbound namespace
+/// Cheaply cloneable and shared (interior mutability) so [`crate::Node`] and its inbound namespace
 /// router see the same table.
 #[derive(Clone)]
 pub struct Extensions {
@@ -678,18 +705,22 @@ pub struct Extensions {
 }
 
 impl Extensions {
-    /// Standalone empty registry over `node` (retaining `node` for unit-test callers that drop
-    /// their local `Arc<Node>` while exercising [`Extensions`] directly).
-    pub fn new(node: Arc<Node>) -> Self {
-        let mut ext =
-            Self::for_node_parts(&node.swarm, node.session_keys_arc(), node.tasks().clone());
-        ext.core._standalone_owner = Some(node);
+    /// Standalone empty registry over `swarm` and `session_keys` retaining `owner` until the
+    /// registry is dropped.
+    pub(crate) fn with_standalone_owner(
+        swarm: &Arc<Swarm>,
+        session_keys: &Arc<SessionKeyRing>,
+        tasks: NodeTasks,
+        owner: Arc<rings_runtime::maybe_send_sync!(dyn std::any::Any)>,
+    ) -> Self {
+        let mut ext = Self::for_node_parts(swarm, session_keys, tasks);
+        ext.core._standalone_owner = Some(owner);
         ext
     }
 
-    /// Empty registry referencing [`Swarm`] and [`SessionKeyRing`] weakly so [`Node`] owns its
+    /// Empty registry referencing [`Swarm`] and [`SessionKeyRing`] weakly so [`crate::Node`] owns its
     /// [`Extensions`] directly without forming an `Arc` cycle or keeping file / IndexedDB stores
-    /// locked after [`Node`] drops.
+    /// locked after [`crate::Node`] drops.
     pub(crate) fn for_node_parts(
         swarm: &Arc<Swarm>,
         session_keys: &Arc<SessionKeyRing>,

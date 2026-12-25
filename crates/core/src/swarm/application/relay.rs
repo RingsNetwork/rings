@@ -38,35 +38,7 @@ use std::sync::PoisonError;
 
 use futures::channel::oneshot;
 
-use crate::error::Result;
-use crate::message::StreamKey;
-use crate::message::Transaction;
-use crate::message::TransactionDigest;
-
-/// Complete signed transaction identity used to track relay inbox consumption (#1208).
-///
-/// Keying consumption by `(stream, sequence, digest)` instead of the caller-chosen `tx_id: Uuid`
-/// ensures that two distinct signed transactions sharing a UUID never alias in [`RelayInFlight`].
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct RelayTransactionId {
-    /// Destination-scoped stream identity `(network_id, origin_account, destination, class)`.
-    pub(crate) stream: StreamKey,
-    /// Sequence number within `stream`.
-    pub(crate) sequence: u64,
-    /// Canonical digest of the exact signed [`Transaction`].
-    pub(crate) digest: TransactionDigest,
-}
-
-impl RelayTransactionId {
-    /// Derive the complete signed transaction identity of `transaction` in `network_id`.
-    pub(crate) fn of(transaction: &Transaction, network_id: u32) -> Result<Self> {
-        Ok(Self {
-            stream: transaction.stream_key(network_id)?,
-            sequence: transaction.sequence,
-            digest: transaction.digest()?,
-        })
-    }
-}
+pub(crate) use crate::message::RelayTransactionId;
 
 /// Where one stored relay element stands toward the application.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

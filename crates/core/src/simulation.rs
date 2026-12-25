@@ -401,6 +401,7 @@ pub(crate) enum SimulationRuntimeError {
 pub(crate) struct SimulationRuntimeGuard {
     _exclusive: MutexGuard<'static, ()>,
     _entropy: rings_crypto::entropy::EntropyOverrideGuard,
+    _sim_hooks: rings_identity::utils::sim_hooks::SimHookGuard,
     _current_thread: PhantomData<Rc<()>>,
 }
 
@@ -428,9 +429,14 @@ impl SimulationRuntimeGuard {
             *runtime.borrow_mut() = Some(SimulationRuntimeState::new(seed, epoch_ms, protection));
         });
         let entropy = rings_crypto::entropy::EntropyOverrideGuard::install(try_fill_entropy_bytes);
+        let sim_hooks = rings_identity::utils::sim_hooks::SimHookGuard::install_with_uuid(
+            epoch_ms_override,
+            next_uuid_override,
+        );
         Ok(Self {
             _exclusive: exclusive,
             _entropy: entropy,
+            _sim_hooks: sim_hooks,
             _current_thread: PhantomData,
         })
     }

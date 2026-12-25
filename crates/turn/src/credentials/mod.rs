@@ -42,10 +42,10 @@ use hkdf::Hkdf;
 pub(crate) use keyring::TurnTicketKeyLease;
 pub use keyring::TurnTicketKeyRotationError;
 pub use keyring::TurnTicketKeyring;
-use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
-use rings_core::dht::Did;
-use rings_core::error::Error;
-use rings_core::error::Result;
+use rings_crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use rings_identity::did::Did;
+use rings_identity::Error;
+use rings_identity::Result;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Sha256;
@@ -163,10 +163,10 @@ impl TurnTicketSubject {
                 Ok(Self::AnonymousReservation)
             }
             SUBJECT_TAG_PRINCIPAL_RESERVATION => Ok(Self::PrincipalReservation(Did::from(
-                rings_core::ecc::PublicKeyAddress::from(did_bytes),
+                rings_crypto::ecc::PublicKeyAddress::from(did_bytes),
             ))),
             SUBJECT_TAG_PRINCIPAL_LEASE => Ok(Self::PrincipalLease(Did::from(
-                rings_core::ecc::PublicKeyAddress::from(did_bytes),
+                rings_crypto::ecc::PublicKeyAddress::from(did_bytes),
             ))),
             _ => Err(Error::Decode),
         }

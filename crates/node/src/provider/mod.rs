@@ -246,13 +246,15 @@ impl Provider {
         let mut sk_builder = DelegationBuilder::new(account, account_type);
         let proof = sk_builder
             .try_unsigned_proof()
-            .map_err(Error::InternalError)?;
+            .map_err(|e| Error::InternalError(e.into()))?;
         let sig = match signer {
             Signer::Sync(s) => s(proof)?,
             Signer::Async(s) => s(proof).await?,
         };
         sk_builder = sk_builder.set_delegator_signature(sig);
-        sk_builder.build().map_err(Error::InternalError)
+        sk_builder
+            .build()
+            .map_err(|e| Error::InternalError(e.into()))
     }
 }
 

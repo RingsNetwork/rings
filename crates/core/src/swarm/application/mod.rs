@@ -61,7 +61,6 @@ pub use queue::SharedPeerFactQueue;
 pub use queue::PEER_RUN_FACT_BOUND;
 pub(crate) use relay::RelayConsumption;
 use relay::RelayInFlight;
-pub(crate) use relay::RelayTransactionId;
 
 use crate::dht::Did;
 use crate::message::AppMessage;

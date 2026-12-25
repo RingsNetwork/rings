@@ -45,10 +45,14 @@ pub mod registration;
 pub mod release;
 // Documented by its own module docs; an outer doc would make rustdoc resolve the module's
 // intra-doc links in this scope instead of its own.
+/// Signing horizon classification and in-memory session key ring rotation.
+pub(crate) mod horizon;
 pub mod remote_endpoint;
 mod rpc_dto;
 mod rpc_impl;
 pub mod seed;
+/// Low-level stoppable DHT storage fetch helpers shared across node subsystems.
+mod swarm_storage;
 /// Synchronous mutex locking helpers with unified poison-error mapping.
 mod sync_lock;
 mod tasks;
@@ -62,3 +66,6 @@ pub use node::Node;
 pub use node::NodeBuilder;
 pub use node::NodeConfig;
 pub use node::NodeConfigSerialized;
+pub use rpc_dto::peer_info;
+pub use rpc_dto::storage_info;
+pub use rpc_dto::swarm_info;

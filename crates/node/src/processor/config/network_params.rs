@@ -118,7 +118,7 @@ fn derive_session_ice_servers(
 ) -> Result<String> {
     minter
         .issue_ice_servers(delegatee_key, spec)
-        .map_err(Error::CoreError)
+        .map_err(Error::from)
 }
 
 /// Exchange static account-scoped `?kem=` TURN templates via `minter` using `account_key`.
@@ -129,7 +129,7 @@ fn derive_account_ice_servers(
 ) -> Result<String> {
     minter
         .issue_ice_servers(account_key, spec)
-        .map_err(Error::CoreError)
+        .map_err(Error::from)
 }
 
 /// Instantiates the platform's built-in transport (or dummy transport when enabled) using `signed_credentials`.

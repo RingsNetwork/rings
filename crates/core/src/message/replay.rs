@@ -723,7 +723,7 @@ impl TransactionReplay {
                 self.count_persistence_failure();
                 Error::TransactionReplayPersistence {
                     operation: "load",
-                    source: Arc::new(source),
+                    source: Arc::new(source.into()),
                 }
             })?;
             let (restored, retired_keys) = restore_with_retired(records, record_naming(storage));
@@ -735,7 +735,7 @@ impl TransactionReplay {
                         self.count_persistence_failure();
                         Error::TransactionReplayPersistence {
                             operation: "load",
-                            source: Arc::new(source),
+                            source: Arc::new(source.into()),
                         }
                     })?;
             }

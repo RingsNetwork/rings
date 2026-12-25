@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
-use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
-use rings_core::dht::Did;
-use rings_core::utils::SharedClock;
-use rings_core::utils::SystemClock;
+use rings_crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use rings_crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
+use rings_identity::did::Did;
+use rings_identity::utils::SharedClock;
+use rings_identity::utils::SystemClock;
 use turn::auth::generate_auth_key;
 use turn::auth::AuthHandler;
 
@@ -226,7 +226,7 @@ impl DelegationAuthHandler {
         let (claims, key_lease) = self.authority.open_ticket_with_lease(&ticket)?;
         let now_ms = self.clock.now_ms();
         if !established_allocation && claims.is_expired_at(now_ms) {
-            return Err(TurnError::Core(rings_core::error::Error::DelegationExpired));
+            return Err(TurnError::Core(rings_identity::Error::DelegationExpired));
         }
         if let Some(did) = claims.subject.did() {
             if !self.policy.is_admitted(did) {
@@ -253,21 +253,21 @@ impl TurnTicketMinter for DelegationAuthHandler {
         &self,
         server_kem_pubkey: &Secp256k1MlKem768PublicKey,
         request: &TurnTicketControlRequest,
-    ) -> rings_core::error::Result<IssuedTurnTicket> {
+    ) -> rings_identity::Result<IssuedTurnTicket> {
         if server_kem_pubkey != self.server_kem_pubkey() {
-            return Err(rings_core::error::Error::Crypto(
-                rings_core::crypto::error::CryptoError::InvalidPublicKey,
+            return Err(rings_identity::Error::Crypto(
+                rings_crypto::error::CryptoError::InvalidPublicKey,
             ));
         }
         if request.intent.requires_reservation() {
-            return Err(rings_core::error::Error::InvalidMessage(
+            return Err(rings_identity::Error::InvalidMessage(
                 "TurnTicketMinter only issues PrincipalLease tickets; use TurnServer::issue_control_ticket for single-use reservations"
                     .to_string(),
             ));
         }
         let (issued, _) = self.issue_ticket(request, None).map_err(|err| match err {
             TurnError::Core(core_err) => core_err,
-            other => rings_core::error::Error::InvalidMessage(other.to_string()),
+            other => rings_identity::Error::InvalidMessage(other.to_string()),
         })?;
         Ok(issued)
     }

@@ -25,10 +25,10 @@ use crate::dht::relay_holder::RelayHolder;
 use crate::dht::relay_holder::RelayNeighborhood;
 use crate::dht::relay_holder::RelaySegment;
 use crate::dht::topology::TopologyState;
+use crate::dht::types::OperationDigest;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::OperationDigest;
 
 /// A relay hold this node wrote and keeps until a holder acknowledges it.
 #[derive(Debug)]

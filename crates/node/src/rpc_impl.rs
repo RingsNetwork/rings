@@ -97,7 +97,12 @@ impl_node_rpc! {
     }
 
     (ListPeersRequest => ListPeersResponse) (self, _req) {
-        let peers = self.swarm.peers().into_iter().map(Into::into).collect();
+        let peers = self
+            .swarm
+            .peers()
+            .into_iter()
+            .map(crate::rpc_dto::peer_info)
+            .collect();
         Ok(ListPeersResponse { peers })
     }
 

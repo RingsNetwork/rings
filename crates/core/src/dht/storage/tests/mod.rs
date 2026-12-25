@@ -9,6 +9,7 @@ use super::super::chord::PeerRing;
 use super::super::chord::PeerRingAction;
 use super::super::chord::RemoteAction;
 use super::sync::SYNC_BATCH_MAX_BYTES;
+use crate::consts::STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP;
 use crate::delegation::DelegateeKey;
 use crate::dht::entry::inbox::inbox_key;
 use crate::dht::entry::Entry;
@@ -18,7 +19,6 @@ use crate::dht::entry::EntryOperation;
 use crate::dht::entry::EntryVersion;
 use crate::dht::entry::PlacedEntry;
 use crate::dht::entry::PlacementMiss;
-use crate::dht::stabilization::STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP;
 use crate::dht::ChordStorageRepair;
 use crate::dht::ChordStorageSync;
 use crate::dht::Did;
@@ -230,27 +230,29 @@ struct FailingGetStorageFixture;
 impl KvStorageInterface<Entry> for FailingGetStorageFixture {
     // Test-only fixture for the read-error boundary. Browser/localStorage
     // adapters are production storage implementations and are cfg-excluded here.
-    async fn get(&self, _key: &str) -> Result<Option<Entry>> {
-        Err(Error::InvalidMessage("storage get failed".to_string()))
+    async fn get(&self, _key: &str) -> rings_storage::Result<Option<Entry>> {
+        Err(rings_storage::Error::ServiceIOError(std::io::Error::other(
+            "storage get failed",
+        )))
     }
 
-    async fn put(&self, _key: &str, _value: &Entry) -> Result<()> {
+    async fn put(&self, _key: &str, _value: &Entry) -> rings_storage::Result<()> {
         Ok(())
     }
 
-    async fn get_all(&self) -> Result<Vec<(String, Entry)>> {
+    async fn get_all(&self) -> rings_storage::Result<Vec<(String, Entry)>> {
         Ok(vec![])
     }
 
-    async fn remove(&self, _key: &str) -> Result<()> {
+    async fn remove(&self, _key: &str) -> rings_storage::Result<()> {
         Ok(())
     }
 
-    async fn clear(&self) -> Result<()> {
+    async fn clear(&self) -> rings_storage::Result<()> {
         Ok(())
     }
 
-    async fn count(&self) -> Result<u32> {
+    async fn count(&self) -> rings_storage::Result<u32> {
         Ok(0)
     }
 }
@@ -264,7 +266,7 @@ async fn test_entry_lookup_reports_local_storage_failure() -> Result<()> {
 
     assert!(matches!(
         result,
-        Err(Error::InvalidMessage(message)) if message == "storage get failed"
+        Err(Error::ServiceIOError(err)) if err.to_string() == "storage get failed"
     ));
     Ok(())
 }
@@ -718,31 +720,31 @@ struct YieldingStorage(MemStorage<Entry>);
 
 #[async_trait]
 impl KvStorageInterface<Entry> for YieldingStorage {
-    async fn get(&self, key: &str) -> Result<Option<Entry>> {
+    async fn get(&self, key: &str) -> rings_storage::Result<Option<Entry>> {
         tokio::task::yield_now().await;
         self.0.get(key).await
     }
 
-    async fn put(&self, key: &str, value: &Entry) -> Result<()> {
+    async fn put(&self, key: &str, value: &Entry) -> rings_storage::Result<()> {
         tokio::task::yield_now().await;
         self.0.put(key, value).await
     }
 
-    async fn get_all(&self) -> Result<Vec<(String, Entry)>> {
+    async fn get_all(&self) -> rings_storage::Result<Vec<(String, Entry)>> {
         tokio::task::yield_now().await;
         self.0.get_all().await
     }
 
-    async fn remove(&self, key: &str) -> Result<()> {
+    async fn remove(&self, key: &str) -> rings_storage::Result<()> {
         tokio::task::yield_now().await;
         self.0.remove(key).await
     }
 
-    async fn clear(&self) -> Result<()> {
+    async fn clear(&self) -> rings_storage::Result<()> {
         self.0.clear().await
     }
 
-    async fn count(&self) -> Result<u32> {
+    async fn count(&self) -> rings_storage::Result<u32> {
         self.0.count().await
     }
 }

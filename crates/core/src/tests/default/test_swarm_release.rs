@@ -66,12 +66,12 @@ fn node_runtime() -> Result<tokio::runtime::Runtime> {
 
 /// Open the replay store at `root`, at the authority a node's replay store has.
 async fn open_replay_store(root: &std::path::Path) -> Result<FileStorage> {
-    FileStorage::new_with_cap_path_and_authority(
+    Ok(FileStorage::new_with_cap_path_and_authority(
         REPLAY_STORE_CAPACITY,
         root,
         RecordAuthority::Authoritative,
     )
-    .await
+    .await?)
 }
 
 /// A fixture node whose replay store is the file store at `root`.

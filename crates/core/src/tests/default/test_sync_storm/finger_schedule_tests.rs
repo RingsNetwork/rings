@@ -4,8 +4,8 @@
 //! deadlines to bound both per-node timing and aggregate one-second pressure.
 
 use super::*;
-use crate::dht::finger_schedule_deadline_for_test;
-use crate::dht::finger_schedule_resumed_deadline_for_test;
+use crate::swarm::stabilization::finger_schedule_deadline_for_test;
+use crate::swarm::stabilization::finger_schedule_resumed_deadline_for_test;
 
 /// Fleet smoothing window for a fresh lifecycle.
 const FINGER_INITIAL_PHASE_MS: u64 = 10_000;

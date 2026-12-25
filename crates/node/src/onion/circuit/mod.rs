@@ -40,12 +40,9 @@ mod tests;
 
 pub(crate) use admission::OnionAdmissionCharge;
 pub(crate) use admission::OnionAdmissionLayer;
-#[cfg(test)]
+#[cfg(all(test, rings_native))]
 pub(crate) use admission::OnionAdmissionLink;
-pub(crate) use admission::OnionAdmissionRejection;
-pub(crate) use admission::OnionAdmissionState;
-#[cfg(test)]
-pub(crate) use admission::OnionReplayFilterKey;
+pub(crate) use admission::OnionAdmissionProof;
 pub(crate) use admission::ONION_ADMISSION_SENDER_UNITS;
 pub(crate) use codec::OnionCircuitInput;
 pub(crate) use codec::OnionLinkFact;
@@ -59,8 +56,6 @@ pub(crate) use protocol::OnionCircuitProtocol;
 use rings_core::dht::Did;
 pub use send_outbox::OnionIdleFloor;
 pub(crate) use send_outbox::OnionLinkSender;
-use serde::Deserialize;
-use serde::Serialize;
 pub(crate) use shell::OnionAlgebra;
 pub(crate) use shell::OnionApplicationInput;
 pub(crate) use shell::OnionCircuitShell;
@@ -76,17 +71,10 @@ pub(crate) use tags::OnionReplySink;
 /// Namespace of the onion data plane.
 pub const ONION_CIRCUIT_NAMESPACE: &str = "onion-circuit";
 
-/// `X₀ = V − Q`, the offset of a loop's expiry from its build quantum (#834 D6), and the rollback
-/// threshold of admission's monotone clock.
-pub(crate) const ONION_EXPIRY_OFFSET_MS: u128 = 120_000;
-/// `Q = 30 s`, the expiry quantum.
-pub(crate) const ONION_EXPIRY_QUANTUM_MS: u128 = 30_000;
-/// `V = X₀ + Q = 150 s`, the admission window: a layer is admissible at `arr` iff
-/// `arr < x ≤ arr + V`.
-///
-/// Law: the replay filter of `x` lives until `x`, so no admissible layer outlives the witness of
-/// its admission (L9).
-pub(crate) const ONION_ADMISSION_WINDOW_MS: u128 = ONION_EXPIRY_OFFSET_MS + ONION_EXPIRY_QUANTUM_MS;
+pub use rings_sphinx::OnionReplayNonce;
+pub(crate) use rings_sphinx::ONION_ADMISSION_WINDOW_MS;
+pub(crate) use rings_sphinx::ONION_EXPIRY_OFFSET_MS;
+pub(crate) use rings_sphinx::ONION_EXPIRY_QUANTUM_MS;
 
 /// The next hop of one cell: the peer it is sent to over their direct link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,21 +87,5 @@ impl OnionLink {
     /// The link to `peer`.
     pub(crate) const fn new(peer: Did) -> Self {
         Self { peer }
-    }
-}
-
-/// The replay nonce `ν` of one layer, admitted at most once per expiry (#834 L9, D6″).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct OnionReplayNonce(pub(crate) [u8; 16]);
-
-impl OnionReplayNonce {
-    /// Build a nonce from its bytes.
-    pub const fn new(bytes: [u8; 16]) -> Self {
-        Self(bytes)
-    }
-
-    /// Return the nonce bytes, the `ν` field of the uniform layer.
-    pub(crate) const fn to_bytes(self) -> [u8; 16] {
-        self.0
     }
 }

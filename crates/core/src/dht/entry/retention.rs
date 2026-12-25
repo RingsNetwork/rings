@@ -600,7 +600,7 @@ impl EntryOperation {
                     now_ms,
                     network_id,
                     writer,
-                    crate::message::Principal::Local,
+                    crate::fair_admission::Principal::Local,
                 )
             }
             EntryKind::RelayMessage => self.entry().check_admissible_at(now_ms, network_id),

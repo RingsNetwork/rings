@@ -28,7 +28,7 @@ use crate::tests::TEST_NETWORK_ID;
 use crate::utils::get_epoch_ms;
 
 fn session() -> Result<DelegateeKey> {
-    DelegateeKey::new_with_seckey(&SecretKey::random())
+    Ok(DelegateeKey::new_with_seckey(&SecretKey::random())?)
 }
 
 fn payload_to(message: Message, destination: Did, network_id: u32) -> Result<MessagePayload> {

@@ -59,7 +59,7 @@ pub(crate) fn session_loop(hops: [OnionRouteHop; 4]) -> OnionLoop<OnionRouteHop>
     OnionLoop::try_unfold(Vec::new(), h, |relay| {
         let (hop, guard) = relays.next().ok_or(Error::InvalidData)?;
         assert_eq!(relay == OnionLoopRelay::Guard, guard);
-        Ok(hop)
+        Ok::<_, Error>(hop)
     })
     .expect("the session loop")
 }

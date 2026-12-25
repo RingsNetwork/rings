@@ -20,13 +20,16 @@ struct ObservedMeasureStorage {
     value: Arc<Mutex<Option<MeasurementSnapshot<Did>>>>,
 }
 
-fn poisoned_measure_storage() -> rings_core::error::Error {
+fn poisoned_measure_storage() -> rings_core::storage::Error {
     std::io::Error::other("observed measurement storage mutex poisoned").into()
 }
 
 #[async_trait]
 impl KvStorageInterface<MeasurementSnapshot<Did>> for ObservedMeasureStorage {
-    async fn get(&self, _key: &str) -> rings_core::error::Result<Option<MeasurementSnapshot<Did>>> {
+    async fn get(
+        &self,
+        _key: &str,
+    ) -> rings_core::storage::Result<Option<MeasurementSnapshot<Did>>> {
         self.value
             .lock()
             .map(|value| value.clone())
@@ -37,26 +40,28 @@ impl KvStorageInterface<MeasurementSnapshot<Did>> for ObservedMeasureStorage {
         &self,
         _key: &str,
         value: &MeasurementSnapshot<Did>,
-    ) -> rings_core::error::Result<()> {
+    ) -> rings_core::storage::Result<()> {
         *self.value.lock().map_err(|_| poisoned_measure_storage())? = Some(value.clone());
         Ok(())
     }
 
-    async fn get_all(&self) -> rings_core::error::Result<Vec<(String, MeasurementSnapshot<Did>)>> {
+    async fn get_all(
+        &self,
+    ) -> rings_core::storage::Result<Vec<(String, MeasurementSnapshot<Did>)>> {
         Ok(Vec::new())
     }
 
-    async fn remove(&self, _key: &str) -> rings_core::error::Result<()> {
+    async fn remove(&self, _key: &str) -> rings_core::storage::Result<()> {
         *self.value.lock().map_err(|_| poisoned_measure_storage())? = None;
         Ok(())
     }
 
-    async fn clear(&self) -> rings_core::error::Result<()> {
+    async fn clear(&self) -> rings_core::storage::Result<()> {
         *self.value.lock().map_err(|_| poisoned_measure_storage())? = None;
         Ok(())
     }
 
-    async fn count(&self) -> rings_core::error::Result<u32> {
+    async fn count(&self) -> rings_core::storage::Result<u32> {
         self.value
             .lock()
             .map(|value| u32::from(value.is_some()))

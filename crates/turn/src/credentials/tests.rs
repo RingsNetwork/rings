@@ -1,13 +1,13 @@
 //! Unit and algebraic law tests for `StatelessTurnTicket`, `TurnTicketKeyring`, and
 //! `Secp256k1MlKem768` control-plane TURN credentials (#1403).
 
-use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
-use rings_core::delegation::DelegateeKey;
-use rings_core::delegation::HybridDelegateeKey;
-use rings_core::dht::Did;
-use rings_core::ecc::keys::SigningSecretKey;
-use rings_core::ecc::SecretKey;
-use rings_core::error::Error;
+use rings_crypto::ecc::SecretKey;
+use rings_crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
+use rings_identity::delegation::DelegateeKey;
+use rings_identity::delegation::HybridDelegateeKey;
+use rings_identity::did::Did;
+use rings_identity::keys::SigningSecretKey;
+use rings_identity::Error;
 use zeroize::Zeroizing;
 
 use super::*;
@@ -124,7 +124,7 @@ fn turn_ticket_authority_supports_all_eight_account_schemes_including_ml_dsa_and
             key,
             60_000,
             now_ms,
-            &mut rings_core::utils::SystemEntropy,
+            &mut rings_identity::utils::SystemEntropy,
         )
         .unwrap();
         let hybrid_creds = authority
@@ -196,7 +196,7 @@ fn anonymous_and_delegatee_reservations_reject_expired_delegations_and_forged_pr
             &valid_req,
             |_| true,
             Some(60_000),
-            ts_ms - rings_core::consts::TS_OFFSET_TOLERANCE_MS - 1
+            ts_ms - rings_identity::consts::TS_OFFSET_TOLERANCE_MS - 1
         ),
         Err(Error::DelegationNotYetValid)
     ));
@@ -233,7 +233,7 @@ fn anonymous_and_delegatee_reservations_reject_expired_delegations_and_forged_pr
         assert!(matches!(
             authority.issue_with_policy_at(&forged_req, |_| true, Some(60_000), ts_ms + 1_000),
             Err(Error::Crypto(
-                rings_core::crypto::error::CryptoError::VerifySignatureFailed
+                rings_crypto::error::CryptoError::VerifySignatureFailed
             ))
         ));
     }
@@ -474,7 +474,7 @@ fn apply_to_ice_servers_only_injects_credentials_into_matching_kem_entries() {
 
 #[test]
 fn generate_kem_secret_key_returns_ok_with_crypto_rng_and_error_displays_attempts() {
-    let key = generate_kem_secret_key(&mut rings_core::utils::SystemEntropy)
+    let key = generate_kem_secret_key(&mut rings_identity::utils::SystemEntropy)
         .expect("SystemEntropy must generate a valid Secp256k1MlKem768SecretKey");
     assert_eq!(key.public_key_ref().to_bytes().len(), 1217);
     let err = TurnKemKeygenError::AttemptsExhausted {

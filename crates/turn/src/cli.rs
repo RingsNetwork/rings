@@ -10,10 +10,10 @@ use std::time::Duration;
 use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
-use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
-use rings_core::dht::Did;
-use rings_core::utils::get_epoch_ms;
-use rings_core::utils::SystemClock;
+use rings_crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
+use rings_identity::did::Did;
+use rings_identity::utils::get_epoch_ms;
+use rings_identity::utils::SystemClock;
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
@@ -461,7 +461,7 @@ fn init_tracing(default_level: &str) {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use rings_core::ecc::SecretKey;
+    use rings_crypto::ecc::SecretKey;
 
     use super::*;
     use crate::StatelessTurnTicket;

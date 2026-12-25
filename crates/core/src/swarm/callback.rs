@@ -303,4 +303,8 @@ pub(super) struct PreparedInboundFrame {
     message: Message,
     /// Inbound scheduling lane assigned to this frame.
     lane: InboundLane,
+    /// Pre-verified delegation witnesses carried from frame verification into lease admission
+    /// so `DelegationLessor::admit_verified_with_witnesses` never repeats signature verification
+    /// under the session-link mutex.
+    witnesses: crate::message::PacketSlots<crate::delegation::EstablishedDelegation>,
 }

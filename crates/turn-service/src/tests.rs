@@ -376,7 +376,7 @@ async fn turn_service_registration_publishes_discovers_and_supersedes_invalid_ne
     assert!(base_url.contains("kem="));
     let signed_url = authority
         .issue_ice_servers(&delegatee_key, &base_url)
-        .map_err(Error::CoreError)?;
+        .map_err(Error::from)?;
     assert!(signed_url.starts_with("turn://tkt-"));
     assert!(signed_url.ends_with("@turn.rings.rs:3478"));
     assert!(!signed_url.contains("kem="));

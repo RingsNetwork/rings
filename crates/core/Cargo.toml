@@ -22,10 +22,13 @@ experimental = ["std"]
 # secp256r1, Ed25519, and BLS12-381 must all remain available by default.
 # This flag only controls the non-login Ristretto ElGamal group adapter.
 default = ["std", "curve-ristretto255"]
-curve-ristretto255 = ["rings-crypto/curve-ristretto255"]
+curve-ristretto255 = ["rings-crypto/curve-ristretto255", "rings-identity/curve-ristretto255"]
 std = [
     "tokio",
+    "rings-chunk/std",
+    "rings-identity/uuid",
     "rings-runtime/tokio",
+    "rings-storage/std",
     "uuid/v4",
     "uuid/serde",
     "rings-derive/default",
@@ -34,8 +37,11 @@ dummy = [
     "std",
     "tokio",
     "tokio/test-util",
+    "rings-chunk/dummy",
     "rings-transport/dummy",
     "rings-crypto/entropy-override",
+    "rings-identity/dummy",
+    "rings-storage/dummy",
 ]
 wasm = [
     "web-sys",
@@ -46,8 +52,12 @@ wasm = [
     "uuid/wasm-bindgen",
     "uuid/v4",
     "uuid/serde",
+    "rings-chunk/wasm",
     "rings-derive/wasm",
+    "rings-identity/wasm",
+    "rings-identity/wasm-uuid",
     "rings-runtime/browser",
+    "rings-storage/wasm",
 ]
 browser_chrome_test = ["wasm"]
 
@@ -70,10 +80,13 @@ num-bigint = "0.4.3"
 rand = { version = "0.8.5", features = ["getrandom"] }
 rand_hc = "0.3.1"
 rings-algebra = { workspace = true }
+rings-chunk = { workspace = true }
 rings-codec = { workspace = true }
 rings-crypto = { workspace = true }
+rings-identity = { workspace = true }
 rings-measure = { workspace = true }
 rings-runtime = { workspace = true }
+rings-storage = { workspace = true }
 rings-transport = { workspace = true }
 serde = { version = "1.0.130", features = ["derive"] }
 serde_json = "1.0.70"
@@ -98,17 +111,7 @@ wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
 web-sys = { version = "0.3.56", optional = true, features = [
     "DomException",
-    "DomStringList",
     "Event",
-    "IdbDatabase",
-    "IdbFactory",
-    "IdbIndex",
-    "IdbObjectStore",
-    "IdbObjectStoreParameters",
-    "IdbOpenDbRequest",
-    "IdbRequest",
-    "IdbTransaction",
-    "IdbTransactionMode",
     "MessageChannel",
     "MessageEvent",
     "MessagePort",
@@ -118,16 +121,11 @@ web-sys = { version = "0.3.56", optional = true, features = [
     "WorkerGlobalScope",
 ] }
 
-# The write-through rename of the authoritative file store's durability law on Windows.
-[target.'cfg(target_vendor = "apple")'.dependencies]
-libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
-
 [dev-dependencies]
 dashmap = "5"
 pretty_assertions = "1.4.0"
+rings-identity = { workspace = true, features = ["test-helpers"] }
+rings-storage = { workspace = true, features = ["test-helpers"] }
 rings-test-support = { workspace = true }
 tracing-subscriber = { version = "0.3.15", features = ["ansi"] }
 tracing-test = "0.2.4"

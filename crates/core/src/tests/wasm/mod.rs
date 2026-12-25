@@ -9,6 +9,7 @@ use crate::swarm::Swarm;
 use crate::swarm::SwarmBuilder;
 use crate::tests::activity::ActivityObserver;
 
+mod test_idb_migration;
 mod test_utils;
 mod test_wasm_transport;
 

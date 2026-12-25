@@ -75,6 +75,7 @@ use crate::message::MessagePayload;
 use crate::message::MessageSigner;
 use crate::message::MessageVerification;
 use crate::message::MessageVerificationExt;
+use crate::message::RelayTransactionId;
 
 /// The message family of a holder's signature over a held payload.
 pub(crate) const HELD_MESSAGE_DOMAIN_TAG: DomainTag =
@@ -371,15 +372,8 @@ impl InboxElement {
 
     /// Complete signed transaction identity of the held payload, which names the element across
     /// drain passes (#1208).
-    pub(crate) fn relay_id(
-        &self,
-        network_id: u32,
-    ) -> Option<crate::swarm::application::RelayTransactionId> {
-        crate::swarm::application::RelayTransactionId::of(
-            &self.held.payload.transaction,
-            network_id,
-        )
-        .ok()
+    pub(crate) fn relay_id(&self, network_id: u32) -> Option<RelayTransactionId> {
+        RelayTransactionId::of(&self.held.payload.transaction, network_id).ok()
     }
 
     /// The instant from which no carrier delivers this element's transaction again (pure): its

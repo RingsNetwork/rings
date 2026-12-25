@@ -12,8 +12,8 @@
 //! position is a node registering that position's symbol at its current process epoch.
 
 use std::borrow::Borrow;
+#[cfg(all(test, rings_native))]
 use std::sync::Arc;
-use std::sync::RwLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -139,74 +139,13 @@ pub use udp::OnionUdpServerFrame;
 /// DHT topic used for application-layer onion exit descriptors.
 pub const ONION_EXITS_TOPIC: &str = "onion_exits";
 
-/// Process epoch `e_n` of one node process (#834 D2), drawn afresh at every process start.
-///
-/// Every symbol a process registers carries its `e_n`: `relay` in the online-node capabilities and
-/// every other symbol in its signed descriptor, so a process registers exactly one epoch,
-///
-/// ```text
-/// ∀ f ∈ Σ_n.  epoch(f) = e_n,
-/// ```
-///
-/// and a layer sealed for an earlier process of the same node names an epoch no current
-/// registration carries.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct OnionProcessEpoch([u8; 16]);
+/// Guaranteed minimum retention window for a retired onion hybrid KEM decapsulation key after
+/// rotation (`10 minutes`, #1404, #1410).
+pub(crate) const ONION_KEM_ROTATION_GRACE_MS: u128 = 10 * 60 * 1000;
 
-impl OnionProcessEpoch {
-    /// Build a process epoch from explicit bytes.
-    pub const fn new(bytes: [u8; 16]) -> Self {
-        Self(bytes)
-    }
-
-    /// Return the epoch bytes, the `e` field of the uniform layer (#834 D6″).
-    pub(crate) const fn to_bytes(self) -> [u8; 16] {
-        self.0
-    }
-
-    /// Draw a fresh process epoch from an explicit cryptographic RNG.
-    pub fn from_rng(rng: &mut impl rand::RngCore) -> Self {
-        let mut bytes = [0_u8; 16];
-        rng.fill_bytes(&mut bytes);
-        Self(bytes)
-    }
-
-    /// Draw a fresh process epoch for one process lifetime.
-    pub fn random() -> Self {
-        Self::from_rng(&mut rings_core::utils::SystemEntropy)
-    }
-}
-
-/// The current process epoch `e_n` of this node, shared by the onion admission state, which
-/// renews it, and the registrations, which publish it at every heartbeat (#834 D2, L9).
-///
-/// Law: the epoch changes only by `renew`, to an epoch drawn independently and
-/// uniformly, when admission detects a clock rollback beyond `X₀`; every registration published
-/// after the renewal names the new epoch, and every layer sealed for the old one is rejected.
-#[derive(Clone, Debug)]
-pub struct OnionProcessEpochCell(Arc<RwLock<OnionProcessEpoch>>);
-
-impl OnionProcessEpochCell {
-    /// A cell holding `epoch`, the epoch drawn at process start.
-    pub fn new(epoch: OnionProcessEpoch) -> Self {
-        Self(Arc::new(RwLock::new(epoch)))
-    }
-
-    /// The current epoch.
-    pub fn get(&self) -> OnionProcessEpoch {
-        self.0
-            .read()
-            .map_or_else(|poisoned| *poisoned.into_inner(), |epoch| *epoch)
-    }
-
-    /// Replace the current epoch by `epoch`, after an admission reset.
-    pub(crate) fn renew(&self, epoch: OnionProcessEpoch) {
-        match self.0.write() {
-            Ok(mut current) => *current = epoch,
-            Err(poisoned) => *poisoned.into_inner() = epoch,
-        }
-    }
-}
+pub use directory::OnionRouteProvider;
+pub use rings_sphinx::OnionProcessEpoch;
+pub use rings_sphinx::OnionProcessEpochCell;
 
 /// Default interval in seconds between onion-exit DHT descriptor heartbeats.
 const DEFAULT_ONION_EXIT_HEARTBEAT_INTERVAL_SECS: u64 = 30;

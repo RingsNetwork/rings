@@ -105,7 +105,7 @@ fn pure_receiver_step_with_pin(
                     )
             }
         })
-        .take(crate::message::MAX_RECONCILE_WANTED_KEYS)
+        .take(crate::dht::reconcile::MAX_RECONCILE_WANTED_KEYS)
         .map(|it| it.key)
         .collect();
     Ok(build_request_if_needed(
@@ -513,7 +513,7 @@ fn law_fallback_pagination_preserves_cursor_across_bounded_sessions_until_tail_c
     let peer = synthetic_item(999_999).key;
     let scope = ReconcileScope::AffineStorage;
     let shared_prefix_len = (usize::from(MAX_RECONCILE_FALLBACK_PAGES)
-        * crate::message::MAX_RECONCILE_FALLBACK_ITEMS) as u32;
+        * crate::dht::reconcile::MAX_RECONCILE_FALLBACK_ITEMS) as u32;
     let tail_delta = 300_u32;
     let mut local_now: Vec<ReconcileItem> = (1..=shared_prefix_len).map(synthetic_item).collect();
     let sender_items: Vec<ReconcileItem> = (1..=(shared_prefix_len + tail_delta))

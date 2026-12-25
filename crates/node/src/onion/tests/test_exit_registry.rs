@@ -11,7 +11,7 @@ const TEST_PROCESS_EPOCH: OnionProcessEpoch = OnionProcessEpoch::new([31; 16]);
 const TAMPERED_PROCESS_EPOCH: OnionProcessEpoch = OnionProcessEpoch::new([32; 16]);
 
 fn test_delegatee_key(secret: &SecretKey) -> Result<DelegateeKey> {
-    DelegateeKey::new_with_seckey_at(secret, u64::MAX, 0).map_err(Error::CoreError)
+    DelegateeKey::new_with_seckey_at(secret, u64::MAX, 0).map_err(Error::from)
 }
 
 fn signed_exit_at(heartbeat_at_ms: u128, expires_at_ms: u128) -> Result<OnionExitDescriptor> {

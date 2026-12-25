@@ -43,7 +43,7 @@ const EXPIRES_MS: u128 = 100;
 fn node_key(seed: u8) -> Result<DelegateeKey> {
     let secret = SecretKey::try_from(format!("{seed:02x}").repeat(32).as_str())
         .map_err(|e| Error::CoreError(e.into()))?;
-    DelegateeKey::new_with_seckey_at(&secret, u64::MAX, 0).map_err(Error::CoreError)
+    DelegateeKey::new_with_seckey_at(&secret, u64::MAX, 0).map_err(Error::from)
 }
 
 /// The nodes of `seeds`.
@@ -95,7 +95,7 @@ fn online_descriptor(
             public_key: key
                 .delegation()
                 .delegator_verification_pubkey()
-                .map_err(Error::CoreError)?,
+                .map_err(Error::from)?,
             delegatee_public_key: key.delegatee_public_key(),
             kem_public_key: crate::onion::tests::fixture::fixture_kem_for_delegatee(key)
                 .public_key()
@@ -115,7 +115,7 @@ fn online_descriptor(
         MessageSigner::new(key, network_id),
     )
     .map(|descriptor| descriptor.heard_at(HEARTBEAT_MS))
-    .map_err(Error::CoreError)
+    .map_err(Error::from)
 }
 
 /// A live online-node descriptor of `key` registering `relay` at the current epoch.
@@ -900,7 +900,7 @@ fn test_pipeline_route_selection_places_multi_stage_invoke_symbols() -> Result<(
                 public_key: key
                     .delegation()
                     .delegator_verification_pubkey()
-                    .map_err(Error::CoreError)?,
+                    .map_err(Error::from)?,
                 delegatee_public_key: key.delegatee_public_key(),
                 kem_public_key: crate::onion::tests::fixture::fixture_kem_for_delegatee(key)
                     .public_key()
@@ -919,7 +919,7 @@ fn test_pipeline_route_selection_places_multi_stage_invoke_symbols() -> Result<(
             MessageSigner::new(key, TEST_NETWORK_ID),
         )
         .map(|desc| desc.heard_at(HEARTBEAT_MS))
-        .map_err(Error::CoreError)
+        .map_err(Error::from)
     };
 
     let online = relays

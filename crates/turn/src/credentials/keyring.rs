@@ -15,11 +15,11 @@ use chacha20poly1305::Key;
 use chacha20poly1305::Nonce;
 use rand::CryptoRng;
 use rand::RngCore;
-use rings_core::error::Error;
-use rings_core::error::Result;
-use rings_core::utils::Clock;
-use rings_core::utils::SystemClock;
-use rings_core::utils::SystemEntropy;
+use rings_identity::utils::Clock;
+use rings_identity::utils::SystemClock;
+use rings_identity::utils::SystemEntropy;
+use rings_identity::Error;
+use rings_identity::Result;
 use zeroize::Zeroizing;
 
 use super::encode_turn_credential_secret;
@@ -163,12 +163,13 @@ impl TurnTicketKeyring {
             .strip_prefix("0x")
             .or_else(|| hex_str.trim().strip_prefix("0X"))
             .unwrap_or_else(|| hex_str.trim());
-        let raw = Zeroizing::new(hex::decode(trimmed).map_err(|_| {
-            Error::Crypto(rings_core::crypto::error::CryptoError::PrivateKeyBadFormat)
-        })?);
+        let raw =
+            Zeroizing::new(hex::decode(trimmed).map_err(|_| {
+                Error::Crypto(rings_crypto::error::CryptoError::PrivateKeyBadFormat)
+            })?);
         if raw.len() != TURN_TICKET_KEY_BYTES {
             return Err(Error::Crypto(
-                rings_core::crypto::error::CryptoError::PrivateKeyBadFormat,
+                rings_crypto::error::CryptoError::PrivateKeyBadFormat,
             ));
         }
         let mut key = Zeroizing::new([0u8; TURN_TICKET_KEY_BYTES]);
@@ -257,7 +258,7 @@ impl TurnTicketKeyring {
             &self.active_key
         } else {
             self.retained_keys.get(&key_id).ok_or(Error::Crypto(
-                rings_core::crypto::error::CryptoError::VerifySignatureFailed,
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
             ))?
         };
         let nonce_slice = raw.get(1..13).ok_or(Error::Decode)?;
@@ -273,7 +274,7 @@ impl TurnTicketKeyring {
                     aad: &aad,
                 })
                 .map_err(|_| {
-                    Error::Crypto(rings_core::crypto::error::CryptoError::VerifySignatureFailed)
+                    Error::Crypto(rings_crypto::error::CryptoError::VerifySignatureFailed)
                 })?,
         );
         let claims = TurnTicketClaims::decode_bytes(&plaintext)?;

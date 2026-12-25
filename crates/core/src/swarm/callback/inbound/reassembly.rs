@@ -44,6 +44,11 @@ impl InboundProcessor {
                 matches!(authentication, Authentication::Authenticated),
                 carrier,
             );
+            #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+            crate::simulation::observe_reassembly_pending(
+                reassembler.pending_count(),
+                reassembler.max_pending_messages(),
+            );
             (outcome, expired, max_message_bytes)
         };
         self.record_expired_reassembly_failures(peer, expired).await;
