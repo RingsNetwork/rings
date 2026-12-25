@@ -8,7 +8,9 @@ use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
+/// Thread-local callback returning an optional simulated Unix epoch timestamp in milliseconds.
 type EpochOverrideFn = fn() -> Option<u128>;
+/// Thread-local callback returning an optional deterministic UUID for simulation runs.
 #[cfg(feature = "uuid")]
 type UuidOverrideFn = fn() -> Option<uuid::Uuid>;
 
@@ -21,9 +23,12 @@ thread_local! {
 /// RAII guard installing thread-local clock and UUID simulation hooks and restoring the previous
 /// hooks on drop.
 pub struct SimHookGuard {
+    /// Previously installed epoch hook restored when this guard drops.
     previous_epoch: Option<EpochOverrideFn>,
+    /// Previously installed UUID hook restored when this guard drops.
     #[cfg(feature = "uuid")]
     previous_uuid: Option<UuidOverrideFn>,
+    /// `!Send + !Sync` marker tying guard drop to the installing thread.
     _current_thread: PhantomData<Rc<()>>,
 }
 
