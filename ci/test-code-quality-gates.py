@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for `scripts/check-code-quality-gates.py`."""
+"""Unit tests for `ci/check-code-quality-gates.py`."""
 
 from __future__ import annotations
 

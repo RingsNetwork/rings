@@ -12,8 +12,8 @@
     "url": "https://github.com/RingsNetwork/rings"
   },
   "scripts": {
-    "wasm_pack": "wasm-pack build crates/node --release --scope ringsnetwork -t web --no-default-features --features browser_default --features console_error_panic_hook",
-    "prepare": "npm run wasm_pack && rm -rf dist && mkdir -p dist && cp crates/node/pkg/rings_node* ./dist && cp index.ts ./dist && tsc -p tsconfig.json",
+    "wasm_pack": "wasm-pack build .. --release --scope ringsnetwork -t web --no-default-features --features browser_default --features console_error_panic_hook",
+    "prepare": "npm run wasm_pack && rm -rf dist && mkdir -p dist && cp ../pkg/rings_node* ./dist && cp index.ts ./dist && tsc -p tsconfig.json",
     "check:ts": "biome check index.ts tsconfig.json"
   },
   "devDependencies": {

@@ -20,7 +20,7 @@ ROOT_MANIFEST="Cargo.toml"
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/cargo-publish-crates.sh <check|dry-run|publish>
+Usage: ci/cargo-publish-crates.sh <check|dry-run|publish>
 
 check    validate workspace package versions and internal path+version deps
 dry-run  run cargo publish --dry-run when internal deps are indexed

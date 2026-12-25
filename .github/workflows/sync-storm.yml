@@ -59,15 +59,15 @@ jobs:
           mkdir -p target/ci-evidence
           cargo test --locked --profile ci -p rings-core --features dummy --no-default-features --no-run --timings --message-format=json > target/ci-evidence/storm.jsonl
       - name: Reject simulation system-time leaks
-        run: bash scripts/check-sync-storm-time-leaks.sh
+        run: bash ci/check-sync-storm-time-leaks.sh
       - name: Run PR sync-storm gate
         run: >-
-          python3 scripts/run-ci-tests.py target/ci-evidence/storm.jsonl
+          python3 ci/run-ci-tests.py target/ci-evidence/storm.jsonl
           --inventory target/ci-evidence/storm-inventory.json --nocapture
           --filter tests::default::test_sync_storm::
       - name: Run PR N=10/25/50 scale gate
         run: >-
-          python3 scripts/run-ci-tests.py target/ci-evidence/storm.jsonl
+          python3 ci/run-ci-tests.py target/ci-evidence/storm.jsonl
           --inventory target/ci-evidence/scale-inventory.json
           --ignored --exact --nocapture
           --filter tests::default::test_sync_storm::cases::test_pr_ring_and_hotspot_size_matrix
@@ -76,7 +76,7 @@ jobs:
         env:
           SYNC_STORM_EXTENDED_SEED_COUNT: "2"
         run: >-
-          python3 scripts/run-ci-tests.py target/ci-evidence/storm.jsonl
+          python3 ci/run-ci-tests.py target/ci-evidence/storm.jsonl
           --inventory target/ci-evidence/release-seeds-inventory.json
           --ignored --exact --nocapture
           --filter tests::default::test_sync_storm::cases::test_nightly_extended_seed_matrix
@@ -114,15 +114,15 @@ jobs:
           mkdir -p target/ci-evidence
           cargo test --locked --profile ci -p rings-core --features dummy --no-default-features --no-run --timings --message-format=json > target/ci-evidence/storm.jsonl
       - name: Reject simulation system-time leaks
-        run: bash scripts/check-sync-storm-time-leaks.sh
+        run: bash ci/check-sync-storm-time-leaks.sh
       - name: Run nightly size and seed matrices
         env:
           SYNC_STORM_EXTENDED_SEED_COUNT: ${{ inputs.extended_seed_count }}
         run: |
-          python3 scripts/run-ci-tests.py target/ci-evidence/storm.jsonl \
+          python3 ci/run-ci-tests.py target/ci-evidence/storm.jsonl \
             --inventory target/ci-evidence/scale-inventory.json --ignored --exact --nocapture \
             --filter tests::default::test_sync_storm::cases::test_pr_ring_and_hotspot_size_matrix
-          python3 scripts/run-ci-tests.py target/ci-evidence/storm.jsonl \
+          python3 ci/run-ci-tests.py target/ci-evidence/storm.jsonl \
             --inventory target/ci-evidence/seeds-inventory.json --ignored --exact --nocapture \
             --filter tests::default::test_sync_storm::cases::test_nightly_extended_seed_matrix
       - name: Publish replay index
