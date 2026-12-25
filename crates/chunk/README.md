@@ -2,28 +2,28 @@
 
 `rings-chunk` provides bounded transport-layer payload chunking, wire framing, progress tracking, and adversarial-safe reassembly for Rings.
 
-It sits below `rings-core` and depends only on `rings-codec`, `rings-runtime`, and `rings-transport`, so framing and reassembly logic can be tested, audited, or reused independently of Chord DHT, Swarm, and identity layers.
+It sits below `rings-core` and depends only on `rings-codec`, `rings-identity`, and `rings-transport`, so framing and reassembly logic can be tested, audited, or reused independently of Chord DHT, Swarm, and storage layers.
 
 ## Module Layout
 
-- `framing`: chunk frame encoding/decoding (`Chunk`, `ChunkList`, `ChunkStream`), `FrameOverhead`, and payload splitting/sizing plans.
-- `reassembly`: bounded, memory-capped reassembly state machine (`ChunkReassembler`, `ReassemblyOutcome`, `ReassemblyError`) enforcing first-chunk admission, duplicate/out-of-order handling, expiry, and bounded tombstone tracking.
-- `limits`: production and constrained reassembly capacity limits (`ReassemblyLimits`, `DEFAULT_REASSEMBLY_LIMITS`).
-- `progress`: per-message rate-floor and grace-window liveness accounting so throttled honest senders are not prematurely evicted while stalled streams are bounded.
+- `Chunk`, `ChunkMeta`, `Framing`, `WireReserves` (re-exported from `framing`): chunk frame encoding/decoding, lazy zero-copy payload splitting (`Chunk::stream`), and wire overhead reservation.
+- `MessageReassembler`, `ReassemblyOutcome`, `ReassemblyRejection` (re-exported from `reassembly`): bounded, memory-capped reassembly state machine enforcing first-chunk admission, duplicate/out-of-order handling, expiry, and bounded tombstone tracking.
+- `ReassemblyLimits` (re-exported from `limits`): production and constrained reassembly byte, slot, and message-id limits.
+- `progress` (internal): per-message rate-floor and grace-window liveness accounting so throttled honest senders are not prematurely evicted while stalled streams are bounded.
 - `consts`: framing overhead constants (`MAX_CHUNK_ENVELOPE_OVERHEAD`, `LINK_AEAD_OVERHEAD`).
 - `error`: `Error` and `Result` types for chunk serialization, framing, and reassembly failures.
 
 ## Dependency Boundaries
 
-- Allowed workspace dependencies: `rings-codec`, `rings-runtime`, `rings-transport`.
-- Zero dependency on `rings-core`, `rings-node`, `rings-identity`, or `rings-storage`.
+- Allowed workspace dependencies: `rings-codec`, `rings-identity`, `rings-transport`.
+- Zero dependency on `rings-core`, `rings-node`, `rings-storage`, or `rings-runtime`.
 
 ## Features
 
 - `default`: enables `std`.
-- `std`: enables `rings-runtime/tokio`.
-- `wasm`: enables `rings-runtime/browser` and `uuid/wasm-bindgen` for `wasm32-unknown-unknown`.
-- `dummy`: enables deterministic simulation support.
+- `std`: enables `rings-identity/uuid`, `uuid/v4`, and `uuid/serde`.
+- `wasm`: enables `rings-identity/wasm`, `rings-identity/wasm-uuid`, `uuid/v4`, `uuid/serde`, and `uuid/wasm-bindgen` for `wasm32-unknown-unknown`.
+- `dummy`: enables `std` and `rings-identity/dummy` for deterministic simulation harnesses.
 
 ## Build and Test
 

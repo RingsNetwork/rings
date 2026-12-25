@@ -21,13 +21,12 @@ It sits directly on `rings-algebra` and `rings-crypto`, below `rings-core`, so s
 
 ## Features
 
-- `default`: enables `std`, `uuid`, and `curve-ristretto255`.
-- `std`: standard library support.
-- `uuid`: enables `uuid` v4 generation helpers and simulation UUID hooks.
+- `default`: enables `curve-ristretto255` and `uuid`.
 - `curve-ristretto255`: forwards `rings-crypto/curve-ristretto255`.
-- `wasm`: enables `wasm32-unknown-unknown` support (`rings-crypto/wasm`, `rings-derive/wasm`, `js-sys`, `web-sys`).
-- `wasm-uuid`: enables `uuid/wasm-bindgen` for browser targets.
-- `dummy`: enables deterministic simulation hook integration.
+- `uuid`: enables `uuid` (`v4`, `serde`) generation helpers and simulation UUID hooks.
+- `wasm`: enables `wasm32-unknown-unknown` support (`dep:js-sys`, `rings-derive/wasm`).
+- `wasm-uuid`: enables `uuid` and `uuid/wasm-bindgen` for browser targets.
+- `dummy`: enables deterministic simulation hook integration (`utils::sim_hooks`).
 - `test-helpers`: exposes deterministic key/delegation constructors for downstream crate tests.
 
 ## Build and Test

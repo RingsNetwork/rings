@@ -266,7 +266,7 @@ async fn test_entry_lookup_reports_local_storage_failure() -> Result<()> {
 
     assert!(matches!(
         result,
-        Err(Error::InvalidMessage(message)) if message == "storage get failed"
+        Err(Error::ServiceIOError(err)) if err.to_string() == "storage get failed"
     ));
     Ok(())
 }
