@@ -9,8 +9,6 @@ config*.yaml
 !crates/webview/src/browser_runtime.mjs
 !crates/webview/src/browser_runtime_transforms.mjs
 !crates/webview/src/browser_runtime_transforms.test.mjs
-!workers/paper-telemetry/src/index.mjs
-!workers/paper-telemetry/test-worker.mjs
 .ipynb_checkpoints
 # Local environment configuration
 .envrc
