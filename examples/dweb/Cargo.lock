@@ -3,21 +3,6 @@
 version = 4
 
 [[package]]
-name = "addr2line"
-version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4b"
-dependencies = [
- "gimli",
-]
-
-[[package]]
-name = "adler2"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
-
-[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -77,54 +62,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "anstream"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "824a212faf96e9acacdbd09febd34438f8f711fb84e09a8916013cd7815ca28d"
-dependencies = [
- "anstyle",
- "anstyle-parse",
- "anstyle-query",
- "anstyle-wincon",
- "colorchoice",
- "is_terminal_polyfill",
- "utf8parse",
-]
-
-[[package]]
 name = "anstyle"
 version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
-
-[[package]]
-name = "anstyle-parse"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52ce7f38b242319f7cabaa6813055467063ecdc9d355bbb4ce0c68908cd8130e"
-dependencies = [
- "utf8parse",
-]
-
-[[package]]
-name = "anstyle-query"
-version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
-dependencies = [
- "windows-sys",
-]
-
-[[package]]
-name = "anstyle-wincon"
-version = "3.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
-dependencies = [
- "anstyle",
- "once_cell_polyfill",
- "windows-sys",
-]
 
 [[package]]
 name = "anymap2"
@@ -315,21 +256,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "backtrace"
-version = "0.3.76"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb531853791a215d7c62a30daf0dde835f381ab5de4589cfe7c649d2cbe92bd6"
-dependencies = [
- "addr2line",
- "cfg-if",
- "libc",
- "miniz_oxide",
- "object",
- "rustc-demangle",
- "windows-link",
-]
-
-[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -506,46 +432,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clap"
-version = "4.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ddb117e43bbf7dacf0a4190fef4d345b9bad68dfc649cb349e7d17d28428e51"
-dependencies = [
- "clap_builder",
- "clap_derive",
-]
-
-[[package]]
-name = "clap_builder"
-version = "4.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "714a53001bf66416adb0e2ef5ac857140e7dc3a0c48fb28b2f10762fc4b5069f"
-dependencies = [
- "anstream",
- "anstyle",
- "clap_lex",
- "strsim",
-]
-
-[[package]]
-name = "clap_derive"
-version = "4.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2ce8604710f6733aa641a2b3731eaa1e8b3d9973d5e3565da11800813f997a9"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.118",
-]
-
-[[package]]
-name = "clap_lex"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
-
-[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -559,12 +445,6 @@ checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
  "thiserror 2.0.20",
 ]
-
-[[package]]
-name = "colorchoice"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "console_error_panic_hook"
@@ -1151,12 +1031,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gimli"
-version = "0.32.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
-
-[[package]]
 name = "gloo"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1540,12 +1414,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "heck"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
-
-[[package]]
 name = "hermit-abi"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1867,12 +1735,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
 
 [[package]]
-name = "is_terminal_polyfill"
-version = "1.70.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
-
-[[package]]
 name = "itertools"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2043,15 +1905,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "miniz_oxide"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
-dependencies = [
- "adler2",
-]
-
-[[package]]
 name = "mio"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2167,25 +2020,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "object"
-version = "0.37.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
-name = "once_cell_polyfill"
-version = "1.70.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oorandom"
@@ -2612,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "rings-aez"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "subtle",
@@ -2622,11 +2460,25 @@ dependencies = [
 
 [[package]]
 name = "rings-algebra"
-version = "1.0.0"
+version = "1.0.1"
+
+[[package]]
+name = "rings-chunk"
+version = "1.0.1"
+dependencies = [
+ "bytes",
+ "rings-codec",
+ "rings-identity",
+ "rings-transport",
+ "serde",
+ "thiserror 1.0.69",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "rings-codec"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "postcard",
  "serde",
@@ -2634,7 +2486,7 @@ dependencies = [
 
 [[package]]
 name = "rings-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-lock",
  "async-recursion",
@@ -2649,17 +2501,19 @@ dependencies = [
  "hex",
  "hkdf",
  "js-sys",
- "libc",
  "lz4_flex",
  "num-bigint",
  "rand",
  "rand_hc",
  "rings-algebra",
+ "rings-chunk",
  "rings-codec",
  "rings-crypto",
  "rings-derive",
+ "rings-identity",
  "rings-measure",
  "rings-runtime",
+ "rings-storage",
  "rings-transport",
  "serde",
  "serde-wasm-bindgen 0.6.5",
@@ -2668,20 +2522,18 @@ dependencies = [
  "subtle",
  "thiserror 1.0.69",
  "tiny-keccak",
- "tokio",
  "tracing",
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
- "windows-sys",
  "zeroize",
 ]
 
 [[package]]
 name = "rings-crypto"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",
@@ -2720,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "rings-derive"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2745,8 +2597,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "rings-identity"
+version = "1.0.1"
+dependencies = [
+ "base58",
+ "base58-monero",
+ "ethereum-types",
+ "hex",
+ "hkdf",
+ "js-sys",
+ "num-bigint",
+ "rand",
+ "rings-algebra",
+ "rings-codec",
+ "rings-crypto",
+ "rings-derive",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "thiserror 1.0.69",
+ "tracing",
+ "uuid",
+ "wasm-bindgen",
+ "zeroize",
+]
+
+[[package]]
 name = "rings-measure"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -2754,7 +2633,7 @@ dependencies = [
 
 [[package]]
 name = "rings-network-policy"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "thiserror 1.0.69",
  "url",
@@ -2762,20 +2641,16 @@ dependencies = [
 
 [[package]]
 name = "rings-node"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "arrayref",
  "async-trait",
- "backtrace",
  "base58",
  "base64 0.13.1",
  "bytes",
- "chacha20",
  "chacha20poly1305",
- "clap",
  "futures",
  "hkdf",
- "hmac",
  "js-sys",
  "jsonrpc-core",
  "lazy_static",
@@ -2783,7 +2658,6 @@ dependencies = [
  "log",
  "rand",
  "reqwest",
- "rings-aez",
  "rings-algebra",
  "rings-codec",
  "rings-core",
@@ -2792,6 +2666,7 @@ dependencies = [
  "rings-network-policy",
  "rings-rpc",
  "rings-runtime",
+ "rings-sphinx",
  "rings-transport",
  "rings-turn",
  "serde",
@@ -2816,14 +2691,12 @@ dependencies = [
 
 [[package]]
 name = "rings-rpc"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
- "base64 0.13.1",
  "js-sys",
  "jsonrpc-core",
  "reqwest",
- "rings-core",
  "rings-runtime",
  "serde",
  "serde_json",
@@ -2836,21 +2709,62 @@ dependencies = [
 
 [[package]]
 name = "rings-runtime"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "futures",
  "futures-timer",
  "js-sys",
  "thiserror 1.0.69",
- "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
 ]
 
 [[package]]
+name = "rings-sphinx"
+version = "1.0.1"
+dependencies = [
+ "arrayref",
+ "chacha20",
+ "hkdf",
+ "hmac",
+ "rand",
+ "rings-aez",
+ "rings-crypto",
+ "rings-identity",
+ "serde",
+ "sha2 0.11.1",
+ "subtle",
+ "thiserror 1.0.69",
+ "zeroize",
+]
+
+[[package]]
+name = "rings-storage"
+version = "1.0.1"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hex",
+ "js-sys",
+ "libc",
+ "rings-codec",
+ "rings-runtime",
+ "serde",
+ "serde-wasm-bindgen 0.6.5",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 1.0.69",
+ "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows-sys",
+]
+
+[[package]]
 name = "rings-test-support"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "futures",
  "rings-core",
@@ -2859,7 +2773,7 @@ dependencies = [
 
 [[package]]
 name = "rings-transport"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2883,7 +2797,7 @@ dependencies = [
 
 [[package]]
 name = "rings-turn"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base58-monero",
  "chacha20poly1305",
@@ -2891,7 +2805,8 @@ dependencies = [
  "hkdf",
  "rand",
  "rings-codec",
- "rings-core",
+ "rings-crypto",
+ "rings-identity",
  "rings-network-policy",
  "serde",
  "sha2 0.11.1",
@@ -2907,12 +2822,6 @@ dependencies = [
  "bytes",
  "rustc-hex",
 ]
-
-[[package]]
-name = "rustc-demangle"
-version = "0.1.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b50b8869d9fc858ce7266cce0194bd74df58b9d0e3f6df3a9fc8eb470d95c09d"
 
 [[package]]
 name = "rustc-hex"
@@ -3237,12 +3146,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "strsim"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "subtle"
@@ -3645,12 +3548,6 @@ name = "utf8_iter"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
-
-[[package]]
-name = "utf8parse"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "uuid"
