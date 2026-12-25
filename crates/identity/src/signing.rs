@@ -382,8 +382,8 @@ mod tests {
 
     use super::*;
 
-    const FIXTURE_TAG: DomainTag = domain_tag!("rings-identity:test:fixture");
-    const OTHER_TAG: DomainTag = domain_tag!("rings-identity:test:other");
+    const FIXTURE_TAG: DomainTag = DomainTag::new("rings-identity:test:fixture");
+    const OTHER_TAG: DomainTag = DomainTag::new("rings-identity:test:other");
     const NETWORK_ID: u32 = 7;
 
     fn fixture_domain() -> SigningDomain {
