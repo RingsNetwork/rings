@@ -4582,7 +4582,6 @@ dependencies = [
  "hex",
  "hkdf 0.13.0",
  "js-sys",
- "libc",
  "lz4_flex",
  "num-bigint",
  "pretty_assertions",
@@ -4619,7 +4618,6 @@ dependencies = [
  "wasm-bindgen-test",
  "web-sys",
  "web-time",
- "windows-sys 0.61.2",
  "zeroize",
 ]
 

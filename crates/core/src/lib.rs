@@ -87,6 +87,7 @@ pub mod message;
 pub(crate) mod simulation;
 pub use rings_storage as storage;
 pub mod swarm;
+pub use swarm::stabilization::StorageRepairOutcome;
 #[cfg(test)]
 mod tests;
 pub mod utils;

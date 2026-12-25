@@ -14,12 +14,15 @@
 //! [`cell`] parses a received string into `(b, χ, y)` with `b` its observed length, the only source
 //! of `b`.
 
+#![deny(missing_docs)]
+#![deny(clippy::missing_docs_in_private_items)]
 #![cfg_attr(
     test,
     allow(
         clippy::allow_attributes,
         clippy::expect_used,
         clippy::indexing_slicing,
+        clippy::missing_docs_in_private_items,
         clippy::panic,
         clippy::unwrap_used
     )

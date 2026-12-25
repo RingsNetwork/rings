@@ -40,7 +40,7 @@ mod tests;
 
 pub(crate) use admission::OnionAdmissionCharge;
 pub(crate) use admission::OnionAdmissionLayer;
-#[cfg(test)]
+#[cfg(all(test, rings_native))]
 pub(crate) use admission::OnionAdmissionLink;
 pub(crate) use admission::ONION_ADMISSION_SENDER_UNITS;
 pub(crate) use codec::OnionCircuitInput;

@@ -12,7 +12,7 @@
 //! position is a node registering that position's symbol at its current process epoch.
 
 use std::borrow::Borrow;
-#[cfg(test)]
+#[cfg(all(test, rings_native))]
 use std::sync::Arc;
 use std::time::Duration;
 

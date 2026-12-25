@@ -114,7 +114,12 @@ fn key(n: u8) -> Result<SecretKey> {
 
 /// The session every golden is signed with: account key 0x11 over delegatee key 0x12.
 fn session() -> Result<DelegateeKey> {
-    DelegateeKey::from_test_keys(&key(0x11)?, key(0x12)?, GOLDEN_EPOCH_MS, 86_400_000)
+    Ok(DelegateeKey::from_test_keys(
+        &key(0x11)?,
+        key(0x12)?,
+        GOLDEN_EPOCH_MS,
+        86_400_000,
+    )?)
 }
 
 /// The payload of `message` from `session` to the DID of key 0x21, carried along `relay` or a

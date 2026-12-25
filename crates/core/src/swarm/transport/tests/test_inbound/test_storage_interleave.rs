@@ -55,16 +55,23 @@ struct InterleaveStorage {
 
 #[async_trait]
 impl KvStorageInterface<Entry> for InterleaveStorage {
-    async fn get(&self, key: &str) -> Result<Option<Entry>> {
+    async fn get(&self, key: &str) -> rings_storage::Result<Option<Entry>> {
         self.inner.get(key).await
     }
 
-    async fn put(&self, key: &str, value: &Entry) -> Result<()> {
+    async fn put(&self, key: &str, value: &Entry) -> rings_storage::Result<()> {
         let call = self.probe.put_calls.fetch_add(1, Ordering::SeqCst);
-        if call == 1 && self.probe.application()?.inbounds() == 0 {
-            return Err(Error::InvalidMessage(
-                "second storage effect ran before the woken application delivery".to_string(),
-            ));
+        let inbounds = self
+            .probe
+            .application()
+            .map_err(|e| {
+                rings_storage::Error::ServiceIOError(std::io::Error::other(e.to_string()))
+            })?
+            .inbounds();
+        if call == 1 && inbounds == 0 {
+            return Err(rings_storage::Error::ServiceIOError(std::io::Error::other(
+                "second storage effect ran before the woken application delivery",
+            )));
         }
         self.inner.put(key, value).await?;
         if call == 0 {
@@ -79,26 +86,28 @@ impl KvStorageInterface<Entry> for InterleaveStorage {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
                 .ok_or_else(|| {
-                    Error::InvalidMessage("the Application lane is not held".to_string())
+                    rings_storage::Error::ServiceIOError(std::io::Error::other(
+                        "the Application lane is not held",
+                    ))
                 })?;
             drop(lane_hold);
         }
         Ok(())
     }
 
-    async fn get_all(&self) -> Result<Vec<(String, Entry)>> {
+    async fn get_all(&self) -> rings_storage::Result<Vec<(String, Entry)>> {
         self.inner.get_all().await
     }
 
-    async fn remove(&self, key: &str) -> Result<()> {
+    async fn remove(&self, key: &str) -> rings_storage::Result<()> {
         self.inner.remove(key).await
     }
 
-    async fn clear(&self) -> Result<()> {
+    async fn clear(&self) -> rings_storage::Result<()> {
         self.inner.clear().await
     }
 
-    async fn count(&self) -> Result<u32> {
+    async fn count(&self) -> rings_storage::Result<u32> {
         self.inner.count().await
     }
 }

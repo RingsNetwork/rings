@@ -6,7 +6,7 @@ set -euo pipefail
 # `rings-aez`, `rings-network-policy`, `rings-dns-relay`, and `rings-tun` must ship
 # before their dependents; `rings-webview` depends on `rings-network-policy` and has no
 # workspace dependents.
-DEFAULT_CRATES="rings-derive rings-algebra rings-codec rings-crypto rings-measure rings-runtime rings-aez rings-network-policy rings-dns-relay rings-tun rings-webview rings-transport rings-core rings-turn rings-rpc rings-node rings-turn-service rings-tui rings-cli"
+DEFAULT_CRATES="rings-derive rings-algebra rings-codec rings-crypto rings-identity rings-measure rings-runtime rings-aez rings-storage rings-sphinx rings-network-policy rings-dns-relay rings-tun rings-webview rings-transport rings-chunk rings-core rings-turn rings-rpc rings-node rings-turn-service rings-tui rings-cli"
 CRATES="${RINGS_PUBLISH_CRATES:-$DEFAULT_CRATES}"
 
 # Internal crates that appear as `{ workspace = true }` dependencies of a publishable
@@ -14,7 +14,7 @@ CRATES="${RINGS_PUBLISH_CRATES:-$DEFAULT_CRATES}"
 # crates.io indexing. `rings-webview` and `rings-cli` are omitted: they are published
 # leaf crates and never depended on, so they have no `[workspace.dependencies]` entry to
 # validate.
-DEFAULT_INTERNAL_CRATES="rings-aez rings-algebra rings-codec rings-core rings-crypto rings-derive rings-dns-relay rings-measure rings-network-policy rings-node rings-rpc rings-runtime rings-transport rings-tui rings-tun rings-turn rings-turn-service"
+DEFAULT_INTERNAL_CRATES="rings-aez rings-algebra rings-chunk rings-codec rings-core rings-crypto rings-derive rings-dns-relay rings-identity rings-measure rings-network-policy rings-node rings-rpc rings-runtime rings-sphinx rings-storage rings-transport rings-tui rings-tun rings-turn rings-turn-service"
 INTERNAL_CRATES="${RINGS_INTERNAL_CRATES:-$DEFAULT_INTERNAL_CRATES}"
 ROOT_MANIFEST="Cargo.toml"
 
@@ -32,18 +32,22 @@ manifest_for() {
   case "$1" in
     rings-aez) echo "crates/aez/Cargo.toml" ;;
     rings-algebra) echo "crates/algebra/Cargo.toml" ;;
+    rings-chunk) echo "crates/chunk/Cargo.toml" ;;
     rings-cli) echo "crates/cli/Cargo.toml" ;;
     rings-codec) echo "crates/codec/Cargo.toml" ;;
     rings-core) echo "crates/core/Cargo.toml" ;;
     rings-crypto) echo "crates/crypto/Cargo.toml" ;;
     rings-derive) echo "crates/derive/Cargo.toml" ;;
     rings-dns-relay) echo "crates/dns-relay/Cargo.toml" ;;
+    rings-identity) echo "crates/identity/Cargo.toml" ;;
     rings-tun) echo "crates/tun/Cargo.toml" ;;
     rings-measure) echo "crates/measure/Cargo.toml" ;;
     rings-network-policy) echo "crates/network-policy/Cargo.toml" ;;
     rings-node) echo "crates/node/Cargo.toml" ;;
     rings-rpc) echo "crates/rpc/Cargo.toml" ;;
     rings-runtime) echo "crates/runtime/Cargo.toml" ;;
+    rings-sphinx) echo "crates/sphinx/Cargo.toml" ;;
+    rings-storage) echo "crates/storage/Cargo.toml" ;;
     rings-transport) echo "crates/transport/Cargo.toml" ;;
     rings-tui) echo "crates/tui/Cargo.toml" ;;
     rings-turn) echo "crates/turn/Cargo.toml" ;;

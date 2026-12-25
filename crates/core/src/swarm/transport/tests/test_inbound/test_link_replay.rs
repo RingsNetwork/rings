@@ -93,7 +93,7 @@ impl Harness {
 
     /// The durable replay records written.
     async fn records(&self) -> Result<u32> {
-        self.replay.count().await
+        Ok(self.replay.count().await?)
     }
 
     /// Transactions refused as replays.

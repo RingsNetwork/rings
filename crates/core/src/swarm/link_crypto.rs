@@ -70,6 +70,7 @@ const POLY1305_TAG_LEN: usize = 16;
 /// `1`-byte `lane_tag` + `8`-byte sequence + `1`-byte encrypted inner `FrameKind` + `16`-byte
 /// `Poly1305` authentication tag = `26` bytes.
 pub const LINK_AEAD_OVERHEAD: usize = ENCRYPTED_FRAME_PREFIX_LEN + 1 + POLY1305_TAG_LEN;
+const _: () = assert!(LINK_AEAD_OVERHEAD == rings_chunk::consts::LINK_AEAD_OVERHEAD);
 
 /// Truncated `HMAC-SHA256-128` tag width in bytes for [`crate::message::ForwarderProof::LinkMac`].
 pub const LINK_HOP_MAC_BYTES: usize = 16;

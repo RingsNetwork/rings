@@ -126,21 +126,23 @@ jobs:
           MIRIFLAGS: -Zmiri-strict-provenance
         run: |
           set -euo pipefail
-          for filter in \
-            "lifecycle::test_lifecycle::" \
-            "lifecycle::epoch::tests::" \
-            "storage::file::test_durability::" \
-            "dht::did::tests::" \
-            "dht::virtual_node::tests::"
+          for target in \
+            "rings-core::lifecycle::test_lifecycle::" \
+            "rings-core::lifecycle::epoch::tests::" \
+            "rings-storage::file::test_durability::" \
+            "rings-identity::did::tests::" \
+            "rings-core::dht::virtual_node::tests::"
           do
-            listed="$(cargo +"$NIGHTLY_TOOLCHAIN" miri test -p rings-core --lib "$filter" -- --list --format terse)"
+            pkg="${target%%::*}"
+            filter="${target#*::}"
+            listed="$(cargo +"$NIGHTLY_TOOLCHAIN" miri test -p "$pkg" --lib "$filter" -- --list --format terse)"
             printf '%s\n' "$listed"
             if ! grep -Eq ': test$' <<< "$listed"; then
-              echo "error: Miri filter '$filter' matched zero tests" >&2
+              echo "error: Miri filter '$pkg::$filter' matched zero tests" >&2
               exit 1
             fi
             set +e
-            output="$(cargo +"$NIGHTLY_TOOLCHAIN" miri test -p rings-core --lib "$filter" 2>&1)"
+            output="$(cargo +"$NIGHTLY_TOOLCHAIN" miri test -p "$pkg" --lib "$filter" 2>&1)"
             status=$?
             set -e
             printf '%s\n' "$output"
@@ -148,7 +150,7 @@ jobs:
               exit "$status"
             fi
             if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<< "$output"; then
-              echo "error: Miri filter '$filter' executed zero unignored tests" >&2
+              echo "error: Miri filter '$pkg::$filter' executed zero unignored tests" >&2
               exit 1
             fi
           done
@@ -178,7 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          output="$(cargo +"$NIGHTLY_TOOLCHAIN" test --target x86_64-unknown-linux-gnu -p rings-core --lib storage::file:: -- --nocapture 2>&1)"
+          output="$(cargo +"$NIGHTLY_TOOLCHAIN" test --target x86_64-unknown-linux-gnu -p rings-storage --lib file:: -- --nocapture 2>&1)"
           status=$?
           set -e
           printf '%s\n' "$output"

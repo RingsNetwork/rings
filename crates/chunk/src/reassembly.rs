@@ -300,6 +300,11 @@ impl<C> MessageReassembler<C> {
         self.limits.max_message_bytes
     }
 
+    /// Maximum number of concurrent pending messages configured on this reassembler.
+    pub const fn max_pending_messages(&self) -> usize {
+        self.limits.max_pending_messages
+    }
+
     /// Drop messages whose TTL has elapsed, with their charges, and evict completed-id
     /// tombstones that have likewise expired (a retransmit past its expiry is rejected anyway).
     pub fn remove_expired(&mut self) {
