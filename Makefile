@@ -19,7 +19,7 @@ test-node-browser:
 	cd crates/node; wasm-pack test --chrome --features browser_chrome_test --no-default-features
 
 publish-dry:
-	bash scripts/cargo-publish-crates.sh dry-run
+	bash ci/cargo-publish-crates.sh dry-run
 
 publish:
-	bash scripts/cargo-publish-crates.sh publish
+	bash ci/cargo-publish-crates.sh publish

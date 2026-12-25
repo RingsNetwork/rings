@@ -736,7 +736,7 @@ mod tests {
         let repo_root = manifest_dir.parent().and_then(std::path::Path::parent);
         assert!(repo_root.is_some());
         if let Some(repo_root) = repo_root {
-            let script = repo_root.join("scripts/test-install.sh");
+            let script = repo_root.join("ci/test-install.sh");
             let output = std::process::Command::new("sh")
                 .arg(script.as_os_str())
                 .output();
@@ -744,7 +744,7 @@ mod tests {
             if let Ok(output) = output {
                 assert!(
                     output.status.success(),
-                    "scripts/test-install.sh failed:\nstdout: {}\nstderr: {}",
+                    "ci/test-install.sh failed:\nstdout: {}\nstderr: {}",
                     String::from_utf8_lossy(output.stdout.as_slice()),
                     String::from_utf8_lossy(output.stderr.as_slice())
                 );

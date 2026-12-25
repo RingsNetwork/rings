@@ -222,12 +222,14 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Build
+        working-directory: crates/node/wasm
         run: |
           npm ci --ignore-scripts
           npm pack
 
       - name: Package
         if: ${{ inputs.publish_artifacts }}
+        working-directory: crates/node/wasm
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           TARGET_TRIPLE: ${{ steps.target.outputs.target }}
@@ -242,6 +244,6 @@ jobs:
         with:
           name: rings-${{ inputs.version }}-${{ steps.target.outputs.target }}
           path: |
-            rings-${{ inputs.version }}-${{ steps.target.outputs.target }}.tgz
-            rings-${{ inputs.version }}-${{ steps.target.outputs.target }}.tgz.sha256
+            crates/node/wasm/rings-${{ inputs.version }}-${{ steps.target.outputs.target }}.tgz
+            crates/node/wasm/rings-${{ inputs.version }}-${{ steps.target.outputs.target }}.tgz.sha256
           retention-days: 1

@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import ANY
 from unittest.mock import patch
 
-# Load the executable helper without requiring a Python package in scripts/.
+# Load the executable helper without requiring a Python package in ci/.
 spec = importlib.util.spec_from_file_location("ci_tests", Path(__file__).with_name("run-ci-tests.py"))
 ci_tests = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci_tests)
@@ -178,7 +178,7 @@ class PublishGraphGuards(unittest.TestCase):
         import os
 
         repo_root = Path(__file__).resolve().parent.parent
-        script = repo_root / "scripts" / "cargo-publish-crates.sh"
+        script = repo_root / "ci" / "cargo-publish-crates.sh"
         env = os.environ.copy()
         env.update(overrides)
         return subprocess.run(

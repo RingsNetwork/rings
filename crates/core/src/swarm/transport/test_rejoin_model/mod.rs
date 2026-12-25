@@ -166,7 +166,7 @@
 //! took 1478 s, restart 1097 s, truncation 731 s and replacement 268 s,
 //! against seconds each in the `ci` profile. The release test jobs decide
 //! them: the native `ci`-profile job, which requires each one by name
-//! (`scripts/ci-native-model-tests.txt`), and the browser job (`--release`).
+//! (`ci/ci-native-model-tests.txt`), and the browser job (`--release`).
 //! Run them locally with `--profile ci` or `--release`.
 //!
 //! Measured on an Apple M-series laptop: headless Chrome (`wasm32`, release,

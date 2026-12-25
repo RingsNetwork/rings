@@ -75,8 +75,7 @@ jobs:
         run: cargo deny --locked check -A unmatched-source advisories licenses bans sources
 
   # The book ships with https://rings.rs/docs/ (built and deployed by RingsNetwork/rings-frontend
-  # from its pinned upstream Rings release tag); gate SUMMARY.md, chapter integrity, and the
-  # paper-telemetry worker here on every PR.
+  # from its pinned upstream Rings release tag); gate SUMMARY.md and chapter integrity here on every PR.
   docs_book:
     name: Build documentation book
     timeout-minutes: 10
@@ -91,13 +90,6 @@ jobs:
 
       - name: Build documentation book
         run: mdbook build docs --dest-dir target/site/docs
-
-      - uses: actions/setup-node@3235b876344d2a9aa001b8d1453c930bba69e610 # v3
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: Test paper telemetry worker
-        run: node workers/paper-telemetry/test-worker.mjs
 
   miri_core:
     name: Miri core invariants
@@ -414,44 +406,44 @@ jobs:
           # Large exhaustive searches share this runner; cap concurrent harness tests.
           RUST_TEST_THREADS: 2
         run: >-
-          python3 scripts/run-ci-tests.py target/ci-evidence/native.jsonl
+          python3 ci/run-ci-tests.py target/ci-evidence/native.jsonl
           --inventory target/ci-evidence/native-inventory.json
-          --require-file scripts/ci-native-model-tests.txt
+          --require-file ci/ci-native-model-tests.txt
           --skip message::handlers::connection::test_connection::test_relayed_connect_over_real_webrtc
 
       # The real-WebRTC relayed-connect smoke test (#882) runs serialized against the rest of the
       # suite, in its own invocation, so no other test's traffic shares its runner.
       - name: Exercise a DHT-relayed connect over real WebRTC
         run: >-
-          python3 scripts/run-ci-tests.py target/ci-evidence/native.jsonl
+          python3 ci/run-ci-tests.py target/ci-evidence/native.jsonl
           --inventory target/ci-evidence/relayed-connect-inventory.json
           --target rings_core --exact --nocapture
           --filter message::handlers::connection::test_connection::test_relayed_connect_over_real_webrtc
 
       - name: Exercise captured TCP through an Onion loop to a public exit
         run: >-
-          python3 scripts/run-ci-tests.py target/ci-evidence/native.jsonl
+          python3 ci/run-ci-tests.py target/ci-evidence/native.jsonl
           --inventory target/ci-evidence/captured-tcp-inventory.json
           --target rings_node --ignored --exact --nocapture
           --filter processor::tests::test_gateway::captured_tcp_reaches_public_http_only_through_onion_loop
 
       - name: Exercise privileged Linux TUN and route cleanup
         run: >-
-          python3 scripts/run-ci-tests.py target/ci-evidence/native.jsonl
+          python3 ci/run-ci-tests.py target/ci-evidence/native.jsonl
           --inventory target/ci-evidence/tun-inventory.json
           --target native_gateway --ignored --exact --nocapture --sudo
           --filter privileged_native_tunnel_establishes_and_cleans_up
 
       - name: Exercise privileged Linux helper, fd retention, and disconnect recovery
         run: >-
-          python3 scripts/run-ci-tests.py target/ci-evidence/native.jsonl
+          python3 ci/run-ci-tests.py target/ci-evidence/native.jsonl
           --inventory target/ci-evidence/helper-inventory.json
           --target unix_helper --ignored --exact --nocapture --sudo
           --filter privileged_helper_retains_and_recovers_a_disconnected_lease
 
       - name: Exercise kernel TCP through Linux TUN and an Onion loop exit
         run: >-
-          python3 scripts/run-ci-tests.py target/ci-evidence/native.jsonl
+          python3 ci/run-ci-tests.py target/ci-evidence/native.jsonl
           --inventory target/ci-evidence/kernel-tcp-inventory.json
           --target rings_node --ignored --exact --nocapture --sudo
           --filter processor::tests::test_gateway::real_linux_tun_tcp_reaches_public_http_through_onion_loop
@@ -503,14 +495,14 @@ jobs:
           cargo test --locked --profile ci -p rings-core --features dummy --no-run --timings --message-format=json > target/ci-evidence/core-dummy.jsonl
           cargo test --locked --profile ci -p rings-node --features dummy --no-run --timings --message-format=json > target/ci-evidence/node-dummy.jsonl
           cat target/ci-evidence/core-dummy.jsonl target/ci-evidence/node-dummy.jsonl > target/ci-evidence/core-node-dummy.jsonl
-          python3 scripts/run-ci-tests.py target/ci-evidence/core-node-dummy.jsonl \
+          python3 ci/run-ci-tests.py target/ci-evidence/core-node-dummy.jsonl \
             --inventory target/ci-evidence/core-node-dummy-inventory.json \
-            --skip-file scripts/ci-native-model-tests.txt \
+            --skip-file ci/ci-native-model-tests.txt \
             --skip tests::default::test_sync_storm::
       - name: Compile and run transport dummy tests
         run: |
           cargo test --locked --profile ci -p rings-transport --no-default-features --features dummy --no-run --timings --message-format=json > target/ci-evidence/transport-dummy.jsonl
-          python3 scripts/run-ci-tests.py target/ci-evidence/transport-dummy.jsonl \
+          python3 ci/run-ci-tests.py target/ci-evidence/transport-dummy.jsonl \
             --inventory target/ci-evidence/transport-dummy-inventory.json
       - name: Upload dummy timings and test inventory
         if: always()
@@ -581,7 +573,7 @@ jobs:
           set -euo pipefail
           gateway_test="$(
             cargo test -p rings-tun --test native_gateway --no-run --message-format=json |
-              python3 scripts/find-cargo-test-binary.py native_gateway
+              python3 ci/find-cargo-test-binary.py native_gateway
           )"
           test -n "$gateway_test"
           sudo "$gateway_test" \
@@ -590,7 +582,7 @@ jobs:
 
           helper_test="$(
             cargo test -p rings-tun --test unix_helper --no-run --message-format=json |
-              python3 scripts/find-cargo-test-binary.py unix_helper
+              python3 ci/find-cargo-test-binary.py unix_helper
           )"
           test -n "$helper_test"
           sudo "$helper_test" \
@@ -675,12 +667,12 @@ jobs:
       - uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3
 
       - name: Test CI selection and artifact reuse guards
-        run: python3 scripts/test-ci-tests.py
+        run: python3 ci/test-ci-tests.py
 
       - name: Check library anyhow ban and file/function size ratchet
         run: |
-          python3 scripts/test-code-quality-gates.py
-          python3 scripts/check-code-quality-gates.py
+          python3 ci/test-code-quality-gates.py
+          python3 ci/check-code-quality-gates.py
 
       - name: Check typos
         uses: crate-ci/typos@37bb98842b0d8c4ffebdb75301a13db0267cef89 # v1.47.2

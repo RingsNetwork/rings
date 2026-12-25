@@ -16,7 +16,7 @@ harness execution. Those historical timings are not a benchmark of this change.
 | Ring and hotspot N=10/25/50 | Same storm configuration, scheduled/manual | Existing scale and extended seed matrices |
 
 The default native job owns the seven expensive searches listed in
-`scripts/ci-native-model-tests.txt`. The dummy job excludes only those exact
+`ci/ci-native-model-tests.txt`. The dummy job excludes only those exact
 names and the storm module. Both jobs validate the ownership list before running.
 The rejoin model's native shell conformance tests remain in both applicable
 configurations, including dummy-only send-terminal conformance. WASM model
@@ -68,7 +68,7 @@ restores no cache.
 ## Prebuilt executable contract
 
 Compile with `cargo test --no-run --message-format=json --timings`, then give that
-stream to `scripts/run-ci-tests.py`. The helper:
+stream to `ci/run-ci-tests.py`. The helper:
 
 - Selects only test artifacts and deduplicates their executable paths.
 - Lists ordinary and ignored tests before execution, checks required/excluded
@@ -91,7 +91,7 @@ inside the Cargo target directory are preserved. After `sudo`, only the explicit
 loader search variable is restored with `env`; the entire caller environment is
 not forwarded.
 
-Run `python3 scripts/test-ci-tests.py` to check failure guards and exercise a real
+Run `python3 ci/test-ci-tests.py` to check failure guards and exercise a real
 dynamically linked Rust fixture through ordinary, ignored, and failing selections. Native and
 dummy harness concurrency is capped at two tests per process to limit concurrent
 large searches. This cap is a conservative scheduling choice, not a measured

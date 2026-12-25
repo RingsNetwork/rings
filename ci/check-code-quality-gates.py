@@ -3,7 +3,7 @@
 1. Strictly forbid `anyhow` in all workspace library crates (Cargo.toml, including
    renamed dependencies / target-specific tables, and production src/).
 2. Enforce production source file size (<= 1000 lines) and function size (<= 100 lines)
-   with a strictly monotonic ratchet baseline (`scripts/size-gate-baseline.json`).
+   with a strictly monotonic ratchet baseline (`ci/size-gate-baseline.json`).
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 MAX_PROD_FILE_LINES = 1000
 MAX_PROD_FN_LINES = 100
-DEFAULT_BASELINE = pathlib.Path("scripts/size-gate-baseline.json")
+DEFAULT_BASELINE = pathlib.Path("ci/size-gate-baseline.json")
 
 FN_DECL_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?"

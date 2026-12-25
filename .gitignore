@@ -9,8 +9,6 @@ config*.yaml
 !crates/webview/src/browser_runtime.mjs
 !crates/webview/src/browser_runtime_transforms.mjs
 !crates/webview/src/browser_runtime_transforms.test.mjs
-!workers/paper-telemetry/src/index.mjs
-!workers/paper-telemetry/test-worker.mjs
 .ipynb_checkpoints
 # Local environment configuration
 .envrc
@@ -26,13 +24,9 @@ dev_docs
 # Tests
 *.log
 
-# Local scripts are allowed in the worktree but should not be added accidentally.
-scripts/*
-!scripts/cargo-publish-crates.sh
-!scripts/check-code-quality-gates.py
-!scripts/find-cargo-test-binary.py
-!scripts/size-gate-baseline.json
-!scripts/test-code-quality-gates.py
+# Local scripts and edge workers are allowed in the worktree but should not be tracked.
+scripts/
+workers/
 
 # OS related
 ### MacOS ###
@@ -52,9 +46,3 @@ output/
 
 # mdBook output of docs/
 docs/book/
-
-# CI execution and coverage-ownership helpers.
-!scripts/run-ci-tests.py
-!scripts/ci-native-model-tests.txt
-!scripts/test-ci-tests.py
-!scripts/test-install.sh
