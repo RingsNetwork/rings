@@ -15,7 +15,7 @@ async fn test_kv_storage_put_get_count_and_clear() {
     let root = temp_root("put-get");
     let storage = FileStorage::new_with_cap_and_path(4096, &root)
         .await
-        .expect("store opens");
+        .unwrap();
     let records = [
         ("test1".to_owned(), "first".to_owned()),
         ("test2".to_owned(), "second".to_owned()),
@@ -26,23 +26,19 @@ async fn test_kv_storage_put_get_count_and_clear() {
                 content: content.clone(),
             })
             .await
-            .expect("record stores");
+            .unwrap();
     }
 
     let count = <FileStorage as KvStorageInterface<TestStorageStruct>>::count(&storage)
         .await
-        .expect("count reads");
+        .unwrap();
     assert_eq!(count, 2);
-    let first: TestStorageStruct = storage
-        .get("test1")
-        .await
-        .expect("record reads")
-        .expect("record present");
+    let first: TestStorageStruct = storage.get("test1").await.unwrap().unwrap();
     assert_eq!(first.content, "first");
     let mut all: Vec<(String, String)> =
         <FileStorage as KvStorageInterface<TestStorageStruct>>::get_all(&storage)
             .await
-            .expect("records read")
+            .unwrap()
             .into_iter()
             .map(|(key, value)| (key, value.content))
             .collect();
@@ -51,10 +47,10 @@ async fn test_kv_storage_put_get_count_and_clear() {
 
     <FileStorage as KvStorageInterface<TestStorageStruct>>::clear(&storage)
         .await
-        .expect("store clears");
+        .unwrap();
     let count = <FileStorage as KvStorageInterface<TestStorageStruct>>::count(&storage)
         .await
-        .expect("count reads");
+        .unwrap();
     assert_eq!(count, 0);
     drop(storage);
 }
@@ -65,15 +61,13 @@ fn temp_root(label: &str) -> TempRoot {
 }
 
 fn record_len(key: &str, value: &str) -> u32 {
-    rings_codec::serialize(&(key, value))
-        .expect("record serializes")
-        .len() as u32
+    rings_codec::serialize(&(key, value)).unwrap().len() as u32
 }
 
 async fn stored_keys(storage: &FileStorage) -> Vec<String> {
     let mut keys = <FileStorage as KvStorageInterface<String>>::get_all(storage)
         .await
-        .expect("get_all")
+        .unwrap()
         .into_iter()
         .map(|(key, _)| key)
         .collect::<Vec<_>>();
@@ -89,19 +83,19 @@ async fn test_put_beyond_budget_retires_least_recently_written_keys() {
     let one = record_len("a", "v");
     let storage = FileStorage::new_with_cap_and_path(one * 2, &root)
         .await
-        .expect("open");
+        .unwrap();
 
-    storage.put("a", &"v".to_string()).await.expect("put a");
-    storage.put("b", &"v".to_string()).await.expect("put b");
-    storage.put("a", &"w".to_string()).await.expect("rewrite a");
+    storage.put("a", &"v".to_string()).await.unwrap();
+    storage.put("b", &"v".to_string()).await.unwrap();
+    storage.put("a", &"w".to_string()).await.unwrap();
     assert_eq!(stored_keys(&storage).await, ["a", "b"]);
 
-    storage.put("c", &"v".to_string()).await.expect("put c");
+    storage.put("c", &"v".to_string()).await.unwrap();
     assert_eq!(stored_keys(&storage).await, ["a", "c"]);
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::get(&storage, "b")
             .await
-            .expect("get b"),
+            .unwrap(),
         None
     );
 }
@@ -113,8 +107,8 @@ async fn test_value_larger_than_budget_is_rejected_without_change() {
     let one = record_len("a", "v");
     let storage = FileStorage::new_with_cap_and_path(one, &root)
         .await
-        .expect("open");
-    storage.put("a", &"v".to_string()).await.expect("put a");
+        .unwrap();
+    storage.put("a", &"v".to_string()).await.unwrap();
 
     let oversize = "x".repeat(one as usize);
     assert!(matches!(
@@ -133,12 +127,12 @@ async fn test_refused_retirement_keeps_the_record_indexed() {
     let one = record_len("a", "v");
     let storage = FileStorage::new_with_cap_and_path(one, &root)
         .await
-        .expect("open");
-    storage.put("a", &"v".to_string()).await.expect("put a");
+        .unwrap();
+    storage.put("a", &"v".to_string()).await.unwrap();
     let path = storage.store.root.join(file_name_for("a"));
-    let record = std::fs::read(&path).expect("read record a");
-    std::fs::remove_file(&path).expect("remove record a");
-    std::fs::create_dir(&path).expect("occupy record a's path");
+    let record = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
 
     assert!(matches!(
         storage.put("b", &"v".to_string()).await,
@@ -147,22 +141,22 @@ async fn test_refused_retirement_keeps_the_record_indexed() {
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::count(&storage)
             .await
-            .expect("count"),
+            .unwrap(),
         1
     );
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::get(&storage, "b")
             .await
-            .expect("get b"),
+            .unwrap(),
         None
     );
     let path_b = storage.store.root.join(file_name_for("b"));
     assert!(!path_b.exists());
     assert!(!path_b.with_extension("tmp").exists());
 
-    std::fs::remove_dir(&path).expect("release record a's path");
-    std::fs::write(&path, record).expect("restore record a");
-    storage.put("b", &"v".to_string()).await.expect("put b");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, record).unwrap();
+    storage.put("b", &"v".to_string()).await.unwrap();
     assert_eq!(stored_keys(&storage).await, ["b"]);
 }
 
@@ -172,17 +166,17 @@ async fn test_refused_retirement_keeps_the_record_indexed() {
 #[tokio::test]
 async fn test_undecodable_record_is_retired_only_while_unchanged() {
     let root = temp_root("undecodable");
-    std::fs::create_dir_all(&root).expect("root");
+    std::fs::create_dir_all(&root).unwrap();
     let name = file_name_for("a");
     let garbage = b"not a record".to_vec();
-    std::fs::write(root.join(&name), &garbage).expect("write garbage");
+    std::fs::write(root.join(&name), &garbage).unwrap();
     let storage = FileStorage::new_with_cap_and_path(4096, &root)
         .await
-        .expect("open");
+        .unwrap();
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::count(&storage)
             .await
-            .expect("count"),
+            .unwrap(),
         1
     );
 
@@ -190,12 +184,12 @@ async fn test_undecodable_record_is_retired_only_while_unchanged() {
     storage
         .store
         .retire_observed(&name, b"what an earlier read saw")
-        .expect("retire nothing");
+        .unwrap();
     assert!(root.join(&name).exists());
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::count(&storage)
             .await
-            .expect("count"),
+            .unwrap(),
         1
     );
 
@@ -203,14 +197,14 @@ async fn test_undecodable_record_is_retired_only_while_unchanged() {
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::get(&storage, "a")
             .await
-            .expect("get a"),
+            .unwrap(),
         None
     );
     assert!(!root.join(&name).exists());
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::count(&storage)
             .await
-            .expect("count"),
+            .unwrap(),
         0
     );
 }
@@ -224,35 +218,35 @@ async fn test_reopen_restores_budget_in_write_order() {
     {
         let storage = FileStorage::new_with_cap_and_path(one * 3, &root)
             .await
-            .expect("open");
+            .unwrap();
         for (index, key) in ["a", "b", "c"].into_iter().enumerate() {
-            storage.put(key, &"v".to_string()).await.expect("put");
+            storage.put(key, &"v".to_string()).await.unwrap();
             let modified = std::time::SystemTime::UNIX_EPOCH
                 + std::time::Duration::from_secs(1_000 + index as u64);
             std::fs::File::open(storage.store.root.join(file_name_for(key)))
-                .expect("open file")
+                .unwrap()
                 .set_modified(modified)
-                .expect("set modified");
+                .unwrap();
         }
     }
 
     let reopened = FileStorage::new_with_cap_and_path(one * 2, &root)
         .await
-        .expect("reopen");
+        .unwrap();
     assert_eq!(stored_keys(&reopened).await, ["b", "c"]);
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::count(&reopened)
             .await
-            .expect("count"),
+            .unwrap(),
         2
     );
 }
 
 /// Write `bytes` as the record file of `key` under `root`, as a crash would have left it.
 fn plant_record(root: &std::path::Path, key: &str, bytes: &[u8]) -> String {
-    std::fs::create_dir_all(root).expect("root");
+    std::fs::create_dir_all(root).unwrap();
     let name = file_name_for(key);
-    std::fs::write(root.join(&name), bytes).expect("plant record");
+    std::fs::write(root.join(&name), bytes).unwrap();
     name
 }
 
@@ -261,13 +255,13 @@ fn plant_record(root: &std::path::Path, key: &str, bytes: &[u8]) -> String {
 #[tokio::test]
 async fn test_authoritative_store_reports_a_torn_record_and_keeps_it() {
     let root = temp_root("torn");
-    let whole = rings_codec::serialize(&("stream", "window")).expect("record serializes");
-    let torn = whole.get(..whole.len() - 3).expect("torn prefix");
+    let whole = rings_codec::serialize(&("stream", "window")).unwrap();
+    let torn = whole.get(..whole.len() - 3).unwrap();
     let name = plant_record(&root, "stream", torn);
     let storage =
         FileStorage::new_with_cap_path_and_authority(4096, &root, RecordAuthority::Authoritative)
             .await
-            .expect("open");
+            .unwrap();
     let expected = UndecodableRecord { name: name.clone() };
 
     assert!(matches!(
@@ -278,11 +272,11 @@ async fn test_authoritative_store_reports_a_torn_record_and_keeps_it() {
         <FileStorage as KvStorageInterface<String>>::get_all(&storage).await,
         Err(Error::StorageRecordUndecodable(ref record)) if *record == expected
     ));
-    assert_eq!(std::fs::read(root.join(&name)).expect("record kept"), torn);
+    assert_eq!(std::fs::read(root.join(&name)).unwrap(), torn);
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::count(&storage)
             .await
-            .expect("count"),
+            .unwrap(),
         1
     );
 }
@@ -302,7 +296,7 @@ async fn test_authoritative_store_reports_an_empty_record_by_its_file() {
             RecordAuthority::Authoritative,
         )
         .await
-        .expect("open");
+        .unwrap();
         assert!(matches!(
             <FileStorage as KvStorageInterface<String>>::get_all(&storage).await,
             Err(Error::StorageRecordUndecodable(ref record)) if *record == expected
@@ -323,27 +317,27 @@ async fn test_authoritative_writes_round_trip_through_a_reopen() {
             RecordAuthority::Authoritative,
         )
         .await
-        .expect("open");
-        storage.put("a", &"v".to_string()).await.expect("put a");
-        storage.put("b", &"v".to_string()).await.expect("put b");
-        storage.put("a", &"w".to_string()).await.expect("rewrite a");
+        .unwrap();
+        storage.put("a", &"v".to_string()).await.unwrap();
+        storage.put("b", &"v".to_string()).await.unwrap();
+        storage.put("a", &"w".to_string()).await.unwrap();
         <FileStorage as KvStorageInterface<String>>::remove(&storage, "b")
             .await
-            .expect("remove b");
+            .unwrap();
     }
     let reopened =
         FileStorage::new_with_cap_path_and_authority(4096, &root, RecordAuthority::Authoritative)
             .await
-            .expect("reopen");
+            .unwrap();
     assert_eq!(stored_keys(&reopened).await, ["a"]);
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::get(&reopened, "a")
             .await
-            .expect("get a"),
+            .unwrap(),
         Some("w".to_owned())
     );
     let temporaries = std::fs::read_dir(&root)
-        .expect("list root")
+        .unwrap()
         .flatten()
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "tmp"))
         .count();
@@ -355,16 +349,16 @@ async fn test_authoritative_writes_round_trip_through_a_reopen() {
 #[tokio::test]
 async fn test_scan_reports_undecodable_records_and_deletes_nothing() {
     let root = temp_root("scan");
-    let whole = rings_codec::serialize(&("torn", "window")).expect("record serializes");
-    let name = plant_record(&root, "torn", whole.get(..whole.len() - 1).expect("prefix"));
+    let whole = rings_codec::serialize(&("torn", "window")).unwrap();
+    let name = plant_record(&root, "torn", whole.get(..whole.len() - 1).unwrap());
     let storage = FileStorage::new_with_cap_and_path(4096, &root)
         .await
-        .expect("open");
-    storage.put("whole", &"v".to_string()).await.expect("put");
+        .unwrap();
+    storage.put("whole", &"v".to_string()).await.unwrap();
 
     let mut scanned = <FileStorage as KvStorageScan<String>>::scan(&storage)
         .await
-        .expect("scan");
+        .unwrap();
     scanned.sort_by_key(|record| matches!(record, ScannedRecord::Filed { .. }));
     assert_eq!(scanned, [
         ScannedRecord::Undecodable(UndecodableRecord { name: name.clone() }),
@@ -384,8 +378,8 @@ async fn test_scan_reports_undecodable_records_and_deletes_nothing() {
 /// fail to resolve (`ELOOP`) for every user, root included.
 #[cfg(unix)]
 fn plant_link_loop(root: &std::path::Path, name: &str) {
-    std::fs::create_dir_all(root).expect("root");
-    std::os::unix::fs::symlink(name, root.join(name)).expect("plant a link loop");
+    std::fs::create_dir_all(root).unwrap();
+    std::os::unix::fs::symlink(name, root.join(name)).unwrap();
 }
 
 /// Scan law under an unreadable file: a record entry that cannot be read (a looping link) is
@@ -399,12 +393,12 @@ async fn test_scan_reports_a_record_it_cannot_read() {
     let storage =
         FileStorage::new_with_cap_path_and_authority(4096, &root, RecordAuthority::Authoritative)
             .await
-            .expect("open indexes the loop");
-    storage.put("whole", &"v".to_string()).await.expect("put");
+            .unwrap();
+    storage.put("whole", &"v".to_string()).await.unwrap();
 
     let mut scanned = <FileStorage as KvStorageScan<String>>::scan(&storage)
         .await
-        .expect("a bad entry does not fail the scan");
+        .unwrap();
     scanned.sort_by_key(|record| matches!(record, ScannedRecord::Filed { .. }));
     assert_eq!(scanned, [
         ScannedRecord::Undecodable(UndecodableRecord { name: looping }),
@@ -430,11 +424,11 @@ async fn test_authoritative_open_indexes_an_entry_whose_metadata_fails() {
     let storage =
         FileStorage::new_with_cap_path_and_authority(4096, &root, RecordAuthority::Authoritative)
             .await
-            .expect("an authoritative open indexes the entry");
+            .unwrap();
     assert_eq!(
         <FileStorage as KvStorageScan<String>>::scan(&storage)
             .await
-            .expect("scan"),
+            .unwrap(),
         [ScannedRecord::Undecodable(UndecodableRecord { name })]
     );
 }
@@ -452,13 +446,10 @@ async fn test_authoritative_store_evicts_nothing() {
             RecordAuthority::Authoritative,
         )
         .await
-        .expect("open");
-        storage.put("a", &"v".to_string()).await.expect("put a");
-        storage.put("b", &"v".to_string()).await.expect("put b");
-        storage
-            .put("a", &"w".to_string())
-            .await
-            .expect("rewrite a in place");
+        .unwrap();
+        storage.put("a", &"v".to_string()).await.unwrap();
+        storage.put("b", &"v".to_string()).await.unwrap();
+        storage.put("a", &"w".to_string()).await.unwrap();
         assert!(matches!(
             storage.put("c", &"v".to_string()).await,
             Err(Error::StorageBudgetExhausted { .. })
@@ -478,7 +469,7 @@ async fn test_authoritative_store_evicts_nothing() {
         RecordAuthority::Authoritative,
     )
     .await
-    .expect("reopen");
+    .unwrap();
     assert_eq!(stored_keys(&reopened).await, ["a", "b"]);
 }
 
@@ -490,17 +481,17 @@ async fn test_authoritative_store_evicts_nothing() {
 #[tokio::test]
 async fn test_a_record_of_another_key_is_undecodable_for_its_name() {
     let root = temp_root("another-key");
-    let copied = rings_codec::serialize(&("other", "v")).expect("record serializes");
+    let copied = rings_codec::serialize(&("other", "v")).unwrap();
     let name = plant_record(&root, "stream", &copied);
     let storage =
         FileStorage::new_with_cap_path_and_authority(4096, &root, RecordAuthority::Authoritative)
             .await
-            .expect("open");
+            .unwrap();
 
     assert_eq!(
         <FileStorage as KvStorageScan<String>>::scan(&storage)
             .await
-            .expect("scan"),
+            .unwrap(),
         [ScannedRecord::Undecodable(UndecodableRecord {
             name: name.clone(),
         })]
@@ -514,18 +505,18 @@ async fn test_a_record_of_another_key_is_undecodable_for_its_name() {
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::get(&storage, "other")
             .await
-            .expect("other is absent"),
+            .unwrap(),
         None
     );
     drop(storage);
 
     let disposable = FileStorage::new_with_cap_and_path(4096, &root)
         .await
-        .expect("open");
+        .unwrap();
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::get(&disposable, "stream")
             .await
-            .expect("retired"),
+            .unwrap(),
         None
     );
     assert!(!root.join(&name).exists());
@@ -535,11 +526,11 @@ async fn test_a_record_of_another_key_is_undecodable_for_its_name() {
     plant_record(&root, "stream", &copied);
     let disposable = FileStorage::new_with_cap_and_path(4096, &root)
         .await
-        .expect("reopen");
+        .unwrap();
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::get_all(&disposable)
             .await
-            .expect("retired"),
+            .unwrap(),
         []
     );
     assert!(!root.join(&name).exists());
@@ -553,18 +544,18 @@ async fn test_a_durable_cache_retires_a_torn_record() {
     let open =
         || FileStorage::new_with_cap_path_and_authority(4096, &root, RecordAuthority::DurableCache);
     {
-        let storage = open().await.expect("open");
-        storage.put("a", &"value".to_owned()).await.expect("put");
+        let storage = open().await.unwrap();
+        storage.put("a", &"value".to_owned()).await.unwrap();
     }
     let name = file_name_for("a");
-    let whole = std::fs::read(root.join(&name)).expect("read record");
+    let whole = std::fs::read(root.join(&name)).unwrap();
     std::fs::write(
         root.join(&name),
         whole.get(..whole.len() / 2).unwrap_or_default(),
     )
-    .expect("tear record");
+    .unwrap();
 
-    let reopened = open().await.expect("reopen");
+    let reopened = open().await.unwrap();
     let read = <FileStorage as KvStorageInterface<String>>::get(&reopened, "a").await;
     assert!(matches!(read, Ok(None)));
     assert!(!root.join(&name).exists(), "the torn record is retired");
@@ -599,24 +590,24 @@ fn test_file_name_for_uses_sha256_and_rejects_sha1_lengths() {
 #[tokio::test]
 async fn test_authoritative_open_ignores_legacy_sha1_records_and_markers() {
     let root = temp_root("legacy-sha1-ignored");
-    std::fs::create_dir_all(&root).expect("create root directory");
+    std::fs::create_dir_all(&root).unwrap();
     let legacy_sha1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
     let orphan_sha1_marker = "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d.p";
-    std::fs::write(root.join(legacy_sha1), b"legacy-sha1-bytes").expect("write legacy SHA-1 file");
-    std::fs::write(root.join(orphan_sha1_marker), b"").expect("write legacy SHA-1 marker");
+    std::fs::write(root.join(legacy_sha1), b"legacy-sha1-bytes").unwrap();
+    std::fs::write(root.join(orphan_sha1_marker), b"").unwrap();
 
     let storage =
         FileStorage::new_with_cap_path_and_authority(4096, &root, RecordAuthority::Authoritative)
             .await
-            .expect("authoritative store opens cleanly despite legacy SHA-1 entries");
+            .unwrap();
     let scanned = <FileStorage as KvStorageScan<String>>::scan(&storage)
         .await
-        .expect("scan succeeds");
+        .unwrap();
     assert!(scanned.is_empty());
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::count(&storage)
             .await
-            .expect("count succeeds"),
+            .unwrap(),
         0
     );
 }

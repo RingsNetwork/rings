@@ -33,11 +33,10 @@ fn test_widths_are_the_specified_constants() {
 #[test]
 fn test_decode_inverts_encode() {
     for position in 0..2 {
-        let mac = OnionHeaderMac::new([u8::try_from(position).expect("small"); 16]);
+        let mac = OnionHeaderMac::new([u8::try_from(position).unwrap(); 16]);
 
         let (layer, decoded_mac) =
-            OnionLayer::decode(fixture_layer(1, position, 2).encode(&mac).as_slice())
-                .expect("decode an encoded layer");
+            OnionLayer::decode(fixture_layer(1, position, 2).encode(&mac).as_slice()).unwrap();
 
         assert_eq!(layer, fixture_layer(1, position, 2));
         assert!(bool::from(decoded_mac.ct_eq(&mac)));
@@ -57,7 +56,7 @@ fn test_accepted_strings_are_canonical() {
         rng.fill_bytes(&mut bytes);
         // Codes `0..=|Σ|`, `|Σ| = OnionSymbol::COUNT`, cover every symbol and the first code outside `Σ`.
         let symbols = OnionSymbol::COUNT;
-        bytes[0] %= u8::try_from(symbols + 1).expect("Σ fits a byte");
+        bytes[0] %= u8::try_from(symbols + 1).unwrap();
         if bytes[0] == 0 {
             bytes[1..=ONION_ARGUMENT_BYTES].fill(0);
         }
@@ -95,12 +94,18 @@ fn test_decode_rejects_non_canonical_strings() {
 
     let mut off_grid = relay;
     let expiry = LAYER_EXPIRY_OFFSET..LAYER_EXPIRY_OFFSET + 8;
-    off_grid[expiry.clone()].copy_from_slice(&30_001_u64.to_be_bytes());
+    off_grid
+        .get_mut(expiry.clone())
+        .unwrap()
+        .copy_from_slice(&30_001_u64.to_be_bytes());
     assert_eq!(
         OnionLayer::decode(&off_grid).err(),
         Some(OnionLayerError::OffGridExpiry(30_001))
     );
-    off_grid[expiry].copy_from_slice(&u64::MAX.to_be_bytes());
+    off_grid
+        .get_mut(expiry)
+        .unwrap()
+        .copy_from_slice(&u64::MAX.to_be_bytes());
     assert_eq!(
         OnionLayer::decode(&off_grid).err(),
         Some(OnionLayerError::OffGridExpiry(u64::MAX))
@@ -133,7 +138,9 @@ fn test_carry_width_per_class() {
     }
     assert_eq!(OnionLoopClass::from_cell_bytes(16 * 1024), None);
     for (index, class) in classes.iter().enumerate() {
-        assert!(classes[index + 1..]
+        assert!(classes
+            .get(index + 1..)
+            .unwrap()
             .iter()
             .all(|other| other.mac_label() != class.mac_label()));
     }

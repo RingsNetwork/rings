@@ -83,7 +83,7 @@ pub fn test_delegation_rejects_invalid_secp256r1_delegator_key() {
             break;
         }
     }
-    let delegator_entity = hex::encode(invalid_key.expect("at least one invalid P-256 x"));
+    let delegator_entity = hex::encode(invalid_key.unwrap());
     let builder = DelegationBuilder::new(delegator_entity, "secp256r1".to_string())
         .set_delegator_signature(vec![0u8; 64]);
 
@@ -165,28 +165,28 @@ pub fn test_dump_restore() {
 /// here before it is a wire incompatibility.
 #[test]
 fn test_delegation_digest_golden_vector() {
-    let account = SecretKey::from_bytes([7u8; 32]).expect("fixed scalar must be a valid key");
+    let account = SecretKey::from_bytes([7u8; 32]).unwrap();
     let delegator_did: Did = account.address().into();
-    let delegatee_key = SecretKey::from_bytes([9u8; 32]).expect("fixed scalar must be a valid key");
+    let delegatee_key = SecretKey::from_bytes([9u8; 32]).unwrap();
     let signing_pk = rings_crypto::hybrid::sig::Secp256k1MlDsa44PublicKey::new(
         delegatee_key.pubkey(),
         rings_crypto::lattice::ml_dsa::MlDsa44PublicKey::from_boxed(Box::new([0u8; 1312])),
     )
-    .expect("fixed signing pubkey");
+    .unwrap();
     let delegation = super::model::Delegation::new(
         signing_pk,
         [0x22; 32],
         super::account::Account::try_from((delegator_did.to_string(), "secp256k1".to_string()))
-            .expect("fixed account must parse"),
+            .unwrap(),
         600_000,
         1_700_000_000_000,
         vec![0x11; 65],
     )
-    .expect("fixed delegation must construct");
-    let digest = delegation.digest().expect("fixed delegation must digest");
+    .unwrap();
+    let digest = delegation.digest().unwrap();
     assert_eq!(
         digest,
-        delegation.digest().expect("deterministic digest"),
+        delegation.digest().unwrap(),
         "digest must be deterministic"
     );
     assert_ne!(digest.into_bytes(), [0u8; 20]);
@@ -479,7 +479,7 @@ fn test_signature_canonicality_and_did_binding_laws() {
         .verification_key_from_signature(msg, &bip137_sig)
         .is_ok());
     let mut malleable = bip137_sig.clone();
-    malleable[0] += 4;
+    *malleable.first_mut().unwrap() += 4;
     assert!(!bip137_account.verify(msg, &malleable));
     assert!(bip137_account
         .verification_key_from_signature(msg, &malleable)
@@ -516,7 +516,7 @@ fn test_signature_canonicality_and_did_binding_laws() {
     assert!(ed_account
         .verification_key_from_signature(msg, &ed_sig)
         .is_ok());
-    ed_sig[0] ^= 0xff;
+    *ed_sig.first_mut().unwrap() ^= 0xff;
     assert!(
         ed_account
             .verification_key_from_signature(msg, &ed_sig)

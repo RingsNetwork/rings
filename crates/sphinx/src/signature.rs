@@ -723,7 +723,7 @@ mod tests {
                 OnionInvokeShape::parse(rendered.to_ascii_uppercase()).ok(),
                 Some(shape)
             );
-            let encoded = rings_codec::serialize(&shape).expect("encode invoke shape");
+            let encoded = rings_codec::serialize(&shape).unwrap();
             assert_eq!(
                 rings_codec::deserialize::<OnionInvokeShape>(&encoded).ok(),
                 Some(shape)
@@ -753,7 +753,7 @@ mod tests {
                 OnionInvokeShape::parse(invalid).is_err(),
                 "expected {invalid:?} to fail"
             );
-            let bytes = rings_codec::serialize(&invalid).expect("encode raw string");
+            let bytes = rings_codec::serialize(&invalid).unwrap();
             assert!(rings_codec::deserialize::<OnionInvokeShape>(&bytes).is_err());
         }
     }
@@ -769,9 +769,9 @@ mod tests {
             "hash_256-v1",
             &"x".repeat(ONION_BACKEND_NAME_MAX_BYTES),
         ] {
-            let parsed = OnionBackendName::parse(valid).expect("valid backend name");
+            let parsed = OnionBackendName::parse(valid).unwrap();
             assert_eq!(parsed.as_str(), valid);
-            let encoded = rings_codec::serialize(&parsed).expect("encode backend name");
+            let encoded = rings_codec::serialize(&parsed).unwrap();
             assert_eq!(
                 rings_codec::deserialize::<OnionBackendName>(&encoded).ok(),
                 Some(parsed)
@@ -797,14 +797,11 @@ mod tests {
     /// Decoding admits only names of `Σ_W`, and the encoding is the bare canonical name string.
     #[test]
     fn test_codec_is_the_name_string_and_rejects_names_outside_the_world_facing_signature() {
-        let encoded = rings_codec::serialize(&OnionServiceName::https()).expect("encode name");
+        let encoded = rings_codec::serialize(&OnionServiceName::https()).unwrap();
 
-        assert_eq!(
-            encoded,
-            rings_codec::serialize(&"https").expect("encode string")
-        );
+        assert_eq!(encoded, rings_codec::serialize(&"https").unwrap());
         for outside in ["web", "relay", "invoke<32,64,10ms>"] {
-            let bytes = rings_codec::serialize(&outside).expect("encode string");
+            let bytes = rings_codec::serialize(&outside).unwrap();
             assert!(rings_codec::deserialize::<OnionServiceName>(bytes.as_slice()).is_err());
         }
     }

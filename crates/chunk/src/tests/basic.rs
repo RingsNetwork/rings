@@ -23,12 +23,12 @@ fn test_data_chunks() {
     let data = "helloworld".repeat(2).into();
     let ret: Vec<Chunk> = chunks_of(&data, 32);
     assert_eq!(ret.len(), 1);
-    assert_eq!(ret[ret.len() - 1].chunk, [0, 1]);
+    assert_eq!(ret.last().unwrap().chunk, [0, 1]);
 
     let data = "helloworld".repeat(1024).into();
     let ret: Vec<Chunk> = chunks_of(&data, 32);
     assert_eq!(ret.len(), 10 * 1024 / 32);
-    assert_eq!(ret[ret.len() - 1].chunk, [319, 320]);
+    assert_eq!(ret.last().unwrap().chunk, [319, 320]);
 }
 
 #[test]
@@ -42,8 +42,8 @@ fn test_stream_exact_multiple_all_full() {
     let chunks = chunks_of(&data, 32);
     assert_eq!(chunks.len(), 2);
     assert!(chunks.iter().all(|c| c.data.len() == 32));
-    assert_eq!(chunks[0].chunk, [0, 2]);
-    assert_eq!(chunks[1].chunk, [1, 2]);
+    assert_eq!(chunks.first().unwrap().chunk, [0, 2]);
+    assert_eq!(chunks.get(1).unwrap().chunk, [1, 2]);
 }
 
 #[test]
@@ -51,9 +51,9 @@ fn test_stream_non_multiple_last_is_remainder() {
     let data: Bytes = vec![0u8; 70].into();
     let chunks = chunks_of(&data, 32);
     assert_eq!(chunks.len(), 3);
-    assert_eq!(chunks[0].data.len(), 32);
-    assert_eq!(chunks[1].data.len(), 32);
-    assert_eq!(chunks[2].data.len(), 6);
+    assert_eq!(chunks.first().unwrap().data.len(), 32);
+    assert_eq!(chunks.get(1).unwrap().data.len(), 32);
+    assert_eq!(chunks.get(2).unwrap().data.len(), 6);
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn test_stream_larger_than_data_is_single_chunk() {
     let data: Bytes = vec![0u8; 10].into();
     let chunks = chunks_of(&data, 1024);
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].chunk, [0, 1]);
+    assert_eq!(chunks.first().unwrap().chunk, [0, 1]);
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn test_stream_zero_size_is_clamped_to_one() {
 fn test_stream_chunks_share_one_message_id() {
     let data: Bytes = vec![0u8; 100].into();
     let chunks = chunks_of(&data, 32);
-    let id = chunks[0].meta.id;
+    let id = chunks.first().unwrap().meta.id;
     assert!(chunks.iter().all(|c| c.meta.id == id));
 }
 
@@ -184,7 +184,7 @@ fn test_reassembles_in_order() {
 fn test_reassembles_out_of_order_after_the_first_chunk() {
     let data: Bytes = "helloworld".repeat(64).into();
     let mut chunks = chunks_of(&data, 32);
-    chunks[1..].reverse();
+    chunks.get_mut(1..).unwrap().reverse();
     let mut r = MessageReassembler::new();
     let mut out = None;
     for c in chunks {
@@ -202,7 +202,7 @@ fn test_a_message_opens_only_at_its_first_chunk_and_never_outgrows_it() {
     let now = get_epoch_ms();
     let mut r = MessageReassembler::new();
     assert!(matches!(
-        r.handle_retained_outcome_at(chunks[1].clone(), now),
+        r.handle_retained_outcome_at(chunks.get(1).unwrap().clone(), now),
         ReassemblyOutcome::Rejected(ReassemblyRejection::Invalid)
     ));
     assert_eq!(r.pending_count(), 0);
@@ -272,9 +272,10 @@ fn test_duplicate_chunk_does_not_break_reassembly() {
     let mut r = MessageReassembler::new();
 
     // Feed every chunk, re-feeding chunk 0 in the middle as a duplicate.
-    assert!(r.handle(chunks[0].clone()).is_none());
-    for c in &chunks[1..] {
-        let _ = r.handle(chunks[0].clone()); // duplicate of position 0, repeatedly
+    let (first, rest) = chunks.split_first().unwrap();
+    assert!(r.handle(first.clone()).is_none());
+    for c in rest {
+        let _ = r.handle(first.clone()); // duplicate of position 0, repeatedly
         if let Some(out) = r.handle(c.clone()) {
             assert_eq!(out, data);
             assert_eq!(r.pending_count(), 0);
@@ -313,11 +314,12 @@ fn test_incomplete_message_stays_pending() {
     let data: Bytes = "helloworld".repeat(64).into();
     let chunks = chunks_of(&data, 32);
     let mut r = MessageReassembler::new();
-    for c in &chunks[..chunks.len() - 1] {
+    let (last, init) = chunks.split_last().unwrap();
+    for c in init {
         assert!(r.handle(c.clone()).is_none());
     }
     assert_eq!(r.pending_count(), 1);
-    let out = r.handle(chunks.last().unwrap().clone());
+    let out = r.handle(last.clone());
     assert_eq!(out.unwrap(), data);
 }
 
@@ -466,19 +468,37 @@ fn test_the_first_chunk_charge_is_held_and_handed_on_with_its_message() {
     assert_eq!(chunks.len(), 3);
 
     assert!(matches!(
-        r.handle_charged_at(chunks[0].clone(), charge(), (now, |_| 0), true, None)
-            .0,
+        r.handle_charged_at(
+            chunks.first().unwrap().clone(),
+            charge(),
+            (now, |_| 0),
+            true,
+            None
+        )
+        .0,
         ReassemblyOutcome::Incomplete
     ));
     assert_eq!(dropped(), 0, "the first chunk's charge is held");
     assert!(matches!(
-        r.handle_charged_at(chunks[1].clone(), charge(), (now, |_| 0), true, None)
-            .0,
+        r.handle_charged_at(
+            chunks.get(1).unwrap().clone(),
+            charge(),
+            (now, |_| 0),
+            true,
+            None
+        )
+        .0,
         ReassemblyOutcome::Incomplete
     ));
     assert_eq!(dropped(), 1, "a later chunk's charge is dropped at once");
     let ReassemblyOutcome::Complete(message) = r
-        .handle_charged_at(chunks[2].clone(), charge(), (now, |_| 0), true, None)
+        .handle_charged_at(
+            chunks.get(2).unwrap().clone(),
+            charge(),
+            (now, |_| 0),
+            true,
+            None,
+        )
         .0
     else {
         panic!("the third chunk completes the message");
@@ -488,12 +508,13 @@ fn test_the_first_chunk_charge_is_held_and_handed_on_with_its_message() {
     drop(message_charge);
     assert_eq!(dropped(), 3);
 
-    let ttl_ms = u128::from(chunks[0].meta.ttl_ms);
+    let ttl_ms = u128::from(chunks.first().unwrap().meta.ttl_ms);
     let expiring = chunks_of(&"helloworld".repeat(8).into(), 32);
-    r.handle_charged_at(expiring[0].clone(), charge(), (now, |_| 0), true, None);
+    let first_expiring = expiring.first().unwrap();
+    r.handle_charged_at(first_expiring.clone(), charge(), (now, |_| 0), true, None);
     assert_eq!(dropped(), 3);
     assert_eq!(
-        r.remove_expired_at(u128::from(expiring[0].meta.ts_ms) + ttl_ms),
+        r.remove_expired_at(u128::from(first_expiring.meta.ts_ms) + ttl_ms),
         1
     );
     assert_eq!(dropped(), 4, "an expired message drops its charge");
@@ -515,7 +536,7 @@ fn test_the_message_bound_is_judged_at_the_first_chunk() {
     // The largest honest message, `max_message_bytes`, needs `⌈max / d₀⌉` chunks.
     let honest = limits.max_message_bytes.div_ceil(d0);
     assert!((honest - 1) * d0 < limits.max_message_bytes);
-    let honest_u32 = u32::try_from(honest).expect("honest chunk count fits u32");
+    let honest_u32 = u32::try_from(honest).unwrap();
     let mut r = MessageReassembler::with_limits(limits);
     assert!(matches!(
         r.handle_retained_outcome_at(first(honest_u32), now),

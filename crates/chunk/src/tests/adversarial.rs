@@ -417,8 +417,8 @@ fn test_round_trip_reordered_with_duplicates() {
     let mut chunks = chunks_of(&data, 64);
     // Reorder after the first chunk, which opens the message, and inject duplicates mid-stream
     // (not after the final chunk, which a tombstone would drop as a late retransmit).
-    chunks[1..].reverse();
-    let dup = chunks[chunks.len() / 2].clone();
+    chunks.get_mut(1..).unwrap().reverse();
+    let dup = chunks.get(chunks.len() / 2).unwrap().clone();
     chunks.insert(1, dup.clone());
     chunks.insert(chunks.len() / 3, dup);
 
@@ -438,10 +438,7 @@ fn test_total_over_slot_cap_is_rejected() {
     let limits = small_limits();
     let mut r = MessageReassembler::with_limits(limits);
     let out = r.handle(Chunk {
-        chunk: [
-            0,
-            u32::try_from(limits.max_chunks_per_message + 1).expect("chunk cap fits u32"),
-        ],
+        chunk: [0, u32::try_from(limits.max_chunks_per_message + 1).unwrap()],
         data: Bytes::from_static(b"x"),
         meta: ChunkMeta::default(),
     });
@@ -478,7 +475,7 @@ fn test_mismatched_ts_or_ttl_for_same_id_is_rejected() {
         },
     });
     assert!(out.is_none(), "must not complete by mixing transmissions");
-    let p = r.pending.get(&id).expect("first chunk still pending");
+    let p = r.pending.get(&id).unwrap();
     assert_eq!(p.slots.len(), 1, "the mismatched chunk left no trace");
 }
 

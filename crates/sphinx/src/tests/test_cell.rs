@@ -65,8 +65,8 @@ fn test_loop_carries_each_segment_value_to_its_consumer() {
     let class = OnionLoopClass::DEFAULT;
     let mut keys = fixture_keys(4);
     keys.push(hop_key(0));
-    let (first, first_keys) = OnionSegmentSeed::draw(&mut rng).expect("strong segment");
-    let (second, _) = OnionSegmentSeed::draw(&mut rng).expect("strong segment");
+    let (first, first_keys) = OnionSegmentSeed::draw(&mut rng).unwrap();
+    let (second, _) = OnionSegmentSeed::draw(&mut rng).unwrap();
     let [inbound_1, inbound_2] = first.seeds().relays;
     let [inbound_4, inbound_5] = second.seeds().relays;
     let layers = [
@@ -113,18 +113,17 @@ fn test_loop_carries_each_segment_value_to_its_consumer() {
             })
             .collect(),
     )
-    .expect("loop length");
+    .unwrap();
     let input = rng.gen::<[u8; 32]>();
     let output = rng.gen::<[u8; 24]>();
-    let (cell, tag) = OnionCell::client(&route, class, &first_keys, &input, &mut rng)
-        .expect("the client's first cell");
+    let (cell, tag) = OnionCell::client(&route, class, &first_keys, &input, &mut rng).unwrap();
     let peel = |cell: Vec<u8>, position: usize| {
-        let admitted = admitted(cell, &keys[position]);
+        let admitted = admitted(cell, keys.get(position).unwrap());
         // Admission read this position's own layer before any carry work.
-        let index = u32::try_from(position).expect("small");
+        let index = u32::try_from(position).unwrap();
         assert_eq!(admitted.head().expiry, fixture_expiry(index));
         let is_relay = admitted.head().application == OnionLayerApplication::Relay;
-        (is_relay, admitted.step().expect("carry step"))
+        (is_relay, admitted.step().unwrap())
     };
     let relay = |cell: Vec<u8>, position| {
         let (is_relay, OnionStep::Relayed { cell, .. }) = peel(cell, position) else {
@@ -148,16 +147,16 @@ fn test_loop_carries_each_segment_value_to_its_consumer() {
     let Err(OnionProduceError::ValueTooWide { surb, .. }) = surb.produce(&overwide) else {
         panic!("a value one byte over capacity");
     };
-    let (next, cell) = surb.produce(&output).expect("produce");
+    let (next, cell) = surb.produce(&output).unwrap();
     assert_eq!(next, Did::from(102_u32));
     let cell = relay(relay(cell.into_bytes(), 3), 4);
-    let returned = OnionCell::parse(&cell).expect("cell");
+    let returned = OnionCell::parse(&cell).unwrap();
 
     assert_eq!(returned.loop_tag(), tag);
     assert_eq!(
         returned
-            .open(&second.seeds().consumer.key().expect("strong key"))
-            .expect("the client receives v₁")
+            .open(&second.seeds().consumer.key().unwrap())
+            .unwrap()
             .as_slice(),
         output
     );

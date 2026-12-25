@@ -67,8 +67,10 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1.13.0", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
 tracing-wasm = "0.2.1"
 uuid = { version = "0.8.2", features = ["v4", "wasm-bindgen"] }
 wasm-bindgen-test = { workspace = true }

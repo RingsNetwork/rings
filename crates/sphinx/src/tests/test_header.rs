@@ -44,12 +44,12 @@ fn fixture_header(seed: u64, keys: &[Secp256k1MlKem768SecretKey]) -> (OnionHeade
         OnionLoopClass::DEFAULT,
         &mut fixture_rng(seed),
     )
-    .expect("build the header")
+    .unwrap()
 }
 
 /// Decode a header back from its `18,580` wire bytes.
 fn decode(bytes: &[u8]) -> OnionHeader {
-    OnionHeader::of(bytes.try_into().expect("header width"))
+    OnionHeader::of(bytes.try_into().unwrap())
 }
 
 /// For every `1 <= H <= Ĥ` and every position `1 <= i <= H`, peeling `χ_i` under hop `i`'s hybrid
@@ -58,7 +58,7 @@ fn decode(bytes: &[u8]) -> OnionHeader {
 fn test_every_position_of_every_loop_length_peels_its_own_layer() {
     let class = OnionLoopClass::DEFAULT;
     for hops in 1..=MAX_ONION_LOOP_HOPS {
-        let seed = u64::try_from(hops).expect("small");
+        let seed = u64::try_from(hops).unwrap();
         let keys = fixture_keys(hops);
         let (header, tag) = fixture_header(seed, &keys);
 
@@ -94,18 +94,15 @@ fn test_successive_headers_draw_distinct_capsules_for_repeated_relay_positions()
     let mut capsules = BTreeSet::new();
 
     for _ in 0..2 {
-        let (mut header, tag) = OnionHeader::build(&route, class, &mut rng).expect("build header");
+        let (mut header, tag) = OnionHeader::build(&route, class, &mut rng).unwrap();
         for (position, key) in keys.iter().enumerate() {
             let bytes = header.to_bytes();
-            let capsule = bytes
-                .get(..ONION_KEM_CIPHERTEXT_BYTES)
-                .expect("capsule prefix")
-                .to_vec();
+            let capsule = bytes.get(..ONION_KEM_CIPHERTEXT_BYTES).unwrap().to_vec();
             assert!(
                 capsules.insert(capsule),
                 "reused capsule at position {position}"
             );
-            let peeled = header.peel(class, key).expect("peel repeated relay");
+            let peeled = header.peel(class, key).unwrap();
             assert_eq!(peeled.layer, fixture_layer(91, position, keys.len()));
             header = peeled.next;
         }
@@ -123,23 +120,23 @@ fn test_compact_two_hop_header_round_trips_and_peels_identically() {
     let (compact, tag) = OnionCompactHeader::build(
         [
             OnionHeaderHop {
-                public_key: keys[0].public_key_ref().clone(),
+                public_key: keys.first().unwrap().public_key_ref().clone(),
                 layer: fixture_layer(90, 0, 2),
             },
             OnionHeaderHop {
-                public_key: keys[1].public_key_ref().clone(),
+                public_key: keys.get(1).unwrap().public_key_ref().clone(),
                 layer: fixture_layer(90, 1, 2),
             },
         ],
         class,
         &mut fixture_rng(90),
     )
-    .expect("compact header");
+    .unwrap();
 
     let mut wire = Vec::new();
     compact.encode_into(&mut wire);
     assert_eq!(wire.len(), ONION_COMPACT_HEADER_BYTES);
-    let decoded_compact = OnionCompactHeader::of(wire.as_slice().try_into().expect("compact len"));
+    let decoded_compact = OnionCompactHeader::of(wire.as_slice().try_into().unwrap());
     let mut reencoded = Vec::new();
     decoded_compact.encode_into(&mut reencoded);
     assert_eq!(reencoded, wire);
@@ -148,9 +145,9 @@ fn test_compact_two_hop_header_round_trips_and_peels_identically() {
     decoded_compact.expand_header_into(&mut expanded);
     assert_eq!(expanded.len(), ONION_HEADER_BYTES);
     let full = decode(&expanded);
-    let step_1 = full.peel(class, &keys[0]).expect("peel hop 1");
+    let step_1 = full.peel(class, keys.first().unwrap()).unwrap();
     assert_eq!(step_1.layer, fixture_layer(90, 0, 2));
-    let step_2 = step_1.next.peel(class, &keys[1]).expect("peel hop 2");
+    let step_2 = step_1.next.peel(class, keys.get(1).unwrap()).unwrap();
     assert_eq!(step_2.layer, fixture_layer(90, 1, 2));
     assert_eq!(step_2.next.loop_tag(), tag);
 }
@@ -169,28 +166,24 @@ fn test_compact_headers_draw_fresh_padding_seeds_with_reproducible_expansion() {
 
     for _ in 0..2 {
         let hops = std::array::from_fn(|position| OnionHeaderHop {
-            public_key: keys[position].public_key_ref().clone(),
+            public_key: keys.get(position).unwrap().public_key_ref().clone(),
             layer: fixture_layer(92, position, ONION_SEGMENT_RELAYS),
         });
-        let (compact, _) =
-            OnionCompactHeader::build(hops, class, &mut rng).expect("compact header");
+        let (compact, _) = OnionCompactHeader::build(hops, class, &mut rng).unwrap();
         let mut wire = Vec::new();
         compact.encode_into(&mut wire);
-        let seed = wire
-            .get(seed_start..seed_end)
-            .expect("padding seed")
-            .to_vec();
+        let seed = wire.get(seed_start..seed_end).unwrap().to_vec();
         assert!(seeds.insert(seed), "reused compact padding seed");
 
         let mut expanded = Vec::new();
         compact.expand_header_into(&mut expanded);
-        let decoded = OnionCompactHeader::of(wire.as_slice().try_into().expect("compact width"));
+        let decoded = OnionCompactHeader::of(wire.as_slice().try_into().unwrap());
         let mut reproduced = Vec::new();
         decoded.expand_header_into(&mut reproduced);
         assert_eq!(expanded, reproduced);
         let tail = expanded
             .get(seed_start..ONION_HEADER_ROUTING_BYTES)
-            .expect("expanded padding")
+            .unwrap()
             .to_vec();
         assert!(
             tails.insert(tail),
@@ -205,7 +198,7 @@ fn test_compact_headers_draw_fresh_padding_seeds_with_reproducible_expansion() {
 fn test_relabelled_cell_dies_at_the_next_honest_hop() {
     let keys = fixture_keys(5);
     let mut rng = fixture_rng(20);
-    let (_, segment_keys) = OnionSegmentSeed::draw(&mut rng).expect("strong segment");
+    let (_, segment_keys) = OnionSegmentSeed::draw(&mut rng).unwrap();
     let (cell, _) = OnionCell::client(
         &fixture_route(20, &keys),
         OnionLoopClass::DEFAULT,
@@ -213,12 +206,12 @@ fn test_relabelled_cell_dies_at_the_next_honest_hop() {
         b"value",
         &mut rng,
     )
-    .expect("client cell");
+    .unwrap();
     let OnionStep::Relayed {
         cell: forwarded, ..
-    } = admitted(cell.into_bytes(), &keys[0])
+    } = admitted(cell.into_bytes(), keys.first().unwrap())
         .step()
-        .expect("strong key")
+        .unwrap()
     else {
         panic!("position 1 is a relay");
     };
@@ -231,12 +224,14 @@ fn test_relabelled_cell_dies_at_the_next_honest_hop() {
     assert_eq!(relabelled.value().class(), large);
     assert_eq!(
         relabelled
-            .peel(std::slice::from_ref(&keys[1]))
+            .peel(std::slice::from_ref(keys.get(1).unwrap()))
             .err()
             .map(|error| error.to_string()),
         Some(OnionPeelError::Invalid.to_string())
     );
-    assert!(charged(honest).peel(std::slice::from_ref(&keys[1])).is_ok());
+    assert!(charged(honest)
+        .peel(std::slice::from_ref(keys.get(1).unwrap()))
+        .is_ok());
 }
 
 /// A string whose length is no class is no cell, and `into_bytes ∘ parse = id` on cells.
@@ -256,7 +251,7 @@ fn test_cell_parser_admits_exactly_the_class_lengths() {
     }
     let mut bytes = vec![0; 32 * 1024];
     fixture_rng(26).fill_bytes(&mut bytes);
-    let cell = OnionCell::parse(&bytes).expect("a 32 KiB cell");
+    let cell = OnionCell::parse(&bytes).unwrap();
     assert_eq!(cell.class(), OnionLoopClass::DEFAULT);
     assert_eq!(cell.into_bytes(), bytes);
 }
@@ -273,7 +268,7 @@ fn test_guard_key_at_first_and_last_position() {
         .iter()
         .enumerate()
         .fold(header, |header, (position, key)| {
-            let peeled = header.peel(class, key).expect("peel");
+            let peeled = header.peel(class, key).unwrap();
             assert_eq!(peeled.layer, fixture_layer(21, position, keys.len()));
             peeled.next
         });
@@ -286,22 +281,24 @@ fn test_guard_key_at_first_and_last_position() {
 fn test_header_bytes_change_on_every_edge_and_show_no_padding() {
     let class = OnionLoopClass::DEFAULT;
     for hops in 1..=MAX_ONION_LOOP_HOPS {
-        let seed = 100 + u64::try_from(hops).expect("small");
+        let seed = 100 + u64::try_from(hops).unwrap();
         let keys = fixture_keys(hops);
         let (header, _) = fixture_header(seed, &keys);
 
         keys.iter().fold(header, |header, key| {
-            let next = header.peel(class, key).expect("peel").next;
+            let next = header.peel(class, key).unwrap().next;
             let (before, after) = (header.to_bytes(), next.to_bytes());
             assert_ne!(
-                before[..ONION_KEM_CIPHERTEXT_BYTES],
-                after[..ONION_KEM_CIPHERTEXT_BYTES]
+                before.get(..ONION_KEM_CIPHERTEXT_BYTES).unwrap(),
+                after.get(..ONION_KEM_CIPHERTEXT_BYTES).unwrap()
             );
             assert_ne!(
-                before[ONION_KEM_CIPHERTEXT_BYTES..],
-                after[ONION_KEM_CIPHERTEXT_BYTES..]
+                before.get(ONION_KEM_CIPHERTEXT_BYTES..).unwrap(),
+                after.get(ONION_KEM_CIPHERTEXT_BYTES..).unwrap()
             );
-            assert!(after[..ONION_HEADER_BYTES - 16]
+            assert!(after
+                .get(..ONION_HEADER_BYTES - 16)
+                .unwrap()
                 .chunks(ONION_SLOT_BYTES)
                 .all(|slot| slot.iter().any(|byte| *byte != 0)));
             next
@@ -322,9 +319,9 @@ fn test_wrong_key_tampered_capsule_or_flipped_bit_is_invalid() {
         Some(OnionPeelError::Invalid)
     );
     let mut negated = header.to_bytes();
-    negated[0] ^= 0x02 ^ 0x03;
+    *negated.first_mut().unwrap() ^= 0x02 ^ 0x03;
     assert_eq!(
-        decode(&negated).peel(class, &keys[0]).err(),
+        decode(&negated).peel(class, keys.first().unwrap()).err(),
         Some(OnionPeelError::Invalid)
     );
     for bit in [
@@ -335,9 +332,9 @@ fn test_wrong_key_tampered_capsule_or_flipped_bit_is_invalid() {
         8 * ONION_HEADER_BYTES - 1,
     ] {
         let mut bytes = header.to_bytes();
-        bytes[bit / 8] ^= 1 << (bit % 8);
+        *bytes.get_mut(bit / 8).unwrap() ^= 1 << (bit % 8);
         assert_eq!(
-            decode(&bytes).peel(class, &keys[0]).err(),
+            decode(&bytes).peel(class, keys.first().unwrap()).err(),
             Some(OnionPeelError::Invalid),
             "bit {bit}"
         );
@@ -353,9 +350,12 @@ fn test_invalid_group_element_and_random_headers_are_invalid() {
 
     for alpha in [[0_u8; ALPHA_BYTES], [0xff; ALPHA_BYTES]] {
         let mut bytes = valid.clone();
-        bytes[..ALPHA_BYTES].copy_from_slice(&alpha);
+        bytes
+            .get_mut(..ALPHA_BYTES)
+            .unwrap()
+            .copy_from_slice(&alpha);
         assert_eq!(
-            decode(&bytes).peel(class, &keys[0]).err(),
+            decode(&bytes).peel(class, keys.first().unwrap()).err(),
             Some(OnionPeelError::Invalid)
         );
     }
@@ -364,7 +364,7 @@ fn test_invalid_group_element_and_random_headers_are_invalid() {
         let mut bytes = vec![0_u8; ONION_HEADER_BYTES];
         rng.fill_bytes(&mut bytes);
         assert_eq!(
-            decode(&bytes).peel(class, &keys[0]).err(),
+            decode(&bytes).peel(class, keys.first().unwrap()).err(),
             Some(OnionPeelError::Invalid)
         );
     }
@@ -409,29 +409,25 @@ fn test_peel_in_place_multi_key_both_orders_and_eviction() {
 
     for key_order in [[&current, &retired], [&retired, &current]] {
         let mut buf_retired: [u8; ONION_HEADER_BYTES] =
-            retired_header.to_bytes().try_into().expect("header width");
-        let layer_retired =
-            peel_in_place(&mut buf_retired, class, &key_order).expect("retired key peels in grace");
+            retired_header.to_bytes().try_into().unwrap();
+        let layer_retired = peel_in_place(&mut buf_retired, class, &key_order).unwrap();
         assert_eq!(layer_retired, expected_retired);
 
         let mut buf_current: [u8; ONION_HEADER_BYTES] =
-            current_header.to_bytes().try_into().expect("header width");
-        let layer_current =
-            peel_in_place(&mut buf_current, class, &key_order).expect("current key peels in grace");
+            current_header.to_bytes().try_into().unwrap();
+        let layer_current = peel_in_place(&mut buf_current, class, &key_order).unwrap();
         assert_eq!(layer_current, expected_current);
     }
 
     // After eviction (`[current]` only), the header sealed for `retired` is rejected.
-    let mut buf_evicted: [u8; ONION_HEADER_BYTES] =
-        retired_header.to_bytes().try_into().expect("header width");
+    let mut buf_evicted: [u8; ONION_HEADER_BYTES] = retired_header.to_bytes().try_into().unwrap();
     assert_eq!(
         peel_in_place(&mut buf_evicted, class, std::slice::from_ref(&current)).err(),
         Some(OnionPeelError::Invalid)
     );
 
     // If retry authorization is denied, the second key is never attempted even when it would match.
-    let mut buf_denied: [u8; ONION_HEADER_BYTES] =
-        retired_header.to_bytes().try_into().expect("header width");
+    let mut buf_denied: [u8; ONION_HEADER_BYTES] = retired_header.to_bytes().try_into().unwrap();
     let mut retries = 0_usize;
     assert_eq!(
         peel_in_place_with(&mut buf_denied, class, &[&current, &retired], || {

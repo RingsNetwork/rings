@@ -59,7 +59,7 @@ fn test_an_honest_throttled_sender_is_never_expired() {
     };
 
     assert!(matches!(
-        deliver(&mut r, &chunks[0], t0),
+        deliver(&mut r, chunks.first().unwrap(), t0),
         ReassemblyOutcome::Incomplete
     ));
     // Throttled for a hundred grace windows: the receiver holds the sender's credit.
@@ -72,7 +72,7 @@ fn test_an_honest_throttled_sender_is_never_expired() {
     // The receiver releases two credits; the sender spends them at once.
     let released = t0 + throttled + SWEEP_MS;
     assert_eq!(r.sweep_at(released, holding(2)), 0);
-    for chunk in &chunks[1..3] {
+    for chunk in chunks.get(1..3).unwrap() {
         assert!(matches!(
             deliver(&mut r, chunk, released + 1),
             ReassemblyOutcome::Incomplete
@@ -83,7 +83,7 @@ fn test_an_honest_throttled_sender_is_never_expired() {
         assert_eq!(r.sweep_at(now, holding(0)), 0);
     }
     assert!(matches!(
-        deliver(&mut r, &chunks[3], released + throttled + 1),
+        deliver(&mut r, chunks.get(3).unwrap(), released + throttled + 1),
         ReassemblyOutcome::Complete(_)
     ));
 }
@@ -97,8 +97,14 @@ fn test_a_bare_first_chunk_is_expired_within_the_grace_window() {
     let chunks = four_chunks(t0);
     let withholding = holding(GRACE);
     assert!(matches!(
-        r.handle_charged_at(chunks[0].clone(), (), (t0, &withholding), true, None)
-            .0,
+        r.handle_charged_at(
+            chunks.first().unwrap().clone(),
+            (),
+            (t0, &withholding),
+            true,
+            None
+        )
+        .0,
         ReassemblyOutcome::Incomplete
     ));
 
@@ -111,7 +117,7 @@ fn test_a_bare_first_chunk_is_expired_within_the_grace_window() {
             break;
         }
     }
-    let expired_at = expired_at.expect("a withholding sender is expired");
+    let expired_at = expired_at.unwrap();
     assert!(
         expired_at > floor_ms,
         "not before (W + 1)·d₀/ρ: {expired_at}"
@@ -122,7 +128,7 @@ fn test_a_bare_first_chunk_is_expired_within_the_grace_window() {
     // The expired message is terminal: a late chunk is a replay, not a second failure.
     assert!(matches!(
         r.handle_charged_at(
-            chunks[1].clone(),
+            chunks.get(1).unwrap().clone(),
             (),
             (t0 + grace_ms, holding(0)),
             true,
@@ -140,8 +146,9 @@ fn test_without_a_credit_reading_a_message_expires_at_its_ttl_alone() {
     let t0 = get_epoch_ms();
     let mut r = MessageReassembler::<()>::with_limits(floor_limits());
     let chunks = four_chunks(t0);
-    assert!(r.handle_at(chunks[0].clone(), t0).is_none());
-    let ttl = u128::from(chunks[0].meta.ttl_ms);
+    let first = chunks.first().unwrap();
+    assert!(r.handle_at(first.clone(), t0).is_none());
+    let ttl = u128::from(first.meta.ttl_ms);
     assert_eq!(r.remove_expired_at(t0 + ttl - 1), 0);
     assert_eq!(r.remove_expired_at(t0 + ttl), 1);
 }

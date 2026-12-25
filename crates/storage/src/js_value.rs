@@ -1309,22 +1309,21 @@ mod tests {
             signed_min: i128::MIN + 3,
         };
 
-        let js_dto = serialize(&dto).expect("json-safe serialize");
-        let json = json_value(js_dto.clone()).expect("json_value conversion");
+        let js_dto = serialize(&dto).unwrap();
+        let json = json_value(js_dto.clone()).unwrap();
         assert_eq!(
-            json["above_safe"].as_str(),
+            json.get("above_safe").and_then(serde_json::Value::as_str),
             Some(u64::MAX.to_string().as_str())
         );
         assert_eq!(
-            json["epoch_ms"].as_str(),
+            json.get("epoch_ms").and_then(serde_json::Value::as_str),
             Some((u128::MAX - 7).to_string().as_str())
         );
-        let decoded_dto: LargeNumbersDto = deserialize(js_dto).expect("deserialize json-safe");
+        let decoded_dto: LargeNumbersDto = deserialize(js_dto).unwrap();
         assert_eq!(decoded_dto, dto);
 
-        let storage_js = serialize_storage(&dto).expect("storage serialize");
-        let decoded_storage: LargeNumbersDto =
-            deserialize(storage_js).expect("deserialize storage bigint");
+        let storage_js = serialize_storage(&dto).unwrap();
+        let decoded_storage: LargeNumbersDto = deserialize(storage_js).unwrap();
         assert_eq!(decoded_storage, dto);
         assert_eq!(
             json_value(JsValue::UNDEFINED).unwrap(),

@@ -65,7 +65,7 @@ fn relay(bytes: Vec<u8>, key: &DelegateeKey) -> (Did, Vec<u8>) {
     assert_eq!(admitted.head().expiry, fixture_expiry(0));
     assert_eq!(admitted.head().application, OnionLayerApplication::Relay);
     let expected_next = admitted.head().next;
-    let OnionStep::Relayed { next, cell } = admitted.step().expect("strong key") else {
+    let OnionStep::Relayed { next, cell } = admitted.step().unwrap() else {
         panic!("a relay position");
     };
     assert_eq!(next, expected_next);
@@ -97,9 +97,9 @@ fn test_built_loop_runs_through_paid_hops() {
         &input,
         &mut rng,
     )
-    .expect("build the loop");
+    .unwrap();
 
-    let did = |index: usize| keys[index].delegator_did();
+    let did = |index: usize| keys.get(index).unwrap().delegator_did();
     assert_eq!(built.guard, did(0));
     let (next, cell) = relay(built.cell.into_bytes(), &keys[0]);
     assert_eq!(next, did(1));
@@ -110,7 +110,7 @@ fn test_built_loop_runs_through_paid_hops() {
         arguments: consumed,
         value,
         surb,
-    } = admitted_for(cell, &keys[2]).step().expect("strong key")
+    } = admitted_for(cell, &keys[2]).step().unwrap()
     else {
         panic!("the symbol position");
     };
@@ -118,23 +118,17 @@ fn test_built_loop_runs_through_paid_hops() {
     assert_eq!(consumed, arguments);
     assert_eq!(value.as_slice(), input);
     assert_eq!(surb.expiry(), fixture_expiry(0));
-    let (next, reply) = surb.produce(&output).expect("produce the reply");
+    let (next, reply) = surb.produce(&output).unwrap();
     assert_eq!(next, did(3));
     let (next, reply) = relay(reply.into_bytes(), &keys[3]);
     assert_eq!(next, did(0));
     let (next, reply) = relay(reply, &keys[0]);
     assert_eq!(next, client());
 
-    let returned = OnionCell::parse(&reply).expect("a cell");
+    let returned = OnionCell::parse(&reply).unwrap();
     assert_eq!(returned.loop_tag(), built.reply.tag);
     assert_eq!(built.reply.expiry, fixture_expiry(0));
-    assert_eq!(
-        returned
-            .open(&built.reply.key)
-            .expect("the reply opens")
-            .as_slice(),
-        output
-    );
+    assert_eq!(returned.open(&built.reply.key).unwrap().as_slice(), output);
 }
 
 /// A reply block built over the return path alone reaches the client with a fresh tag and opens
@@ -151,7 +145,7 @@ fn test_credit_surb_reaches_the_client_under_its_own_key() {
         fixture_expiry(0),
         &mut rng,
     )
-    .expect("build a reply block");
+    .unwrap();
     let (_, other) = build_surb(
         hops.return_path(),
         client(),
@@ -159,18 +153,18 @@ fn test_credit_surb_reaches_the_client_under_its_own_key() {
         fixture_expiry(0),
         &mut rng,
     )
-    .expect("build a reply block");
+    .unwrap();
     assert_ne!(reply.tag, other.tag);
 
-    let (next, cell) = surb.produce(b"credit reply").expect("produce");
+    let (next, cell) = surb.produce(b"credit reply").unwrap();
     assert_eq!(next, keys[3].delegator_did());
     let (_, cell) = relay(cell.into_bytes(), &keys[3]);
     let (next, cell) = relay(cell, &keys[0]);
     assert_eq!(next, client());
-    let returned = OnionCell::parse(&cell).expect("a cell");
+    let returned = OnionCell::parse(&cell).unwrap();
     assert_eq!(returned.loop_tag(), reply.tag);
     assert_eq!(
-        returned.open(&reply.key).expect("opens").as_slice(),
+        returned.open(&reply.key).unwrap().as_slice(),
         b"credit reply"
     );
 }
@@ -211,9 +205,9 @@ fn two_symbol_loop(keys: &[DelegateeKey; 7]) -> OnionLoop<OnionRouteHop> {
     OnionLoop::try_unfold(vec![route_hop(&keys[2])], route_hop(&keys[5]), |relay| {
         let index = relays.next().ok_or(crate::error::Error::InvalidData)?;
         assert_eq!(relay == OnionLoopRelay::Guard, index == 0);
-        Ok::<_, crate::Error>(route_hop(&keys[index]))
+        Ok::<_, crate::Error>(route_hop(keys.get(index).unwrap()))
     })
-    .expect("a two-symbol loop")
+    .unwrap()
 }
 
 /// The applications `tcp(ā₁)` at `h₁` and `tcp(ā₂)` at `h₂`.
@@ -240,7 +234,7 @@ fn build_two(
         value,
         &mut fixture_rng(seed),
     )
-    .expect("build the two-symbol loop")
+    .unwrap()
 }
 
 /// Consume a cell at a symbol position under `key`: its application, its value and its reply
@@ -259,7 +253,7 @@ fn consume(
         arguments,
         value,
         surb,
-    } = admitted_for(bytes, key).step().expect("strong key")
+    } = admitted_for(bytes, key).step().unwrap()
     else {
         panic!("a symbol position");
     };
@@ -272,7 +266,7 @@ fn consume(
 #[test]
 fn test_a_two_symbol_loop_hands_each_segment_to_its_consumer() {
     let keys = keys_of_two();
-    let did = |index: usize| keys[index].delegator_did();
+    let did = |index: usize| keys.get(index).unwrap().delegator_did();
     let built = build_two(&keys, &two_applications([1; 64], [2; 64]), b"v0", 80);
 
     let (next, cell) = relay(built.cell.into_bytes(), &keys[0]);
@@ -286,7 +280,7 @@ fn test_a_two_symbol_loop_hands_each_segment_to_its_consumer() {
         value,
         surb,
         ..
-    } = admitted_h1.step().expect("strong key")
+    } = admitted_h1.step().unwrap()
     else {
         panic!("h1 consumes");
     };
@@ -298,7 +292,7 @@ fn test_a_two_symbol_loop_hands_each_segment_to_its_consumer() {
     );
     assert_eq!(first, OnionArguments::new([1; 64]));
     assert_eq!(value, b"v0");
-    let (next, cell) = surb.produce(b"v1").expect("h1 produces");
+    let (next, cell) = surb.produce(b"v1").unwrap();
     assert_eq!(next, did(3));
     let cell = cell.into_bytes();
     let at_relay = admitted_for(cell.clone(), &keys[3]);
@@ -314,19 +308,16 @@ fn test_a_two_symbol_loop_hands_each_segment_to_its_consumer() {
     let (_, second, value, surb) = consume(cell, &keys[5]);
     assert_eq!(second, OnionArguments::new([2; 64]));
     assert_eq!(value, b"v1", "h2 opens exactly what h1 produced");
-    let (next, cell) = surb.produce(b"v2").expect("h2 produces");
+    let (next, cell) = surb.produce(b"v2").unwrap();
     assert_eq!(next, did(6));
     let (next, cell) = relay(cell.into_bytes(), &keys[6]);
     assert_eq!(next, did(0));
     let (next, cell) = relay(cell, &keys[0]);
     assert_eq!(next, client());
 
-    let returned = OnionCell::parse(&cell).expect("a cell");
+    let returned = OnionCell::parse(&cell).unwrap();
     assert_eq!(returned.loop_tag(), built.reply.tag);
-    assert_eq!(
-        returned.open(&built.reply.key).expect("opens").as_slice(),
-        b"v2"
-    );
+    assert_eq!(returned.open(&built.reply.key).unwrap().as_slice(), b"v2");
 }
 
 /// The loop positions of the two-symbol fixture, as indices into its keys: `g, r, h₁, r, r, h₂,
@@ -355,15 +346,15 @@ fn view_at(keys: &[DelegateeKey; 7], cell: Vec<u8>, outputs: [&[u8]; 2], stop: u
     let mut cell = cell;
     for (position, key) in TWO_SYMBOL_POSITIONS
         .iter()
-        .map(|index| &keys[*index])
+        .map(|index| keys.get(*index).unwrap())
         .enumerate()
     {
         let width = cell.len();
-        let received = OnionCell::parse(&cell).expect("a cell");
+        let received = OnionCell::parse(&cell).unwrap();
         let class = received.class();
         let admitted = admitted_for(cell, key);
         let layer = admitted.layer().encode(&mac).to_vec();
-        match admitted.step().expect("strong key") {
+        match admitted.step().unwrap() {
             OnionStep::Relayed { cell: next, .. } => {
                 if position == stop {
                     return View {
@@ -394,7 +385,7 @@ fn view_at(keys: &[DelegateeKey; 7], cell: Vec<u8>, outputs: [&[u8]; 2], stop: u
                 } else {
                     outputs[1]
                 };
-                cell = surb.produce(output).expect("produce").1.into_bytes();
+                cell = surb.produce(output).unwrap().1.into_bytes();
             }
         }
     }
@@ -403,7 +394,7 @@ fn view_at(keys: &[DelegateeKey; 7], cell: Vec<u8>, outputs: [&[u8]; 2], stop: u
 
 /// Draw a value of 0 to 99 bytes.
 fn draw_value(rng: &mut impl RngCore) -> Vec<u8> {
-    let mut value = vec![0; usize::try_from(rng.next_u32() % 100).expect("small")];
+    let mut value = vec![0; usize::try_from(rng.next_u32() % 100).unwrap()];
     rng.fill_bytes(&mut value);
     value
 }
@@ -441,7 +432,7 @@ fn test_no_position_sees_the_applications_of_another() {
             } else {
                 (b2, w1)
             };
-            let seed = 1_000 + case * 16 + u64::try_from(stop).expect("small");
+            let seed = 1_000 + case * 16 + u64::try_from(stop).unwrap();
             let first = build_two(&keys, &two_applications(a1, a2), &v0, seed);
             let second = build_two(&keys, &two_applications(b1, b2), &w0, seed);
 

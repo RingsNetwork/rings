@@ -718,7 +718,7 @@ mod tests {
     use crate::ScannedRecord;
 
     fn cap(n: u32) -> NonZeroU32 {
-        NonZeroU32::new(n).expect("non-zero capacity")
+        NonZeroU32::new(n).unwrap()
     }
 
     #[tokio::test]
@@ -742,7 +742,7 @@ mod tests {
                     }
                     let scanned = store.scan().await?;
                     assert_eq!(scanned.len(), 1);
-                    match &scanned[0] {
+                    match scanned.first().unwrap() {
                         ScannedRecord::Filed { key, value } => {
                             assert_eq!(key, "k");
                             assert!(*value == 10 || *value == 20);

@@ -85,8 +85,10 @@ async fn raw_row(instance: &IdbStorage, key: &str) -> JsonValue {
 
 /// Access stamp currently stored on row `key`.
 async fn stamp_of(instance: &IdbStorage, key: &str) -> u64 {
-    raw_row(instance, key).await["access_stamp"]
-        .as_u64()
+    raw_row(instance, key)
+        .await
+        .get("access_stamp")
+        .and_then(JsonValue::as_u64)
         .unwrap()
 }
 
@@ -110,7 +112,9 @@ fn access_clock_ticks_are_consecutive_and_strictly_increasing() {
             .map(AccessStamp)
             .collect::<Vec<_>>();
         assert_eq!(stamps, expected);
-        assert!(stamps.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(stamps
+            .windows(2)
+            .all(|pair| matches!(pair, [a, b] if a < b)));
         assert_eq!(clock, AccessClock(origin.0 + TICKS));
     }
 }
@@ -141,9 +145,17 @@ async fn test_create_put_data() {
     assert_eq!(count_rows(&instance).await.unwrap(), 1);
 
     let row = raw_row(&instance, &key).await;
-    assert_eq!(row["key"], key);
-    assert_eq!(row["access_stamp"], 0);
-    assert_eq!(row["data"]["content"], value.content);
+    assert_eq!(
+        row.get("key").and_then(JsonValue::as_str),
+        Some(key.as_str())
+    );
+    assert_eq!(row.get("access_stamp").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(
+        row.get("data")
+            .and_then(|data| data.get("content"))
+            .and_then(JsonValue::as_str),
+        Some(value.content.as_str())
+    );
     assert!(row.get("last_visit_time").is_none());
     assert!(row.get("visit_count").is_none());
     assert!(row.get("created_time").is_none());
@@ -798,10 +810,10 @@ async fn test_an_authoritative_batch_is_one_commit_and_refused_whole_over_the_bu
     let open = || {
         IdbStorage::new_with_cap_name_and_authority(3, STORAGE_NAME, RecordAuthority::Authoritative)
     };
-    let storage = open().await.expect("IndexedDB opens");
+    let storage = open().await.unwrap();
     <IdbStorage as KvStorageInterface<String>>::clear(&storage)
         .await
-        .expect("IndexedDB clears");
+        .unwrap();
     let pair = |key: &str, value: &str| (key.to_owned(), value.to_owned());
     crate::KvStorageScan::put_batch(&storage, &[
         pair("a", "first"),
@@ -809,7 +821,7 @@ async fn test_an_authoritative_batch_is_one_commit_and_refused_whole_over_the_bu
         pair("a", "last"),
     ])
     .await
-    .expect("the batch stores");
+    .unwrap();
 
     let refused = crate::KvStorageScan::put_batch(&storage, &[
         pair("a", "rewrite"),
@@ -823,10 +835,10 @@ async fn test_an_authoritative_batch_is_one_commit_and_refused_whole_over_the_bu
     ));
     drop(storage);
 
-    let reopened = open().await.expect("IndexedDB reopens");
+    let reopened = open().await.unwrap();
     let mut rows = <IdbStorage as KvStorageInterface<String>>::get_all(&reopened)
         .await
-        .expect("rows read");
+        .unwrap();
     rows.sort();
     assert_eq!(rows, [pair("a", "last"), pair("b", "v")]);
 }
@@ -1078,7 +1090,10 @@ async fn test_idb_byte_budget_migrates_legacy_rows_and_fails_closed_when_oversiz
     .await
     .unwrap();
     assert_eq!(
-        raw_row(&reopened, "legacy").await["byte_len"].as_u64(),
+        raw_row(&reopened, "legacy")
+            .await
+            .get("byte_len")
+            .and_then(JsonValue::as_u64),
         Some(u64::from(legacy_bytes))
     );
     assert!(matches!(

@@ -611,11 +611,6 @@ impl<C> MessageReassembler<C> {
 
         if !pending.is_complete() {
             self.pending.insert(id, pending);
-            #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
-            crate::simulation::observe_reassembly_pending(
-                self.pending.len(),
-                self.limits.max_pending_messages,
-            );
             return ReassemblyOutcome::Incomplete;
         }
         let expiry = u128::from(pending.ts_ms).saturating_add(u128::from(pending.ttl_ms));

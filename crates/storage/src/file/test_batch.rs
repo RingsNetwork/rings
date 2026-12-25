@@ -16,14 +16,14 @@ fn records(count: usize, value: &str) -> Vec<(String, String)> {
 async fn authoritative(root: &TempRoot, capacity: u32) -> FileStorage {
     FileStorage::new_with_cap_path_and_authority(capacity, root, RecordAuthority::Authoritative)
         .await
-        .expect("store opens")
+        .unwrap()
 }
 
 /// Every record of a store, by key, sorted.
 async fn stored(storage: &FileStorage) -> Vec<(String, String)> {
     let mut all = <FileStorage as KvStorageInterface<String>>::get_all(storage)
         .await
-        .expect("records read");
+        .unwrap();
     all.sort();
     all
 }
@@ -36,7 +36,7 @@ async fn test_an_authoritative_batch_stores_and_marks_every_record() {
     let batch = records(16, "v");
     {
         let storage = authoritative(&root, 1 << 16).await;
-        storage.put_batch(&batch).await.expect("batch stores");
+        storage.put_batch(&batch).await.unwrap();
     }
     let storage = authoritative(&root, 1 << 16).await;
     let mut expected = batch.clone();
@@ -55,19 +55,13 @@ async fn test_an_authoritative_batch_stores_and_marks_every_record() {
 async fn test_a_later_pair_of_one_key_supersedes_an_earlier_one() {
     let root = TempRoot::new("batch-supersedes");
     let storage = authoritative(&root, 1 << 16).await;
-    storage
-        .put_batch(&records(2, "old"))
-        .await
-        .expect("first batch stores");
+    storage.put_batch(&records(2, "old")).await.unwrap();
     let rewrite = [
         ("k0".to_owned(), "first".to_owned()),
         ("k0".to_owned(), "last".to_owned()),
         ("k1".to_owned(), "new".to_owned()),
     ];
-    storage
-        .put_batch(&rewrite)
-        .await
-        .expect("second batch stores");
+    storage.put_batch(&rewrite).await.unwrap();
     assert_eq!(stored(&storage).await, [
         ("k0".to_owned(), "last".to_owned()),
         ("k1".to_owned(), "new".to_owned()),
@@ -80,17 +74,9 @@ async fn test_a_later_pair_of_one_key_supersedes_an_earlier_one() {
 #[tokio::test]
 async fn test_an_authoritative_batch_over_the_budget_changes_nothing() {
     let root = TempRoot::new("batch-budget");
-    let one = u32::try_from(
-        rings_codec::serialize(&("k0", "v"))
-            .expect("record encodes")
-            .len(),
-    )
-    .expect("small record");
+    let one = u32::try_from(rings_codec::serialize(&("k0", "v")).unwrap().len()).unwrap();
     let storage = authoritative(&root, 2 * one).await;
-    storage
-        .put_batch(&records(2, "v"))
-        .await
-        .expect("two records fit");
+    storage.put_batch(&records(2, "v")).await.unwrap();
     assert!(matches!(
         storage.put_batch(&records(3, "v")).await,
         Err(Error::StorageBudgetExhausted { .. })
@@ -101,10 +87,7 @@ async fn test_an_authoritative_batch_over_the_budget_changes_nothing() {
         .join(file_name_for("k2"))
         .with_extension("tmp")
         .exists());
-    storage
-        .put_batch(&records(2, "w"))
-        .await
-        .expect("a rewrite fits beside nothing it does not replace");
+    storage.put_batch(&records(2, "w")).await.unwrap();
     assert_eq!(stored(&storage).await, records(2, "w"));
 }
 
@@ -116,14 +99,11 @@ async fn test_a_batch_removal_removes_every_record_and_its_marker() {
     let root = TempRoot::new("batch-removes");
     {
         let storage = authoritative(&root, 1 << 16).await;
-        storage
-            .put_batch(&records(4, "v"))
-            .await
-            .expect("batch stores");
+        storage.put_batch(&records(4, "v")).await.unwrap();
         let removed = ["k0".to_owned(), "k2".to_owned(), "absent".to_owned()];
         <FileStorage as KvStorageScan<String>>::remove_batch(&storage, &removed)
             .await
-            .expect("batch removes");
+            .unwrap();
         for key in ["k0", "k2"] {
             let name = file_name_for(key);
             assert!(!root.join(&name).exists(), "{key}");
@@ -137,7 +117,7 @@ async fn test_a_batch_removal_removes_every_record_and_its_marker() {
     ]);
     let scanned = <FileStorage as KvStorageScan<String>>::scan(&storage)
         .await
-        .expect("store scans");
+        .unwrap();
     assert!(scanned
         .iter()
         .all(|record| matches!(record, ScannedRecord::Filed { .. })));
@@ -150,7 +130,7 @@ async fn test_a_batch_removal_removes_every_record_and_its_marker() {
 async fn test_fitting_replacement_batch_with_mixed_growth_and_shrinkage_succeeds() {
     let encoded_bytes = |rows: &[(String, String)]| -> u32 {
         rows.iter()
-            .map(|row| rings_codec::serialize(row).expect("record encodes").len() as u32)
+            .map(|row| rings_codec::serialize(row).unwrap().len() as u32)
             .sum()
     };
     let initial = vec![
@@ -173,19 +153,13 @@ async fn test_fitting_replacement_batch_with_mixed_growth_and_shrinkage_succeeds
             let root = TempRoot::new("batch-grow-shrink");
             let storage = FileStorage::new_with_cap_path_and_authority(capacity, &root, authority)
                 .await
-                .expect("store opens");
-            storage
-                .put_batch(&initial)
-                .await
-                .expect("initial batch fits");
+                .unwrap();
+            storage.put_batch(&initial).await.unwrap();
             let ordered = order
                 .into_iter()
-                .map(|index| replacement[index].clone())
+                .map(|index| replacement.get(index).unwrap().clone())
                 .collect::<Vec<_>>();
-            storage
-                .put_batch(&ordered)
-                .await
-                .expect("fitting replacement batch must not fail intermediate checks");
+            storage.put_batch(&ordered).await.unwrap();
             let mut expected = replacement.clone();
             expected.sort();
             assert_eq!(stored(&storage).await, expected);
@@ -217,7 +191,7 @@ async fn test_two_record_grow_shrink_exchange_at_exact_budget() {
     ];
     let capacity = initial
         .iter()
-        .map(|row| rings_codec::serialize(row).expect("record encodes").len() as u32)
+        .map(|row| rings_codec::serialize(row).unwrap().len() as u32)
         .sum::<u32>();
 
     for authority in [
@@ -229,9 +203,9 @@ async fn test_two_record_grow_shrink_exchange_at_exact_budget() {
         let root = TempRoot::new("batch-two-swap");
         let storage = FileStorage::new_with_cap_path_and_authority(capacity, &root, authority)
             .await
-            .expect("store opens");
-        storage.put_batch(&initial).await.expect("initial stores");
-        storage.put_batch(&swapped).await.expect("swap stores");
+            .unwrap();
+        storage.put_batch(&initial).await.unwrap();
+        storage.put_batch(&swapped).await.unwrap();
         assert_eq!(stored(&storage).await, swapped);
     }
 }
@@ -241,22 +215,14 @@ async fn test_two_record_grow_shrink_exchange_at_exact_budget() {
 /// batch whose total byte size exceeds the capacity without mutating existing records.
 #[tokio::test]
 async fn test_disposable_batch_preserves_caller_order_and_never_evicts_same_batch() {
-    let one = u32::try_from(
-        rings_codec::serialize(&("k0", "v"))
-            .expect("record encodes")
-            .len(),
-    )
-    .expect("small record");
+    let one = u32::try_from(rings_codec::serialize(&("k0", "v")).unwrap().len()).unwrap();
 
     for (first, second) in [("k0", "k1"), ("k1", "k0")] {
         let root = TempRoot::new("batch-disposable-order");
         let storage = FileStorage::new_with_cap_and_path(2 * one, &root)
             .await
-            .expect("store opens");
-        storage
-            .put("old", &"v".to_owned())
-            .await
-            .expect("seed record stores");
+            .unwrap();
+        storage.put("old", &"v".to_owned()).await.unwrap();
         storage
             .put_batch(&[
                 (second.to_owned(), "stale".to_owned()),
@@ -264,7 +230,7 @@ async fn test_disposable_batch_preserves_caller_order_and_never_evicts_same_batc
                 (second.to_owned(), "v".to_owned()),
             ])
             .await
-            .expect("batch stores both records after retiring seed");
+            .unwrap();
 
         let mut expected = vec![
             (first.to_owned(), "v".to_owned()),
@@ -279,10 +245,7 @@ async fn test_disposable_batch_preserves_caller_order_and_never_evicts_same_batc
         ));
         assert_eq!(stored(&storage).await, expected);
 
-        storage
-            .put("k2", &"v".to_owned())
-            .await
-            .expect("next single put retires the earliest key of the batch");
+        storage.put("k2", &"v".to_owned()).await.unwrap();
         let mut after_evict = vec![
             (second.to_owned(), "v".to_owned()),
             ("k2".to_owned(), "v".to_owned()),
@@ -297,20 +260,12 @@ async fn test_disposable_batch_preserves_caller_order_and_never_evicts_same_batc
 #[tokio::test]
 async fn test_superseded_oversized_value_for_same_key_in_batch_succeeds() {
     let root = TempRoot::new("batch-superseded-oversized");
-    let one = u32::try_from(
-        rings_codec::serialize(&("k", "v"))
-            .expect("record encodes")
-            .len(),
-    )
-    .expect("small record");
+    let one = u32::try_from(rings_codec::serialize(&("k", "v")).unwrap().len()).unwrap();
     let storage = authoritative(&root, one).await;
     let batch = [
         ("k".to_owned(), "x".repeat(256)),
         ("k".to_owned(), "v".to_owned()),
     ];
-    storage
-        .put_batch(&batch)
-        .await
-        .expect("later fitting value supersedes earlier oversized value");
+    storage.put_batch(&batch).await.unwrap();
     assert_eq!(stored(&storage).await, [("k".to_owned(), "v".to_owned())]);
 }

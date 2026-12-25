@@ -31,8 +31,8 @@ async fn open(
 async fn test_a_second_open_of_an_open_store_fails_at_open() {
     for authority in AUTHORITIES {
         let root = TempRoot::new("file-lock-second");
-        let first = open(&root, authority).await.expect("first open");
-        first.put("a", &"v".to_owned()).await.expect("put");
+        let first = open(&root, authority).await.unwrap();
+        first.put("a", &"v".to_owned()).await.unwrap();
 
         assert!(matches!(
             open(&root, authority).await,
@@ -40,9 +40,9 @@ async fn test_a_second_open_of_an_open_store_fails_at_open() {
         ));
 
         drop(first);
-        let reopened = open(&root, authority).await.expect("reopen after drop");
+        let reopened = open(&root, authority).await.unwrap();
         assert_eq!(
-            reopened.get("a").await.expect("get"),
+            reopened.get("a").await.unwrap(),
             Some("v".to_owned()),
             "{authority:?}"
         );
@@ -56,15 +56,15 @@ async fn test_two_stores_under_one_root_open_together() {
     let root = TempRoot::new("file-lock-siblings");
     let data = open(&root.join("data"), RecordAuthority::Disposable)
         .await
-        .expect("data store");
+        .unwrap();
     let replay = open(
         &root.join("transaction-replay"),
         RecordAuthority::Authoritative,
     )
     .await
-    .expect("replay store");
-    data.put("a", &"v".to_owned()).await.expect("put data");
-    replay.put("a", &"v".to_owned()).await.expect("put replay");
+    .unwrap();
+    data.put("a", &"v".to_owned()).await.unwrap();
+    replay.put("a", &"v".to_owned()).await.unwrap();
 }
 
 /// The lock file is no record: an open store with it counts and scans nothing, and `clear`
@@ -72,22 +72,20 @@ async fn test_two_stores_under_one_root_open_together() {
 #[tokio::test]
 async fn test_the_lock_file_is_no_record() {
     let root = TempRoot::new("file-lock-record");
-    let storage = open(&root, RecordAuthority::Authoritative)
-        .await
-        .expect("open");
+    let storage = open(&root, RecordAuthority::Authoritative).await.unwrap();
     assert!(root.join(LOCK_FILE_NAME).exists());
     let count = <FileStorage as KvStorageInterface<String>>::count(&storage)
         .await
-        .expect("count");
+        .unwrap();
     assert_eq!(count, 0);
     let scanned = <FileStorage as KvStorageScan<String>>::scan(&storage)
         .await
-        .expect("scan");
+        .unwrap();
     assert!(scanned.is_empty());
 
-    storage.put("a", &"v".to_owned()).await.expect("put");
+    storage.put("a", &"v".to_owned()).await.unwrap();
     <FileStorage as KvStorageInterface<String>>::clear(&storage)
         .await
-        .expect("clear");
+        .unwrap();
     assert!(root.join(LOCK_FILE_NAME).exists());
 }

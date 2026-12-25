@@ -20,7 +20,7 @@ fn hkdf<const N: usize>(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; N] {
     let mut okm = [0; N];
     Hkdf::<Sha256>::new(Some(salt), ikm)
         .expand(info, &mut okm)
-        .expect("HKDF length");
+        .unwrap();
     okm
 }
 
@@ -48,8 +48,8 @@ fn test_derivation_matches_its_definition() {
 
     let key = hkdf::<KEY_BYTES>(b"rings-node:onion-carry-key", &consumer, b"aez");
     assert_eq!(
-        fingerprint(seeds.consumer.key().expect("strong key").aez()),
-        fingerprint(&Aez::new(&key).expect("strong key"))
+        fingerprint(seeds.consumer.key().unwrap().aez()),
+        fingerprint(&Aez::new(&key).unwrap())
     );
 }
 
@@ -57,7 +57,7 @@ fn test_derivation_matches_its_definition() {
 /// distinct, so no two hops of a segment hold the same key.
 #[test]
 fn test_segment_seeds_are_pairwise_distinct() {
-    let (segment, _) = OnionSegmentSeed::draw(&mut fixture_rng(30)).expect("strong segment");
+    let (segment, _) = OnionSegmentSeed::draw(&mut fixture_rng(30)).unwrap();
     let seeds = segment.seeds();
     let all = seeds
         .relays
@@ -68,7 +68,11 @@ fn test_segment_seeds_are_pairwise_distinct() {
         .collect::<Vec<_>>();
 
     for (index, seed) in all.iter().enumerate() {
-        assert!(all[index + 1..].iter().all(|other| other != seed));
+        assert!(all
+            .get(index + 1..)
+            .unwrap()
+            .iter()
+            .all(|other| other != seed));
     }
 }
 
@@ -78,7 +82,7 @@ fn test_segment_seeds_are_pairwise_distinct() {
 #[test]
 fn test_first_strong_redraws_and_fails_closed() {
     let weak = KeyError::ZeroSubkey(Subkey::J);
-    let draws = u8::try_from(SEGMENT_SEED_DRAWS).expect("a small bound");
+    let draws = u8::try_from(SEGMENT_SEED_DRAWS).unwrap();
     for strong_from in 0..=draws.saturating_add(1) {
         let mut next = 0_u8;
         let drawn = first_strong(
@@ -106,8 +110,8 @@ fn test_first_strong_redraws_and_fails_closed() {
 /// seed derives afterwards.
 #[test]
 fn test_draw_returns_a_strong_segment() {
-    let (segment, keys) = OnionSegmentSeed::draw(&mut fixture_rng(31)).expect("strong segment");
-    let derived = segment.keys().expect("strong segment");
+    let (segment, keys) = OnionSegmentSeed::draw(&mut fixture_rng(31)).unwrap();
+    let derived = segment.keys().unwrap();
 
     assert_eq!(
         fingerprint(keys.consumer().aez()),

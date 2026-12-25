@@ -196,7 +196,7 @@ mod tests {
     use super::*;
 
     fn capacity(keys: u32) -> NonZeroU32 {
-        NonZeroU32::new(keys).expect("test capacity is non-zero")
+        NonZeroU32::new(keys).unwrap()
     }
 
     #[tokio::test]

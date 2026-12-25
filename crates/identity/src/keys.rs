@@ -601,7 +601,7 @@ mod tests {
             assert!(verifier.verify(msg, &sig));
             let malformed = [
                 Vec::new(),
-                sig[..expected - 1].to_vec(),
+                sig.get(..expected - 1).unwrap().to_vec(),
                 [&sig[..], &[0]].concat(),
             ];
             for bad in malformed {

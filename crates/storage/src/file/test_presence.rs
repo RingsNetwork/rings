@@ -15,14 +15,14 @@ fn temp_root(label: &str) -> TempRoot {
 async fn open_authoritative(root: &Path) -> FileStorage {
     FileStorage::new_with_cap_path_and_authority(4096, root, RecordAuthority::Authoritative)
         .await
-        .expect("open")
+        .unwrap()
 }
 
 /// The scan of `storage`, records as `(name, kind)` pairs sorted by name.
 async fn scanned(storage: &FileStorage) -> Vec<(String, &'static str)> {
     let mut records = <FileStorage as KvStorageScan<String>>::scan(storage)
         .await
-        .expect("scan")
+        .unwrap()
         .into_iter()
         .map(|record| match record {
             ScannedRecord::Filed { key, .. } => (file_name_for(&key), "filed"),
@@ -44,16 +44,16 @@ fn marked(root: &Path, key: &str) -> bool {
 async fn test_an_authoritative_put_marks_its_record_and_a_removal_unmarks_it() {
     let root = temp_root("marks");
     let storage = open_authoritative(&root).await;
-    storage.put("a", &"v".to_owned()).await.expect("put");
+    storage.put("a", &"v".to_owned()).await.unwrap();
     assert!(marked(&root, "a"));
     let count = <FileStorage as KvStorageInterface<String>>::count(&storage)
         .await
-        .expect("count");
+        .unwrap();
     assert_eq!(count, 1);
 
     <FileStorage as KvStorageInterface<String>>::remove(&storage, "a")
         .await
-        .expect("remove");
+        .unwrap();
     assert!(!marked(&root, "a"));
     assert!(!root.join(file_name_for("a")).exists());
     assert!(scanned(&storage).await.is_empty());
@@ -67,10 +67,10 @@ async fn test_a_record_removed_outside_the_store_is_missing() {
     let name = file_name_for("a");
     {
         let storage = open_authoritative(&root).await;
-        storage.put("a", &"v".to_owned()).await.expect("put a");
-        storage.put("b", &"v".to_owned()).await.expect("put b");
+        storage.put("a", &"v".to_owned()).await.unwrap();
+        storage.put("b", &"v".to_owned()).await.unwrap();
     }
-    std::fs::remove_file(root.join(&name)).expect("remove the record outside the store");
+    std::fs::remove_file(root.join(&name)).unwrap();
 
     let reopened = open_authoritative(&root).await;
     let mut expected = vec![(name.clone(), "missing"), (file_name_for("b"), "filed")];
@@ -92,9 +92,9 @@ async fn test_an_upper_cased_record_is_never_absent_from_the_scan() {
     let name = file_name_for("a");
     {
         let storage = open_authoritative(&root).await;
-        storage.put("a", &"v".to_owned()).await.expect("put");
+        storage.put("a", &"v".to_owned()).await.unwrap();
     }
-    std::fs::rename(root.join(&name), root.join(name.to_uppercase())).expect("rename");
+    std::fs::rename(root.join(&name), root.join(name.to_uppercase())).unwrap();
     let case_insensitive = root.join(&name).exists();
 
     let reopened = open_authoritative(&root).await;
@@ -108,8 +108,8 @@ async fn test_an_upper_cased_record_is_never_absent_from_the_scan() {
 async fn test_a_vanished_root_makes_every_marked_record_missing() {
     let root = temp_root("vanished");
     let storage = open_authoritative(&root).await;
-    storage.put("a", &"v".to_owned()).await.expect("put");
-    std::fs::remove_dir_all(&root).expect("remove the root outside the store");
+    storage.put("a", &"v".to_owned()).await.unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
 
     assert!(matches!(
         <FileStorage as KvStorageInterface<String>>::get(&storage, "a").await,
@@ -119,7 +119,7 @@ async fn test_a_vanished_root_makes_every_marked_record_missing() {
     assert_eq!(
         <FileStorage as KvStorageInterface<String>>::get(&storage, "never")
             .await
-            .expect("an unmarked key reads"),
+            .unwrap(),
         None
     );
 }
@@ -131,9 +131,9 @@ async fn test_an_open_marks_an_unmarked_record() {
     let root = temp_root("repair");
     {
         let storage = open_authoritative(&root).await;
-        storage.put("a", &"v".to_owned()).await.expect("put");
+        storage.put("a", &"v".to_owned()).await.unwrap();
     }
-    std::fs::remove_file(root.join(marker_name(&file_name_for("a")))).expect("drop marker");
+    std::fs::remove_file(root.join(marker_name(&file_name_for("a")))).unwrap();
 
     let reopened = open_authoritative(&root).await;
     assert!(marked(&root, "a"));
@@ -147,21 +147,21 @@ async fn test_clear_removes_the_markers_of_missing_records() {
     let root = temp_root("clear");
     {
         let storage = open_authoritative(&root).await;
-        storage.put("a", &"v".to_owned()).await.expect("put a");
-        storage.put("b", &"v".to_owned()).await.expect("put b");
+        storage.put("a", &"v".to_owned()).await.unwrap();
+        storage.put("b", &"v".to_owned()).await.unwrap();
     }
-    std::fs::remove_file(root.join(file_name_for("a"))).expect("remove a outside the store");
+    std::fs::remove_file(root.join(file_name_for("a"))).unwrap();
 
     let reopened = open_authoritative(&root).await;
     <FileStorage as KvStorageInterface<String>>::clear(&reopened)
         .await
-        .expect("clear");
+        .unwrap();
     assert!(scanned(&reopened).await.is_empty());
     let left = std::fs::read_dir(&root)
-        .expect("list")
+        .unwrap()
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<std::io::Result<Vec<_>>>()
-        .expect("entry");
+        .unwrap();
     assert_eq!(left, [super::lock::LOCK_FILE_NAME]);
 }
 
@@ -172,13 +172,13 @@ async fn test_a_disposable_store_keeps_no_markers() {
     {
         let storage = FileStorage::new_with_cap_and_path(4096, &root)
             .await
-            .expect("open");
-        storage.put("a", &"v".to_owned()).await.expect("put");
+            .unwrap();
+        storage.put("a", &"v".to_owned()).await.unwrap();
         assert!(!marked(&root, "a"));
     }
-    std::fs::remove_file(root.join(file_name_for("a"))).expect("remove");
+    std::fs::remove_file(root.join(file_name_for("a"))).unwrap();
     let reopened = FileStorage::new_with_cap_and_path(4096, &root)
         .await
-        .expect("reopen");
+        .unwrap();
     assert!(scanned(&reopened).await.is_empty());
 }

@@ -17,9 +17,9 @@ fn holder_keys(segment: &OnionSegmentSeed) -> (Vec<OnionCarryKey>, OnionCarryKey
     let relays = seeds
         .relays
         .iter()
-        .map(|seed| seed.key().expect("strong relay key"))
+        .map(|seed| seed.key().unwrap())
         .collect();
-    (relays, seeds.consumer.key().expect("strong consumer key"))
+    (relays, seeds.consumer.key().unwrap())
 }
 
 /// `y_{k,0}`: `value` sealed into a fresh `C_b`-byte slot under `keys`.
@@ -55,18 +55,18 @@ fn edges(carry: Vec<u8>, relays: &[OnionCarryKey]) -> Vec<Vec<u8>> {
 fn test_segment_round_trip_at_every_width() {
     let mut rng = fixture_rng(20);
     let class = OnionLoopClass::DEFAULT;
-    let (segment, keys) = OnionSegmentSeed::draw(&mut rng).expect("strong segment");
+    let (segment, keys) = OnionSegmentSeed::draw(&mut rng).unwrap();
     let (relays, consumer) = holder_keys(&segment);
     let widest = vec![0xa5; class.carry_value_bytes() - 1];
 
     for value in [Vec::new(), b"kleisli".to_vec(), widest.clone()] {
-        let carry = seal(class, &keys, value.as_slice()).expect("seal");
+        let carry = seal(class, &keys, value.as_slice()).unwrap();
         let slots = edges(carry, relays.as_slice());
 
         assert_eq!(slots.len(), ONION_SEGMENT_RELAYS + 1);
         assert!(slots.iter().all(|edge| edge.len() == class.carry_bytes()));
-        let last = slots.last().expect("the consumer's edge").clone();
-        assert_eq!(open(&consumer, last).expect("open"), value);
+        let last = slots.last().unwrap().clone();
+        assert_eq!(open(&consumer, last).unwrap(), value);
     }
 
     let overwide = [widest.as_slice(), &[0]].concat();
@@ -85,12 +85,14 @@ fn test_segment_round_trip_at_every_width() {
 fn test_one_bit_flip_on_any_edge_rejects_the_whole_value() {
     let mut rng = fixture_rng(21);
     let class = OnionLoopClass::DEFAULT;
-    let (segment, keys) = OnionSegmentSeed::draw(&mut rng).expect("strong segment");
+    let (segment, keys) = OnionSegmentSeed::draw(&mut rng).unwrap();
     let (relays, consumer) = holder_keys(&segment);
-    let carry = seal(class, &keys, b"one value, one key").expect("seal");
+    let carry = seal(class, &keys, b"one value, one key").unwrap();
     let slots = edges(carry, relays.as_slice());
 
-    assert!(slots.windows(2).all(|pair| pair[0] != pair[1]));
+    assert!(slots
+        .windows(2)
+        .all(|pair| matches!(pair, [a, b] if a != b)));
     let width = class.carry_bytes();
     let offsets = (0..width).step_by(width / 61).chain([
         1,
@@ -105,12 +107,12 @@ fn test_one_bit_flip_on_any_edge_rejects_the_whole_value() {
     for (edge, slot) in slots.iter().enumerate() {
         for offset in offsets.clone() {
             let mut tampered = slot.clone();
-            tampered[offset] ^= 1 << (offset % 8);
+            *tampered.get_mut(offset).unwrap() ^= 1 << (offset % 8);
 
-            let rejection = edges(tampered, &relays[edge..])
+            let rejection = edges(tampered, relays.get(edge..).unwrap())
                 .pop()
                 .map(|slot| open(&consumer, slot).err())
-                .expect("the consumer's edge");
+                .unwrap();
 
             assert_eq!(
                 rejection,

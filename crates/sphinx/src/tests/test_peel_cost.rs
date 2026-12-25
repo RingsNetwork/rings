@@ -51,11 +51,10 @@ fn measure() -> Vec<(&'static str, f64)> {
     let mut rng = fixture_rng(40);
     let class = OnionLoopClass::DEFAULT;
     let keys = fixture_keys(MAX_ONION_LOOP_HOPS);
-    let (header, _) =
-        OnionHeader::build(&fixture_route(40, &keys), class, &mut rng).expect("build the header");
-    let key = &keys[0];
-    let peeled = header.peel(class, key).expect("peel");
-    let (_, segment) = OnionSegmentSeed::draw(&mut rng).expect("strong segment");
+    let (header, _) = OnionHeader::build(&fixture_route(40, &keys), class, &mut rng).unwrap();
+    let key = keys.first().unwrap();
+    let peeled = header.peel(class, key).unwrap();
+    let (_, segment) = OnionSegmentSeed::draw(&mut rng).unwrap();
     let (cell, _) = OnionCell::client(
         &fixture_route(40, &keys),
         class,
@@ -63,8 +62,8 @@ fn measure() -> Vec<(&'static str, f64)> {
         b"value",
         &mut rng,
     )
-    .expect("client cell");
-    let passes = usize::try_from(WARM_UP + RUNS).expect("pass count fits usize");
+    .unwrap();
+    let passes = usize::try_from(WARM_UP + RUNS).unwrap();
     let cells = vec![cell.into_bytes(); passes];
 
     let mut rows = component_rows(key, &peeled.layer.inbound, &mut rng);
@@ -79,13 +78,13 @@ fn component_rows(
     rng: &mut StdRng,
 ) -> Vec<(&'static str, f64)> {
     let class = OnionLoopClass::DEFAULT;
-    let carry_key = inbound.key().expect("strong key");
+    let carry_key = inbound.key().unwrap();
     let mut slot = vec![0; class.carry_bytes()];
     rng.fill_bytes(&mut slot);
     let (capsule, _) = key
         .public_key_ref()
         .encapsulate_with_rng(ONION_KEM_DOMAIN, rng)
-        .expect("encapsulate");
+        .unwrap();
     let mut stream = vec![0_u8; ONION_HEADER_ROUTING_BYTES + ONION_LAYER_BYTES];
     let mut routing = vec![0_u8; ONION_HEADER_ROUTING_BYTES];
     rng.fill_bytes(&mut routing);
@@ -97,7 +96,7 @@ fn component_rows(
             microseconds_per_run(|| {
                 black_box(
                     key.decapsulate(ONION_KEM_DOMAIN, black_box(&capsule))
-                        .expect("decaps"),
+                        .unwrap(),
                 );
             }),
         ),
@@ -108,7 +107,7 @@ fn component_rows(
                 extract.input_ikm(black_box([7_u8; 1153].as_slice()));
                 let (_, kdf) = extract.finalize();
                 for info in [b"prg".as_slice(), b"mac"] {
-                    kdf.expand(info, &mut okm).expect("HKDF length");
+                    kdf.expand(info, &mut okm).unwrap();
                 }
                 black_box(&okm);
             }),
@@ -124,8 +123,7 @@ fn component_rows(
         (
             "MAC HMAC-SHA256 b ‖ B",
             microseconds_per_run(|| {
-                let mut mac =
-                    <Hmac<Sha256> as KeyInit>::new_from_slice(&[7_u8; 64]).expect("HMAC key");
+                let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&[7_u8; 64]).unwrap();
                 mac.update(&class.mac_label());
                 mac.update(black_box(routing.as_slice()));
                 black_box(mac.finalize());
@@ -134,7 +132,7 @@ fn component_rows(
         (
             "carry key KDF_48 + AEZ setup",
             microseconds_per_run(|| {
-                black_box(black_box(inbound).key().expect("strong key"));
+                black_box(black_box(inbound).key().unwrap());
             }),
         ),
         (
@@ -160,15 +158,15 @@ fn real_path_rows(
         (
             "header peel (real path)",
             microseconds_per_run(|| {
-                black_box(black_box(header).peel(class, key).expect("peel"));
+                black_box(black_box(header).peel(class, key).unwrap());
             }),
         ),
         (
             "whole cell: parse, peel, relay, encode",
             microseconds_per_run(|| {
-                let bytes = cells.next().expect("one prepared cell per pass");
+                let bytes = cells.next().unwrap();
                 let admitted = admitted(black_box(bytes), key);
-                black_box(match admitted.step().expect("relay step") {
+                black_box(match admitted.step().unwrap() {
                     OnionStep::Relayed { cell, .. } => cell.into_bytes(),
                     OnionStep::Consumed { .. } => Vec::new(),
                 });
