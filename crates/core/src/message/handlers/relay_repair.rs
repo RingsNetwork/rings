@@ -13,7 +13,6 @@ use crate::algebra::ReconcileItem;
 use crate::dht::build_initial_reconcile_sketch;
 use crate::dht::Did;
 use crate::dht::PeerRingAction;
-use crate::dht::StorageRepairOutcome;
 use crate::dht::StorageSyncDestination;
 use crate::error::Result;
 use crate::message::effects::CoreEffect;
@@ -26,6 +25,7 @@ use crate::message::types::Message;
 use crate::message::types::ReconcileScope;
 use crate::message::MessageHandler;
 use crate::message::PayloadSender;
+use crate::swarm::stabilization::StorageRepairOutcome;
 use crate::swarm::transport::SwarmTransport;
 
 /// Send round-0 [`EntryReconcileSketch`] offers to each target peer in `offers`, returning

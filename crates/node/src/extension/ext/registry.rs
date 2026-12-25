@@ -244,20 +244,39 @@ impl Core {
             .unwrap_or_default()
     }
 
-    /// Refresh an active [`crate::onion::OnionRoute`]'s hop KEM and signing keys from the DHT
-    /// `ONLINE_NODES_TOPIC` and `ONION_EXITS_TOPIC` registries (#1404, #1410).
-    pub(crate) async fn refresh_onion_route(
+    /// DHT protocol mode of this node's live swarm, if still alive.
+    pub(crate) fn dht_protocol_mode(&self) -> Option<rings_core::message::DhtProtocolMode> {
+        self.swarm.upgrade().map(|swarm| swarm.dht_protocol_mode())
+    }
+
+    /// Fetch a DHT storage entry by `entry_key` with a bounded `timeout`, falling back to the
+    /// local storage cache if the peer set is empty or the network fetch times out.
+    pub(crate) async fn fetch_storage_entry_bounded(
         &self,
-        route: &crate::onion::OnionRoute,
-    ) -> Option<crate::onion::OnionRoute> {
+        entry_key: Did,
+        timeout: std::time::Duration,
+    ) -> Option<rings_core::dht::entry::Entry> {
+        use futures::future::Either;
+        use rings_core::lifecycle::StopSource;
+        use rings_core::message::ChordStorageInterfaceCacheChecker;
+
         let swarm = self.swarm.upgrade()?;
-        crate::processor::refresh_onion_route_from_swarm(
-            &swarm,
-            self.did,
-            self.clock.now_ms(),
-            route,
-        )
-        .await
+        if swarm.peer_dids().is_empty() {
+            return swarm.storage_check_cache(entry_key).await;
+        }
+        let stop = StopSource::new();
+        let token = stop.token();
+        let fetch = std::pin::pin!(crate::processor::fetch_storage_entry_from_swarm_with_stop(
+            &swarm, entry_key, &token,
+        ));
+        let timer = std::pin::pin!(rings_runtime::sleep(timeout));
+        match futures::future::select(fetch, timer).await {
+            Either::Left((Ok(entry), _)) => entry,
+            Either::Left((Err(_), _)) | Either::Right(_) => {
+                stop.request_stop();
+                swarm.storage_check_cache(entry_key).await
+            }
+        }
     }
 
     /// Network identifier of this node's swarm.

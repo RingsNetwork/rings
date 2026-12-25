@@ -15,7 +15,7 @@ use super::OnionProxyTarget;
 use crate::error::Error;
 use crate::error::Result;
 use crate::onion::native::NativeOnionCircuitHandle;
-use crate::processor::Processor;
+use crate::onion::OnionRouteProvider;
 
 /// Maximum byte length accepted for an incoming HTTP CONNECT request header.
 const MAX_CONNECT_HEADER_BYTES: usize = 8192;
@@ -64,7 +64,7 @@ impl OnionHttpProxyOptions {
 /// Run a native HTTP CONNECT proxy for onion TCP exits.
 pub async fn run_onion_http_proxy(
     options: OnionHttpProxyOptions,
-    processor: Arc<Processor>,
+    processor: Arc<impl OnionRouteProvider + 'static>,
     onion: NativeOnionCircuitHandle,
 ) -> Result<()> {
     options.validate()?;
@@ -86,23 +86,22 @@ pub async fn run_onion_http_proxy(
         let (stream, peer_addr) = listener.accept().await.map_err(|error| {
             Error::OnionProxyIoError(format!("accept HTTP proxy connection: {error}"))
         })?;
-        let tasks = processor.tasks().clone();
-        let processor = processor.clone();
+        let provider = processor.clone();
         let onion = onion.clone();
         let options = options.clone();
         // A node task: the node's close ends a request still opening its session (#1085).
-        tasks.spawn(async move {
-            if let Err(error) = handle_connect(stream, processor, onion, options, permit).await {
+        processor.spawn_background_task(Box::pin(async move {
+            if let Err(error) = handle_connect(stream, provider, onion, options, permit).await {
                 tracing::warn!("onion HTTP proxy request from {peer_addr} failed: {error:?}");
             }
-        })?;
+        }))?;
     }
 }
 
 /// Handle a single accepted HTTP CONNECT client stream by opening and relaying an onion TCP session.
 async fn handle_connect(
     mut stream: TcpStream,
-    processor: Arc<Processor>,
+    processor: Arc<impl OnionRouteProvider + 'static>,
     onion: NativeOnionCircuitHandle,
     options: OnionHttpProxyOptions,
     permit: tokio::sync::OwnedSemaphorePermit,

@@ -24,7 +24,10 @@ use crate::utils::get_epoch_ms;
 
 /// The relay store at `root`, opened as the daemon opens it: retained, under `capacity` bytes.
 async fn retained(root: &TempRoot, capacity: u32) -> Result<FileStorage> {
-    FileStorage::new_with_cap_path_and_authority(capacity, root, RecordAuthority::Retained).await
+    Ok(
+        FileStorage::new_with_cap_path_and_authority(capacity, root, RecordAuthority::Retained)
+            .await?,
+    )
 }
 
 /// A ring standing alone, so it routes every position to itself and is the hold authority, with

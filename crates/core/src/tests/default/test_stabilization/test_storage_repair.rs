@@ -219,30 +219,30 @@ struct WriteSignalingStorage {
 #[cfg(all(feature = "std", not(feature = "dummy"), not(target_family = "wasm")))]
 #[async_trait]
 impl KvStorageInterface<Entry> for WriteSignalingStorage {
-    async fn get(&self, key: &str) -> Result<Option<Entry>> {
+    async fn get(&self, key: &str) -> rings_storage::Result<Option<Entry>> {
         self.inner.get(key).await
     }
 
-    async fn put(&self, key: &str, value: &Entry) -> Result<()> {
+    async fn put(&self, key: &str, value: &Entry) -> rings_storage::Result<()> {
         self.inner.put(key, value).await?;
         self.writes
             .send_modify(|generation| *generation = generation.wrapping_add(1));
         Ok(())
     }
 
-    async fn get_all(&self) -> Result<Vec<(String, Entry)>> {
+    async fn get_all(&self) -> rings_storage::Result<Vec<(String, Entry)>> {
         self.inner.get_all().await
     }
 
-    async fn remove(&self, key: &str) -> Result<()> {
+    async fn remove(&self, key: &str) -> rings_storage::Result<()> {
         self.inner.remove(key).await
     }
 
-    async fn clear(&self) -> Result<()> {
+    async fn clear(&self) -> rings_storage::Result<()> {
         self.inner.clear().await
     }
 
-    async fn count(&self) -> Result<u32> {
+    async fn count(&self) -> rings_storage::Result<u32> {
         self.inner.count().await
     }
 }
@@ -477,7 +477,7 @@ async fn test_repair_storage_persists_replica_through_fresh_next_hop() -> Result
     );
     assert_eq!(
         node1.swarm.stabilizer().repair_storage().await?,
-        crate::dht::StorageRepairOutcome::Complete
+        crate::swarm::stabilization::StorageRepairOutcome::Complete
     );
 
     // Delivery completion alone does not prove that the receiving handler stored it.

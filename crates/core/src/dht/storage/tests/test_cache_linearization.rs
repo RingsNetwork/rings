@@ -72,9 +72,13 @@ impl GatedStore {
 
 #[async_trait]
 impl KvStorageInterface<Entry> for GatedStore {
-    async fn get(&self, key: &str) -> Result<Option<Entry>> {
+    async fn get(&self, key: &str) -> rings_storage::Result<Option<Entry>> {
         let value = self.inner.get(key).await?;
-        let gate = self.gate.lock().map_err(|_| Error::LockPoisoned)?.take();
+        let gate = self
+            .gate
+            .lock()
+            .map_err(|_| rings_storage::Error::LockPoisoned)?
+            .take();
         if let Some(gate) = gate {
             assert!(
                 gate.parked.send(()).is_ok(),
@@ -88,26 +92,26 @@ impl KvStorageInterface<Entry> for GatedStore {
         Ok(value)
     }
 
-    async fn put(&self, key: &str, value: &Entry) -> Result<()> {
+    async fn put(&self, key: &str, value: &Entry) -> rings_storage::Result<()> {
         self.count_write();
         self.inner.put(key, value).await
     }
 
-    async fn get_all(&self) -> Result<Vec<(String, Entry)>> {
+    async fn get_all(&self) -> rings_storage::Result<Vec<(String, Entry)>> {
         self.inner.get_all().await
     }
 
-    async fn remove(&self, key: &str) -> Result<()> {
+    async fn remove(&self, key: &str) -> rings_storage::Result<()> {
         self.count_write();
         self.inner.remove(key).await
     }
 
-    async fn clear(&self) -> Result<()> {
+    async fn clear(&self) -> rings_storage::Result<()> {
         self.count_write();
         self.inner.clear().await
     }
 
-    async fn count(&self) -> Result<u32> {
+    async fn count(&self) -> rings_storage::Result<u32> {
         self.inner.count().await
     }
 }

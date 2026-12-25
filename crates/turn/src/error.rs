@@ -1,6 +1,6 @@
 //! Error and result types for the TURN server and authentication handler.
 
-use rings_core::dht::Did;
+use rings_identity::did::Did;
 
 /// Error type for [`crate::TurnServer`] and [`crate::DelegationAuthHandler`].
 #[derive(Debug, thiserror::Error)]
@@ -49,7 +49,7 @@ pub enum TurnError {
 
     /// Delegation or signature verification error from `rings-core`.
     #[error("Delegation verification error: {0}")]
-    Core(#[from] rings_core::error::Error),
+    Core(#[from] rings_identity::Error),
 
     /// The authenticated delegator DID is not admitted by the server's [`crate::TurnAdmissionPolicy`].
     #[error("Delegator DID {0} is not admitted by TURN policy")]

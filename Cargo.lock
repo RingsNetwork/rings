@@ -4528,6 +4528,20 @@ name = "rings-algebra"
 version = "1.0.0"
 
 [[package]]
+name = "rings-chunk"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "rings-codec",
+ "rings-identity",
+ "rings-transport",
+ "serde",
+ "thiserror 1.0.69",
+ "tracing",
+ "uuid 0.8.2",
+]
+
+[[package]]
 name = "rings-cli"
 version = "1.0.0"
 dependencies = [
@@ -4575,11 +4589,14 @@ dependencies = [
  "rand 0.8.6",
  "rand_hc",
  "rings-algebra",
+ "rings-chunk",
  "rings-codec",
  "rings-crypto",
  "rings-derive",
+ "rings-identity",
  "rings-measure",
  "rings-runtime",
+ "rings-storage",
  "rings-test-support",
  "rings-transport",
  "serde",
@@ -4679,6 +4696,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "rings-identity"
+version = "1.0.0"
+dependencies = [
+ "base58",
+ "base58-monero",
+ "ethereum-types",
+ "hex",
+ "hkdf 0.13.0",
+ "js-sys",
+ "num-bigint",
+ "pretty_assertions",
+ "rand 0.8.6",
+ "rand_hc",
+ "rings-algebra",
+ "rings-codec",
+ "rings-crypto",
+ "rings-derive",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "thiserror 1.0.69",
+ "tracing",
+ "uuid 0.8.2",
+ "wasm-bindgen",
+ "zeroize",
+]
+
+[[package]]
 name = "rings-logo"
 version = "1.0.0"
 
@@ -4760,12 +4806,10 @@ dependencies = [
  "base58",
  "base64 0.13.1",
  "bytes",
- "chacha20 0.9.1",
  "chacha20poly1305",
  "clap",
  "futures",
  "hkdf 0.13.0",
- "hmac 0.13.0",
  "home",
  "js-sys",
  "jsonrpc-core",
@@ -4776,7 +4820,6 @@ dependencies = [
  "rand 0.8.6",
  "rand_chacha 0.3.1",
  "reqwest",
- "rings-aez",
  "rings-algebra",
  "rings-codec",
  "rings-core",
@@ -4786,6 +4829,7 @@ dependencies = [
  "rings-network-policy",
  "rings-rpc",
  "rings-runtime",
+ "rings-sphinx",
  "rings-test-support",
  "rings-transport",
  "rings-tun",
@@ -4833,12 +4877,10 @@ name = "rings-rpc"
 version = "1.0.0"
 dependencies = [
  "async-trait",
- "base64 0.13.1",
  "js-sys",
  "jsonrpc-core",
  "rcgen",
  "reqwest",
- "rings-core",
  "rings-runtime",
  "rustls",
  "serde",
@@ -4866,6 +4908,54 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "web-sys",
+]
+
+[[package]]
+name = "rings-sphinx"
+version = "1.0.0"
+dependencies = [
+ "arrayref",
+ "chacha20 0.9.1",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "rand 0.8.6",
+ "rings-aez",
+ "rings-codec",
+ "rings-crypto",
+ "rings-identity",
+ "serde",
+ "sha2 0.11.1",
+ "subtle",
+ "thiserror 1.0.69",
+ "web-time",
+ "zeroize",
+]
+
+[[package]]
+name = "rings-storage"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hex",
+ "js-sys",
+ "libc",
+ "rings-codec",
+ "rings-runtime",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tracing-wasm",
+ "uuid 0.8.2",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+ "web-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4968,7 +5058,8 @@ dependencies = [
  "hkdf 0.13.0",
  "rand 0.8.6",
  "rings-codec",
- "rings-core",
+ "rings-crypto",
+ "rings-identity",
  "rings-network-policy",
  "rings-transport",
  "serde",

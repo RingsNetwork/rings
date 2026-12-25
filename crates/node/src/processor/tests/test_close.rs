@@ -200,7 +200,7 @@ impl rings_core::storage::KvStorageInterface<rings_core::dht::entry::Entry>
     async fn get(
         &self,
         _: &str,
-    ) -> rings_core::error::Result<Option<rings_core::dht::entry::Entry>> {
+    ) -> rings_core::storage::Result<Option<rings_core::dht::entry::Entry>> {
         if self.stalled.load(std::sync::atomic::Ordering::SeqCst) {
             self.entered.notify_waiters();
             futures::future::pending().await
@@ -213,7 +213,7 @@ impl rings_core::storage::KvStorageInterface<rings_core::dht::entry::Entry>
         &self,
         _: &str,
         _: &rings_core::dht::entry::Entry,
-    ) -> rings_core::error::Result<()> {
+    ) -> rings_core::storage::Result<()> {
         if self.stalled.load(std::sync::atomic::Ordering::SeqCst) {
             self.entered.notify_waiters();
             futures::future::pending().await
@@ -224,7 +224,7 @@ impl rings_core::storage::KvStorageInterface<rings_core::dht::entry::Entry>
 
     async fn get_all(
         &self,
-    ) -> rings_core::error::Result<Vec<(String, rings_core::dht::entry::Entry)>> {
+    ) -> rings_core::storage::Result<Vec<(String, rings_core::dht::entry::Entry)>> {
         if self.stalled.load(std::sync::atomic::Ordering::SeqCst) {
             self.entered.notify_waiters();
             futures::future::pending().await
@@ -233,15 +233,15 @@ impl rings_core::storage::KvStorageInterface<rings_core::dht::entry::Entry>
         }
     }
 
-    async fn remove(&self, _: &str) -> rings_core::error::Result<()> {
+    async fn remove(&self, _: &str) -> rings_core::storage::Result<()> {
         Ok(())
     }
 
-    async fn clear(&self) -> rings_core::error::Result<()> {
+    async fn clear(&self) -> rings_core::storage::Result<()> {
         Ok(())
     }
 
-    async fn count(&self) -> rings_core::error::Result<u32> {
+    async fn count(&self) -> rings_core::storage::Result<u32> {
         Ok(0)
     }
 }

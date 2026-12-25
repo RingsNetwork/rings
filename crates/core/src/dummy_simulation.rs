@@ -73,6 +73,8 @@ pub struct DummySimulationGuard {
     rng: SharedRng,
     /// Thread-local [`rings_crypto::entropy::SystemEntropy`] override guard.
     _entropy: rings_crypto::entropy::EntropyOverrideGuard,
+    /// Thread-local [`rings_identity::utils::sim_hooks::SimHookGuard`] for clock and UUIDs.
+    _sim_hooks: rings_identity::utils::sim_hooks::SimHookGuard,
     /// Marker preventing the guard from being sent across threads (`!Send`, `!Sync`).
     _current_thread: PhantomData<Rc<()>>,
 }
@@ -91,10 +93,15 @@ impl DummySimulationGuard {
             *borrow = Some(state);
             let entropy =
                 rings_crypto::entropy::EntropyOverrideGuard::install(try_fill_entropy_bytes);
+            let sim_hooks = rings_identity::utils::sim_hooks::SimHookGuard::install(
+                epoch_ms_override,
+                next_uuid_override,
+            );
             Ok(Self {
                 clock,
                 rng,
                 _entropy: entropy,
+                _sim_hooks: sim_hooks,
                 _current_thread: PhantomData,
             })
         })

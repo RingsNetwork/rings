@@ -3,7 +3,7 @@
 use rand::rngs::mock::StepRng;
 use rand::CryptoRng;
 use rand::RngCore;
-use rings_core::dht::Did;
+use rings_identity::did::Did;
 
 use super::*;
 

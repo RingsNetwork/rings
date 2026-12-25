@@ -140,13 +140,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rings_core::delegation::DelegateeKey;
-    use rings_core::delegation::HybridDelegateeKey;
-    use rings_core::dht::Did;
-    use rings_core::ecc::keys::SigningSecretKey;
-    use rings_core::ecc::SecretKey;
-    use rings_core::utils::Clock;
-    use rings_core::utils::ManualClock;
+    use rings_crypto::ecc::SecretKey;
+    use rings_identity::delegation::DelegateeKey;
+    use rings_identity::delegation::HybridDelegateeKey;
+    use rings_identity::did::Did;
+    use rings_identity::keys::SigningSecretKey;
+    use rings_identity::utils::Clock;
+    use rings_identity::utils::ManualClock;
     use stun::agent::TransactionId;
     use stun::attributes::ATTR_EVEN_PORT;
     use stun::attributes::ATTR_NONCE;
@@ -241,7 +241,7 @@ mod tests {
             &slh_account,
             60_000,
             clock.now_ms(),
-            &mut rings_core::utils::SystemEntropy,
+            &mut rings_identity::utils::SystemEntropy,
         )
         .unwrap();
         let pq_creds = server.issue_lease_credentials(&hybrid_delegatee)?;
@@ -2338,7 +2338,7 @@ mod tests {
     #[tokio::test]
     async fn turn_server_reservations_honor_injected_clock_and_reservation_flood_cap() -> Result<()>
     {
-        let t0: u128 = rings_core::utils::get_epoch_ms();
+        let t0: u128 = rings_identity::utils::get_epoch_ms();
         let clock = Arc::new(ManualClock::new(t0));
         let mut cfg = TurnServerConfig::loopback_ephemeral();
         cfg.clock = clock.clone();
@@ -3534,7 +3534,7 @@ mod tests {
     #[test]
     fn test_delegation_auth_handler_authenticate_enforces_expected_owner_statelessly() {
         let now_ms = 1_700_000_000_000_u128;
-        let clock: rings_core::utils::SharedClock = Arc::new(ManualClock::new(now_ms));
+        let clock: rings_identity::utils::SharedClock = Arc::new(ManualClock::new(now_ms));
         let handler =
             DelegationAuthHandler::with_clock(TurnAdmissionPolicy::AllowAnyDelegation, clock);
 

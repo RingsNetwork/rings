@@ -73,7 +73,8 @@
 pub mod algebra;
 pub use rings_crypto as crypto;
 pub use rings_crypto::base58_check;
-pub mod delegation;
+pub use rings_identity as identity;
+pub use rings_identity::delegation;
 pub mod dht;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 pub mod dummy_simulation;
@@ -84,14 +85,14 @@ pub mod lifecycle;
 pub mod message;
 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 pub(crate) mod simulation;
-pub mod storage;
+pub use rings_storage as storage;
 pub mod swarm;
 #[cfg(test)]
 mod tests;
 pub mod utils;
 pub use async_trait::async_trait;
 pub use futures;
-pub mod chunk;
+pub use rings_chunk as chunk;
 pub mod consts;
 /// Read-only inspection snapshots for runtime diagnostics.
 pub mod inspect;

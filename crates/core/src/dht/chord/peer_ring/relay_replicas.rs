@@ -31,10 +31,10 @@ use crate::dht::relay_holder::relay_members;
 use crate::dht::relay_holder::ChainNext;
 use crate::dht::relay_holder::ChainPosition;
 use crate::dht::relay_holder::RelayMembers;
+use crate::dht::types::OperationDigest;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
-use crate::message::OperationDigest;
 
 /// A hold this node took and forwards down the chain of its key, while the rest of the chain
 /// has not acknowledged it.

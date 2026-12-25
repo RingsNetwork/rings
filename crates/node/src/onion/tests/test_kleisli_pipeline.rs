@@ -107,7 +107,7 @@ impl PipelineNode {
                 public_key: key
                     .delegation()
                     .delegator_verification_pubkey()
-                    .map_err(Error::CoreError)?,
+                    .map_err(Error::from)?,
                 delegatee_public_key: key.delegatee_public_key(),
                 kem_public_key: self.processor.onion_kem_public_key(),
                 node_type: OnlineNodeType::Native,
@@ -124,7 +124,7 @@ impl PipelineNode {
             MessageSigner::new(&key, network_id),
         )
         .map(|desc| desc.heard_at(now_ms))
-        .map_err(Error::CoreError)
+        .map_err(Error::from)
     }
 
     fn signed_invoke_descriptor(
@@ -142,7 +142,7 @@ impl PipelineNode {
                 public_key: key
                     .delegation()
                     .delegator_verification_pubkey()
-                    .map_err(Error::CoreError)?,
+                    .map_err(Error::from)?,
                 delegatee_public_key: key.delegatee_public_key(),
                 kem_public_key: self.processor.onion_kem_public_key(),
                 process_epoch: self.processor.onion_process_epoch().get(),
@@ -159,7 +159,7 @@ impl PipelineNode {
             MessageSigner::new(&key, network_id),
         )
         .map(|desc| desc.heard_at(now_ms))
-        .map_err(Error::CoreError)
+        .map_err(Error::from)
     }
 }
 
@@ -217,7 +217,7 @@ fn two_stage_route(
     let hops = OnionLoop::try_unfold(vec![h1.route_hop()], h2.route_hop(), |kind| {
         let (hop, is_guard) = relays.next().ok_or(Error::InvalidData)?;
         assert_eq!(kind == OnionLoopRelay::Guard, is_guard);
-        Ok(hop)
+        Ok::<_, Error>(hop)
     })?;
     let required = pipeline.required_symbols();
     let descriptors = vec![

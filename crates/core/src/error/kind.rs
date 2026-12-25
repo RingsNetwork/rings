@@ -851,3 +851,80 @@ pub enum Error {
     #[error("External Javascript error: {0}")]
     JsError(String),
 }
+
+impl From<rings_identity::Error> for Error {
+    fn from(err: rings_identity::Error) -> Self {
+        match err {
+            rings_identity::Error::Crypto(e) => Error::Crypto(e),
+            rings_identity::Error::UnknownAccount => Error::UnknownAccount,
+            rings_identity::Error::CodecSerialize(e) => Error::CodecSerialize(e),
+            rings_identity::Error::DelegateeKeyMismatch { expected, actual } => {
+                Error::DelegateeKeyMismatch { expected, actual }
+            }
+            rings_identity::Error::DelegateeKemDigestMismatch => Error::DelegateeKemDigestMismatch,
+            rings_identity::Error::DelegationNotYetValid => Error::DelegationNotYetValid,
+            rings_identity::Error::DelegationExpired => Error::DelegationExpired,
+            rings_identity::Error::Decode => Error::Decode,
+            rings_identity::Error::Encode => Error::Encode,
+            rings_identity::Error::Deserialize(e) => Error::Deserialize(e),
+            rings_identity::Error::SerializeError => Error::SerializeError,
+            rings_identity::Error::InvalidAffineScalar => Error::InvalidAffineScalar,
+            rings_identity::Error::BadCHexInCache => Error::BadCHexInCache,
+            rings_identity::Error::InvalidMessage(msg) => Error::InvalidMessage(msg),
+            other => Error::InvalidMessage(other.to_string()),
+        }
+    }
+}
+
+impl From<rings_chunk::Error> for Error {
+    fn from(err: rings_chunk::Error) -> Self {
+        match err {
+            rings_chunk::Error::CodecSerialize(e) => Error::CodecSerialize(e),
+            rings_chunk::Error::CodecDeserialize(e) => Error::CodecDeserialize(e),
+            rings_chunk::Error::MessageSizeOverflow => Error::MessageSizeOverflow,
+            rings_chunk::Error::InvalidChunkMessage => Error::InvalidChunkMessage,
+            rings_chunk::Error::FrameHeader(e) => Error::from(e),
+            other => Error::InvalidMessage(other.to_string()),
+        }
+    }
+}
+
+impl From<rings_storage::Error> for Error {
+    fn from(err: rings_storage::Error) -> Self {
+        match err {
+            rings_storage::Error::CodecSerialize(e) => Error::CodecSerialize(e),
+            rings_storage::Error::CodecDeserialize(e) => Error::CodecDeserialize(e),
+            rings_storage::Error::ServiceIOError(e) => Error::ServiceIOError(e),
+            rings_storage::Error::StorageDirectoryLocked(p) => Error::StorageDirectoryLocked(p),
+            rings_storage::Error::StorageWorkUnscheduled(e) => Error::StorageWorkUnscheduled(e),
+            rings_storage::Error::InvalidCapacity => Error::InvalidCapacity,
+            rings_storage::Error::StorageCountOverflow => Error::StorageCountOverflow,
+            rings_storage::Error::StorageBudgetExhausted {
+                used,
+                required,
+                capacity,
+            } => Error::StorageBudgetExhausted {
+                used,
+                required,
+                capacity,
+            },
+            rings_storage::Error::StorageValueExceedsCapacity { required, capacity } => {
+                Error::StorageValueExceedsCapacity { required, capacity }
+            }
+            rings_storage::Error::StorageRecordUndecodable(r) => Error::StorageRecordUndecodable(r),
+            rings_storage::Error::StorageRecordMissing(r) => Error::StorageRecordMissing(r),
+            rings_storage::Error::LockPoisoned => Error::LockPoisoned,
+            #[cfg(all(feature = "wasm", target_family = "wasm"))]
+            rings_storage::Error::IdbAccessClockMissing => Error::IdbAccessClockMissing,
+            #[cfg(all(feature = "wasm", target_family = "wasm"))]
+            rings_storage::Error::IdbAccessClockExhausted(v) => Error::IdbAccessClockExhausted(v),
+            #[cfg(all(feature = "wasm", target_family = "wasm"))]
+            rings_storage::Error::IDBError(s) => Error::IDBError(s),
+            #[cfg(all(feature = "wasm", target_family = "wasm"))]
+            rings_storage::Error::SerdeWasmBindgenError(e) => Error::SerdeWasmBindgenError(e),
+            #[cfg(all(feature = "wasm", target_family = "wasm"))]
+            rings_storage::Error::JsError(s) => Error::JsError(s),
+            other => Error::InvalidMessage(other.to_string()),
+        }
+    }
+}

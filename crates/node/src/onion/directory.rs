@@ -262,3 +262,84 @@ async fn build_onion_route_from_exits(
         guard_set.contains(did) && first_hop_permitted(did)
     })
 }
+
+/// High-level route provider boundary implemented by `Node` (`Processor`), keeping the `onion`
+/// subsystem decoupled from the concrete `processor` module.
+#[cfg_attr(rings_browser, async_trait::async_trait(?Send))]
+#[cfg_attr(rings_native, async_trait::async_trait)]
+pub trait OnionRouteProvider: rings_runtime::MaybeSendSync {
+    /// Select a multi-stage route for `pipeline` from the node's directory.
+    async fn build_onion_pipeline_route(
+        &self,
+        pipeline: &OnionInvokePipeline,
+    ) -> Result<OnionPipelineRoute>;
+
+    /// Select an onion proxy route for `protocol` and `target`.
+    async fn build_onion_proxy_route(
+        &self,
+        protocol: OnionProxyProtocol,
+        target: OnionProxyTarget,
+    ) -> Result<OnionProxyRoute>;
+
+    /// Spawn a node-scoped background task (e.g., an HTTP CONNECT proxy connection handler).
+    #[cfg(rings_native)]
+    fn spawn_background_task(&self, future: futures::future::BoxFuture<'static, ()>) -> Result<()>;
+}
+
+#[cfg_attr(rings_browser, async_trait::async_trait(?Send))]
+#[cfg_attr(rings_native, async_trait::async_trait)]
+impl<T: OnionRouteProvider + ?Sized> OnionRouteProvider for std::sync::Arc<T> {
+    async fn build_onion_pipeline_route(
+        &self,
+        pipeline: &OnionInvokePipeline,
+    ) -> Result<OnionPipelineRoute> {
+        (**self).build_onion_pipeline_route(pipeline).await
+    }
+
+    async fn build_onion_proxy_route(
+        &self,
+        protocol: OnionProxyProtocol,
+        target: OnionProxyTarget,
+    ) -> Result<OnionProxyRoute> {
+        (**self).build_onion_proxy_route(protocol, target).await
+    }
+
+    #[cfg(rings_native)]
+    fn spawn_background_task(&self, future: futures::future::BoxFuture<'static, ()>) -> Result<()> {
+        (**self).spawn_background_task(future)
+    }
+}
+
+/// Refresh an active [`OnionRoute`]'s hop KEM and signing keys from live DHT descriptors via an
+/// extension [`crate::extension::ext::Scope`] (#1404, #1410).
+pub(crate) async fn refresh_onion_route_from_scope(
+    scope: &crate::extension::ext::Scope,
+    route: &OnionRoute,
+) -> Option<OnionRoute> {
+    use std::time::Duration;
+
+    use crate::onion::OnionExitRegistration;
+    use crate::onion::ONION_EXITS_TOPIC;
+    use crate::online::ONLINE_NODES_TOPIC;
+    use crate::prelude::entry;
+    use crate::registration::OnlineNodeRegistration;
+
+    let mode = scope.dht_protocol_mode()?;
+    let online_key = entry::Entry::gen_did(ONLINE_NODES_TOPIC).ok()?;
+    let exits_key = entry::Entry::gen_did(ONION_EXITS_TOPIC).ok()?;
+    let timeout = Duration::from_secs(5);
+    let (online_entry, exits_entry) = futures::future::join(
+        scope.fetch_storage_entry_bounded(online_key, timeout),
+        scope.fetch_storage_entry_bounded(exits_key, timeout),
+    )
+    .await;
+    let online_nodes = online_entry
+        .as_ref()
+        .map(OnlineNodeRegistration::descriptors_from_entry)
+        .unwrap_or_default();
+    let exits = exits_entry
+        .as_ref()
+        .map(OnionExitRegistration::descriptors_from_entry)
+        .unwrap_or_default();
+    Some(route.refresh_hop_keys(scope.did(), mode, scope.now_ms(), online_nodes, exits))
+}

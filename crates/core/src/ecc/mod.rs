@@ -4,11 +4,10 @@
 //! re-exports them alongside [`keys`] (which binds signing keys to Rings
 //! [`Did`](crate::dht::Did) account identity).
 
-pub mod keys;
+pub use rings_identity::keys;
 /// Signature schemes used by DID identity and provider login.
 pub mod signers;
 
-pub use keys::*;
 pub use rings_crypto::ecc::domain_separated_address;
 pub use rings_crypto::ecc::elgamal;
 pub use rings_crypto::ecc::group;
@@ -29,6 +28,7 @@ pub use rings_crypto::ecc::SigBytes;
     note = "use `rings_crypto::hybrid::kem` or `rings_core::crypto::hybrid::kem` instead"
 )]
 pub use rings_crypto::hybrid::kem;
+pub use rings_identity::keys::*;
 
 #[cfg(test)]
 pub(crate) mod tests {

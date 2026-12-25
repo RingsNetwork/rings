@@ -144,7 +144,13 @@ pub(crate) fn hop_admit(
         }
     }
     peeled
-        .admit(admission, now_ms)
+        .admit_with(|charge, head| {
+            admission.admit(now_ms, charge, super::OnionAdmissionLayer {
+                epoch: head.epoch,
+                expiry: head.expiry,
+                tag: head.nonce,
+            })
+        })
         .map_err(OnionHopDrop::Admission)
 }
 

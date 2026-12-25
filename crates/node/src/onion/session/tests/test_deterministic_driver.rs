@@ -392,8 +392,7 @@ async fn test_scope_refresh_onion_route_updates_rotated_relay_and_exit_kem_keys(
         .await
         .expect("store onion_exits");
 
-    let refreshed = scope
-        .refresh_onion_route(&route_v1)
+    let refreshed = crate::onion::directory::refresh_onion_route_from_scope(&scope, &route_v1)
         .await
         .expect("route refresh succeeds");
     assert_eq!(

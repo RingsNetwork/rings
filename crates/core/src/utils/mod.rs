@@ -8,6 +8,8 @@ mod slow_lock;
 mod time;
 
 pub(crate) use id::new_uuid;
+#[cfg(all(feature = "wasm", target_family = "wasm"))]
+pub use rings_storage::js_value;
 pub use rng::CryptoRngCore;
 pub use rng::SharedRng;
 pub use rng::SharedRngGuard;
@@ -30,10 +32,6 @@ pub(crate) use time::OsInstant;
 pub use time::SharedClock;
 pub use time::SystemClock;
 pub(crate) use time::SYSTEM_CLOCK;
-
-#[cfg(all(feature = "wasm", target_family = "wasm"))]
-/// JavaScript value conversion helpers used by the WASM bindings.
-pub mod js_value;
 
 mod witness;
 pub(crate) use witness::GenerationWitness;

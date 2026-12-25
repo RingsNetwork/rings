@@ -65,7 +65,6 @@ use crate::dht::entry::Entry;
 use crate::dht::entry::EntryDot;
 use crate::dht::relay_holder::RelayMembers;
 use crate::dht::Did;
-use crate::dht::InboxDelivery;
 use crate::dht::StorageKey;
 use crate::error::Error;
 use crate::error::Result;
@@ -77,6 +76,7 @@ use crate::swarm::application::RelayConsumption;
 use crate::swarm::callback::LocalDelivered;
 use crate::swarm::callback::LocalDelivery;
 use crate::swarm::detached::spawn_detached;
+use crate::swarm::stabilization::InboxDelivery;
 use crate::swarm::transport::SwarmTransport;
 
 /// Delivery of this node's inbox to the application inbox.

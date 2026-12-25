@@ -31,7 +31,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use rings_core::dht::Did;
-use rings_core::ecc::PublicKey;
 use rings_core::measure::PeerQuality;
 use rings_core::message::DhtProtocolMode;
 
@@ -40,7 +39,6 @@ use super::OnionLoop;
 use super::OnionLoopRelay;
 use super::OnionLoopShape;
 use super::OnionPipelineSymbols;
-use super::OnionProcessEpoch;
 use super::OnionRouteError;
 use super::OnionServiceName;
 use crate::error::Error;
@@ -82,44 +80,16 @@ impl OnionRouteRequest {
     }
 }
 
-/// One hop selected for an onion loop: a node process registering a symbol.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OnionRouteHop {
-    /// Hop DID.
-    pub did: Did,
-    /// Hop session signing public key.
-    pub delegatee_public_key: PublicKey<33>,
-    /// Hop ephemeral post-quantum hybrid KEM public key (`1,217` bytes) for KEM-Sphinx routing (#1404).
-    pub kem_public_key: rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
-    /// Process epoch `e_n` of the hop's registration (#834 D2).
-    pub process_epoch: OnionProcessEpoch,
-}
+pub use rings_sphinx::OnionRouteHop;
 
-impl OnionRouteHop {
-    /// Build a route hop from its DID, session public key, hybrid KEM public key, and process epoch.
-    pub const fn new(
-        did: Did,
-        delegatee_public_key: PublicKey<33>,
-        kem_public_key: rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey,
-        process_epoch: OnionProcessEpoch,
-    ) -> Self {
-        Self {
-            did,
-            delegatee_public_key,
-            kem_public_key,
-            process_epoch,
-        }
-    }
-
-    /// Return the hop that registers the symbol of `descriptor`.
-    pub fn of_symbol(descriptor: &OnionExitDescriptor) -> Self {
-        Self::new(
-            descriptor.did,
-            descriptor.delegatee_public_key,
-            descriptor.kem_public_key.clone(),
-            descriptor.process_epoch,
-        )
-    }
+/// Build the route hop that registers the symbol of `descriptor`.
+pub(crate) fn route_hop_of_symbol(descriptor: &OnionExitDescriptor) -> OnionRouteHop {
+    OnionRouteHop::new(
+        descriptor.did,
+        descriptor.delegatee_public_key,
+        descriptor.kem_public_key.clone(),
+        descriptor.process_epoch,
+    )
 }
 
 /// Selected onion route: a guard-closed loop whose symbol hop evaluates the route's service.
@@ -198,7 +168,7 @@ impl OnionRoute {
             .into_iter()
             .find(|desc| desc.did == exit_did && desc.process_epoch == self.exit.process_epoch)
             .and_then(|desc| {
-                let candidate_hop = OnionRouteHop::of_symbol(&desc);
+                let candidate_hop = route_hop_of_symbol(&desc);
                 let live_relay = relays.get(exit_did)?;
                 (candidate_hop == *live_relay).then_some((candidate_hop, desc))
             });
@@ -294,7 +264,7 @@ pub(crate) fn select_onion_route_from_candidates(
     let service = request.service_name();
     let OnionRouteCandidates { relays, exits } = candidates;
     let relays = RelayRegistrants::new(relays);
-    let admitted = relays.admit(exits.iter(), |exit| OnionRouteHop::of_symbol(exit));
+    let admitted = relays.admit(exits.iter(), |exit| route_hop_of_symbol(exit));
     if admitted.is_empty() {
         let service = service.as_str().to_string();
         let error = if exits.is_empty() {
@@ -473,7 +443,7 @@ fn select_loop<'x, X>(
         .cloned()
         .ok_or_else(invariant)?;
         taken.insert(drawn.0.did);
-        Ok(drawn)
+        Ok::<_, Error>(drawn)
     })?;
     let guard = (*draw_weighted(
         guards.iter().filter(|hop| !taken.contains(&hop.did)),

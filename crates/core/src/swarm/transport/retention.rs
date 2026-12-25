@@ -53,8 +53,8 @@ use super::PendingConnectionAttempt;
 use super::SwarmTransport;
 use crate::dht::topology::edge_slots;
 use crate::dht::Did;
-use crate::dht::DISCONNECTED_CONNECTION_GRACE_MS;
 use crate::error::Result;
+use crate::swarm::stabilization::DISCONNECTED_CONNECTION_GRACE_MS;
 
 /// Minimum liveness-record age before an unreferenced connection may be evicted.
 ///

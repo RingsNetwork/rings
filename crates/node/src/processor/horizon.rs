@@ -48,7 +48,7 @@ pub const SIGNING_HORIZON_LEAD_MS: u128 = 24 * 60 * 60 * 1000;
 /// Maximum grace window (`10` minutes, `DEFAULT_TTL_MS`) during which a retired onion KEM
 /// decapsulation key stays eligible for `OnionHeader::peel` while descriptor republication,
 /// client route refresh, and pre-rotation SURBs drain across peers (#1404, #1410).
-pub(crate) const ONION_KEM_ROTATION_GRACE_MS: u128 = 10 * 60 * 1000;
+pub(crate) use crate::onion::ONION_KEM_ROTATION_GRACE_MS;
 
 /// What a node can do at one instant, by its own delegation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,7 +178,7 @@ fn validate_delegation_renewal(
                 "renewed delegatee key delegator DID does not match node DID".to_string(),
             )
         })
-        .and_then(|()| next.verify_at(now_ms).map_err(Error::CoreError))
+        .and_then(|()| next.verify_at(now_ms).map_err(Error::from))
         .and_then(|()| {
             let current_horizon = DelegationHorizon::of(&current.delegation());
             let next_horizon = DelegationHorizon::of(&next.delegation());

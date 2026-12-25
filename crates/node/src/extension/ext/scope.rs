@@ -106,13 +106,21 @@ impl Scope {
         self.core.onion_kem_keys_at(now_ms)
     }
 
-    /// Refresh an active [`crate::onion::OnionRoute`]'s hop KEM and signing keys from live DHT
-    /// descriptors (#1404, #1410).
-    pub(crate) async fn refresh_onion_route(
+    /// DHT protocol mode of this node's live swarm, if still alive.
+    pub(crate) fn dht_protocol_mode(&self) -> Option<rings_core::message::DhtProtocolMode> {
+        self.core.dht_protocol_mode()
+    }
+
+    /// Fetch a DHT storage entry by `entry_key` with a bounded `timeout`, falling back to the
+    /// local storage cache.
+    pub(crate) async fn fetch_storage_entry_bounded(
         &self,
-        route: &crate::onion::OnionRoute,
-    ) -> Option<crate::onion::OnionRoute> {
-        self.core.refresh_onion_route(route).await
+        entry_key: Did,
+        timeout: std::time::Duration,
+    ) -> Option<rings_core::dht::entry::Entry> {
+        self.core
+            .fetch_storage_entry_bounded(entry_key, timeout)
+            .await
     }
 
     /// This node's active session delegatee key.

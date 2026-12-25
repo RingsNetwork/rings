@@ -58,7 +58,7 @@ fn sign_online(
             public_key: key
                 .delegation()
                 .delegator_verification_pubkey()
-                .map_err(Error::CoreError)?,
+                .map_err(Error::from)?,
             delegatee_public_key: key.delegatee_public_key(),
             kem_public_key,
             node_type: OnlineNodeType::Native,
@@ -78,7 +78,7 @@ fn sign_online(
         MessageSigner::new(key, NETWORK_ID),
     )
     .map(|desc| desc.heard_at(NOW_MS))
-    .map_err(Error::CoreError)
+    .map_err(Error::from)
 }
 
 fn sign_exit(
@@ -94,7 +94,7 @@ fn sign_exit(
             public_key: key
                 .delegation()
                 .delegator_verification_pubkey()
-                .map_err(Error::CoreError)?,
+                .map_err(Error::from)?,
             delegatee_public_key: key.delegatee_public_key(),
             kem_public_key,
             process_epoch: epoch,
@@ -110,7 +110,7 @@ fn sign_exit(
         MessageSigner::new(key, NETWORK_ID),
     )
     .map(|desc| desc.heard_at(NOW_MS))
-    .map_err(Error::CoreError)
+    .map_err(Error::from)
 }
 
 #[test]

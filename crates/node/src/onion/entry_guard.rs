@@ -270,7 +270,7 @@ impl OnionEntryGuards {
             .storage
             .get(&key)
             .await
-            .map_err(Error::Storage)?
+            .map_err(|e| Error::Storage(e.into()))?
             .filter(|state| state.network_id == network_id)
         else {
             return Ok(false);
@@ -283,7 +283,7 @@ impl OnionEntryGuards {
         self.storage
             .put(&key, &stored)
             .await
-            .map_err(Error::Storage)?;
+            .map_err(|e| Error::Storage(e.into()))?;
         Ok(true)
     }
 
@@ -327,7 +327,7 @@ impl OnionEntryGuards {
             .storage
             .get(&key)
             .await
-            .map_err(Error::Storage)?
+            .map_err(|e| Error::Storage(e.into()))?
             .filter(|state| state.network_id == network_id);
         let quality_by_did = qualities.iter().copied().collect::<BTreeMap<_, _>>();
         let raw_eligible_dids = eligible_guard_dids(relays, &quality_by_did, &first_hop_permitted);
@@ -374,7 +374,10 @@ impl OnionEntryGuards {
         state: &OnionEntryGuardState,
     ) -> Result<()> {
         if previous.as_ref() != Some(state) {
-            self.storage.put(key, state).await.map_err(Error::Storage)?;
+            self.storage
+                .put(key, state)
+                .await
+                .map_err(|e| Error::Storage(e.into()))?;
         }
         Ok(())
     }
@@ -711,7 +714,7 @@ mod tests {
             .storage
             .get(&entry_guard_state_key(7))
             .await
-            .map_err(Error::Storage)?
+            .map_err(|e| Error::Storage(e.into()))?
             .ok_or(Error::InvalidData)?;
         assert_eq!(
             persisted
@@ -794,7 +797,7 @@ mod tests {
             .storage
             .get(&entry_guard_state_key(7))
             .await
-            .map_err(Error::Storage)?
+            .map_err(|e| Error::Storage(e.into()))?
             .ok_or(Error::InvalidData)?;
         assert_eq!(
             persisted_during_miss
@@ -830,7 +833,7 @@ mod tests {
             .storage
             .get(&entry_guard_state_key(7))
             .await
-            .map_err(Error::Storage)?
+            .map_err(|e| Error::Storage(e.into()))?
             .ok_or(Error::InvalidData)?;
         assert!(persisted_after_reappear
             .guards
@@ -876,7 +879,7 @@ mod tests {
             .storage
             .get(&entry_guard_state_key(7))
             .await
-            .map_err(Error::Storage)?
+            .map_err(|e| Error::Storage(e.into()))?
             .ok_or(Error::InvalidData)?;
         assert_eq!(
             persisted_during_miss
@@ -936,7 +939,7 @@ mod tests {
             .storage
             .get(&entry_guard_state_key(7))
             .await
-            .map_err(Error::Storage)?
+            .map_err(|e| Error::Storage(e.into()))?
             .ok_or(Error::InvalidData)?;
         assert_eq!(
             persisted_before_eviction
@@ -963,7 +966,7 @@ mod tests {
             .storage
             .get(&entry_guard_state_key(7))
             .await
-            .map_err(Error::Storage)?
+            .map_err(|e| Error::Storage(e.into()))?
             .ok_or(Error::InvalidData)?;
         assert_eq!(
             persisted_after_eviction
@@ -989,7 +992,7 @@ mod tests {
             .storage
             .get(&entry_guard_state_key(7))
             .await
-            .map_err(Error::Storage)?
+            .map_err(|e| Error::Storage(e.into()))?
             .ok_or(Error::InvalidData)?;
         let r1_before = persisted_before_rotation
             .guards
@@ -1013,7 +1016,7 @@ mod tests {
             .storage
             .get(&entry_guard_state_key(7))
             .await
-            .map_err(Error::Storage)?
+            .map_err(|e| Error::Storage(e.into()))?
             .ok_or(Error::InvalidData)?;
         let r1_after = persisted_after_rotation
             .guards
@@ -1142,7 +1145,7 @@ mod tests {
                 },
             )
             .await
-            .map_err(Error::Storage)?;
+            .map_err(|e| Error::Storage(e.into()))?;
         }
         let reopened = {
             let manager =
@@ -1260,7 +1263,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl KvStorageInterface<OnionEntryGuardState> for SharedMemGuardStorage {
-        async fn get(&self, key: &str) -> rings_core::error::Result<Option<OnionEntryGuardState>> {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> rings_core::storage::Result<Option<OnionEntryGuardState>> {
             self.0.get(key).await
         }
 
@@ -1268,23 +1274,25 @@ mod tests {
             &self,
             key: &str,
             value: &OnionEntryGuardState,
-        ) -> rings_core::error::Result<()> {
+        ) -> rings_core::storage::Result<()> {
             self.0.put(key, value).await
         }
 
-        async fn get_all(&self) -> rings_core::error::Result<Vec<(String, OnionEntryGuardState)>> {
+        async fn get_all(
+            &self,
+        ) -> rings_core::storage::Result<Vec<(String, OnionEntryGuardState)>> {
             self.0.get_all().await
         }
 
-        async fn remove(&self, key: &str) -> rings_core::error::Result<()> {
+        async fn remove(&self, key: &str) -> rings_core::storage::Result<()> {
             self.0.remove(key).await
         }
 
-        async fn clear(&self) -> rings_core::error::Result<()> {
+        async fn clear(&self) -> rings_core::storage::Result<()> {
             self.0.clear().await
         }
 
-        async fn count(&self) -> rings_core::error::Result<u32> {
+        async fn count(&self) -> rings_core::storage::Result<u32> {
             self.0.count().await
         }
     }
@@ -1359,7 +1367,7 @@ mod tests {
             async fn get(
                 &self,
                 key: &str,
-            ) -> rings_core::error::Result<Option<OnionEntryGuardState>> {
+            ) -> rings_core::storage::Result<Option<OnionEntryGuardState>> {
                 self.inner.get(key).await
             }
 
@@ -1367,7 +1375,7 @@ mod tests {
                 &self,
                 key: &str,
                 value: &OnionEntryGuardState,
-            ) -> rings_core::error::Result<()> {
+            ) -> rings_core::storage::Result<()> {
                 if self
                     .gate_first_put
                     .swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -1380,19 +1388,19 @@ mod tests {
 
             async fn get_all(
                 &self,
-            ) -> rings_core::error::Result<Vec<(String, OnionEntryGuardState)>> {
+            ) -> rings_core::storage::Result<Vec<(String, OnionEntryGuardState)>> {
                 self.inner.get_all().await
             }
 
-            async fn remove(&self, key: &str) -> rings_core::error::Result<()> {
+            async fn remove(&self, key: &str) -> rings_core::storage::Result<()> {
                 self.inner.remove(key).await
             }
 
-            async fn clear(&self) -> rings_core::error::Result<()> {
+            async fn clear(&self) -> rings_core::storage::Result<()> {
                 self.inner.clear().await
             }
 
-            async fn count(&self) -> rings_core::error::Result<u32> {
+            async fn count(&self) -> rings_core::storage::Result<u32> {
                 self.inner.count().await
             }
         }

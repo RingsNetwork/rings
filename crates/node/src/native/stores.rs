@@ -84,7 +84,7 @@ pub struct NodeStores {
 async fn open_file(path: String, capacity: u32, authority: RecordAuthority) -> Result<FileStorage> {
     FileStorage::new_with_cap_path_and_authority(capacity, path, authority)
         .await
-        .map_err(Error::Storage)
+        .map_err(|e| Error::Storage(e.into()))
 }
 
 impl NodeStores {

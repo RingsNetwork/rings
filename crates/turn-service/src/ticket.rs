@@ -320,7 +320,7 @@ pub fn issue_ice_servers_with_delegatee_key(
     }
     let signed = minter
         .issue_ice_servers(delegatee_key, trimmed)
-        .map_err(Error::CoreError)?;
+        .map_err(|e| Error::CoreError(e.into()))?;
     let parsed = rings_transport::ice_server::parse_ice_servers_strict(&signed)
         .map_err(|e| Error::InvalidConfig(e.to_string()))?;
     let webrtc_ice_servers = parsed.into_iter().map(WebrtcIceServerJson::from).collect();
@@ -363,7 +363,7 @@ pub fn mint_ice_servers_with_ticket_keyring(
     }
     let (_ticket, creds) = keyring
         .mint_credentials(subject, expires_at_ms)
-        .map_err(Error::CoreError)?;
+        .map_err(|e| Error::CoreError(e.into()))?;
     let signed = creds.apply_to_ice_servers(trimmed);
     let parsed = rings_transport::ice_server::parse_ice_servers_strict(&signed)
         .map_err(|e| Error::InvalidConfig(e.to_string()))?;
@@ -425,7 +425,7 @@ fn verify_and_build_acquired_ticket(
             }
             let creds = pending_kem
                 .into_turn_credentials(&grant)
-                .map_err(Error::CoreError)?;
+                .map_err(|e| Error::CoreError(e.into()))?;
             let ice_url = creds.apply_to_ice_server_url(&canonical_turn_url);
             Ok(AcquiredTurnTicket {
                 ice_url,
@@ -531,8 +531,8 @@ pub fn prepare_turn_ticket_onion_invoke(
         .filter(|(_, desc)| desc.body.server_kem_pubkey == selected_kem_pk)
         .collect();
 
-    let (pending_kem, kem_capsule) =
-        PendingTurnKemClient::encapsulate_capsule(&selected_kem_pk).map_err(Error::CoreError)?;
+    let (pending_kem, kem_capsule) = PendingTurnKemClient::encapsulate_capsule(&selected_kem_pk)
+        .map_err(|e| Error::CoreError(e.into()))?;
     let request = TurnTicketRequest {
         kem_capsule,
         ttl_ms,
@@ -602,7 +602,7 @@ async fn acquire_turn_ticket_over_route_with_now(
 
     let (pending_kem, kem_capsule) =
         PendingTurnKemClient::encapsulate_capsule(&turn_descriptor.body.server_kem_pubkey)
-            .map_err(Error::CoreError)?;
+            .map_err(|e| Error::CoreError(e.into()))?;
     let request = TurnTicketRequest {
         kem_capsule,
         ttl_ms,

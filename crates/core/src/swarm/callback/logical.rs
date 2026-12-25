@@ -708,7 +708,7 @@ mod tests {
     /// replay (durable-records, Prop. at least once).
     #[tokio::test]
     async fn test_a_pass_without_a_carrier_keeps_custody_across_a_restart() {
-        use crate::dht::InboxDelivery;
+        use crate::swarm::stabilization::InboxDelivery;
 
         let local = DelegateeKey::new_with_seckey(&SecretKey::random()).expect("local session");
         let replay = std::sync::Arc::new(MemStorage::<crate::message::ReplayRecord>::new());

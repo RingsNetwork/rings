@@ -121,7 +121,7 @@ impl<'k> ExitDescriptorFixture<'k> {
                     .key
                     .delegation()
                     .delegator_verification_pubkey()
-                    .map_err(Error::CoreError)?,
+                    .map_err(Error::from)?,
                 delegatee_public_key: self.key.delegatee_public_key(),
                 kem_public_key: self.kem_public_key,
                 process_epoch: self.process_epoch,
@@ -137,6 +137,6 @@ impl<'k> ExitDescriptorFixture<'k> {
             MessageSigner::new(self.key.as_ref(), self.network_id),
         )
         .map(|descriptor| descriptor.heard_at(heartbeat_at_ms))
-        .map_err(Error::CoreError)
+        .map_err(Error::from)
     }
 }

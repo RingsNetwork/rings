@@ -1,0 +1,74 @@
+[package]
+name = "rings-storage"
+description = "Authoritative and disposable key-value storage backends (file, memory, IndexedDB) for Rings"
+readme = "README.md"
+keywords = ["Storage", "KV", "IndexedDB", "Persistence", "WASM"]
+categories = ["database-implementations", "wasm"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["rings-runtime/tokio"]
+# Deterministic crash-consistent storage model for `dummy` simulation harnesses.
+dummy = []
+# Test-only fault-injection and temp-dir fixtures exported for downstream workspace crate tests.
+test-helpers = ["dummy", "dep:uuid"]
+wasm = [
+    "dep:js-sys",
+    "dep:serde-wasm-bindgen",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:web-sys",
+    "rings-runtime/browser",
+]
+
+[dependencies]
+async-trait = { workspace = true }
+futures = "0.3.32"
+hex = "0.4.3"
+js-sys = { workspace = true, optional = true }
+rings-codec = { workspace = true }
+rings-runtime = { workspace = true }
+serde = { version = "1.0.130", features = ["derive"] }
+serde-wasm-bindgen = { workspace = true, optional = true }
+serde_json = "1.0.70"
+sha2 = { version = "0.11.1", features = ["zeroize"] }
+thiserror = "1"
+tracing = "0.1.37"
+uuid = { version = "0.8.2", features = ["v4"], optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+web-sys = { version = "0.3.56", optional = true, features = [
+    "DomException",
+    "DomStringList",
+    "Event",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbIndex",
+    "IdbObjectStore",
+    "IdbObjectStoreParameters",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tokio = { version = "1.13.0", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tracing-wasm = "0.2.1"
+uuid = { version = "0.8.2", features = ["v4", "wasm-bindgen"] }
+wasm-bindgen-test = { workspace = true }

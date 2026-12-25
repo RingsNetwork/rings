@@ -109,7 +109,7 @@ const _: () = assert!(
         + ONION_ROUTE_KEY_REFRESH_MS
         + crate::onion::circuit::ONION_ADMISSION_WINDOW_MS
         + rings_core::consts::TS_OFFSET_TOLERANCE_MS
-        <= crate::processor::ONION_KEM_ROTATION_GRACE_MS,
+        <= crate::onion::ONION_KEM_ROTATION_GRACE_MS,
     "ONION_KEM_ROTATION_GRACE_MS must cover max heartbeat + route refresh + SURB lifetime + clock tolerance"
 );
 
@@ -700,7 +700,9 @@ impl OnionSessionDriver {
     fn start_route_refresh(&self) -> RouteRefresh {
         let scope = self.scope.clone();
         let current_route = self.route.clone();
-        Box::pin(async move { scope.refresh_onion_route(&current_route).await })
+        Box::pin(async move {
+            crate::onion::directory::refresh_onion_route_from_scope(&scope, &current_route).await
+        })
     }
 
     /// Build a future that sends `frame` in a fresh loop and resolves once it has left.

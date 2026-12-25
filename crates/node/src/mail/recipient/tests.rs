@@ -205,30 +205,30 @@ struct StalledRecordsStore {
 
 #[async_trait]
 impl KvStorageInterface<RecipientRecord> for StalledRecordsStore {
-    async fn get(&self, _: &str) -> rings_core::error::Result<Option<RecipientRecord>> {
+    async fn get(&self, _: &str) -> rings_core::storage::Result<Option<RecipientRecord>> {
         self.entered.notify_waiters();
         futures::future::pending().await
     }
 
-    async fn put(&self, _: &str, _: &RecipientRecord) -> rings_core::error::Result<()> {
+    async fn put(&self, _: &str, _: &RecipientRecord) -> rings_core::storage::Result<()> {
         self.entered.notify_waiters();
         futures::future::pending().await
     }
 
-    async fn get_all(&self) -> rings_core::error::Result<Vec<(String, RecipientRecord)>> {
+    async fn get_all(&self) -> rings_core::storage::Result<Vec<(String, RecipientRecord)>> {
         self.entered.notify_waiters();
         futures::future::pending().await
     }
 
-    async fn remove(&self, _: &str) -> rings_core::error::Result<()> {
+    async fn remove(&self, _: &str) -> rings_core::storage::Result<()> {
         Ok(())
     }
 
-    async fn clear(&self) -> rings_core::error::Result<()> {
+    async fn clear(&self) -> rings_core::storage::Result<()> {
         Ok(())
     }
 
-    async fn count(&self) -> rings_core::error::Result<u32> {
+    async fn count(&self) -> rings_core::storage::Result<u32> {
         Ok(0)
     }
 }

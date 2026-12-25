@@ -3,7 +3,9 @@ use std::fmt;
 use std::panic::Location;
 use std::panic::PanicHookInfo;
 
+#[cfg(feature = "node")]
 use backtrace::Backtrace;
+#[cfg(feature = "node")]
 use clap::ValueEnum;
 use tracing::Level;
 use tracing_log::LogTracer;
@@ -19,7 +21,8 @@ use crate::prelude::wasm_export;
 /// Logging verbosity accepted by native CLI and browser bindings.
 #[repr(C)]
 #[wasm_export]
-#[derive(ValueEnum, Debug, Clone, Copy, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "node", derive(ValueEnum))]
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub enum LogLevel {
     /// Debug-level diagnostic output.
     Debug,
@@ -114,8 +117,10 @@ where T: Into<&'a PanicHookInfo<'a>>
 {
     fn from(panic: T) -> PanicData<'a> {
         let panic = panic.into();
-        let backtrace = Backtrace::new();
-        let backtrace = format!("{backtrace:?}");
+        #[cfg(feature = "node")]
+        let backtrace = format!("{:?}", Backtrace::new());
+        #[cfg(not(feature = "node"))]
+        let backtrace = String::new();
         let location: Option<PanicLocation> = panic.location().map(|l| PanicLocation::from(*l));
         PanicData {
             message: panic,

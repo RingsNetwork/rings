@@ -374,7 +374,7 @@ mod tests {
     /// Mint a test delegatee key valid across both synthetic `[0, ...)` timestamps and wall-clock
     /// signature checks.
     fn test_delegatee_key(secret: &SecretKey) -> Result<DelegateeKey> {
-        DelegateeKey::new_with_seckey_at(secret, u64::MAX, 0)
+        Ok(DelegateeKey::new_with_seckey_at(secret, u64::MAX, 0)?)
     }
 
     /// A descriptor of a fresh account, fresh for `fresh_for_ms` until the lease end

@@ -348,7 +348,7 @@ pub(super) fn parse_browser_https_request(
             ..OnionHttpsClientRequest::default()
         })
     } else {
-        js_value::deserialize::<OnionHttpsClientRequest>(request)
+        Ok(js_value::deserialize::<OnionHttpsClientRequest>(request)?)
     }
 }
 

@@ -74,7 +74,7 @@ impl Node {
     pub async fn get_node_info(&self) -> Result<NodeInfoResponse> {
         Ok(NodeInfoResponse {
             version: crate::util::build_version(),
-            swarm: Some(self.swarm.inspect().await.into()),
+            swarm: Some(crate::rpc_dto::swarm_info(self.swarm.inspect().await)),
         })
     }
 

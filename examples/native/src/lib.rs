@@ -150,7 +150,7 @@ pub fn build_delegatee_key(key: &SecretKey) -> rings_core::error::Result<Delegat
     let mut builder = DelegationBuilder::new(did.to_string(), "secp256k1".to_string());
     let sig = key.sign(&builder.unsigned_proof()?)?;
     builder = builder.set_delegator_signature(sig.to_vec());
-    builder.build()
+    Ok(builder.build()?)
 }
 
 /// Return whether the list-peers response contains a connected remote peer.

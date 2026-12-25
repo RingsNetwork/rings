@@ -15,10 +15,7 @@ use crate::error::Error;
 use crate::error::Result;
 
 mod connect;
-/// Rateless IBLT anti-entropy reconciliation payloads (#1381).
-mod reconcile;
 mod storage;
-
 pub use connect::ConnectLinkKem;
 pub use connect::ConnectNode;
 pub use connect::ConnectStep;
@@ -52,6 +49,8 @@ pub use storage::FoundEntry;
 pub use storage::OperationDigest;
 pub use storage::RelayCustodyRoute;
 pub use storage::StoreOutcome;
+
+use crate::dht::reconcile;
 
 /// MessageType use to find successor in a chord ring.
 #[derive(Debug, Deserialize, Serialize, Clone)]

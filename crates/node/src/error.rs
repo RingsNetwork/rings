@@ -465,6 +465,40 @@ impl From<rings_rpc::error::Error> for Error {
     }
 }
 
+impl From<rings_sphinx::Error> for Error {
+    fn from(e: rings_sphinx::Error) -> Self {
+        match e {
+            rings_sphinx::Error::InvalidConfig(msg) => Error::InvalidConfig(msg),
+            rings_sphinx::Error::LoopSymbolsOutOfBounds {
+                symbols,
+                max_symbols,
+            } => Error::OnionRouteError(OnionRouteError::LoopSymbolsOutOfBounds {
+                symbols,
+                max_symbols,
+            }),
+            rings_sphinx::Error::InvalidData => Error::InvalidData,
+        }
+    }
+}
+
+impl From<rings_core::identity::Error> for Error {
+    fn from(e: rings_core::identity::Error) -> Self {
+        Error::CoreError(e.into())
+    }
+}
+
+impl From<rings_core::storage::Error> for Error {
+    fn from(e: rings_core::storage::Error) -> Self {
+        Error::CoreError(e.into())
+    }
+}
+
+impl From<rings_core::chunk::Error> for Error {
+    fn from(e: rings_core::chunk::Error) -> Self {
+        Error::CoreError(e.into())
+    }
+}
+
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 impl From<Error> for wasm_bindgen::JsValue {
     fn from(err: Error) -> Self {

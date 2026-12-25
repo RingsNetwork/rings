@@ -291,7 +291,7 @@ impl rings_core::storage::KvStorageInterface<rings_core::message::ReplayRecord>
     async fn get(
         &self,
         key: &str,
-    ) -> rings_core::error::Result<Option<rings_core::message::ReplayRecord>> {
+    ) -> rings_core::storage::Result<Option<rings_core::message::ReplayRecord>> {
         self.0.get(key).await
     }
 
@@ -299,25 +299,25 @@ impl rings_core::storage::KvStorageInterface<rings_core::message::ReplayRecord>
         &self,
         key: &str,
         value: &rings_core::message::ReplayRecord,
-    ) -> rings_core::error::Result<()> {
+    ) -> rings_core::storage::Result<()> {
         self.0.put(key, value).await
     }
 
     async fn get_all(
         &self,
-    ) -> rings_core::error::Result<Vec<(String, rings_core::message::ReplayRecord)>> {
+    ) -> rings_core::storage::Result<Vec<(String, rings_core::message::ReplayRecord)>> {
         self.0.get_all().await
     }
 
-    async fn remove(&self, key: &str) -> rings_core::error::Result<()> {
+    async fn remove(&self, key: &str) -> rings_core::storage::Result<()> {
         self.0.remove(key).await
     }
 
-    async fn clear(&self) -> rings_core::error::Result<()> {
+    async fn clear(&self) -> rings_core::storage::Result<()> {
         self.0.clear().await
     }
 
-    async fn count(&self) -> rings_core::error::Result<u32> {
+    async fn count(&self) -> rings_core::storage::Result<u32> {
         self.0.count().await
     }
 }
@@ -327,7 +327,7 @@ impl rings_core::storage::KvStorageInterface<rings_core::message::ReplayRecord>
 impl rings_core::storage::KvStorageScan<rings_core::message::ReplayRecord> for SharedReplayStorage {
     async fn scan(
         &self,
-    ) -> rings_core::error::Result<
+    ) -> rings_core::storage::Result<
         Vec<rings_core::storage::ScannedRecord<rings_core::message::ReplayRecord>>,
     > {
         self.0.scan().await
@@ -340,11 +340,11 @@ impl rings_core::storage::KvStorageScan<rings_core::message::ReplayRecord> for S
     async fn put_batch(
         &self,
         entries: &[(String, rings_core::message::ReplayRecord)],
-    ) -> rings_core::error::Result<()> {
+    ) -> rings_core::storage::Result<()> {
         self.0.put_batch(entries).await
     }
 
-    async fn remove_batch(&self, keys: &[String]) -> rings_core::error::Result<()> {
+    async fn remove_batch(&self, keys: &[String]) -> rings_core::storage::Result<()> {
         self.0.remove_batch(keys).await
     }
 }

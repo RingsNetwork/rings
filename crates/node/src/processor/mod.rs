@@ -127,7 +127,6 @@ pub use handshake::OfferReplyKind;
 pub use horizon::DelegationHorizon;
 pub(crate) use horizon::SessionKeyRing;
 pub use horizon::SigningState;
-pub(crate) use horizon::ONION_KEM_ROTATION_GRACE_MS;
 pub use horizon::SIGNING_HORIZON_LEAD_MS;
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 pub(crate) use local_rpc::BrowserDirectoryEndpoint;
@@ -139,7 +138,6 @@ pub use local_rpc::OnionInvokeRpcResponse;
 pub use local_rpc::RegistryElementSnapshot;
 pub use local_rpc::SigningHorizonSnapshot;
 pub(crate) use registration_daemon::sleep_unless_stopped;
-pub(crate) use registry_lookup::refresh_onion_route_from_swarm;
 pub(crate) use storage::fetch_storage_entry_from_swarm_with_stop;
 pub(crate) use storage::stoppable_storage_error;
 

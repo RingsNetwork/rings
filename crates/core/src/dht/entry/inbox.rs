@@ -363,6 +363,31 @@ pub(crate) struct InboxElement {
     pub(crate) held: HeldMessage,
 }
 
+/// Complete signed transaction identity used to track relay inbox consumption (#1208).
+///
+/// Keying consumption by `(stream, sequence, digest)` instead of the caller-chosen `tx_id: Uuid`
+/// ensures that two distinct signed transactions sharing a UUID never alias in flight tracking.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct RelayTransactionId {
+    /// Destination-scoped stream identity `(network_id, origin_account, destination, class)`.
+    pub(crate) stream: crate::message::StreamKey,
+    /// Sequence number within `stream`.
+    pub(crate) sequence: u64,
+    /// Canonical digest of the exact signed [`crate::message::Transaction`].
+    pub(crate) digest: crate::message::TransactionDigest,
+}
+
+impl RelayTransactionId {
+    /// Derive the complete signed transaction identity of `transaction` in `network_id`.
+    pub(crate) fn of(transaction: &crate::message::Transaction, network_id: u32) -> Result<Self> {
+        Ok(Self {
+            stream: transaction.stream_key(network_id)?,
+            sequence: transaction.sequence,
+            digest: transaction.digest()?,
+        })
+    }
+}
+
 impl InboxElement {
     /// The transaction UUID of the held payload (for diagnostic logging).
     pub(crate) fn tx_id(&self) -> uuid::Uuid {
@@ -371,15 +396,8 @@ impl InboxElement {
 
     /// Complete signed transaction identity of the held payload, which names the element across
     /// drain passes (#1208).
-    pub(crate) fn relay_id(
-        &self,
-        network_id: u32,
-    ) -> Option<crate::swarm::application::RelayTransactionId> {
-        crate::swarm::application::RelayTransactionId::of(
-            &self.held.payload.transaction,
-            network_id,
-        )
-        .ok()
+    pub(crate) fn relay_id(&self, network_id: u32) -> Option<RelayTransactionId> {
+        RelayTransactionId::of(&self.held.payload.transaction, network_id).ok()
     }
 
     /// The instant from which no carrier delivers this element's transaction again (pure): its

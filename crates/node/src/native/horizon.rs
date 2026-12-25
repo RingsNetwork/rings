@@ -154,7 +154,7 @@ pub fn write_delegatee_key_atomically(
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    let dumped = delegatee_key.dump().map_err(Error::CoreError)?;
+    let dumped = delegatee_key.dump()?;
     let write_result = (|| -> std::io::Result<()> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -205,7 +205,7 @@ async fn try_renew_delegation(
                         current.delegation().ttl_ms(),
                         now_ms,
                     )
-                    .map_err(Error::CoreError)
+                    .map_err(Error::from)
                 })
         },
         |next| write_delegatee_key_atomically(&paths.delegatee_key_path, next).map(|_| ()),

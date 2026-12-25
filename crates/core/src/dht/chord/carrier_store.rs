@@ -976,7 +976,7 @@ impl CarrierStore<'_> {
     /// The carrier stored at `key`. Takes no lock once recovered.
     pub(crate) async fn get(&self, key: &str) -> Result<Option<Entry>> {
         match self {
-            Self::Whole(store) => store.get(key).await,
+            Self::Whole(store) => Ok(store.get(key).await?),
             Self::Factored {
                 elements,
                 removals,
@@ -1008,7 +1008,7 @@ impl CarrierStore<'_> {
         now_ms: u128,
     ) -> Result<()> {
         let (elements, removals, index) = match self {
-            Self::Whole(store) => return store.put(key, value).await,
+            Self::Whole(store) => return Ok(store.put(key, value).await?),
             Self::Factored {
                 elements,
                 removals,
@@ -1044,7 +1044,7 @@ impl CarrierStore<'_> {
                 let inner = Arc::clone(&index.inner);
                 let key_owned = key.to_owned();
                 let next_owned = next.clone();
-                let outcome = Arc::new(Mutex::new(None::<Result<()>>));
+                let outcome = Arc::new(Mutex::new(None::<rings_storage::Result<()>>));
                 let outcome_out = Arc::clone(&outcome);
                 let op_fut: InFlightRemovalOp = Box::pin(async move {
                     let written = match &next_owned {
@@ -1080,7 +1080,7 @@ impl CarrierStore<'_> {
                                 .store(element_sync.was_dirty, Ordering::Release);
                         }
                     }
-                    return Err(error);
+                    return Err(error.into());
                 }
                 write_guard.complete();
             }
@@ -1095,7 +1095,7 @@ impl CarrierStore<'_> {
     /// Pre: the caller holds the storage transition.
     pub(crate) async fn remove(&self, key: &str) -> Result<()> {
         match self {
-            Self::Whole(store) => store.remove(key).await,
+            Self::Whole(store) => Ok(store.remove(key).await?),
             Self::Factored {
                 elements,
                 removals,
@@ -1125,7 +1125,7 @@ impl CarrierStore<'_> {
                     let removals_cloned = Arc::clone(removals);
                     let inner = Arc::clone(&index.inner);
                     let key_owned = key.to_owned();
-                    let outcome = Arc::new(Mutex::new(None::<Result<()>>));
+                    let outcome = Arc::new(Mutex::new(None::<rings_storage::Result<()>>));
                     let outcome_out = Arc::clone(&outcome);
                     let op_fut: InFlightRemovalOp = Box::pin(async move {
                         let removed = removals_cloned.remove(&key_owned).await;
@@ -1148,7 +1148,7 @@ impl CarrierStore<'_> {
                         if let Ok(actual) = removals.get(key).await {
                             delete_guard.reconcile(&record, actual.as_ref());
                         }
-                        return Err(error);
+                        return Err(error.into());
                     }
                     delete_guard.complete(&record);
                 }
@@ -1161,7 +1161,7 @@ impl CarrierStore<'_> {
     /// every remove side whose element side was evicted on its own.
     pub(crate) async fn get_all(&self) -> Result<Vec<(String, Entry)>> {
         let (elements, removals, index) = match self {
-            Self::Whole(store) => return store.get_all().await,
+            Self::Whole(store) => return Ok(store.get_all().await?),
             Self::Factored {
                 elements,
                 removals,

@@ -20,6 +20,12 @@ use crate::dht::entry::AdmittedEntry;
 use crate::dht::entry::Entry;
 use crate::dht::entry::EntryKind;
 use crate::dht::entry::PlacedEntry;
+use crate::dht::reconcile::EntryReconcileRequest;
+use crate::dht::reconcile::EntryReconcileSketch;
+use crate::dht::reconcile::ReconcilePayload;
+use crate::dht::reconcile::ReconcileScope;
+use crate::dht::reconcile::WantedKeys;
+use crate::dht::reconcile::MAX_RECONCILE_WANTED_KEYS;
 use crate::dht::storage::coalesce_by_key;
 use crate::dht::storage::StorageSyncTarget;
 use crate::dht::storage::StorageTargetSnapshot;
@@ -30,12 +36,6 @@ use crate::dht::StorageSyncDestination;
 use crate::error::Error;
 use crate::error::Result;
 use crate::fair_admission::Principal;
-use crate::message::EntryReconcileRequest;
-use crate::message::EntryReconcileSketch;
-use crate::message::ReconcilePayload;
-use crate::message::ReconcileScope;
-use crate::message::WantedKeys;
-use crate::message::MAX_RECONCILE_WANTED_KEYS;
 
 /// Return whether `err` from a local self-placement join should skip only that slot rather than
 /// aborting the entire storage republication pass.
@@ -652,7 +652,7 @@ impl PeerRing {
         }
         let need_items = !matches!(
             request.continuation,
-            crate::message::ReconcileContinuation::Complete
+            crate::dht::reconcile::ReconcileContinuation::Complete
         );
         let (copies, items) = match request.scope {
             ReconcileScope::RelayChain => {

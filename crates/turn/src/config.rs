@@ -6,9 +6,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rings_core::crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
-use rings_core::utils::SharedClock;
-use rings_core::utils::SystemClock;
+use rings_crypto::hybrid::kem::Secp256k1MlKem768SecretKey;
+use rings_identity::utils::SharedClock;
+use rings_identity::utils::SystemClock;
 use rings_network_policy::is_public_ip;
 use rings_network_policy::is_valid_local_or_public_ip;
 
@@ -253,7 +253,7 @@ impl Default for TurnServerConfig {
             advertised_ip: None,
             realm: DEFAULT_TURN_REALM.to_string(),
             server_kem_key: crate::credentials::generate_kem_secret_key_infallible(
-                &mut rings_core::utils::SystemEntropy,
+                &mut rings_identity::utils::SystemEntropy,
             ),
             ticket_keyring: TurnTicketKeyring::random(),
             relay: RelayAddressConfig::default(),
@@ -284,7 +284,7 @@ impl TurnServerConfig {
             advertised_ip: None,
             realm: DEFAULT_TURN_REALM.to_string(),
             server_kem_key: crate::credentials::generate_kem_secret_key_infallible(
-                &mut rings_core::utils::SystemEntropy,
+                &mut rings_identity::utils::SystemEntropy,
             ),
             ticket_keyring: TurnTicketKeyring::random(),
             relay: RelayAddressConfig::Static {

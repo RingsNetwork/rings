@@ -11,19 +11,29 @@ use rings_core::dht::RelayCustody;
 use rings_core::ecc::PublicKey;
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 use rings_core::ecc::VerificationPublicKey;
+use rings_core::inspect::ConnectionInspect;
+use rings_core::inspect::StorageInspect;
+use rings_core::inspect::SwarmInspect;
 use rings_core::measure::PeerMeasurement;
 use rings_core::measure::PeerQualityEvidence;
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 use rings_core::message::MessageVerification;
+use rings_rpc::protos::rings_node::DhtInfo;
+use rings_rpc::protos::rings_node::FingerTableRange;
 use rings_rpc::protos::rings_node::OnionExitDescriptorInfo;
 use rings_rpc::protos::rings_node::OnionExitPolicyInfo;
 use rings_rpc::protos::rings_node::OnlineNodeCapabilitiesInfo;
 use rings_rpc::protos::rings_node::OnlineNodeDescriptorInfo;
 use rings_rpc::protos::rings_node::OnlineNodeTypeInfo;
 use rings_rpc::protos::rings_node::PeerCreditInfo;
+use rings_rpc::protos::rings_node::PeerInfo;
 use rings_rpc::protos::rings_node::PeerMeasurementCountersInfo;
 use rings_rpc::protos::rings_node::PeerMeasurementInfo;
 use rings_rpc::protos::rings_node::PeerReliabilityInfo;
+use rings_rpc::protos::rings_node::StorageInfo;
+use rings_rpc::protos::rings_node::StorageItem;
+use rings_rpc::protos::rings_node::StorageValue;
+use rings_rpc::protos::rings_node::SwarmInfo;
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -56,7 +66,7 @@ fn from_json_value<T: DeserializeOwned>(value: Value) -> Result<T> {
 /// Parses a string representation of a [`Did`].
 #[cfg(all(feature = "browser", target_family = "wasm"))]
 fn did_from_string(value: &str) -> Result<Did> {
-    Did::from_str(value).map_err(Error::CoreError)
+    Did::from_str(value).map_err(Error::from)
 }
 
 /// Maps an internal [`OnlineNodeType`] to its RPC DTO [`OnlineNodeTypeInfo`].
@@ -343,4 +353,54 @@ pub(crate) fn peer_measurement_infos(
         .into_iter()
         .map(peer_measurement_info)
         .collect()
+}
+
+/// Converts a [`ConnectionInspect`] snapshot into its RPC [`PeerInfo`] DTO.
+pub(crate) fn peer_info(value: ConnectionInspect) -> PeerInfo {
+    PeerInfo {
+        did: value.did,
+        state: value.state,
+    }
+}
+
+/// Converts a [`StorageInspect`] snapshot into its RPC [`StorageInfo`] DTO.
+pub(crate) fn storage_info(inspect: StorageInspect) -> StorageInfo {
+    StorageInfo {
+        items: inspect
+            .items
+            .into_iter()
+            .map(|(key, vnode)| StorageItem {
+                key,
+                value: Some(StorageValue {
+                    did: vnode.did.to_string(),
+                    kind: format!("{:?}", vnode.kind),
+                    data: vnode.data.iter().map(base64::encode).collect(),
+                }),
+            })
+            .collect(),
+    }
+}
+
+/// Converts a [`SwarmInspect`] snapshot into its RPC [`SwarmInfo`] DTO.
+pub(crate) fn swarm_info(inspect: SwarmInspect) -> SwarmInfo {
+    let peers = inspect.peers.into_iter().map(peer_info).collect();
+
+    let dht = DhtInfo {
+        did: inspect.dht.did,
+        successors: inspect.dht.successors,
+        predecessor: inspect.dht.predecessor,
+        finger_table_ranges: inspect
+            .dht
+            .finger_table
+            .into_iter()
+            .map(|(did, start, end)| FingerTableRange { did, start, end })
+            .collect(),
+    };
+
+    SwarmInfo {
+        peers,
+        dht: Some(dht),
+        persistence_storage: Some(storage_info(inspect.persistence_storage)),
+        cache_storage: Some(storage_info(inspect.cache_storage)),
+    }
 }

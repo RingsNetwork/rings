@@ -23,32 +23,15 @@ use crate::dht::entry::PlacedEntry;
 use crate::dht::entry::PlacedEntryOperation;
 use crate::dht::entry::PlacementMiss;
 use crate::dht::entry::SyncedEntryAck;
+pub use crate::dht::types::OperationDigest;
 use crate::dht::Did;
 use crate::dht::PreviousHolder;
 use crate::dht::RelayCustody;
 use crate::dht::StorageSyncDelivery;
 use crate::dht::StorageSyncDestination;
 use crate::dht::StorageSyncPurpose;
-use crate::ecc::keccak256;
 use crate::error::Error;
 use crate::error::Result;
-
-/// Digest of a stamped [`EntryOperation`] as its origin sent it: Keccak-256 of its wire encoding.
-///
-/// Shared across affine store reports ([`EntryMutateReport::Affine`]) and relay-custody hold
-/// replication and acknowledgements ([`EntryMutate::RelayReplica`],
-/// [`EntryMutateReport::RelayCustody`]): a resend is byte-identical, so every placement or chain
-/// member names one stamped operation by a single digest.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct OperationDigest([u8; 32]);
-
-impl OperationDigest {
-    /// Compute the Keccak-256 digest of `operation`'s wire encoding.
-    pub(crate) fn of(operation: &EntryOperation) -> Result<Self> {
-        let wire = rings_codec::serialize(operation).map_err(Error::CodecSerialize)?;
-        Ok(Self(keccak256(&wire)))
-    }
-}
 
 /// Outcome of applying a reported [`EntryOperation`] at an affine owner or relay-custody member.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]

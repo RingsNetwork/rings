@@ -57,8 +57,6 @@ exit = ["node"]
 dummy = ["node_default", "rings-core/dummy", "rings-transport/dummy"]
 browser_default = ["browser"]
 browser = [
-    "backtrace",
-    "clap",
     "tracing-wasm",
     "dep:reqwest",
     "reqwest/json",
@@ -82,18 +80,12 @@ async-trait = { workspace = true }
 base58 = "0.2"
 base64 = { version = "0.13.0" }
 bytes = { version = "1.2.1", features = ["serde"] }
-chacha20 = { version = "0.9.1", features = ["zeroize"] }
 chacha20poly1305 = "0.10.1"
 futures = { version = "0.3.21", features = ["alloc"] }
-# The Sphinx key schedule (#852): with `zeroize`, sha2's block cores wipe their state on drop, so
-# the HMAC states inside `Hkdf` and `Hmac` (the PRK's and the MAC key's ipad/opad chaining values)
-# are wiped with them; hkdf 0.13 builds on the same `HmacCore`.
 hkdf = "0.13.0"
-hmac = { version = "0.13.0", features = ["zeroize"] }
 jsonrpc-core = { workspace = true }
 log = { version = "0.4", features = ["std"] }
 rand = { version = "0.8.5", features = ["getrandom"] }
-rings-aez = { workspace = true }
 rings-algebra = { workspace = true }
 rings-codec = { workspace = true }
 rings-core = { workspace = true, optional = true }
@@ -102,6 +94,7 @@ rings-measure = { workspace = true }
 rings-network-policy = { workspace = true }
 rings-rpc = { workspace = true, optional = true }
 rings-runtime = { workspace = true }
+rings-sphinx = { workspace = true }
 rings-transport = { workspace = true }
 rings-turn = { workspace = true, features = ["credentials"] }
 serde = { version = "1.0.136", features = ["derive"] }
@@ -155,6 +148,7 @@ libc = "0.2"
 
 [dev-dependencies]
 rand_chacha = "0.3.1"
+rings-sphinx = { workspace = true, features = ["test-helpers"] }
 rings-test-support = { workspace = true, features = ["swarm-observer"] }
 smoltcp = { version = "0.14.0", default-features = false, features = [
     "std",

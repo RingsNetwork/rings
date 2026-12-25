@@ -11,12 +11,23 @@
 //! A hook that fails fails the operation before the store is touched; every other operation,
 //! and every operation of the default hooks, is the memory store's own.
 
+use rings_storage::Result as StorageResult;
+
+use crate::error::Error;
 use crate::error::Result;
 use crate::message::replay::ReplayRecord;
 use crate::storage::KvStorageInterface;
 use crate::storage::KvStorageScan;
 use crate::storage::MemStorage;
 use crate::storage::ScannedRecord;
+
+/// Map a hook's core error into the storage trait's error type.
+fn to_storage_err(err: Error) -> rings_storage::Error {
+    match err {
+        Error::ServiceIOError(io) => rings_storage::Error::ServiceIOError(io),
+        other => rings_storage::Error::ServiceIOError(std::io::Error::other(other.to_string())),
+    }
+}
 
 /// The behaviour a test double adds in front of its memory store; each hook passes by default.
 #[async_trait::async_trait]
@@ -64,35 +75,38 @@ impl<H> Hooked<H> {
 #[async_trait::async_trait]
 impl<H: StorageHooks> KvStorageInterface<ReplayRecord> for Hooked<H> {
     /// The memory store's `get` (the replay runtime reads only by scan).
-    async fn get(&self, key: &str) -> Result<Option<ReplayRecord>> {
+    async fn get(&self, key: &str) -> StorageResult<Option<ReplayRecord>> {
         self.inner.get(key).await
     }
 
     /// The hook, then the memory store's `put`.
-    async fn put(&self, key: &str, value: &ReplayRecord) -> Result<()> {
-        self.hooks.before_put(key).await?;
+    async fn put(&self, key: &str, value: &ReplayRecord) -> StorageResult<()> {
+        self.hooks.before_put(key).await.map_err(to_storage_err)?;
         self.inner.put(key, value).await
     }
 
     /// The scan hook, then the memory store's `get_all`.
-    async fn get_all(&self) -> Result<Vec<(String, ReplayRecord)>> {
-        self.hooks.before_scan().await?;
+    async fn get_all(&self) -> StorageResult<Vec<(String, ReplayRecord)>> {
+        self.hooks.before_scan().await.map_err(to_storage_err)?;
         self.inner.get_all().await
     }
 
     /// The hook, then the memory store's `remove`.
-    async fn remove(&self, key: &str) -> Result<()> {
-        self.hooks.before_remove(key).await?;
+    async fn remove(&self, key: &str) -> StorageResult<()> {
+        self.hooks
+            .before_remove(key)
+            .await
+            .map_err(to_storage_err)?;
         self.inner.remove(key).await
     }
 
     /// The memory store's `clear`.
-    async fn clear(&self) -> Result<()> {
+    async fn clear(&self) -> StorageResult<()> {
         self.inner.clear().await
     }
 
     /// The memory store's `count`.
-    async fn count(&self) -> Result<u32> {
+    async fn count(&self) -> StorageResult<u32> {
         self.inner.count().await
     }
 }
@@ -100,8 +114,8 @@ impl<H: StorageHooks> KvStorageInterface<ReplayRecord> for Hooked<H> {
 #[async_trait::async_trait]
 impl<H: StorageHooks> KvStorageScan<ReplayRecord> for Hooked<H> {
     /// The scan hook, then the memory store's `scan`.
-    async fn scan(&self) -> Result<Vec<ScannedRecord<ReplayRecord>>> {
-        self.hooks.before_scan().await?;
+    async fn scan(&self) -> StorageResult<Vec<ScannedRecord<ReplayRecord>>> {
+        self.hooks.before_scan().await.map_err(to_storage_err)?;
         self.inner.scan().await
     }
 
@@ -112,22 +126,28 @@ impl<H: StorageHooks> KvStorageScan<ReplayRecord> for Hooked<H> {
 
     /// The batch hook, the `put` hook of every key in order, then the memory store's
     /// `put_batch`: a failing hook fails the whole batch before the store is touched.
-    async fn put_batch(&self, records: &[(String, ReplayRecord)]) -> Result<()> {
+    async fn put_batch(&self, records: &[(String, ReplayRecord)]) -> StorageResult<()> {
         let keys = records
             .iter()
             .map(|(key, _)| key.as_str())
             .collect::<Vec<_>>();
-        self.hooks.before_batch(&keys).await?;
+        self.hooks
+            .before_batch(&keys)
+            .await
+            .map_err(to_storage_err)?;
         for (key, _) in records {
-            self.hooks.before_put(key).await?;
+            self.hooks.before_put(key).await.map_err(to_storage_err)?;
         }
         self.inner.put_batch(records).await
     }
 
     /// The `remove` hook of every key in order, then the memory store's `remove_batch`.
-    async fn remove_batch(&self, keys: &[String]) -> Result<()> {
+    async fn remove_batch(&self, keys: &[String]) -> StorageResult<()> {
         for key in keys {
-            self.hooks.before_remove(key).await?;
+            self.hooks
+                .before_remove(key)
+                .await
+                .map_err(to_storage_err)?;
         }
         self.inner.remove_batch(keys).await
     }

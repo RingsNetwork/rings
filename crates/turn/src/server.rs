@@ -16,9 +16,9 @@ use std::sync::PoisonError;
 
 use async_trait::async_trait;
 use rand::Rng;
-use rings_core::crypto::hybrid::kem::Secp256k1MlKem768Ciphertext;
-use rings_core::crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
-use rings_core::utils::SharedClock;
+use rings_crypto::hybrid::kem::Secp256k1MlKem768Ciphertext;
+use rings_crypto::hybrid::kem::Secp256k1MlKem768PublicKey;
+use rings_identity::utils::SharedClock;
 use rings_transport::turn_tcp_framing::encode_turn_tcp_frame;
 use rings_transport::turn_tcp_framing::is_stun_control_response;
 use rings_transport::turn_tcp_framing::read_turn_tcp_frame_body;
@@ -4131,7 +4131,7 @@ impl TurnTicketMinter for TurnServer {
         &self,
         server_kem_pubkey: &Secp256k1MlKem768PublicKey,
         request: &TurnTicketControlRequest,
-    ) -> rings_core::error::Result<IssuedTurnTicket> {
+    ) -> rings_identity::Result<IssuedTurnTicket> {
         self.auth_handler
             .mint_turn_ticket(server_kem_pubkey, request)
     }
@@ -5070,8 +5070,8 @@ mod tests {
         use std::collections::HashMap;
         use std::sync::Arc;
 
-        use rings_core::dht::Did;
-        use rings_core::utils::ManualClock;
+        use rings_identity::did::Did;
+        use rings_identity::utils::ManualClock;
         use stun::agent::TransactionId;
         use tokio::sync::Mutex;
 
@@ -5187,10 +5187,10 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
-        use rings_core::delegation::DelegateeKey;
-        use rings_core::ecc::SecretKey;
-        use rings_core::utils::ManualClock;
-        use rings_core::utils::SharedClock;
+        use rings_crypto::ecc::SecretKey;
+        use rings_identity::delegation::DelegateeKey;
+        use rings_identity::utils::ManualClock;
+        use rings_identity::utils::SharedClock;
         use stun::agent::TransactionId;
         use tokio::sync::Mutex;
         use tokio::time::Instant;

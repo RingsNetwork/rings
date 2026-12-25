@@ -96,6 +96,12 @@ pub enum BrowserMailError {
     RecordName(String),
 }
 
+impl From<rings_core::storage::Error> for BrowserMailError {
+    fn from(err: rings_core::storage::Error) -> Self {
+        Self::Storage(err.into())
+    }
+}
+
 /// The inbox and running recipient of one provider. Clones of the provider share this state,
 /// so every inbox API uses the same retained store as its poll task.
 pub(crate) struct BrowserMail {

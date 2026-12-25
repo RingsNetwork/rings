@@ -53,7 +53,6 @@ use js_sys::Function;
 use js_sys::Object;
 use js_sys::Promise;
 use js_sys::Reflect;
-use rings_core::error::Result as CoreResult;
 use rings_core::storage::idb::IdbStorage;
 use rings_core::storage::KvStorageInterface;
 use rings_core::storage::KvStorageScan;
@@ -300,7 +299,7 @@ impl LockedBrowserStorage {
             .map(|storage| Self::new(storage, Rc::clone(lock)))
             .map_err(|source| Error::BrowserStorageOpen {
                 name: name.to_owned(),
-                source,
+                source: source.into(),
             })
     }
 
@@ -336,27 +335,27 @@ impl fmt::Debug for LockedBrowserStorage {
 impl<V> KvStorageInterface<V> for LockedBrowserStorage
 where V: DeserializeOwned + Serialize + Sized
 {
-    async fn get(&self, key: &str) -> CoreResult<Option<V>> {
+    async fn get(&self, key: &str) -> rings_core::storage::Result<Option<V>> {
         self.inner.get(key).await
     }
 
-    async fn put(&self, key: &str, value: &V) -> CoreResult<()> {
+    async fn put(&self, key: &str, value: &V) -> rings_core::storage::Result<()> {
         self.inner.put(key, value).await
     }
 
-    async fn get_all(&self) -> CoreResult<Vec<(String, V)>> {
+    async fn get_all(&self) -> rings_core::storage::Result<Vec<(String, V)>> {
         self.inner.get_all().await
     }
 
-    async fn remove(&self, key: &str) -> CoreResult<()> {
+    async fn remove(&self, key: &str) -> rings_core::storage::Result<()> {
         <IdbStorage as KvStorageInterface<V>>::remove(&self.inner, key).await
     }
 
-    async fn clear(&self) -> CoreResult<()> {
+    async fn clear(&self) -> rings_core::storage::Result<()> {
         <IdbStorage as KvStorageInterface<V>>::clear(&self.inner).await
     }
 
-    async fn count(&self) -> CoreResult<u32> {
+    async fn count(&self) -> rings_core::storage::Result<u32> {
         <IdbStorage as KvStorageInterface<V>>::count(&self.inner).await
     }
 }
@@ -365,7 +364,7 @@ where V: DeserializeOwned + Serialize + Sized
 impl<V> KvStorageScan<V> for LockedBrowserStorage
 where V: DeserializeOwned + Serialize + Sized
 {
-    async fn scan(&self) -> CoreResult<Vec<ScannedRecord<V>>> {
+    async fn scan(&self) -> rings_core::storage::Result<Vec<ScannedRecord<V>>> {
         self.inner.scan().await
     }
 
@@ -373,11 +372,11 @@ where V: DeserializeOwned + Serialize + Sized
         <IdbStorage as KvStorageScan<V>>::record_name(&self.inner, key)
     }
 
-    async fn put_batch(&self, records: &[(String, V)]) -> CoreResult<()> {
+    async fn put_batch(&self, records: &[(String, V)]) -> rings_core::storage::Result<()> {
         self.inner.put_batch(records).await
     }
 
-    async fn remove_batch(&self, keys: &[String]) -> CoreResult<()> {
+    async fn remove_batch(&self, keys: &[String]) -> rings_core::storage::Result<()> {
         <IdbStorage as KvStorageScan<V>>::remove_batch(&self.inner, keys).await
     }
 }

@@ -1,13 +1,33 @@
 //! DHT types about `Storage` and `PeerRing`.
 #![deny(missing_docs)]
 use async_trait::async_trait;
+use rings_crypto::hash::keccak256;
+use serde::Deserialize;
+use serde::Serialize;
 
 use super::did::Did;
 use super::entry::Entry;
 use super::entry::EntryOperation;
 use super::entry::PlacementMiss;
 use super::entry::SyncedEntryAck;
+use crate::error::Error;
 use crate::error::Result;
+
+/// Digest of a stamped [`EntryOperation`] as its origin sent it: Keccak-256 of its wire encoding.
+///
+/// Shared across affine store reports and relay-custody hold replication and acknowledgements: a
+/// resend is byte-identical, so every placement or chain member names one stamped operation by a
+/// single digest.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct OperationDigest([u8; 32]);
+
+impl OperationDigest {
+    /// Compute the Keccak-256 digest of `operation`'s wire encoding.
+    pub(crate) fn of(operation: &EntryOperation) -> Result<Self> {
+        let wire = rings_codec::serialize(operation).map_err(Error::CodecSerialize)?;
+        Ok(Self(keccak256(&wire)))
+    }
+}
 
 /// Chord is a distributed hash table (DHT) algorithm that is designed to efficiently
 /// distribute data across peer-to-peer network nodes. You may want to browse its

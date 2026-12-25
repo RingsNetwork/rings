@@ -202,8 +202,10 @@ async fn test_an_unreadable_native_record_fails_only_its_stream() -> Result<()> 
 
 /// Open the authoritative replay store rooted at `root`.
 async fn open_authoritative(root: &TempRoot) -> Result<FileStorage> {
-    FileStorage::new_with_cap_path_and_authority(1 << 20, root, RecordAuthority::Authoritative)
-        .await
+    Ok(
+        FileStorage::new_with_cap_path_and_authority(1 << 20, root, RecordAuthority::Authoritative)
+            .await?,
+    )
 }
 
 /// The file name of `path`, as the refusal names the record.

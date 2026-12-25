@@ -1,0 +1,31 @@
+[package]
+name = "rings-chunk"
+description = "Whole-message chunk framing and bounded out-of-order reassembly for Rings"
+readme = "README.md"
+keywords = ["Chunking", "Framing", "Reassembly", "P2P", "WASM"]
+categories = ["network-programming", "wasm"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+dummy = ["std", "rings-identity/dummy"]
+std = ["rings-identity/uuid", "uuid/v4", "uuid/serde"]
+wasm = ["rings-identity/wasm", "rings-identity/wasm-uuid", "uuid/v4", "uuid/serde", "uuid/wasm-bindgen"]
+
+[dependencies]
+bytes = { version = "1.2.1", features = ["serde"] }
+rings-codec = { workspace = true }
+rings-identity = { workspace = true }
+rings-transport = { workspace = true, default-features = false }
+serde = { version = "1.0.130", features = ["derive"] }
+thiserror = "1"
+tracing = "0.1.37"
+uuid = { version = "0.8.2" }
