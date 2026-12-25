@@ -26,6 +26,7 @@ pub enum Error {
     #[error("Storage directory locked: {0}")]
     StorageDirectoryLocked(PathBuf),
     /// A storage blocking task could not be scheduled on the runtime.
+    #[cfg(any(feature = "std", all(feature = "wasm", target_family = "wasm")))]
     #[error("Storage blocking work unscheduled: {0}")]
     StorageWorkUnscheduled(rings_runtime::DetachedError),
     /// A storage capacity parameter was zero or invalid.

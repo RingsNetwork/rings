@@ -2,7 +2,7 @@
 
 `rings-sphinx` implements Rings' standalone hybrid post-quantum KEM-Sphinx packet format, nested AEZ carry layers, guard-closed loop shapes, and closed onion symbol signatures.
 
-It depends only on `rings-identity`, `rings-crypto`, and `rings-aez`, with zero dependency on `rings-core` or `rings-node`. Admission state is decoupled via the generic affine token `Charged<C, T>` and `admit_with`.
+It depends only on `rings-identity`, `rings-crypto`, and `rings-aez`, with zero dependency on `rings-core` or `rings-node`. Admission is parameterized over caller-supplied charge (`T`) and admission-proof (`P`) tokens (`Charged<C, T>` -> `OnionAdmittedCell<P>` via `admit_with`), so host layers (such as `rings-node`) bind `T` and `P` to private affine types that enforce charging, expiry, epoch, and replay policy at the type boundary.
 
 ## Module Layout
 

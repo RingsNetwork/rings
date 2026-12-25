@@ -356,7 +356,7 @@ pub(crate) fn peer_measurement_infos(
 }
 
 /// Converts a [`ConnectionInspect`] snapshot into its RPC [`PeerInfo`] DTO.
-pub(crate) fn peer_info(value: ConnectionInspect) -> PeerInfo {
+pub fn peer_info(value: ConnectionInspect) -> PeerInfo {
     PeerInfo {
         did: value.did,
         state: value.state,
@@ -364,7 +364,7 @@ pub(crate) fn peer_info(value: ConnectionInspect) -> PeerInfo {
 }
 
 /// Converts a [`StorageInspect`] snapshot into its RPC [`StorageInfo`] DTO.
-pub(crate) fn storage_info(inspect: StorageInspect) -> StorageInfo {
+pub fn storage_info(inspect: StorageInspect) -> StorageInfo {
     StorageInfo {
         items: inspect
             .items
@@ -382,7 +382,7 @@ pub(crate) fn storage_info(inspect: StorageInspect) -> StorageInfo {
 }
 
 /// Converts a [`SwarmInspect`] snapshot into its RPC [`SwarmInfo`] DTO.
-pub(crate) fn swarm_info(inspect: SwarmInspect) -> SwarmInfo {
+pub fn swarm_info(inspect: SwarmInspect) -> SwarmInfo {
     let peers = inspect.peers.into_iter().map(peer_info).collect();
 
     let dht = DhtInfo {

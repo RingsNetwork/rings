@@ -53,7 +53,7 @@ fn route_hop(key: &DelegateeKey) -> OnionRouteHop {
 }
 
 /// Admit `bytes` under the deterministic hybrid KEM key bound to `key`.
-fn admitted_for(bytes: Vec<u8>, key: &DelegateeKey) -> crate::cell::OnionAdmittedCell {
+fn admitted_for(bytes: Vec<u8>, key: &DelegateeKey) -> crate::cell::OnionAdmittedCell<()> {
     admitted(bytes, &fixture_kem_for_delegatee(key))
 }
 

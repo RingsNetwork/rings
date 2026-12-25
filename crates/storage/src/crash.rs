@@ -6,7 +6,7 @@
 //!
 //! `SimCrashStorage<V>` separates a process's live page-cache view from stable storage so
 //! deterministic simulation tests (#1380) can inject sudden power-loss crashes and boot a fresh
-//! [`Swarm`](crate::swarm::Swarm) over an isolated surviving disk image:
+//! `Swarm` over an isolated surviving disk image:
 //!
 //! - **Durable authorities (`DurableCache`, `Retained`, `Authoritative`)**: every completed
 //!   `put`, `remove`, `put_batch`, and `remove_batch` flushes its target state to `durable` in

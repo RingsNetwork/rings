@@ -11,7 +11,7 @@ It sits directly on `rings-algebra` and `rings-crypto`, below `rings-core`, so s
 - `delegation`: `DelegationBuilder`, `Delegation`, `DelegateeKey`, `Account`, digest computation, and post-quantum hybrid delegation proofs (`Secp256k1MlDsa44`, `SLH-DSA`).
 - `signing`: domain-separated message signing, verification, and timestamp liveness checks (`MessageSigner`, `MessageVerification`, `is_proof_stamp_live_at`, `is_live_with_delegation_at`).
 - `consts`: shared identity and timestamp-tolerance constants (`TS_OFFSET_TOLERANCE_MS`, delegation TTL defaults).
-- `utils`: injectable `Clock` / `SystemClock` / `SharedClock`, `Entropy` / `SystemEntropy` / `SharedRng`, epoch helpers, and `sim_hooks::SimHookGuard` for deterministic simulation harnesses.
+- `utils`: injectable `Clock` / `SystemClock` / `SharedClock`, `SystemEntropy` / `SharedRng` / `CryptoRngCore`, epoch helpers, and `sim_hooks::SimHookGuard` for deterministic simulation harnesses.
 - `error`: unified `Error` and `Result` types for identity, key, delegation, and verification failures.
 
 ## Dependency Boundaries

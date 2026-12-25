@@ -200,12 +200,13 @@ fn hybrid_delegatee_compact_128_byte_seed_persistence_and_tightness_rejection() 
         del.verify_at(msg, sig.as_slice(), expired),
         Err(Error::DelegationExpired)
     ));
+    let witness = del.establish_authorization_at(FIXED_EPOCH_MS).unwrap();
     assert!(del
         .verify_under(
             msg,
             sig.as_slice(),
             FIXED_EPOCH_MS,
-            DelegatorAuthorization::Established
+            DelegatorAuthorization::Established(witness)
         )
         .is_ok());
 }

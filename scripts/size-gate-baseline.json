@@ -12,7 +12,6 @@
     "crates/core/src/swarm/mod.rs": 1139,
     "crates/core/src/swarm/transport/payload_send.rs": 1083,
     "crates/node/src/extension/protocols/e2e/stream.rs": 1027,
-    "crates/node/src/onion/circuit/admission/mod.rs": 1009,
     "crates/node/src/onion/session/serve.rs": 1095,
     "crates/storage/src/idb.rs": 1285,
     "crates/storage/src/js_value.rs": 1282,

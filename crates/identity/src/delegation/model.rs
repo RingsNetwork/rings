@@ -50,17 +50,34 @@ pub(super) fn pack_delegation(
     )
 }
 
+/// Opaque witness proving that a specific [`Delegation`]'s delegator signature has already been
+/// cryptographically verified.
+///
+/// Can only be minted by [`Delegation::establish_authorization_at`] after checking the delegator's
+/// signature and validity window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EstablishedDelegation {
+    /// Canonical digest of the exact [`Delegation`] whose delegator signature was verified.
+    digest: super::DelegationDigest,
+}
+
+impl EstablishedDelegation {
+    /// Return the canonical [`DelegationDigest`](super::DelegationDigest) bound to this witness.
+    pub const fn digest(&self) -> super::DelegationDigest {
+        self.digest
+    }
+}
+
 /// How a verification treats a delegation's delegator authorization: the delegator's signature
 /// over the delegation, the costly part of verifying it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DelegatorAuthorization {
     /// Verify the delegator's signature.
     Verify,
-    /// The delegator's signature over this exact delegation was verified earlier: a delegation a
-    /// link resolved from its lessor table (#1089). Only its expiry and the delegatee's hybrid
-    /// signature remain to check. Crate-private, so that it comes only from
-    /// `SlotEncoding::delegator_authorization`.
-    Established,
+    /// The delegator's signature over the delegation matching this opaque witness was verified
+    /// earlier (for example, a delegation resolved from a link's lessor table, #1089). Only its
+    /// digest binding, expiry, and the delegatee's hybrid signature remain to check.
+    Established(EstablishedDelegation),
 }
 
 /// Post-quantum hybrid session authorization signed by an [`Account`] delegator (#928, #1401,
@@ -322,13 +339,21 @@ impl Delegation {
         self.verify_under(msg, sig, at_ms, DelegatorAuthorization::Verify)
     }
 
+    /// Verify this delegation's delegator signature and validity window at `at_ms`, returning an
+    /// opaque [`EstablishedDelegation`] witness bound to this exact delegation's digest.
+    pub fn establish_authorization_at(&self, at_ms: u128) -> Result<EstablishedDelegation> {
+        self.verify_delegator_authorization_at(at_ms)?;
+        let digest = self.digest()?;
+        Ok(EstablishedDelegation { digest })
+    }
+
     /// Verify a `2,485`-byte hybrid message signature signed by the delegatee key at `at_ms` under
     /// `authorization`.
     ///
-    /// Law: `verify_under(m, s, t, Established) = verify_at(m, s, t)` for every delegation whose
-    /// delegator signature verifies; the validity window (`[ts_ms - TS_OFFSET_TOLERANCE_MS,
-    /// ts_ms + ttl_ms]`) and both `secp256k1` + `ML-DSA-44` session signature halves are checked
-    /// under both.
+    /// Law: `verify_under(m, s, t, Established(w)) = verify_at(m, s, t)` whenever `w` was minted
+    /// for this exact delegation; a witness for any other delegation is rejected, and the validity
+    /// window (`[ts_ms - TS_OFFSET_TOLERANCE_MS, ts_ms + ttl_ms]`) plus both `secp256k1` and
+    /// `ML-DSA-44` session signature halves are checked under both.
     pub fn verify_under(
         &self,
         msg: &[u8],
@@ -338,7 +363,14 @@ impl Delegation {
     ) -> Result<()> {
         match authorization {
             DelegatorAuthorization::Verify => self.verify_delegator_authorization_at(at_ms)?,
-            DelegatorAuthorization::Established => self.check_validity_window_at(at_ms)?,
+            DelegatorAuthorization::Established(witness) => {
+                if witness.digest != self.digest()? {
+                    return Err(Error::Crypto(
+                        rings_crypto::error::CryptoError::VerifySignatureFailed,
+                    ));
+                }
+                self.check_validity_window_at(at_ms)?;
+            }
         }
         if !self.delegatee_signing_pubkey.verify(msg, sig.as_ref()) {
             return Err(Error::Crypto(
@@ -399,11 +431,11 @@ impl Delegation {
     /// Construct a valid widest-width [`Secp256k1MlDsa44PublicKey`] for envelope supremum tests.
     #[expect(
         clippy::expect_used,
-        reason = "test fixture constructor with fixed valid secp256k1 scalar 1"
+        reason = "test fixture constructor with fixed valid 32-byte non-zero secp256k1 secret key"
     )]
     fn widest_test_signing_pubkey() -> Secp256k1MlDsa44PublicKey {
         let k256 = rings_crypto::ecc::SecretKey::from_bytes([1u8; 32])
-            .expect("scalar 1 is valid")
+            .expect("fixed 32-byte non-zero secp256k1 secret key is valid")
             .pubkey();
         let mldsa =
             rings_crypto::lattice::ml_dsa::MlDsa44PublicKey::from_boxed(Box::new([0u8; 1312]));

@@ -266,9 +266,11 @@ impl Core {
         }
         let stop = StopSource::new();
         let token = stop.token();
-        let fetch = std::pin::pin!(crate::processor::fetch_storage_entry_from_swarm_with_stop(
-            &swarm, entry_key, &token,
-        ));
+        let fetch = std::pin::pin!(
+            crate::swarm_storage::fetch_storage_entry_from_swarm_with_stop(
+                &swarm, entry_key, &token,
+            )
+        );
         let timer = std::pin::pin!(async {
             #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
             if rings_core::dummy_simulation::epoch_ms_override().is_some() {

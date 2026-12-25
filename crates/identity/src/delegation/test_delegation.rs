@@ -239,33 +239,61 @@ fn test_the_widest_delegation_bounds_every_account() {
     }
 }
 
-/// `DelegatorAuthorization::Established` skips the delegator's signature alone: a delegation
-/// whose delegator signature is forged fails under `Verify` and passes under `Established`, as a
-/// caller that verified it earlier would see; the delegatee's signature and the expiry are
-/// checked under both.
+/// `DelegatorAuthorization::Established(witness)` skips re-verifying the delegator's signature
+/// only when `witness` was minted for that exact delegation: a forged delegation cannot mint a
+/// witness, a valid witness for another delegation is rejected, and expiry plus the delegatee's
+/// signature are checked under both `Verify` and `Established`.
 #[test]
 fn test_an_established_authorization_still_checks_expiry_and_the_delegatee_signature() {
     let delegatee_key = DelegateeKey::new_with_seckey(&SecretKey::random()).unwrap();
     let msg = b"message";
     let sig = delegatee_key.sign(msg).unwrap();
-    let mut forged = delegatee_key.delegation();
+    let valid = delegatee_key.delegation();
+    let at_ms = valid.created_at_ms();
+    let witness = valid.establish_authorization_at(at_ms).unwrap();
+
+    let mut forged = valid.clone();
     if let Some(byte) = forged.delegator_signature.first_mut() {
         *byte ^= 1;
     }
-    let at_ms = forged.created_at_ms();
 
+    assert!(forged.establish_authorization_at(at_ms).is_err());
     assert!(forged
         .verify_under(msg, &sig, at_ms, DelegatorAuthorization::Verify)
         .is_err());
+    // A witness minted for `valid` must not validate `forged` (different digest).
     assert!(forged
-        .verify_under(msg, &sig, at_ms, DelegatorAuthorization::Established)
-        .is_ok());
-    assert!(forged
-        .verify_under(b"other", &sig, at_ms, DelegatorAuthorization::Established)
+        .verify_under(
+            msg,
+            &sig,
+            at_ms,
+            DelegatorAuthorization::Established(witness)
+        )
         .is_err());
-    let expired = forged.expires_at_ms() + 1;
+    assert!(valid
+        .verify_under(
+            msg,
+            &sig,
+            at_ms,
+            DelegatorAuthorization::Established(witness)
+        )
+        .is_ok());
+    assert!(valid
+        .verify_under(
+            b"other",
+            &sig,
+            at_ms,
+            DelegatorAuthorization::Established(witness)
+        )
+        .is_err());
+    let expired = valid.expires_at_ms() + 1;
     assert!(matches!(
-        forged.verify_under(msg, &sig, expired, DelegatorAuthorization::Established),
+        valid.verify_under(
+            msg,
+            &sig,
+            expired,
+            DelegatorAuthorization::Established(witness)
+        ),
         Err(crate::error::Error::DelegationExpired)
     ));
 }
@@ -332,9 +360,10 @@ fn test_delegation_validity_lower_bound_enforced_with_skew_under_verify_and_esta
     assert!(delegation
         .verify_delegator_authorization_at(skew_edge)
         .is_ok());
+    let witness = delegation.establish_authorization_at(skew_edge).unwrap();
     for auth in [
         DelegatorAuthorization::Verify,
-        DelegatorAuthorization::Established,
+        DelegatorAuthorization::Established(witness),
     ] {
         assert!(delegation.verify_under(msg, &sig, skew_edge, auth).is_ok());
         for early in [before_skew, one_day_early] {
@@ -438,9 +467,10 @@ fn bench_delegation_verification_by_authorization() {
     let sig = delegatee_key.sign(msg).unwrap();
     let delegation = delegatee_key.delegation();
     let at_ms = delegation.created_at_ms();
+    let witness = delegation.establish_authorization_at(at_ms).unwrap();
     for authorization in [
         DelegatorAuthorization::Verify,
-        DelegatorAuthorization::Established,
+        DelegatorAuthorization::Established(witness),
     ] {
         let started = std::time::Instant::now();
         for _ in 0..RUNS {

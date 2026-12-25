@@ -17,15 +17,15 @@ workspace = true
 [features]
 default = ["std"]
 dummy = ["std", "rings-identity/dummy"]
-std = ["rings-identity/uuid", "uuid/v4", "uuid/serde"]
-wasm = ["rings-identity/wasm", "rings-identity/wasm-uuid", "uuid/v4", "uuid/serde", "uuid/wasm-bindgen"]
+std = []
+wasm = ["rings-identity/wasm", "rings-identity/wasm-uuid", "uuid/wasm-bindgen"]
 
 [dependencies]
 bytes = { version = "1.2.1", features = ["serde"] }
 rings-codec = { workspace = true }
-rings-identity = { workspace = true }
+rings-identity = { workspace = true, features = ["uuid"] }
 rings-transport = { workspace = true, default-features = false }
 serde = { version = "1.0.130", features = ["derive"] }
 thiserror = "1"
 tracing = "0.1.37"
-uuid = { version = "0.8.2" }
+uuid = { version = "0.8.2", features = ["v4", "serde"] }

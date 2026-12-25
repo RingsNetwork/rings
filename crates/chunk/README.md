@@ -15,14 +15,14 @@ It sits below `rings-core` and depends only on `rings-codec`, `rings-identity`, 
 
 ## Dependency Boundaries
 
-- Allowed workspace dependencies: `rings-codec`, `rings-identity`, `rings-transport`.
-- Zero dependency on `rings-core`, `rings-node`, `rings-storage`, or `rings-runtime`.
+- Direct workspace dependencies: `rings-codec`, `rings-identity`, `rings-transport` (`rings-transport` depends transitively on `rings-runtime`).
+- Zero dependency on `rings-core`, `rings-node`, or `rings-storage`.
 
 ## Features
 
 - `default`: enables `std`.
-- `std`: enables `rings-identity/uuid`, `uuid/v4`, and `uuid/serde`.
-- `wasm`: enables `rings-identity/wasm`, `rings-identity/wasm-uuid`, `uuid/v4`, `uuid/serde`, and `uuid/wasm-bindgen` for `wasm32-unknown-unknown`.
+- `std`: standard native target support (UUID v4 + serde support is unconditional).
+- `wasm`: enables `rings-identity/wasm`, `rings-identity/wasm-uuid`, and `uuid/wasm-bindgen` for `wasm32-unknown-unknown`.
 - `dummy`: enables `std` and `rings-identity/dummy` for deterministic simulation harnesses.
 
 ## Build and Test

@@ -16,6 +16,7 @@
 //! decapsulation is paid for with the units of the cell's own class.
 
 use core::fmt;
+use core::marker::PhantomData;
 use std::borrow::Borrow;
 
 use rand::CryptoRng;
@@ -97,9 +98,13 @@ pub struct OnionPeeledCell {
     bytes: Vec<u8>,
 }
 
-/// A peeled cell whose layer admission has admitted (epoch, window, replay): the only value with
-/// a carry step.
-pub struct OnionAdmittedCell(OnionPeeledCell);
+/// A peeled cell paired with the opaque admission proof `P` produced by the caller's admission
+/// policy: the only value with a carry step.
+///
+/// Downstream host layers bind `P` to a crate-private proof token (for example, `rings-node`'s
+/// `OnionAdmissionProof`) so `OnionAdmittedCell<OnionAdmissionProof>` cannot be constructed
+/// without passing that layer's charging, expiry, epoch, and replay checks.
+pub struct OnionAdmittedCell<P>(OnionPeeledCell, PhantomData<P>);
 
 /// The outcome of a hop's carry step, chosen by its layer's application.
 #[derive(Debug)]
@@ -391,18 +396,19 @@ impl OnionPeeledCell {
 }
 
 impl<T> Charged<OnionPeeledCell, T> {
-    /// Admit the peeled layer using caller-supplied admission logic that consumes the charge token.
-    pub fn admit_with<E>(
+    /// Admit the peeled layer using caller-supplied admission logic that consumes the charge token
+    /// `T` and returns an admission proof `P` bound into the resulting [`OnionAdmittedCell<P>`].
+    pub fn admit_with<P, E>(
         self,
-        admit: impl FnOnce(T, &OnionLayerHead) -> Result<(), E>,
-    ) -> Result<OnionAdmittedCell, E> {
+        admit: impl FnOnce(T, &OnionLayerHead) -> Result<P, E>,
+    ) -> Result<OnionAdmittedCell<P>, E> {
         let Self { value, charge } = self;
-        admit(charge, &value.layer.head)?;
-        Ok(OnionAdmittedCell(value))
+        let _proof = admit(charge, &value.layer.head)?;
+        Ok(OnionAdmittedCell(value, PhantomData))
     }
 }
 
-impl OnionAdmittedCell {
+impl<P> OnionAdmittedCell<P> {
     /// Return the head of `λ_i`, for test assertions on admitted cells.
     #[cfg(test)]
     pub const fn head(&self) -> &OnionLayerHead {

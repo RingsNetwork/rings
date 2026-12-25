@@ -109,7 +109,7 @@ fn charged(bytes: Vec<u8>) -> Charged<OnionCell, ()> {
 }
 
 /// The whole paid path of one hop, charge ∘ peel ∘ admit, under `key`, at a fresh fixture hop.
-fn admitted(bytes: Vec<u8>, key: &Secp256k1MlKem768SecretKey) -> OnionAdmittedCell {
+fn admitted(bytes: Vec<u8>, key: &Secp256k1MlKem768SecretKey) -> OnionAdmittedCell<()> {
     charged(bytes)
         .peel(std::slice::from_ref(key))
         .unwrap()

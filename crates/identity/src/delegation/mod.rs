@@ -64,6 +64,7 @@ pub use builder::DelegationBuilder;
 pub use digest::DelegationDigest;
 pub use model::Delegation;
 pub use model::DelegatorAuthorization;
+pub use model::EstablishedDelegation;
 pub use pq::compute_delegatee_did;
 pub use pq::compute_session_keys_digest;
 pub use pq::hybrid_delegatee_did;

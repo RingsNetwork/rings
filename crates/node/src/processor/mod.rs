@@ -138,7 +138,6 @@ pub use local_rpc::OnionInvokeRpcResponse;
 pub use local_rpc::RegistryElementSnapshot;
 pub use local_rpc::SigningHorizonSnapshot;
 pub(crate) use registration_daemon::sleep_unless_stopped;
-pub(crate) use storage::fetch_storage_entry_from_swarm_with_stop;
 pub(crate) use storage::stoppable_storage_error;
 
 /// Shared drop guard firing [`NodeTasks::stop`] only when the final [`Node`] clone drops.

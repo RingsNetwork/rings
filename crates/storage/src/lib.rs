@@ -17,9 +17,12 @@ pub mod js_value;
 pub use error::Error;
 pub use error::Result;
 
+#[cfg(all(test, target_family = "wasm"))]
+wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+
 #[cfg(any(test, feature = "dummy", feature = "test-helpers"))]
 pub mod crash;
-#[cfg(not(all(feature = "wasm", target_family = "wasm")))]
+#[cfg(all(feature = "std", not(all(feature = "wasm", target_family = "wasm"))))]
 pub mod file;
 #[cfg(all(feature = "wasm", target_family = "wasm"))]
 pub mod idb;
@@ -135,6 +138,13 @@ impl RecordAuthority {
     /// shared by every backend that takes an authority): every meaning below `Authoritative`
     /// retires; only an authoritative owner, whose absent record means "never written", needs
     /// the record kept (fail closed).
+    #[cfg(any(
+        feature = "std",
+        all(feature = "wasm", target_family = "wasm"),
+        test,
+        feature = "dummy",
+        feature = "test-helpers"
+    ))]
     pub(crate) const fn retires_undecodable(self) -> bool {
         !matches!(self.meaning(), Meaning::Authoritative)
     }
@@ -142,6 +152,13 @@ impl RecordAuthority {
     /// Whether a completed write must survive a process or a system crash (the durability law,
     /// shared by every backend that takes an authority): `crash = Durable`. The file store
     /// flushes its writes, and IndexedDB commits them with strict durability.
+    #[cfg(any(
+        feature = "std",
+        all(feature = "wasm", target_family = "wasm"),
+        test,
+        feature = "dummy",
+        feature = "test-helpers"
+    ))]
     pub(crate) const fn flushes(self) -> bool {
         matches!(self.crash(), Crash::Durable)
     }
@@ -149,6 +166,13 @@ impl RecordAuthority {
     /// Whether the budget retires the oldest records to make room, instead of refusing the write
     /// (the budget law, shared by every backend that takes an authority): `meaning = Rebuild`,
     /// since an evicted record of any higher meaning is a loss.
+    #[cfg(any(
+        feature = "std",
+        all(feature = "wasm", target_family = "wasm"),
+        test,
+        feature = "dummy",
+        feature = "test-helpers"
+    ))]
     pub(crate) const fn evicts(self) -> bool {
         matches!(self.meaning(), Meaning::Rebuild)
     }
@@ -157,7 +181,7 @@ impl RecordAuthority {
     /// `meaning = Authoritative`, the one meaning under which an absent record must be told
     /// apart from one never written.
     #[cfg(any(
-        not(all(feature = "wasm", target_family = "wasm")),
+        all(feature = "std", not(all(feature = "wasm", target_family = "wasm"))),
         test,
         feature = "dummy"
     ))]
@@ -168,6 +192,13 @@ impl RecordAuthority {
     /// Log the retirement of the undecodable record `name` under the decode law: at `warn` for a
     /// durable store, whose completed writes a crash never tears, so that only a loss outside the
     /// store or a schema change can explain it, and silently otherwise.
+    #[cfg(any(
+        feature = "std",
+        all(feature = "wasm", target_family = "wasm"),
+        test,
+        feature = "dummy",
+        feature = "test-helpers"
+    ))]
     pub(crate) fn report_retired(self, name: &str) {
         if self.flushes() {
             tracing::warn!(
@@ -180,7 +211,7 @@ impl RecordAuthority {
     /// Canonical persistence plan of a single-key `put` (pure; shared single source of truth
     /// between native `FileStorage` and deterministic `SimCrashStorage`).
     #[cfg(any(
-        not(all(feature = "wasm", target_family = "wasm")),
+        all(feature = "std", not(all(feature = "wasm", target_family = "wasm"))),
         test,
         feature = "dummy"
     ))]
@@ -206,7 +237,7 @@ impl RecordAuthority {
     /// Canonical persistence plan of a removal (pure; shared single source of truth between
     /// native `FileStorage` and deterministic `SimCrashStorage`).
     #[cfg(any(
-        not(all(feature = "wasm", target_family = "wasm")),
+        all(feature = "std", not(all(feature = "wasm", target_family = "wasm"))),
         test,
         feature = "dummy"
     ))]
@@ -226,7 +257,7 @@ impl RecordAuthority {
 
 /// One persistence step of a `put`, interpreted identically by `FileStorage` and `SimCrashStorage`.
 #[cfg(any(
-    not(all(feature = "wasm", target_family = "wasm")),
+    all(feature = "std", not(all(feature = "wasm", target_family = "wasm"))),
     test,
     feature = "dummy"
 ))]
@@ -246,7 +277,7 @@ pub(crate) enum PutStep {
 
 /// One persistence step of a removal, interpreted identically by `FileStorage` and `SimCrashStorage`.
 #[cfg(any(
-    not(all(feature = "wasm", target_family = "wasm")),
+    all(feature = "std", not(all(feature = "wasm", target_family = "wasm"))),
     test,
     feature = "dummy"
 ))]
@@ -377,7 +408,11 @@ pub trait KvStorageScan<V>: KvStorageInterface<V> {
     async fn remove_batch(&self, keys: &[String]) -> Result<()>;
 }
 
-#[cfg(all(test, not(all(feature = "wasm", target_family = "wasm"))))]
+#[cfg(all(
+    test,
+    feature = "std",
+    not(all(feature = "wasm", target_family = "wasm"))
+))]
 mod test_authority;
 #[cfg(any(test, feature = "test-helpers"))]
 mod test_shared;

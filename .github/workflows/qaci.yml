@@ -228,6 +228,18 @@ jobs:
       - name: Run clippy for crypto wasm
         run: cargo clippy -p rings-crypto --no-deps --target=wasm32-unknown-unknown --tests -- -D warnings
 
+      - name: Run clippy for identity wasm
+        run: cargo clippy -p rings-identity --features wasm --no-deps --no-default-features --target=wasm32-unknown-unknown --tests -- -D warnings
+
+      - name: Run clippy for chunk wasm
+        run: cargo clippy -p rings-chunk --features wasm --no-deps --no-default-features --target=wasm32-unknown-unknown --tests -- -D warnings
+
+      - name: Run clippy for storage wasm
+        run: cargo clippy -p rings-storage --features wasm --no-deps --no-default-features --target=wasm32-unknown-unknown --tests -- -D warnings
+
+      - name: Run clippy for sphinx wasm
+        run: cargo clippy -p rings-sphinx --no-deps --no-default-features --target=wasm32-unknown-unknown --tests -- -D warnings
+
       - name: Run clippy for core wasm
         run: cargo clippy -p rings-core --features wasm --no-deps --no-default-features --target=wasm32-unknown-unknown --tests -- -D warnings
 
@@ -331,6 +343,12 @@ jobs:
         uses: coactions/setup-xvfb@b6b4fcfb9f5a895edadc3bc76318fae0ac17c8b3 # v1
         with:
           run: cargo test -p rings-crypto --release --target=wasm32-unknown-unknown
+          working-directory: ./
+
+      - name: Run storage browser tests
+        uses: coactions/setup-xvfb@b6b4fcfb9f5a895edadc3bc76318fae0ac17c8b3 # v1
+        with:
+          run: cargo test -p rings-storage --release --target=wasm32-unknown-unknown --features wasm --no-default-features
           working-directory: ./
 
       - name: Run core browser tests

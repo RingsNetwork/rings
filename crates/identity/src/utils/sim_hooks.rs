@@ -33,24 +33,27 @@ pub struct SimHookGuard {
 }
 
 impl SimHookGuard {
-    /// Install `epoch` (and, when `uuid` is enabled, `uuid`) override hooks on the current thread.
-    #[cfg(feature = "uuid")]
-    pub fn install(epoch: EpochOverrideFn, uuid: UuidOverrideFn) -> Self {
+    /// Install `epoch` override hook on the current thread, preserving any existing UUID hook.
+    pub fn install(epoch: EpochOverrideFn) -> Self {
         let previous_epoch = EPOCH_HOOK.with(|cell| cell.replace(Some(epoch)));
-        let previous_uuid = UUID_HOOK.with(|cell| cell.replace(Some(uuid)));
+        #[cfg(feature = "uuid")]
+        let previous_uuid = UUID_HOOK.with(Cell::get);
         Self {
             previous_epoch,
+            #[cfg(feature = "uuid")]
             previous_uuid,
             _current_thread: PhantomData,
         }
     }
 
-    /// Install `epoch` override hook on the current thread.
-    #[cfg(not(feature = "uuid"))]
-    pub fn install(epoch: EpochOverrideFn) -> Self {
+    /// Install both `epoch` and `uuid` override hooks on the current thread.
+    #[cfg(feature = "uuid")]
+    pub fn install_with_uuid(epoch: EpochOverrideFn, uuid: UuidOverrideFn) -> Self {
         let previous_epoch = EPOCH_HOOK.with(|cell| cell.replace(Some(epoch)));
+        let previous_uuid = UUID_HOOK.with(|cell| cell.replace(Some(uuid)));
         Self {
             previous_epoch,
+            previous_uuid,
             _current_thread: PhantomData,
         }
     }

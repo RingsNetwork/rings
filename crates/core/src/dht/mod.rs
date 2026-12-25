@@ -66,6 +66,9 @@ pub use virtual_node::VirtualNodeConfig;
 pub use virtual_node::DEFAULT_STORAGE_VIRTUAL_POSITIONS_PER_OWNER;
 pub use virtual_node::MAX_STORAGE_VIRTUAL_POSITIONS_PER_OWNER;
 
+pub use crate::swarm::stabilization::Stabilizer;
+pub use crate::swarm::stabilization::StorageRepairOutcome;
+
 #[cfg(test)]
 pub mod tests {
     //! test

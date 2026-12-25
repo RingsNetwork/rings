@@ -61,6 +61,10 @@ impl CryptoRng for SharedRngGuard<'_> {}
 pub struct SharedRng {
     /// Shared mutex-guarded boxed cryptographic RNG.
     inner: Arc<Mutex<Box<dyn CryptoRngCore>>>,
+    /// Whether this capability represents ambient system entropy rather than an explicitly
+    /// injected or seeded RNG stream.
+    #[cfg(all(feature = "uuid", feature = "dummy", not(target_family = "wasm")))]
+    is_system: bool,
 }
 
 impl Default for SharedRng {
@@ -78,7 +82,11 @@ impl fmt::Debug for SharedRng {
 impl SharedRng {
     /// Construct an entropy capability backed by [`SystemEntropy`].
     pub fn system() -> Self {
-        Self::from_rng(SystemEntropy)
+        Self {
+            inner: Arc::new(Mutex::new(Box::new(SystemEntropy))),
+            #[cfg(all(feature = "uuid", feature = "dummy", not(target_family = "wasm")))]
+            is_system: true,
+        }
     }
 
     /// Construct a deterministic CSPRNG capability seeded from `seed`.
@@ -95,6 +103,8 @@ impl SharedRng {
     pub fn from_rng<R: CryptoRngCore + 'static>(rng: R) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Box::new(rng))),
+            #[cfg(all(feature = "uuid", feature = "dummy", not(target_family = "wasm")))]
+            is_system: false,
         }
     }
 
@@ -111,11 +121,17 @@ impl SharedRng {
     }
 
     /// Draw an RFC 4122 version-4 UUID from this capability's byte stream.
+    ///
+    /// When the `dummy` simulation hook is active on native targets, only ambient
+    /// [`SharedRng::system`] UUID draws consult the thread-local override; explicitly injected
+    /// or seeded [`SharedRng`] streams always draw exclusively from their own RNG state.
     #[cfg(feature = "uuid")]
     pub fn next_uuid(&self) -> uuid::Uuid {
         #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
-        if let Some(uuid) = super::sim_hooks::next_uuid_override() {
-            return uuid;
+        if self.is_system {
+            if let Some(uuid) = super::sim_hooks::next_uuid_override() {
+                return uuid;
+            }
         }
         let mut bytes = [0_u8; 16];
         self.lock_rng().fill_bytes(&mut bytes);
@@ -145,3 +161,31 @@ impl RngCore for SharedRng {
 }
 
 impl CryptoRng for SharedRng {}
+
+#[cfg(all(test, feature = "uuid", feature = "dummy", not(target_family = "wasm")))]
+mod tests {
+    use super::SharedRng;
+    use crate::utils::sim_hooks::SimHookGuard;
+
+    /// Ambient UUID override callback returning a fixed sentinel UUID.
+    fn fixed_ambient_uuid() -> Option<uuid::Uuid> {
+        Some(uuid::Uuid::from_bytes([0xAB; 16]))
+    }
+
+    /// Epoch hook returning no override.
+    fn no_epoch() -> Option<u128> {
+        None
+    }
+
+    #[test]
+    fn test_ambient_uuid_hook_does_not_perturb_explicitly_seeded_rng() {
+        let baseline = SharedRng::seed_from_u64(42).next_uuid();
+        let _guard = SimHookGuard::install_with_uuid(no_epoch, fixed_ambient_uuid);
+        let seeded = SharedRng::seed_from_u64(42).next_uuid();
+        assert_eq!(seeded, baseline);
+        assert_eq!(
+            SharedRng::system().next_uuid(),
+            uuid::Uuid::from_bytes([0xAB; 16])
+        );
+    }
+}

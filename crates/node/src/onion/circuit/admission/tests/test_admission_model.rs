@@ -289,7 +289,7 @@ fn evaluate_history(history: &[Action], mutant: Option<Mutant>) -> ReplaySummary
                         Ok(tok) => {
                             cumulative_requested = before_units.saturating_add(requested);
                             match state.admit(now_ms, tok, lyr) {
-                                Ok(()) => Verdict::Admitted,
+                                Ok(_) => Verdict::Admitted,
                                 Err(rej) => Verdict::Rejected(rej),
                             }
                         }
@@ -300,7 +300,7 @@ fn evaluate_history(history: &[Action], mutant: Option<Mutant>) -> ReplaySummary
                         Ok(tok) => {
                             cumulative_requested = before_units.saturating_add(requested);
                             match state.admit(now_ms, tok, lyr) {
-                                Ok(()) => Verdict::Admitted,
+                                Ok(_) => Verdict::Admitted,
                                 Err(rej) => Verdict::Rejected(rej),
                             }
                         }

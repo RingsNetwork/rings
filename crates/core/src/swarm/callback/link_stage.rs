@@ -44,7 +44,6 @@ use super::TransportCallbackError;
 use crate::dht::Did;
 use crate::message::LinkControl;
 use crate::message::LinkFrame;
-use crate::message::SlotEncoding;
 use crate::message::WirePayload;
 use crate::swarm::link_crypto::LinkSessionKeys;
 use crate::swarm::session_link::Resolution;
@@ -233,6 +232,7 @@ impl BoundCallback {
         let ResolvedFrame {
             mut payload,
             encoding,
+            authorization,
         } = resolved;
         if payload.last_hop_signer() != link_peer {
             self.processor.record_receive_failure_now(peer).await;
@@ -245,9 +245,6 @@ impl BoundCallback {
         let precomputed_signed_hash = link_keys.and_then(|keys| {
             payload.authenticate_link_mac(self.processor.logical.transport.network_id, keys)
         });
-        // A slot that resolved from this link's lessor table carries an established delegator
-        // authorization (`SlotEncoding::delegator_authorization`).
-        let authorization = encoding.map(SlotEncoding::delegator_authorization);
         let Some(prepared) = self
             .verify_frame(
                 peer,

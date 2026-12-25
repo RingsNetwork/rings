@@ -50,7 +50,6 @@ use super::MessagePayload;
 use super::Transaction;
 use crate::delegation::Delegation;
 use crate::delegation::DelegationDigest;
-use crate::delegation::DelegatorAuthorization;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
@@ -146,22 +145,6 @@ pub(crate) enum SlotEncoding {
     Inline,
     /// The session was carried as its digest.
     Referenced,
-}
-
-impl SlotEncoding {
-    /// How a receiver treats the delegator authorization of a slot that travelled this way.
-    ///
-    /// Law (Leased authority): a referenced slot resolves only against the receiver's lessor
-    /// table of the link, and every entry of that table was leased by `admit_verified` from a
-    /// frame that verified, the delegator's signature over that exact delegation included. So a
-    /// referenced slot's delegator authorization is established, and only its expiry and the
-    /// delegatee's signature remain to check (#1089). An inline slot is verified in full.
-    pub(crate) const fn delegator_authorization(self) -> DelegatorAuthorization {
-        match self {
-            Self::Inline => DelegatorAuthorization::Verify,
-            Self::Referenced => DelegatorAuthorization::Established,
-        }
-    }
 }
 
 impl DelegationRef<'_> {
@@ -977,17 +960,4 @@ fn resolve_inline(delegation: DelegationRef<'_>) -> Result<Delegation> {
         DelegationRef::Inline(session) => Ok(session.into_owned()),
         DelegationRef::Digest(digest) => Err(Error::DelegationReferenceUnresolved(digest)),
     }
-}
-
-#[cfg(test)]
-#[test]
-fn test_only_a_referenced_slot_carries_an_established_authorization() {
-    assert_eq!(
-        SlotEncoding::Inline.delegator_authorization(),
-        DelegatorAuthorization::Verify
-    );
-    assert_eq!(
-        SlotEncoding::Referenced.delegator_authorization(),
-        DelegatorAuthorization::Established
-    );
 }

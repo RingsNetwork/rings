@@ -177,7 +177,9 @@ fn admit(
     resolved: ResolvedFrame,
     now_ms: u128,
 ) -> Result<Vec<Confirmation>> {
-    let ResolvedFrame { payload, encoding } = resolved;
+    let ResolvedFrame {
+        payload, encoding, ..
+    } = resolved;
     assert!(payload.verify_transaction_and_payload(TEST_NETWORK_ID));
     receiver.admit_verified(&payload, encoding, now_ms)
 }

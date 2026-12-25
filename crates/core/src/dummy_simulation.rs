@@ -93,7 +93,7 @@ impl DummySimulationGuard {
             *borrow = Some(state);
             let entropy =
                 rings_crypto::entropy::EntropyOverrideGuard::install(try_fill_entropy_bytes);
-            let sim_hooks = rings_identity::utils::sim_hooks::SimHookGuard::install(
+            let sim_hooks = rings_identity::utils::sim_hooks::SimHookGuard::install_with_uuid(
                 epoch_ms_override,
                 next_uuid_override,
             );

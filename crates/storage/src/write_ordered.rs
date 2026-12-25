@@ -83,16 +83,17 @@ impl<V> WriteOrderedMap<V> {
 
     /// The least recently written key, without removing it: what a backend that must succeed
     /// at an external effect before forgetting a key retires next.
-    #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
+    #[cfg(all(feature = "std", not(all(feature = "wasm", target_family = "wasm"))))]
     pub(crate) fn oldest(&self) -> Option<&str> {
         self.order.first_key_value().map(|(_, key)| key.as_str())
     }
 
     /// The least recently written key outside `excluded`, without removing it.
     #[cfg(any(
-        not(all(feature = "wasm", target_family = "wasm")),
+        all(feature = "std", not(all(feature = "wasm", target_family = "wasm"))),
         test,
-        feature = "dummy"
+        feature = "dummy",
+        feature = "test-helpers"
     ))]
     pub(crate) fn oldest_excluding(
         &self,
