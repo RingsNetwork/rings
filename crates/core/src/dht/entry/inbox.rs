@@ -75,6 +75,7 @@ use crate::message::MessagePayload;
 use crate::message::MessageSigner;
 use crate::message::MessageVerification;
 use crate::message::MessageVerificationExt;
+use crate::message::RelayTransactionId;
 
 /// The message family of a holder's signature over a held payload.
 pub(crate) const HELD_MESSAGE_DOMAIN_TAG: DomainTag =
@@ -361,31 +362,6 @@ pub(crate) struct InboxElement {
     destination: Did,
     /// The held message.
     pub(crate) held: HeldMessage,
-}
-
-/// Complete signed transaction identity used to track relay inbox consumption (#1208).
-///
-/// Keying consumption by `(stream, sequence, digest)` instead of the caller-chosen `tx_id: Uuid`
-/// ensures that two distinct signed transactions sharing a UUID never alias in flight tracking.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct RelayTransactionId {
-    /// Destination-scoped stream identity `(network_id, origin_account, destination, class)`.
-    pub(crate) stream: crate::message::StreamKey,
-    /// Sequence number within `stream`.
-    pub(crate) sequence: u64,
-    /// Canonical digest of the exact signed [`crate::message::Transaction`].
-    pub(crate) digest: crate::message::TransactionDigest,
-}
-
-impl RelayTransactionId {
-    /// Derive the complete signed transaction identity of `transaction` in `network_id`.
-    pub(crate) fn of(transaction: &crate::message::Transaction, network_id: u32) -> Result<Self> {
-        Ok(Self {
-            stream: transaction.stream_key(network_id)?,
-            sequence: transaction.sequence,
-            digest: transaction.digest()?,
-        })
-    }
 }
 
 impl InboxElement {

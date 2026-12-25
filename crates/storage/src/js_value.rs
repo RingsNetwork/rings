@@ -1281,6 +1281,7 @@ impl<'de> de::Deserializer<'de> for LosslessJsDeserializer {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use serde::Deserialize;
     use serde::Serialize;

@@ -114,7 +114,7 @@ pub trait ChordStorageRepair<Action>: Chord<Action> {
     async fn read_repair_entry(
         &self,
         entry: Entry,
-        introducer: crate::message::Principal,
+        introducer: crate::fair_admission::Principal,
         misses: &[PlacementMiss],
         redundancy: u16,
     ) -> Result<Action>;

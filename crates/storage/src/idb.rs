@@ -1285,4 +1285,5 @@ impl std::fmt::Debug for IdbStorage {
 
 #[cfg(test)]
 #[path = "idb/tests.rs"]
+#[expect(clippy::unwrap_used)]
 mod tests;

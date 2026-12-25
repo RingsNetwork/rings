@@ -373,17 +373,17 @@ pub(super) fn prepare_resolved_frame(
     authorization: PacketSlots<DelegatorAuthorization>,
     precomputed_signed_hash: Option<[u8; 32]>,
 ) -> crate::error::Result<PreparedInboundFrame> {
-    if !payload.verify_transaction_and_payload_with_hash_under_at(
+    let Some(witnesses) = payload.verify_transaction_and_payload_with_hash_under_at_witnesses(
         network_id,
         now_ms,
         authorization,
         precomputed_signed_hash,
-    ) {
+    ) else {
         log_inbound_verification_failure(peer, &payload, wire_bytes);
         return Err(crate::error::Error::InvalidMessage(
             "message verification failed or message expired".to_string(),
         ));
-    }
+    };
     let message = payload.transaction.data::<Message>()?;
     let kind = MessageKind::from_message(&message);
     // A path is carried exactly by connect signaling, and a carried path names no node twice
@@ -396,6 +396,7 @@ pub(super) fn prepare_resolved_frame(
         payload,
         message,
         lane,
+        witnesses,
     })
 }
 

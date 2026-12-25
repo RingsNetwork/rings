@@ -45,8 +45,7 @@ use super::Transition;
 use super::Wire;
 use crate::error::Error;
 use crate::error::Result;
-use crate::processor::Node;
-use crate::processor::SessionKeyRing;
+use crate::horizon::SessionKeyRing;
 use crate::sync_lock::lock;
 use crate::tasks::NodeTasks;
 
@@ -143,10 +142,10 @@ pub(crate) struct Core {
     swarm: std::sync::Weak<Swarm>,
     /// Weak reference to the node's [`SessionKeyRing`] to avoid `Arc` cycles.
     session_keys: std::sync::Weak<SessionKeyRing>,
-    /// Retained only when constructed standalone via [`Extensions::new`] without an enclosing
-    /// [`Node`] owner. [`Node`] builds its internal registry via [`Extensions::for_node_parts`] so
-    /// spawned protocol tasks never form a strong `Arc<Node>` cycle.
-    _standalone_owner: Option<Arc<Node>>,
+    /// Retained only when constructed standalone via `Extensions::new` without an enclosing
+    /// owner. `Node` builds its internal registry via [`Extensions::for_node_parts`] so
+    /// spawned protocol tasks never form a strong `Arc` cycle.
+    _standalone_owner: Option<Arc<rings_runtime::maybe_send_sync!(dyn std::any::Any)>>,
     /// Local node DID.
     did: Did,
     /// Network identifier of the node's swarm.
@@ -706,12 +705,16 @@ pub struct Extensions {
 }
 
 impl Extensions {
-    /// Standalone empty registry over `node` (retaining `node` for unit-test callers that drop
-    /// their local `Arc<Node>` while exercising [`Extensions`] directly).
-    pub fn new(node: Arc<Node>) -> Self {
-        let mut ext =
-            Self::for_node_parts(&node.swarm, node.session_keys_arc(), node.tasks().clone());
-        ext.core._standalone_owner = Some(node);
+    /// Standalone empty registry over `swarm` and `session_keys` retaining `owner` until the
+    /// registry is dropped.
+    pub(crate) fn with_standalone_owner(
+        swarm: &Arc<Swarm>,
+        session_keys: &Arc<SessionKeyRing>,
+        tasks: NodeTasks,
+        owner: Arc<rings_runtime::maybe_send_sync!(dyn std::any::Any)>,
+    ) -> Self {
+        let mut ext = Self::for_node_parts(swarm, session_keys, tasks);
+        ext.core._standalone_owner = Some(owner);
         ext
     }
 

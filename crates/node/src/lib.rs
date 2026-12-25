@@ -45,6 +45,8 @@ pub mod registration;
 pub mod release;
 // Documented by its own module docs; an outer doc would make rustdoc resolve the module's
 // intra-doc links in this scope instead of its own.
+/// Signing horizon classification and in-memory session key ring rotation.
+pub(crate) mod horizon;
 pub mod remote_endpoint;
 mod rpc_dto;
 mod rpc_impl;

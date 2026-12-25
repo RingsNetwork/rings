@@ -257,11 +257,15 @@ impl BoundCallback {
         else {
             return Ok(());
         };
-        let confirm = self.processor.session_link().admit_verified(
-            &prepared.payload,
-            encoding,
-            self.processor.now_ms(),
-        )?;
+        let confirm = self
+            .processor
+            .session_link()
+            .admit_verified_with_witnesses(
+                &prepared.payload,
+                encoding,
+                prepared.witnesses,
+                self.processor.now_ms(),
+            )?;
         self.emit_link_controls(link, confirm.into_iter().map(LinkControl::from))
             .await;
         self.gate_prepared_frame(peer, prepared, lease).await

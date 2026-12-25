@@ -1,6 +1,5 @@
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
-#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used))]
 //! Message framing / chunking. A message larger than the connection's negotiated
 //! `max_message_size` is split into MTU-sized [`Chunk`]s on the sender and reassembled on the
 //! receiver.
@@ -59,4 +58,5 @@ pub use reassembly::ReassemblyOutcome;
 pub use reassembly::ReassemblyRejection;
 
 #[cfg(test)]
+#[expect(clippy::panic, clippy::unwrap_used)]
 mod tests;

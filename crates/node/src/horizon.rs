@@ -238,7 +238,7 @@ struct SessionKeyRingState {
     rotation_failed_total: u64,
 }
 
-/// Shared live session key and retained unexpired previous keys for a [`super::Processor`].
+/// Shared live session key and retained unexpired previous keys for a [`crate::processor::Processor`].
 ///
 /// Enforces the **Monotone horizon** (`h' > h`), **No unsigned gap**, and **Grace-preserving
 /// RAM-only forward-secret KEM rotation** laws across every clone of the processor (#1153, #1404,

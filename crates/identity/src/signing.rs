@@ -30,6 +30,7 @@ use crate::consts::TS_OFFSET_TOLERANCE_MS;
 use crate::delegation::DelegateeKey;
 use crate::delegation::Delegation;
 use crate::delegation::DelegatorAuthorization;
+use crate::delegation::EstablishedDelegation;
 use crate::did::Did;
 use crate::error::Result;
 use crate::utils::get_epoch_ms;
@@ -360,6 +361,25 @@ impl MessageVerification {
     }
 
     /// [`Self::verify_live_at`] with the delegator authorization treated as `authorization`
+    /// says, returning the verified [`EstablishedDelegation`] witness on success.
+    pub fn verify_live_under_witness(
+        &self,
+        domain: SigningDomain,
+        data: &[u8],
+        at_ms: u128,
+        authorization: DelegatorAuthorization,
+    ) -> Option<EstablishedDelegation> {
+        if !self.is_live_at(at_ms) {
+            tracing::warn!("message proof not live at the judged instant");
+            return None;
+        }
+        let msg = domain.transcript(data, self.ts_ms, self.ttl_ms);
+        self.delegation
+            .verify_under_witness(&msg, &self.sig, at_ms, authorization)
+            .ok()
+    }
+
+    /// [`Self::verify_live_at`] with the delegator authorization treated as `authorization`
     /// says.
     pub fn verify_live_under(
         &self,
@@ -368,11 +388,8 @@ impl MessageVerification {
         at_ms: u128,
         authorization: DelegatorAuthorization,
     ) -> bool {
-        if !self.is_live_at(at_ms) {
-            tracing::warn!("message proof not live at the judged instant");
-            return false;
-        }
-        self.verify_under(domain, data, at_ms, authorization)
+        self.verify_live_under_witness(domain, data, at_ms, authorization)
+            .is_some()
     }
 }
 

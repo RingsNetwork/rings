@@ -9,7 +9,6 @@
 
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
-#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used))]
 
 pub mod error;
 #[cfg(all(feature = "wasm", target_family = "wasm"))]

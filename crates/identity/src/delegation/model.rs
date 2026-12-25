@@ -348,6 +348,39 @@ impl Delegation {
     }
 
     /// Verify a `2,485`-byte hybrid message signature signed by the delegatee key at `at_ms` under
+    /// `authorization`, returning an opaque [`EstablishedDelegation`] witness bound to this exact
+    /// delegation on success.
+    ///
+    /// Callers that cache verified delegations (such as link lessor tables) can carry the returned
+    /// witness directly into admission without re-verifying the delegator's signature.
+    pub fn verify_under_witness(
+        &self,
+        msg: &[u8],
+        sig: impl AsRef<[u8]>,
+        at_ms: u128,
+        authorization: DelegatorAuthorization,
+    ) -> Result<EstablishedDelegation> {
+        let witness = match authorization {
+            DelegatorAuthorization::Verify => self.establish_authorization_at(at_ms)?,
+            DelegatorAuthorization::Established(witness) => {
+                if witness.digest != self.digest()? {
+                    return Err(Error::Crypto(
+                        rings_crypto::error::CryptoError::VerifySignatureFailed,
+                    ));
+                }
+                self.check_validity_window_at(at_ms)?;
+                witness
+            }
+        };
+        if !self.delegatee_signing_pubkey.verify(msg, sig.as_ref()) {
+            return Err(Error::Crypto(
+                rings_crypto::error::CryptoError::VerifySignatureFailed,
+            ));
+        }
+        Ok(witness)
+    }
+
+    /// Verify a `2,485`-byte hybrid message signature signed by the delegatee key at `at_ms` under
     /// `authorization`.
     ///
     /// Law: `verify_under(m, s, t, Established(w)) = verify_at(m, s, t)` whenever `w` was minted
@@ -361,22 +394,7 @@ impl Delegation {
         at_ms: u128,
         authorization: DelegatorAuthorization,
     ) -> Result<()> {
-        match authorization {
-            DelegatorAuthorization::Verify => self.verify_delegator_authorization_at(at_ms)?,
-            DelegatorAuthorization::Established(witness) => {
-                if witness.digest != self.digest()? {
-                    return Err(Error::Crypto(
-                        rings_crypto::error::CryptoError::VerifySignatureFailed,
-                    ));
-                }
-                self.check_validity_window_at(at_ms)?;
-            }
-        }
-        if !self.delegatee_signing_pubkey.verify(msg, sig.as_ref()) {
-            return Err(Error::Crypto(
-                rings_crypto::error::CryptoError::VerifySignatureFailed,
-            ));
-        }
+        self.verify_under_witness(msg, sig, at_ms, authorization)?;
         Ok(())
     }
 

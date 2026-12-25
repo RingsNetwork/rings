@@ -664,6 +664,7 @@ impl From<OnionServiceName> for String {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use super::OnionBackendName;
     use super::OnionInputType;

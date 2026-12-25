@@ -937,14 +937,18 @@ impl std::fmt::Debug for FileStorage {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod test_batch;
 #[cfg(test)]
 mod test_durability;
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod test_file;
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod test_lock;
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod test_presence;
 #[cfg(test)]
 mod test_release;

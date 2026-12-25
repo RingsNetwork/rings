@@ -16,7 +16,6 @@
 
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
-#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used))]
 
 use hkdf::Hkdf;
 use hkdf::HkdfExtract;
@@ -36,6 +35,7 @@ pub mod loop_shape;
 pub mod seed;
 pub mod signature;
 #[cfg(test)]
+#[expect(clippy::panic, clippy::unwrap_used)]
 mod tests;
 pub mod types;
 

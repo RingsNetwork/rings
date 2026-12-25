@@ -32,7 +32,6 @@ pub use crdt::EntryCrdt;
 pub use crdt::EntryDot;
 pub use crdt::EntryTombstone;
 pub use crdt::EntryVersion;
-pub(crate) use inbox::RelayTransactionId;
 pub use placed::EntryLookupEvidence;
 pub use placed::EntryLookupKey;
 pub use placed::PlacedEntry;

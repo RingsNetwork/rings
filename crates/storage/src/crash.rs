@@ -706,6 +706,7 @@ where V: Clone + Send + Sync
 
 #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
 #[cfg(test)]
+#[expect(clippy::panic, clippy::unwrap_used)]
 mod tests {
     use std::num::NonZeroU32;
 

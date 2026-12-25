@@ -74,6 +74,8 @@ pub use pq::HybridDelegationBuilder;
 pub use signing_key::DelegateeKey;
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod test_delegation;
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod test_pq;

@@ -397,6 +397,7 @@ fn set_ring_bit(bytes: &mut [u8; Did::BYTE_LEN], bit: usize) {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use std::cmp::Ordering;
     use std::collections::BTreeSet;

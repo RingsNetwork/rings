@@ -76,6 +76,31 @@ pub use replay::SequenceState;
 pub use replay::SequenceVerdict;
 pub use replay::StreamKey;
 pub use replay::TransactionDigest;
+
+/// Complete signed transaction identity used to track relay inbox consumption (#1208).
+///
+/// Keying consumption by `(stream, sequence, digest)` instead of the caller-chosen `tx_id: Uuid`
+/// ensures that two distinct signed transactions sharing a UUID never alias in flight tracking.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct RelayTransactionId {
+    /// Destination-scoped stream identity `(network_id, origin_account, destination, class)`.
+    pub(crate) stream: StreamKey,
+    /// Sequence number within `stream`.
+    pub(crate) sequence: u64,
+    /// Canonical digest of the exact signed [`Transaction`].
+    pub(crate) digest: TransactionDigest,
+}
+
+impl RelayTransactionId {
+    /// Derive the complete signed transaction identity of `transaction` in `network_id`.
+    pub(crate) fn of(transaction: &Transaction, network_id: u32) -> crate::error::Result<Self> {
+        Ok(Self {
+            stream: transaction.stream_key(network_id)?,
+            sequence: transaction.sequence,
+            digest: transaction.digest()?,
+        })
+    }
+}
 pub use replay::TransactionForkEvidence;
 pub(crate) use replay::TransactionReplay;
 pub(crate) use replay::RECEIVER_STREAM_SHARES;

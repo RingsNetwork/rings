@@ -615,10 +615,35 @@ impl DelegationLessor {
     /// Pre: `payload` verified at `now_ms`, so each of its delegations is a live, authorized
     /// delegation (and when `Forwarded`, `origin != hop`); `encoding` is the
     /// [`ResolvedFrame::encoding`] it was resolved with.
+    /// Test helper that mints authorization witnesses for `payload`'s delegations and delegates to
+    /// [`Self::admit_verified_with_witnesses`].
+    #[cfg(test)]
     pub(crate) fn admit_verified(
         &mut self,
         payload: &MessagePayload,
         encoding: PacketSlots<SlotEncoding>,
+        now_ms: u128,
+    ) -> Result<Vec<Confirmation>> {
+        let witnesses = match payload.delegations() {
+            PacketSlots::OriginOnly(delegation) => PacketSlots::OriginOnly(
+                delegation.establish_authorization_at(delegation.created_at_ms())?,
+            ),
+            PacketSlots::Forwarded { origin, hop } => PacketSlots::Forwarded {
+                origin: origin.establish_authorization_at(origin.created_at_ms())?,
+                hop: hop.establish_authorization_at(hop.created_at_ms())?,
+            },
+        };
+        self.admit_verified_with_witnesses(payload, encoding, witnesses, now_ms)
+    }
+
+    /// Learn from a frame that verified at `now_ms`, reusing the pre-verified
+    /// [`EstablishedDelegation`] `witnesses` produced during frame verification so no signature
+    /// verification runs under the session-link mutex.
+    pub(crate) fn admit_verified_with_witnesses(
+        &mut self,
+        payload: &MessagePayload,
+        encoding: PacketSlots<SlotEncoding>,
+        witnesses: PacketSlots<EstablishedDelegation>,
         now_ms: u128,
     ) -> Result<Vec<Confirmation>> {
         let origin_only_room = if payload.forwarder.is_some() {
@@ -626,49 +651,51 @@ impl DelegationLessor {
         } else {
             LESSOR_TABLE_CAPACITY
         };
-        let (first, second) = match (payload.delegations(), encoding) {
-            (PacketSlots::OriginOnly(delegation), PacketSlots::OriginOnly(enc)) => {
-                (Some((delegation, enc, origin_only_room)), None)
-            }
+        let (first, second) = match (payload.delegations(), encoding, witnesses) {
+            (
+                PacketSlots::OriginOnly(delegation),
+                PacketSlots::OriginOnly(enc),
+                PacketSlots::OriginOnly(witness),
+            ) => (Some((delegation, enc, witness, origin_only_room)), None),
             (
                 PacketSlots::Forwarded { origin, hop },
                 PacketSlots::Forwarded {
                     origin: origin_enc,
                     hop: hop_enc,
                 },
+                PacketSlots::Forwarded {
+                    origin: origin_witness,
+                    hop: hop_witness,
+                },
             ) => (
-                Some((origin, origin_enc, ORIGIN_SLOT_ROOM)),
-                Some((hop, hop_enc, LESSOR_TABLE_CAPACITY)),
+                Some((origin, origin_enc, origin_witness, ORIGIN_SLOT_ROOM)),
+                Some((hop, hop_enc, hop_witness, LESSOR_TABLE_CAPACITY)),
             ),
-            (PacketSlots::OriginOnly(_), PacketSlots::Forwarded { .. })
-            | (PacketSlots::Forwarded { .. }, PacketSlots::OriginOnly(_)) => (None, None),
+            _ => (None, None),
         };
         let mut confirm =
             Vec::with_capacity(usize::from(first.is_some()) + usize::from(second.is_some()));
-        for (delegation, encoding, room) in [first, second].into_iter().flatten() {
-            let digest = delegation.digest()?;
+        for (delegation, encoding, witness, room) in [first, second].into_iter().flatten() {
+            let digest = witness.digest();
             let granted = Lease::granted(delegation, now_ms);
             let lease = match (encoding, self.leases.get_mut(digest)) {
                 (SlotEncoding::Inline, Some(entry)) => {
                     entry.annotation.lease = entry.annotation.lease.join(granted);
                     Some(entry.annotation.lease)
                 }
-                (SlotEncoding::Inline, None) => {
-                    let witness =
-                        delegation.establish_authorization_at(delegation.created_at_ms())?;
-                    self.leases
-                        .insert_within(
-                            room,
-                            digest,
-                            delegation.clone(),
-                            LeasedDelegation {
-                                lease: granted,
-                                witness,
-                            },
-                            now_ms,
-                        )
-                        .then_some(granted)
-                }
+                (SlotEncoding::Inline, None) => self
+                    .leases
+                    .insert_within(
+                        room,
+                        digest,
+                        delegation.clone(),
+                        LeasedDelegation {
+                            lease: granted,
+                            witness,
+                        },
+                        now_ms,
+                    )
+                    .then_some(granted),
                 (SlotEncoding::Referenced, Some(entry)) => {
                     let renewed = entry.annotation.lease.join(granted);
                     let renews = entry.annotation.lease.wants_renewal_at(now_ms)

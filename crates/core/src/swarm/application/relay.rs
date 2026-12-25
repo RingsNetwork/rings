@@ -38,7 +38,7 @@ use std::sync::PoisonError;
 
 use futures::channel::oneshot;
 
-pub(crate) use crate::dht::entry::RelayTransactionId;
+pub(crate) use crate::message::RelayTransactionId;
 
 /// Where one stored relay element stands toward the application.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

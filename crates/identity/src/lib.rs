@@ -6,7 +6,6 @@
 //! without pulling in Chord DHT, Swarm, or WebRTC transport layers.
 #![deny(missing_docs)]
 #![deny(clippy::missing_docs_in_private_items)]
-#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used))]
 
 pub mod consts;
 pub mod delegation;
