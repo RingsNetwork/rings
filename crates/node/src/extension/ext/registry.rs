@@ -135,7 +135,7 @@ pub(crate) trait Handler {
 ///
 /// Holds [`Swarm`] and [`SessionKeyRing`] weakly so background tasks spawned onto [`NodeTasks`]
 /// never form an `Arc` cycle that keeps the swarm, its application outlet, or file / browser
-/// IndexedDB locks alive after the last [`Node`] handle is dropped.
+/// IndexedDB locks alive after the last [`crate::Node`] handle is dropped.
 #[derive(Clone)]
 pub(crate) struct Core {
     /// Weak reference to the node's [`Swarm`] to avoid `Arc` cycles.
@@ -696,7 +696,7 @@ where
 }
 
 /// Registry of `(Protocol, Interpret)` pairs by namespace, plus the router-internal `Core`.
-/// Cheaply cloneable and shared (interior mutability) so [`Node`] and its inbound namespace
+/// Cheaply cloneable and shared (interior mutability) so [`crate::Node`] and its inbound namespace
 /// router see the same table.
 #[derive(Clone)]
 pub struct Extensions {
@@ -718,9 +718,9 @@ impl Extensions {
         ext
     }
 
-    /// Empty registry referencing [`Swarm`] and [`SessionKeyRing`] weakly so [`Node`] owns its
+    /// Empty registry referencing [`Swarm`] and [`SessionKeyRing`] weakly so [`crate::Node`] owns its
     /// [`Extensions`] directly without forming an `Arc` cycle or keeping file / IndexedDB stores
-    /// locked after [`Node`] drops.
+    /// locked after [`crate::Node`] drops.
     pub(crate) fn for_node_parts(
         swarm: &Arc<Swarm>,
         session_keys: &Arc<SessionKeyRing>,
