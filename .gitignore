@@ -24,8 +24,9 @@ dev_docs
 # Tests
 *.log
 
-# Local scripts are allowed in the worktree but should not be added accidentally.
+# Local scripts and edge workers are allowed in the worktree but should not be tracked.
 scripts/
+workers/
 
 # OS related
 ### MacOS ###
