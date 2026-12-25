@@ -166,7 +166,7 @@ mod tests {
     }
 
     /// Law: `oldest` names the key `pop_oldest` would remove, and removes nothing.
-    #[cfg(not(all(feature = "wasm", target_family = "wasm")))]
+    #[cfg(all(feature = "std", not(all(feature = "wasm", target_family = "wasm"))))]
     #[test]
     fn test_oldest_peeks_without_removing() {
         let mut map = WriteOrderedMap::default();

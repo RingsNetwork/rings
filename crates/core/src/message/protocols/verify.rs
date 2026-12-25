@@ -28,8 +28,9 @@ macro_rules! domain_tag {
 }
 
 /// [`MessageVerificationExt::verify_at`] with the delegator authorization of `message`'s
-/// delegation treated as `authorization` says. Crate-private, as [`DelegatorAuthorization`] is:
-/// outside the crate every verification checks the delegator's signature.
+/// delegation treated as `authorization` says. `DelegatorAuthorization::Established` requires an
+/// opaque [`EstablishedDelegation`](crate::delegation::EstablishedDelegation) witness bound to the
+/// delegation's digest, so skipping delegator re-verification always requires prior verification.
 pub(crate) fn verify_message_under<M: MessageVerificationExt + ?Sized>(
     message: &M,
     network_id: u32,
