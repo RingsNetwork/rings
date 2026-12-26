@@ -746,7 +746,7 @@ jobs:
             exit 1
           fi
 
-      - name: Check formating
+      - name: Check formatting
         run: cargo +"$NIGHTLY_TOOLCHAIN" fmt --all -- --check
 
       - name: Check docs
@@ -764,5 +764,5 @@ jobs:
         with:
           tool: taplo-cli@${{ env.TAPLO_CLI_VERSION }}
 
-      - name: Check toml file formating by taplo
+      - name: Check toml file formatting by taplo
         run: taplo format --check
