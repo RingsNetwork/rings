@@ -25,6 +25,14 @@ pub enum DrankingError {
     #[error("invalid receipt units={0}: must be finite and >= 0")]
     InvalidReceiptUnits(f64),
 
+    /// Intermediate multiplication or summation overflowed finite `f64` range.
+    #[error("receipt weight arithmetic overflowed finite f64 range")]
+    WeightOverflow,
+
+    /// Matrix row contains an invalid entry or row sum exceeding `1.0`.
+    #[error("invalid normalized matrix row sum={0}: must be finite and in [0, 1]")]
+    InvalidMatrixRowSum(f64),
+
     /// Anchor vector must contain at least one entry.
     #[error("anchor vector cannot be empty")]
     EmptyAnchor,
@@ -40,6 +48,15 @@ pub enum DrankingError {
     /// Local blocklist revoked every peer in the anchor support (`S_surv == 0`).
     #[error("all anchor peers are blocklisted; configure a replacement anchor")]
     AllAnchorsRevoked,
+
+    /// Quantization scale `M` must not exceed `MAX_QUANTIZE_SCALE` (`2^53`).
+    #[error("quantization scale {scale} exceeds exact f64 integer bound {max_scale}")]
+    ScaleOutOfRange {
+        /// Requested fixed-point scale `M`.
+        scale: u64,
+        /// Maximum supported exact `f64` integer scale (`2^53`).
+        max_scale: u64,
+    },
 
     /// Global quantization scale `M` must exceed carrier cardinality `N`.
     #[error("quantization scale {scale} must strictly exceed carrier size {carrier_len}")]
@@ -60,4 +77,12 @@ pub enum DrankingError {
         /// Real-valued total mass `T(E)` on the candidate subset.
         mass: f64,
     },
+
+    /// Post-floor quantized total summed to zero due to floating-point rounding.
+    #[error("quantized integer total is zero")]
+    ZeroQuantizedTotal,
+
+    /// Deserialized quantized weights failed internal total/scale consistency checks.
+    #[error("invalid quantized weights: scale/total mismatch")]
+    InvalidQuantizedWeights,
 }

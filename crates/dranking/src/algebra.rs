@@ -4,23 +4,40 @@
 //! - `self_retaining_step`: `DRanking/SelfRetaining.lean` (`selfRetainingStep`)
 //! - `blocklisted_self_retaining_step`: `DRanking/SelfRetaining.lean` (`blocklistedSelfRetainingStep`)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::error::DrankingError;
 use crate::receipt::NormalizedMatrix;
 
-/// Tolerance for unit-mass validation (`|sum - 1.0| <= MASS_TOLERANCE`).
+/// Tolerance for accepting an external unit-mass vector before exact renormalization.
 const MASS_TOLERANCE: f64 = 1e-9;
+
+#[derive(Deserialize)]
+struct RawTrustParams {
+    alpha: f64,
+    gamma: f64,
+}
 
 /// Parameters for the self-retaining damped trust operator.
 ///
 /// Invariant: `0 < alpha < 1` and `0 < gamma < 1`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawTrustParams")]
 pub struct TrustParams {
     alpha: f64,
     gamma: f64,
+}
+
+impl TryFrom<RawTrustParams> for TrustParams {
+    type Error = DrankingError;
+
+    fn try_from(raw: RawTrustParams) -> Result<Self, Self::Error> {
+        Self::new(raw.alpha, raw.gamma)
+    }
 }
 
 impl TrustParams {
@@ -51,17 +68,38 @@ impl TrustParams {
     }
 }
 
+#[derive(Deserialize)]
+struct RawSimplex<Id: Ord> {
+    weights: BTreeMap<Id, f64>,
+}
+
 /// Validated non-negative, unit-mass anchor distribution `s` (`sum s = 1`).
+///
+/// Invariant: contains only strictly positive (`> 0.0`) entries summing to `1.0`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    try_from = "RawSimplex<Id>",
+    bound(deserialize = "Id: Ord + Clone + Deserialize<'de>")
+)]
 pub struct Anchor<Id: Ord> {
     weights: BTreeMap<Id, f64>,
 }
 
+impl<Id: Ord + Clone> TryFrom<RawSimplex<Id>> for Anchor<Id> {
+    type Error = DrankingError;
+
+    fn try_from(raw: RawSimplex<Id>) -> Result<Self, Self::Error> {
+        Self::new(raw.weights)
+    }
+}
+
 impl<Id: Ord + Clone> Anchor<Id> {
     /// Creates an anchor from explicit non-negative weights summing to `1.0`.
+    ///
+    /// Explicit zero entries are stripped so carrier representation is canonical.
     pub fn new(weights: BTreeMap<Id, f64>) -> Result<Self, DrankingError> {
-        validate_simplex(&weights, true)?;
-        Ok(Self { weights })
+        let canonical = canonicalize_simplex(weights, true)?;
+        Ok(Self { weights: canonical })
     }
 
     /// Creates a single-peer subjective anchor `s = e_u`.
@@ -101,16 +139,32 @@ impl<Id: Ord + Clone> Anchor<Id> {
 }
 
 /// Validated non-negative, unit-mass trust distribution `t_k` (`sum t_k = 1`).
+///
+/// Invariant: contains only strictly positive (`> 0.0`) entries summing to `1.0`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    try_from = "RawSimplex<Id>",
+    bound(deserialize = "Id: Ord + Clone + Deserialize<'de>")
+)]
 pub struct TrustState<Id: Ord> {
     weights: BTreeMap<Id, f64>,
 }
 
+impl<Id: Ord + Clone> TryFrom<RawSimplex<Id>> for TrustState<Id> {
+    type Error = DrankingError;
+
+    fn try_from(raw: RawSimplex<Id>) -> Result<Self, Self::Error> {
+        Self::new(raw.weights)
+    }
+}
+
 impl<Id: Ord + Clone> TrustState<Id> {
     /// Constructs a validated trust state from a simplex map (`w >= 0`, `sum w == 1`).
+    ///
+    /// Explicit zero entries are stripped and weights are renormalized to exact unit mass.
     pub fn new(weights: BTreeMap<Id, f64>) -> Result<Self, DrankingError> {
-        validate_simplex(&weights, false)?;
-        Ok(Self { weights })
+        let canonical = canonicalize_simplex(weights, false)?;
+        Ok(Self { weights: canonical })
     }
 
     /// Returns the trust weight `t_k(id)` (`0.0` if absent).
@@ -128,7 +182,7 @@ impl<Id: Ord + Clone> TrustState<Id> {
         subset.iter().map(|id| self.weight(id)).sum()
     }
 
-    /// Returns the number of peers currently tracked in the state carrier.
+    /// Returns the number of strictly positive peers in the state carrier.
     pub fn carrier_len(&self) -> usize {
         self.weights.len()
     }
@@ -148,26 +202,37 @@ impl<Id: Ord + Clone> TrustState<Id> {
     }
 }
 
-/// Validates that a map is non-negative, finite, non-empty (when `require_non_empty`),
-/// and sums to `1.0` within `MASS_TOLERANCE`.
-fn validate_simplex<Id: Ord>(
-    weights: &BTreeMap<Id, f64>,
-    require_non_empty: bool,
-) -> Result<(), DrankingError> {
-    if require_non_empty && weights.is_empty() {
-        return Err(DrankingError::EmptyAnchor);
-    }
+/// Validates a simplex map, strips explicit `0.0` entries, and renormalizes to unit mass.
+fn canonicalize_simplex<Id: Ord>(
+    weights: BTreeMap<Id, f64>,
+    is_anchor: bool,
+) -> Result<BTreeMap<Id, f64>, DrankingError> {
+    let mut clean = BTreeMap::new();
     let mut sum = 0.0;
-    for &w in weights.values() {
+    for (id, w) in weights {
         if !w.is_finite() || w < 0.0 {
             return Err(DrankingError::InvalidWeight(w));
         }
-        sum += w;
+        if w > 0.0 {
+            sum += w;
+            if !sum.is_finite() {
+                return Err(DrankingError::WeightOverflow);
+            }
+            clean.insert(id, w);
+        }
+    }
+    if is_anchor && clean.is_empty() {
+        return Err(DrankingError::EmptyAnchor);
     }
     if (sum - 1.0).abs() > MASS_TOLERANCE {
         return Err(DrankingError::NonUnitMass(sum));
     }
-    Ok(())
+    if (sum - 1.0).abs() > 0.0 {
+        for w in clean.values_mut() {
+            *w /= sum;
+        }
+    }
+    Ok(clean)
 }
 
 /// Collects the union of all peer IDs present in `state`, `anchor`, and `matrix`.
@@ -178,14 +243,14 @@ fn collect_universe<Id: Ord + Clone>(
 ) -> BTreeSet<Id> {
     let mut universe: BTreeSet<Id> = state.weights.keys().cloned().collect();
     universe.extend(anchor.weights.keys().cloned());
-    universe.extend(matrix.support().cloned());
+    universe.extend(matrix.support().into_iter().cloned());
     universe
 }
 
 /// Computes `C_eff^T * t` where `C_eff[b, a] = C[b, a] + (1 - sum_a' C[b, a']) * 1_{a = b}`.
 ///
 /// Unspent row budget stays on signer `b` rather than evaporating or collapsing into seeds.
-fn self_retain_flux<Id: Ord + Clone>(
+pub(crate) fn self_retain_flux<Id: Ord + Clone>(
     matrix: &NormalizedMatrix<Id>,
     state: &TrustState<Id>,
 ) -> BTreeMap<Id, f64> {
@@ -195,7 +260,7 @@ fn self_retain_flux<Id: Ord + Clone>(
             continue;
         }
         let mut row_sum = 0.0;
-        if let Some(row) = matrix.rows().find(|(k, _)| *k == b).map(|(_, r)| r) {
+        if let Some(row) = matrix.row(b) {
             for (a, &c_ba) in row {
                 row_sum += c_ba;
                 if c_ba > 0.0 {
@@ -300,7 +365,7 @@ pub fn blocklisted_self_retaining_step<Id: Ord + Clone>(
             continue;
         }
         let mut restricted_row_sum = 0.0;
-        if let Some(row) = matrix.rows().find(|(k, _)| *k == b).map(|(_, r)| r) {
+        if let Some(row) = matrix.row(b) {
             for (a, &c_ba) in row {
                 if blocklist.contains(a) || c_ba <= 0.0 {
                     continue;

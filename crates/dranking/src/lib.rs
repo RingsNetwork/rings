@@ -21,19 +21,27 @@ pub mod receipt;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod model;
 
-pub use algebra::{
-    blocklisted_self_retaining_step, self_retaining_step, Anchor, TrustParams, TrustState,
-};
+pub use algebra::blocklisted_self_retaining_step;
+pub use algebra::self_retaining_step;
+pub use algebra::Anchor;
+pub use algebra::TrustParams;
+pub use algebra::TrustState;
 pub use error::DrankingError;
-pub use quantize::{quantize_candidate_set, quantize_global, QuantizedWeights};
-pub use receipt::{
-    aggregate_receipts, FreshnessKey, NormalizedMatrix, ServiceKind, ServiceMetering,
-    ValidatedReceipt,
-};
+pub use quantize::quantize_candidate_set;
+pub use quantize::quantize_global;
+pub use quantize::QuantizedWeights;
+pub use quantize::MAX_QUANTIZE_SCALE;
+pub use receipt::aggregate_receipts;
+pub use receipt::FreshnessKey;
+pub use receipt::NormalizedMatrix;
+pub use receipt::ServiceKind;
+pub use receipt::ServiceMetering;
+pub use receipt::ValidatedReceipt;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
 
     use super::*;
 
@@ -285,13 +293,107 @@ mod tests {
         let mut t1 = anchor.to_initial_state();
         let mut t2 = anchor.to_initial_state();
         let mut max_div = 0.0_f64;
+        let mut max_delta = 0.0_f64;
         for _ in 0..40 {
+            let f1 = algebra::self_retain_flux(&mat_full, &t1);
+            let f2 = algebra::self_retain_flux(&mat_partial, &t1);
+            let mut keys: BTreeSet<u8> = f1.keys().copied().collect();
+            keys.extend(f2.keys().copied());
+            let delta_k: f64 = keys
+                .into_iter()
+                .map(|k| {
+                    (f1.get(&k).copied().unwrap_or(0.0) - f2.get(&k).copied().unwrap_or(0.0)).abs()
+                })
+                .sum();
+            max_delta = max_delta.max(delta_k);
+
             t1 = self_retaining_step(params, &mat_full, &anchor, &t1)?;
             t2 = self_retaining_step(params, &mat_partial, &anchor, &t2)?;
             max_div = max_div.max(t1.l1_distance(&t2));
         }
-        assert!(max_div <= 2.0 + 1e-12);
-        assert!(max_div < 0.5);
+        let theoretical = (params.alpha() * max_delta / (1.0 - params.alpha())).min(2.0);
+        assert!(max_div <= theoretical + 1e-12);
         Ok(())
+    }
+
+    #[test]
+    fn quantization_rejects_zero_denominator_and_excessive_scale() -> Result<(), DrankingError> {
+        // Rounding edge case: 16 candidates at 0.05 - eps each; M=20 gives M * T(E) > 16
+        // while each individual M * w floors to 0. Must return ZeroQuantizedTotal, never total=0.
+        let mut map = BTreeMap::new();
+        for i in 0u8..16 {
+            map.insert(i, 0.049_999_999_999_999_996);
+        }
+        map.insert(16u8, 0.200_000_000_000_000_07);
+        let state = TrustState::new(map)?;
+        let candidates: BTreeSet<u8> = (0u8..16).collect();
+        let err = quantize_candidate_set(&state, &candidates, 20);
+        assert!(matches!(
+            err,
+            Err(DrankingError::ZeroQuantizedTotal | DrankingError::CandidateMassTooSmall { .. })
+        ));
+
+        // Scales above 2^53 are rejected to preserve exact f64 representation and prevent overflow.
+        assert!(matches!(
+            quantize_global(&state, u64::MAX),
+            Err(DrankingError::ScaleOutOfRange { .. })
+        ));
+        assert!(matches!(
+            quantize_global(&state, (1u64 << 57) - 16),
+            Err(DrankingError::ScaleOutOfRange { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_aggregation_guards_overflow_and_strict_law1() -> Result<(), DrankingError> {
+        let metering = ServiceMetering::new(2.0, 1.0)?;
+        let overflow_r = mk_receipt(0, 1, 1, 1, f64::MAX, 1);
+        assert_eq!(
+            aggregate_receipts(&[overflow_r], metering, 1.0),
+            Err(DrankingError::WeightOverflow)
+        );
+
+        // Two finite providers summing past f64::MAX must return WeightOverflow, not [0, 0].
+        let m1 = ServiceMetering::new(1.0, 1.0)?;
+        let r1 = mk_receipt(0, 1, 1, 1, f64::MAX, 1);
+        let r2 = mk_receipt(0, 2, 1, 2, f64::MAX, 2);
+        assert_eq!(
+            aggregate_receipts(&[r1, r2], m1, 1.0),
+            Err(DrankingError::WeightOverflow)
+        );
+
+        // Row weights [9, 18, 1] can round slightly above 1.0 on naive division; must hold <= 1.0.
+        let mat = aggregate_receipts(
+            &[
+                mk_receipt(0, 1, 1, 1, 9.0, 1),
+                mk_receipt(0, 2, 1, 2, 18.0, 2),
+                mk_receipt(0, 3, 1, 3, 1.0, 3),
+            ],
+            m1,
+            1.0,
+        )?;
+        assert!(mat.row_sum(&0) <= 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn deserialization_enforces_all_type_invariants() {
+        assert!(serde_json::from_str::<TrustParams>(r#"{"alpha":1.0,"gamma":0.5}"#).is_err());
+        assert!(serde_json::from_str::<TrustParams>(r#"{"alpha":0.5,"gamma":-0.1}"#).is_err());
+        assert!(serde_json::from_str::<Anchor<u8>>(r#"{"weights":{}}"#).is_err());
+        assert!(serde_json::from_str::<TrustState<u8>>(r#"{"weights":{"0":0.5}}"#).is_err());
+        assert!(serde_json::from_str::<ServiceMetering>(
+            r#"{"relay_weight":-1.0,"store_weight":1.0}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<NormalizedMatrix<u8>>(
+            r#"{"rows":{"0":{"1":0.7,"2":0.7}}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<QuantizedWeights<u8>>(
+            r#"{"scale":16,"weights":{"0":5},"total":0}"#
+        )
+        .is_err());
     }
 }

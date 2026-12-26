@@ -7,8 +7,10 @@
 //! independent of arrival order.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::error::DrankingError;
 
@@ -24,11 +26,26 @@ pub enum ServiceKind {
     Store,
 }
 
+#[derive(Deserialize)]
+struct RawServiceMetering {
+    relay_weight: f64,
+    store_weight: f64,
+}
+
 /// Published per-service metering weights (`mu_relay`, `mu_store`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawServiceMetering")]
 pub struct ServiceMetering {
     relay_weight: f64,
     store_weight: f64,
+}
+
+impl TryFrom<RawServiceMetering> for ServiceMetering {
+    type Error = DrankingError;
+
+    fn try_from(raw: RawServiceMetering) -> Result<Self, Self::Error> {
+        Self::new(raw.relay_weight, raw.store_weight)
+    }
 }
 
 impl ServiceMetering {
@@ -68,7 +85,9 @@ pub struct FreshnessKey<Id> {
 
 /// An upstream-verified service receipt ready for deterministic aggregation.
 ///
-/// Cryptographic signature verification occurs upstream before constructing this type.
+/// Cryptographic signature verification and canonical digest binding over all
+/// payload fields (`key`, `provider`, `kind`, `units`) occur upstream before
+/// constructing this type.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValidatedReceipt<Id> {
     /// Freshness key `(beneficiary, epoch, nonce)`.
@@ -83,13 +102,53 @@ pub struct ValidatedReceipt<Id> {
     pub digest: [u8; 32],
 }
 
+#[derive(Deserialize)]
+struct RawNormalizedMatrix<Id: Ord> {
+    rows: BTreeMap<Id, BTreeMap<Id, f64>>,
+}
+
 /// Row sub-stochastic normalized receipt matrix `C_k` (Law 1).
 ///
 /// Invariant: for every row `b`, all entries `C[b, a]` are finite and `>= 0.0`,
 /// and `sum_a C[b, a] <= 1.0`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    try_from = "RawNormalizedMatrix<Id>",
+    bound(deserialize = "Id: Ord + Deserialize<'de>")
+)]
 pub struct NormalizedMatrix<Id: Ord> {
     rows: BTreeMap<Id, BTreeMap<Id, f64>>,
+}
+
+impl<Id: Ord> TryFrom<RawNormalizedMatrix<Id>> for NormalizedMatrix<Id> {
+    type Error = DrankingError;
+
+    fn try_from(raw: RawNormalizedMatrix<Id>) -> Result<Self, Self::Error> {
+        let mut validated = BTreeMap::new();
+        for (beneficiary, row) in raw.rows {
+            let mut clean_row = BTreeMap::new();
+            let mut sum = 0.0;
+            for (provider, w) in row {
+                if !w.is_finite() || w < 0.0 {
+                    return Err(DrankingError::InvalidWeight(w));
+                }
+                if w > 0.0 {
+                    sum += w;
+                    if !sum.is_finite() {
+                        return Err(DrankingError::WeightOverflow);
+                    }
+                    clean_row.insert(provider, w);
+                }
+            }
+            if sum > 1.0 {
+                return Err(DrankingError::InvalidMatrixRowSum(sum));
+            }
+            if !clean_row.is_empty() {
+                validated.insert(beneficiary, clean_row);
+            }
+        }
+        Ok(Self { rows: validated })
+    }
 }
 
 impl<Id: Ord> Default for NormalizedMatrix<Id> {
@@ -111,7 +170,12 @@ impl<Id: Ord> NormalizedMatrix<Id> {
         self.rows.iter()
     }
 
-    /// Looks up normalized weight `C_k[beneficiary, provider]` (0.0 if absent).
+    /// Looks up the sparse row for `beneficiary` in `O(log N)` time.
+    pub fn row(&self, beneficiary: &Id) -> Option<&BTreeMap<Id, f64>> {
+        self.rows.get(beneficiary)
+    }
+
+    /// Looks up normalized weight `C_k[beneficiary, provider]` (`0.0` if absent).
     pub fn get(&self, beneficiary: &Id, provider: &Id) -> f64 {
         self.rows
             .get(beneficiary)
@@ -128,11 +192,13 @@ impl<Id: Ord> NormalizedMatrix<Id> {
             .unwrap_or(0.0)
     }
 
-    /// Collects all distinct node identifiers appearing as row or column indices.
-    pub fn support(&self) -> impl Iterator<Item = &Id> {
-        self.rows
-            .keys()
-            .chain(self.rows.values().flat_map(|row| row.keys()))
+    /// Collects the deduplicated set of node identifiers appearing as row or column indices.
+    pub fn support(&self) -> BTreeSet<&Id> {
+        let mut set: BTreeSet<&Id> = self.rows.keys().collect();
+        for row in self.rows.values() {
+            set.extend(row.keys());
+        }
+        set
     }
 }
 
@@ -178,6 +244,52 @@ fn deduplicate_fail_closed<'a, Id: Ord + Clone>(
     Ok(surviving)
 }
 
+/// Normalizes a single raw row by `max(w_max, row_sum)` while guaranteeing `sum <= 1.0`.
+///
+/// If floating-point division rounds the row sum slightly above `1.0` (e.g., `[9, 18, 1]`),
+/// every entry is scaled down defensively so Law 1 holds strictly in IEEE-754 arithmetic.
+fn normalize_row<Id: Ord>(
+    row: BTreeMap<Id, f64>,
+    w_max: f64,
+) -> Result<BTreeMap<Id, f64>, DrankingError> {
+    let mut row_sum = 0.0;
+    for &w in row.values() {
+        row_sum += w;
+        if !row_sum.is_finite() {
+            return Err(DrankingError::WeightOverflow);
+        }
+    }
+    let denom = w_max.max(row_sum);
+    if !denom.is_finite() || denom <= 0.0 {
+        return Err(DrankingError::WeightOverflow);
+    }
+
+    let mut norm_row: BTreeMap<Id, f64> = row
+        .into_iter()
+        .filter_map(|(provider, w)| {
+            let v = w / denom;
+            (v > 0.0).then_some((provider, v))
+        })
+        .collect();
+
+    // Guard against IEEE-754 rounding pushing `sum(w / denom)` to `1.0 + eps`.
+    let norm_sum: f64 = norm_row.values().sum();
+    if norm_sum > 1.0 {
+        for v in norm_row.values_mut() {
+            *v /= norm_sum;
+        }
+        // In the rare event a second division still rounds above 1.0, step down by 1 ULP.
+        if norm_row.values().sum::<f64>() > 1.0 {
+            let factor = 1.0 - f64::EPSILON;
+            for v in norm_row.values_mut() {
+                *v *= factor;
+            }
+        }
+    }
+
+    Ok(norm_row)
+}
+
 /// Deterministically aggregates validated receipts into a Law 1 row sub-stochastic matrix `C_k`.
 ///
 /// Applies `C_k[b, a] = W_k[b, a] / max(w_max, sum_{a'} W_k[b, a'])`.
@@ -196,22 +308,23 @@ pub fn aggregate_receipts<Id: Ord + Clone>(
     let mut raw: BTreeMap<Id, BTreeMap<Id, f64>> = BTreeMap::new();
     for receipt in unique {
         let val = metering.weight(receipt.kind) * receipt.units;
+        if !val.is_finite() {
+            return Err(DrankingError::WeightOverflow);
+        }
         if val > 0.0 {
             let row = raw.entry(receipt.key.beneficiary.clone()).or_default();
             let cell = row.entry(receipt.provider.clone()).or_insert(0.0);
             *cell += val;
+            if !cell.is_finite() {
+                return Err(DrankingError::WeightOverflow);
+            }
         }
     }
 
     let mut normalized: BTreeMap<Id, BTreeMap<Id, f64>> = BTreeMap::new();
     for (beneficiary, row) in raw {
-        let row_sum: f64 = row.values().sum();
-        let denom = w_max.max(row_sum);
-        if denom > 0.0 {
-            let norm_row: BTreeMap<Id, f64> = row
-                .into_iter()
-                .map(|(provider, w)| (provider, w / denom))
-                .collect();
+        let norm_row = normalize_row(row, w_max)?;
+        if !norm_row.is_empty() {
             normalized.insert(beneficiary, norm_row);
         }
     }
