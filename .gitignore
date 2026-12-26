@@ -1,44 +1,63 @@
-# Rust
+# Root-level whitelist: ignore all untracked files and directories at the
+# repository root unless explicitly allowed below.
+/*
+
+# Allowed top-level directories
+!/.cargo/
+!/.github/
+!/assets/
+!/ci/
+!/contrib/
+!/crates/
+!/docker/
+!/docs/
+!/examples/
+!/papers/
+
+# Allowed top-level files
+!/.dockerignore
+!/.gitignore
+!/CODE_OF_CONDUCT.md
+!/CONTRIBUTING.md
+!/Cargo.lock
+!/Cargo.toml
+!/Dockerfile.wasmtest
+!/LICENSE
+!/Makefile
+!/README.md
+!/ROADMAP.md
+!/SECURITY.md
+!/UPGRADING.md
+!/cliff.toml
+!/deny.toml
+!/install.sh
+!/llms.txt
+!/rust-toolchain.toml
+!/rustfmt.toml
+!/taplo.toml
+!/typos.toml
+
+# Nested build artifacts and local caches inside allowed directories
 target/
-config.yaml
 config*.yaml
 **/*.rs.bk
 **/*.ipynb
+.ipynb_checkpoints/
 **/*.js
 **/*.mjs
 !crates/webview/src/browser_runtime.mjs
 !crates/webview/src/browser_runtime_transforms.mjs
 !crates/webview/src/browser_runtime_transforms.test.mjs
-.ipynb_checkpoints
-# Local environment configuration
-.envrc
+
+# Local environment, test, and OS artifacts inside allowed directories
 .env
-debug
-# Local scratch documents, never tracked (the published book is docs/)
-dev_docs
-# project
-.vscode/
-# Per-developer Claude state may contain local tool/session configuration.
-.claude/
-
-# Tests
+.envrc
 *.log
-
-# Local scripts and edge workers are allowed in the worktree but should not be tracked.
-scripts/
-workers/
-
-# OS related
-### MacOS ###
 .DS_Store
-
+nohup.out
 pkg/
 tmp/
 data/
-nohup.out
-config.yaml
-
-# wasm-pack related
 dist/
 node_modules/
 .playwright-cli/
