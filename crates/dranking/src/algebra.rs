@@ -227,11 +227,6 @@ fn canonicalize_simplex<Id: Ord>(
     if (sum - 1.0).abs() > MASS_TOLERANCE {
         return Err(DrankingError::NonUnitMass(sum));
     }
-    if (sum - 1.0).abs() > 0.0 {
-        for w in clean.values_mut() {
-            *w /= sum;
-        }
-    }
     Ok(clean)
 }
 
@@ -261,10 +256,10 @@ pub(crate) fn self_retain_flux<Id: Ord + Clone>(
         }
         let mut row_sum = 0.0;
         if let Some(row) = matrix.row(b) {
-            for (a, &c_ba) in row {
-                row_sum += c_ba;
-                if c_ba > 0.0 {
-                    *flux.entry(a.clone()).or_insert(0.0) += c_ba * tb;
+            for (a, &edge_weight) in row {
+                row_sum += edge_weight;
+                if edge_weight > 0.0 {
+                    *flux.entry(a.clone()).or_insert(0.0) += edge_weight * tb;
                 }
             }
         }
@@ -366,12 +361,12 @@ pub fn blocklisted_self_retaining_step<Id: Ord + Clone>(
         }
         let mut restricted_row_sum = 0.0;
         if let Some(row) = matrix.row(b) {
-            for (a, &c_ba) in row {
-                if blocklist.contains(a) || c_ba <= 0.0 {
+            for (a, &edge_weight) in row {
+                if blocklist.contains(a) || edge_weight <= 0.0 {
                     continue;
                 }
-                restricted_row_sum += c_ba;
-                let contrib = c_ba * tb;
+                restricted_row_sum += edge_weight;
+                let contrib = edge_weight * tb;
                 *flux.entry(a.clone()).or_insert(0.0) += contrib;
                 flow_total += contrib;
             }

@@ -272,19 +272,22 @@ fn normalize_row<Id: Ord>(
         })
         .collect();
 
-    // Guard against IEEE-754 rounding pushing `sum(w / denom)` to `1.0 + eps`.
+    // Guard against IEEE-754 rounding pushing `sum(w / denom)` above `1.0`
+    // (e.g., 25 equal weights where `25 * (1.0 / 25.0) = 1.0 + 2^-52`).
     let norm_sum: f64 = norm_row.values().sum();
     if norm_sum > 1.0 {
         for v in norm_row.values_mut() {
             *v /= norm_sum;
         }
-        // In the rare event a second division still rounds above 1.0, step down by 1 ULP.
-        if norm_row.values().sum::<f64>() > 1.0 {
-            let factor = 1.0 - f64::EPSILON;
+        // Step each positive entry down by 1 ULP until strict `sum <= 1.0` holds.
+        while norm_row.values().sum::<f64>() > 1.0 {
             for v in norm_row.values_mut() {
-                *v *= factor;
+                if *v > 0.0 {
+                    *v = f64::from_bits(v.to_bits().saturating_sub(1));
+                }
             }
         }
+        norm_row.retain(|_, v| *v > 0.0);
     }
 
     Ok(norm_row)

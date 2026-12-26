@@ -52,8 +52,11 @@ impl<Id: Ord> TryFrom<RawQuantizedWeights<Id>> for QuantizedWeights<Id> {
                 max_scale: MAX_QUANTIZE_SCALE,
             });
         }
+        if raw.weights.values().any(|&w| w > raw.scale) {
+            return Err(DrankingError::InvalidQuantizedWeights);
+        }
         let sum: u128 = raw.weights.values().map(|&w| u128::from(w)).sum();
-        if sum == 0 || sum != u128::from(raw.total) {
+        if sum == 0 || sum > u128::from(raw.scale) || sum != u128::from(raw.total) {
             return Err(DrankingError::InvalidQuantizedWeights);
         }
         Ok(Self {

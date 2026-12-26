@@ -363,7 +363,8 @@ mod tests {
             Err(DrankingError::WeightOverflow)
         );
 
-        // Row weights [9, 18, 1] can round slightly above 1.0 on naive division; must hold <= 1.0.
+        // Row weights [9, 18, 1] and 25 equal weights both round > 1.0 on naive division;
+        // must hold <= 1.0 strictly and survive serde round-trip.
         let mat = aggregate_receipts(
             &[
                 mk_receipt(0, 1, 1, 1, 9.0, 1),
@@ -374,11 +375,21 @@ mod tests {
             1.0,
         )?;
         assert!(mat.row_sum(&0) <= 1.0);
+
+        let twenty_five: Vec<_> = (1u8..=25)
+            .map(|p| mk_receipt(0, p, 1, u64::from(p), 1.0, p))
+            .collect();
+        let mat25 = aggregate_receipts(&twenty_five, m1, 1.0)?;
+        assert!(mat25.row_sum(&0) <= 1.0);
+        let json25 = serde_json::to_string(&mat25).map_err(|_| DrankingError::WeightOverflow)?;
+        let roundtrip25: NormalizedMatrix<u8> =
+            serde_json::from_str(&json25).map_err(|_| DrankingError::WeightOverflow)?;
+        assert_eq!(mat25, roundtrip25);
         Ok(())
     }
 
     #[test]
-    fn deserialization_enforces_all_type_invariants() {
+    fn deserialization_enforces_all_type_invariants_and_idempotence() -> Result<(), DrankingError> {
         assert!(serde_json::from_str::<TrustParams>(r#"{"alpha":1.0,"gamma":0.5}"#).is_err());
         assert!(serde_json::from_str::<TrustParams>(r#"{"alpha":0.5,"gamma":-0.1}"#).is_err());
         assert!(serde_json::from_str::<Anchor<u8>>(r#"{"weights":{}}"#).is_err());
@@ -395,5 +406,23 @@ mod tests {
             r#"{"scale":16,"weights":{"0":5},"total":0}"#
         )
         .is_err());
+        assert!(serde_json::from_str::<QuantizedWeights<u8>>(
+            r#"{"scale":16,"weights":{"0":17},"total":17}"#
+        )
+        .is_err());
+
+        // Simplex serde round-trip must be bit-for-bit idempotent (preserving [2, 3, 2] at M=7).
+        let mut map = BTreeMap::new();
+        map.insert(0u8, 2.0 / 7.0);
+        map.insert(1u8, 3.0 / 7.0);
+        map.insert(2u8, 2.0 / 7.0);
+        let state = TrustState::new(map)?;
+        let json = serde_json::to_string(&state).map_err(|_| DrankingError::WeightOverflow)?;
+        let decoded: TrustState<u8> =
+            serde_json::from_str(&json).map_err(|_| DrankingError::WeightOverflow)?;
+        assert_eq!(state, decoded);
+        let q = quantize_global(&decoded, 7)?;
+        assert_eq!((q.weight(&0), q.weight(&1), q.weight(&2)), (2, 3, 2));
+        Ok(())
     }
 }
