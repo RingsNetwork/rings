@@ -4694,6 +4694,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rings-dranking"
+version = "1.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "stateright",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "rings-identity"
 version = "1.0.1"
 dependencies = [

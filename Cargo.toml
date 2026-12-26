@@ -31,6 +31,7 @@ rings-core = { path = "crates/core", version = "1.0.1", default-features = false
 rings-crypto = { path = "crates/crypto", version = "1.0.1", default-features = false }
 rings-derive = { path = "crates/derive", version = "1.0.1", default-features = false }
 rings-dns-relay = { path = "crates/dns-relay", version = "1.0.1" }
+rings-dranking = { path = "crates/dranking", version = "1.0.1" }
 rings-identity = { path = "crates/identity", version = "1.0.1", default-features = false }
 rings-measure = { path = "crates/measure", version = "1.0.1" }
 rings-network-policy = { path = "crates/network-policy", version = "1.0.1" }

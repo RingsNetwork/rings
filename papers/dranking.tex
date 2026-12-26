@@ -1,5 +1,5 @@
 \documentclass[11pt,letterpaper]{article}
-% A single text column keeps formal definitions and long equations readable.
+% A single text column keeps formal definitions and equations readable.
 \usepackage[margin=24mm]{geometry}
 \usepackage{color}
 \usepackage{cite}
@@ -15,1181 +15,647 @@
 \usepackage{booktabs}
 \usepackage{tabularx}
 \usepackage[english]{babel}
-\usepackage{algorithm}
-\usepackage[noend]{algpseudocode}
 \usepackage{tikz}
 \usetikzlibrary{positioning,arrows}
 \usepackage[hidelinks]{hyperref}
 \usepackage{bookmark}
 \hypersetup{
-  pdftitle={The DRanking Protocol: Verifiable Distributed Ranking and Sybil-Bounded Admission for Structured Peer-to-Peer Networks},
+  pdftitle={The DRanking Protocol: Self-Retaining Trust Propagation for Consensus-Free P2P Reputation},
   pdfauthor={Ryan J. Kung},
-  pdfsubject={Distributed ranking and admission protocol design}
+  pdfsubject={Consensus-free P2P trust propagation and formal verification}
 }
-% Ragged-right table cells avoid stretched spacing in technical descriptions.
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 \setlength{\emergencystretch}{1em}
 
 \newtheorem{definition}{Definition}
-\newtheorem{constraint}{Constraint}
 \newtheorem{assumption}{Assumption}
 \newtheorem{law}{Law}
 \newtheorem{invariant}{Invariant}
 \newtheorem{proposition}{Proposition}
-\newtheorem{obligation}{Obligation}
+\newtheorem{theorem}{Theorem}
+\newtheorem{remark}{Remark}
 
 \author{Ryan~J.~Kung%
 \thanks{Ryan J. Kung can be reached at ryankung@ieee.org.
-Manuscript created February 11, 2023; rewritten August 31, 2026;
-revised September 1, 2026.
-This document supersedes the 2023 draft \emph{The Ranking Protocol}.}}
+Manuscript created February 11, 2023; revised September 1, 2026;
+rewritten and formally verified in Lean 4 on December 23, 2026.
+This document supersedes the earlier global-ledger draft by removing the
+consensus, token, DKG, and IVC layers in favor of a consensus-free,
+edge-enforced P2P reputation core.}}
 \title{The DRanking Protocol:\\[0.3em]
-\large Verifiable Distributed Ranking and Sybil-Bounded Admission\\
-for Structured Peer-to-Peer Networks}
+\large Self-Retaining Trust Propagation for Consensus-Free P2P Reputation}
 \date{}
 
 \begin{document}
 \maketitle
 
 \begin{abstract}
-DRanking converts locally observed peer behavior in an open structured
-peer-to-peer network into a globally agreed, verifiable service weight that
-gates admission to protocol roles.  Identity creation is free, so no
-mechanism bounds adversarial \emph{count}~\cite{Douceur2002}; the protocol
-instead bounds adversarial \emph{weight} and prices it.  The instruments
-are: counterparty-signed service receipts in place of unsigned counters; a
-seed-anchored trust flow
-$t_{k+1}=\alpha C_k^{\mathsf T}t_k+(1-\alpha)s$
-obeying conservation, attenuation, and revocation laws, with a proved bound
-$T_k(A)\le\alpha g/(1-\alpha)$ on Sybil mass; trust-weighted verifiable
-random sortition in place of oracle sampling; a proof-of-authority ledger
-trusted for ordering only, with equivocation proofs as first-class slash
-objects; and a circuit-friendly epoch transition folded by Nova-family
-incrementally verifiable computation, giving constant-cost verification to
-browser nodes.  Rank is soulbound and slashable; reward is a separate
-transferable asset; the authority-to-stake transition is conditioned on a
-security-budget crossover.
+Open structured peer-to-peer networks face zero-cost identity creation, so no
+mechanism bounds adversarial peer count~\cite{Douceur2002}.  Earlier drafts of
+DRanking attempted to couple service reputation with a global BFT ledger,
+dynamic threshold-beacon committees, a two-asset token economy, and recursive
+folding proofs.  Architectural analysis reveals that such
+global machinery lacks downward enforcement over P2P edge routing while
+introducing severe liveness, data-availability, and bootstrap deadlocks.  This
+paper distills DRanking to its consensus-free, token-free core:
+counterparty-signed service receipts propagated via P2P gossip, evaluated
+locally by each peer (or trust domain) from its own chosen anchor vector $s$
+using a \emph{self-retaining damped trust operator}
+$t_{k+1}=\gamma t_k+(1-\gamma)[\alpha(\widehat{C}_k^{\mathsf T}t_k)+(1-\alpha)s]$,
+and enforced directly at the edge through local connection and bandwidth
+choking.  We first exhibit formal counterexamples refuting the memoryless
+sub-stochastic update and the floor-quantization claim of the 2026 draft.  We
+then prove in Lean 4 (zero \texttt{sorry}): exact unit-mass conservation,
+graceful retention across idle and empty epochs, a conditional fractional Sybil
+bound $T_k(A)\le\alpha g/(1-\alpha)$ under an honest anchor ($s(A)=0$) and an
+exogenous domain-local attack-edge budget $g$, fixed-matrix $\ell_1$
+contraction, conditional input-perturbation stability across divergent gossip
+views, local blocklist revocation, and a single-step output quantization bound
+$T(A)/(1-N/M)$.
 \end{abstract}
 
-\noindent\textbf{Keywords:} peer-to-peer networks; service receipts; trust propagation;
-Sybil resistance; verifiable computation.
+\noindent\textbf{Keywords:} peer-to-peer networks; service receipts; trust
+propagation; Sybil bounds; Lean 4 formal verification.
 
 \medskip
-\noindent\textbf{Implementation scope.} Rings 1.0~\cite{RingsWhitepaper2026}
-establishes the cryptographic identity, session delegation
-(\texttt{rings-delegation-v1}), and counterparty-signed service receipt
-(\texttt{rings-service-receipt-v1}) primitives on the wire.  This paper
-specifies the complete Rings 2.0 decentralized trust, Sybil-resistant
-PageRank/EigenTrust propagation, verifiable random sortition, and Nova-folded
-admission layer built directly atop those 1.0 primitives.  See the
-\href{https://github.com/RingsNetwork/rings/blob/master/docs/src/advanced-topic/dranking-service-receipts.md}{repository's service-receipt documentation}.
+\noindent\textbf{Implementation scope and verification.}
+Rings 1.0~\cite{RingsWhitepaper2026} establishes self-certifying identities,
+delegated sessions (\texttt{rings-delegation-v1}), and provisional
+counterparty-signed liveness probe receipts
+(\texttt{rings-service-receipt-v1}).  In DRanking, cheap liveness probes remain
+strictly local ($\mu_{\mathsf{probe}}=0$), while propagated trust operates over
+costly service receipts (\texttt{relay}, \texttt{store}) with distinct
+finalized domain separation.  The core claims of every numbered theorem and proposition in
+Sections~\ref{sec:pathologies}--\ref{sec:quantization} are machine-checked in
+Lean 4 (\texttt{v4.24.0} with Mathlib) with zero \texttt{sorry} (exact scalar
+ratios in Propositions~\ref{prop:takeover} and~\ref{prop:floor-ce} and strict
+positivity in Proposition~\ref{prop:idle} follow directly from the checked
+inequalities); Table~\ref{tab:lean} maps each result to its exact Lean
+declarations.
 
-\section{Introduction}
+\section{Introduction}\label{sec:intro}
 
-The 2023 draft of this protocol scored behavior per identity.  Identities
-are free; every component secured against lying nodes fell to numerous
-nodes.  This rewrite keeps the draft's decomposition --- local evidence,
-global aggregation, sampling, ledger, incentives --- and replaces the
-quantity being secured:
+Classic peer-to-peer overlays such as eMule~\cite{eMule} and
+BitTorrent~\cite{Cohen03} enforce cooperation at the edge: each peer maintains
+one-hop bilateral accounting and chokes uncooperative neighbors.  One-hop
+accounting requires no blockchain, no native token, and no global committee,
+because enforcement resides directly in the provider's own bandwidth and
+routing-table slots.  However, bilateral credit does not compose across hops: a
+well-behaved peer that has served Alice's neighbors still starts at zero with
+Alice, slowing cold start and preventing multi-hop relay selection.
 
-\[
-\begin{array}{rcl}
-\mathsf{cost}(\mathsf{did})&=&0,\\
-|\mathsf{Adv}\cap V|&\leq&\infty,\\
-\mathsf{secure}(|\cdot|)&=&\bot\quad\text{\cite{Douceur2002}},\\[2pt]
-\mathsf{secure}&:=&\mathsf{secure}(T(\cdot)),\\
-T(A)&=&\textstyle\sum_{v\in A}t(v),\\
-\mathsf{claim}&=&\mathsf{price}\bigl(T(\mathsf{Adv})\geq\tfrac13\bigr).
-\end{array}
-\]
+Extending local credit to multi-hop trust propagation~\cite{EigenTrust,PageRank}
+over open networks encounters two opposite traps.  First, embedding reputation
+inside a global BFT ledger with PoS/PoW anchoring, per-epoch dynamic DKG
+beacons, and recursive SNARK verification creates heavy consensus and economic
+dependencies without granting the global committee downward enforcement over
+edge packet forwarding.  Second, naive trust propagation without mass
+conservation, memory, or quantization bounds fails silently under idle periods,
+asymmetric self-dealing, and integer truncation.
 
-Sections~\ref{sec:model}--\ref{sec:economics} construct $t$, its evidence,
-its sampling, its ledger, and its economy; Section~\ref{sec:security}
-tabulates the attack surface.  Each mechanism is a term of
-$\mathsf{price}$.
+This paper takes the minimal consensus-free path:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+\item \textbf{Portable signed receipts, local enforcement.}  Peers exchange
+counterparty-signed service receipts via P2P gossip or set reconciliation,
+verify signatures locally, and enforce admission directly in their own routing,
+relay, and storage queues.
+\item \textbf{Anchor sovereignty and forkability.}  Each peer (or application
+domain) chooses its own normalized anchor vector $s$ (for example, $s=e_u$ for
+a purely subjective view, or a community-maintained seed list).  No global
+consensus is required; if a shared anchor is compromised, peers switch $s$
+locally over the same portable receipt history.
+\item \textbf{Self-retaining damped algebra.}  Replacing memoryless
+sub-stochastic updates with inertia $\gamma\in(0,1)$ and diagonal
+self-retention of unspent row budget eliminates single-epoch wipeout, prevents
+mass evaporation, and slows empty-epoch anchor capture while preserving the
+fractional Sybil upper bound.
+\item \textbf{Explicit security boundaries.}  Rather than disguising hard
+assumptions inside obligations, we state precisely what the algebra proves and
+what remains exogenous: the domain-local attack-edge flow $g$, persistent
+anchor mass $1-\alpha>0$, candidate-set coverage $T_k(E_u)$, and verifiable
+service metering for \texttt{relay} and \texttt{store}.
+\end{enumerate}
 
-\section{Model}\label{sec:model}
+\section{Model and Service Receipts}\label{sec:model}
 
-\begin{definition}[Substrate]\label{def:substrate}
-\[
-\begin{array}{rcl}
-R&=&\mathbb{Z}/2^{160}\mathbb{Z}\quad\text{\cite{Chord,ZaveChordCorrect}},\\
-\mathsf{did}&:&K\to R,\quad\text{self-certifying},\\
-\mathsf{link}&\subseteq&V\times V,\quad\text{authenticated},\\
-\mathsf{msg}&=&\langle m,\sigma_{\mathsf{origin}}\rangle,\\
-\mathsf{cost}(\mathsf{did})&=&0,\\
-\mathsf{cost}(\mathsf{link})&=&\varepsilon>0.
-\end{array}
-\]
+\begin{definition}[Overlay substrate]\label{def:substrate}
+For any finite set $V$ of peer identities mapped onto a structured identifier
+ring $R=\mathbb{Z}/2^{160}\mathbb{Z}$~\cite{Chord,ZaveChordCorrect},
+identity generation is free ($\mathsf{cost}(\mathsf{did})=0$), so there is no
+uniform upper bound on adversarial cardinality $|A|$ across network instances.
+Messages carry origin signatures that the adversary cannot forge for honest
+signers $b\in H=V\setminus A$.
 \end{definition}
 
-\begin{definition}[Epoch]\label{def:epoch}
+\begin{definition}[Service receipt and local graph]\label{def:receipt}
+A counterparty-signed receipt is a tuple
 \[
-\begin{array}{rcl}
-k&\in&\mathbb{N},\qquad
-\mathsf{epoch}(k)=[\,\mathsf{fin}(\Sigma_k),\ \mathsf{fin}(\Sigma_{k+1})\,),\\
-\mathsf{close}(k)&\equiv&
-  \mathsf{elapsed}\geq T_{\mathrm{ep}}
-  \quad\text{(proposer duty)},
-\end{array}
+\rho=\langle\mathsf{dom},\mathsf{srv},a,b,k,n,h_{\mathsf{tx}},\sigma_b\rangle,
 \]
-delimited by ledger finality (Definition~\ref{def:ledger}); the timer
-$T_{\mathrm{ep}}$ is what enables $\mathsf{Next}$ in
-Section~\ref{sec:spec}.
+where $\mathsf{dom}$ is a finalized domain separator,
+$\mathsf{srv}\in\{\mathsf{relay},\mathsf{store}\}$ is a resource-backed service
+kind, $a$ is the service provider, $b$ is the served beneficiary, $k\in\mathbb{N}$
+is the epoch index, $n$ is a per-$(b,k)$ nonce, $h_{\mathsf{tx}}$ binds the
+service transcript digest, and $\sigma_b$ is $b$'s signature (or delegated
+session signature).  Each local evaluator verifies $\sigma_b$, deduplicates
+$(b,k,n)$ within its configured receipt window (if two distinct valid receipts
+share the same freshness key $(b,k,n)$, the evaluator deterministically rejects
+the conflicting key so aggregation over a fixed window is order-independent),
+and aggregates valid receipts
+into a non-negative matrix $W_k\in\mathbb{R}_{\ge 0}^{V\times V}$ with row
+normalization cap $w_{\max}>0$:
+\begin{equation}\label{eq:law1}
+C_k[b,a]=\frac{W_k[b,a]}{\max\bigl(w_{\max},\,\sum_{a'\in V}W_k[b,a']\bigr)}.
+\end{equation}
 \end{definition}
 
-\begin{assumption}[Adversary]\label{asm:adversary}
-\[
-\begin{array}{rcl}
-|\mathsf{Adv}|&\leq&\infty,\\
-\mathsf{collude},\ \mathsf{grind},\ \mathsf{patience}&\in&
-  \mathsf{Cap}(\mathsf{Adv}),\\
-\mathsf{byzantine}&\in&\mathsf{Cap}(\mathsf{Adv}),\\
-\mathsf{forge}(\sigma_h),\ h\notin\mathsf{Adv}&\notin&
-  \mathsf{Cap}(\mathsf{Adv}),\\
-\mathsf{break}(\mathsf{VRF})&\notin&\mathsf{Cap}(\mathsf{Adv}).
-\end{array}
-\]
-\end{assumption}
+\begin{law}[Row sub-stochasticity]\label{law:substoch}
+For every $b,a\in V$, $C_k[b,a]\ge 0$ and $\sum_{a'\in V}C_k[b,a']\le 1$.
+\end{law}
 
-\begin{assumption}[Honest weight]\label{asm:honest-weight}
-\[
-T_k(\mathsf{Adv})\;<\;\tfrac13\,T_k(V)\qquad\forall k.
-\]
-No bound is assumed on $|\mathsf{Adv}|$.
-\end{assumption}
+\begin{remark}[Separation of liveness probes]\label{rem:probes}
+Rings 1.0 ships provisional liveness probe receipts
+(\texttt{rings-service-receipt-v1}).  Because answering a probe costs negligible
+bandwidth, including random-peer probes in $W_k$ lets a cheap Sybil flood
+capture an arbitrary fraction of honest outbound rows.  DRanking sets
+$\mu_{\mathsf{probe}}=0$ in $W_k$: probes remain strictly local for peer
+liveness and local slot ordering, whereas $W_k$ consumes only resource-backed
+\texttt{relay} and \texttt{store} receipts under distinct finalized domain
+separators.  Verifiable metering and anti-collusion transcript design for
+\texttt{relay} and \texttt{store} are protocol-layer prerequisites outside the
+trust-algebra proofs below.
+\end{remark}
 
 \begin{figure}[htbp]
 \centering
 \begin{tikzpicture}[>=latex,
-  box/.style={draw,minimum width=1.35cm,minimum height=.52cm,
+  box/.style={draw,minimum width=2.1cm,minimum height=.62cm,
     align=center,font=\footnotesize}]
-\node[box] (w) {$W_k$};
-\node[box,right=0.62cm of w] (f) {$F$};
-\node[box,right=0.62cm of f] (t) {$t_{k+1}$};
-\node[box,right=0.62cm of t] (sig) {$\Sigma_{k+1}$};
-\node[box,below=0.55cm of sig] (qc) {$\mathsf{QC}_{2/3}$};
-\node[box,below=0.55cm of t] (com) {committee};
-\node[box,below=0.55cm of f] (sor) {sortition};
-\node[box,below=0.55cm of w] (b) {$B_{k+1}$};
-\draw[->] (w) -- node[above,font=\scriptsize]{$\S\ref{sec:receipts}$} (f);
-\draw[->] (f) -- node[above,font=\scriptsize]{$\S\ref{sec:trust}$} (t);
-\draw[->] (t) -- (sig);
-\draw[->] (sig) -- node[right,font=\scriptsize]{$\S\ref{sec:ledger}$} (qc);
-\draw[->] (qc.south) -- ++(0,-0.3) -| (b.south);
-\draw[->] (b) -- node[above,font=\scriptsize]{$\S\ref{sec:sampling}$} (sor);
-\draw[->] (sor) -- (com);
-\draw[->] (com) -- (qc);
-\draw[->] (t) -- (sor);
+\node[box] (r) {Signed Receipts\\(\texttt{relay}/\texttt{store})};
+\node[box,right=0.75cm of r] (g) {Gossip / Sync\\\& Local Verify};
+\node[box,right=0.75cm of g] (op) {Self-Retaining\\Update (\S\ref{sec:algebra})};
+\node[box,right=0.75cm of op] (e) {Edge Enforcement\\(Route / Choke)};
+\node[box,below=0.6cm of op] (s) {Local Anchor $s$\\\& Blocklist $\mathsf{sl}$};
+\draw[->] (r) -- (g);
+\draw[->] (g) -- node[above,font=\scriptsize]{$C_k$} (op);
+\draw[->] (s) -- (op);
+\draw[->] (op) -- node[above,font=\scriptsize]{$t_{k+1}$} (e);
 \end{tikzpicture}
-\caption{Epoch cycle: receipts fold into trust, trust seats the
-committee, the committee finalizes the ledger and threshold-signs the
-beacon.}
-\label{fig:cycle}
+\caption{Consensus-free DRanking pipeline executed locally by each peer or
+trust domain.  No global ledger, token, or committee sits in the loop.}
+\label{fig:pipeline}
 \end{figure}
 
-\section{Service Receipts}\label{sec:receipts}
+\section{Pathologies of the 2026 Baseline Model}\label{sec:pathologies}
 
-Unsigned counters are first-person testimony; aggregated, they are hearsay.
-The unit of evidence is a countersigned receipt.
-
-\begin{definition}[Receipt]\label{def:receipt}
-\[
-\rho=\langle\mathsf{srv},a,b,k,n,\sigma_b\rangle,
-\]
-\[
-\begin{array}{rcl}
-\mathsf{srv}&\in&\{\mathsf{relay},\mathsf{store},\mathsf{probe}\},\\
-a&=&\text{server},\quad b=\text{signer/served},\\
-\mathsf{valid}(\rho)&\equiv&
-  \mathsf{Vrfy}(k_b,\sigma_b,\mathsf{srv}\Vert a\Vert b\Vert k\Vert n)=\top\\
-&&\land\ (b,k,n)\ \text{fresh within}\ P_k,
-\end{array}
-\]
-freshness scoped to the epoch-$k$ input block $P_k$
-(Definition~\ref{def:input-block}): the tuple carries $k$, so no
-cross-epoch nonce state exists.
-\end{definition}
-
-\begin{proposition}[Forgery surface]\label{prop:forgery}
-\[
-\mathsf{valid}(\rho)\land b\notin\mathsf{Adv}
-\;\Rightarrow\;
-\rho\ \text{issued by}\ b.
-\]
-\begin{proof}
-Immediate from
-$\mathsf{forge}(\sigma_b)\notin\mathsf{Cap}(\mathsf{Adv})$
-(Assumption~\ref{asm:adversary}).  Manufacturable receipts are exactly
-those with $b\in\mathsf{Adv}$ (self-dealing); these are neutralized by
-signer-trust weighting (Section~\ref{sec:trust}).
-\end{proof}
-\end{proposition}
-
-\begin{definition}[Receipt graph]\label{def:graph}
-\[
-\begin{array}{rcl}
-\mathsf{val}(\rho)&=&\mu_{\mathsf{srv}(\rho)}\cdot
-  \mathsf{units}(\rho),\quad\mu\ \text{published per kind},\\
-W_k&\in&\mathbb{R}_{\geq0}^{V\times V},\\
-W_k[b,a]&=&\textstyle\sum\{\mathsf{val}(\rho):
-  \rho\ \text{valid},\ \mathsf{sig}\ b,\ \mathsf{srv}\ a,\ \mathsf{ep}\ k\},\\
-W_k[b,\cdot]\,\mathbf{1}&\leq&w_{\max}.
-\end{array}
-\]
-\end{definition}
-
-The cap makes countersigning a budgeted act; the protocol certifies
-performed service, never synthetic load
-(cf.\ Constraint~\ref{con:anchors}).
-
-\paragraph{Rings 1.0 cryptographic foundation and 2.0 progression.}
-Rings 1.0~\cite{RingsWhitepaper2026} ships the foundational countersigned
-service-receipt primitive (\texttt{rings-service-receipt-v1}), signed by
-distinct provider and beneficiary account roles over a domain-separated
-transcript binding the overlay identifier, epoch, fresh nonce, and the digests
-of the exact signed request and completion transactions, with separated live
-collection and cryptographic verification predicates and bounded local evidence
-retention.  Rings 2.0 lifts these 1.0 counterparty-signed receipts directly into
-finalized input blocks $P_k$ (Definition~\ref{def:input-block}), activating
-global receipt-graph aggregation $W_k$, seed-anchored trust propagation,
-trust-weighted VRF committee sortition, and Nova-folded ledger finality.
-
-\section{Trust Algebra}\label{sec:trust}
-
-\begin{definition}[Seed vector]\label{def:seed}
-\[
-\begin{array}{rcl}
-s&\in&[0,1]^{V},\qquad
-\textstyle\sum_v s_v=1,\\
-\mathsf{supp}(s)&=&S\quad\text{(authority set)}.
-\end{array}
-\]
-\end{definition}
-
-\begin{law}[Conservation]\label{law:conservation}
-\[
-C_k[b,a]=\frac{W_k[b,a]}{\max\bigl(w_{\max},\ W_k[b,\cdot]\,\mathbf{1}\bigr)},
-\qquad
-C_k[b,\cdot]\,\mathbf{1}\leq1.
-\]
-\end{law}
-
-\begin{law}[Attenuation]\label{law:attenuation}
-\[
-\alpha\in(0,1),\qquad
-\mathsf{flow}(\ell\ \text{hops})\leq\alpha^{\ell}.
-\]
-\end{law}
-
-\begin{law}[Revocation]\label{law:revocation}
-\[
-\begin{array}{rcl}
-\mathsf{slash}(v)&\Rightarrow&
-  v\notin\mathsf{carrier}:\ \text{$v$ is excluded from}\\
-&&\text{the vector, the columns \emph{and} rows}\\
-&&\text{of $C$, and the seed vector $s$},\\
-t_{k+1}&=&f(W_k,t_k)\quad\text{(re-derived per epoch)},\\
-s\restriction_{V\setminus\mathsf{sl}}&&
-  \text{un-renormalized: a slashed seed's}\\
-&&\text{share burns; re-endorsement is a}\\
-&&\text{threshold op (Def.~\ref{def:threshold})}.
-\end{array}
-\]
-Without the column and seed restrictions the slash is cosmetic: receipts
-naming $v$ as server, or a fixed $s_v>0$, would re-grant mass to $v$ one
-epoch later.
-\end{law}
-
-\begin{definition}[Trust update]\label{def:update}
-\begin{equation}\label{eq:update}
-t_{k+1}=\alpha\,C_k^{\mathsf T}t_k+(1-\alpha)\,s .
+The 2026 draft updated trust via the memoryless iteration
+\begin{equation}\label{eq:baseline}
+t_{k+1}=\alpha\,C_k^{\mathsf T}t_k+(1-\alpha)\,s,
 \end{equation}
-One power-iteration step per epoch toward
-$t^{*}=(1-\alpha)(I-\alpha C^{\mathsf T})^{-1}s$
-\cite{PageRank,EigenTrust}; the fixpoint is approached along chain time,
-never computed within an epoch (cf.\ Definition~\ref{def:step}).
-\end{definition}
+paired with sub-stochastic normalization~\eqref{eq:law1} and floor quantization
+$\hat{t}_k=\lfloor 2^\phi t_k\rfloor$.  Formalizing~\eqref{eq:baseline} in
+Lean 4 exposes three structural failures.
 
-\begin{invariant}[Mass]\label{inv:mass}
-\[
-\textstyle\sum_v t_0(v)=1
-\;\Rightarrow\;
-\textstyle\sum_v t_k(v)\leq1\quad\forall k.
-\]
+\begin{proposition}[Single-epoch memoryless wipeout]\label{prop:wipeout}
+Under~\eqref{eq:baseline}, if any non-anchor peer $v$ ($s(v)=0$) receives no
+incoming receipts during epoch $k$ ($C_k[b,v]=0$ for all $b\in V$), then
+$t_{k+1}(v)=0$ regardless of its prior standing $t_k(v)$.
+\end{proposition}
+
 \begin{proof}
-\[
-\begin{aligned}
-\textstyle\sum_v t_{k+1}(v)
-&=\alpha\,\mathbf{1}^{\mathsf T}C_k^{\mathsf T}t_k+(1-\alpha)\\
-&\leq\alpha\,\mathbf{1}^{\mathsf T}t_k+(1-\alpha)
-\quad\text{(Law~\ref{law:conservation})}\\
-&\leq\alpha+(1-\alpha)=1
-\quad\text{(induction)}.
-\end{aligned}
-\]
+Direct expansion of~\eqref{eq:baseline} gives
+$t_{k+1}(v)=\alpha\sum_b 0\cdot t_k(b)+(1-\alpha)\cdot 0=0$.
 \end{proof}
-\end{invariant}
 
-\begin{proposition}[Sybil influence bound]\label{prop:sybil-bound}
-Partition $V=H\uplus A$, $S\subseteq H$.  Let
+Proposition~\ref{prop:wipeout} contradicts the baseline claim of geometric
+decay during idle periods: a single missed epoch wipes accumulated rank to
+zero.
+
+\begin{proposition}[Sub-stochastic mass evaporation]\label{prop:takeover}
+Let $V=\{0,1,2\}$ with anchor $s=(1,0,0)$, adversary set $A=\{2\}$, damping
+$\alpha=9/10$, and row sub-stochastic matrix $C$ given by $C[0,2]=1/10$,
+$C[2,2]=1$, and $0$ elsewhere.  Starting from $t_0=s$ (where $g_0=0.1$), for every epoch $k\ge 1$:
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
+\item the honest-to-adversary attack flow is only $g_k=0.01$,
+\item absolute adversarial mass satisfies $T_k(A)=0.09\ll 1/3$, yet
+\item honest mass evaporates to $T_k(H)=0.10$, pushing the relative adversarial
+share to $T_k(A)/T_k(V)=9/19\approx 47.37\%>1/3$.
+\end{enumerate}
+\end{proposition}
+
+Proposition~\ref{prop:takeover} shows that bounding absolute mass
+$T_k(A)\le\alpha g/(1-\alpha)$ does not prevent relative takeover when
+under-utilized honest rows lose mass while self-dealing adversaries saturate
+$w_{\max}$.  Redirecting unspent row mass $d_k(b)=1-\sum_a C_k[b,a]$ directly
+to the anchor $s$ with inertia $\gamma\in(0,1)$,
 \[
-g_k=\sum_{b\in H,\,a\in A}C_k[b,a]\,t_k(b),\qquad
-g=\sup_k g_k .
+t_{k+1}=\gamma\,t_k+(1-\gamma)\Bigl[\alpha\bigl(C_k^{\mathsf T}t_k+\langle d_k,t_k\rangle s\bigr)+(1-\alpha)s\Bigr],
 \]
-Then
+restores $\sum_v t_k(v)=1$, but introduces a third pathology:
+on empty epochs ($C_k=0$) with anchor support $S=\mathsf{supp}(s)$ and initial
+anchor share $B_k=T_k(S)$, anchor mass evolves as
+$B_{k+m}=1-(1-B_k)\gamma^m$.  With $\gamma=0.7$, even from a hypothetical
+fully decentralized state ($B_k=0$), $10$ empty epochs add $97.18\%$ anchor
+mass.
+
+\section{Self-Retaining Damped Trust Algebra}\label{sec:algebra}
+
+To eliminate single-epoch wipeout, preserve exact unit mass, and avoid rapid
+anchor recapture during quiet epochs, we combine inertia $\gamma\in(0,1)$ with
+diagonal self-retention of unspent row budget.
+
+\begin{definition}[Self-retaining stochastic matrix]\label{def:selfretain}
+Given row sub-stochastic $C_k$ (Law~\ref{law:substoch}), define
+\begin{equation}\label{eq:ceff}
+\widehat{C}_k[b,a]=C_k[b,a]+\Bigl(1-\sum_{a'\in V}C_k[b,a']\Bigr)\mathbf{1}_{a=b}.
+\end{equation}
+Every row of $\widehat{C}_k$ is non-negative and sums identically to $1$.
+\end{definition}
+
+\begin{definition}[Self-retaining damped update]\label{def:srupdate}
+Let $s\in\mathbb{R}_{\ge 0}^V$ satisfy $\sum_{v\in V}s(v)=1$, and fix
+$\gamma\in(0,1)$ and $\alpha\in(0,1)$.  Starting from $t_0=s$, define
+\begin{equation}\label{eq:sr}
+t_{k+1}(a)=\gamma\,t_k(a)+(1-\gamma)\Bigl[\alpha\sum_{b\in V}\widehat{C}_k[b,a]\,t_k(b)+(1-\alpha)\,s(a)\Bigr].
+\end{equation}
+\end{definition}
+
+\begin{theorem}[Non-negativity and exact unit mass]\label{thm:mass}
+If $t_k\ge 0$ and $\sum_{v\in V}t_k(v)=1$, then $t_{k+1}\ge 0$ and
+$\sum_{v\in V}t_{k+1}(v)=1$.  By induction from $t_0=s$, total trust mass is
+identically $1$ for all $k\in\mathbb{N}$.
+\end{theorem}
+
+\begin{proposition}[Empty-epoch retention and no single-epoch wipeout]\label{prop:idle}
+For every $v\in V$:
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
+\item Regardless of incoming receipts, $t_{k+1}(v)\ge\gamma\,t_k(v)>0$ whenever
+$t_k(v)>0$.
+\item On an empty epoch ($C_k=0$), $\widehat{C}_k=I$, so
 \[
-T_k(A)=\sum_{v\in A}t_k(v)\;\leq\;\frac{\alpha\,g}{1-\alpha}
-\qquad\forall k.
+t_{k+1}(v)=\rho\,t_k(v)+(1-\rho)\,s(v),
+\qquad \rho=\gamma+(1-\gamma)\alpha.
 \]
-\begin{proof}
-$S\cap A=\varnothing$ kills the seed term over $A$.  Splitting
-\eqref{eq:update} by origin region and applying
-Law~\ref{law:conservation} to internal circulation,
+\end{enumerate}
+\end{proposition}
+
+With $\alpha=0.90$ and $\gamma=0.70$, the per-epoch anchor pull on an empty
+epoch drops from $1-\gamma=30\%$ (seed-redirect) to
+$(1-\gamma)(1-\alpha)=3\%$.  Over $m$ consecutive empty epochs from anchor
+share $B_k=T_k(\mathsf{supp}(s))$, anchor mass evolves as
+$B_{k+m}=1-(1-B_k)\rho^m$.  Because $t_0=s$ implies
+$B_k\ge 1-\alpha+\alpha\gamma^k$, any reachable state satisfies
+$B_{k+10}\ge 1-0.9\rho^{10}\approx 33.63\%$ after $10$ empty epochs, while the
+hypothetical $B_0=0$ stress state maximizes the \emph{incremental} capture
+($26.26\%$ vs.\ $97.18\%$ under seed-redirect).  In either case, $B_{k+m}\to 1$
+as $m\to\infty$ unless epoch advancement is activity-clocked.
+
+\begin{definition}[Domain-local attack flow]\label{def:attackflow}
+For a fixed adversary set $A\subseteq V$, define the epoch-$k$
+honest-to-adversary flow as
 \[
-T_{k+1}(A)\leq\alpha\bigl(g_k+T_k(A)\bigr).
+g_k=\sum_{b\notin A}\sum_{a\in A}C_k[b,a]\,t_k(b).
 \]
-From $T_0(A)=0$,
-\[
-T_k(A)\leq\alpha g\sum_{i\geq0}\alpha^{i}=\frac{\alpha g}{1-\alpha}.
-\]
+\end{definition}
+
+\begin{theorem}[Conditional fractional Sybil bound]\label{thm:sybil}
+Suppose $s(a)=0$ for all $a\in A$ and $g_k\le g$ for all $k\in\mathbb{N}$.
+Then for every $k\in\mathbb{N}$, $\sum_{v\in V}t_k(v)=1$ and
+\begin{equation}\label{eq:sybil}
+T_k(A)=\sum_{a\in A}t_k(a)\;\le\;\frac{\alpha\,g}{1-\alpha}.
+\end{equation}
+\end{theorem}
+
+\begin{proof}[Proof sketch]
+Because $b\notin A$ and $a\in A$ imply $a\neq b$, the diagonal self-retention
+term of $\widehat{C}_k$ never crosses from $H$ into $A$, while for $b\in A$
+row stochasticity gives $\sum_{a\in A}\widehat{C}_k[b,a]\le 1$.  Hence
+$T_{k+1}(A)\le\rho\,T_k(A)+(1-\gamma)\alpha g_k$, where
+$\rho=\gamma+(1-\gamma)\alpha$.  Induction from $T_0(A)=0$ yields
+$T_k(A)\le\frac{(1-\gamma)\alpha g}{1-\rho}=\frac{\alpha g}{1-\alpha}$, as
+the factor $(1-\gamma)$ cancels identically.
 \end{proof}
-\end{proposition}
 
-$T(A)$ is linear in honest endorsement granted ($g$), independent of
-$|A|$.  Defense concentrates on $g$: endorsement spends budget
-(Law~\ref{law:conservation}), and detection claws it back
-(Law~\ref{law:revocation}).
+\begin{remark}[Honest scope of Theorem~\ref{thm:sybil}]\label{rem:sybil-scope}
+Three caveats are essential.  First, $g_k\le g$ is an \emph{exogenous}
+domain-local security assumption: the algebra bounds $T_k(A)$ linearly in $g$
+and independently of $|A|$, but cannot prevent takeover if honest peers leak
+large $g$ (for instance, in Proposition~\ref{prop:takeover}, $C[0,2]=0.1$ still
+converges to $9/19$ under~\eqref{eq:sr}).  Second, self-retention preserves the
+worst-case upper bound~\eqref{eq:sybil}, though it allows a passive adversary
+with zero outgoing receipts to retain mass via $\widehat{C}_k[a,a]=1$ without
+self-signing.  Third, Theorem~\ref{thm:sybil} bounds global mass $T_k(A)$ over
+$V$; if a local peer $u$ allocates bandwidth proportionally over a remote
+candidate set $E_u\subseteq V\setminus\{u\}$ with $T_k(E_u)>0$, the adversarial
+share within $E_u$ is $T_k(A\cap E_u)/T_k(E_u)$, which requires an explicit
+lower bound on $T_k(E_u)$ (for example, if $u$ knows only one remote peer $a$,
+then $a$ takes $100\%$ of remote capacity even when $T_k(\{a\})=0.01$).
+\end{remark}
 
-\begin{proposition}[Farming price]\label{prop:farm-price}
-Instantiating Proposition~\ref{prop:sybil-bound} at $A=\{v\}$:
-sustaining weight $w$ requires per-epoch honest endorsement
+\begin{theorem}[Fixed-matrix $\ell_1$ contraction]\label{thm:contraction}
+For any fixed row sub-stochastic $C$, let
+$\Phi_C(x)=\gamma x+(1-\gamma)[\alpha(\widehat{C}^{\mathsf T}x)+(1-\alpha)s]$.
+Then for any $x,y\in\mathbb{R}^V$,
 \[
-g_v\;\geq\;\frac{1-\alpha}{\alpha}\,w
-\qquad\text{for every epoch the weight is held},
+\Vert\Phi_C(x)-\Phi_C(y)\Vert_1\;\le\;\bigl(\gamma+(1-\gamma)\alpha\bigr)\Vert x-y\Vert_1.
 \]
-so
-\[
-\mathsf{farm}(w,\ell\ \text{epochs})
-\;\geq\;
-\ell\cdot\mathsf{cost}\Bigl(\tfrac{1-\alpha}{\alpha}\,w\Bigr)
-\;+\;
-\Pr[\mathsf{detect}]\cdot u(w),
-\]
-where $u(w)$ is the holder's valuation of the forfeited stock (same
-cost units as the first term); the second term by
-Law~\ref{law:revocation}: one accepted equivocation forfeits the stock.  This is the $\mathsf{farm}$ function of
-Proposition~\ref{prop:soulbound}, made explicit.
-\begin{proof}
-$T_k(\{v\})\leq\alpha g_v/(1-\alpha)$; rearrange, multiply by holding
-duration, add the slash expectation.
-\end{proof}
-\end{proposition}
+\end{theorem}
 
-\begin{proposition}[Geometric convergence]\label{prop:convergence}
-For stationary $C_k=C$, the map
-$\Phi(x)=\alpha C^{\mathsf T}x+(1-\alpha)s$ satisfies
-\[
-\Vert\Phi(x)-\Phi(y)\Vert_1\leq\alpha\Vert x-y\Vert_1,
-\]
-hence $t^{*}$ is the unique fixpoint and
-\[
-\Vert t_k-t^{*}\Vert_1\;\leq\;\alpha^{k}\,\Vert t_0-t^{*}\Vert_1 .
-\]
-\begin{proof}
-\[
-\begin{aligned}
-\Vert C^{\mathsf T}(x-y)\Vert_1
-&=\textstyle\sum_a\bigl|\sum_b C[b,a](x_b-y_b)\bigr|\\
-&\leq\textstyle\sum_b\bigl(\sum_a C[b,a]\bigr)|x_b-y_b|
-\leq\Vert x-y\Vert_1
-\end{aligned}
-\]
-by Law~\ref{law:conservation}; Banach on the affine contraction.
-Under drifting $C_k$ the iterate tracks the moving fixpoint with lag
-$O(\alpha^{j})$ per $j$ epochs of stability.
-\end{proof}
-\end{proposition}
+Theorem~\ref{thm:contraction} implies geometric convergence to a unique
+fixpoint for stationary $C$ via Banach's theorem.  At that fixpoint, $\gamma$
+cancels out and $t^*=\alpha\widehat{C}^{\mathsf T}t^*+(1-\alpha)s$, so the
+steady state is a personalized PageRank distribution over $\widehat{C}$, while
+$\gamma$ governs transient retention across idle epochs.  When routing
+decisions feed back into future receipts ($C_k=C(t_k)$), the closed-loop map is
+nonlinear; uniqueness and absence of lock-in are not claimed by
+Theorem~\ref{thm:contraction}.
 
-\begin{definition}[Soulbound rank]\label{def:soulbound}
+\begin{theorem}[Conditional input-perturbation stability]\label{thm:perturbation}
+Let two evaluators share the same finite $V$, parameters $(\gamma,\alpha)$,
+anchor $s$, initial state $t_0^{(1)}=t_0^{(2)}=s$, and aligned epochs,
+observing row sub-stochastic sequences $(C_{1,k})$ and $(C_{2,k})$.  If the
+one-step flux discrepancy along trajectory $t^{(1)}$ satisfies
 \[
-\begin{array}{rcl}
-\mathsf{rank}_k(v)&=&t_k(v),\\
-\mathsf{transfer}&\notin&\mathsf{Ops}(\mathsf{rank}),\\
-\mathsf{rank}&\xrightarrow{\ \mathsf{slash}\ }&0,\\
-\mathsf{rank}&\xrightarrow{\ \mathsf{epoch}\ }&
-  \text{re-derived}\ \eqref{eq:update}.
-\end{array}
+\bigl\Vert\widehat{C}_{1,k}^{\mathsf T}t_k^{(1)}-\widehat{C}_{2,k}^{\mathsf T}t_k^{(1)}\bigr\Vert_1\;\le\;\delta
+\qquad\forall k,
 \]
-(Cf.\ Proposition~\ref{prop:soulbound}.)
+then for every epoch $k\in\mathbb{N}$,
+\begin{equation}\label{eq:perturb}
+\Vert t_k^{(1)}-t_k^{(2)}\Vert_1\;\le\;\min\Bigl(2,\,\frac{\alpha\,\delta}{1-\alpha}\Bigr).
+\end{equation}
+\end{theorem}
+
+Equation~\eqref{eq:perturb} formalizes why peers sharing a community anchor and
+running the same un-blocklisted update rule need not run BFT consensus: small
+observation discrepancies $\delta$ from gossip lag produce proportionally
+bounded $\ell_1$ divergence.  The bound is conditional on $\delta$ (omitting a
+single saturated anchor receipt can yield $\delta=2$, where the simplex
+diameter $2$ dominates whenever $\alpha\ge 1/2$), and it does not extend to
+peers applying distinct local blocklists (which can reach $\ell_1$ distance $2$
+even at $\delta=0$).  Switching anchors requires resetting the trajectory or
+adding an initial-state error term.
+
+\section{Local Blocklist Revocation}\label{sec:blocklist}
+
+A peer or trust domain may locally revoke misbehaving identities in a blocklist
+$\mathsf{sl}\subseteq V$ without global consensus.  Simply zeroing rows and
+columns of $C_k$ is insufficient under~\eqref{eq:sr}, because diagonal
+self-retention and inertia $\gamma t_k(v)$ would preserve mass on
+$v\in\mathsf{sl}$.
+
+\begin{definition}[Blocklisted self-retaining update]\label{def:blocklist}
+Let $U=V\setminus\mathsf{sl}$, let $t'\in\mathbb{R}^V$ agree with $t_k$ on $U$
+and be zero-extended on $\mathsf{sl}$, let $C'\in\mathbb{R}^{V\times V}$ agree
+with $C_k$ on $U\times U$ and be zero-extended whenever $b\in\mathsf{sl}$ or
+$a\in\mathsf{sl}$, and let $K=\widehat{C'}$ (applying
+Definition~\ref{def:selfretain} to $C'$).  Assume the surviving anchor mass
+$S_{\mathsf{surv}}=\sum_{v\in U}s(v)$ is strictly positive, and set
+$s_{\mathrm{act}}(v)=s(v)/S_{\mathsf{surv}}$ for $v\in U$ (and $0$ for
+$v\in\mathsf{sl}$).  Let $M_{\mathsf{sl}}=\sum_{v\in\mathsf{sl}}t_k(v)$ be the
+forfeited mass and $F_{\mathrm{tot}}=\sum_{b,a}K[b,a]t'(b)$.  Define
+\begin{align}\label{eq:blocklist}
+t_{k+1}(a) &= \gamma\bigl(t'(a)+M_{\mathsf{sl}}\,s_{\mathrm{act}}(a)\bigr) \nonumber\\
+&\quad +(1-\gamma)\Bigl[\alpha\bigl((K^{\mathsf T}t')(a)+(1-F_{\mathrm{tot}})s_{\mathrm{act}}(a)\bigr)+(1-\alpha)s_{\mathrm{act}}(a)\Bigr].
+\end{align}
+If $\mathsf{sl}$ exhausts the entire anchor ($S_{\mathsf{surv}}=0$), the local
+evaluator halts this domain view and must configure a replacement anchor.
 \end{definition}
 
-\begin{definition}[Dilution schedule]\label{def:dilution}
-\[
-\begin{array}{rcl}
-\mathsf{vol}_k&=&\textstyle\sum_{i\leq k}\mathbf{1}^{\mathsf T}W_i\,\mathbf{1},\\
-1-\alpha_k&=&D(\mathsf{vol}_k),\quad D\ \text{non-increasing, published},\\
-\bar\alpha&=&\sup_k\alpha_k\;<\;1,\\
-t_0&=&s\quad\text{(cold start)}.
-\end{array}
-\]
-Propositions~\ref{prop:sybil-bound}--\ref{prop:convergence} hold under the
-time-varying schedule with $\alpha:=\bar\alpha$.
-\end{definition}
+\begin{theorem}[Properties of local blocklist revocation]\label{thm:blocklist}
+Under Definition~\ref{def:blocklist} with $S_{\mathsf{surv}}>0$, $t_k\ge 0$,
+and $\sum_v t_k(v)=1$:
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
+\item \textbf{Empty-list equivalence}:
+when $\mathsf{sl}=\varnothing$, \eqref{eq:blocklist} coincides identically
+with~\eqref{eq:sr}.
+\item \textbf{Non-negativity and exact unit mass}: $t_{k+1}\ge 0$ and
+$\sum_{a\in V}t_{k+1}(a)=1$.
+\item \textbf{Immediate zeroing}:
+for every $v\in\mathsf{sl}$, $t_{k+1}(v)=0$.
+\item \textbf{Sybil recursion preserved}:
+when $s(a)=0$ for all $a\in A$,
+$T_{k+1}(A)\le\rho\,T_k(A)+(1-\gamma)\alpha g_k$.
+\end{enumerate}
+\end{theorem}
 
-\begin{definition}[Threshold authority]\label{def:threshold}
-\[
-\begin{array}{rcl}
-\mathsf{Ops}(S)&=&\{\mathsf{withdraw},\mathsf{rotate},\\
-&&\ \ \mathsf{endorse}_0,\mathsf{reshare}\},\\
-o\in\mathsf{Ops}(S)&\Rightarrow&\mathsf{QC}_{\theta}(S)(o),
-  \quad\theta\geq\tfrac23,\\
-|\mathsf{comp}|<\theta|S|&\Rightarrow&
-  \mathsf{Cap}(\mathsf{Adv})\cap\mathsf{Ops}=\varnothing,\\
-\mathsf{keys}&:&\text{genesis DKG; $\mathsf{rotate}$ and}\\
-&&\text{beacon-group change trigger}\\
-&&\text{proactive $\mathsf{reshare}$,}\\
-&&\text{preserving $\mathsf{gpk}$}.
-\end{array}
-\]
-\end{definition}
+\section{Single-Step Output Quantization}\label{sec:quantization}
 
-\section{Sortition}\label{sec:sampling}
+Implementations frequently export integer weights $\hat{t}(v)=\lfloor M\,t(v)\rfloor$
+at fixed scale $M=2^\phi$ for compact storage or weighted scheduling.  The 2026
+draft claimed floor rounding is automatically safe because it never overcounts
+absolute weight ($\hat{t}(v)\le M t(v)$).  That inference is false for
+\emph{relative} shares.
 
-\begin{proposition}[Statistical undetectability]\label{prop:stat}
-Model $\mathsf{did}=\mathsf{h}(\mathsf{pk})$, $\mathsf{h}$ a random
-oracle.  For the adversarial placement strategy ``sample fresh keys,''
-honest and adversarial positions are identically distributed on $R$:
-\[
-\Delta_{\mathrm{TV}}\bigl(\mathsf{pos}(H\uplus A),\ \mathsf{pos}(H')\bigr)=0
-\quad\forall\,|A|,
-\]
-hence every position-based test (entropy, Kolmogorov--Smirnov) has
-distinguishing advantage $0$ against Sybil density.
-\begin{proof}
-$\mathsf{h}(\cdot)$ uniform on $R$ for every key, honest or adversarial; a
-union of i.i.d.\ uniforms is distribution-invariant in its partition.
-\end{proof}
+\begin{proposition}[Relative-share inflation under flooring]\label{prop:floor-ce}
+Let $V=\{0,1,2,3,4\}$ with unit-mass real vector
+$t=(5/16,11/64,11/64,11/64,11/64)$ and scale $M=16$.  Then $t(0)=5/16<1/3$,
+yet $\hat{t}=(5,2,2,2,2)$ yields $\hat{t}(0)/\sum_i\hat{t}(i)=5/13>1/3$.
 \end{proposition}
 
-Placement tests detect biased sampling; the threat is cheap identity.
-Validation must be cryptographic and economic, and a global random seed is
-a bootstrap circularity (a randomness beacon presupposes the committee
-being selected).  Both are removed by sortition~\cite{Algorand,VRF}.
+\begin{theorem}[Single-step output quantization bounds]\label{thm:floor-bound}
+Let $N=|V|$, let $t\in\mathbb{R}^V$ satisfy $\sum_{v\in V}t(v)=1$, and write
+$\hat{t}(v)=\lfloor M t(v)\rfloor$.
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
+\item \textbf{Global carrier bound}: if $M>N$ and $\sum_{a\in A}t(a)\ge 0$, then
+$\sum_{v\in V}\hat{t}(v)>0$ and
+\begin{equation}\label{eq:floor-bound}
+\frac{\sum_{a\in A}\hat{t}(a)}{\sum_{v\in V}\hat{t}(v)}
+\;\le\;
+\frac{\sum_{a\in A}t(a)}{1-N/M}.
+\end{equation}
+\item \textbf{Local candidate-set bound}: for any scheduling subset
+$E\subseteq V$ with $M>0$, $M\sum_{v\in E}t(v)>|E|$, and
+$\sum_{a\in A\cap E}t(a)\ge 0$, we have $\sum_{v\in E}\hat{t}(v)>0$ and
+\begin{equation}\label{eq:local-floor-bound}
+\frac{\sum_{a\in A\cap E}\hat{t}(a)}{\sum_{v\in E}\hat{t}(v)}
+\;\le\;
+\frac{\sum_{a\in A\cap E}t(a)}{\sum_{v\in E}t(v)-|E|/M}.
+\end{equation}
+\end{enumerate}
+\end{theorem}
 
-\begin{definition}[Beacon]\label{def:beacon}
-\[
-\begin{array}{rcl}
-G_0&=&S\quad\text{(genesis DKG)},\\
-G_k&=&\mathsf{vset}(\Sigma_k),\\
-\mathsf{TSig}_{G}&:&\theta\text{-of-}|G|,\ \text{\emph{unique}~\cite{BLS}}:\\
-&&|\{\sigma:\mathsf{TVrfy}(\mathsf{gpk},k,\sigma)\}|=1\ \ \forall k,\\
-B_k&=&\mathsf{h}\bigl(\mathsf{TSig}_{G_{k-1}}(k)\bigr),\\
-\mathsf{gpk}&\in&\Sigma\quad
-  \text{(invariant under $\mathsf{reshare}$)}.
-\end{array}
-\]
-The group is inductive, which breaks the bootstrap circularity in both
-phases: the already-seated group $G_{k-1}$ signs the beacon that seats
-epoch $k$; proactive resharing hands the same $\mathsf{gpk}$ to each new
-$\mathsf{vset}$, so verification never changes.  Remark: all $B_k$ are
-determined at key generation; unpredictability holds only below
-$\theta$ shares (as in drand-style beacons) --- a $\theta$-quorum can
-precompute every future beacon, which
-Definition~\ref{def:threshold} already assumes it must not form
-adversarially.
-\end{definition}
+The local bound~\eqref{eq:local-floor-bound} provides a sufficient condition
+for positive quantized scheduling denominators: even when $M>N$, a remote
+candidate set $E_u$ with tiny mass $T(E_u)<|E_u|/M$ can floor to zero (for
+example, $V=\{u,a\}$, $s=e_u$, $C[u,a]=0.01$, $M=16$ yields $\hat{t}_1=(15,0)$
+over $E_u=\{a\}$).
 
-\begin{proposition}[Beacon unbiasability]\label{prop:beacon}
-\[
-B_k=\mathsf{fn}(\mathsf{gpk},k)
-\;\land\;
-\mathsf{predict}(B_k)\Rightarrow\theta\ \text{shares},
-\]
-i.e.\ no participant choice influences $B_k$.  A header-hash beacon
-$\mathsf{h}(\mathsf{fin}(\Sigma_k))$ is excluded: proposers grind $B_k$
-through content selection.
-\begin{proof}
-Uniqueness leaves a single valid $\sigma$ per $k$: the signing protocol
-has no free variable to grind.  Unpredictability below $\theta$ shares is
-the threshold-signature security game.
-\end{proof}
-\end{proposition}
+\begin{remark}[Output quantization vs.\ multi-step integer feedback]\label{rem:multistep}
+Theorem~\ref{thm:floor-bound} applies strictly to \emph{single-step output
+quantization} of a real (or high-precision floating-point) state $t_k$.  Feeding
+floored integers back into repeated iterations without an explicit denominator
+floor can collapse total mass to zero: for $N=2$, $M=4$, $\gamma=0.7$,
+$\alpha=0.9$, $s=(1,0)$, and swap matrix $C$, the floored trajectory
+$Q_{k+1}=\lfloor M\,\Phi_C(Q_k/M)\rfloor$ yields
+$(4,0)\to(2,1)\to(1,1)\to(1,0)\to(0,0)$ in four epochs despite $M>N$.
+DRanking therefore maintains internal state in floating point (assuming
+implementation-level unit-mass normalization, whose floating-point rounding
+error is outside our real-valued Lean proofs) and applies
+Theorem~\ref{thm:floor-bound} only to quantized exports.
+\end{remark}
 
-\begin{algorithm}[H]
-\caption{Trust-weighted sortition (node $v$, epoch $k$, role $r$)}
-\label{alg:sortition}
-\begin{algorithmic}[1]
-\State $B_k\gets\mathsf{h}(\mathsf{TSig}_{G_{k-1}}(k))$
-  \Comment{Definition~\ref{def:beacon}}
-\State $(y,\pi)\gets\mathsf{VRF}_{\mathsf{sk}_v}(B_k\Vert r)$
-  \Comment{$\mathsf{sk}_v$ = the DID key}
-\State $\mathsf{seats}_v\gets
-  \mathrm{InvCDF}_{\mathrm{Bin}(\hat t_k(v),\,\tau/\hat T_k)}
-  \bigl(y/2^{|y|}\bigr)$
-\State $v$ holds $\mathsf{seats}_v$ seats for $r$; publishes $\pi$
-\end{algorithmic}
-\end{algorithm}
+\section{Formal Verification and Numerical Evaluation}\label{sec:eval}
 
-Weight is atomized: node $v$'s fixed-point weight $\hat t_k(v)$
-(Definition~\ref{def:fixedpoint}) is $\hat t_k(v)$ unit atoms,
-$\hat T_k=\sum_v\hat t_k(v)$; each atom is selected independently with
-probability $\tau/\hat T_k$, realized per node through the inverse
-binomial CDF on the VRF output~\cite{Algorand}.  Atomization removes
-both hidden hypotheses of naive indicator sortition: expected seats are
-exactly proportional to weight with no per-node cap
-($\mathbb{E}[\mathsf{seats}_v]=\tau\,\hat t_k(v)/\hat T_k$, whales
-simply hold several seats), and normalization by $\hat T_k$ makes the
-fraction well-defined even when total mass is below one
-(Invariant~\ref{inv:mass}).  The DID key doubles as the VRF key: it is
-committed by $v$'s first appearance in the ledger, hence fixed before
-any later beacon exists (Proposition~\ref{prop:grind}).
-
-\begin{proposition}[Grinding closure]\label{prop:grind}
-\[
-\begin{array}{rcl}
-\mathsf{sk}_v\ \text{fixed}&\prec&B_k\ \text{exists},\\
-B_k\ \text{unbiasable}&&\text{(Proposition~\ref{prop:beacon})},
-\end{array}
-\;\Rightarrow\;
-\mathsf{grind}=\bot .
-\]
-\begin{proof}
-Both VRF inputs are committed before either party can condition on the
-output; unpredictability from Assumption~\ref{asm:adversary} and
-Proposition~\ref{prop:beacon}.
-\end{proof}
-\end{proposition}
-
-\begin{proposition}[Committee safety]\label{prop:committee}
-Atoms are independent indicators, so with
-$\pi_A=\hat T(A)/\hat T<\tfrac13$
-(Assumption~\ref{asm:honest-weight}, which is fractional),
-$\mathbb{E}[X]=\tau$ and $\mathbb{E}[X_A]=\tau\,\pi_A$.  By
-Chernoff--Hoeffding over the atom indicators,
-\[
-\Pr\Bigl[X_A\geq\tfrac{\tau}{3}\Bigr]
-\;\leq\;
-\exp\Bigl(-\tau\,\mathrm{D}\bigl(\tfrac13\,\Vert\,\pi_A\bigr)\Bigr),
-\]
-with $\mathrm{D}$ the binary relative entropy: committee dishonesty decays
-exponentially in committee size.  Sortition is the transport of
-Assumption~\ref{asm:honest-weight} from weight to seats; no reported
-quantity exists for a coalition to steer, so the draft's median game is
-vacuous by construction.
-\end{proposition}
-
-\section{Admission Ledger}\label{sec:ledger}
-
-\begin{definition}[Ledger]\label{def:ledger}
-\[
-\begin{array}{rcl}
-\Sigma_k&=&\langle
-  \mathsf{rt}(t_k),\mathsf{rt}(V_k),\mathsf{rt}(\mathsf{sl}_k),
-  \mathsf{rt}(\mathsf{bal}_k),\mathsf{gpk},\mathsf{ver}\rangle,\\
-\mathsf{fin}(\Sigma_k)&\equiv&
-  \mathsf{QC}_{2/3}\bigl(\mathsf{vset}(\Sigma_{k-1})\bigr)
-  \quad\text{\cite{PBFT,LSP82}},\\
-\mathsf{content}_k&=&\{\mathsf{rt}(X_k)\},\qquad
-\mathsf{data}(X_k)\in\mathsf{Overlay}.
-\end{array}
-\]
-\end{definition}
-
-\begin{definition}[Input block]\label{def:input-block}
-\[
-\begin{array}{rcl}
-X_k&=&\langle P_k,\,E_k,\,\mathsf{TX}_k,\,\mathsf{fees}_k\rangle,\\
-P_k&=&\text{receipt multiset},\\
-E_k&=&\text{equivocation proofs},\\
-\mathsf{TX}_k&=&\text{transfer/bond/unbond ops},\\
-W_k&=&\mathsf{Agg}(P_k):\ \text{deterministic fold ---}\\
-&&\text{dedup $(b,k,n)$ within $P_k$, rows}\\
-&&\text{clipped to $w_{\max}$ in hash order}.
-\end{array}
-\]
-$X_k$ is assembled by the slot proposer from submissions during
-$\mathsf{epoch}(k)$; $\mathsf{Agg}$ is a pure function of the multiset,
-so $W_k$ is canonical given $X_k$.  Proposer discretion over
-\emph{admission} to $X_k$ is exactly the censorship power bounded by
-Obligation~\ref{obl:inclusion}.
-\end{definition}
-
-\begin{obligation}[Minimal trust]\label{obl:minimal-trust}
-\[
-\begin{array}{rcl}
-\forall o\in\mathsf{content}:\ \mathsf{Verify}(o)&\perp&
-  \mathsf{honest}(S),\\
-\mathsf{Cap}(\mathsf{quorum})&=&
-  \{\mathsf{order},\mathsf{censor}\},\\
-\mathsf{forgeable}(\mathsf{quorum})\ni o&\Rightarrow&
-  \text{design defect}.
-\end{array}
-\]
-\end{obligation}
-
-\begin{definition}[Equivocation proof]\label{def:equiv}
-\[
-e=\langle m_1,\sigma_v(m_1),m_2,\sigma_v(m_2)\rangle,
-\]
-\[
-\mathsf{slot}(m_1)=\mathsf{slot}(m_2)\ \land\ m_1\neq m_2
-\;\Rightarrow\;
-\mathsf{slash}(v),
-\]
-verification assumption-free; $e$ is a first-class ledger object,
-submittable by anyone.
-\end{definition}
-
-\begin{obligation}[Force inclusion]\label{obl:inclusion}
-Submissions are acknowledged per slot proposer $p$:
-\[
-\begin{array}{r}
-\mathsf{ack}_p(x)\ \land\
-\mathsf{proposes}(p,[k,k+\Delta])\ \land\
-x\notin X_{[k,k+\Delta]}\\
-\Rightarrow\;
-\mathsf{slash}(p),
-\end{array}
-\]
-with evidence $\langle\mathsf{ack}_p(x),\ \text{$p$'s signed
-block}\rangle$ --- both signed by $p$, hence self-certifying \emph{and}
-attributable: the slash lands on the proposer who acknowledged and then
-withheld, never on a bystander quorum member.  Censorship, the residual
-validator power, is thereby bounded by latency $\Delta$ times the
-number of colluding proposers a submitter must route around.
-\end{obligation}
-
-Equivocation defeats patience: months of farmed standing forfeit on one
-contradiction, so
-$\mathbb{E}[\mathsf{farm}]\downarrow$ with detection probability.
-
-\section{Folded State}\label{sec:ivc}
-
-Browser wasm nodes can neither replay history nor audit a validator
-signature; the chain must be succinct~\cite{Mina}.
-
-\begin{definition}[Epoch transition]\label{def:step}
-\[
-F(\Sigma_k,X_k)=\Sigma_{k+1},\qquad
-\mathsf{rt}(X_k)\ \text{public input},\ X_k\ \text{witness},
-\]
-typed against Definition~\ref{def:input-block}: the body consumes the
-opened block (receipts, proofs, transactions, fees), never bare roots.
-\begin{algorithm}[H]
-\caption{$F$ --- pure, deterministic, per epoch}
-\label{alg:step}
-\begin{algorithmic}[1]
-\State $\mathsf{sl}_{k+1}\gets\mathsf{sl}_k\cup
-  \{\mathsf{verify}(e):e\in E_k\}$
-\State $U\gets V\setminus\mathsf{sl}_{k+1}$;\quad
-  $t'\gets t_k\restriction_{U}$;\quad
-  $s'\gets s\restriction_{U}$;\quad
-  $\tilde C_k\gets C_k\restriction_{U\times U}$
-  \Comment{Law~\ref{law:revocation}}
-\State $t_{k+1}\gets\alpha_k\,\tilde C_k^{\mathsf T}t'+(1-\alpha_k)\,s'$
-  \Comment{Eq.~\eqref{eq:update}, Def.~\ref{def:dilution}}
-\State $\mathsf{bal}'\gets\mathsf{apply}(\mathsf{TX}_k,\mathsf{bal}_k)$
-  \Comment{transfers, bond/unbond; $\mathsf{bal}\geq\mathsf{amt}$}
-\State $\mathsf{bal}_{k+1}\gets\mathsf{bal}'+
-  \mathsf{issue}(W_k,t_k)-\mathsf{burn}(\mathsf{fees}_k)$
-\State $V_{k+1}\gets\mathsf{vset}(\Sigma_{k+1})$
-  \Comment{Obligation~\ref{obl:vset}}
-\State \Return
-  $\langle\mathsf{rt}(t_{k+1}),\mathsf{rt}(V_{k+1}),
-  \mathsf{rt}(\mathsf{sl}_{k+1}),\mathsf{rt}(\mathsf{bal}_{k+1}),
-  \mathsf{gpk},\mathsf{ver}\rangle$
-\end{algorithmic}
-\end{algorithm}
-\[
-\begin{array}{c}
-\mathsf{cost}(F)=O(\mathsf{nnz}(W_k)+|\mathsf{TX}_k|)\\
-\text{adds/mults over committed data}.
-\end{array}
-\]
-\end{definition}
-
-Line 2 restricts vector, matrix (both dimensions), \emph{and} seeds:
-rows die with $t'(b)=0$, but columns and $s$ must be cut explicitly or
-slashed nodes re-accrue mass (Law~\ref{law:revocation}).  Line 3 is why
-the fixpoint is unrolled: one sparse matrix--vector product
-arithmetizes trivially; an eigenvector solve does not.  Line 4 is the
-transfer semantics of the two-asset economy
-(Definition~\ref{def:assets}): $\mathsf{apply}$ is sum-preserving, and
-bond/unbond move balance into and out of $\mathsf{Bond}$ with an
-unbonding delay of $\Delta_{\mathrm{ub}}$ epochs (slash exposure
-persists through the delay).
-
-\begin{definition}[Folding]\label{def:fold}
-Nova-family IVC~\cite{Nova}:
-\[
-\begin{array}{rcl}
-\pi_k&\vdash&\Sigma_0\xrightarrow{F^{\,k}}\Sigma_k,\\
-|\pi_k|&=&O(1),\qquad
-\mathsf{Verify}(\pi_k)=O(1),\\
-\mathsf{sync}&=&
-  \mathsf{Verify}(\pi_k)\land\mathsf{QC}_{2/3}(\Sigma_k),\\
-\mathsf{prove}&\parallel&\mathsf{consensus}
-  \quad\text{(asynchronous, trails head)}.
-\end{array}
-\]
-\end{definition}
-
-\begin{proposition}[Linearity]\label{prop:linear}
-\[
-\mathsf{fin}(\Sigma_k)\ \text{instant (BFT)}
-\;\Rightarrow\;
-\mathsf{chain}\cong(\Sigma_0,\Sigma_1,\dots)\ \text{linear},
-\]
-hence IVC applies with no re-folding branch; probabilistic-finality chains
-admit no such reduction.
-\begin{proof}
-Quorum intersection: two finalized blocks at one height require
-$\geq\tfrac13$ of the finality committee to equivocate
-(Definition~\ref{def:equiv}) --- contradicting
-Definition~\ref{def:threshold} in the authority phase, and
-Proposition~\ref{prop:committee} with
-Assumption~\ref{asm:honest-weight} in the staked phase.
-\end{proof}
-\end{proposition}
-
-\begin{obligation}[Circuit discipline]\label{obl:circuit}
-\[
-\begin{array}{rcl}
-\forall\ \text{extension}\ F':&&\\
-F'\ \text{pure}&\land&
-F'\in\mathsf{CheapArith}(\mathsf{committed}).
-\end{array}
-\]
-The ledger is an admission ledger, not a contract platform.
-\end{obligation}
-
-\begin{obligation}[Verification boundary]\label{obl:boundary}
-\[
-\begin{array}{rcl}
-\text{in-fold}&:&F\ \text{(state arithmetic over $X_k$)},\\
-\text{out-of-fold}&:&\mathsf{Vrfy}(\rho),\ \mathsf{VRF}\ \pi,\
-  \mathsf{TSig},\\
-&&\text{checked by validators pre-}\mathsf{QC},\\
-\mathsf{QC}(\Sigma'\Vert\mathsf{rt}(X))&\Rightarrow&
-  \text{attests validity},\\
-\mathsf{invalid}\ \rho\in X_k&\Rightarrow&
-  \text{fraud proof from $X_k$ data}\\
-&&\Rightarrow\ \text{quorum slash}.
-\end{array}
-\]
-Elliptic-curve verifications are not $\mathsf{CheapArith}$
-(Obligation~\ref{obl:circuit}); the fold proves the arithmetic
-transition, the quorum attests input validity, and anyone holding
-$\mathsf{data}(X_k)$ can re-check --- so forged inputs are not
-impossible but detectable and slashable, preserving
-Obligation~\ref{obl:minimal-trust} through accountability rather than
-circuit cost.  In the staked phase the sortition proofs seating
-$V_{k+1}$ live on the same side: verified out-of-fold, consumed by
-line~6 of Algorithm~\ref{alg:step} as committed input.
-\end{obligation}
-
-\begin{definition}[Fixed-point carrier]\label{def:fixedpoint}
-Circuits have no reals.  With precision $\phi$:
-\[
-\begin{array}{rcl}
-\hat t&=&\lfloor t\cdot2^{\phi}\rfloor\in\mathbb{Z}_{\geq0},\\
-\hat x\cdot\hat y&\mapsto&\lfloor\hat x\hat y/2^{\phi}\rfloor,\\
-x/y&\mapsto&(q,r):\ x=qy+r,\\
-&&0\leq r<y\quad\text{(witnessed, ranged)}.
-\end{array}
-\]
-\end{definition}
-
-\begin{proposition}[Rounding soundness]\label{prop:rounding}
-Floor rounding is one-sided ($\hat t_k\leq t_k 2^{\phi}$: weight is never
-overcounted, so safety bounds survive verbatim), and the accumulated
-error is damped by the contraction of
-Proposition~\ref{prop:convergence}:
-\[
-e_{k+1}\leq\bar\alpha\,e_k+n\,2^{-\phi}
-\;\Rightarrow\;
-\sup_k e_k\leq\frac{n\,2^{-\phi}}{1-\bar\alpha},
-\]
-bounded for all time; precision is a parameter, not a drift.
-\begin{proof}
-Each of the $n$ components loses at most $2^{-\phi}$ per epoch to
-truncation; the prior error enters only through
-$\bar\alpha\,C^{\mathsf T}$, which is $\ell_1$-nonexpansive scaled by
-$\bar\alpha$; geometric sum.
-\end{proof}
-\end{proposition}
-
-\begin{proposition}[Carrier boundedness]\label{prop:carrier}
-\[
-|\mathsf{carrier}(\hat t_k)|\;\leq\;2^{\phi}\qquad\forall k,
-\]
-independent of $|V|$: truncation is garbage collection.
-\begin{proof}
-Invariant~\ref{inv:mass} in fixed point gives
-$\sum_v\hat t_k(v)\leq2^{\phi}$ atoms; every carried $v$ holds
-$\hat t_k(v)\geq1$ atom, and a component truncated to $0$ leaves the
-carrier (its Merkle leaf is pruned).  Without truncation the carrier
-grows without bound --- geometric decay never reaches zero --- so
-state boundedness is a free consequence of
-Definition~\ref{def:fixedpoint}, not an extra mechanism.
-\end{proof}
-\end{proposition}
-
-\begin{obligation}[Upgrade versioning]\label{obl:upgrade}
-\[
-\begin{array}{rcl}
-F\mapsto F'&\Rightarrow&\mathsf{vk}\mapsto\mathsf{vk}',\\
-\mathsf{ver}&\in&\Sigma,\\
-\mathsf{bind}(\mathsf{vk},\mathsf{vk}')&\text{at}&
-  \text{committed epoch};
-\end{array}
-\]
-shipped at genesis, not retrofitted.
-\end{obligation}
-
-Folding provides validity only:
-$\mathsf{canonicity}\in\mathsf{consensus}$,
-$\mathsf{availability}\in\mathsf{overlay}$.
-
-\begin{definition}[Commitment granularity]\label{def:granularity}
-\[
-\begin{array}{rcl}
-\Gamma&\in&\{\mathsf{full},\mathsf{agg},\mathsf{blind}\},\\
-\mathsf{leak}(\mathsf{full})&=&\{(b,a,W[b,a])\}
-  \quad\text{(the traffic graph)},\\
-\mathsf{leak}(\mathsf{agg})&=&\{(v,\ \mathsf{deg}^{\pm}(v))\},\\
-\mathsf{leak}(\mathsf{blind})&=&\varnothing,\\
-\Gamma\neq\mathsf{full}&\Rightarrow&
-  F\ \text{consumes edge data as private}\\
-&&\text{witness (blind: ZK openings)},\\
-\mathsf{replay}(\Gamma)&=&\top\iff\Gamma=\mathsf{full}.
-\end{array}
-\]
-$\Gamma$ trades public replayability against surveillance of the service
-graph; the choice is a standing design decision, and
-$\Gamma=\mathsf{blind}$ prices its privacy in circuit cost
-(Obligation~\ref{obl:circuit}).
-\end{definition}
-
-\section{State Relation}\label{sec:spec}
-
-The ledger state machine in TLA
-form~\cite{LamportSpecifyingSystems}, the model-checking surface for
-finite instances~\cite{Stateright}:
-
-\[
-\begin{array}{rcl}
-\mathsf{Spec}&\triangleq&
-  \mathsf{Init}\land\Box[\mathsf{Next}]_{\Sigma}
-  \land\mathrm{WF}_{\Sigma}(\mathsf{Next}),\\[2pt]
-\mathsf{Init}&\triangleq&
-  \Sigma=\langle\mathsf{rt}(s),\mathsf{rt}(S),\varnothing,
-  \mathsf{rt}(\mathbf{0}),\mathsf{gpk}_0,\mathsf{ver}_0\rangle,\\[2pt]
-\mathsf{Next}&\triangleq&
-  \exists\,X:\ \mathsf{QC}_{2/3}\bigl(\Sigma'\Vert\mathsf{rt}(X)\bigr)
-  \ \land\ \Sigma'=F(\Sigma,X),
-\end{array}
-\]
-with $\mathsf{gpk}_0$ from the genesis DKG
-(Definition~\ref{def:threshold}).
-
-\begin{invariant}[Slash monotone]\label{inv:slash}
-\[
-\mathsf{sl}\subseteq\mathsf{sl}',\qquad
-v\in\mathsf{sl}\Rightarrow t(v)=0 .
-\]
-\begin{proof}
-Lines 1--3 of Algorithm~\ref{alg:step}: $\mathsf{sl}$ only grows by
-union, and the update runs entirely over
-$U=V\setminus\mathsf{sl}_{k+1}$ --- vector $t'$, both dimensions of
-$\tilde C_k$, and seeds $s'$ are restricted, so no term of line~3 can
-assign mass to a slashed index.  (Restricting the vector alone would
-not suffice: an unrestricted column of $C_k$, or a fixed $s_v>0$,
-re-grants mass one epoch later --- hence
-Law~\ref{law:revocation} demands all three cuts.)
-\end{proof}
-\end{invariant}
-
-\begin{invariant}[Version monotone]\label{inv:version}
-\[
-\mathsf{ver}'\geq\mathsf{ver},
-\]
-by Obligation~\ref{obl:upgrade}: $\mathsf{vk}$ rebinding occurs only at
-committed epoch boundaries, forward.
-\end{invariant}
-
-\begin{invariant}[Unique chain]\label{inv:unique}
-\[
-\mathsf{fin}(\Sigma_k)\land\mathsf{fin}(\Sigma_k')
-\;\Rightarrow\;
-\Sigma_k=\Sigma_k',
-\]
-by Proposition~\ref{prop:linear} (quorum intersection under
-Assumption~\ref{asm:honest-weight}).
-\end{invariant}
-
-\begin{proposition}[Progress]\label{prop:progress}
-Under partial synchrony (after global stabilization time) with a live
-honest quorum --- $\theta|S|$ members in the authority phase
-(Definition~\ref{def:threshold}), honest committee majority via
-Proposition~\ref{prop:committee} in the staked phase ---
-\[
-\Box\Diamond\,\mathsf{Next}\text{-enabled}
-\;\land\;
-\mathrm{WF}_{\Sigma}(\mathsf{Next})
-\;\Rightarrow\;
-\forall k:\ \Diamond\,\mathsf{fin}(\Sigma_k).
-\]
-\begin{proof}
-$W$ may be empty, so $\mathsf{Next}$ is enabled whenever a quorum is
-live; BFT view-change liveness~\cite{PBFT} delivers
-$\mathsf{QC}_{2/3}$ after stabilization; weak fairness converts
-enabledness into occurrence.
-\end{proof}
-\end{proposition}
-
-\begin{obligation}[Checkable instances]\label{obl:model}
-Every implementation change to $F$ ships with a finite-instance model
-($|V|\leq n_0$, bounded epochs) checking
-Invariants~\ref{inv:mass},
-\ref{inv:slash}--\ref{inv:unique} before merge.
-\end{obligation}
-
-\section{Economics}\label{sec:economics}
-
-\begin{definition}[Two assets]\label{def:assets}
-\[
-\begin{array}{rcl}
-\mathsf{rank}&:&\text{soulbound (Def.~\ref{def:soulbound})},\\
-&&\text{gates admission/sortition},\\
-\mathsf{reward}&:&\text{transferable via}\ \mathsf{TX}
-  \ \text{(Alg.~\ref{alg:step}, l.4)},\\
-\mathsf{issue}_k(v)&\propto&
-  \bigl(W_k^{\mathsf T}t_k\bigr)(v).
-\end{array}
-\]
-\end{definition}
-
-\begin{proposition}[Countersigning game]\label{prop:countersign}
-For a service-consuming node $b$:
-\[
-\begin{array}{rcl}
-\mathsf{cost}(\mathsf{sign})&=&0\quad
-  \text{(outflow spends $b$'s row,}\\
-&&\phantom{0\quad\text{(}}\text{never $t(b)$)},\\
-u_b(\mathsf{withhold})&=&
-  \text{choked: service needs receipts},\\
-u_b(\mathsf{sign})&=&\text{continued service},
-\end{array}
-\]
-so truthful countersigning is weakly dominant under link-layer
-tit-for-tat (the eDonkey/BitTorrent heritage~\cite{eMule,Cohen03}).
-Selling receipts is not free-riding but attack-edge formation: the
-seller's flow enters $g$ of Proposition~\ref{prop:sybil-bound}, is
-volume-capped by $w_{\max}$, and is priced by
-Proposition~\ref{prop:farm-price}.
-\end{proposition}
-
-\begin{proposition}[Payable rank defeats cost anchoring]\label{prop:soulbound}
-Let rank be transferable at price $p$.  Then
-\[
-\begin{array}{rcl}
-\mathsf{cost}_{\mathsf{Adv}}(m)&=&
-  \min\bigl(\mathsf{farm}(m),\ p\cdot m\bigr),\\
-u_{\mathsf{exit}}(\mathsf{hold})=0\ \land\ p>0
-&\Rightarrow&\text{exiting nodes sell},\\
-\text{supply}>0&\Rightarrow&
-  p\leq\inf_v\mathsf{farm}_v(m)/m,
-\end{array}
-\]
-so acquisition cost decouples from behavior.  Non-transferability removes
-the second branch of the $\min$, restoring
-$\mathsf{farm}(m)=\text{service}+\text{time}+\text{slash risk}$ as the sole
-path. \qed
-\end{proposition}
-
-\begin{invariant}[Balance conservation]\label{inv:balance}
-\[
-\mathbf{1}^{\mathsf T}\mathsf{bal}_{k+1}
-=\mathbf{1}^{\mathsf T}\mathsf{bal}_k
-+\mathsf{issue}_k-\mathsf{burn}_k,
-\]
-by lines 4--5 of Algorithm~\ref{alg:step}:
-$\mathsf{apply}(\mathsf{TX}_k,\cdot)$ is sum-preserving (transfers
-permute balance, bond/unbond move it between $\mathsf{bal}$ and
-$\mathsf{Bond}$ within the same total), so supply changes only through
-published issuance and burn.
-\end{invariant}
-
-\begin{definition}[Fee loop]\label{def:sinks}
-\[
-\begin{array}{rcl}
-\mathsf{Sinks}&=&\{\mathsf{store}_{>\rho},\ \mathsf{QoS},\
-  \mathsf{namespace}\},\\
-\mathsf{fees}&\to&\mathsf{burn}\ \cup\ \mathsf{issue\ pool},\\
-\mathsf{anchor}_{\mathsf{PoS}}&\leq&
-  f(\mathsf{demand}(\mathsf{Sinks})).
-\end{array}
-\]
-\end{definition}
-
-\begin{obligation}[Security-budget crossover]\label{obl:crossover}
-\[
-\mathsf{activate}(\mathsf{PoS})
-\;\iff\;
-\mathsf{Bond}\;\geq\;\beta\cdot
-  \widehat{\mathsf{payoff}}(\mathsf{attack}),\quad\beta>1,
-\]
-conditioned, never scheduled; pre-crossover, PoA finality overlays PoS
-production, weighted down by $D(\mathsf{vol}_k)$
-(Definition~\ref{def:dilution}).
-\end{obligation}
-
-\begin{obligation}[Validator-set abstraction]\label{obl:vset}
-\[
-\begin{array}{rcl}
-\mathsf{vset}&:&\Sigma\to2^{V},\\
-\mathsf{vset}_{\mathsf{PoA}}&=&\mathsf{const}\ S,\\
-\mathsf{vset}_{\mathsf{PoS}}&=&\mathsf{sortition}(\mathsf{Bond})\\
-&&\text{(seat proofs out-of-fold,
-  Obl.~\ref{obl:boundary})};
-\end{array}
-\]
-the transition changes one pure function, not the engine.
-\end{obligation}
-
-\begin{constraint}[Rejected anchors]\label{con:anchors}
-\[
-\begin{array}{rcl}
-\mathsf{PoW}&:&
-  \mathsf{cost}(\text{51\%})=\mathsf{rent}(\mathsf{hash})\cdot
-  O(\text{hours})\ \Rightarrow\ \bot,\\
-\mathsf{PoT}&:&
-  W_{\mathsf{synth}}[b,a],\ a,b\in\mathsf{Adv}\
-  \not\perp\ W_{\mathsf{real}}\\
-&&\Rightarrow\ \text{bandwidth burned},\
-  \Delta T(\mathsf{Adv})\approx0\ \Rightarrow\ \bot.
-\end{array}
-\]
-Receipted real service with trust weighting is proof-of-traffic minus the
-synthetic load.
-\end{constraint}
-
-\section{Security Analysis}\label{sec:security}
+The core statements of all numbered propositions and theorems in
+Sections~\ref{sec:pathologies}--\ref{sec:quantization} are machine-checked in
+Lean 4 (\texttt{v4.24.0} + Mathlib) with \texttt{-DwarningAsError=true} and
+only standard axioms (zero \texttt{sorryAx}); exact scalar ratios in
+Propositions~\ref{prop:takeover} and~\ref{prop:floor-ce} and strict positivity
+in Proposition~\ref{prop:idle} follow directly from the checked bounds.
+Table~\ref{tab:lean} lists the exact 20 Lean declarations.
 
 \begin{table}[H]
 \centering
-\caption{Threat matrix}\label{tab:threats}
-\renewcommand{\arraystretch}{1.25}
-\begin{tabularx}{\linewidth}{@{}p{0.18\linewidth}YY@{}}
+\caption{Lean 4 theorem-to-paper traceability (\texttt{DRanking/*.lean}, zero \texttt{sorry}).}
+\label{tab:lean}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\linewidth}{@{}l>{\footnotesize\raggedright\arraybackslash}p{0.58\linewidth}>{\footnotesize\raggedright\arraybackslash}X@{}}
 \toprule
-\textbf{Attack} & \textbf{Bound} & \textbf{Residual} \\
+\textbf{Result} & \textbf{Lean 4 Declarations} & \textbf{Module} \\
 \midrule
-Sybil flood &
-Prop.~\ref{prop:sybil-bound} &
-$\alpha g/(1-\alpha)$ \\
-Self-dealing &
-Prop.~\ref{prop:forgery} + signer-trust weight; cap
-(Def.~\ref{def:graph}) &
-zero-trust circulation \\
-Patient farming &
-Laws~\ref{law:conservation}--\ref{law:revocation}; total slash
-(Def.~\ref{def:equiv}) &
-undetected deviation \\
-Whitewashing &
-fresh DID $\Rightarrow t=0$; slow earn, instant loss &
-re-entry at zero \\
-Grind/eclipse &
-Prop.~\ref{prop:grind} &
---- \\
-Censorship &
-Obl.~\ref{obl:inclusion} &
-latency $\Delta$ \\
-Seed compromise &
-threshold $S$; revocation; Def.~\ref{def:dilution} &
-pre-dilution window \\
-Rank market &
-Prop.~\ref{prop:soulbound} &
-out-of-band key sale \\
+Prop.~\ref{prop:wipeout} & \texttt{trustUpdate\_single\_epoch\_wipeout} & \texttt{TrustAlgebra.lean} \\
+Prop.~\ref{prop:takeover} & \texttt{exIter\_eq}, \texttt{substochastic\_relative\_takeover} & \texttt{Counterexamples.lean} \\
+Thm.~\ref{thm:mass} & \texttt{selfRetainingStep\_nonneg}, \texttt{selfRetainingStep\_mass\_eq\_one}, \texttt{selfRetainingIter\_invariants} & \texttt{SelfRetaining.lean} \\
+Prop.~\ref{prop:idle} & \texttt{selfRetainingStep\_empty\_epoch}, \texttt{selfRetainingStep\_idle\_lower} & \texttt{SelfRetaining.lean} \\
+Thm.~\ref{thm:sybil} & \texttt{selfRetainingIter\_sybil\_bound} & \texttt{SelfRetaining.lean} \\
+Thm.~\ref{thm:contraction} & \texttt{selfRetainingStep\_l1\_contraction} & \texttt{SelfRetaining.lean} \\
+Thm.~\ref{thm:perturbation} & \texttt{selfRetainingIter\_gossip\_perturbation}, \texttt{selfRetainingIter\_gossip\_perturbation\_min2} & \texttt{SelfRetaining.lean} \\
+Thm.~\ref{thm:blocklist} & \texttt{blocklistedSelfRetainingStep\_empty}, \texttt{blocklistedSelfRetainingStep\_nonneg}, \texttt{blocklistedSelfRetainingStep\_mass\_eq\_one}, \texttt{blocklistedSelfRetainingStep\_zero\_on\_slashed}, \texttt{blocklistedSelfRetainingStep\_sybil\_step} & \texttt{SelfRetaining.lean} \\
+Prop.~\ref{prop:floor-ce} & \texttt{floor\_relative\_share\_inflation} & \texttt{FixedPoint.lean} \\
+Thm.~\ref{thm:floor-bound} & \texttt{floor\_relative\_share\_bound}, \texttt{floor\_candidate\_set\_bound} & \texttt{FixedPoint.lean} \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-\[
-\begin{array}{rcl}
-\mathsf{sale}(\mathsf{sk}_v)&\Rightarrow&
-  \text{buyer inherits slash exposure},\\
-\mathsf{PoA}&=&
-  \text{trust root until Obl.~\ref{obl:crossover}}.
-\end{array}
-\]
+We evaluate the self-retaining operator with a deterministic zero-dependency
+Python 3 simulator (\texttt{sim/dranking\_sim.py}, base seed \texttt{42}).
+
+\paragraph{Single-epoch offline retention (Exp.\ 1).}
+In a 20-node honest ring (3 anchor seeds, $\alpha=0.85$, $\gamma=0.70$), peer 5
+goes offline at epoch 20 (zero incoming and zero outgoing receipts).  Under
+baseline~\eqref{eq:baseline}, peer 5's rank collapses from $0.064984$ to
+$0.000000$ in one epoch.  Under~\eqref{eq:sr}, peer 5 retains $0.056370$
+($95.5\%$ of its epoch-19 rank $0.059027$) via inertia plus diagonal
+self-retention, then recovers smoothly.
+
+\paragraph{Empty-epoch anchor capture (Exp.\ 2).}
+As a stress test maximizing incremental capture from $B_0=0$ (whereas any
+reachable state from $t_0=s$ satisfies $B_k\ge 1-\alpha+\alpha\gamma^k$, giving
+$B_{k+10}\ge 1-0.9\rho^{10}\approx 33.63\%$ under self-retention vs.\
+$\ge 1-0.9\gamma^{10}\approx 97.46\%$ under seed-redirect) with $C_k=0$
+($\alpha=0.90$, $\gamma=0.70$), Table~\ref{tab:exp2} contrasts seed-redirect
+against self-retention.  Self-retention cuts 10-epoch incremental capture from
+$97.18\%$ to $26.26\%$.
 
 \begin{table}[H]
 \centering
-\caption{Protocol parameters}\label{tab:params}
-\renewcommand{\arraystretch}{1.2}
-\begin{tabularx}{\linewidth}{@{}lYY@{}}
+\caption{Anchor mass share after $m$ consecutive empty epochs ($C_k=0$, $\alpha=0.90$, $\gamma=0.70$).}
+\label{tab:exp2}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}rrr@{}}
 \toprule
-\textbf{Sym.} & \textbf{Role} & \textbf{Constraint} \\
+\textbf{Empty epochs $m$} & \textbf{Seed-Redirect} & \textbf{Self-Retaining} \\
 \midrule
-$\alpha_k$ & damping / seed weight &
-  $\bar\alpha=\sup_k\alpha_k<1$; Def.~\ref{def:dilution} \\
-$w_{\max}$ & receipt issuance cap &
-  bounds per-identity sale volume \\
-$\tau$ & expected committee size &
-  error $e^{-\tau\mathrm{D}(1/3\Vert T(A))}$,
-  Prop.~\ref{prop:committee} \\
-$\theta$ & authority threshold &
-  $\geq2/3$; Defs.~\ref{def:threshold},~\ref{def:beacon} \\
-$\Delta$ & inclusion timeout &
-  censorship latency, Obl.~\ref{obl:inclusion} \\
-$T_{\mathrm{ep}}$ & epoch timer &
-  enables $\mathsf{Next}$, Def.~\ref{def:epoch} \\
-$\Delta_{\mathrm{ub}}$ & unbonding delay &
-  slash exposure persists, Def.~\ref{def:step} \\
-$\mu$ & service metering &
-  published per kind, Def.~\ref{def:graph} \\
-$\phi$ & fixed-point precision &
-  error $\leq n2^{-\phi}/(1-\bar\alpha)$,
-  Prop.~\ref{prop:rounding} \\
-$D$ & dilution curve &
-  non-increasing, published, Def.~\ref{def:dilution} \\
-$\beta$ & crossover margin &
-  $>1$, Obl.~\ref{obl:crossover} \\
+0 & 0.0000 & 0.0000 \\
+1 & 0.3000 & 0.0300 \\
+5 & 0.8319 & 0.1413 \\
+10 & 0.9718 & 0.2626 \\
+20 & 0.9992 & 0.4562 \\
+50 & 1.0000 & 0.7819 \\
+100 & 1.0000 & 0.9524 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Input-perturbation stability (Exp.\ 3).}
+Over a 50-node overlay (5 anchors, degree 6, $\alpha=0.85$, $\gamma=0.70$, 60
+epochs), Peer 2 randomly drops each active receipt edge with probability
+$p_{\mathrm{drop}}$.  Table~\ref{tab:exp3} confirms that observed $\ell_1$
+divergence stays well below the theoretical bound~\eqref{eq:perturb}.
+
+\begin{table}[H]
+\centering
+\caption{Empirical $\ell_1$ divergence under random edge drops vs.\ Theorem~\ref{thm:perturbation}.}
+\label{tab:exp3}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+\textbf{Edge drop $p_{\mathrm{drop}}$} & \textbf{Max flux $\delta$} & \textbf{Observed $\max\Vert t^{(1)}-t^{(2)}\Vert_1$} & \textbf{Bound $\min(2,\frac{\alpha}{1-\alpha}\delta)$} \\
+\midrule
+0.01 & 0.0497 & 0.0202 & 0.2814 \\
+0.05 & 0.2110 & 0.0748 & 1.1959 \\
+0.10 & 0.2667 & 0.1050 & 1.5111 \\
+0.20 & 0.4000 & 0.2036 & 2.0000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Output quantization margin (Exp.\ 4).}
+Table~\ref{tab:exp4} evaluates~\eqref{eq:floor-bound}.  At $N=10^6$ peers and
+$\phi=40$ ($M=2^{40}$), single-step floor quantization inflates a $0.30$
+adversarial share by at most $2.73\times 10^{-7}$.
+
+\begin{table}[H]
+\centering
+\caption{Single-step output quantization relative-share upper bound (Theorem~\ref{thm:floor-bound}).}
+\label{tab:exp4}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Configuration} & \textbf{$N$} & \textbf{Scale $M$} & \textbf{Real $T(A)$} & \textbf{Additive Inflation Bound} \\
+\midrule
+Counterexample (Prop.~\ref{prop:floor-ce}) & 5 & 16 & 0.312500 & $1.43\times 10^{-1}$ \\
+Small overlay ($\phi=20$) & 1,000 & $2^{20}$ & 0.300000 & $2.87\times 10^{-4}$ \\
+Small overlay ($\phi=32$) & 1,000 & $2^{32}$ & 0.300000 & $6.99\times 10^{-8}$ \\
+Large overlay ($\phi=32$) & $10^6$ & $2^{32}$ & 0.300000 & $6.99\times 10^{-5}$ \\
+Large overlay ($\phi=40$) & $10^6$ & $2^{40}$ & 0.300000 & $2.73\times 10^{-7}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Protocol Boundaries and Open Engineering Work}\label{sec:boundaries}
+
+To keep the formal guarantees honest, Table~\ref{tab:boundaries} separates what
+this paper proves from protocol-layer mechanisms that must be engineered
+separately before production deployment.
+
+\begin{table}[H]
+\centering
+\caption{Explicit boundary between machine-checked results and exogenous protocol prerequisites.}
+\label{tab:boundaries}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\linewidth}{@{}p{0.25\linewidth}YY@{}}
+\toprule
+\textbf{Dimension} & \textbf{Proved in This Paper} & \textbf{Exogenous / Future Engineering} \\
+\midrule
+Sybil bound & $T_k(A)\le\alpha g/(1-\alpha)$ given $s(A)=0$ and $g_k\le g$ & Bounding real-world leakage $g$ via costly \texttt{relay}/\texttt{store} metering \\
+Resource allocation & Global simplex mass $T_k(A)$ & Candidate-set coverage $T_k(E_u)$ and choking policy at the edge \\
+Gossip consistency & Conditional bound $\min(2,\frac{\alpha}{1-\alpha}\delta)$ & Clock skew, receipt validity windows, and RIBLT sync guaranteeing small $\delta$ \\
+Memory boundedness & Modeling assumption (fixed finite $V$) & Carrier pruning / dust eviction when $\gamma>0$ prevents exact zeros \\
+Closed-loop dynamics & $\ell_1$ contraction for fixed $C$ & Endogenous feedback $C_k=C(t_k)$ (lock-in and multi-equilibria) \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-\section{Related Work}\label{sec:related}
+\section{Related Work and Conclusion}\label{sec:related}
 
-Local scoring descends from eDonkey queues~\cite{eMule} and BitTorrent
-choking~\cite{Cohen03}; propagation from EigenTrust and personalized
-PageRank~\cite{EigenTrust,PageRank}, here unrolled along epochs over signed
-evidence; the attack-edge bound pattern from
-SybilGuard/SybilLimit/SybilRank~\cite{SybilGuard,SybilLimit,SybilRank},
-instantiated over a service graph.  Brahms~\cite{Brahms} addresses
-adversarial sampling that the draft's tests could not
-(Proposition~\ref{prop:stat}); DRanking sidesteps via Algorand-style
-sortition~\cite{Algorand,VRF} weighted by trust.
-S/Kademlia~\cite{SKademlia} prices identifier creation (complementary
-one-time cost).  Finality follows PBFT lineage~\cite{PBFT,LSP82};
-succinctness follows Mina~\cite{Mina} via Nova folding~\cite{Nova};
-impossibility framing is Douceur's~\cite{Douceur2002}; the external-cost
-anchor observation is Nakamoto's~\cite{Nakamoto}.
+Local edge enforcement descends from eMule credit queues~\cite{eMule} and
+BitTorrent choking~\cite{Cohen03}; multi-hop anchor-rooted propagation descends
+from EigenTrust~\cite{EigenTrust} and personalized PageRank~\cite{PageRank};
+attack-edge bounds follow SybilGuard, SybilLimit, and
+SybilRank~\cite{SybilGuard,SybilLimit,SybilRank}, here instantiated over
+counterparty-signed service receipts with explicit exogenous framing of $g$.
+S/Kademlia~\cite{SKademlia} adds one-time identity creation puzzles, which is
+complementary.  Douceur~\cite{Douceur2002} establishes the underlying identity-certification
+impossibility in open networks; in Markovian trust propagation, draining
+absorbing Sybil cycles requires a persistent anchor $1-\alpha>0$.
 
-\section{Conclusion}
-
-\[
-\mathsf{safe}
-\;\iff\;
-\mathsf{cost}\bigl(T(\mathsf{Adv})\geq\tfrac13\bigr)
-\;>\;
-\widehat{\mathsf{payoff}}(\mathsf{attack}),
-\]
-and every mechanism above --- receipts, the trust laws, sortition, the
-ledger, folding, the two-asset economy --- is a term on the left-hand
-side.
+By stripping away consensus, tokens, dynamic DKG, and recursive SNARKs,
+DRanking returns to what open P2P overlays can actually enforce at the edge:
+portable signed service receipts, sovereign local anchors, and a Lean-verified
+self-retaining trust algebra with exact mass conservation, graceful retention,
+conditional Sybil and perturbation bounds, local blocklist revocation, and a
+formally verified single-step output quantization bound.
 
 \begingroup
 \raggedright
