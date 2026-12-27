@@ -46,28 +46,37 @@ impl<Id: Ord> TryFrom<RawQuantizedWeights<Id>> for QuantizedWeights<Id> {
     type Error = DrankingError;
 
     fn try_from(raw: RawQuantizedWeights<Id>) -> Result<Self, Self::Error> {
-        if raw.scale == 0 || raw.scale > MAX_QUANTIZE_SCALE {
-            return Err(DrankingError::ScaleOutOfRange {
-                scale: raw.scale,
-                max_scale: MAX_QUANTIZE_SCALE,
-            });
-        }
-        if raw.weights.values().any(|&w| w > raw.scale) {
+        let validated = Self::try_new(raw.scale, raw.weights)?;
+        if validated.total != raw.total {
             return Err(DrankingError::InvalidQuantizedWeights);
         }
-        let sum: u128 = raw.weights.values().map(|&w| u128::from(w)).sum();
-        if sum == 0 || sum > u128::from(raw.scale) || sum != u128::from(raw.total) {
-            return Err(DrankingError::InvalidQuantizedWeights);
-        }
-        Ok(Self {
-            scale: raw.scale,
-            weights: raw.weights,
-            total: raw.total,
-        })
+        Ok(validated)
     }
 }
 
 impl<Id: Ord> QuantizedWeights<Id> {
+    /// Shared validated constructor enforcing `0 < scale <= MAX_QUANTIZE_SCALE`,
+    /// every entry `w <= scale`, and `0 < sum(weights) <= scale`.
+    fn try_new(scale: u64, weights: BTreeMap<Id, u64>) -> Result<Self, DrankingError> {
+        validate_scale(scale)?;
+        if weights.values().any(|&w| w > scale) {
+            return Err(DrankingError::InvalidQuantizedWeights);
+        }
+        let sum: u128 = weights.values().map(|&w| u128::from(w)).sum();
+        if sum == 0 {
+            return Err(DrankingError::ZeroQuantizedTotal);
+        }
+        if sum > u128::from(scale) {
+            return Err(DrankingError::InvalidQuantizedWeights);
+        }
+        let total = u64::try_from(sum).map_err(|_| DrankingError::InvalidQuantizedWeights)?;
+        Ok(Self {
+            scale,
+            weights,
+            total,
+        })
+    }
+
     /// Returns the quantization scale `M`.
     pub fn scale(&self) -> u64 {
         self.scale
@@ -136,23 +145,11 @@ pub fn quantize_global<Id: Ord + Clone>(
     }
 
     let mut weights = BTreeMap::new();
-    let mut total: u128 = 0;
     for (id, w) in state.iter() {
-        let q = floor_scaled(scale, w);
-        total += u128::from(q);
-        weights.insert(id.clone(), q);
+        weights.insert(id.clone(), floor_scaled(scale, w));
     }
 
-    let total_u64 = u64::try_from(total).map_err(|_| DrankingError::InvalidQuantizedWeights)?;
-    if total_u64 == 0 {
-        return Err(DrankingError::ZeroQuantizedTotal);
-    }
-
-    Ok(QuantizedWeights {
-        scale,
-        weights,
-        total: total_u64,
-    })
+    QuantizedWeights::try_new(scale, weights)
 }
 
 /// Quantizes a local scheduling candidate subset `E` at scale `M` (`floor_candidate_set_bound`).
@@ -176,21 +173,9 @@ pub fn quantize_candidate_set<Id: Ord + Clone>(
     }
 
     let mut weights = BTreeMap::new();
-    let mut total: u128 = 0;
     for id in candidates {
-        let q = floor_scaled(scale, state.weight(id));
-        total += u128::from(q);
-        weights.insert(id.clone(), q);
+        weights.insert(id.clone(), floor_scaled(scale, state.weight(id)));
     }
 
-    let total_u64 = u64::try_from(total).map_err(|_| DrankingError::InvalidQuantizedWeights)?;
-    if total_u64 == 0 {
-        return Err(DrankingError::ZeroQuantizedTotal);
-    }
-
-    Ok(QuantizedWeights {
-        scale,
-        weights,
-        total: total_u64,
-    })
+    QuantizedWeights::try_new(scale, weights)
 }

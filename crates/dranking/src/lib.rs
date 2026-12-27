@@ -423,6 +423,38 @@ mod tests {
         assert_eq!(state, decoded);
         let q = quantize_global(&decoded, 7)?;
         assert_eq!((q.weight(&0), q.weight(&1), q.weight(&2)), (2, 3, 2));
+
+        // Macroscopic drift within 1e-9 (e.g. 2^-31) is renormalized so M = 2^33 quantization
+        // never exceeds scale and always survives serde round-trip.
+        let drift = f64::from(1u32) / f64::from(1u32 << 31);
+        for delta in [drift, -drift] {
+            let mut m = BTreeMap::new();
+            m.insert(0u8, 0.5);
+            m.insert(1u8, 0.5 + delta);
+            let st = TrustState::new(m)?;
+            let scale = 1u64 << 33;
+            let qd = quantize_global(&st, scale)?;
+            assert!(qd.total() <= scale);
+            let q_json = serde_json::to_string(&qd).map_err(|_| DrankingError::WeightOverflow)?;
+            let q_back: QuantizedWeights<u8> =
+                serde_json::from_str(&q_json).map_err(|_| DrankingError::WeightOverflow)?;
+            assert_eq!(qd, q_back);
+        }
+
+        // Lossless float_roundtrip JSON preserves [1/13, 12/13] normalized matrix strictly <= 1.0.
+        let m1 = ServiceMetering::new(1.0, 1.0)?;
+        let mat13 = aggregate_receipts(
+            &[
+                mk_receipt(0, 1, 1, 1, 1.0, 1),
+                mk_receipt(0, 2, 1, 2, 12.0, 2),
+            ],
+            m1,
+            1.0,
+        )?;
+        let j13 = serde_json::to_string(&mat13).map_err(|_| DrankingError::WeightOverflow)?;
+        let mat13_back: NormalizedMatrix<u8> =
+            serde_json::from_str(&j13).map_err(|_| DrankingError::WeightOverflow)?;
+        assert_eq!(mat13, mat13_back);
         Ok(())
     }
 }

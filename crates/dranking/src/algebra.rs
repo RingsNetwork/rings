@@ -227,6 +227,14 @@ fn canonicalize_simplex<Id: Ord>(
     if (sum - 1.0).abs() > MASS_TOLERANCE {
         return Err(DrankingError::NonUnitMass(sum));
     }
+    // Renormalize macroscopic drift (e.g., 2^-31) back to exact unit mass while leaving
+    // ULP-level summation noise untouched so serde round-trips remain bit-for-bit idempotent.
+    let ulp_band = 4.0 * (clean.len() as f64) * f64::EPSILON;
+    if (sum - 1.0).abs() > ulp_band {
+        for w in clean.values_mut() {
+            *w /= sum;
+        }
+    }
     Ok(clean)
 }
 
