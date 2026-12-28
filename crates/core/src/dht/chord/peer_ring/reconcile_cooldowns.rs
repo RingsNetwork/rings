@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use super::cooldown_table::CooldownSample;
 use super::cooldown_table::ElapsedClock;
+use super::cooldown_table::PeerEpochFence;
 use super::cooldown_table::SendAdmissionToken;
 use super::cooldown_table::TwoTierCooldownTable;
 use super::PeerRing;
@@ -113,8 +114,8 @@ pub(crate) struct DetachedSendWatchGuard {
 }
 
 impl DetachedSendWatchGuard {
-    /// Return the optional `(peer, epoch)` fence bound to this send's admission token.
-    pub(crate) fn expected_peer_epoch(&self) -> Option<(Did, u64)> {
+    /// Return the optional peer-epoch fence bound to this send's admission token.
+    pub(crate) fn expected_peer_epoch(&self) -> Option<PeerEpochFence> {
         self.token
             .as_deref()
             .and_then(SendAdmissionToken::expected_peer_epoch)
@@ -553,12 +554,20 @@ impl PeerRing {
             .active_peer_epoch(peer))
     }
 
-    /// Return whether an optional `(peer, epoch)` fence still matches `peer`'s active epoch.
-    pub(crate) fn peer_epoch_matches(&self, expected: Option<(Did, u64)>) -> Result<bool> {
-        match expected {
-            None => Ok(true),
-            Some((peer, epoch)) => Ok(self.active_peer_topology_epoch(peer)? == Some(epoch)),
-        }
+    /// Return whether an optional [`PeerEpochFence`] still matches every fenced peer's active epoch.
+    pub(crate) fn peer_epoch_matches(&self, expected: Option<PeerEpochFence>) -> Result<bool> {
+        let Some(fence) = expected else {
+            return Ok(true);
+        };
+        let cooldowns = self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        let primary_ok = cooldowns.active_peer_epoch(fence.primary.0) == Some(fence.primary.1);
+        let secondary_ok = fence
+            .secondary
+            .is_none_or(|(peer, epoch)| cooldowns.active_peer_epoch(peer) == Some(epoch));
+        Ok(primary_ok && secondary_ok)
     }
 
     /// Create a drop-safe watch guard for a detached send so abandoning its admission watch still
@@ -626,14 +635,26 @@ impl PeerRing {
             .is_divergent_pull_cooled_down(peer, key, sample))
     }
 
-    /// Promote an already-tracked divergent pull cooldown for `(peer, key)` to the full 180 s
-    /// steady-state cooldown once an inbound `EntrySync::Push` from `peer` reconciles `key`.
-    pub(crate) fn confirm_reconciled_pull(&self, peer: Did, key: Did, now_ms: u128) -> Result<()> {
+    /// Promote an outstanding, unexpired divergent pull cooldown for `(peer, key)` to the full
+    /// 180 s steady-state cooldown once an inbound `EntrySync::Push` from `peer` reconciles `key`.
+    ///
+    /// Validates `sender_guard` atomically under `reconcile_cooldowns` so a stale batch from a
+    /// replaced peer never promotes the replacement peer's unanswered pull.
+    pub(crate) fn confirm_reconciled_pull(
+        &self,
+        peer: Did,
+        key: Did,
+        now_ms: u128,
+        sender_guard: Option<&PeerTransitionGuard>,
+    ) -> Result<()> {
         let sample = self.cooldown_clock_reading(now_ms);
         let mut cooldowns = self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
+        if sender_guard.is_some_and(PeerTransitionGuard::is_invalidated) {
+            return Ok(());
+        }
         let mono_ms = cooldowns.elapsed_clock.advance(sample);
         if let Some(owner_epoch) = cooldowns.active_peer_epoch(peer) {
             cooldowns.divergent_pulls.promote_confirmed(

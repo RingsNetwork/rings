@@ -212,7 +212,7 @@ impl super::SwarmTransport {
     pub(crate) async fn send_payload_tracked_fenced(
         &self,
         payload: crate::message::MessagePayload,
-        expected_peer_epoch: Option<(Did, u64)>,
+        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
     ) -> Result<SendCompletionOutcome> {
         self.send_payload_tracked_with_timeouts(
             payload,

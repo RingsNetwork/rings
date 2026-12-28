@@ -169,8 +169,8 @@ impl<'transport, D: Discipline> Egress<'transport, D> {
         }
     }
 
-    /// Return the optional `(peer, epoch)` fence bound to this egress's admission token.
-    pub(crate) fn expected_peer_epoch(&self) -> Option<(Did, u64)> {
+    /// Return the optional peer-epoch fence bound to this egress's admission token.
+    pub(crate) fn expected_peer_epoch(&self) -> Option<crate::dht::PeerEpochFence> {
         self.admission_token
             .and_then(|token| token.expected_peer_epoch())
     }

@@ -447,12 +447,19 @@ impl<'data> StorageSyncBatch<'data> {
             .await
         {
             Ok(stored) => {
-                if self.sender != transport.dht.did && !stored.kind.is_relay_inbox() {
-                    // Promote any active 30 s divergent-pull retry cooldown for `(sender, key)`
-                    // to the full 180 s steady-state cooldown now that `sender`'s copy arrived.
-                    transport
-                        .dht
-                        .confirm_reconciled_pull(self.sender, key, self.now_ms)?;
+                if self.sender != transport.dht.did
+                    && !stored.kind.is_relay_inbox()
+                    && !self.sender_epoch_invalidated
+                {
+                    // Promote any outstanding 30 s divergent-pull retry cooldown for `(sender, key)`
+                    // to 180 s, fenced atomically to `sender_guard` so a replaced peer's stale batch
+                    // never promotes the replacement's unanswered pull.
+                    transport.dht.confirm_reconciled_pull(
+                        self.sender,
+                        key,
+                        self.now_ms,
+                        self.sender_guard.as_ref(),
+                    )?;
                 }
                 if let Some(remote_digest) = remote_digest {
                     let stored_digest = ReconcileItem::of_entry(key, &stored)?.digest;
@@ -756,6 +763,35 @@ impl SwarmTransport {
         Ok(acks)
     }
 
+    /// Resolve any expected tracked forwarding hop and peer-epoch fence for `send`.
+    fn storage_sync_epoch_fence<D: Discipline>(
+        destination: StorageSyncDestination,
+        send: StorageSyncSend<'_, '_, D>,
+    ) -> (Option<Did>, Option<crate::dht::PeerEpochFence>) {
+        match send {
+            StorageSyncSend::Egress(egress) => (None, egress.expected_peer_epoch()),
+            StorageSyncSend::Tracked(None) => (None, None),
+            StorageSyncSend::Tracked(Some((owner_epoch, hop))) => {
+                let expected_hop = hop.map(|(h, _)| h);
+                let fence = match destination {
+                    StorageSyncDestination::PhysicalOwner(owner) if owner_epoch != 0 => match hop {
+                        Some((bridge, bridge_epoch)) if bridge != owner => {
+                            Some(crate::dht::PeerEpochFence::pair(
+                                owner,
+                                owner_epoch,
+                                bridge,
+                                bridge_epoch,
+                            ))
+                        }
+                        _ => Some(crate::dht::PeerEpochFence::single(owner, owner_epoch)),
+                    },
+                    _ => hop.map(|(h, e)| crate::dht::PeerEpochFence::single(h, e)),
+                };
+                (expected_hop, fence)
+            }
+        }
+    }
+
     /// Interpret every storage sync send through the same storage outcome.
     /// Local ownership persists directly; successful remote work retains its transaction
     /// identity. Cancellation and deferrable failures revoke any cleanup acknowledgement
@@ -765,10 +801,8 @@ impl SwarmTransport {
         msg: EntrySyncPush,
         send: StorageSyncSend<'_, '_, D>,
     ) -> Result<StorageSyncOutcome> {
-        let expected_peer_epoch = match send {
-            StorageSyncSend::Egress(egress) => egress.expected_peer_epoch(),
-            StorageSyncSend::Tracked(route) => route.and_then(|(_, hop)| hop),
-        };
+        let (expected_tracked_hop, expected_peer_epoch) =
+            Self::storage_sync_epoch_fence(msg.destination, send);
         if !self.dht.peer_epoch_matches(expected_peer_epoch)? {
             return Ok(StorageSyncOutcome::Deferred);
         }
@@ -786,8 +820,8 @@ impl SwarmTransport {
             Some(next_hop) => {
                 // If tracked repair captured a specific forwarding hop, defer immediately if
                 // routing switched to a different hop so cooldowns bind strictly to the hop used.
-                if let Some((expected_hop, _)) = expected_peer_epoch {
-                    if matches!(send, StorageSyncSend::Tracked(_)) && next_hop != expected_hop {
+                if let Some(expected_hop) = expected_tracked_hop {
+                    if next_hop != expected_hop {
                         return Ok(StorageSyncOutcome::Deferred);
                     }
                 }

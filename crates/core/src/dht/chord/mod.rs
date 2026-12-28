@@ -20,6 +20,7 @@ pub(crate) use peer_ring::build_initial_reconcile_sketch;
 pub(crate) use peer_ring::is_skippable_local_republish_error;
 pub(crate) use peer_ring::DetachedSendWatchGuard;
 pub use peer_ring::EntryStorage;
+pub(crate) use peer_ring::PeerEpochFence;
 pub use peer_ring::PeerRing;
 pub(crate) use peer_ring::PeerTransitionGuard;
 pub(crate) use peer_ring::ReplicaAcknowledgement;

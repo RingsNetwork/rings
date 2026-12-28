@@ -18,13 +18,42 @@ const MAX_PROVISIONAL_SENDS_PER_KEY: usize = 4;
 /// Global monotonic allocator for per-send cooldown admission tokens (never reused across pages).
 static NEXT_SEND_ADMISSION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Compact stack-allocated fence of 1 or 2 `(peer, topology_epoch)` pairs (e.g., physical owner
+/// plus forwarding bridge hop for bridged tracked repairs, or a single peer for direct/reconcile
+/// sends).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PeerEpochFence {
+    /// Primary fenced `(peer, epoch)` (owner, sender, or requester).
+    pub(crate) primary: (Did, u64),
+    /// Optional secondary fenced `(peer, epoch)` (distinct forwarding bridge hop).
+    pub(crate) secondary: Option<(Did, u64)>,
+}
+
+impl PeerEpochFence {
+    /// Fence a single `(peer, epoch)`.
+    pub(crate) const fn single(peer: Did, epoch: u64) -> Self {
+        Self {
+            primary: (peer, epoch),
+            secondary: None,
+        }
+    }
+
+    /// Fence both a primary `(peer, epoch)` and a secondary `(other_peer, other_epoch)`.
+    pub(crate) const fn pair(peer: Did, epoch: u64, other_peer: Did, other_epoch: u64) -> Self {
+        Self {
+            primary: (peer, epoch),
+            secondary: Some((other_peer, other_epoch)),
+        }
+    }
+}
+
 /// Atomic lifecycle state of a single detached cooldown-tracked outbound send.
 #[derive(Debug)]
 pub(crate) struct SendAdmissionToken {
     /// Globally unique per-send identity (non-zero, never reused).
     id: u64,
-    /// Optional `(peer, epoch)` fence enforced through async send preparation and frame admission.
-    expected_peer_epoch: Option<(Did, u64)>,
+    /// Optional peer-epoch fence enforced through async send preparation and frame admission.
+    expected_peer_epoch: Option<PeerEpochFence>,
     /// `0` = pending, `1` = admitted (succeeded), `2` = cancelled/failed.
     state: AtomicU8,
 }
@@ -44,11 +73,11 @@ impl SendAdmissionToken {
 
     /// Allocate a fresh pending admission token fenced to `peer`'s captured topology `epoch`.
     pub(crate) fn for_peer_epoch(peer: Did, epoch: u64) -> Self {
-        Self::with_expected_peer_epoch(Some((peer, epoch)))
+        Self::with_expected_peer_epoch(Some(PeerEpochFence::single(peer, epoch)))
     }
 
-    /// Construct a pending admission token with an optional `(peer, epoch)` fence.
-    fn with_expected_peer_epoch(expected_peer_epoch: Option<(Did, u64)>) -> Self {
+    /// Construct a pending admission token with an optional peer-epoch fence.
+    fn with_expected_peer_epoch(expected_peer_epoch: Option<PeerEpochFence>) -> Self {
         Self {
             id: NEXT_SEND_ADMISSION_ID.fetch_add(1, Ordering::Relaxed),
             expected_peer_epoch,
@@ -61,8 +90,8 @@ impl SendAdmissionToken {
         self.id
     }
 
-    /// Return the optional `(peer, epoch)` fence bound to this send.
-    pub(crate) const fn expected_peer_epoch(&self) -> Option<(Did, u64)> {
+    /// Return the optional peer-epoch fence bound to this send.
+    pub(crate) const fn expected_peer_epoch(&self) -> Option<PeerEpochFence> {
         self.expected_peer_epoch
     }
 
@@ -143,6 +172,8 @@ struct CooldownEntry {
     owner_epoch: u64,
     /// Active cooldown duration (ms) for this entry (may be upgraded on reconciliation).
     cooldown_ms: u128,
+    /// True only while an unexpired pull recorded via `record` is still awaiting its first answer.
+    awaiting_answer: bool,
     /// Latest confirmed (non-revocable) send timestamp (ms), if any.
     confirmed_at_ms: Option<u128>,
     /// Active provisional detached sends `(sent_at_ms, send_id)`.
@@ -155,6 +186,7 @@ impl CooldownEntry {
         let mut entry = Self {
             owner_epoch,
             cooldown_ms,
+            awaiting_answer: false,
             confirmed_at_ms: None,
             provisional: Vec::new(),
         };
@@ -184,14 +216,20 @@ impl CooldownEntry {
         }
         self.provisional
             .retain(|&(ts, _)| survives_prune(ts, now_ms, self.cooldown_ms));
-        self.confirmed_at_ms.is_some() || !self.provisional.is_empty()
+        let alive = self.confirmed_at_ms.is_some() || !self.provisional.is_empty();
+        if !alive {
+            self.awaiting_answer = false;
+        }
+        alive
     }
 
-    /// Upgrade an existing entry to a confirmed stamp with at least `new_cooldown_ms` duration.
+    /// Consume an outstanding, unexpired pull and upgrade it to a confirmed stamp with at least
+    /// `new_cooldown_ms` duration; ignores expired or already-confirmed entries.
     fn promote_confirmed(&mut self, now_ms: u128, owner_epoch: u64, new_cooldown_ms: u128) {
-        if self.owner_epoch != owner_epoch {
+        if !self.prune(now_ms) || !self.awaiting_answer || !self.is_active(now_ms, owner_epoch) {
             return;
         }
+        self.awaiting_answer = false;
         self.cooldown_ms = self.cooldown_ms.max(new_cooldown_ms);
         self.confirmed_at_ms = Some(self.confirmed_at_ms.map_or(now_ms, |prev| prev.max(now_ms)));
     }
@@ -199,7 +237,11 @@ impl CooldownEntry {
     /// Revoke only provisional stamps matching `send_id`, returning `true` if any stamp remains.
     fn revoke_send(&mut self, send_id: u64) -> bool {
         self.provisional.retain(|&(_, id)| id != send_id);
-        self.confirmed_at_ms.is_some() || !self.provisional.is_empty()
+        let alive = self.confirmed_at_ms.is_some() || !self.provisional.is_empty();
+        if !alive {
+            self.awaiting_answer = false;
+        }
+        alive
     }
 
     /// Promote any provisional stamp matching `send_id` into the confirmed (non-revocable) stamp,
@@ -224,7 +266,10 @@ impl CooldownEntry {
 
     /// Record a confirmed (`send_id: None`) or provisional (`send_id: Some(..)`) send at `now_ms`.
     fn record(&mut self, now_ms: u128, owner_epoch: u64, send_id: Option<u64>, cooldown_ms: u128) {
-        if self.owner_epoch != owner_epoch {
+        let had_active = self.confirmed_at_ms.is_some() || !self.provisional.is_empty();
+        if self.owner_epoch != owner_epoch || !had_active {
+            // Reset duration when starting a new epoch or after all prior stamps expired, so a
+            // previously promoted 180 s entry reverts to the 30 s retry window on its next pull.
             self.owner_epoch = owner_epoch;
             self.cooldown_ms = cooldown_ms;
             self.confirmed_at_ms = None;
@@ -232,6 +277,7 @@ impl CooldownEntry {
         } else {
             self.cooldown_ms = self.cooldown_ms.max(cooldown_ms);
         }
+        self.awaiting_answer = true;
         match send_id {
             None => {
                 self.confirmed_at_ms =

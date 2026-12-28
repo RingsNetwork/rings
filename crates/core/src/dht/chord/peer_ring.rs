@@ -84,6 +84,7 @@ use relay_custody::RelayHolderHints;
 /// Pure state transitions and planners for Rateless IBLT reconciliation (#1381).
 mod cooldown_table;
 mod reconcile_cooldowns;
+pub(crate) use cooldown_table::PeerEpochFence;
 pub(crate) use cooldown_table::SendAdmissionToken;
 pub(crate) use reconcile_cooldowns::DetachedSendWatchGuard;
 pub(crate) use reconcile_cooldowns::PeerTransitionGuard;

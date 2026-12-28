@@ -429,7 +429,7 @@ impl SwarmTransport {
         tracked_timeout: Duration,
         cleanup_grace: Duration,
         completion_bound: Duration,
-        expected_peer_epoch: Option<(Did, u64)>,
+        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
     ) -> Result<SendCompletionOutcome> {
         let did = payload.relay.next_hop;
         let (mut stop, stop_token) = StopOnDrop::new();
@@ -871,7 +871,7 @@ impl SwarmTransport {
         queue_admission: QueueAdmission,
         stop: StopToken,
         detached_admission: Option<DetachedAdmission>,
-        expected_peer_epoch: Option<(Did, u64)>,
+        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
         terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
     ) -> Result<Option<PreparedOutboundTransfer>> {
         let completion = queue_admission.completion();

@@ -29,6 +29,7 @@ pub(crate) use chord::DetachedSendWatchGuard;
 pub use chord::EntryStorage;
 pub(crate) use chord::LookupSettlement;
 pub(crate) use chord::OperateRoute;
+pub(crate) use chord::PeerEpochFence;
 pub use chord::PeerRing;
 pub use chord::PeerRingAction;
 pub(crate) use chord::PeerTransitionGuard;
