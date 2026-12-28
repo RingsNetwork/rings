@@ -720,7 +720,7 @@ impl SwarmTransport {
             .enqueue_detached(did, payload, admission, timeout_budget, &mut deadline)
             .await?
         else {
-            let _ = self.dht.clear_relay_custody_declaration(did, tx_id);
+            let _ = self.dht.clear_cancelled_protocol_send(did, tx_id);
             return Ok(());
         };
         let local = self.dht.did;
@@ -734,10 +734,10 @@ impl SwarmTransport {
                 match enqueued.await_admission(deadline).await {
                     Ok(SendCompletionOutcome::Succeeded) => {}
                     Ok(SendCompletionOutcome::Cancelled) => {
-                        let _ = dht.clear_relay_custody_declaration(did, tx_id);
+                        let _ = dht.clear_cancelled_protocol_send(did, tx_id);
                     }
                     Err(error) => {
-                        let _ = dht.clear_relay_custody_declaration(did, tx_id);
+                        let _ = dht.clear_cancelled_protocol_send(did, tx_id);
                         tracing::warn!(
                             local = %local,
                             peer = %did,

@@ -586,10 +586,11 @@ impl SwarmTransport {
     /// Send one-shot reverse `AdditiveRepair` deliveries back to `sender` when local join
     /// produced strictly newer carriers than `sender`'s pushed entries.
     ///
-    /// Per-`(sender, placement_key)` push cooldowns break ping-pong loops on hot `EntryKind::Data`
-    /// carriers (such as presence registries) when concurrent writes change digests in flight.
-    /// Dominance digests are recorded only when no reverse push is needed or after the reverse
-    /// push is actually sent, preserving convergence on asymmetric edges after cooldown expiry.
+    /// Actions across all candidates are coalesced before cooldown filtering so multiple local
+    /// placements of the same entry join cleanly into one reverse payload. Per-`(sender, key)`
+    /// push cooldowns break ping-pong loops on hot `EntryKind::Data` carriers under concurrent
+    /// writes, and dominance digests are recorded only for candidates whose reverse deliveries
+    /// were all queued (or unnecessary), preserving asymmetric-edge convergence after expiry.
     pub(crate) async fn send_reverse_reconcile_repairs(
         &self,
         sender: Did,
@@ -599,59 +600,67 @@ impl SwarmTransport {
             return Ok(());
         }
         let redundancy = self.storage_redundancy();
-        let egress = self.protocol_egress();
+        let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
+        let mut needs_reverse_did = std::collections::BTreeSet::new();
         for candidate in reverse_repairs {
             let action =
                 self.dht
                     .reverse_repair_action_for_peer(sender, &candidate.entry, redundancy)?;
-            let deliveries = action.coalesced_storage_sync_deliveries()?;
-            if deliveries.is_empty() {
-                self.dht.record_dominated_reconcile_digest(
-                    sender,
-                    candidate.key,
-                    candidate.remote_digest,
-                    candidate.stored_digest,
-                )?;
-                continue;
+            if !matches!(action, PeerRingAction::None) {
+                needs_reverse_did.insert(candidate.entry.did);
+                reverse_actions.push(action);
             }
-            let mut all_sent = true;
-            for delivery in deliveries {
-                let mut push = EntrySyncPush::from_delivery(delivery);
-                let check_now_ms = self.now_ms_i64();
-                let mut eligible = Vec::with_capacity(push.data.len());
-                for placed in push.data {
-                    // Only throttle `EntryKind::Data` reverse pushes; relay inboxes are small and
-                    // converge through explicit hold receipts.
-                    if !placed.entry.kind.is_relay_inbox()
-                        && self.is_peer_entry_push_cooled_down(sender, placed.key, check_now_ms)?
-                    {
-                        all_sent = false;
-                        continue;
-                    }
-                    eligible.push(placed);
-                }
-                if eligible.is_empty() {
+        }
+        let egress = self.protocol_egress();
+        let mut incomplete_dids = std::collections::BTreeSet::new();
+        for delivery in PeerRingAction::from(reverse_actions).coalesced_storage_sync_deliveries()? {
+            let mut push = EntrySyncPush::from_delivery(delivery);
+            let check_now_ms = self.now_ms_i64();
+            let owner_epoch = self.dht.peer_topology_epoch(sender)?;
+            let mut eligible = Vec::with_capacity(push.data.len());
+            for placed in push.data {
+                // Only throttle `EntryKind::Data` reverse pushes; relay inboxes are small and
+                // converge through explicit hold receipts.
+                if !placed.entry.kind.is_relay_inbox()
+                    && self.is_peer_entry_push_cooled_down(sender, placed.key, check_now_ms)?
+                {
+                    incomplete_dids.insert(placed.entry.did);
                     continue;
                 }
-                let sent_data_keys: Vec<Did> = eligible
-                    .iter()
-                    .filter(|placed| !placed.entry.kind.is_relay_inbox())
-                    .map(|placed| placed.key)
-                    .collect();
-                push.data = eligible;
-                let outcome = self
-                    .send_storage_sync_or_defer(push, &egress, "reverse_reconcile_repair")
-                    .await?;
-                if matches!(outcome, StorageSyncOutcome::Sent(_)) {
-                    let completed_at_ms = self.now_ms_i64();
-                    for key in sent_data_keys {
-                        self.record_peer_entry_push_sent(sender, key, completed_at_ms)?;
-                    }
-                } else {
-                    all_sent = false;
-                }
+                eligible.push(placed);
             }
-            if all_sent {
+            if eligible.is_empty() {
+                continue;
+            }
+            let batch_dids: Vec<Did> = eligible.iter().map(|placed| placed.entry.did).collect();
+            let sent_data_keys: Vec<Did> = eligible
+                .iter()
+                .filter(|placed| !placed.entry.kind.is_relay_inbox())
+                .map(|placed| placed.key)
+                .collect();
+            push.data = eligible;
+            let outcome = self
+                .send_storage_sync_or_defer(push, &egress, "reverse_reconcile_repair")
+                .await?;
+            if let StorageSyncOutcome::Sent(tx_id) = outcome {
+                let completed_at_ms = self.now_ms_i64();
+                for key in sent_data_keys {
+                    self.record_peer_entry_push_sent(
+                        sender,
+                        key,
+                        completed_at_ms,
+                        owner_epoch,
+                        Some(tx_id),
+                    )?;
+                }
+            } else {
+                incomplete_dids.extend(batch_dids);
+            }
+        }
+        for candidate in reverse_repairs {
+            if !needs_reverse_did.contains(&candidate.entry.did)
+                || !incomplete_dids.contains(&candidate.entry.did)
+            {
                 self.dht.record_dominated_reconcile_digest(
                     sender,
                     candidate.key,

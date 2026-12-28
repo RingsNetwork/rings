@@ -1052,7 +1052,8 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
                     node_b.dht().record_divergent_reconcile_pulls(
                         node_a.did(),
                         &ingested.divergent_affine_keys,
-                        t_ms,
+                        ingested.fenced_now_ms,
+                        None,
                     )?;
                 }
                 wanted.extend(ingested.request.wanted_keys.iter().copied());
@@ -1090,8 +1091,9 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
         "missing key must not be delayed by divergent pull cooldown"
     );
 
-    // Once the 180 s cooldown elapses, `hot_slot` becomes eligible to pull again.
-    let wanted_3 = peel_wanted(now_ms + 180_000, true).await?;
+    // Once the 180 s cooldown elapses (accounting for monotonic read-clock fencing), `hot_slot`
+    // becomes eligible to pull again.
+    let wanted_3 = peel_wanted(now_ms + 181_000, true).await?;
     assert!(wanted_3.contains(&hot_slot));
     Ok(())
 }
@@ -1120,11 +1122,15 @@ async fn test_reverse_reconcile_repair_terminates_under_concurrent_writes() -> R
 
     // Simulate `node_a` having just pushed all shared placements of this entry to `node_b`
     // (as `handle_reconcile_request` or `send_planned_storage_repair` records).
+    let b_epoch = node_a.dht().peer_topology_epoch(node_b.did())?;
     for &slot in &b_slots {
-        node_a
-            .swarm
-            .transport
-            .record_peer_entry_push_sent(node_b.did(), slot, now_i64)?;
+        node_a.swarm.transport.record_peer_entry_push_sent(
+            node_b.did(),
+            slot,
+            now_i64,
+            b_epoch,
+            None,
+        )?;
     }
 
     // Capture `node_b`'s older copy, then advance `node_a`'s copy strictly past `live_entry`'s

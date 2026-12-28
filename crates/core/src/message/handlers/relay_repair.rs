@@ -14,6 +14,8 @@ use crate::dht::Did;
 use crate::dht::PeerRingAction;
 use crate::dht::StorageSyncDestination;
 use crate::error::Result;
+use crate::message::effects::core_actor_steps;
+use crate::message::effects::yield_core_actor_step;
 use crate::message::effects::CoreEffect;
 use crate::message::handlers::HandlerContext;
 use crate::message::types::EntryReconcileRequest;
@@ -100,17 +102,28 @@ pub(super) async fn handle_reconcile_sketch(
         return Ok(());
     };
     let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(ingested.request));
-    let effect = if peer_connected {
-        CoreEffect::send_direct_message(reply, origin)
+    let tx_id = if peer_connected {
+        handler
+            .transport
+            .protocol_egress()
+            .send_direct_message(reply, origin)
+            .await?
     } else {
-        CoreEffect::send_report_message(ctx, reply)
+        handler
+            .transport
+            .protocol_egress()
+            .send_report_message(ctx, reply)
+            .await?;
+        ctx.transaction.tx_id
     };
-    handler.run_effects([effect]).await?;
-    // Arm divergent pull cooldowns only after the request is actually admitted to the transport.
+    // Arm divergent pull cooldowns tagged with `tx_id` using the same fenced read clock that
+    // evaluated expiry; if the detached send cancels or is superseded, `clear_cancelled_protocol_send`
+    // revokes these provisional entries automatically.
     handler.dht.record_divergent_reconcile_pulls(
         origin,
         &ingested.divergent_affine_keys,
-        context.now_ms(),
+        ingested.fenced_now_ms,
+        Some(tx_id),
     )
 }
 
@@ -141,7 +154,7 @@ pub(super) async fn handle_reconcile_request(
             copies,
         );
         let egress = handler.transport.protocol_egress();
-        for delivery in copy.coalesced_storage_sync_deliveries()? {
+        for (delivery, has_next) in core_actor_steps(copy.coalesced_storage_sync_deliveries()?) {
             let push = EntrySyncPush::from_delivery(delivery);
             let pushed_data_keys: Vec<Did> = if request.scope == ReconcileScope::AffineStorage {
                 push.data
@@ -152,21 +165,29 @@ pub(super) async fn handle_reconcile_request(
             } else {
                 Vec::new()
             };
+            let owner_epoch = handler.dht.peer_topology_epoch(requester)?;
             let outcome = handler
                 .transport
                 .send_storage_sync_or_defer(push, &egress, "reconcile_request_answer")
                 .await?;
-            // Record `(requester, placement_key)` cooldown only for batches actually sent so
-            // deferred sends never suppress legitimate reverse repairs.
-            if matches!(outcome, StorageSyncOutcome::Sent(_)) && !pushed_data_keys.is_empty() {
-                let completed_at_ms = handler.transport.now_ms_i64();
-                for key in pushed_data_keys {
-                    handler.transport.record_peer_entry_push_sent(
-                        requester,
-                        key,
-                        completed_at_ms,
-                    )?;
+            // Record `(requester, placement_key)` cooldown bound to the pre-send `owner_epoch`
+            // and `tx_id`, only for batches actually queued (`Sent`).
+            if let StorageSyncOutcome::Sent(tx_id) = outcome {
+                if !pushed_data_keys.is_empty() {
+                    let completed_at_ms = handler.transport.now_ms_i64();
+                    for key in pushed_data_keys {
+                        handler.transport.record_peer_entry_push_sent(
+                            requester,
+                            key,
+                            completed_at_ms,
+                            owner_epoch,
+                            Some(tx_id),
+                        )?;
+                    }
                 }
+            }
+            if has_next {
+                yield_core_actor_step().await;
             }
         }
     }

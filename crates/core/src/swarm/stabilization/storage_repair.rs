@@ -166,6 +166,22 @@ impl Stabilizer {
         Ok(eligible)
     }
 
+    /// Extract `EntryKind::Data` placement keys when `msg` is a physical-owner `AdditiveRepair`.
+    fn physical_owner_additive_data_keys(msg: &EntrySyncPush) -> Vec<Did> {
+        match (msg.purpose, msg.destination) {
+            (
+                crate::dht::StorageSyncPurpose::AdditiveRepair,
+                crate::dht::StorageSyncDestination::PhysicalOwner(_),
+            ) => msg
+                .data
+                .iter()
+                .filter(|placed| !placed.entry.kind.is_relay_inbox())
+                .map(|placed| placed.key)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Resolve the next hop for `delivery`, send it through tracked storage sync, and record the
     /// repair cooldown only when the message was actually dispatched (`StorageSyncOutcome::Sent`).
     async fn send_planned_storage_repair(
@@ -179,18 +195,8 @@ impl Stabilizer {
         let purpose = msg.purpose;
         let destination = msg.destination;
         let entries = msg.data.len();
-        let pushed_data_keys: Vec<Did> = match (purpose, destination) {
-            (
-                crate::dht::StorageSyncPurpose::AdditiveRepair,
-                crate::dht::StorageSyncDestination::PhysicalOwner(_),
-            ) => msg
-                .data
-                .iter()
-                .filter(|placed| !placed.entry.kind.is_relay_inbox())
-                .map(|placed| placed.key)
-                .collect(),
-            _ => Vec::new(),
-        };
+        let pushed_data_keys = Self::physical_owner_additive_data_keys(&msg);
+        let owner_epoch = self.transport.destination_owner_epoch(destination)?;
         let next_hop = self.dht.next_hop_for_storage_sync(destination)?;
         if let Some(reason) = self.storage_repair_defer_reason(next_hop)? {
             self.log_storage_repair_deferred(destination, next_hop, entries, reason);
@@ -207,18 +213,24 @@ impl Stabilizer {
         );
         match self.transport.send_storage_sync_tracked(msg).await {
             Ok(StorageSyncOutcome::Sent(tx_id)) => {
-                // Read a fresh timestamp on send completion so a slow tracked send cannot evict
-                // or overwrite newer concurrent cooldown records from inbound handlers.
+                // Read a fresh timestamp on send completion and bind to the pre-send `owner_epoch`
+                // so a slow tracked send cannot evict newer cooldowns or stamp a restarted owner.
                 let completed_at_ms = self.transport.now_ms_i64().max(now_ms);
                 self.transport.record_storage_repair_sent(
                     cursor,
                     topology_epoch,
                     completed_at_ms,
+                    owner_epoch,
                 )?;
                 if let crate::dht::StorageSyncDestination::PhysicalOwner(peer) = destination {
                     for key in pushed_data_keys {
-                        self.transport
-                            .record_peer_entry_push_sent(peer, key, completed_at_ms)?;
+                        self.transport.record_peer_entry_push_sent(
+                            peer,
+                            key,
+                            completed_at_ms,
+                            owner_epoch,
+                            None,
+                        )?;
                     }
                 }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
@@ -778,9 +790,12 @@ mod tests {
         let now_ms = swarm.transport.now_ms_i64();
 
         // Recording only delivery[0] cools delivery[0] while leaving delivery[1] eligible.
-        swarm
-            .transport
-            .record_storage_repair_sent(deliveries[0].cursor_key(), epoch0, now_ms)?;
+        swarm.transport.record_storage_repair_sent(
+            deliveries[0].cursor_key(),
+            epoch0,
+            now_ms,
+            0,
+        )?;
         let filtered = stabilizer.filter_cooled_down_deliveries(
             repair_action.clone().coalesced_storage_sync_deliveries()?,
             epoch0,
@@ -816,6 +831,7 @@ mod tests {
             deliveries[0].cursor_key(),
             epoch0,
             at_expiry,
+            0,
         )?;
         let peer: Did = SecretKey::random().address().into();
         let _ = swarm.dht().admit_connected(peer, None)?;
@@ -833,7 +849,7 @@ mod tests {
         for item in &handoff {
             swarm
                 .transport
-                .record_storage_repair_sent(item.cursor_key(), epoch1, at_expiry)?;
+                .record_storage_repair_sent(item.cursor_key(), epoch1, at_expiry, 0)?;
         }
         assert_eq!(
             stabilizer
@@ -874,6 +890,7 @@ mod tests {
                 delivery.cursor_key(),
                 epoch,
                 10_000 + i64::from(i),
+                0,
             )?;
         }
         assert_eq!(swarm.transport.storage_repair_cooldown_len_for_test()?, 512);
@@ -922,9 +939,15 @@ mod tests {
         let epoch0 = swarm.dht().topology_epoch().current();
         let now_ms = swarm.transport.now_ms_i64();
         for delivery in &deliveries {
-            swarm
+            let owner_epoch = swarm
                 .transport
-                .record_storage_repair_sent(delivery.cursor_key(), epoch0, now_ms)?;
+                .destination_owner_epoch(delivery.cursor_key().destination())?;
+            swarm.transport.record_storage_repair_sent(
+                delivery.cursor_key(),
+                epoch0,
+                now_ms,
+                owner_epoch,
+            )?;
         }
 
         // Unrelated peer admission advances `topology_epoch`: PlacementKey clears immediately,
@@ -955,39 +978,74 @@ mod tests {
         )?;
         assert_eq!(filtered_after.len(), 2);
 
-        // Re-record PhysicalOwner(owner_peer), then have `owner_peer` itself rejoin: its own
-        // cooldown must invalidate immediately (e.g., after restart with empty storage), while
-        // an out-of-order older timestamp must not evict a newer peer-push cooldown.
+        // Re-record the actual PhysicalOwner(owner_peer) cursor and confirm it is cooled before
+        // `owner_peer` rejoins; then have `owner_peer` join and verify its cooldown clears
+        // immediately while repeated admission of an already-live peer preserves cooldowns.
+        let owner_cursor = deliveries
+            .iter()
+            .map(StorageSyncDelivery::cursor_key)
+            .find(|c| c.destination() == StorageSyncDestination::PhysicalOwner(owner_peer))
+            .ok_or_else(|| crate::error::Error::InvalidMessage("missing owner cursor".into()))?;
+        let owner_epoch_before = swarm.dht().peer_topology_epoch(owner_peer)?;
+        let unrelated_epoch = swarm.dht().peer_topology_epoch(unrelated_peer)?;
         swarm.transport.record_storage_repair_sent(
-            deliveries[1].cursor_key(),
+            owner_cursor.clone(),
             epoch1,
             after_expiry,
+            owner_epoch_before,
         )?;
+        assert!(swarm.transport.is_storage_repair_cooled_down(
+            &owner_cursor,
+            epoch1,
+            after_expiry,
+        )?);
         swarm.transport.record_peer_entry_push_sent(
             unrelated_peer,
             Did::from(99u32),
             after_expiry + 5_000,
+            unrelated_epoch,
+            None,
         )?;
-        swarm
-            .transport
-            .record_peer_entry_push_sent(owner_peer, Did::from(11u32), after_expiry)?;
+        swarm.transport.record_peer_entry_push_sent(
+            owner_peer,
+            Did::from(11u32),
+            after_expiry,
+            owner_epoch_before,
+            None,
+        )?;
         assert!(swarm.transport.is_peer_entry_push_cooled_down(
             unrelated_peer,
             Did::from(99u32),
             after_expiry + 5_000,
         )?);
 
+        // First admission of `owner_peer` is an absent -> present transition and clears its cooldowns.
         let _ = swarm.dht().admit_connected(owner_peer, None)?;
         let epoch2 = swarm.dht().topology_epoch().current();
-        let filtered_after_rejoin = stabilizer.filter_cooled_down_deliveries(
-            repair_action.coalesced_storage_sync_deliveries()?,
+        assert!(!swarm.transport.is_storage_repair_cooled_down(
+            &owner_cursor,
             epoch2,
             after_expiry,
-        )?;
-        assert_eq!(filtered_after_rejoin.len(), 2);
+        )?);
         assert!(!swarm.transport.is_peer_entry_push_cooled_down(
             owner_peer,
             Did::from(11u32),
+            after_expiry,
+        )?);
+
+        // Repeated `admit_connected` on an already-live `owner_peer` preserves its cooldowns.
+        let owner_epoch_live = swarm.dht().peer_topology_epoch(owner_peer)?;
+        swarm.transport.record_storage_repair_sent(
+            owner_cursor.clone(),
+            epoch2,
+            after_expiry,
+            owner_epoch_live,
+        )?;
+        let _ = swarm.dht().admit_connected(owner_peer, None)?;
+        let epoch3 = swarm.dht().topology_epoch().current();
+        assert!(swarm.transport.is_storage_repair_cooled_down(
+            &owner_cursor,
+            epoch3,
             after_expiry,
         )?);
         Ok(())

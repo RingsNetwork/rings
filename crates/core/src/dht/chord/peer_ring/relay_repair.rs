@@ -51,22 +51,25 @@ pub(crate) const fn is_skippable_local_republish_error(err: &Error) -> bool {
     )
 }
 
-/// Result of ingesting an inbound [`EntryReconcileSketch`]: the outbound request to emit plus
+/// Result of ingesting an inbound [`EntryReconcileSketch`]: the outbound request to emit,
 /// any already-held divergent `AffineStorage` keys whose pull cooldowns must be armed once the
-/// request is actually admitted to the transport.
+/// request is queued, and the fenced read-clock timestamp used for expiry comparison.
 pub(crate) struct IngestedReconcileSketch {
     /// Outbound reconciliation request to send back to the sketch origin.
     pub(crate) request: EntryReconcileRequest,
     /// Already-held `AffineStorage` placement keys requested due to digest divergence.
     pub(crate) divergent_affine_keys: Vec<Did>,
+    /// Fenced read-epoch timestamp (`read_epoch_ms_for`) matching the cooldown expiry clock.
+    pub(crate) fenced_now_ms: u128,
 }
 
 impl IngestedReconcileSketch {
     /// Wrap a continuation-only request that carries no newly requested divergent `AffineStorage` keys.
-    const fn without_divergent_keys(request: EntryReconcileRequest) -> Self {
+    const fn settled(request: EntryReconcileRequest, fenced_now_ms: u128) -> Self {
         Self {
             request,
             divergent_affine_keys: Vec::new(),
+            fenced_now_ms,
         }
     }
 }
@@ -164,12 +167,14 @@ impl PeerRing {
             .is_divergent_pull_cooled_down(peer, key, now_ms))
     }
 
-    /// Record that divergent pulls for already-held `(peer, keys)` were admitted at `now_ms`.
+    /// Record that divergent pulls for already-held `(peer, keys)` were queued under `tx_id` at
+    /// `fenced_now_ms`.
     pub(crate) fn record_divergent_reconcile_pulls(
         &self,
         peer: Did,
         keys: &[Did],
-        now_ms: u128,
+        fenced_now_ms: u128,
+        tx_id: Option<uuid::Uuid>,
     ) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
@@ -179,8 +184,50 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         for &key in keys {
-            cooldowns.record_divergent_pull(peer, key, now_ms);
+            cooldowns.record_divergent_pull(peer, key, fenced_now_ms, tx_id);
         }
+        Ok(())
+    }
+
+    /// Return whether an additive data-entry push to `peer` for `placement_key` is in cooldown.
+    pub(crate) fn is_peer_entry_push_cooled_down(
+        &self,
+        peer: Did,
+        placement_key: Did,
+        now_ms: i64,
+    ) -> Result<bool> {
+        Ok(self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .is_peer_entry_push_cooled_down(peer, placement_key, now_ms))
+    }
+
+    /// Record an additive data-entry push to `peer` for `placement_key` if `expected_owner_epoch`
+    /// is still current and `tx_id` has not cancelled.
+    pub(crate) fn record_peer_entry_push_sent(
+        &self,
+        peer: Did,
+        placement_key: Did,
+        now_ms: i64,
+        expected_owner_epoch: u64,
+        tx_id: Option<uuid::Uuid>,
+    ) -> Result<()> {
+        self.reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .record_peer_entry_push_sent(peer, placement_key, now_ms, expected_owner_epoch, tx_id);
+        Ok(())
+    }
+
+    /// Revoke provisional relay-custody declarations and reconcile/push cooldowns tagged with a
+    /// detached protocol send `tx_id` that was cancelled or superseded before admission.
+    pub(crate) fn clear_cancelled_protocol_send(&self, peer: Did, tx_id: uuid::Uuid) -> Result<()> {
+        self.clear_relay_custody_declaration(peer, tx_id)?;
+        self.reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .revoke_cancelled_tx(tx_id);
         Ok(())
     }
 
@@ -527,19 +574,15 @@ impl PeerRing {
                                 candidate.digest,
                                 local_item.digest,
                             )?;
-                        if !diverges {
-                            (false, false)
-                        } else if scope == ReconcileScope::AffineStorage
+                        let throttled_affine = scope == ReconcileScope::AffineStorage
                             && self.is_divergent_reconcile_pull_cooled_down(
                                 ctx.sender,
                                 candidate.key,
                                 ctx.now_ms,
-                            )?
-                        {
-                            // Already-held hot keys (such as presence registries) receive
-                            // concurrent heartbeats every few seconds; throttle full-entry
-                            // divergent pulls per `(peer, key)` while keeping missing-key pulls
-                            // immediate.
+                            )?;
+                        if !diverges || throttled_affine {
+                            // Skip converged/dominated keys and throttle already-held divergent
+                            // hot keys per `(peer, key)` while keeping missing-key pulls immediate.
                             (false, false)
                         } else {
                             (true, scope == ReconcileScope::AffineStorage)
@@ -583,6 +626,7 @@ impl PeerRing {
         .map(|request| IngestedReconcileSketch {
             request,
             divergent_affine_keys,
+            fenced_now_ms: ctx.now_ms,
         }))
     }
 
@@ -650,7 +694,7 @@ impl PeerRing {
         let plan = match precheck {
             SketchPrecheck::Settled { session, reply } => {
                 self.commit_session_effect(session_key, pinned, session)?;
-                return Ok(reply.map(IngestedReconcileSketch::without_divergent_keys));
+                return Ok(reply.map(|r| IngestedReconcileSketch::settled(r, now_ms)));
             }
             SketchPrecheck::ResumeCachedSymbols {
                 decoder,
