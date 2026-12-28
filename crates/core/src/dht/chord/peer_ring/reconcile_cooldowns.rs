@@ -389,8 +389,18 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
     }
 
-    /// Insert into the overflow tier with O(1) FIFO eviction at `OVERFLOW_CAP`.
-    fn insert_overflow(&mut self, key: (Did, Did), entry: CooldownEntry) {
+    /// Insert into the overflow tier, reclaiming expired overflow entries before evicting any
+    /// active entry in FIFO order at `OVERFLOW_CAP`.
+    fn insert_overflow(&mut self, key: (Did, Did), entry: CooldownEntry, now_ms: u128) {
+        if self.overflow.len() >= OVERFLOW_CAP {
+            let before = self.overflow.len();
+            self.overflow
+                .retain(|_, existing| existing.prune(now_ms, COOLDOWN_MS));
+            if self.overflow.len() != before {
+                self.overflow_order
+                    .retain(|k| self.overflow.contains_key(k));
+            }
+        }
         while self.overflow.len() >= OVERFLOW_CAP {
             let Some(oldest) = self.overflow_order.pop_front() else {
                 break;
@@ -442,7 +452,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 if self.primary.len() < PRIMARY_CAP {
                     self.primary.insert(key, entry);
                 } else {
-                    self.insert_overflow(key, entry);
+                    self.insert_overflow(key, entry, now_ms);
                 }
             }
             if let Some(ref mut list) = indexed_keys {
@@ -511,7 +521,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 if self.primary.len() < PRIMARY_CAP {
                     self.primary.insert(key, confirmed);
                 } else {
-                    self.insert_overflow(key, confirmed);
+                    self.insert_overflow(key, confirmed, now_ms);
                 }
             }
         }
@@ -896,25 +906,6 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?
             .commit_observed_peer_epoch(peer, observation))
-    }
-
-    /// Advance topology epochs and atomically clear cooldowns, provisional witnesses, and
-    /// permanent dominance witnesses/reconcile sessions for all `peers` under the strict
-    /// `topology -> reconcile_cooldowns -> reconcile_sessions` lock order.
-    pub(super) fn bump_peer_topology_epochs(&self, peers: &BTreeSet<Did>) -> Result<()> {
-        let mut cooldowns = self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        let mut sessions = self
-            .reconcile_sessions
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        cooldowns.bump_peer_epochs(peers);
-        for &peer in peers {
-            sessions.remove_peer(peer);
-        }
-        Ok(())
     }
 
     /// Return whether a divergent pull of already-held `(peer, key)` is inside its cooldown window.

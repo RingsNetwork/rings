@@ -195,6 +195,25 @@ impl PeerRing {
             .is_provisional_dominated(peer, key, remote_digest, local_digest, sample))
     }
 
+    /// Advance topology epochs and atomically clear cooldowns, provisional witnesses, and
+    /// permanent dominance witnesses/reconcile sessions for all `peers` under the strict
+    /// `topology -> reconcile_cooldowns -> reconcile_sessions` lock order.
+    pub(super) fn bump_peer_topology_epochs(&self, peers: &BTreeSet<Did>) -> Result<()> {
+        let mut cooldowns = self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        let mut sessions = self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        cooldowns.bump_peer_epochs(peers);
+        for &peer in peers {
+            sessions.remove_peer(peer);
+        }
+        Ok(())
+    }
+
     /// Handle admission of a detached protocol send: does zero work for unrelated sends (`None`),
     /// and promotes provisional push/pull cooldowns for cooldown-tracked sends (`Some(token)`).
     pub(crate) fn on_detached_send_admitted(
@@ -870,19 +889,27 @@ impl PeerRing {
         redundancy: u16,
         now_ms: u128,
     ) -> Result<(Vec<PlacedEntry>, Option<EntryReconcileSketch>)> {
-        self.answer_reconcile_request_with_connection(requester, request, redundancy, false, now_ms)
-            .await
+        let (copies, next_sketch, _) = self
+            .answer_reconcile_request_with_connection(
+                requester, request, redundancy, false, None, now_ms,
+            )
+            .await?;
+        Ok((copies, next_sketch))
     }
 
-    /// Answer an inbound [`EntryReconcileRequest`] from `requester` without mutating local storage.
+    /// Answer an inbound [`EntryReconcileRequest`] from `requester` without mutating local storage,
+    /// returning `(copies, next_sketch, admitted_owner_epoch)` where `admitted_owner_epoch` is
+    /// established synchronously after admission (before async storage reads) so unrelated peer
+    /// churn during the storage scan cannot invalidate or discard the answer.
     pub(crate) async fn answer_reconcile_request_with_connection(
         &self,
         requester: Did,
         request: &EntryReconcileRequest,
         redundancy: u16,
         peer_connected: bool,
+        pre_connection_epoch: Option<PeerEpochObservation>,
         now_ms: u128,
-    ) -> Result<(Vec<PlacedEntry>, Option<EntryReconcileSketch>)> {
+    ) -> Result<(Vec<PlacedEntry>, Option<EntryReconcileSketch>, Option<u64>)> {
         let now_ms = self.read_epoch_ms_for(now_ms);
         let snapshot = matches!(request.scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
@@ -894,8 +921,17 @@ impl PeerRing {
             peer_connected,
             snapshot.as_ref(),
         )? {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), None, None));
         }
+        let owner_epoch =
+            if request.scope == ReconcileScope::AffineStorage && !request.wanted_keys.is_empty() {
+                match pre_connection_epoch {
+                    Some(obs) => self.commit_admitted_peer_epoch(requester, obs)?,
+                    None => Some(self.peer_topology_epoch(requester)?),
+                }
+            } else {
+                None
+            };
         let need_items = !matches!(
             request.continuation,
             crate::dht::reconcile::ReconcileContinuation::Complete
@@ -947,6 +983,6 @@ impl PeerRing {
             request.continuation,
             items,
         );
-        Ok((copies, next_sketch))
+        Ok((copies, next_sketch, owner_epoch))
     }
 }

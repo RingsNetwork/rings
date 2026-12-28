@@ -190,6 +190,38 @@ impl Stabilizer {
         Ok(eligible)
     }
 
+    /// Record repair and per-key push cooldowns for a completed tracked `AdditiveRepair` send.
+    fn record_sent_storage_repair_cooldowns(
+        &self,
+        cursor: crate::dht::StorageSyncDeliveryCursor,
+        destination: crate::dht::StorageSyncDestination,
+        topology_epoch: u64,
+        now_ms: i64,
+        expected_route: crate::swarm::transport::CooldownRoute,
+        pushed_data_keys: &[Did],
+    ) -> Result<()> {
+        let completed_at_ms = self.transport.now_ms_i64().max(now_ms);
+        let recorded = self.transport.record_storage_repair_sent(
+            cursor,
+            topology_epoch,
+            completed_at_ms,
+            expected_route,
+        )?;
+        if recorded {
+            if let crate::dht::StorageSyncDestination::PhysicalOwner(peer) = destination {
+                let completed_u128 = self.transport.now_ms();
+                self.transport.record_peer_entry_pushes_sent(
+                    peer,
+                    pushed_data_keys,
+                    completed_u128,
+                    expected_route.0,
+                    None,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Extract `EntryKind::Data` placement keys when `msg` is a physical-owner `AdditiveRepair`.
     fn physical_owner_additive_data_keys(msg: &EntrySyncPush) -> Vec<Did> {
         match (msg.purpose, msg.destination) {
@@ -220,12 +252,18 @@ impl Stabilizer {
         let destination = msg.destination;
         let entries = msg.data.len();
         let pushed_data_keys = Self::physical_owner_additive_data_keys(&msg);
-        let expected_route = self.transport.destination_cooldown_route(destination)?;
         let next_hop = self.dht.next_hop_for_storage_sync(destination)?;
         if let Some(reason) = self.storage_repair_defer_reason(next_hop)? {
             self.log_storage_repair_deferred(destination, next_hop, entries, reason);
             return Ok(RepairDeliveryResult::Deferred);
         }
+        // Only allocate peer topology epochs for ready `AdditiveRepair` sends that participate
+        // in rebroadcast cooldowns; deferred sends and `OwnershipHandoff` never allocate epochs.
+        let expected_route = if purpose == crate::dht::StorageSyncPurpose::AdditiveRepair {
+            Some(self.transport.destination_cooldown_route(destination)?)
+        } else {
+            None
+        };
         tracing::debug!(
             target: "rings_core::dht::stabilization",
             local = %self.dht.did,
@@ -237,26 +275,15 @@ impl Stabilizer {
         );
         match self.transport.send_storage_sync_tracked(msg).await {
             Ok(StorageSyncOutcome::Sent(tx_id)) => {
-                // Read a fresh timestamp on send completion and bind to the pre-send route so a
-                // slow tracked send cannot evict newer cooldowns or stamp a restarted owner/bridge.
-                let completed_at_ms = self.transport.now_ms_i64().max(now_ms);
-                let recorded = self.transport.record_storage_repair_sent(
-                    cursor,
-                    topology_epoch,
-                    completed_at_ms,
-                    expected_route,
-                )?;
-                if recorded {
-                    if let crate::dht::StorageSyncDestination::PhysicalOwner(peer) = destination {
-                        let completed_u128 = self.transport.now_ms();
-                        self.transport.record_peer_entry_pushes_sent(
-                            peer,
-                            &pushed_data_keys,
-                            completed_u128,
-                            expected_route.0,
-                            None,
-                        )?;
-                    }
+                if let Some(expected_route) = expected_route {
+                    self.record_sent_storage_repair_cooldowns(
+                        cursor,
+                        destination,
+                        topology_epoch,
+                        now_ms,
+                        expected_route,
+                        &pushed_data_keys,
+                    )?;
                 }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
                 crate::simulation::record_repair_entries(entries);

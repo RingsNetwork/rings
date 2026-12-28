@@ -919,13 +919,14 @@ async fn test_unsolicited_request_rejected_and_strictly_newer_receiver_converges
         wanted_keys: WantedKeys::try_from_vec(b_slots.clone())?,
         continuation: ReconcileContinuation::FallbackItems { after: None },
     };
-    let (leaked_copies, leaked_sketch) = node_b
+    let (leaked_copies, leaked_sketch, _) = node_b
         .dht()
         .answer_reconcile_request_with_connection(
             node_a.did(),
             &unsolicited,
             redundancy,
             true,
+            None,
             now_ms,
         )
         .await?;

@@ -136,33 +136,24 @@ pub(super) async fn handle_reconcile_request(
 ) -> Result<()> {
     let ctx = context.payload();
     let requester = ctx.transaction.origin();
-    // Observe `requester`'s active epoch BEFORE reading `get_connection` and awaiting storage
-    // reads so a disconnect/re-admission cannot bind stale answer copies to the replacement peer.
+    // Observe `requester`'s active epoch BEFORE reading `get_connection` and commit it
+    // synchronously on admission (before async storage reads) so unrelated peer churn during
+    // storage reads never discards the repair answer or continuation sketch.
     let epoch_before = handler.dht.observe_peer_topology_epoch(requester)?;
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(requester).is_some();
-    let (copies, next_sketch) = handler
+    let (copies, next_sketch, owner_epoch) = handler
         .dht
         .answer_reconcile_request_with_connection(
             requester,
             request,
             handler.transport.storage_redundancy(),
             peer_connected,
+            Some(epoch_before),
             context.now_ms(),
         )
         .await?;
     if !copies.is_empty() {
-        let owner_epoch = if request.scope == ReconcileScope::AffineStorage {
-            let Some(epoch) = handler
-                .dht
-                .commit_admitted_peer_epoch(requester, epoch_before)?
-            else {
-                return Ok(());
-            };
-            Some(epoch)
-        } else {
-            None
-        };
         let copy = PeerRingAction::sync_entries_for_repair(
             StorageSyncDestination::PhysicalOwner(requester),
             copies,
