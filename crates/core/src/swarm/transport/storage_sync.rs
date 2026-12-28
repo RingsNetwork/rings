@@ -664,6 +664,27 @@ impl SwarmTransport {
                 incomplete_dids.extend(batch_dids);
             }
         }
+        self.record_reverse_reconcile_dominance(
+            sender,
+            owner_epoch,
+            reverse_repairs,
+            &needs_reverse_did,
+            &incomplete_dids,
+            &sent_txs_by_did,
+        )
+    }
+
+    /// Record permanent dominance for candidates needing no reverse push and provisional
+    /// `tx_ids`-bound dominance for candidates whose reverse batches were all queued.
+    fn record_reverse_reconcile_dominance(
+        &self,
+        sender: Did,
+        owner_epoch: u64,
+        reverse_repairs: &[ReverseReconcileCandidate],
+        needs_reverse_did: &std::collections::BTreeSet<Did>,
+        incomplete_dids: &std::collections::BTreeSet<Did>,
+        sent_txs_by_did: &BTreeMap<Did, Vec<uuid::Uuid>>,
+    ) -> Result<()> {
         for candidate in reverse_repairs {
             if !needs_reverse_did.contains(&candidate.entry.did) {
                 self.dht.record_dominated_reconcile_digest(
@@ -674,14 +695,13 @@ impl SwarmTransport {
                 )?;
             } else if !incomplete_dids.contains(&candidate.entry.did) {
                 if let Some(tx_ids) = sent_txs_by_did.get(&candidate.entry.did) {
-                    // Bind provisional dominance to every batch `tx_id` for this entry and
-                    // `owner_epoch` so cancellation of any batch or peer replacement revokes it.
+                    let recorded_at_ms = self.now_ms();
                     self.dht.record_provisional_dominated_reconcile_digest(
                         sender,
                         candidate.key,
-                        candidate.remote_digest,
-                        candidate.stored_digest,
+                        (candidate.remote_digest, candidate.stored_digest),
                         owner_epoch,
+                        recorded_at_ms,
                         tx_ids.clone(),
                     )?;
                 }

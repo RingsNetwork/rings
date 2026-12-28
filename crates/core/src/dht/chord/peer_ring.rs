@@ -481,12 +481,20 @@ impl PeerRing {
         let mut topology = self.lock_topology()?;
         let (next, outcome) = transition(&topology.state, self.now_ms());
         let successors_changed = next.state.successors != topology.state.successors;
-        let referenced_changed = next.state.referenced_peers() != topology.state.referenced_peers();
+        let old_referenced = topology.state.referenced_peers();
+        let new_referenced = next.state.referenced_peers();
+        let referenced_changed = new_referenced != old_referenced;
         let routes_changed = !next.state.routes_equal(&topology.state);
-        if referenced_changed {
-            let referenced: Vec<Did> = next.state.referenced_peers().into_iter().collect();
+        let membership_changed: Vec<Did> = if referenced_changed {
+            let referenced: Vec<Did> = new_referenced.iter().copied().collect();
             topology.successor_sync.retain_current(&referenced);
-        }
+            old_referenced
+                .symmetric_difference(&new_referenced)
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
         topology.state = next.state;
         if successors_changed {
             self.forget_next_relay_holder(None)?;
@@ -495,6 +503,11 @@ impl PeerRing {
             self.topology_epoch.advance();
         }
         drop(topology);
+        // Bump per-peer topology epochs for every peer that entered or left the referenced set
+        // across any transition (admit, notify, stabilize, leave promotion, or removal).
+        for peer in membership_changed {
+            self.bump_peer_topology_epoch(peer)?;
+        }
         Ok((next.actions, outcome))
     }
 
@@ -551,25 +564,11 @@ impl PeerRing {
         peer: Did,
         deferred_proof: Option<FingerFixRequest>,
     ) -> Result<PeerRingAction> {
-        let is_referenced = |state: &TopologyState| {
-            state.predecessor() == Some(peer)
-                || state.predecessors.contains(&peer)
-                || state.successors.contains(&peer)
-                || state.fingers.contains(&Some(peer))
-        };
-        let was_referenced = self.with_topology_state(is_referenced)?;
         let actions = self.transition_topology_at(|now_ms| TopologyEvent::Admit {
             peer,
             deferred_proof,
             now_ms,
         })?;
-        let now_referenced = self.with_topology_state(is_referenced)?;
-        // Only invalidate cooldowns on a verified absent -> referenced membership transition so
-        // repeated successor-report admissions (whether already referenced or left unreferenced)
-        // preserve cooldowns on live peers.
-        if !was_referenced && now_referenced {
-            self.bump_peer_topology_epoch(peer)?;
-        }
         Ok(self.topology_multi_actions(actions))
     }
 
@@ -666,7 +665,6 @@ impl PeerRing {
                 })?;
                 acted
                     .then(|| -> Result<TopologyRemoval> {
-                        self.bump_peer_topology_epoch(sender)?;
                         self.forget_relay_custody(sender)?;
                         chain_neighbour.then(|| self.relay_chain_changed());
                         Ok(TopologyRemoval::Referenced)

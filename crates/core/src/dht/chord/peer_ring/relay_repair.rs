@@ -61,15 +61,22 @@ pub(crate) struct IngestedReconcileSketch {
     pub(crate) divergent_affine_keys: Vec<Did>,
     /// Fenced read-epoch timestamp (`read_epoch_ms_for`) matching the cooldown expiry clock.
     pub(crate) fenced_now_ms: u128,
+    /// Origin peer topology epoch captured after `classify_sketch_peer` admitted the sketch.
+    pub(crate) origin_epoch: u64,
 }
 
 impl IngestedReconcileSketch {
     /// Wrap a continuation-only request that carries no newly requested divergent `AffineStorage` keys.
-    const fn settled(request: EntryReconcileRequest, fenced_now_ms: u128) -> Self {
+    const fn settled(
+        request: EntryReconcileRequest,
+        fenced_now_ms: u128,
+        origin_epoch: u64,
+    ) -> Self {
         Self {
             request,
             divergent_affine_keys: Vec::new(),
             fenced_now_ms,
+            origin_epoch,
         }
     }
 }
@@ -79,6 +86,8 @@ impl IngestedReconcileSketch {
 struct InboundReconcileContext<'a> {
     /// Authenticated message origin.
     sender: Did,
+    /// Origin peer topology epoch captured after admission classification.
+    origin_epoch: u64,
     /// Protocol mode `storage_redundancy`.
     redundancy: u16,
     /// Whether `sender` currently holds a live direct transport connection with this node.
@@ -120,32 +129,25 @@ impl PeerRing {
         Ok(())
     }
 
-    /// Record a provisional dominance witness tied to all detached reverse-repair `tx_ids` and
-    /// `expected_owner_epoch`; automatically revoked if any required batch cancels or the peer is
-    /// replaced.
+    /// Record a provisional dominance witness tied to all detached reverse-repair `tx_ids`,
+    /// `expected_owner_epoch`, and a bounded retry window starting at `now_ms`; automatically
+    /// revoked if any required batch cancels, the peer is replaced, or the window elapses.
     pub(crate) fn record_provisional_dominated_reconcile_digest(
         &self,
         peer: Did,
         key: Did,
-        remote_digest: [u8; 32],
-        local_digest: [u8; 32],
+        digests: ([u8; 32], [u8; 32]),
         expected_owner_epoch: u64,
+        now_ms: u128,
         tx_ids: Vec<uuid::Uuid>,
     ) -> Result<()> {
-        if peer == self.did || remote_digest == local_digest {
+        if peer == self.did || digests.0 == digests.1 {
             return Ok(());
         }
         self.reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record_provisional_dominated(
-                peer,
-                key,
-                remote_digest,
-                local_digest,
-                expected_owner_epoch,
-                tx_ids,
-            );
+            .record_provisional_dominated(peer, key, digests, expected_owner_epoch, now_ms, tx_ids);
         Ok(())
     }
 
@@ -156,6 +158,7 @@ impl PeerRing {
         key: Did,
         remote_digest: [u8; 32],
         local_digest: [u8; 32],
+        now_ms: u128,
     ) -> Result<bool> {
         if self
             .reconcile_sessions
@@ -169,7 +172,7 @@ impl PeerRing {
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .is_provisional_dominated(peer, key, remote_digest, local_digest))
+            .is_provisional_dominated(peer, key, remote_digest, local_digest, now_ms))
     }
 
     /// Return the monotonic topology epoch counter for `peer`.
@@ -620,6 +623,7 @@ impl PeerRing {
                                 candidate.key,
                                 candidate.digest,
                                 local_item.digest,
+                                ctx.now_ms,
                             )?;
                         let throttled_affine = scope == ReconcileScope::AffineStorage
                             && self.is_divergent_reconcile_pull_cooled_down(
@@ -674,6 +678,7 @@ impl PeerRing {
             request,
             divergent_affine_keys,
             fenced_now_ms: ctx.now_ms,
+            origin_epoch: ctx.origin_epoch,
         }))
     }
 
@@ -690,6 +695,23 @@ impl PeerRing {
             .ingest_reconcile_sketch_with_connection(sender, sketch, redundancy, false, now_ms)
             .await?
             .map(|ingested| ingested.request))
+    }
+
+    /// Evaluate the pure session precheck and saved fallback cursor under the session lock.
+    fn precheck_reconcile_sketch(
+        &self,
+        session_key: &(Did, ReconcileScope),
+        sketch: &EntryReconcileSketch,
+        now_ms: u128,
+    ) -> Result<(SketchPrecheck, Option<Did>)> {
+        let sessions = self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        Ok((
+            reconcile_model::precheck_sketch(&sessions, session_key, sketch, now_ms)?,
+            sessions.fallback_cursor(session_key),
+        ))
     }
 
     /// Process an inbound [`EntryReconcileSketch`] from `sender` with explicit link-liveness witness.
@@ -718,6 +740,7 @@ impl PeerRing {
         let session_key = (sender, sketch.scope);
         let ctx = InboundReconcileContext {
             sender,
+            origin_epoch: self.peer_topology_epoch(sender)?,
             redundancy,
             peer_connected,
             pinned,
@@ -725,23 +748,16 @@ impl PeerRing {
             now_ms,
         };
 
-        // 1. Pure precheck against session state before performing any storage reads.
-        let (precheck, resume_after) = {
-            let sessions = self
-                .reconcile_sessions
-                .lock()
-                .map_err(|_| Error::LockPoisoned)?;
-            (
-                reconcile_model::precheck_sketch(&sessions, &session_key, sketch, now_ms)?,
-                sessions.fallback_cursor(&session_key),
-            )
-        };
+        let (precheck, resume_after) =
+            self.precheck_reconcile_sketch(&session_key, sketch, now_ms)?;
 
         // 2. Read storage (only when `NeedsLocalItems`) and evaluate pure round transition.
         let plan = match precheck {
             SketchPrecheck::Settled { session, reply } => {
                 self.commit_session_effect(session_key, pinned, session)?;
-                return Ok(reply.map(|r| IngestedReconcileSketch::settled(r, now_ms)));
+                return Ok(
+                    reply.map(|r| IngestedReconcileSketch::settled(r, now_ms, ctx.origin_epoch))
+                );
             }
             SketchPrecheck::ResumeCachedSymbols {
                 decoder,

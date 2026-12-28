@@ -86,7 +86,6 @@ pub(super) async fn handle_reconcile_sketch(
 ) -> Result<()> {
     let ctx = context.payload();
     let origin = ctx.transaction.origin();
-    let origin_epoch = handler.dht.peer_topology_epoch(origin)?;
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(origin).is_some();
     let Some(ingested) = handler
@@ -124,7 +123,7 @@ pub(super) async fn handle_reconcile_sketch(
         origin,
         &ingested.divergent_affine_keys,
         ingested.fenced_now_ms,
-        origin_epoch,
+        ingested.origin_epoch,
         Some(tx_id),
     )
 }

@@ -17,7 +17,8 @@ use crate::dht::Did;
 /// directly to all affine owners, so anti-entropy only needs to re-reconcile hot keys periodically.
 pub(super) const AFFINE_DIVERGENT_PULL_COOLDOWN_MS: u128 = 180_000;
 
-/// Cooldown before resending an additive data-entry push to the same `(peer, placement_key)`.
+/// Cooldown before resending an additive data-entry push to the same `(peer, placement_key)` and
+/// retry bound for unconfirmed provisional reverse-repair dominance witnesses.
 pub(super) const PEER_ENTRY_PUSH_COOLDOWN_MS: u128 = 180_000;
 
 /// Maximum number of `(peer, placement_key)` divergent-pull cooldowns tracked simultaneously.
@@ -36,12 +37,45 @@ const MAX_PEER_TOPOLOGY_EPOCHS: usize = 512;
 /// a detached send cancels synchronously before its caller records the provisional entry.
 const MAX_CANCELLED_TX_IDS: usize = 64;
 
+/// Monotonic elapsed-time projection over caller-supplied millisecond readings (`u128`).
+///
+/// Forward steps advance the projected clock by the exact elapsed delta; backward steps
+/// (wall-clock rollbacks) reset the raw reference without moving the projected clock backward or
+/// freezing it until wall time catches up, so a 180 s cooldown still expires 180 s after a
+/// 1-hour rollback.
+#[derive(Clone, Copy, Debug, Default)]
+struct ElapsedClock {
+    /// Most recent raw reading observed.
+    last_raw_ms: Option<u128>,
+    /// Monotonically non-decreasing elapsed projection in milliseconds.
+    monotonic_ms: u128,
+}
+
+impl ElapsedClock {
+    /// Advance the projected clock using `raw_ms` and return the current monotonic reading.
+    fn advance(&mut self, raw_ms: u128) -> u128 {
+        match self.last_raw_ms {
+            None => {
+                self.last_raw_ms = Some(raw_ms);
+                self.monotonic_ms = raw_ms;
+            }
+            Some(prev) => {
+                if raw_ms > prev {
+                    self.monotonic_ms = self.monotonic_ms.saturating_add(raw_ms - prev);
+                }
+                self.last_raw_ms = Some(raw_ms);
+            }
+        }
+        self.monotonic_ms
+    }
+}
+
 /// Recorded divergent-pull cooldown stamp, optionally linked to the detached request `tx_id`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DivergentPullStamp {
-    /// Fenced read-clock timestamp (ms) when the divergent pull was emitted.
+    /// Monotonic elapsed-clock timestamp (ms) when the divergent pull was emitted.
     pulled_at_ms: u128,
-    /// Globally unique peer topology epoch captured before processing the sketch.
+    /// Globally unique peer topology epoch captured after peer classification.
     owner_epoch: u64,
     /// Transaction ID of the outbound `ReconcileRequest`, if sent via detached protocol egress.
     tx_id: Option<uuid::Uuid>,
@@ -50,7 +84,7 @@ struct DivergentPullStamp {
 /// Recorded additive data-entry push cooldown stamp bound to a specific peer topology epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PeerPushStamp {
-    /// Monotonic fenced read-clock timestamp (ms) when the push completed or was queued.
+    /// Monotonic elapsed-clock timestamp (ms) when the push completed or was queued.
     sent_at_ms: u128,
     /// Globally unique peer topology epoch captured before dispatch.
     owner_epoch: u64,
@@ -74,8 +108,8 @@ impl PeerPushStamp {
 }
 
 /// Provisional semilattice-dominance witness bound to every detached reverse-repair `tx_id`
-/// required to deliver `local_digest` and the peer's epoch; revoked if ANY required batch cancels
-/// or the peer is replaced.
+/// required to deliver `local_digest`, the peer's epoch, and a retry deadline; revoked if ANY
+/// required batch cancels, the peer is replaced, or the retry bound elapses unconfirmed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ProvisionalDominated {
     /// Digest of the sender's pushed entry before local join.
@@ -84,6 +118,8 @@ struct ProvisionalDominated {
     local_digest: [u8; 32],
     /// Globally unique peer topology epoch captured before reverse dispatch.
     owner_epoch: u64,
+    /// Monotonic elapsed-clock timestamp (ms) when this provisional witness was recorded.
+    recorded_at_ms: u128,
     /// Every detached reverse `EntrySync::Push` transaction ID required to deliver this entry.
     tx_ids: Vec<uuid::Uuid>,
 }
@@ -111,17 +147,11 @@ pub(super) struct ReconcileCooldowns {
     peer_epoch_order: VecDeque<Did>,
     /// Bounded FIFO of recently cancelled detached protocol `tx_id`s.
     cancelled_tx_ids: VecDeque<uuid::Uuid>,
-    /// Monotonic floor (ms) fencing cooldown checks and records against clock rollbacks.
-    clock_floor_ms: u128,
+    /// Elapsed-time monotonic projection shared by push cooldowns and provisional dominance expiry.
+    elapsed_clock: ElapsedClock,
 }
 
 impl ReconcileCooldowns {
-    /// Fence `now_ms` against backward clock steps so rollback never disarms active throttles.
-    fn fence_now_ms(&mut self, now_ms: u128) -> u128 {
-        self.clock_floor_ms = self.clock_floor_ms.max(now_ms);
-        self.clock_floor_ms
-    }
-
     /// Allocate a fresh globally unique non-zero epoch for `peer`, evicting the oldest peer if at cap.
     fn insert_fresh_peer_epoch(&mut self, peer: Did) -> u64 {
         self.next_peer_epoch = self.next_peer_epoch.saturating_add(1);
@@ -201,16 +231,19 @@ impl ReconcileCooldowns {
         tx_id.is_some_and(|id| self.cancelled_tx_ids.contains(&id))
     }
 
-    /// Record a provisional dominance witness bound to all `tx_ids` and `expected_owner_epoch`.
+    /// Record a provisional dominance witness bound to all `tx_ids`, `expected_owner_epoch`, and
+    /// a bounded retry deadline (`PEER_ENTRY_PUSH_COOLDOWN_MS`) starting at `now_ms`.
     pub(super) fn record_provisional_dominated(
         &mut self,
         peer: Did,
         key: Did,
-        remote_digest: [u8; 32],
-        local_digest: [u8; 32],
+        digests: ([u8; 32], [u8; 32]),
         expected_owner_epoch: u64,
+        now_ms: u128,
         tx_ids: Vec<uuid::Uuid>,
     ) {
+        let (remote_digest, local_digest) = digests;
+        let recorded_at_ms = self.elapsed_clock.advance(now_ms);
         if tx_ids.is_empty()
             || tx_ids.iter().any(|&id| self.is_tx_cancelled(Some(id)))
             || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
@@ -234,19 +267,22 @@ impl ReconcileCooldowns {
                 remote_digest,
                 local_digest,
                 owner_epoch: expected_owner_epoch,
+                recorded_at_ms,
                 tx_ids,
             });
     }
 
-    /// Return whether `(peer, key, remote_digest)` has an active provisional dominance witness
-    /// matching `local_digest` and the peer's current topology epoch.
+    /// Return whether `(peer, key, remote_digest)` has an active, unexpired provisional dominance
+    /// witness matching `local_digest` and the peer's current topology epoch at `now_ms`.
     pub(super) fn is_provisional_dominated(
-        &self,
+        &mut self,
         peer: Did,
         key: Did,
         remote_digest: [u8; 32],
         local_digest: [u8; 32],
+        now_ms: u128,
     ) -> bool {
+        let now_ms = self.elapsed_clock.advance(now_ms);
         let Some(current_epoch) = self.active_peer_epoch(peer) else {
             return false;
         };
@@ -256,6 +292,8 @@ impl ReconcileCooldowns {
                 w.owner_epoch == current_epoch
                     && w.remote_digest == remote_digest
                     && w.local_digest == local_digest
+                    && now_ms >= w.recorded_at_ms
+                    && now_ms.saturating_sub(w.recorded_at_ms) < PEER_ENTRY_PUSH_COOLDOWN_MS
             })
     }
 
@@ -311,14 +349,14 @@ impl ReconcileCooldowns {
     }
 
     /// Return whether an additive data-entry push to `peer` for `placement_key` is still in
-    /// cooldown at monotonic fenced `now_ms`.
+    /// cooldown at elapsed-monotonic `now_ms`.
     pub(super) fn is_peer_entry_push_cooled_down(
         &mut self,
         peer: Did,
         placement_key: Did,
         now_ms: u128,
     ) -> bool {
-        let now_ms = self.fence_now_ms(now_ms);
+        let now_ms = self.elapsed_clock.advance(now_ms);
         let Some(current_epoch) = self.active_peer_epoch(peer) else {
             return false;
         };
@@ -327,7 +365,7 @@ impl ReconcileCooldowns {
             .is_some_and(|stamp| stamp.is_active(now_ms, current_epoch))
     }
 
-    /// Record an additive data-entry push to `peer` for `placement_key` at monotonic fenced
+    /// Record an additive data-entry push to `peer` for `placement_key` at elapsed-monotonic
     /// `now_ms` if `expected_owner_epoch` is still current and `tx_id` has not already cancelled.
     pub(super) fn record_peer_entry_push_sent(
         &mut self,
@@ -337,7 +375,7 @@ impl ReconcileCooldowns {
         expected_owner_epoch: u64,
         tx_id: Option<uuid::Uuid>,
     ) {
-        let now_ms = self.fence_now_ms(now_ms);
+        let now_ms = self.elapsed_clock.advance(now_ms);
         if self.is_tx_cancelled(tx_id) || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
         {
             return;

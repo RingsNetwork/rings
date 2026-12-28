@@ -29,7 +29,7 @@
   },
   "functions": {
     "crates/core/src/dht/chord/peer_ring/reconcile_model.rs::precheck_sketch": 105,
-    "crates/core/src/dht/chord/peer_ring/relay_repair.rs::ingest_reconcile_sketch_with_connection": 116,
+    "crates/core/src/dht/chord/peer_ring/relay_repair.rs::ingest_reconcile_sketch_with_connection": 110,
     "crates/core/src/error/policy.rs::records_peer_send_failure": 109,
     "crates/core/src/error/send_class.rs::send_class": 108,
     "crates/core/src/message/effects.rs::run": 137,

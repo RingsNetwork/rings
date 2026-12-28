@@ -70,6 +70,7 @@ mod peer_operation;
 mod pending;
 /// Connection readiness checks and transition notifications.
 mod readiness;
+mod repair_cooldown;
 mod rerouting;
 mod retention;
 /// DHT storage lookup coordination and answer clocks.
@@ -298,73 +299,14 @@ const CANDIDATE_DIAL_BACKOFF_MAX_MS: i64 = 300_000;
 /// Maximum number of peers retained in the candidate dial backoff map.
 const CANDIDATE_DIAL_BACKOFF_CAPACITY: usize = 64;
 
+pub(crate) use repair_cooldown::CooldownRoute;
+use repair_cooldown::StorageRepairCooldowns;
+
 /// Cooldown before resending the same steady-state [`StorageSyncPurpose::AdditiveRepair`]
 /// delivery when topology has not changed.
 pub(crate) const STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS: i64 = 180_000;
 /// Maximum number of repair delivery cursors tracked in [`StorageRepairCooldowns`].
 const STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES: usize = 512;
-
-/// Route identity for a repair cooldown: `(owner_epoch, next_hop_with_epoch)`.
-///
-/// For `PlacementKey(_)`, this is `(0, None)`. For `PhysicalOwner(peer)`, it captures both `peer`'s
-/// epoch and the resolved forwarding next hop with its own epoch, so reconnecting either the owner
-/// or its bridge invalidates the cooldown immediately.
-pub(crate) type CooldownRoute = (u64, Option<(Did, u64)>);
-
-/// Recorded send timestamp and route identity for a bounded repair cooldown entry.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CooldownStamp {
-    /// Monotonic fenced timestamp in milliseconds when the delivery was sent.
-    sent_at_ms: i64,
-    /// Route identity captured before dispatch.
-    route: CooldownRoute,
-}
-
-impl CooldownStamp {
-    /// Return whether this stamp is still active at fenced `now_ms` for `current_route`.
-    fn is_active(self, now_ms: i64, current_route: CooldownRoute) -> bool {
-        self.route == current_route
-            && now_ms >= self.sent_at_ms
-            && now_ms.saturating_sub(self.sent_at_ms) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
-    }
-
-    /// Return whether this stamp should survive pruning at fenced `now_ms`.
-    const fn survives_prune(self, now_ms: i64) -> bool {
-        self.sent_at_ms > now_ms
-            || now_ms.saturating_sub(self.sent_at_ms) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
-    }
-}
-
-/// Per-epoch cooldown state suppressing redundant unchanged-topology additive repairs.
-#[derive(Debug, Default)]
-struct StorageRepairCooldowns {
-    /// Topology epoch for which `sent` timestamps were recorded.
-    topology_epoch: u64,
-    /// Monotonic floor (ms) fencing repair cooldown checks and records against clock rollbacks.
-    clock_floor_ms: i64,
-    /// Last send stamp keyed by destination/purpose cursor.
-    sent: BTreeMap<StorageSyncDeliveryCursor, CooldownStamp>,
-}
-
-impl StorageRepairCooldowns {
-    /// Fence `now_ms` against backward clock steps so rollback never disarms active cooldowns.
-    fn fence_now_ms(&mut self, now_ms: i64) -> i64 {
-        self.clock_floor_ms = self.clock_floor_ms.max(now_ms);
-        self.clock_floor_ms
-    }
-}
-
-/// Advance `cooldowns.topology_epoch` to `topology_epoch`, clearing `PlacementKey` cooldowns
-/// immediately while retaining unexpired `PhysicalOwner` cooldowns.
-fn sync_cooldown_epoch(cooldowns: &mut StorageRepairCooldowns, topology_epoch: u64, now_ms: i64) {
-    if cooldowns.topology_epoch != topology_epoch {
-        cooldowns.sent.retain(|key, stamp| {
-            matches!(key.destination(), StorageSyncDestination::PhysicalOwner(_))
-                && stamp.survives_prune(now_ms)
-        });
-        cooldowns.topology_epoch = topology_epoch;
-    }
-}
 
 /// Backoff state for one candidate peer after consecutive dial failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -675,16 +617,11 @@ impl SwarmTransport {
             return Ok(false);
         }
         let current_route = self.destination_cooldown_route(cursor.destination())?;
-        let mut cooldowns = self
+        Ok(self
             .storage_repair_cooldowns
             .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        let now_ms = cooldowns.fence_now_ms(now_ms);
-        sync_cooldown_epoch(&mut cooldowns, topology_epoch, now_ms);
-        Ok(cooldowns
-            .sent
-            .get(cursor)
-            .is_some_and(|stamp| stamp.is_active(now_ms, current_route)))
+            .map_err(|_| Error::LockPoisoned)?
+            .is_cooled_down(cursor, topology_epoch, now_ms, current_route))
     }
 
     /// Record that steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` was sent at
@@ -704,40 +641,10 @@ impl SwarmTransport {
         if current_route != expected_route {
             return Ok(());
         }
-        let mut cooldowns = self
-            .storage_repair_cooldowns
+        self.storage_repair_cooldowns
             .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        let now_ms = cooldowns.fence_now_ms(now_ms);
-        sync_cooldown_epoch(&mut cooldowns, topology_epoch, now_ms);
-        cooldowns
-            .sent
-            .retain(|_, stamp| stamp.survives_prune(now_ms));
-        if cooldowns.sent.len() >= STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES
-            && !cooldowns.sent.contains_key(&cursor)
-        {
-            if let Some(oldest) = cooldowns
-                .sent
-                .iter()
-                .min_by_key(|(_, stamp)| stamp.sent_at_ms)
-                .map(|(key, _)| key.clone())
-            {
-                cooldowns.sent.remove(&oldest);
-            }
-        }
-        let stamp = CooldownStamp {
-            sent_at_ms: now_ms,
-            route: current_route,
-        };
-        cooldowns
-            .sent
-            .entry(cursor)
-            .and_modify(|existing| {
-                if existing.route != current_route || now_ms > existing.sent_at_ms {
-                    *existing = stamp;
-                }
-            })
-            .or_insert(stamp);
+            .map_err(|_| Error::LockPoisoned)?
+            .record_sent(cursor, topology_epoch, now_ms, current_route);
         Ok(())
     }
 
@@ -780,7 +687,7 @@ impl SwarmTransport {
             .storage_repair_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        Ok(cooldowns.sent.len())
+        Ok(cooldowns.len())
     }
 
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
