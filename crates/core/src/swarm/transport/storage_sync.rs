@@ -189,7 +189,7 @@ pub(crate) struct StorageSyncBatch<'data> {
     /// relay inboxes.
     sender: Did,
     /// Non-allocating sender epoch observed before validating/persisting the batch.
-    sender_epoch_before: Option<Option<u64>>,
+    sender_epoch_before: Option<crate::dht::PeerEpochObservation>,
     /// Lazily committed sender epoch allocated only once a persisted entry needs dominance/repair.
     committed_sender_epoch: Option<u64>,
     /// True once `commit_admitted_peer_epoch` detected that `sender` transitioned mid-batch.
@@ -242,7 +242,10 @@ impl<'data> StorageSyncBatch<'data> {
     }
 
     /// Attach a non-allocating pre-batch sender epoch observation before validation/persistence.
-    fn with_sender_epoch_before(mut self, sender_epoch_before: Option<u64>) -> Self {
+    fn with_sender_epoch_before(
+        mut self,
+        sender_epoch_before: crate::dht::PeerEpochObservation,
+    ) -> Self {
         self.sender_epoch_before = Some(sender_epoch_before);
         self
     }
@@ -636,7 +639,7 @@ impl SwarmTransport {
         // Observe `sender`'s existing topology epoch without allocating before validation so
         // rejected/unadmitted batches never evict active peer epochs, while still fencing any
         // peer replacement that occurs during per-entry persistence yields.
-        let sender_epoch_before = self.dht.active_peer_topology_epoch(sender)?;
+        let sender_epoch_before = self.dht.observe_peer_topology_epoch(sender)?;
         StorageSyncBatch::new(msg, sender, introducer, self.now_ms())
             .with_sender_epoch_before(sender_epoch_before)
             .run(self)

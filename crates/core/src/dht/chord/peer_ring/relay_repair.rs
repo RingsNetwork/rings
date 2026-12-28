@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use super::reconcile_cooldowns::PeerEpochObservation;
 use super::reconcile_cooldowns::SendAdmissionToken;
 use super::reconcile_model;
 use super::reconcile_model::ReconcileRoundPlan;
@@ -194,6 +195,43 @@ impl PeerRing {
             .is_provisional_dominated(peer, key, remote_digest, local_digest, sample))
     }
 
+    /// Handle admission of a detached protocol send: does zero work for unrelated sends (`None`),
+    /// and promotes provisional push/pull cooldowns for cooldown-tracked sends (`Some(token)`).
+    pub(crate) fn on_detached_send_admitted(
+        &self,
+        token: Option<&SendAdmissionToken>,
+    ) -> Result<()> {
+        let Some(token) = token else {
+            return Ok(());
+        };
+        token.mark_admitted();
+        self.reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .confirm_admitted_send(token.id());
+        Ok(())
+    }
+
+    /// Handle cancellation/drop of a detached protocol send: revokes any relay-custody declaration
+    /// for `(peer, tx_id)` and, if cooldown-tracked (`Some(token)`), marks `token` cancelled and
+    /// revokes its provisional cooldowns/dominance witnesses.
+    pub(crate) fn on_detached_send_cancelled(
+        &self,
+        peer: Did,
+        tx_id: uuid::Uuid,
+        token: Option<&SendAdmissionToken>,
+    ) -> Result<()> {
+        self.clear_relay_custody_declaration(peer, tx_id)?;
+        if let Some(token) = token {
+            token.mark_cancelled();
+            self.reconcile_cooldowns
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?
+                .revoke_cancelled_send(token.id());
+        }
+        Ok(())
+    }
+
     /// Build a one-shot additive-repair action pushing `joined` back to connected `peer`'s
     /// placements when `joined` strictly dominates the copy `peer` just delivered (#1381, R2-02).
     pub(crate) fn reverse_repair_action_for_peer(
@@ -286,11 +324,11 @@ impl PeerRing {
         scope: ReconcileScope,
         redundancy: u16,
         peer_connected: bool,
-        pre_connection_epoch: Option<Option<u64>>,
+        pre_connection_epoch: Option<PeerEpochObservation>,
     ) -> Result<Option<(Option<StorageTargetSnapshot>, bool, u64)>> {
         let epoch_before = match pre_connection_epoch {
-            Some(epoch) => epoch,
-            None => self.active_peer_topology_epoch(sender)?,
+            Some(observation) => observation,
+            None => self.observe_peer_topology_epoch(sender)?,
         };
         let snapshot = matches!(scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
@@ -689,7 +727,7 @@ impl PeerRing {
         sketch: &EntryReconcileSketch,
         redundancy: u16,
         peer_connected: bool,
-        pre_connection_epoch: Option<Option<u64>>,
+        pre_connection_epoch: Option<PeerEpochObservation>,
         now_ms: u128,
     ) -> Result<Option<IngestedReconcileSketch>> {
         let now_ms = self.read_epoch_ms_for(now_ms);

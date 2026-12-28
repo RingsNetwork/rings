@@ -602,7 +602,7 @@ impl SwarmTransport {
 
     /// Return `(owner_epoch, next_hop_with_epoch)` bound to `destination` without allocating any
     /// new peer topology epoch (`Ok(None)` if a physical owner or its hop has no active epoch).
-    fn active_destination_cooldown_route(
+    pub(crate) fn active_destination_cooldown_route(
         &self,
         destination: StorageSyncDestination,
     ) -> Result<Option<CooldownRoute>> {
@@ -626,36 +626,29 @@ impl SwarmTransport {
         }
     }
 
-    /// Whether steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` is still inside
-    /// its unchanged-topology rebroadcast cooldown at `(topology_epoch, now_ms)`.
-    ///
-    /// [`StorageSyncPurpose::OwnershipHandoff`] is never throttled. Advancing `topology_epoch`
-    /// clears `PlacementKey` cooldowns immediately (since a new owner may now claim the key),
-    /// while retaining `PhysicalOwner(peer)` cooldowns across unrelated peer churn and
-    /// invalidating them immediately if `peer` itself or its forwarding bridge transitions.
-    pub(crate) fn is_storage_repair_cooled_down(
+    /// Return whether `cursor` currently has a recorded cooldown entry (fast-path check).
+    pub(crate) fn has_storage_repair_cooldown(
         &self,
         cursor: &StorageSyncDeliveryCursor,
-        topology_epoch: u64,
-        now_ms: i64,
     ) -> Result<bool> {
         if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
             return Ok(false);
         }
-        // Fast path: skip route resolution and topology cloning when no cooldown exists for
-        // `cursor`, and never allocate peer epochs during read-only cooldown checks.
-        if !self
+        Ok(self
             .storage_repair_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .contains_cursor(cursor)
-        {
-            return Ok(false);
-        }
-        let Some(current_route) = self.active_destination_cooldown_route(cursor.destination())?
-        else {
-            return Ok(false);
-        };
+            .contains_cursor(cursor))
+    }
+
+    /// Evaluate whether `cursor` is cooled down against a pre-resolved `current_route`.
+    pub(crate) fn is_storage_repair_cooled_down_for_route(
+        &self,
+        cursor: &StorageSyncDeliveryCursor,
+        topology_epoch: u64,
+        now_ms: i64,
+        current_route: CooldownRoute,
+    ) -> Result<bool> {
         let sample = self
             .dht
             .cooldown_clock_reading(u128::try_from(now_ms.max(0)).unwrap_or(0));
@@ -671,6 +664,30 @@ impl SwarmTransport {
                 sample.allow_rollback_rebase,
                 current_route,
             ))
+    }
+
+    /// Whether steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` is still inside
+    /// its unchanged-topology rebroadcast cooldown at `(topology_epoch, now_ms)`.
+    ///
+    /// [`StorageSyncPurpose::OwnershipHandoff`] is never throttled. Advancing `topology_epoch`
+    /// clears `PlacementKey` cooldowns immediately (since a new owner may now claim the key),
+    /// while retaining `PhysicalOwner(peer)` cooldowns across unrelated peer churn and
+    /// invalidating them immediately if `peer` itself or its forwarding bridge transitions.
+    #[cfg(test)]
+    pub(crate) fn is_storage_repair_cooled_down(
+        &self,
+        cursor: &StorageSyncDeliveryCursor,
+        topology_epoch: u64,
+        now_ms: i64,
+    ) -> Result<bool> {
+        if !self.has_storage_repair_cooldown(cursor)? {
+            return Ok(false);
+        }
+        let Some(current_route) = self.active_destination_cooldown_route(cursor.destination())?
+        else {
+            return Ok(false);
+        };
+        self.is_storage_repair_cooled_down_for_route(cursor, topology_epoch, now_ms, current_route)
     }
 
     /// Record that steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` was sent at

@@ -19,6 +19,7 @@ pub(crate) use carrier_store::REMOVAL_SHARES;
 pub(crate) use peer_ring::build_initial_reconcile_sketch;
 pub(crate) use peer_ring::is_skippable_local_republish_error;
 pub use peer_ring::EntryStorage;
+pub(crate) use peer_ring::PeerEpochObservation;
 pub use peer_ring::PeerRing;
 pub(crate) use peer_ring::ReplicaAcknowledgement;
 pub(crate) use peer_ring::ReplicationStep;

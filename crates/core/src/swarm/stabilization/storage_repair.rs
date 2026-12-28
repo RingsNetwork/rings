@@ -147,7 +147,8 @@ impl Stabilizer {
     }
 
     /// Filter out repair deliveries still inside their unchanged-topology rebroadcast cooldown,
-    /// evaluating each distinct `(destination, purpose)` cursor at most once per planning pass.
+    /// caching non-allocating route resolution by destination so multi-batch plans for the same
+    /// owner clone topology at most once and never duplicate key-set cursors.
     fn filter_cooled_down_deliveries(
         &self,
         deliveries: Vec<StorageSyncDelivery>,
@@ -155,20 +156,32 @@ impl Stabilizer {
         now_ms: i64,
     ) -> Result<Vec<StorageSyncDelivery>> {
         let mut eligible = Vec::with_capacity(deliveries.len());
-        let mut checked = std::collections::BTreeMap::new();
+        let mut routes = std::collections::BTreeMap::new();
         for delivery in deliveries {
             let cursor = delivery.cursor_key();
-            let cooled_down = match checked.get(&cursor) {
+            if !self.transport.has_storage_repair_cooldown(&cursor)? {
+                eligible.push(delivery);
+                continue;
+            }
+            let destination = cursor.destination();
+            let route = match routes.get(&destination) {
                 Some(&cached) => cached,
                 None => {
-                    let result = self.transport.is_storage_repair_cooled_down(
-                        &cursor,
-                        topology_epoch,
-                        now_ms,
-                    )?;
-                    checked.insert(cursor, result);
-                    result
+                    let resolved = self
+                        .transport
+                        .active_destination_cooldown_route(destination)?;
+                    routes.insert(destination, resolved);
+                    resolved
                 }
+            };
+            let cooled_down = match route {
+                Some(current_route) => self.transport.is_storage_repair_cooled_down_for_route(
+                    &cursor,
+                    topology_epoch,
+                    now_ms,
+                    current_route,
+                )?,
+                None => false,
             };
             if !cooled_down {
                 eligible.push(delivery);
