@@ -1079,10 +1079,11 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
                 } else {
                     // Exercise real provisional pull arming followed by detached-send cancellation
                     // so the test fails if cancellation does not revoke the provisional cooldown.
-                    let pending = crate::dht::SendAdmissionToken::for_peer_epoch(
-                        node_a.did(),
-                        ingested.origin_epoch,
-                    );
+                    let pending =
+                        std::sync::Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+                            node_a.did(),
+                            ingested.origin_epoch,
+                        ));
                     node_b.dht().commit_ingested_reconcile_session(
                         ingested.deferred_session,
                         (&ingested.divergent_affine_keys, ingested.fenced_now_ms),

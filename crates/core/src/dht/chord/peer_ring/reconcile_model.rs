@@ -80,14 +80,14 @@ pub(super) enum SessionPhase {
 #[derive(Clone, Debug)]
 pub(super) struct ActiveSession {
     /// Remote set fingerprint announced when this phase was stored.
-    remote_fingerprint: SetFingerprint,
+    pub(super) remote_fingerprint: SetFingerprint,
     /// Active peeling or cursor-paged fallback phase.
     pub(super) phase: SessionPhase,
     /// Whether `(peer, scope)` is an authenticated topology / chain neighbor (`true`) rather than
     /// an unreferenced inbound connection (`false`).
     pinned: bool,
     /// Monotonic read-epoch timestamp (milliseconds) when this frontier was last stored.
-    updated_at_ms: u128,
+    pub(super) updated_at_ms: u128,
 }
 
 /// Witnessed `(remote_digest, local_digest)` pair where `local_entry.join(remote_entry) == local_entry`

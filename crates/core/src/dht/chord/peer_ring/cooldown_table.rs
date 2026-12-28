@@ -114,6 +114,20 @@ impl SendAdmissionToken {
         self.state.store(Self::CANCELLED, Ordering::Release);
     }
 
+    /// Cancel this send only if it is still `PENDING` (first frame not yet admitted), so expiring
+    /// a stalled pending cursor transition fences late dispatch without tearing down an already
+    /// admitted continuation transfer.
+    pub(super) fn cancel_if_pending(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::PENDING,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
     /// Return whether this send has already been admitted.
     pub(super) fn is_admitted(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::ADMITTED
@@ -158,6 +172,11 @@ impl DetachedSendWatchGuard {
             token,
             armed: true,
         }
+    }
+
+    /// Return the optional admission token tracked by this guard.
+    pub(crate) fn admission_token(&self) -> Option<Arc<SendAdmissionToken>> {
+        self.token.clone()
     }
 
     /// Return the optional peer-epoch fence bound to this send's admission token.

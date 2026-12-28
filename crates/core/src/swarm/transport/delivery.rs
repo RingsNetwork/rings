@@ -281,13 +281,15 @@ pub(crate) enum SendCompletionOutcome {
 pub(super) enum ChunkSendPermit {
     /// Unconditionally permitted for ordinary non-storage-sync messages.
     Always,
-    /// Permitted only while every peer in `fence` remains at its captured epoch (used for
-    /// epoch-fenced control messages such as reconcile requests and continuation sketches).
+    /// Permitted only while every peer in `fence` remains at its captured epoch and any bound
+    /// send admission token has not been cancelled/expired before first-frame admission.
     PeerEpoch {
         /// Shared DHT handle queried to verify each fenced peer's active topology epoch.
         dht: Arc<PeerRing>,
         /// Captured non-zero peer topology epoch fence required for admission.
         fence: crate::dht::PeerEpochFence,
+        /// Optional per-send admission token checked against expiration/cancellation pre-admission.
+        token: Option<Arc<crate::dht::SendAdmissionToken>>,
         /// Keeps fenced peers' epochs pinned against FIFO eviction until this transfer finishes.
         _pins: (
             crate::dht::PeerTransitionGuard,
@@ -334,6 +336,7 @@ impl ChunkSendPermit {
     pub(super) fn for_peer_epoch(
         dht: Arc<PeerRing>,
         expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        token: Option<Arc<crate::dht::SendAdmissionToken>>,
     ) -> Result<Self> {
         match expected_peer_epoch {
             Some(fence) => {
@@ -341,6 +344,7 @@ impl ChunkSendPermit {
                 Ok(Self::PeerEpoch {
                     dht,
                     fence,
+                    token,
                     _pins: pins,
                 })
             }
@@ -354,6 +358,7 @@ impl ChunkSendPermit {
         next_hop: Did,
         message: &Message,
         expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        token: Option<Arc<crate::dht::SendAdmissionToken>>,
     ) -> Result<Self> {
         match message.storage_sync_destination() {
             Some(destination) => {
@@ -368,7 +373,7 @@ impl ChunkSendPermit {
                     _pins: pins,
                 })
             }
-            None => Self::for_peer_epoch(dht, expected_peer_epoch),
+            None => Self::for_peer_epoch(dht, expected_peer_epoch, token),
         }
     }
 
@@ -377,11 +382,18 @@ impl ChunkSendPermit {
     fn check_before_admission(&self) -> std::result::Result<(), ChunkSendCancelReason> {
         match self {
             Self::Always => Ok(()),
-            Self::PeerEpoch { dht, fence, .. } => match dht.peer_epoch_matches(Some(*fence)) {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(ChunkSendCancelReason::RouteNoLongerPermitted),
-                Err(error) => Err(ChunkSendCancelReason::RouteCheckFailed(error)),
-            },
+            Self::PeerEpoch {
+                dht, fence, token, ..
+            } => {
+                if token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    return Err(ChunkSendCancelReason::RouteNoLongerPermitted);
+                }
+                match dht.peer_epoch_matches(Some(*fence)) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(ChunkSendCancelReason::RouteNoLongerPermitted),
+                    Err(error) => Err(ChunkSendCancelReason::RouteCheckFailed(error)),
+                }
+            }
             Self::StorageSyncRoute {
                 dht,
                 destination,
@@ -432,13 +444,19 @@ impl ChunkSendPermit {
     fn admits(&self, enforce_epoch_fence: bool, final_condition: impl FnOnce() -> bool) -> bool {
         match self {
             Self::Always => final_condition(),
-            Self::PeerEpoch { dht, fence, .. } => {
+            Self::PeerEpoch {
+                dht, fence, token, ..
+            } => {
                 if !enforce_epoch_fence {
                     return final_condition();
                 }
+                if token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    return false;
+                }
                 matches!(
                     dht.with_topology_state(|_| {
-                        matches!(dht.peer_epoch_matches(Some(*fence)), Ok(true))
+                        !token.as_ref().is_some_and(|t| t.is_cancelled())
+                            && matches!(dht.peer_epoch_matches(Some(*fence)), Ok(true))
                             && final_condition()
                     }),
                     Ok(true)

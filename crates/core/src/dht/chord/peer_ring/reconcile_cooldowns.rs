@@ -1135,11 +1135,13 @@ mod tests {
         //    to `advanced_cursor` and appends to the pending chain.
         sessions.put_fallback_cursor(key, prev_cursor, true);
         sessions.put_fallback_cursor(key, advanced_cursor, true);
-        let fallback_send = SendAdmissionToken::new();
+        let fallback_send = Arc::new(SendAdmissionToken::new());
         cooldowns.record_pending_cursor_transition(key, PendingCursorTransition {
             send_id: fallback_send.id(),
+            token: Arc::clone(&fallback_send),
             pinned: true,
             previous_cursor: Some(prev_cursor),
+            previous_active_fallback: None,
             applied_cursor: Some(advanced_cursor),
             recorded_at_ms: 1_000,
         });
@@ -1200,7 +1202,7 @@ mod tests {
                 updated_at_ms: 1_000,
             },
         );
-        let stalled_send = SendAdmissionToken::new();
+        let stalled_send = Arc::new(SendAdmissionToken::new());
         let t0 = CooldownSample {
             now_ms: 1_000,
             allow_rollback_rebase: false,
@@ -1208,8 +1210,10 @@ mod tests {
         let recorded_at_ms = cooldowns.advance_elapsed_clock(t0);
         cooldowns.record_pending_cursor_transition(key, PendingCursorTransition {
             send_id: stalled_send.id(),
+            token: Arc::clone(&stalled_send),
             pinned: true,
             previous_cursor: Some(prev_cursor),
+            previous_active_fallback: None,
             applied_cursor: Some(stalled_cursor),
             recorded_at_ms,
         });
@@ -1221,16 +1225,19 @@ mod tests {
         };
         assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, before_ttl));
         assert!(cooldowns.has_pending_cursor_transition(&key));
+        assert!(!stalled_send.is_cancelled());
         assert_eq!(sessions.fallback_cursor(&key), Some(stalled_cursor));
 
         // Once TTL elapses, expiration rolls back `stalled_cursor` to `prev_cursor`, clears the
-        // stalled active Fallback session, and clears `has_pending_cursor_transition`.
+        // stalled active Fallback session, marks the stalled pre-admission token cancelled, and
+        // clears `has_pending_cursor_transition`.
         let at_ttl = CooldownSample {
             now_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS,
             allow_rollback_rebase: false,
         };
         assert!(cooldowns.expire_pending_cursor_transitions(key, &mut sessions, at_ttl));
         assert!(!cooldowns.has_pending_cursor_transition(&key));
+        assert!(stalled_send.is_cancelled());
         assert_eq!(sessions.fallback_cursor(&key), Some(prev_cursor));
         assert!(!sessions.entries.contains_key(&key));
         // Late cancellation of the stalled send is a safe no-op.
@@ -1273,7 +1280,7 @@ mod tests {
             assert_eq!(sessions.fallback_cursor(&key), None);
         }
 
-        let dup_token = SendAdmissionToken::new();
+        let dup_token = Arc::new(SendAdmissionToken::new());
         let deferred = super::super::reconcile_session_commit::DeferredReconcileSession {
             session_key: key,
             pinned: false,
@@ -1342,7 +1349,7 @@ mod tests {
         }
 
         // Advance `cursor_a -> cursor_b` with a pending detached token, then cancel it.
-        let advance_token = SendAdmissionToken::new();
+        let advance_token = Arc::new(SendAdmissionToken::new());
         let deferred = super::super::reconcile_session_commit::DeferredReconcileSession {
             session_key: key,
             pinned: false,
@@ -1365,7 +1372,51 @@ mod tests {
             .unwrap();
 
         // Even though `fallback_cursors` refused unreferenced insertion, the active fallback
-        // session was rewound in-place back to `cursor_a` instead of being deleted.
+        // session was restored back to `cursor_a` instead of being deleted.
+        {
+            let sessions = ring.reconcile_sessions.lock().unwrap();
+            assert!(matches!(
+                sessions.entries.get(&key).map(|s| &s.phase),
+                Some(SessionPhase::Fallback {
+                    expected_after: Some(after),
+                    pages_remaining: 63,
+                }) if after == &cursor_a
+            ));
+        }
+
+        // Now apply a terminal `SessionEffect::Remove` (deleting the active session) and cancel
+        // it under the same cursor-table saturation: `cursor_a`'s active fallback session must
+        // STILL be restored!
+        let rev_after_advance = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let terminal_token = Arc::new(SendAdmissionToken::new());
+        let terminal_deferred = super::super::reconcile_session_commit::DeferredReconcileSession {
+            session_key: key,
+            pinned: false,
+            origin_epoch,
+            report_hop_epoch: None,
+            expected_session_revision: rev_after_advance,
+            effect: super::super::reconcile_model::SessionEffect::Remove,
+        };
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(terminal_deferred),
+                (&[], 3_000),
+                Some(&terminal_token),
+            )
+            .unwrap());
+        assert!(!ring
+            .reconcile_sessions
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&key));
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&terminal_token))
+            .unwrap();
+
         let sessions = ring.reconcile_sessions.lock().unwrap();
         assert!(matches!(
             sessions.entries.get(&key).map(|s| &s.phase),

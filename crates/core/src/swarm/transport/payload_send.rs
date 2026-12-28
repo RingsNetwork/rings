@@ -37,7 +37,6 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::lifecycle::StopSource;
 use crate::lifecycle::StopToken;
-use crate::message::Message;
 use crate::message::MessageCategory;
 use crate::message::MessagePayload;
 use crate::swarm::observer::LookupCorrelation;
@@ -888,12 +887,12 @@ impl SwarmTransport {
             .reserve_outbound_capacity(did, demand, queue_admission)
             .await?;
         let epoch = admission.expected_peer_epoch;
-        let permit = if message_kind.requires_storage_route() {
-            let message = payload.transaction.data::<Message>()?;
-            ChunkSendPermit::for_message(self.dht.clone(), did, &message, epoch)?
-        } else {
-            ChunkSendPermit::for_peer_epoch(self.dht.clone(), epoch)?
-        };
+        let permit = admission.build_send_permit(
+            &self.dht,
+            did,
+            &payload,
+            message_kind.requires_storage_route(),
+        )?;
         let admitted = self
             .connection_for_send(
                 did,
@@ -901,7 +900,7 @@ impl SwarmTransport {
                 preparation.records_missing_connection_failure,
             )
             .await?;
-        if !self.dht.peer_epoch_matches(epoch)? {
+        if admission.is_cancelled() || !self.dht.peer_epoch_matches(epoch)? {
             return Ok(None);
         }
         let Some(handle) = admitted

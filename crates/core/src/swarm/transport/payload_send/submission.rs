@@ -67,6 +67,45 @@ impl TransferAdmission {
         }
     }
 
+    /// Return the optional per-send admission token tracked by `terminal_cooldown`.
+    pub(super) fn admission_token(&self) -> Option<std::sync::Arc<crate::dht::SendAdmissionToken>> {
+        self.terminal_cooldown
+            .as_ref()
+            .and_then(crate::dht::DetachedSendWatchGuard::admission_token)
+    }
+
+    /// Return whether the tracked admission token has been cancelled or expired before admission.
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.admission_token().is_some_and(|t| t.is_cancelled())
+    }
+
+    /// Build the [`crate::swarm::transport::delivery::ChunkSendPermit`] for this transfer.
+    pub(super) fn build_send_permit(
+        &self,
+        dht: &std::sync::Arc<crate::dht::PeerRing>,
+        did: Did,
+        payload: &crate::message::MessagePayload,
+        requires_storage_route: bool,
+    ) -> Result<crate::swarm::transport::delivery::ChunkSendPermit> {
+        let (epoch, token) = (self.expected_peer_epoch, self.admission_token());
+        if requires_storage_route {
+            let msg = payload.transaction.data::<crate::message::Message>()?;
+            crate::swarm::transport::delivery::ChunkSendPermit::for_message(
+                dht.clone(),
+                did,
+                &msg,
+                epoch,
+                token,
+            )
+        } else {
+            crate::swarm::transport::delivery::ChunkSendPermit::for_peer_epoch(
+                dht.clone(),
+                epoch,
+                token,
+            )
+        }
+    }
+
     /// Construct a detached-only admission context with no epoch fence or cooldown guard.
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(super) fn detached_only(
