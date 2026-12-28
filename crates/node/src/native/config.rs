@@ -395,6 +395,9 @@ pub struct Config {
     /// `external_ip`, and `udp_port_min` / `udp_port_max`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::processor::NetworkConfigDescriptor>,
+    /// Optional sovereign DRanking 2.0 anchor and local blocklist configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dranking: Option<crate::dranking::DrankingNodeConfig>,
     /// Persistent DHT data storage configuration.
     pub data_storage: StorageConfig,
     /// Peer measurement storage configuration.
@@ -506,6 +509,7 @@ impl Config {
             udp_port_min: None,
             udp_port_max: None,
             network: None,
+            dranking: None,
             data_storage: DEFAULT_DATA_STORAGE_CONFIG.clone(),
             measure_storage: DEFAULT_MEASURE_STORAGE_CONFIG.clone(),
         }

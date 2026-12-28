@@ -4834,6 +4834,7 @@ dependencies = [
  "rings-core",
  "rings-derive",
  "rings-dns-relay",
+ "rings-dranking",
  "rings-measure",
  "rings-network-policy",
  "rings-rpc",
