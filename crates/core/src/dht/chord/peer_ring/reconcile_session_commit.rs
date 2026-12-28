@@ -228,10 +228,11 @@ impl PeerRing {
             cooldowns.bump_session_revision(deferred.session_key);
         }
         let pending_token = token.filter(|t| !t.is_admitted());
+        let supersedes = effect_supersedes_fallback_cursor(&deferred.effect);
         // Only invalidate earlier pending rollbacks when a CONFIRMED (non-pending) effect
         // supersedes fallback pagination state; overlapping pending fallback sends append to the
         // explicit chain back to the last confirmed cursor.
-        if pending_token.is_none() && effect_supersedes_fallback_cursor(&deferred.effect) {
+        if pending_token.is_none() && supersedes {
             cooldowns.invalidate_pending_cursor_rollbacks(deferred.session_key);
         }
         sessions.apply(deferred.session_key, deferred.pinned, deferred.effect);
@@ -240,7 +241,7 @@ impl PeerRing {
         // and MUST find this transition as soon as we drop the lock.
         if let Some(tok) = pending_token {
             let new_cursor = sessions.fallback_cursor(&deferred.session_key);
-            if new_cursor != prev_cursor {
+            if new_cursor != prev_cursor || supersedes {
                 cooldowns.record_pending_cursor_transition(
                     deferred.session_key,
                     PendingCursorTransition {

@@ -166,6 +166,17 @@ impl DetachedSendWatchGuard {
             .and_then(SendAdmissionToken::expected_peer_epoch)
     }
 
+    /// Refresh provisional push cooldown timestamps when the final frame of a multi-frame
+    /// transfer is admitted to the wire, keeping slow pushes (>30 s) suppressed through delivery.
+    pub(crate) fn refresh_final_frame_admitted(&self) {
+        if self.armed {
+            drop(
+                self.ring
+                    .on_detached_send_final_frame_admitted(self.token.as_deref()),
+            );
+        }
+    }
+
     /// Mark this detached send as admitted and disarm drop-time cancellation.
     pub(crate) fn finish_admitted(&mut self) {
         if self.armed {
@@ -802,6 +813,34 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         if removed_overflow {
             self.overflow_order
                 .retain(|key| self.overflow.contains_key(key));
+        }
+    }
+
+    /// Refresh the provisional timestamp of pending `send_id` to `now_ms` without confirming it,
+    /// so slow multi-frame pushes (>30 s) stay suppressed through final-frame flight while still
+    /// revoking cleanly if the final frame cancels or fails.
+    pub(super) fn refresh_pending_send(&mut self, send_id: u64, now_ms: u128) {
+        let Some(indexed) = self.pending_index.get_mut(&send_id) else {
+            return;
+        };
+        if now_ms <= indexed.sent_at_ms {
+            return;
+        }
+        indexed.sent_at_ms = now_ms;
+        for &key in &indexed.keys {
+            if let Some(entry) = self.primary.get_mut(&key) {
+                for (ts, id) in &mut entry.provisional {
+                    if *id == send_id {
+                        *ts = (*ts).max(now_ms);
+                    }
+                }
+            } else if let Some(entry) = self.overflow.get_mut(&key) {
+                for (ts, id) in &mut entry.provisional {
+                    if *id == send_id {
+                        *ts = (*ts).max(now_ms);
+                    }
+                }
+            }
         }
     }
 

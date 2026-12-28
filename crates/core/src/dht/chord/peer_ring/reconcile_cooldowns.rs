@@ -363,6 +363,12 @@ impl ReconcileCooldowns {
         }
     }
 
+    /// Refresh provisional push timestamps for `send_id` when its final frame is admitted.
+    pub(super) fn refresh_pending_push_send(&mut self, send_id: u64, sample: CooldownSample) {
+        let now_ms = self.elapsed_clock.advance(sample);
+        self.peer_entry_pushes.refresh_pending_send(send_id, now_ms);
+    }
+
     /// Promote any provisional push or pull cooldown tagged with `send_id` to confirmed, even if
     /// >4 overlapping sends evicted its provisional slot, and release its pending index entries.
     ///
@@ -903,6 +909,23 @@ impl PeerRing {
             .map_err(|_| Error::LockPoisoned)?;
         cooldowns.bump_peer_epochs(peers);
         sessions.remove_peers(peers);
+        Ok(())
+    }
+
+    /// Refresh provisional push cooldown timestamps when the final frame of a detached or tracked
+    /// transfer is admitted to the wire, keeping slow multi-frame pushes suppressed through delivery.
+    pub(crate) fn on_detached_send_final_frame_admitted(
+        &self,
+        token: Option<&SendAdmissionToken>,
+    ) -> Result<()> {
+        let Some(token) = token else {
+            return Ok(());
+        };
+        let sample = self.cooldown_clock_reading(self.epoch_ms());
+        self.reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .refresh_pending_push_send(token.id(), sample);
         Ok(())
     }
 

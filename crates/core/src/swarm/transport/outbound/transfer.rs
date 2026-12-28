@@ -351,9 +351,17 @@ impl OutboundTransfer {
         !matches!(self.source, FrameSource::Control(_))
     }
 
-    /// Produce the next outbound frame and its logging context label.
+    /// Produce the next outbound frame and its logging context label, refreshing any provisional
+    /// push cooldown stamp when the final frame is admitted so slow multi-frame pushes (>30 s)
+    /// stay suppressed while the final frame is in flight to the receiver.
     pub(super) fn next_frame(&mut self) -> Option<(OutboundFrame, &'static str)> {
-        self.source.next_frame()
+        let frame = self.source.next_frame()?;
+        if self.source.remainder() == FrameRemainder::Final {
+            if let Some(guard) = self.terminal_cooldown.as_ref() {
+                guard.refresh_final_frame_admitted();
+            }
+        }
+        Some(frame)
     }
 
     /// Whether frames remain after those this transfer already emitted.
