@@ -617,26 +617,27 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         active_epoch: impl Fn(Did) -> Option<u64>,
     ) -> bool {
         let map_key = (peer, key, expected_hop);
-        if let Some(entry) = self.primary.get(&map_key) {
-            return entry.is_active(
+        if self.primary.get(&map_key).is_some_and(|entry| {
+            entry.is_active(
                 now_ms,
                 current_epoch,
                 COOLDOWN_MS,
                 Some(expected_hop),
                 &active_epoch,
-            );
-        }
-        if let Some(entry) = self.overflow.get(&map_key) {
-            return entry.is_active(
+            )
+        }) || self.overflow.get(&map_key).is_some_and(|entry| {
+            entry.is_active(
                 now_ms,
                 current_epoch,
                 COOLDOWN_MS,
                 Some(expected_hop),
                 &active_epoch,
-            );
+            )
+        }) {
+            return true;
         }
-        // Consult indexed pending detached sends on a cache miss so overflow eviction under
-        // saturation never drops active suppression for an in-flight send.
+        // Consult indexed pending detached sends whenever cached entries do not establish an
+        // active cooldown (absent OR expired/recreated after overflow eviction).
         self.pending_by_key.get(&map_key).is_some_and(|ids| {
             ids.iter().any(|id| {
                 self.pending_index.get(id).is_some_and(|indexed| {

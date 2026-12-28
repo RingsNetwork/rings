@@ -49,6 +49,11 @@ impl PendingCursorChains {
         }
     }
 
+    /// Return whether `key` currently has an unconfirmed pending cursor transition in flight.
+    pub(super) fn has_pending(&self, key: &(Did, ReconcileScope)) -> bool {
+        self.chains.get(key).is_some_and(|chain| !chain.is_empty())
+    }
+
     /// Append a pending transition to `key`'s ordered chain.
     pub(super) fn record(&mut self, key: (Did, ReconcileScope), t: PendingCursorTransition) {
         self.send_keys.insert(t.send_id, key);

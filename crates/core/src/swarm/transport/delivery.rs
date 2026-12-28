@@ -425,15 +425,25 @@ impl ChunkSendPermit {
     }
 
     /// Evaluate `final_condition` while holding any required route authorization invariant.
-    fn admits(&self, final_condition: impl FnOnce() -> bool) -> bool {
+    ///
+    /// Enforces peer-epoch fences only when `enforce_epoch_fence` is `true` (initial frame
+    /// admission); continuation chunks of an already-started transfer retain connection-generation
+    /// and storage-sync route checks without aborting mid-message on epoch-only promotions.
+    fn admits(&self, enforce_epoch_fence: bool, final_condition: impl FnOnce() -> bool) -> bool {
         match self {
             Self::Always => final_condition(),
-            Self::PeerEpoch { dht, fence, .. } => matches!(
-                dht.with_topology_state(|_| {
-                    matches!(dht.peer_epoch_matches(Some(*fence)), Ok(true)) && final_condition()
-                }),
-                Ok(true)
-            ),
+            Self::PeerEpoch { dht, fence, .. } => {
+                if !enforce_epoch_fence {
+                    return final_condition();
+                }
+                matches!(
+                    dht.with_topology_state(|_| {
+                        matches!(dht.peer_epoch_matches(Some(*fence)), Ok(true))
+                            && final_condition()
+                    }),
+                    Ok(true)
+                )
+            }
             Self::StorageSyncRoute {
                 dht,
                 destination,
@@ -442,7 +452,8 @@ impl ChunkSendPermit {
                 ..
             } => matches!(
                 dht.with_permitted_storage_sync_route(*destination, *next_hop, || {
-                    matches!(dht.peer_epoch_matches(*expected_peer_epoch), Ok(true))
+                    (!enforce_epoch_fence
+                        || matches!(dht.peer_epoch_matches(*expected_peer_epoch), Ok(true)))
                         && final_condition()
                 }),
                 Ok(Some(true))
@@ -452,15 +463,34 @@ impl ChunkSendPermit {
 }
 
 /// Where one frame goes and how it is reported: the peer, the connection lane it is pinned to,
-/// and the context its log and error lines name.
+/// whether peer-epoch fences apply (initial frame only), and the context its log and error lines name.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrameTarget {
     /// The peer the frame is sent to.
     pub(super) did: Did,
     /// The lane of the connection the frame travels on.
     pub(super) lane: ChannelLane,
+    /// True on the transfer's first frame; false for continuation chunks of an already-started transfer.
+    pub(super) enforce_epoch_fence: bool,
     /// The context named in logs and errors.
     pub(super) context: &'static str,
+}
+
+impl FrameTarget {
+    /// Construct a [`FrameTarget`] for one frame admission attempt.
+    pub(super) const fn new(
+        did: Did,
+        lane: ChannelLane,
+        enforce_epoch_fence: bool,
+        context: &'static str,
+    ) -> Self {
+        Self {
+            did,
+            lane,
+            enforce_epoch_fence,
+            context,
+        }
+    }
 }
 
 /// Send one frame under `credit`, its lane's transport credit, timing only the transport's
@@ -478,7 +508,12 @@ pub(super) async fn send_data_with_timeout(
     detached_admission: Option<&DetachedAdmission>,
     target: FrameTarget,
 ) -> ChunkSendProgress<Result<DeliveryFuture>> {
-    let FrameTarget { did, lane, context } = target;
+    let FrameTarget {
+        did,
+        lane,
+        enforce_epoch_fence,
+        context,
+    } = target;
     let data = match admitted.link_keys() {
         Some(keys) => match keys.seal_frame(data.as_ref(), Some(lane)) {
             Ok(sealed) => sealed,
@@ -492,7 +527,13 @@ pub(super) async fn send_data_with_timeout(
         None => data,
     };
     let bytes = data.len();
-    let send_permit = build_transport_send_permit(admitted, permit, stop, detached_admission);
+    let send_permit = build_transport_send_permit(
+        admitted,
+        permit,
+        stop,
+        detached_admission,
+        enforce_epoch_fence,
+    );
     let send_permit = match credit {
         Some(credit) => send_permit.with_credit(credit),
         None => send_permit,
@@ -510,7 +551,8 @@ pub(super) async fn send_data_with_timeout(
         if acceptance.is_irrevocable() {
             return await_irrevocable_send(send, timeout, admitted, did, bytes, context).await;
         }
-        if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop, true) {
+        if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop, enforce_epoch_fence)
+        {
             if acceptance.try_cancel() {
                 log_chunk_send_cancel(did, context, &reason);
                 return ChunkSendProgress::Cancelled(reason);
@@ -522,7 +564,12 @@ pub(super) async fn send_data_with_timeout(
         select! {
             result = send => {
                 if result.is_err() && !acceptance.is_irrevocable() {
-                    if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop, true) {
+                    if let Some(reason) = chunk_send_cancel_reason(
+                        admitted,
+                        permit,
+                        stop,
+                        enforce_epoch_fence,
+                    ) {
                         log_chunk_send_cancel(did, context, &reason);
                         return ChunkSendProgress::Cancelled(reason);
                     }
@@ -555,17 +602,19 @@ fn build_transport_send_permit(
     permit: &ChunkSendPermit,
     stop: &TransferStop,
     detached_admission: Option<&DetachedAdmission>,
+    enforce_epoch_fence: bool,
 ) -> SendPermit {
     struct FrameSendContext {
         admission: AdmittedConnection,
         route: ChunkSendPermit,
         stop: TransferStop,
+        enforce_epoch_fence: bool,
     }
     impl FrameSendContext {
         fn admits_with(&self, f: impl FnOnce() -> bool) -> bool {
             self.admission
                 .with_current_connection(|connection| {
-                    self.route.admits(|| {
+                    self.route.admits(self.enforce_epoch_fence, || {
                         if self.stop.should_stop() || !connection.readiness().can_make_progress() {
                             return false;
                         }
@@ -582,6 +631,7 @@ fn build_transport_send_permit(
         admission: admitted.clone(),
         route: permit.clone(),
         stop: stop.clone(),
+        enforce_epoch_fence,
     });
     let guard_ctx = Arc::clone(&ctx);
     let final_detached_admission = detached_admission.cloned();

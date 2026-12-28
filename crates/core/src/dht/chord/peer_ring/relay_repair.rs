@@ -646,26 +646,31 @@ impl PeerRing {
     }
 
     /// Evaluate the pure session precheck, saved fallback cursor, and per-session revision
-    /// atomically under `reconcile_cooldowns -> reconcile_sessions`.
+    /// atomically under `reconcile_cooldowns -> reconcile_sessions`. Returns `Ok(None)` when
+    /// `session_key` still has an unconfirmed cursor-changing request pending in flight so
+    /// duplicate round-0 retries cannot advance past unadmitted wanted-key pulls.
     fn precheck_reconcile_sketch(
         &self,
         session_key: &(Did, ReconcileScope),
         sketch: &EntryReconcileSketch,
         now_ms: u128,
-    ) -> Result<(SketchPrecheck, Option<Did>, u64)> {
+    ) -> Result<Option<(SketchPrecheck, Option<Did>, u64)>> {
         let cooldowns = self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
+        if cooldowns.has_pending_cursor_transition(session_key) {
+            return Ok(None);
+        }
         let sessions = self
             .reconcile_sessions
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        Ok((
+        Ok(Some((
             reconcile_model::precheck_sketch(&sessions, session_key, sketch, now_ms)?,
             sessions.fallback_cursor(session_key),
             cooldowns.session_revision(session_key),
-        ))
+        )))
     }
 
     /// Process an inbound [`EntryReconcileSketch`] from `sender` with explicit link-liveness
@@ -700,34 +705,22 @@ impl PeerRing {
             now_ms,
         };
 
-        let (precheck, resume_after, session_revision) =
-            self.precheck_reconcile_sketch(&session_key, sketch, now_ms)?;
+        let Some((precheck, resume_after, session_revision)) =
+            self.precheck_reconcile_sketch(&session_key, sketch, now_ms)?
+        else {
+            return Ok(None);
+        };
 
         // 2. Read storage (only when `NeedsLocalItems`) and evaluate pure round transition.
         let plan = match precheck {
             SketchPrecheck::Settled { session, reply } => {
-                if !self.sketch_epochs_still_active(ctx)? {
-                    return Ok(None);
-                }
-                let deferred = DeferredReconcileSession {
+                return self.handle_settled_precheck(
+                    ctx,
                     session_key,
-                    pinned: admitted.pinned,
-                    origin_epoch: admitted.origin_epoch,
-                    report_hop_epoch: admitted.report_hop_epoch,
-                    expected_session_revision: session_revision,
-                    effect: session,
-                };
-                let Some(reply) = reply else {
-                    let _ = self.commit_ingested_reconcile_session(Some(deferred), None)?;
-                    return Ok(None);
-                };
-                return Ok(Some(IngestedReconcileSketch::settled(
+                    session_revision,
+                    session,
                     reply,
-                    now_ms,
-                    ctx.origin_epoch,
-                    ctx.report_hop_epoch,
-                    Some(deferred),
-                )));
+                );
             }
             SketchPrecheck::ResumeCachedSymbols {
                 decoder,
@@ -767,6 +760,40 @@ impl PeerRing {
         // 3. Commit session effect and materialize wanted keys.
         self.commit_round_plan(ctx, sketch, plan, session_revision)
             .await
+    }
+
+    /// Complete a [`SketchPrecheck::Settled`] result, committing immediately when no reply is
+    /// needed or deferring the session effect until the settled reply is dispatched.
+    fn handle_settled_precheck(
+        &self,
+        ctx: InboundReconcileContext<'_>,
+        session_key: (Did, ReconcileScope),
+        expected_session_revision: u64,
+        effect: SessionEffect,
+        reply: Option<EntryReconcileRequest>,
+    ) -> Result<Option<IngestedReconcileSketch>> {
+        if !self.sketch_epochs_still_active(ctx)? {
+            return Ok(None);
+        }
+        let deferred = DeferredReconcileSession {
+            session_key,
+            pinned: ctx.pinned,
+            origin_epoch: ctx.origin_epoch,
+            report_hop_epoch: ctx.report_hop_epoch,
+            expected_session_revision,
+            effect,
+        };
+        let Some(reply) = reply else {
+            let _ = self.commit_ingested_reconcile_session(Some(deferred), None)?;
+            return Ok(None);
+        };
+        Ok(Some(IngestedReconcileSketch::settled(
+            reply,
+            ctx.now_ms,
+            ctx.origin_epoch,
+            ctx.report_hop_epoch,
+            Some(deferred),
+        )))
     }
 
     /// Read live local storage items and evaluate one symbol or fallback reconciliation round.

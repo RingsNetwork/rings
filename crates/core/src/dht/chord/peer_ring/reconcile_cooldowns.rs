@@ -322,6 +322,11 @@ impl ReconcileCooldowns {
         self.session_revisions.retain(|&(p, _), _| p != peer);
     }
 
+    /// Return whether `key` currently has an unconfirmed pending cursor transition in flight.
+    pub(super) fn has_pending_cursor_transition(&self, key: &(Did, ReconcileScope)) -> bool {
+        self.pending_cursor_chains.has_pending(key)
+    }
+
     /// Append a pending fallback-cursor transition to `key`'s ordered chain.
     pub(super) fn record_pending_cursor_transition(
         &mut self,

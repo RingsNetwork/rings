@@ -351,6 +351,21 @@ impl OutboundTransfer {
         !matches!(self.source, FrameSource::Control(_))
     }
 
+    /// Build the [`FrameTarget`] for admitting the next frame of this transfer.
+    pub(super) const fn frame_target(
+        &self,
+        class: TransferClass,
+        enforce_epoch_fence: bool,
+        context: &'static str,
+    ) -> super::super::delivery::FrameTarget {
+        super::super::delivery::FrameTarget::new(
+            self.did,
+            class.channel_lane(),
+            enforce_epoch_fence,
+            context,
+        )
+    }
+
     /// Produce the next outbound frame and its logging context label, refreshing any provisional
     /// push cooldown stamp when the final frame is admitted so slow multi-frame pushes (>30 s)
     /// stay suppressed while the final frame is in flight to the receiver.

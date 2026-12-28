@@ -38,7 +38,6 @@ use super::delivery::ChunkSendCancelReason;
 use super::delivery::ChunkSendPermit;
 use super::delivery::ChunkSendProgress;
 use super::delivery::DeliveryProgress;
-use super::delivery::FrameTarget;
 use super::delivery::SendCompletionOutcome;
 use super::delivery::TransferStop;
 use super::AdmittedConnection;
@@ -961,11 +960,7 @@ impl OutboundWorker {
                     &transfer.permit,
                     &transfer.stop,
                     transfer.detached_admission.as_ref(),
-                    FrameTarget {
-                        did: transfer.did,
-                        lane: class.channel_lane(),
-                        context,
-                    },
+                    transfer.frame_target(class, before_first_frame, context),
                 )
                 .await;
                 if self.stop.is_stop_requested() {
