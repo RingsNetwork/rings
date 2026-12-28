@@ -10,7 +10,7 @@
     "crates/core/src/message/quota.rs": 1020,
     "crates/core/src/message/replay.rs": 1053,
     "crates/core/src/swarm/mod.rs": 1139,
-    "crates/core/src/swarm/transport/payload_send.rs": 1081,
+    "crates/core/src/swarm/transport/payload_send.rs": 1065,
     "crates/node/src/extension/protocols/e2e/stream.rs": 1027,
     "crates/node/src/onion/session/serve.rs": 1095,
     "crates/storage/src/idb.rs": 1285,

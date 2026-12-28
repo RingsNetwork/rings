@@ -268,7 +268,11 @@ impl Stabilizer {
             entries,
             "STABILIZATION storage repair send start"
         );
-        match self.transport.send_storage_sync_tracked(msg).await {
+        match self
+            .transport
+            .send_storage_sync_tracked_on_route(msg, expected_route)
+            .await
+        {
             Ok(StorageSyncOutcome::Sent(tx_id)) => {
                 if let Some(expected_route) = expected_route {
                     self.record_sent_storage_repair_cooldowns(

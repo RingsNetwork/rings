@@ -137,6 +137,8 @@ pub(in crate::swarm::transport) struct OutboundTransfer {
     pub(super) stop: TransferStop,
     /// Optional detached first-frame admission coordinator.
     pub(super) detached_admission: Option<DetachedAdmission>,
+    /// Optional terminal cooldown lifecycle guard settled only after all chunks succeed or fail.
+    terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
 }
 
 /// Completion policy and optional result sender for an [`OutboundTransfer`].
@@ -328,6 +330,7 @@ impl OutboundTransfer {
                 first_frame_admitted: false,
                 stop: TransferStop::new(stop),
                 detached_admission,
+                terminal_cooldown: None,
             },
             receiver,
         )
@@ -388,11 +391,25 @@ impl OutboundTransfer {
         None
     }
 
+    /// Attach a terminal cooldown guard settled when the entire transfer (all chunks) finishes.
+    pub(in crate::swarm::transport) fn set_terminal_cooldown(
+        &mut self,
+        guard: Option<crate::dht::DetachedSendWatchGuard>,
+    ) {
+        self.terminal_cooldown = guard;
+    }
+
     /// Take the final completion result for this transfer, if not already published.
     pub(super) fn take_final(
         &mut self,
         result: Result<SendCompletionOutcome>,
     ) -> Option<FinalTransferResult> {
+        if let Some(mut guard) = self.terminal_cooldown.take() {
+            match &result {
+                Ok(SendCompletionOutcome::Succeeded) => guard.finish_admitted(),
+                Ok(SendCompletionOutcome::Cancelled) | Err(_) => guard.finish_cancelled(),
+            }
+        }
         self.completion.take_final(result)
     }
 }

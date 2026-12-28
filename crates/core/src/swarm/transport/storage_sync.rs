@@ -56,8 +56,8 @@ enum StorageSyncSend<'s, 't, D> {
     /// sender's context fixes: a handler holds only the protocol egress.
     Egress(&'s Egress<'t, D>),
     /// Return once every frame has completed or been cancelled: storage maintenance, inside its
-    /// own step deadline.
-    Tracked,
+    /// own step deadline, optionally fenced to a captured [`super::CooldownRoute`].
+    Tracked(Option<super::CooldownRoute>),
 }
 
 /// Outcome of one storage-sync send, enqueued, detached or tracked: local persistence,
@@ -447,6 +447,13 @@ impl<'data> StorageSyncBatch<'data> {
             .await
         {
             Ok(stored) => {
+                if self.sender != transport.dht.did && !stored.kind.is_relay_inbox() {
+                    // Promote any active 30 s divergent-pull retry cooldown for `(sender, key)`
+                    // to the full 180 s steady-state cooldown now that `sender`'s copy arrived.
+                    transport
+                        .dht
+                        .confirm_reconciled_pull(self.sender, key, self.now_ms)?;
+                }
                 if let Some(remote_digest) = remote_digest {
                     let stored_digest = ReconcileItem::of_entry(key, &stored)?.digest;
                     if stored_digest != remote_digest {
@@ -650,151 +657,6 @@ impl SwarmTransport {
             .await
     }
 
-    /// Send one-shot reverse `AdditiveRepair` deliveries back to `sender` when local join
-    /// produced strictly newer carriers than `sender`'s pushed entries.
-    ///
-    /// Actions across all candidates are coalesced before cooldown filtering so multiple local
-    /// placements of the same entry join cleanly into one reverse payload. Per-`(sender, key)`
-    /// push cooldowns break ping-pong loops on hot `EntryKind::Data` carriers under concurrent
-    /// writes, and dominance digests are recorded only for candidates whose reverse deliveries
-    /// were all queued (or unnecessary), preserving asymmetric-edge convergence after expiry.
-    pub(crate) async fn send_reverse_reconcile_repairs(
-        &self,
-        sender: Did,
-        reverse_repairs: &[ReverseReconcileCandidate],
-    ) -> Result<()> {
-        let Some(first) = reverse_repairs.first() else {
-            return Ok(());
-        };
-        if self.get_connection(sender).is_none() {
-            return Ok(());
-        }
-        // Use the `owner_epoch` captured before the inbound batch persisted its entries and
-        // discard stale work immediately if `sender` was already replaced.
-        let owner_epoch = first.owner_epoch;
-        if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
-            return Ok(());
-        }
-        let redundancy = self.storage_redundancy();
-        let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
-        let mut needs_reverse_did = std::collections::BTreeSet::new();
-        for candidate in reverse_repairs {
-            let action =
-                self.dht
-                    .reverse_repair_action_for_peer(sender, &candidate.entry, redundancy)?;
-            if !matches!(action, PeerRingAction::None) {
-                needs_reverse_did.insert(candidate.entry.did);
-                reverse_actions.push(action);
-            }
-        }
-        let egress = self.protocol_egress();
-        let mut incomplete_dids = std::collections::BTreeSet::new();
-        let mut sent_tokens_by_did: BTreeMap<
-            Did,
-            Vec<std::sync::Arc<crate::dht::SendAdmissionToken>>,
-        > = BTreeMap::new();
-        for delivery in PeerRingAction::from(reverse_actions).coalesced_storage_sync_deliveries()? {
-            let mut push = EntrySyncPush::from_delivery(delivery);
-            let check_now_ms = self.now_ms();
-            let mut eligible = Vec::with_capacity(push.data.len());
-            for placed in push.data {
-                // Only throttle `EntryKind::Data` reverse pushes; relay inboxes are small and
-                // converge through explicit hold receipts.
-                if !placed.entry.kind.is_relay_inbox()
-                    && self.is_peer_entry_push_cooled_down(sender, placed.key, check_now_ms)?
-                {
-                    incomplete_dids.insert(placed.entry.did);
-                    continue;
-                }
-                eligible.push(placed);
-            }
-            if eligible.is_empty() {
-                continue;
-            }
-            let batch_dids: Vec<Did> = eligible.iter().map(|placed| placed.entry.did).collect();
-            let sent_data_keys: Vec<Did> = eligible
-                .iter()
-                .filter(|placed| !placed.entry.kind.is_relay_inbox())
-                .map(|placed| placed.key)
-                .collect();
-            push.data = eligible;
-            if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
-                return Ok(());
-            }
-            let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
-                sender,
-                owner_epoch,
-            ));
-            let tracked_egress = egress.with_admission_token(&token);
-            let outcome = self
-                .send_storage_sync_or_defer(push, &tracked_egress, "reverse_reconcile_repair")
-                .await?;
-            if matches!(outcome, StorageSyncOutcome::Sent(_)) {
-                let completed_at_ms = self.now_ms();
-                for did in batch_dids {
-                    sent_tokens_by_did
-                        .entry(did)
-                        .or_default()
-                        .push(std::sync::Arc::clone(&token));
-                }
-                self.record_peer_entry_pushes_sent(
-                    sender,
-                    &sent_data_keys,
-                    completed_at_ms,
-                    owner_epoch,
-                    Some(&token),
-                )?;
-            } else {
-                incomplete_dids.extend(batch_dids);
-            }
-        }
-        self.record_reverse_reconcile_dominance(
-            sender,
-            owner_epoch,
-            reverse_repairs,
-            &needs_reverse_did,
-            &incomplete_dids,
-            &sent_tokens_by_did,
-        )
-    }
-
-    /// Record permanent dominance (fenced by `owner_epoch`) for candidates needing no reverse push
-    /// and provisional token-bound dominance for candidates whose reverse batches were all queued.
-    fn record_reverse_reconcile_dominance(
-        &self,
-        sender: Did,
-        owner_epoch: u64,
-        reverse_repairs: &[ReverseReconcileCandidate],
-        needs_reverse_did: &std::collections::BTreeSet<Did>,
-        incomplete_dids: &std::collections::BTreeSet<Did>,
-        sent_tokens_by_did: &BTreeMap<Did, Vec<std::sync::Arc<crate::dht::SendAdmissionToken>>>,
-    ) -> Result<()> {
-        for candidate in reverse_repairs {
-            if !needs_reverse_did.contains(&candidate.entry.did) {
-                self.dht.record_dominated_reconcile_digest(
-                    sender,
-                    candidate.key,
-                    candidate.remote_digest,
-                    candidate.stored_digest,
-                    Some(owner_epoch),
-                )?;
-            } else if !incomplete_dids.contains(&candidate.entry.did) {
-                if let Some(tokens) = sent_tokens_by_did.get(&candidate.entry.did) {
-                    let recorded_at_ms = self.now_ms();
-                    self.dht.record_provisional_dominated_reconcile_digest(
-                        sender,
-                        candidate.key,
-                        (candidate.remote_digest, candidate.stored_digest),
-                        owner_epoch,
-                        recorded_at_ms,
-                        tokens,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Record the exact ack capability created by an outbound storage-sync payload.
     ///
     /// Pre: `tx_id` is the transaction id of the payload whose message data is
@@ -905,7 +767,7 @@ impl SwarmTransport {
     ) -> Result<StorageSyncOutcome> {
         let expected_peer_epoch = match send {
             StorageSyncSend::Egress(egress) => egress.expected_peer_epoch(),
-            StorageSyncSend::Tracked => None,
+            StorageSyncSend::Tracked(route) => route.and_then(|(_, hop)| hop),
         };
         if !self.dht.peer_epoch_matches(expected_peer_epoch)? {
             return Ok(StorageSyncOutcome::Deferred);
@@ -922,6 +784,13 @@ impl SwarmTransport {
                 Ok(StorageSyncOutcome::PersistedLocally)
             }
             Some(next_hop) => {
+                // If tracked repair captured a specific forwarding hop, defer immediately if
+                // routing switched to a different hop so cooldowns bind strictly to the hop used.
+                if let Some((expected_hop, _)) = expected_peer_epoch {
+                    if matches!(send, StorageSyncSend::Tracked(_)) && next_hop != expected_hop {
+                        return Ok(StorageSyncOutcome::Deferred);
+                    }
+                }
                 let payload = self
                     .protocol_egress()
                     .originate(
@@ -957,7 +826,10 @@ impl SwarmTransport {
                                 outcome
                             }
                         }),
-                    StorageSyncSend::Tracked => self.send_payload_tracked(payload).await,
+                    StorageSyncSend::Tracked(_) => {
+                        self.send_payload_tracked_fenced(payload, expected_peer_epoch)
+                            .await
+                    }
                 };
                 match send_outcome {
                     Ok(SendCompletionOutcome::Succeeded) => Ok(StorageSyncOutcome::Sent(tx_id)),
@@ -987,7 +859,16 @@ impl SwarmTransport {
         &self,
         msg: EntrySyncPush,
     ) -> Result<StorageSyncOutcome> {
-        self.send_storage_sync_as(msg, StorageSyncSend::<Protocol>::Tracked)
+        self.send_storage_sync_tracked_on_route(msg, None).await
+    }
+
+    /// Send storage repair fenced to `expected_route` so cooldowns bind strictly to the hop used.
+    pub(crate) async fn send_storage_sync_tracked_on_route(
+        &self,
+        msg: EntrySyncPush,
+        expected_route: Option<super::CooldownRoute>,
+    ) -> Result<StorageSyncOutcome> {
+        self.send_storage_sync_as(msg, StorageSyncSend::<Protocol>::Tracked(expected_route))
             .await
     }
 

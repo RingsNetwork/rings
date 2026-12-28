@@ -194,3 +194,33 @@ impl EnqueuedDetached {
         settled
     }
 }
+
+impl super::SwarmTransport {
+    /// Send a maintenance payload and return only after all of its frames stop.
+    ///
+    /// This is a network-only cancellation boundary. Dropping the send future
+    /// requests transfer stop without cancelling storage work, and the deadline
+    /// bounds a delivery future that never observes buffered-amount recovery.
+    pub(crate) async fn send_payload_tracked(
+        &self,
+        payload: crate::message::MessagePayload,
+    ) -> Result<SendCompletionOutcome> {
+        self.send_payload_tracked_fenced(payload, None).await
+    }
+
+    /// Send a maintenance payload fenced to `expected_peer_epoch` and wait for all frames to stop.
+    pub(crate) async fn send_payload_tracked_fenced(
+        &self,
+        payload: crate::message::MessagePayload,
+        expected_peer_epoch: Option<(Did, u64)>,
+    ) -> Result<SendCompletionOutcome> {
+        self.send_payload_tracked_with_timeouts(
+            payload,
+            super::TRACKED_PAYLOAD_TIMEOUT,
+            OUTBOUND_PAYLOAD_CLEANUP_GRACE,
+            super::TRACKED_PAYLOAD_COMPLETION_BOUND,
+            expected_peer_epoch,
+        )
+        .await
+    }
+}

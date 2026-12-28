@@ -73,6 +73,7 @@ mod readiness;
 mod repair_cooldown;
 mod rerouting;
 mod retention;
+mod reverse_repair;
 /// DHT storage lookup coordination and answer clocks.
 mod storage_lookup;
 /// Periodic and repair DHT storage synchronization.

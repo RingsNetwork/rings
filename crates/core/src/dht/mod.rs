@@ -25,6 +25,7 @@ pub mod virtual_node;
 pub(crate) use chord::build_initial_reconcile_sketch;
 pub use chord::ChargedRegister;
 pub use chord::ChargedRemove;
+pub(crate) use chord::DetachedSendWatchGuard;
 pub use chord::EntryStorage;
 pub(crate) use chord::LookupSettlement;
 pub(crate) use chord::OperateRoute;

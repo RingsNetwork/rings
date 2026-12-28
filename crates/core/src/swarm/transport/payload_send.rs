@@ -23,7 +23,6 @@ use super::outbound::OutboundTransferRoute;
 use super::outbound::SenderBound;
 use super::outbound::TransferCapacityPermit;
 use super::outbound::TransferDemand;
-use super::timeouts::OUTBOUND_PAYLOAD_CLEANUP_GRACE;
 use super::timeouts::TRACKED_PAYLOAD_COMPLETION_BOUND;
 use super::AdmittedConnection;
 use super::SwarmTransport;
@@ -423,31 +422,14 @@ impl SwarmTransport {
         }
     }
 
-    /// Send a maintenance payload and return only after all of its frames stop.
-    ///
-    /// This is a network-only cancellation boundary. Dropping the send future
-    /// requests transfer stop without cancelling storage work, and the deadline
-    /// bounds a delivery future that never observes buffered-amount recovery.
-    pub(crate) async fn send_payload_tracked(
-        &self,
-        payload: MessagePayload,
-    ) -> Result<SendCompletionOutcome> {
-        self.send_payload_tracked_with_timeouts(
-            payload,
-            TRACKED_PAYLOAD_TIMEOUT,
-            OUTBOUND_PAYLOAD_CLEANUP_GRACE,
-            TRACKED_PAYLOAD_COMPLETION_BOUND,
-        )
-        .await
-    }
-
     /// Send `payload` under tracked completion semantics with explicit timeout and cleanup budgets.
-    async fn send_payload_tracked_with_timeouts(
+    pub(super) async fn send_payload_tracked_with_timeouts(
         &self,
         payload: MessagePayload,
         tracked_timeout: Duration,
         cleanup_grace: Duration,
         completion_bound: Duration,
+        expected_peer_epoch: Option<(Did, u64)>,
     ) -> Result<SendCompletionOutcome> {
         let did = payload.relay.next_hop;
         let (mut stop, stop_token) = StopOnDrop::new();
@@ -461,6 +443,7 @@ impl SwarmTransport {
                     QueueAdmission::Tracked,
                     stop_token,
                     None,
+                    expected_peer_epoch,
                     None,
                 )
                 .fuse();
@@ -538,12 +521,14 @@ impl SwarmTransport {
         payload: MessagePayload,
     ) -> Result<SendCompletionOutcome> {
         let tracked_timeout = TRANSPORT_TIMEOUT_PROFILE.delivery;
-        let completion_bound = tracked_timeout.saturating_add(OUTBOUND_PAYLOAD_CLEANUP_GRACE);
+        let grace = super::timeouts::OUTBOUND_PAYLOAD_CLEANUP_GRACE;
+        let completion_bound = tracked_timeout.saturating_add(grace);
         self.send_payload_tracked_with_timeouts(
             payload,
             tracked_timeout,
-            OUTBOUND_PAYLOAD_CLEANUP_GRACE,
+            grace,
             completion_bound,
+            None,
         )
         .await
     }
@@ -554,11 +539,13 @@ impl SwarmTransport {
         payload: MessagePayload,
     ) -> Result<SendCompletionOutcome> {
         let tracked_timeout = Duration::from_secs(5);
+        let grace = super::timeouts::OUTBOUND_PAYLOAD_CLEANUP_GRACE;
         self.send_payload_tracked_with_timeouts(
             payload,
             tracked_timeout,
-            OUTBOUND_PAYLOAD_CLEANUP_GRACE,
-            tracked_timeout.saturating_add(OUTBOUND_PAYLOAD_CLEANUP_GRACE),
+            grace,
+            tracked_timeout.saturating_add(grace),
+            None,
         )
         .await
     }
@@ -655,9 +642,12 @@ impl SwarmTransport {
         queue_admission: QueueAdmission,
         timeout_budget: Duration,
         mut deadline: &mut (impl FusedFuture<Output = ()> + Unpin),
-        expected_peer_epoch: Option<(Did, u64)>,
+        terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
     ) -> Result<Option<EnqueuedDetached>> {
         let admission = DetachedAdmission::new();
+        let expected_peer_epoch = terminal_cooldown
+            .as_ref()
+            .and_then(crate::dht::DetachedSendWatchGuard::expected_peer_epoch);
         let prepared = {
             let prepare = self
                 .prepare_outbound_transfer(
@@ -667,6 +657,7 @@ impl SwarmTransport {
                     admission.stop_token(),
                     Some(admission.clone()),
                     expected_peer_epoch,
+                    terminal_cooldown,
                 )
                 .fuse();
             pin_mut!(prepare);
@@ -716,10 +707,9 @@ impl SwarmTransport {
         let tx_id = payload.transaction.tx_id;
         let timeout_budget = deadline.unwrap_or_else(first_frame_deadline);
         let mut deadline = Box::pin(sleep(timeout_budget).fuse());
-        let mut guard = self
+        let guard = self
             .dht
             .detached_send_watch_guard(did, tx_id, cooldown_token);
-        let expected = guard.expected_peer_epoch();
         let Some(enqueued) = self
             .enqueue_detached(
                 did,
@@ -727,7 +717,7 @@ impl SwarmTransport {
                 admission,
                 timeout_budget,
                 &mut deadline,
-                expected,
+                Some(guard),
             )
             .await?
         else {
@@ -736,20 +726,15 @@ impl SwarmTransport {
         let local = self.dht.did;
         #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
         rings_transport::hot_path::record(rings_transport::hot_path::HotPath::ProtocolSend, 0);
-        // The node's watcher watches the admission; an abandoned watch would leave the transfer
-        // waiting for credit with no deadline, so it runs inline when no runtime can take it.
+        // The node's watcher watches first-frame admission; `OutboundTransfer::take_final` settles
+        // `terminal_cooldown` once all chunks succeed or any later chunk fails/cancels.
         self.admission_watcher
             .watch(Box::pin(async move {
-                match enqueued.await_admission(deadline).await {
-                    Ok(SendCompletionOutcome::Succeeded) => guard.finish_admitted(),
-                    Ok(SendCompletionOutcome::Cancelled) => guard.finish_cancelled(),
-                    Err(error) => {
-                        guard.finish_cancelled();
-                        tracing::warn!(
-                            local = %local, peer = %did, error = ?error,
-                            "transport backpressure: a queued protocol payload was dropped before its first frame was admitted"
-                        );
-                    }
+                if let Err(error) = enqueued.await_admission(deadline).await {
+                    tracing::warn!(
+                        local = %local, peer = %did, error = ?error,
+                        "transport backpressure: a queued protocol payload was dropped before its first frame was admitted"
+                    );
                 }
             }))
             .await;
@@ -878,6 +863,7 @@ impl SwarmTransport {
     }
 
     /// Validate, reserve capacity, acquire the peer connection, and frame an outbound transfer.
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_outbound_transfer(
         &self,
         did: Did,
@@ -886,6 +872,7 @@ impl SwarmTransport {
         stop: StopToken,
         detached_admission: Option<DetachedAdmission>,
         expected_peer_epoch: Option<(Did, u64)>,
+        terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
     ) -> Result<Option<PreparedOutboundTransfer>> {
         let completion = queue_admission.completion();
         let preparation = self
@@ -952,7 +939,8 @@ impl SwarmTransport {
             stop,
             detached_admission,
         };
-        let framed = self.frame_outbound_transfer(route, payload, plan, props)?;
+        let mut framed = self.frame_outbound_transfer(route, payload, plan, props)?;
+        framed.transfer.set_terminal_cooldown(terminal_cooldown);
         Ok(Some(PreparedOutboundTransfer {
             admitted,
             handle,
@@ -1125,6 +1113,7 @@ impl SwarmTransport {
                 admission.stop_token(),
                 Some(admission),
                 None,
+                None,
             )
             .await?;
         let Some(prepared) = prepared else {
@@ -1147,6 +1136,7 @@ impl SwarmTransport {
                 QueueAdmission::Waiting,
                 admission.stop_token(),
                 Some(admission.clone()),
+                None,
                 None,
             )
             .await?;

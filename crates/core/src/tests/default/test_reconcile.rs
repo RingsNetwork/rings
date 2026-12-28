@@ -1095,9 +1095,28 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
         "missing key must not be delayed by divergent pull cooldown"
     );
 
-    // Once the 180 s cooldown elapses (accounting for monotonic read-clock fencing), `hot_slot`
-    // becomes eligible to pull again.
-    let wanted_3 = peel_wanted(now_ms + 181_000, true).await?;
+    // Unanswered divergent pull uses the short 30 s retry window so a backpressure-deferred
+    // answer recovers well before the 90 s registration freshness window.
+    let wanted_retry = peel_wanted(now_ms + 31_000, true).await?;
+    assert!(
+        wanted_retry.contains(&hot_slot),
+        "unanswered divergent pull must retry after 30 s retry window"
+    );
+
+    // Once `node_b` actually reconciles `hot_slot` from `node_a`, its cooldown promotes to the
+    // full 180 s steady-state window.
+    node_b
+        .dht()
+        .confirm_reconciled_pull(node_a.did(), hot_slot, now_ms + 31_000)?;
+    bump_a_slot(500_000).await?;
+    let wanted_reconciled = peel_wanted(now_ms + 120_000, true).await?;
+    assert!(
+        !wanted_reconciled.contains(&hot_slot),
+        "reconciled divergent pull must stay throttled for the full 180 s steady-state cooldown"
+    );
+
+    // Once the 180 s cooldown elapses from reconciliation, `hot_slot` becomes eligible again.
+    let wanted_3 = peel_wanted(now_ms + 212_000, true).await?;
     assert!(wanted_3.contains(&hot_slot));
     Ok(())
 }

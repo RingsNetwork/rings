@@ -1,0 +1,157 @@
+#![deny(missing_docs)]
+
+//! One-shot reverse `AdditiveRepair` dispatch and dominance bookkeeping for inbound storage sync.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use super::storage_sync::ReverseReconcileCandidate;
+use super::storage_sync::StorageSyncOutcome;
+use super::SwarmTransport;
+use crate::dht::Did;
+use crate::dht::PeerRingAction;
+use crate::dht::SendAdmissionToken;
+use crate::error::Result;
+use crate::message::EntrySyncPush;
+
+impl SwarmTransport {
+    /// Send one-shot reverse `AdditiveRepair` deliveries back to `sender` when local join
+    /// produced strictly newer carriers than `sender`'s pushed entries.
+    ///
+    /// Actions across all candidates are coalesced before cooldown filtering so multiple local
+    /// placements of the same entry join cleanly into one reverse payload. Per-`(sender, key)`
+    /// push cooldowns break ping-pong loops on hot `EntryKind::Data` carriers under concurrent
+    /// writes, and dominance digests are recorded only for candidates whose reverse deliveries
+    /// were all queued (or unnecessary), preserving asymmetric-edge convergence after expiry.
+    pub(crate) async fn send_reverse_reconcile_repairs(
+        &self,
+        sender: Did,
+        reverse_repairs: &[ReverseReconcileCandidate],
+    ) -> Result<()> {
+        let Some(first) = reverse_repairs.first() else {
+            return Ok(());
+        };
+        if self.get_connection(sender).is_none() {
+            return Ok(());
+        }
+        // Use the `owner_epoch` captured before the inbound batch persisted its entries and
+        // discard stale work immediately if `sender` was already replaced.
+        let owner_epoch = first.owner_epoch;
+        if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
+            return Ok(());
+        }
+        let redundancy = self.storage_redundancy();
+        let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
+        let mut needs_reverse_did = BTreeSet::new();
+        for candidate in reverse_repairs {
+            let action =
+                self.dht
+                    .reverse_repair_action_for_peer(sender, &candidate.entry, redundancy)?;
+            if !matches!(action, PeerRingAction::None) {
+                needs_reverse_did.insert(candidate.entry.did);
+                reverse_actions.push(action);
+            }
+        }
+        let egress = self.protocol_egress();
+        let mut incomplete_dids = BTreeSet::new();
+        let mut sent_tokens_by_did: BTreeMap<Did, Vec<Arc<SendAdmissionToken>>> = BTreeMap::new();
+        for delivery in PeerRingAction::from(reverse_actions).coalesced_storage_sync_deliveries()? {
+            let mut push = EntrySyncPush::from_delivery(delivery);
+            let check_now_ms = self.now_ms();
+            let mut eligible = Vec::with_capacity(push.data.len());
+            for placed in push.data {
+                // Only throttle `EntryKind::Data` reverse pushes; relay inboxes are small and
+                // converge through explicit hold receipts.
+                if !placed.entry.kind.is_relay_inbox()
+                    && self.is_peer_entry_push_cooled_down(sender, placed.key, check_now_ms)?
+                {
+                    incomplete_dids.insert(placed.entry.did);
+                    continue;
+                }
+                eligible.push(placed);
+            }
+            if eligible.is_empty() {
+                continue;
+            }
+            let batch_dids: Vec<Did> = eligible.iter().map(|placed| placed.entry.did).collect();
+            let sent_data_keys: Vec<Did> = eligible
+                .iter()
+                .filter(|placed| !placed.entry.kind.is_relay_inbox())
+                .map(|placed| placed.key)
+                .collect();
+            push.data = eligible;
+            if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
+                return Ok(());
+            }
+            let token = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
+            let tracked_egress = egress.with_admission_token(&token);
+            let outcome = self
+                .send_storage_sync_or_defer(push, &tracked_egress, "reverse_reconcile_repair")
+                .await?;
+            if matches!(outcome, StorageSyncOutcome::Sent(_)) {
+                let completed_at_ms = self.now_ms();
+                for did in batch_dids {
+                    sent_tokens_by_did
+                        .entry(did)
+                        .or_default()
+                        .push(Arc::clone(&token));
+                }
+                self.record_peer_entry_pushes_sent(
+                    sender,
+                    &sent_data_keys,
+                    completed_at_ms,
+                    owner_epoch,
+                    Some(&token),
+                )?;
+            } else {
+                incomplete_dids.extend(batch_dids);
+            }
+        }
+        self.record_reverse_reconcile_dominance(
+            sender,
+            owner_epoch,
+            reverse_repairs,
+            &needs_reverse_did,
+            &incomplete_dids,
+            &sent_tokens_by_did,
+        )
+    }
+
+    /// Record permanent dominance (fenced by `owner_epoch`) for candidates needing no reverse push
+    /// and provisional token-bound dominance for candidates whose reverse batches were all queued.
+    fn record_reverse_reconcile_dominance(
+        &self,
+        sender: Did,
+        owner_epoch: u64,
+        reverse_repairs: &[ReverseReconcileCandidate],
+        needs_reverse_did: &BTreeSet<Did>,
+        incomplete_dids: &BTreeSet<Did>,
+        sent_tokens_by_did: &BTreeMap<Did, Vec<Arc<SendAdmissionToken>>>,
+    ) -> Result<()> {
+        for candidate in reverse_repairs {
+            if !needs_reverse_did.contains(&candidate.entry.did) {
+                self.dht.record_dominated_reconcile_digest(
+                    sender,
+                    candidate.key,
+                    candidate.remote_digest,
+                    candidate.stored_digest,
+                    Some(owner_epoch),
+                )?;
+            } else if !incomplete_dids.contains(&candidate.entry.did) {
+                if let Some(tokens) = sent_tokens_by_did.get(&candidate.entry.did) {
+                    let recorded_at_ms = self.now_ms();
+                    self.dht.record_provisional_dominated_reconcile_digest(
+                        sender,
+                        candidate.key,
+                        (candidate.remote_digest, candidate.stored_digest),
+                        owner_epoch,
+                        recorded_at_ms,
+                        tokens,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
