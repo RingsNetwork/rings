@@ -513,15 +513,16 @@ impl PeerRing {
         if successors_changed {
             self.forget_next_relay_holder(None)?;
         }
+        if !membership_changed.is_empty() {
+            // Invalidate affected peers' epochs, cooldowns, and reconcile sessions atomically
+            // under `topology -> reconcile_cooldowns -> reconcile_sessions` before releasing
+            // `topology` or advancing `topology_epoch`.
+            self.bump_peer_topology_epochs(&membership_changed)?;
+        }
         if routes_changed {
             self.topology_epoch.advance();
         }
         drop(topology);
-        // Bump per-peer topology epochs for every peer that entered or left the referenced set
-        // across any transition (admit, notify, stabilize, leave promotion, or removal).
-        for peer in membership_changed {
-            self.bump_peer_topology_epoch(peer)?;
-        }
         Ok((next.actions, outcome))
     }
 
@@ -617,8 +618,7 @@ impl PeerRing {
             (self.step(state, event), removal)
         })?;
         self.forget_relay_custody(did)?;
-        self.clear_reconcile_sessions_for_peer(did)?;
-        self.bump_peer_topology_epoch(did)?;
+        self.bump_peer_topology_epochs(&BTreeSet::from([did]))?;
         self.cancel_connect_lookup_for_peer(did)?;
         if chain_neighbour {
             self.relay_chain_changed();

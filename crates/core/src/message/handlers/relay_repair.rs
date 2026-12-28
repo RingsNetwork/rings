@@ -172,15 +172,13 @@ pub(super) async fn handle_reconcile_request(
             // and per-send `token`, only for batches actually queued (`Sent`).
             if matches!(outcome, StorageSyncOutcome::Sent(_)) && !pushed_data_keys.is_empty() {
                 let completed_at_ms = handler.transport.now_ms();
-                for key in pushed_data_keys {
-                    handler.transport.record_peer_entry_push_sent(
-                        requester,
-                        key,
-                        completed_at_ms,
-                        owner_epoch,
-                        Some(&token),
-                    )?;
-                }
+                handler.transport.record_peer_entry_pushes_sent(
+                    requester,
+                    &pushed_data_keys,
+                    completed_at_ms,
+                    owner_epoch,
+                    Some(&token),
+                )?;
             }
             if has_next {
                 yield_core_actor_step().await;

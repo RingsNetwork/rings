@@ -200,16 +200,6 @@ impl CooldownEntry {
                     .any(|&(ts, _)| is_within_cooldown(ts, now_ms, cooldown_ms)))
     }
 
-    /// Return the newest timestamp recorded in this entry (used for capacity eviction).
-    fn latest_sent_at_ms(&self) -> u128 {
-        self.provisional
-            .iter()
-            .map(|&(ts, _)| ts)
-            .chain(self.confirmed_at_ms)
-            .max()
-            .unwrap_or(0)
-    }
-
     /// Drop expired timestamps and return `true` if any active stamp remains.
     fn prune(&mut self, now_ms: u128, cooldown_ms: u128) -> bool {
         if self
@@ -229,9 +219,14 @@ impl CooldownEntry {
         self.confirmed_at_ms.is_some() || !self.provisional.is_empty()
     }
 
-    /// Promote any provisional stamp matching `send_id` into the confirmed (non-revocable) stamp.
-    fn confirm_send(&mut self, send_id: u64) {
-        let mut promoted = None;
+    /// Promote any provisional stamp matching `send_id` into the confirmed (non-revocable) stamp,
+    /// using `fallback_sent_at_ms` when `send_id` had been evicted from `provisional` by >4
+    /// overlapping detached sends for the same key.
+    fn confirm_send_at(&mut self, send_id: u64, fallback_sent_at_ms: u128, owner_epoch: u64) {
+        if self.owner_epoch != owner_epoch {
+            return;
+        }
+        let mut promoted = Some(fallback_sent_at_ms);
         self.provisional.retain(|&(ts, id)| {
             if id == send_id {
                 promoted = Some(promoted.map_or(ts, |prev: u128| prev.max(ts)));
@@ -295,6 +290,18 @@ struct ProvisionalDominated {
     send_ids: Vec<u64>,
 }
 
+/// Indexed metadata for one pending detached send so `confirm_admitted_send` can promote its
+/// cooldown timestamp even if >4 overlapping sends evicted its provisional slot.
+#[derive(Clone, Debug)]
+struct IndexedProvisionalSend {
+    /// Monotonic elapsed-clock timestamp (ms) when the send was recorded.
+    sent_at_ms: u128,
+    /// Globally unique peer topology epoch captured before dispatch.
+    owner_epoch: u64,
+    /// All `(peer, placement_key)` entries armed by this send.
+    keys: Vec<(Did, Did)>,
+}
+
 /// Bounded per-peer reconciliation cooldowns, provisional dominance witnesses, and globally
 /// monotonic peer topology-epoch counters.
 #[derive(Debug, Default)]
@@ -305,6 +312,8 @@ pub(super) struct ReconcileCooldowns {
     divergent_pull_order: VecDeque<(Did, Did)>,
     /// Active additive data-entry push cooldowns keyed by `(peer, placement_key)`.
     peer_entry_pushes: BTreeMap<(Did, Did), CooldownEntry>,
+    /// Insertion-order queue bounding `peer_entry_pushes` at [`MAX_PEER_ENTRY_PUSH_COOLDOWNS`].
+    peer_entry_push_order: VecDeque<(Did, Did)>,
     /// Provisional reverse-repair dominance witnesses keyed by `(peer, placement_key)`.
     provisional_dominated: BTreeMap<(Did, Did), ProvisionalDominated>,
     /// Insertion-order queue bounding `provisional_dominated` at [`MAX_PROVISIONAL_DOMINATED`].
@@ -316,11 +325,10 @@ pub(super) struct ReconcileCooldowns {
     peer_epochs: BTreeMap<Did, u64>,
     /// Insertion-order queue bounding `peer_epochs` at [`MAX_PEER_TOPOLOGY_EPOCHS`].
     peer_epoch_order: VecDeque<Did>,
-    /// Index from pending `send_id` to `(peer, placement_key)` entries in `peer_entry_pushes`,
-    /// so admission confirmation/cancellation is O(batch_size) instead of scanning all 512 entries.
-    provisional_push_index: BTreeMap<u64, Vec<(Did, Did)>>,
-    /// Index from pending `send_id` to `(peer, placement_key)` entries in `divergent_pulls`.
-    divergent_pull_index: BTreeMap<u64, Vec<(Did, Did)>>,
+    /// Index from pending `send_id` to `(sent_at_ms, owner_epoch, keys)` in `peer_entry_pushes`.
+    provisional_push_index: BTreeMap<u64, IndexedProvisionalSend>,
+    /// Index from pending `send_id` to `(sent_at_ms, owner_epoch, keys)` in `divergent_pulls`.
+    divergent_pull_index: BTreeMap<u64, IndexedProvisionalSend>,
     /// Elapsed-time monotonic projection shared by all reconcile/push cooldowns and dominance expiry.
     elapsed_clock: ElapsedClock,
 }
@@ -372,7 +380,10 @@ impl ReconcileCooldowns {
             self.divergent_pulls.retain(|&(p, _), _| p != peer);
             self.divergent_pull_order.retain(|&(p, _)| p != peer);
         }
-        self.peer_entry_pushes.retain(|&(p, _), _| p != peer);
+        if self.peer_entry_pushes.keys().any(|&(p, _)| p == peer) {
+            self.peer_entry_pushes.retain(|&(p, _), _| p != peer);
+            self.peer_entry_push_order.retain(|&(p, _)| p != peer);
+        }
         if self.provisional_dominated.keys().any(|&(p, _)| p == peer) {
             self.provisional_dominated.retain(|&(p, _), _| p != peer);
             self.provisional_dominated_order.retain(|&(p, _)| p != peer);
@@ -382,9 +393,9 @@ impl ReconcileCooldowns {
     /// Revoke any provisional pull cooldown, push cooldown, or dominance witness tagged with
     /// `send_id` (O(batch_size) for indexed pull/push entries).
     pub(super) fn revoke_cancelled_send(&mut self, send_id: u64) {
-        if let Some(keys) = self.divergent_pull_index.remove(&send_id) {
+        if let Some(indexed) = self.divergent_pull_index.remove(&send_id) {
             let mut removed_any = false;
-            for key in keys {
+            for key in indexed.keys {
                 if let Some(entry) = self.divergent_pulls.get_mut(&key) {
                     if !entry.revoke_send(send_id) {
                         self.divergent_pulls.remove(&key);
@@ -397,13 +408,19 @@ impl ReconcileCooldowns {
                     .retain(|key| self.divergent_pulls.contains_key(key));
             }
         }
-        if let Some(keys) = self.provisional_push_index.remove(&send_id) {
-            for key in keys {
+        if let Some(indexed) = self.provisional_push_index.remove(&send_id) {
+            let mut removed_any = false;
+            for key in indexed.keys {
                 if let Some(entry) = self.peer_entry_pushes.get_mut(&key) {
                     if !entry.revoke_send(send_id) {
                         self.peer_entry_pushes.remove(&key);
+                        removed_any = true;
                     }
                 }
+            }
+            if removed_any {
+                self.peer_entry_push_order
+                    .retain(|key| self.peer_entry_pushes.contains_key(key));
             }
         }
         if self
@@ -418,23 +435,68 @@ impl ReconcileCooldowns {
         }
     }
 
-    /// Promote any provisional push cooldown tagged with `send_id` to confirmed and release its
-    /// pending send index entries (O(batch_size)).
+    /// Promote any provisional push or pull cooldown tagged with `send_id` to confirmed, even if
+    /// >4 overlapping sends evicted its provisional slot, and release its pending index entries.
     pub(super) fn confirm_admitted_send(&mut self, send_id: u64) {
-        if let Some(keys) = self.provisional_push_index.remove(&send_id) {
-            for key in keys {
+        let now_ms = self.elapsed_clock.monotonic_ms;
+        if let Some(indexed) = self.provisional_push_index.remove(&send_id) {
+            for key in indexed.keys {
+                if self.active_peer_epoch(key.0) != Some(indexed.owner_epoch) {
+                    continue;
+                }
                 if let Some(entry) = self.peer_entry_pushes.get_mut(&key) {
-                    entry.confirm_send(send_id);
+                    entry.confirm_send_at(send_id, indexed.sent_at_ms, indexed.owner_epoch);
+                } else if survives_prune(indexed.sent_at_ms, now_ms, PEER_ENTRY_PUSH_COOLDOWN_MS) {
+                    self.insert_push_entry_bounded(
+                        key,
+                        CooldownEntry::new(indexed.sent_at_ms, indexed.owner_epoch, None),
+                    );
                 }
             }
         }
-        if let Some(keys) = self.divergent_pull_index.remove(&send_id) {
-            for key in keys {
+        if let Some(indexed) = self.divergent_pull_index.remove(&send_id) {
+            for key in indexed.keys {
+                if self.active_peer_epoch(key.0) != Some(indexed.owner_epoch) {
+                    continue;
+                }
                 if let Some(entry) = self.divergent_pulls.get_mut(&key) {
-                    entry.confirm_send(send_id);
+                    entry.confirm_send_at(send_id, indexed.sent_at_ms, indexed.owner_epoch);
+                } else if survives_prune(
+                    indexed.sent_at_ms,
+                    now_ms,
+                    AFFINE_DIVERGENT_PULL_COOLDOWN_MS,
+                ) {
+                    self.insert_pull_entry_bounded(
+                        key,
+                        CooldownEntry::new(indexed.sent_at_ms, indexed.owner_epoch, None),
+                    );
                 }
             }
         }
+    }
+
+    /// Insert a new divergent-pull entry while keeping `divergent_pulls` within cap.
+    fn insert_pull_entry_bounded(&mut self, key: (Did, Did), entry: CooldownEntry) {
+        while self.divergent_pulls.len() >= MAX_DIVERGENT_PULL_COOLDOWNS {
+            let Some(oldest) = self.divergent_pull_order.pop_front() else {
+                break;
+            };
+            self.divergent_pulls.remove(&oldest);
+        }
+        self.divergent_pull_order.push_back(key);
+        self.divergent_pulls.insert(key, entry);
+    }
+
+    /// Insert a new push cooldown entry while keeping `peer_entry_pushes` within cap in O(1).
+    fn insert_push_entry_bounded(&mut self, key: (Did, Did), entry: CooldownEntry) {
+        while self.peer_entry_pushes.len() >= MAX_PEER_ENTRY_PUSH_COOLDOWNS {
+            let Some(oldest) = self.peer_entry_push_order.pop_front() else {
+                break;
+            };
+            self.peer_entry_pushes.remove(&oldest);
+        }
+        self.peer_entry_push_order.push_back(key);
+        self.peer_entry_pushes.insert(key, entry);
     }
 
     /// Record a provisional dominance witness bound to all `tokens`, `expected_owner_epoch`, and
@@ -520,48 +582,52 @@ impl ReconcileCooldowns {
         })
     }
 
-    /// Record that a divergent pull for already-held `(peer, key)` was queued under `token` at
+    /// Record that divergent pulls for already-held `(peer, keys)` were queued under `token` at
     /// `sample`, skipping if `expected_owner_epoch` is stale or `token` already cancelled.
-    pub(super) fn record_divergent_pull(
+    pub(super) fn record_divergent_pulls(
         &mut self,
         peer: Did,
-        key: Did,
+        keys: &[Did],
         sample: CooldownSample,
         expected_owner_epoch: u64,
         token: Option<&SendAdmissionToken>,
     ) {
         let now_ms = self.elapsed_clock.advance(sample);
-        if token.is_some_and(SendAdmissionToken::is_cancelled)
+        if keys.is_empty()
+            || token.is_some_and(SendAdmissionToken::is_cancelled)
             || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
         {
             return;
         }
         let send_id = token.and_then(|t| (!t.is_admitted()).then_some(t.id()));
-        let map_key = (peer, key);
-        if let Some(existing) = self.divergent_pulls.get_mut(&map_key) {
-            existing.prune(now_ms, AFFINE_DIVERGENT_PULL_COOLDOWN_MS);
-            existing.record(now_ms, expected_owner_epoch, send_id);
-            self.divergent_pull_order
-                .retain(|existing| existing != &map_key);
-            self.divergent_pull_order.push_back(map_key);
-        } else {
-            while self.divergent_pulls.len() >= MAX_DIVERGENT_PULL_COOLDOWNS {
-                let Some(oldest) = self.divergent_pull_order.pop_front() else {
-                    break;
-                };
-                self.divergent_pulls.remove(&oldest);
+        let mut indexed_keys = send_id.map(|_| Vec::with_capacity(keys.len()));
+        for &key in keys {
+            let map_key = (peer, key);
+            if let Some(existing) = self.divergent_pulls.get_mut(&map_key) {
+                existing.prune(now_ms, AFFINE_DIVERGENT_PULL_COOLDOWN_MS);
+                existing.record(now_ms, expected_owner_epoch, send_id);
+                self.divergent_pull_order
+                    .retain(|existing| existing != &map_key);
+                self.divergent_pull_order.push_back(map_key);
+            } else {
+                self.insert_pull_entry_bounded(
+                    map_key,
+                    CooldownEntry::new(now_ms, expected_owner_epoch, send_id),
+                );
             }
-            self.divergent_pull_order.push_back(map_key);
-            self.divergent_pulls.insert(
-                map_key,
-                CooldownEntry::new(now_ms, expected_owner_epoch, send_id),
-            );
+            if let Some(ref mut list) = indexed_keys {
+                list.push(map_key);
+            }
         }
-        if let Some(id) = send_id {
+        if let (Some(id), Some(list)) = (send_id, indexed_keys) {
             self.divergent_pull_index
                 .entry(id)
-                .or_default()
-                .push(map_key);
+                .and_modify(|existing| existing.keys.extend(list.iter().copied()))
+                .or_insert(IndexedProvisionalSend {
+                    sent_at_ms: now_ms,
+                    owner_epoch: expected_owner_epoch,
+                    keys: list,
+                });
         }
     }
 
@@ -584,44 +650,60 @@ impl ReconcileCooldowns {
             })
     }
 
-    /// Record an additive data-entry push to `peer` for `placement_key` at `sample` if
-    /// `expected_owner_epoch` is still current and `token` has not already cancelled.
-    pub(super) fn record_peer_entry_push_sent(
+    /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` at `sample`,
+    /// pruning expired entries once per batch and using O(1) FIFO eviction at capacity.
+    pub(super) fn record_peer_entry_pushes_sent(
         &mut self,
         peer: Did,
-        placement_key: Did,
+        placement_keys: &[Did],
         sample: CooldownSample,
         expected_owner_epoch: u64,
         token: Option<&SendAdmissionToken>,
     ) {
         let now_ms = self.elapsed_clock.advance(sample);
-        if token.is_some_and(SendAdmissionToken::is_cancelled)
+        if placement_keys.is_empty()
+            || token.is_some_and(SendAdmissionToken::is_cancelled)
             || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
         {
             return;
         }
         let send_id = token.and_then(|t| (!t.is_admitted()).then_some(t.id()));
+        // Prune expired entries once per batch (not once per key) to avoid O(N*M) scans on
+        // full 512-key fallback responses.
+        let before_len = self.peer_entry_pushes.len();
         self.peer_entry_pushes
             .retain(|_, entry| entry.prune(now_ms, PEER_ENTRY_PUSH_COOLDOWN_MS));
-        let key = (peer, placement_key);
-        if self.peer_entry_pushes.len() >= MAX_PEER_ENTRY_PUSH_COOLDOWNS
-            && !self.peer_entry_pushes.contains_key(&key)
-        {
-            if let Some(oldest) = self
-                .peer_entry_pushes
-                .iter()
-                .min_by_key(|(_, entry)| entry.latest_sent_at_ms())
-                .map(|(&k, _)| k)
-            {
-                self.peer_entry_pushes.remove(&oldest);
+        if self.peer_entry_pushes.len() != before_len {
+            self.peer_entry_push_order
+                .retain(|k| self.peer_entry_pushes.contains_key(k));
+        }
+        let mut indexed_keys = send_id.map(|_| Vec::with_capacity(placement_keys.len()));
+        for &placement_key in placement_keys {
+            let key = (peer, placement_key);
+            if let Some(existing) = self.peer_entry_pushes.get_mut(&key) {
+                existing.record(now_ms, expected_owner_epoch, send_id);
+                self.peer_entry_push_order
+                    .retain(|existing| existing != &key);
+                self.peer_entry_push_order.push_back(key);
+            } else {
+                self.insert_push_entry_bounded(
+                    key,
+                    CooldownEntry::new(now_ms, expected_owner_epoch, send_id),
+                );
+            }
+            if let Some(ref mut list) = indexed_keys {
+                list.push(key);
             }
         }
-        self.peer_entry_pushes
-            .entry(key)
-            .and_modify(|existing| existing.record(now_ms, expected_owner_epoch, send_id))
-            .or_insert_with(|| CooldownEntry::new(now_ms, expected_owner_epoch, send_id));
-        if let Some(id) = send_id {
-            self.provisional_push_index.entry(id).or_default().push(key);
+        if let (Some(id), Some(list)) = (send_id, indexed_keys) {
+            self.provisional_push_index
+                .entry(id)
+                .and_modify(|existing| existing.keys.extend(list.iter().copied()))
+                .or_insert(IndexedProvisionalSend {
+                    sent_at_ms: now_ms,
+                    owner_epoch: expected_owner_epoch,
+                    keys: list,
+                });
         }
     }
 }

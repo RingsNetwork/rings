@@ -225,15 +225,13 @@ impl Stabilizer {
                 if recorded {
                     if let crate::dht::StorageSyncDestination::PhysicalOwner(peer) = destination {
                         let completed_u128 = self.transport.now_ms();
-                        for key in pushed_data_keys {
-                            self.transport.record_peer_entry_push_sent(
-                                peer,
-                                key,
-                                completed_u128,
-                                expected_route.0,
-                                None,
-                            )?;
-                        }
+                        self.transport.record_peer_entry_pushes_sent(
+                            peer,
+                            &pushed_data_keys,
+                            completed_u128,
+                            expected_route.0,
+                            None,
+                        )?;
                     }
                 }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]

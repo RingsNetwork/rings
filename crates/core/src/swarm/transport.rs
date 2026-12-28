@@ -681,9 +681,28 @@ impl SwarmTransport {
             .is_peer_entry_push_cooled_down(peer, placement_key, now_ms)
     }
 
-    /// Record an additive data-entry push to `peer` for `placement_key` at `now_ms` (fenced
-    /// through the monotonic read clock) if `expected_owner_epoch` is still current and `token`
-    /// has not cancelled.
+    /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` at `now_ms`
+    /// under a single cooldown lock if `expected_owner_epoch` is still current and `token` has
+    /// not cancelled.
+    pub(crate) fn record_peer_entry_pushes_sent(
+        &self,
+        peer: Did,
+        placement_keys: &[Did],
+        now_ms: u128,
+        expected_owner_epoch: u64,
+        token: Option<&crate::dht::SendAdmissionToken>,
+    ) -> Result<()> {
+        self.dht.record_peer_entry_pushes_sent(
+            peer,
+            placement_keys,
+            now_ms,
+            expected_owner_epoch,
+            token,
+        )
+    }
+
+    /// Record a single additive data-entry push to `peer` for `placement_key` at `now_ms`.
+    #[cfg(test)]
     pub(crate) fn record_peer_entry_push_sent(
         &self,
         peer: Did,
@@ -692,9 +711,9 @@ impl SwarmTransport {
         expected_owner_epoch: u64,
         token: Option<&crate::dht::SendAdmissionToken>,
     ) -> Result<()> {
-        self.dht.record_peer_entry_push_sent(
+        self.record_peer_entry_pushes_sent(
             peer,
-            placement_key,
+            &[placement_key],
             now_ms,
             expected_owner_epoch,
             token,

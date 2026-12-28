@@ -174,6 +174,8 @@ pub(crate) struct ReverseReconcileCandidate {
     pub(crate) remote_digest: [u8; 32],
     /// Digest of the locally joined entry.
     pub(crate) stored_digest: [u8; 32],
+    /// Sender peer topology epoch captured before processing the inbound batch.
+    pub(crate) owner_epoch: u64,
     /// Locally joined entry to push back to the sender if not cooled down.
     pub(crate) entry: Entry,
 }
@@ -186,6 +188,8 @@ pub(crate) struct StorageSyncBatch<'data> {
     /// The authenticated sender of the batch (its transaction signer), for the relocation law of
     /// relay inboxes.
     sender: Did,
+    /// Sender peer topology epoch captured before validating/persisting the batch.
+    sender_epoch: Option<u64>,
     /// The principal that delivered the batch, charged with the removes it raises (#907).
     introducer: Principal,
     /// Purpose carried by the inbound sync message.
@@ -218,6 +222,7 @@ impl<'data> StorageSyncBatch<'data> {
         Self {
             now_ms,
             sender,
+            sender_epoch: None,
             introducer,
             purpose: msg.purpose,
             destination: msg.destination,
@@ -228,6 +233,12 @@ impl<'data> StorageSyncBatch<'data> {
             reverse_repairs: Vec::new(),
             phase: StorageSyncBatchPhase::Validate,
         }
+    }
+
+    /// Attach a pre-captured sender topology epoch before the first persistence step.
+    fn with_sender_epoch(mut self, sender_epoch: u64) -> Self {
+        self.sender_epoch = Some(sender_epoch);
+        self
     }
 
     /// Drive the batch to completion, yielding between entries when per-entry yielding is enabled.
@@ -403,6 +414,14 @@ impl<'data> StorageSyncBatch<'data> {
                         if !self.purpose.permits_source_cleanup()
                             && transport.get_connection(self.sender).is_some()
                         {
+                            let owner_epoch = match self.sender_epoch {
+                                Some(epoch) => epoch,
+                                None => {
+                                    let epoch = transport.dht.peer_topology_epoch(self.sender)?;
+                                    self.sender_epoch = Some(epoch);
+                                    epoch
+                                }
+                            };
                             // Defer dominance recording until `send_reverse_reconcile_repairs`
                             // confirms delivery (or finds no reverse copy needed), so cooldown
                             // suppression never permanently hides a missed update on an asymmetric
@@ -411,6 +430,7 @@ impl<'data> StorageSyncBatch<'data> {
                                 key,
                                 remote_digest,
                                 stored_digest,
+                                owner_epoch,
                                 entry: stored,
                             });
                         } else {
@@ -419,7 +439,7 @@ impl<'data> StorageSyncBatch<'data> {
                                 key,
                                 remote_digest,
                                 stored_digest,
-                                None,
+                                self.sender_epoch,
                             )?;
                         }
                     }
@@ -579,7 +599,11 @@ impl SwarmTransport {
             true => Principal::Custody,
             false => introducer,
         };
+        // Capture `sender`'s topology epoch before persisting any entry so a peer replacement
+        // during per-entry yields cannot bind stale candidates to the replacement's epoch.
+        let sender_epoch = self.dht.peer_topology_epoch(sender)?;
         StorageSyncBatch::new(msg, sender, introducer, self.now_ms())
+            .with_sender_epoch(sender_epoch)
             .run(self)
             .await
     }
@@ -597,12 +621,16 @@ impl SwarmTransport {
         sender: Did,
         reverse_repairs: &[ReverseReconcileCandidate],
     ) -> Result<()> {
-        if reverse_repairs.is_empty() || self.get_connection(sender).is_none() {
+        let Some(first) = reverse_repairs.first() else {
+            return Ok(());
+        };
+        if self.get_connection(sender).is_none() {
             return Ok(());
         }
-        // Capture `owner_epoch` before inspecting topology or sending reverse batches so any
-        // peer replacement invalidates both permanent and provisional dominance witnesses.
-        let owner_epoch = self.dht.peer_topology_epoch(sender)?;
+        // Use the `owner_epoch` captured before the inbound batch persisted its entries so any
+        // peer replacement during batch persistence or reverse dispatch invalidates both
+        // permanent and provisional dominance witnesses.
+        let owner_epoch = first.owner_epoch;
         let redundancy = self.storage_redundancy();
         let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
         let mut needs_reverse_did = std::collections::BTreeSet::new();
@@ -659,15 +687,13 @@ impl SwarmTransport {
                         .or_default()
                         .push(std::sync::Arc::clone(&token));
                 }
-                for key in sent_data_keys {
-                    self.record_peer_entry_push_sent(
-                        sender,
-                        key,
-                        completed_at_ms,
-                        owner_epoch,
-                        Some(&token),
-                    )?;
-                }
+                self.record_peer_entry_pushes_sent(
+                    sender,
+                    &sent_data_keys,
+                    completed_at_ms,
+                    owner_epoch,
+                    Some(&token),
+                )?;
             } else {
                 incomplete_dids.extend(batch_dids);
             }

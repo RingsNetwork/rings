@@ -223,19 +223,22 @@ impl PeerRing {
             .peer_topology_epoch(peer))
     }
 
-    /// Advance `peer`'s topology epoch and atomically clear both its cooldowns/provisional
-    /// witnesses and its permanent dominance witnesses/reconcile sessions under the
-    /// `reconcile_cooldowns -> reconcile_sessions` lock order.
-    pub(super) fn bump_peer_topology_epoch(&self, peer: Did) -> Result<()> {
+    /// Advance topology epochs and atomically clear cooldowns, provisional witnesses, and
+    /// permanent dominance witnesses/reconcile sessions for all `peers` under the strict
+    /// `topology -> reconcile_cooldowns -> reconcile_sessions` lock order.
+    pub(super) fn bump_peer_topology_epochs(&self, peers: &BTreeSet<Did>) -> Result<()> {
         let mut cooldowns = self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        cooldowns.bump_peer_epoch(peer);
-        self.reconcile_sessions
+        let mut sessions = self
+            .reconcile_sessions
             .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .remove_peer(peer);
+            .map_err(|_| Error::LockPoisoned)?;
+        for &peer in peers {
+            cooldowns.bump_peer_epoch(peer);
+            sessions.remove_peer(peer);
+        }
         Ok(())
     }
 
@@ -268,13 +271,10 @@ impl PeerRing {
             return Ok(());
         }
         let sample = self.cooldown_clock_reading(fenced_now_ms);
-        let mut cooldowns = self
-            .reconcile_cooldowns
+        self.reconcile_cooldowns
             .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        for &key in keys {
-            cooldowns.record_divergent_pull(peer, key, sample, expected_owner_epoch, token);
-        }
+            .map_err(|_| Error::LockPoisoned)?
+            .record_divergent_pulls(peer, keys, sample, expected_owner_epoch, token);
         Ok(())
     }
 
@@ -294,21 +294,31 @@ impl PeerRing {
             .is_peer_entry_push_cooled_down(peer, placement_key, sample))
     }
 
-    /// Record an additive data-entry push to `peer` for `placement_key` under the monotonic
-    /// fenced read clock if `expected_owner_epoch` is still current and `token` has not cancelled.
-    pub(crate) fn record_peer_entry_push_sent(
+    /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` under a single
+    /// cooldown lock and monotonic fenced read clock if `expected_owner_epoch` is still current
+    /// and `token` has not cancelled.
+    pub(crate) fn record_peer_entry_pushes_sent(
         &self,
         peer: Did,
-        placement_key: Did,
+        placement_keys: &[Did],
         now_ms: u128,
         expected_owner_epoch: u64,
         token: Option<&SendAdmissionToken>,
     ) -> Result<()> {
+        if placement_keys.is_empty() {
+            return Ok(());
+        }
         let sample = self.cooldown_clock_reading(now_ms);
         self.reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record_peer_entry_push_sent(peer, placement_key, sample, expected_owner_epoch, token);
+            .record_peer_entry_pushes_sent(
+                peer,
+                placement_keys,
+                sample,
+                expected_owner_epoch,
+                token,
+            );
         Ok(())
     }
 
