@@ -732,16 +732,16 @@ impl SwarmTransport {
         self.admission_watcher
             .watch(Box::pin(async move {
                 match enqueued.await_admission(deadline).await {
-                    Ok(SendCompletionOutcome::Succeeded) => {}
+                    Ok(SendCompletionOutcome::Succeeded) => {
+                        let _ = dht.confirm_admitted_protocol_send(tx_id);
+                    }
                     Ok(SendCompletionOutcome::Cancelled) => {
                         let _ = dht.clear_cancelled_protocol_send(did, tx_id);
                     }
                     Err(error) => {
                         let _ = dht.clear_cancelled_protocol_send(did, tx_id);
                         tracing::warn!(
-                            local = %local,
-                            peer = %did,
-                            error = ?error,
+                            local = %local, peer = %did, error = ?error,
                             "transport backpressure: a queued protocol payload was dropped before \
                              its first frame was admitted"
                         );

@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use super::reconcile_cooldowns::CooldownSample;
 use super::reconcile_model;
 use super::reconcile_model::ReconcileRoundPlan;
 use super::reconcile_model::SessionEffect;
@@ -129,6 +130,25 @@ impl PeerRing {
         Ok(())
     }
 
+    /// Resolve the live cooldown clock reading and whether `ElapsedClock` may rebase on backward
+    /// readings (only when an injected non-monotonic test clock is active).
+    ///
+    /// In production (`monotonic_read_guard == true`), `read_epoch_ms_for` already enforces an OS
+    /// monotonic floor, so any backward reading is a stale pre-await snapshot and must not rebase
+    /// `ElapsedClock`. Taking `caller_now_ms.max(self.clock.now_ms())` also refreshes stale
+    /// pre-await timestamps while honoring simulated future timestamps in tests.
+    fn cooldown_clock_reading(&self, caller_now_ms: u128) -> CooldownSample {
+        let now_ms = if self.monotonic_read_guard {
+            self.read_epoch_ms_for(caller_now_ms.max(self.clock.now_ms()))
+        } else {
+            self.read_epoch_ms_for(caller_now_ms)
+        };
+        CooldownSample {
+            now_ms,
+            allow_rollback_rebase: !self.monotonic_read_guard,
+        }
+    }
+
     /// Record a provisional dominance witness tied to all detached reverse-repair `tx_ids`,
     /// `expected_owner_epoch`, and a bounded retry window starting at `now_ms`; automatically
     /// revoked if any required batch cancels, the peer is replaced, or the window elapses.
@@ -144,20 +164,11 @@ impl PeerRing {
         if peer == self.did || digests.0 == digests.1 {
             return Ok(());
         }
-        // Use the same fenced read-epoch clock domain as `is_provisional_dominated` and push
-        // cooldowns so `ReconcileCooldowns::elapsed_clock` never mixes raw and fenced readings.
-        let fenced_now_ms = self.read_epoch_ms_for(now_ms);
+        let sample = self.cooldown_clock_reading(now_ms);
         self.reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record_provisional_dominated(
-                peer,
-                key,
-                digests,
-                expected_owner_epoch,
-                fenced_now_ms,
-                tx_ids,
-            );
+            .record_provisional_dominated(peer, key, digests, expected_owner_epoch, sample, tx_ids);
         Ok(())
     }
 
@@ -178,11 +189,12 @@ impl PeerRing {
         {
             return Ok(true);
         }
+        let sample = self.cooldown_clock_reading(now_ms);
         Ok(self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .is_provisional_dominated(peer, key, remote_digest, local_digest, now_ms))
+            .is_provisional_dominated(peer, key, remote_digest, local_digest, sample))
     }
 
     /// Return the monotonic topology epoch counter for `peer`.
@@ -210,11 +222,12 @@ impl PeerRing {
         key: Did,
         now_ms: u128,
     ) -> Result<bool> {
+        let sample = self.cooldown_clock_reading(now_ms);
         Ok(self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .is_divergent_pull_cooled_down(peer, key, now_ms))
+            .is_divergent_pull_cooled_down(peer, key, sample))
     }
 
     /// Record that divergent pulls for already-held `(peer, keys)` were queued under `tx_id` at
@@ -230,12 +243,13 @@ impl PeerRing {
         if keys.is_empty() {
             return Ok(());
         }
+        let sample = self.cooldown_clock_reading(fenced_now_ms);
         let mut cooldowns = self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         for &key in keys {
-            cooldowns.record_divergent_pull(peer, key, fenced_now_ms, expected_owner_epoch, tx_id);
+            cooldowns.record_divergent_pull(peer, key, sample, expected_owner_epoch, tx_id);
         }
         Ok(())
     }
@@ -248,12 +262,12 @@ impl PeerRing {
         placement_key: Did,
         now_ms: u128,
     ) -> Result<bool> {
-        let fenced_now_ms = self.read_epoch_ms_for(now_ms);
+        let sample = self.cooldown_clock_reading(now_ms);
         Ok(self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .is_peer_entry_push_cooled_down(peer, placement_key, fenced_now_ms))
+            .is_peer_entry_push_cooled_down(peer, placement_key, sample))
     }
 
     /// Record an additive data-entry push to `peer` for `placement_key` under the monotonic
@@ -266,17 +280,21 @@ impl PeerRing {
         expected_owner_epoch: u64,
         tx_id: Option<uuid::Uuid>,
     ) -> Result<()> {
-        let fenced_now_ms = self.read_epoch_ms_for(now_ms);
+        let sample = self.cooldown_clock_reading(now_ms);
         self.reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record_peer_entry_push_sent(
-                peer,
-                placement_key,
-                fenced_now_ms,
-                expected_owner_epoch,
-                tx_id,
-            );
+            .record_peer_entry_push_sent(peer, placement_key, sample, expected_owner_epoch, tx_id);
+        Ok(())
+    }
+
+    /// Promote any provisional push cooldown tagged with `tx_id` to confirmed once its detached
+    /// protocol send has been admitted by transport.
+    pub(crate) fn confirm_admitted_protocol_send(&self, tx_id: uuid::Uuid) -> Result<()> {
+        self.reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .confirm_admitted_tx(tx_id);
         Ok(())
     }
 

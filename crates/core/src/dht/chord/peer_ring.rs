@@ -15,6 +15,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -490,20 +491,22 @@ impl PeerRing {
             let referenced: Vec<Did> = new_referenced.iter().copied().collect();
             topology.successor_sync.retain_current(&referenced);
         }
-        let membership_changed: Vec<Did> = if referenced_changed || bridged_changed {
-            // Include bridged physical owners alongside direct referenced peers so bridged
-            // owners that are withdrawn and re-advertised through the same bridge also get
-            // fresh per-peer topology epochs for repair cooldown invalidation.
-            let mut old_known = old_referenced;
-            old_known.extend(topology.state.bridged.keys().copied());
-            let mut new_known = new_referenced;
-            new_known.extend(next.state.bridged.keys().copied());
-            old_known
-                .symmetric_difference(&new_known)
+        let membership_changed: BTreeSet<Did> = if referenced_changed || bridged_changed {
+            // Detect direct referenced-set and bridged-set membership transitions independently
+            // so a bridged owner promoted to directly referenced (or demoted back to bridged)
+            // also receives a fresh per-peer topology epoch and invalidates stale cooldowns.
+            let mut changed: BTreeSet<Did> = old_referenced
+                .symmetric_difference(&new_referenced)
                 .copied()
-                .collect()
+                .collect();
+            if bridged_changed {
+                let old_bridged: BTreeSet<Did> = topology.state.bridged.keys().copied().collect();
+                let new_bridged: BTreeSet<Did> = next.state.bridged.keys().copied().collect();
+                changed.extend(old_bridged.symmetric_difference(&new_bridged).copied());
+            }
+            changed
         } else {
-            Vec::new()
+            BTreeSet::new()
         };
         topology.state = next.state;
         if successors_changed {
