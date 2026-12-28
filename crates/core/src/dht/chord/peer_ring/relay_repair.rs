@@ -204,7 +204,7 @@ impl PeerRing {
         expected_epoch: u64,
         effect: SessionEffect,
     ) -> Result<bool> {
-        let cooldowns = self
+        let mut cooldowns = self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
@@ -212,6 +212,7 @@ impl PeerRing {
             return Ok(false);
         }
         if !matches!(effect, SessionEffect::Unchanged) {
+            cooldowns.invalidate_pending_cursor_rollbacks(key);
             self.reconcile_sessions
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?
@@ -632,8 +633,14 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         let prev_cursor = sessions.fallback_cursor(&deferred.session_key);
+        if !matches!(deferred.effect, SessionEffect::Unchanged) {
+            cooldowns.invalidate_pending_cursor_rollbacks(deferred.session_key);
+        }
         sessions.apply(deferred.session_key, deferred.pinned, deferred.effect);
-        if let Some(tok) = token.filter(|t| !t.is_admitted() && !t.is_cancelled()) {
+        // Do NOT re-filter `!t.is_cancelled()` here: if `on_detached_send_cancelled` set
+        // `CANCELLED` after our locked check above, it is currently waiting on `reconcile_cooldowns`
+        // and MUST find this rollback record as soon as we drop the lock.
+        if let Some(tok) = token.filter(|t| !t.is_admitted()) {
             let new_cursor = sessions.fallback_cursor(&deferred.session_key);
             if new_cursor != prev_cursor {
                 cooldowns.record_pending_cursor_rollback(

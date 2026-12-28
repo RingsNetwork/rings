@@ -306,6 +306,17 @@ impl ReconcileCooldowns {
             .retain(|_, r| !peers.contains(&r.key.0));
     }
 
+    /// Invalidate any pending fallback-cursor rollback for `key` because a newer `SessionEffect`
+    /// has taken ownership of that session's state.
+    pub(super) fn invalidate_pending_cursor_rollbacks(&mut self, key: (Did, ReconcileScope)) {
+        self.pending_cursor_rollbacks.retain(|_, r| r.key != key);
+    }
+
+    /// Invalidate any pending fallback-cursor rollback for `peer`.
+    pub(super) fn invalidate_pending_cursor_rollbacks_for_peer(&mut self, peer: Did) {
+        self.pending_cursor_rollbacks.retain(|_, r| r.key.0 != peer);
+    }
+
     /// Record a pending fallback-cursor rollback for detached `send_id`.
     pub(super) fn record_pending_cursor_rollback(
         &mut self,
@@ -467,14 +478,10 @@ impl ReconcileCooldowns {
             return false;
         };
         let peer_epochs = &self.peer_epochs;
-        self.divergent_pulls.is_active(
-            peer,
-            key,
-            now_ms,
-            current_epoch,
-            Some(expected_report_hop),
-            |p| peer_epochs.get(&p).copied(),
-        )
+        self.divergent_pulls
+            .is_active(peer, key, now_ms, current_epoch, expected_report_hop, |p| {
+                peer_epochs.get(&p).copied()
+            })
     }
 
     /// Record that divergent pulls for already-held `(peer, keys)` were queued under `token` at
@@ -530,7 +537,7 @@ impl ReconcileCooldowns {
             placement_key,
             now_ms,
             current_epoch,
-            Some(expected_hop),
+            expected_hop,
             |p| peer_epochs.get(&p).copied(),
         )
     }
@@ -766,10 +773,16 @@ impl PeerRing {
 
     /// Drop all active RIBLT reconciliation sessions and dominance witnesses for `peer`.
     pub(super) fn clear_reconcile_sessions_for_peer(&self, peer: Did) -> Result<()> {
-        self.reconcile_sessions
+        let mut cooldowns = self
+            .reconcile_cooldowns
             .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .remove_peers(&BTreeSet::from([peer]));
+            .map_err(|_| Error::LockPoisoned)?;
+        let mut sessions = self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        cooldowns.invalidate_pending_cursor_rollbacks_for_peer(peer);
+        sessions.remove_peers(&BTreeSet::from([peer]));
         Ok(())
     }
 

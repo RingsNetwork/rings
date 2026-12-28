@@ -408,6 +408,10 @@ struct PendingWitness {
     hop_epoch: Option<(Did, u64)>,
 }
 
+/// Composite key `(peer, placement_key, forwarding_hop)` isolating cooldowns by route so
+/// overlapping sends across different forwarding hops never displace each other's witnesses.
+type CooldownKey = (Did, Did, Option<Did>);
+
 /// Indexed metadata for one pending detached send so `confirm_send` can promote its cooldown
 /// timestamp even if >4 overlapping sends evicted its provisional slot.
 #[derive(Clone, Debug)]
@@ -418,11 +422,11 @@ struct IndexedProvisionalSend {
     owner_epoch: u64,
     /// Optional forwarding hop `(hop_did, hop_epoch)` captured before dispatch.
     hop_epoch: Option<(Did, u64)>,
-    /// All `(peer, placement_key)` entries armed by this send.
-    keys: Vec<(Did, Did)>,
+    /// All `(peer, placement_key, hop)` entries armed by this send.
+    keys: Vec<CooldownKey>,
 }
 
-/// Two-tier bounded cooldown table keyed by `(peer, placement_key)`.
+/// Two-tier bounded cooldown table keyed by `(peer, placement_key, forwarding_hop)`.
 ///
 /// - Primary tier (`PRIMARY_CAP`): scan-resistant (prunes expired entries lazily only when an
 ///   absent key needs space; never evicts active entries so multi-page scans cannot thrash-evict).
@@ -436,15 +440,15 @@ pub(super) struct TwoTierCooldownTable<
     const COOLDOWN_MS: u128,
 > {
     /// Scan-resistant primary cooldown map.
-    primary: BTreeMap<(Did, Did), CooldownEntry>,
+    primary: BTreeMap<CooldownKey, CooldownEntry>,
     /// Lower bound on the earliest `now_ms` at which any `primary` entry can expire (`None` = unknown).
     primary_next_expiry_ms: Option<u128>,
     /// Key-specific FIFO overflow cooldown map used when `primary` is saturated.
-    overflow: BTreeMap<(Did, Did), CooldownEntry>,
+    overflow: BTreeMap<CooldownKey, CooldownEntry>,
     /// Lower bound on the earliest `now_ms` at which any `overflow` entry can expire (`None` = unknown).
     overflow_next_expiry_ms: Option<u128>,
     /// Insertion-order queue bounding `overflow` in O(1).
-    overflow_order: VecDeque<(Did, Did)>,
+    overflow_order: VecDeque<CooldownKey>,
     /// Index from pending detached `send_id` to its recorded cooldown keys and timestamp.
     ///
     /// Preserved until terminal settlement (`confirm_send`, `revoke_send`, or `clear_peers`),
@@ -453,7 +457,7 @@ pub(super) struct TwoTierCooldownTable<
     pending_index: BTreeMap<u64, IndexedProvisionalSend>,
     /// Per-key index of still-pending detached `send_id`s so revoking newer overlapping sends
     /// restores an earlier still-pending witness in O(log P) without scanning unrelated batches.
-    pending_by_key: BTreeMap<(Did, Did), Vec<u64>>,
+    pending_by_key: BTreeMap<CooldownKey, Vec<u64>>,
 }
 
 impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128> Default
@@ -513,8 +517,8 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
     /// Remove all entries belonging to or routed via any peer in `peers` in a single pass per tier.
     pub(super) fn clear_peers(&mut self, peers: &BTreeSet<Did>) {
         if !self.primary.is_empty() {
-            self.primary.retain(|&(p, _), entry| {
-                !peers.contains(&p) && entry.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h))
+            self.primary.retain(|&(p, _, hop), _| {
+                !peers.contains(&p) && hop.is_none_or(|h| !peers.contains(&h))
             });
             if self.primary.is_empty() {
                 self.primary_next_expiry_ms = None;
@@ -522,8 +526,8 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
         if !self.overflow.is_empty() {
             let before = self.overflow.len();
-            self.overflow.retain(|&(p, _), entry| {
-                !peers.contains(&p) && entry.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h))
+            self.overflow.retain(|&(p, _, hop), _| {
+                !peers.contains(&p) && hop.is_none_or(|h| !peers.contains(&h))
             });
             if self.overflow.len() != before {
                 self.overflow_order
@@ -539,13 +543,13 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 indexed
                     .keys
                     .first()
-                    .is_none_or(|&(p, _)| !peers.contains(&p))
+                    .is_none_or(|&(p, _, _)| !peers.contains(&p))
                     && indexed.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h))
             });
             if self.pending_index.len() != before {
                 let pending_index = &self.pending_index;
-                self.pending_by_key.retain(|&(p, _), ids| {
-                    if peers.contains(&p) {
+                self.pending_by_key.retain(|&(p, _, hop), ids| {
+                    if peers.contains(&p) || hop.is_some_and(|h| peers.contains(&h)) {
                         return false;
                     }
                     ids.retain(|id| pending_index.contains_key(id));
@@ -557,7 +561,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
 
     /// Insert into the overflow tier, reclaiming expired overflow entries only when at least one
     /// entry can expire before evicting any active entry in FIFO order at `OVERFLOW_CAP`.
-    fn insert_overflow(&mut self, key: (Did, Did), entry: CooldownEntry, now_ms: u128) {
+    fn insert_overflow(&mut self, key: CooldownKey, entry: CooldownEntry, now_ms: u128) {
         if self.overflow.len() >= OVERFLOW_CAP
             && self
                 .overflow_next_expiry_ms
@@ -591,26 +595,38 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         self.overflow.insert(key, entry);
     }
 
-    /// Return whether `(peer, key)` has an active cooldown at `now_ms` for `current_epoch`.
+    /// Return whether `(peer, key, expected_hop)` has an active cooldown at `now_ms` for `current_epoch`.
     pub(super) fn is_active(
         &self,
         peer: Did,
         key: Did,
         now_ms: u128,
         current_epoch: u64,
-        check_hop: Option<Option<Did>>,
+        expected_hop: Option<Did>,
         active_epoch: impl Fn(Did) -> Option<u64>,
     ) -> bool {
-        let map_key = (peer, key);
+        let map_key = (peer, key, expected_hop);
         if let Some(entry) = self.primary.get(&map_key) {
-            return entry.is_active(now_ms, current_epoch, COOLDOWN_MS, check_hop, &active_epoch);
+            return entry.is_active(
+                now_ms,
+                current_epoch,
+                COOLDOWN_MS,
+                Some(expected_hop),
+                &active_epoch,
+            );
         }
         self.overflow.get(&map_key).is_some_and(|entry| {
-            entry.is_active(now_ms, current_epoch, COOLDOWN_MS, check_hop, &active_epoch)
+            entry.is_active(
+                now_ms,
+                current_epoch,
+                COOLDOWN_MS,
+                Some(expected_hop),
+                &active_epoch,
+            )
         })
     }
 
-    /// Record a batch of keys for `peer` at `now_ms`, updating existing keys in O(log N) and
+    /// Record a batch of keys for `(peer, hop)` at `now_ms`, updating existing keys in O(log N) and
     /// deferring global expiry pruning until an absent key actually needs capacity.
     pub(super) fn record_batch(
         &mut self,
@@ -621,9 +637,10 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         hop_epoch: Option<(Did, u64)>,
         send_id: Option<u64>,
     ) {
+        let hop = hop_epoch.map(|(h, _)| h);
         let mut indexed_keys = send_id.map(|_| Vec::with_capacity(keys.len()));
         for &placement_key in keys {
-            let key = (peer, placement_key);
+            let key = (peer, placement_key, hop);
             if let Some(existing) = self.primary.get_mut(&key) {
                 existing.prune(now_ms, COOLDOWN_MS);
                 existing.record(now_ms, owner_epoch, hop_epoch, send_id);
@@ -672,9 +689,9 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
     /// Remove `send_id` from `pending_by_key[key]` and return the newest remaining still-pending
     /// detached send for `key` (preferring one matching `preferred_route`), in O(log P).
     fn detach_pending_and_find_witness(
-        pending_by_key: &mut BTreeMap<(Did, Did), Vec<u64>>,
+        pending_by_key: &mut BTreeMap<CooldownKey, Vec<u64>>,
         pending_index: &BTreeMap<u64, IndexedProvisionalSend>,
-        key: (Did, Did),
+        key: CooldownKey,
         send_id: u64,
         preferred_route: Option<(u64, Option<(Did, u64)>)>,
     ) -> Option<PendingWitness> {
