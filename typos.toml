@@ -19,6 +19,9 @@ Tung = "Tung"
 HELO = "HELO"
 Helo = "Helo"
 helo = "helo"
+# LaTeX theorem label/abbreviation prefix used in papers/dranking.tex.
+Thm = "Thm"
+thm = "thm"
 
 # Single-use reply blocks (Mixminion, Sphinx), plural as used in papers/rings.tex.
 [default.extend-identifiers]

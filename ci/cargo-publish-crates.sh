@@ -6,7 +6,7 @@ set -euo pipefail
 # `rings-aez`, `rings-network-policy`, `rings-dns-relay`, and `rings-tun` must ship
 # before their dependents; `rings-webview` depends on `rings-network-policy` and has no
 # workspace dependents.
-DEFAULT_CRATES="rings-derive rings-algebra rings-codec rings-crypto rings-identity rings-measure rings-runtime rings-aez rings-storage rings-sphinx rings-network-policy rings-dns-relay rings-tun rings-webview rings-transport rings-chunk rings-core rings-turn rings-rpc rings-node rings-turn-service rings-tui rings-cli"
+DEFAULT_CRATES="rings-derive rings-algebra rings-codec rings-crypto rings-identity rings-measure rings-dranking rings-runtime rings-aez rings-storage rings-sphinx rings-network-policy rings-dns-relay rings-tun rings-webview rings-transport rings-chunk rings-core rings-turn rings-rpc rings-node rings-turn-service rings-tui rings-cli"
 CRATES="${RINGS_PUBLISH_CRATES:-$DEFAULT_CRATES}"
 
 # Internal crates that appear as `{ workspace = true }` dependencies of a publishable
@@ -14,7 +14,7 @@ CRATES="${RINGS_PUBLISH_CRATES:-$DEFAULT_CRATES}"
 # crates.io indexing. `rings-webview` and `rings-cli` are omitted: they are published
 # leaf crates and never depended on, so they have no `[workspace.dependencies]` entry to
 # validate.
-DEFAULT_INTERNAL_CRATES="rings-aez rings-algebra rings-chunk rings-codec rings-core rings-crypto rings-derive rings-dns-relay rings-identity rings-measure rings-network-policy rings-node rings-rpc rings-runtime rings-sphinx rings-storage rings-transport rings-tui rings-tun rings-turn rings-turn-service"
+DEFAULT_INTERNAL_CRATES="rings-aez rings-algebra rings-chunk rings-codec rings-core rings-crypto rings-derive rings-dns-relay rings-dranking rings-identity rings-measure rings-network-policy rings-node rings-rpc rings-runtime rings-sphinx rings-storage rings-transport rings-tui rings-tun rings-turn rings-turn-service"
 INTERNAL_CRATES="${RINGS_INTERNAL_CRATES:-$DEFAULT_INTERNAL_CRATES}"
 ROOT_MANIFEST="Cargo.toml"
 
@@ -39,6 +39,7 @@ manifest_for() {
     rings-crypto) echo "crates/crypto/Cargo.toml" ;;
     rings-derive) echo "crates/derive/Cargo.toml" ;;
     rings-dns-relay) echo "crates/dns-relay/Cargo.toml" ;;
+    rings-dranking) echo "crates/dranking/Cargo.toml" ;;
     rings-identity) echo "crates/identity/Cargo.toml" ;;
     rings-tun) echo "crates/tun/Cargo.toml" ;;
     rings-measure) echo "crates/measure/Cargo.toml" ;;
