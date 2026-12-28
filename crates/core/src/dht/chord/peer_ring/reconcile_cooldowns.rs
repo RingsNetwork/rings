@@ -57,8 +57,9 @@ const MAX_OVERFLOW_DIVERGENT_PULL_COOLDOWNS: usize = MAX_RECONCILE_WANTED_KEYS;
 /// scan-resistant primary table.
 const MAX_PEER_ENTRY_PUSH_COOLDOWNS: usize = MAX_RECONCILE_WANTED_KEYS * 4;
 
-/// Maximum key-specific overflow push cooldowns tracked when `peer_entry_pushes` is saturated.
-const MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS: usize = 256;
+/// Maximum key-specific overflow push cooldowns tracked when `peer_entry_pushes` is saturated
+/// (one full `MAX_RECONCILE_WANTED_KEYS` = 512-key fallback page).
+const MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS: usize = MAX_RECONCILE_WANTED_KEYS;
 /// Maximum provisional reverse-repair dominance witnesses tracked simultaneously.
 const MAX_PROVISIONAL_DOMINATED: usize = 256;
 /// Maximum per-peer topology-epoch counters tracked simultaneously.
@@ -117,7 +118,7 @@ pub(super) struct ReconcileCooldowns {
     next_peer_epoch: u64,
     /// Current non-zero topology epoch per peer, allocated on first observation and bumped on
     /// real membership transitions (join/remove/acted leave).
-    peer_epochs: BTreeMap<Did, u64>,
+    pub(super) peer_epochs: BTreeMap<Did, u64>,
     /// Insertion-order queue bounding `peer_epochs` at [`MAX_PEER_TOPOLOGY_EPOCHS`].
     peer_epoch_order: VecDeque<Did>,
     /// Monotonic allocator for ephemeral [`PeerTransitionGuard`] registrations.
@@ -1572,6 +1573,78 @@ mod tests {
                 ..
             }) if after == &cursor_a
         ));
+        drop(sessions);
+
+        // Also verify that if a `FIRST_FRAME_CLAIMED` advance `cursor_a -> cursor_b` outlives TTL
+        // and a `Peeling` restart runs under pinned saturation, `peeling_resume_cursors` saves
+        // confirmed `cursor_a` (NOT speculative `cursor_b`), so if `cursor_a -> cursor_b` later
+        // fails, the subsequent fallback still resumes at `cursor_a`.
+        let rev_before_claimed = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let claimed_advance = Arc::new(SendAdmissionToken::new());
+        let adv_deferred = super::super::reconcile_session_commit::DeferredReconcileSession {
+            session_key: key,
+            pinned: false,
+            origin_epoch,
+            report_hop_epoch: None,
+            expected_session_revision: rev_before_claimed,
+            effect: super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: post_ttl_offer.fingerprint,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(cursor_b),
+                    pages_remaining: 62,
+                },
+                updated_at_ms: 200_000,
+            },
+        };
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(adv_deferred),
+                (&[], 200_000),
+                Some(&claimed_advance),
+            )
+            .unwrap());
+        assert_eq!(claimed_advance.try_claim_first_frame(), Some(true));
+        let rev_after_claimed = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let peel_over_claimed = super::super::reconcile_session_commit::DeferredReconcileSession {
+            session_key: key,
+            pinned: false,
+            origin_epoch,
+            report_hop_epoch: None,
+            expected_session_revision: rev_after_claimed,
+            effect: super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: post_ttl_offer.fingerprint,
+                phase: SessionPhase::Peeling(Box::new(
+                    crate::algebra::RibltDecoder::from_local_items(std::iter::empty()),
+                )),
+                updated_at_ms: 200_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+            },
+        };
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(peel_over_claimed),
+                (&[], 200_000 + RECONCILE_SESSION_IDLE_TTL_MS),
+                None,
+            )
+            .unwrap());
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&claimed_advance))
+            .unwrap();
+        let (_, resume_after_fail, _) = ring
+            .precheck_reconcile_sketch(
+                &key,
+                &followup_changed,
+                200_000 + RECONCILE_SESSION_IDLE_TTL_MS + 100,
+            )
+            .unwrap()
+            .expect("fallback after failed claimed advance must proceed");
+        assert_eq!(resume_after_fail, Some(cursor_a));
     }
 
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
@@ -1759,6 +1832,38 @@ mod tests {
         assert!(
             !cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, slow_key, None, after_75s)
         );
+
+        // After saturating primary (2,048), confirming a full 512-key fallback page must retain
+        // ALL 512 keys in the overflow tier without evicting the first half of the page.
+        let mut cooldowns_full_page = ReconcileCooldowns::default();
+        let ep_fp = cooldowns_full_page.peer_topology_epoch(peer);
+        let sat_primary: Vec<Did> = (1u32..=(MAX_PEER_ENTRY_PUSH_COOLDOWNS as u32))
+            .map(Did::from)
+            .collect();
+        cooldowns_full_page.record_peer_entry_pushes_sent(
+            peer,
+            &sat_primary,
+            t0,
+            ep_fp,
+            None,
+            None,
+        );
+        let full_page: Vec<Did> = (1u32..=(MAX_RECONCILE_WANTED_KEYS as u32))
+            .map(|i| Did::from(0xD000_0000u32 + i))
+            .collect();
+        let page_tok = SendAdmissionToken::new();
+        cooldowns_full_page.record_peer_entry_pushes_sent(
+            peer,
+            &full_page,
+            t0,
+            ep_fp,
+            None,
+            Some(&page_tok),
+        );
+        cooldowns_full_page.confirm_admitted_send(page_tok.id(), t0);
+        for &k in &full_page {
+            assert!(cooldowns_full_page.is_peer_entry_push_cooled_down(peer, k, None, t0));
+        }
     }
 
     /// At the TTL boundary, a token already marked `ADMITTED` (before `on_detached_send_admitted`
@@ -1976,5 +2081,37 @@ mod tests {
         cooldowns.confirm_pending_cursor_rollback(claimed_send.id());
         assert!(!cooldowns.has_pending_cursor_transition(&key2));
         assert_eq!(sessions.fallback_cursor(&key2), Some(delivered_cursor));
+
+        // When a relayed pending cursor transition's forwarding hop transitions,
+        // `expire_pending_cursor_transitions` immediately cancels and rolls it back (before TTL)
+        // so replacement routes are not blocked.
+        let origin = Did::from(0x48u32);
+        let hop = Did::from(0x49u32);
+        let origin_ep = cooldowns.peer_topology_epoch(origin);
+        let hop_ep = cooldowns.peer_topology_epoch(hop);
+        let key3 = (origin, ReconcileScope::AffineStorage);
+        let relayed_tok = Arc::new(SendAdmissionToken::for_peer_epoch_pair(
+            origin, origin_ep, hop, hop_ep,
+        ));
+        sessions.put_fallback_cursor(key3, prev_cursor, true);
+        sessions.put_fallback_cursor(key3, delivered_cursor, true);
+        let rec3 = cooldowns.advance_elapsed_clock(at_ttl2);
+        cooldowns.record_pending_cursor_transition(key3, PendingCursorTransition {
+            send_id: relayed_tok.id(),
+            token: Arc::clone(&relayed_tok),
+            pinned: true,
+            previous_cursor: Some(prev_cursor),
+            previous_active_fallback: None,
+            applied_cursor: Some(delivered_cursor),
+            recorded_at_ms: rec3,
+        });
+        assert!(cooldowns.has_unexpired_pending_cursor_transition(&key3, at_ttl2));
+        // Departing hop invalidates `hop_ep` immediately -> rollback runs even at `dt = 0`.
+        cooldowns.bump_peer_epochs(&BTreeSet::from([hop]));
+        assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key3, at_ttl2));
+        assert!(cooldowns.expire_pending_cursor_transitions(key3, &mut sessions, at_ttl2));
+        assert!(relayed_tok.is_cancelled());
+        assert!(!cooldowns.has_pending_cursor_transition(&key3));
+        assert_eq!(sessions.fallback_cursor(&key3), Some(prev_cursor));
     }
 }
