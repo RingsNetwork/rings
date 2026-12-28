@@ -246,7 +246,12 @@ impl PeerRing {
         // and MUST find this transition as soon as we drop the lock.
         if let Some(tok) = pending_token {
             let new_cursor = sessions.fallback_cursor(&deferred.session_key);
-            if new_cursor != prev_cursor || supersedes {
+            // Register a pending cursor transition only when the cursor actually changed OR when
+            // a superseding effect (e.g. `SessionEffect::Remove`) must chain onto an already
+            // pending rollback so its confirmation invalidates the older rollback.
+            if new_cursor != prev_cursor
+                || (supersedes && cooldowns.has_pending_cursor_transition(&deferred.session_key))
+            {
                 cooldowns.record_pending_cursor_transition(
                     deferred.session_key,
                     PendingCursorTransition {

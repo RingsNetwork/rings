@@ -466,9 +466,9 @@ pub(super) struct TwoTierCooldownTable<
     /// guaranteed drop-safe by `DetachedSendWatchGuard` so slow multi-frame transfers (>30 s) are
     /// never prematurely evicted before completion.
     pending_index: BTreeMap<u64, IndexedProvisionalSend>,
-    /// Per-key index of still-pending detached `send_id`s so revoking newer overlapping sends
-    /// restores an earlier still-pending witness in O(log P) without scanning unrelated batches.
-    pending_by_key: BTreeMap<CooldownKey, Vec<u64>>,
+    /// Per-key ordered set of still-pending detached `send_id`s so confirm, cancel, and witness
+    /// restoration stay O(log P) even under heavy hot-key overlap.
+    pending_by_key: BTreeMap<CooldownKey, BTreeSet<u64>>,
 }
 
 impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128> Default
@@ -639,7 +639,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         // Consult indexed pending detached sends whenever cached entries do not establish an
         // active cooldown (absent OR expired/recreated after overflow eviction).
         self.pending_by_key.get(&map_key).is_some_and(|ids| {
-            ids.iter().any(|id| {
+            ids.iter().rev().any(|id| {
                 self.pending_index.get(id).is_some_and(|indexed| {
                     indexed.owner_epoch == current_epoch
                         && indexed.hop_epoch.map(|(h, _)| h) == expected_hop
@@ -694,10 +694,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         if let (Some(id), Some(list)) = (send_id, indexed_keys) {
             if !list.is_empty() {
                 for &key in &list {
-                    let ids = self.pending_by_key.entry(key).or_default();
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
+                    self.pending_by_key.entry(key).or_default().insert(id);
                 }
                 self.pending_index
                     .entry(id)
@@ -712,56 +709,53 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
     }
 
-    /// Remove `send_id` from `pending_by_key[key]` and return the newest remaining still-pending
-    /// detached send for `key` (preferring one matching `preferred_route`), in O(log P).
-    fn detach_pending_and_find_witness(
-        pending_by_key: &mut BTreeMap<CooldownKey, Vec<u64>>,
-        pending_index: &BTreeMap<u64, IndexedProvisionalSend>,
+    /// Remove `send_id` from `pending_by_key[key]` in O(log P).
+    fn detach_pending_key(
+        pending_by_key: &mut BTreeMap<CooldownKey, BTreeSet<u64>>,
         key: CooldownKey,
         send_id: u64,
-        preferred_route: Option<(u64, Option<(Did, u64)>)>,
-    ) -> Option<PendingWitness> {
+    ) {
         let mut remove_key = false;
-        let witness = pending_by_key.get_mut(&key).and_then(|ids| {
-            ids.retain(|&id| id != send_id);
-            if ids.is_empty() {
-                remove_key = true;
-                return None;
-            }
-            ids.iter()
-                .filter_map(|&id| {
-                    pending_index.get(&id).map(|indexed| PendingWitness {
-                        send_id: id,
-                        sent_at_ms: indexed.sent_at_ms,
-                        owner_epoch: indexed.owner_epoch,
-                        hop_epoch: indexed.hop_epoch,
-                    })
-                })
-                .max_by_key(|w| {
-                    let route_match = preferred_route == Some((w.owner_epoch, w.hop_epoch));
-                    (route_match, w.sent_at_ms, w.send_id)
-                })
-        });
+        if let Some(ids) = pending_by_key.get_mut(&key) {
+            ids.remove(&send_id);
+            remove_key = ids.is_empty();
+        }
         if remove_key {
             pending_by_key.remove(&key);
         }
-        witness
     }
 
-    /// Revoke `send_id` from `entry`, pruning expired stamps at `now_ms` and restoring any
-    /// compatible still-pending overlapping send from `pending_by_key` when `entry.provisional`
+    /// Look up the newest still-pending detached send for `key` in O(log P), called only when
+    /// `entry.provisional` has emptied.
+    fn newest_pending_witness(
+        pending_by_key: &BTreeMap<CooldownKey, BTreeSet<u64>>,
+        pending_index: &BTreeMap<u64, IndexedProvisionalSend>,
+        key: CooldownKey,
+    ) -> Option<PendingWitness> {
+        let &id = pending_by_key.get(&key)?.iter().next_back()?;
+        pending_index.get(&id).map(|indexed| PendingWitness {
+            send_id: id,
+            sent_at_ms: indexed.sent_at_ms,
+            owner_epoch: indexed.owner_epoch,
+            hop_epoch: indexed.hop_epoch,
+        })
+    }
+
+    /// Revoke `send_id` from `entry`, pruning expired stamps at `now_ms` and restoring the newest
+    /// compatible still-pending send from `pending_by_key` in O(log P) ONLY when `entry.provisional`
     /// empties, without letting an old-route pending send overwrite a surviving confirmed cooldown.
-    /// Returns `true` if `entry` still has an active confirmed or pending stamp.
     fn revoke_entry_with_witness(
         entry: &mut CooldownEntry,
         send_id: u64,
         now_ms: u128,
-        witness: Option<PendingWitness>,
+        pending_by_key: &BTreeMap<CooldownKey, BTreeSet<u64>>,
+        pending_index: &BTreeMap<u64, IndexedProvisionalSend>,
+        key: CooldownKey,
     ) -> bool {
         entry.prune(now_ms, COOLDOWN_MS);
         let _ = entry.revoke_send(send_id);
         if entry.provisional.is_empty() {
-            if let Some(w) = witness {
+            if let Some(w) = Self::newest_pending_witness(pending_by_key, pending_index, key) {
                 let compatible_route =
                     w.owner_epoch == entry.owner_epoch && w.hop_epoch == entry.hop_epoch;
                 if compatible_route
@@ -782,27 +776,30 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         };
         let mut removed_overflow = false;
         for key in indexed.keys {
-            let preferred_route = self
-                .primary
-                .get(&key)
-                .or_else(|| self.overflow.get(&key))
-                .map(|entry| (entry.owner_epoch, entry.hop_epoch));
-            let witness = Self::detach_pending_and_find_witness(
-                &mut self.pending_by_key,
-                &self.pending_index,
-                key,
-                send_id,
-                preferred_route,
-            );
+            Self::detach_pending_key(&mut self.pending_by_key, key, send_id);
             if let Some(entry) = self.primary.get_mut(&key) {
-                if Self::revoke_entry_with_witness(entry, send_id, now_ms, witness) {
+                if Self::revoke_entry_with_witness(
+                    entry,
+                    send_id,
+                    now_ms,
+                    &self.pending_by_key,
+                    &self.pending_index,
+                    key,
+                ) {
                     let exp = entry.expiry_ms(COOLDOWN_MS);
                     self.primary_next_expiry_ms = self.primary_next_expiry_ms.map(|p| p.min(exp));
                 } else {
                     self.primary.remove(&key);
                 }
             } else if let Some(entry) = self.overflow.get_mut(&key) {
-                if Self::revoke_entry_with_witness(entry, send_id, now_ms, witness) {
+                if Self::revoke_entry_with_witness(
+                    entry,
+                    send_id,
+                    now_ms,
+                    &self.pending_by_key,
+                    &self.pending_index,
+                    key,
+                ) {
                     let exp = entry.expiry_ms(COOLDOWN_MS);
                     self.overflow_next_expiry_ms = self.overflow_next_expiry_ms.map(|p| p.min(exp));
                 } else {
@@ -860,14 +857,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             return;
         };
         for &key in &indexed.keys {
-            let mut remove_key = false;
-            if let Some(ids) = self.pending_by_key.get_mut(&key) {
-                ids.retain(|&id| id != send_id);
-                remove_key = ids.is_empty();
-            }
-            if remove_key {
-                self.pending_by_key.remove(&key);
-            }
+            Self::detach_pending_key(&mut self.pending_by_key, key, send_id);
         }
         if indexed
             .hop_epoch

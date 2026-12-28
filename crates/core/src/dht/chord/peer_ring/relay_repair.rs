@@ -646,9 +646,9 @@ impl PeerRing {
     }
 
     /// Evaluate the pure session precheck, saved fallback cursor, and per-session revision
-    /// atomically under `reconcile_cooldowns -> reconcile_sessions`. Returns `Ok(None)` when
-    /// `session_key` still has an unconfirmed cursor-changing request pending in flight so
-    /// duplicate round-0 retries cannot advance past unadmitted wanted-key pulls.
+    /// atomically under `reconcile_cooldowns -> reconcile_sessions`. Returns `Ok(None)` only for
+    /// a duplicate round-0 retry (`Settled { reply: Some(_) }`) while a cursor-changing request is
+    /// still pending, so valid fallback continuations and changed-fingerprint offers proceed at once.
     fn precheck_reconcile_sketch(
         &self,
         session_key: &(Did, ReconcileScope),
@@ -659,15 +659,18 @@ impl PeerRing {
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        if cooldowns.has_pending_cursor_transition(session_key) {
-            return Ok(None);
-        }
         let sessions = self
             .reconcile_sessions
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
+        let precheck = reconcile_model::precheck_sketch(&sessions, session_key, sketch, now_ms)?;
+        if cooldowns.has_pending_cursor_transition(session_key)
+            && matches!(precheck, SketchPrecheck::Settled { reply: Some(_), .. })
+        {
+            return Ok(None);
+        }
         Ok(Some((
-            reconcile_model::precheck_sketch(&sessions, session_key, sketch, now_ms)?,
+            precheck,
             sessions.fallback_cursor(session_key),
             cooldowns.session_revision(session_key),
         )))
