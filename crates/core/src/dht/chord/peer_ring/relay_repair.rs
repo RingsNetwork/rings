@@ -94,6 +94,8 @@ struct InboundReconcileContext<'a> {
     redundancy: u16,
     /// Whether `sender` currently holds a live direct transport connection with this node.
     peer_connected: bool,
+    /// Pre-resolved distinct forwarding hop for relayed report replies (`None` when direct).
+    report_hop: Option<Did>,
     /// Whether `(sender, scope)` occupies the pinned topology tier in `ReconcileSessions`.
     pinned: bool,
     /// Captured topology snapshot when `scope == ReconcileScope::AffineStorage`.
@@ -652,6 +654,7 @@ impl PeerRing {
                             && self.is_divergent_reconcile_pull_cooled_down(
                                 ctx.sender,
                                 candidate.key,
+                                ctx.report_hop,
                                 ctx.now_ms,
                             )?;
                         if !diverges || throttled_affine {
@@ -728,7 +731,12 @@ impl PeerRing {
     ) -> Result<Option<EntryReconcileRequest>> {
         Ok(self
             .ingest_reconcile_sketch_with_connection(
-                sender, sketch, redundancy, false, None, now_ms,
+                sender,
+                sketch,
+                redundancy,
+                (false, None),
+                None,
+                now_ms,
             )
             .await?
             .map(|ingested| ingested.request))
@@ -751,16 +759,18 @@ impl PeerRing {
         ))
     }
 
-    /// Process an inbound [`EntryReconcileSketch`] from `sender` with explicit link-liveness witness.
+    /// Process an inbound [`EntryReconcileSketch`] from `sender` with explicit link-liveness
+    /// witness and pre-resolved relayed report hop `(peer_connected, report_hop)`.
     pub(crate) async fn ingest_reconcile_sketch_with_connection(
         &self,
         sender: Did,
         sketch: &EntryReconcileSketch,
         redundancy: u16,
-        peer_connected: bool,
+        peer_route: (bool, Option<Did>),
         pre_connection_guard: Option<&PeerTransitionGuard>,
         now_ms: u128,
     ) -> Result<Option<IngestedReconcileSketch>> {
+        let (peer_connected, report_hop) = peer_route;
         let now_ms = self.read_epoch_ms_for(now_ms);
         let Some((snapshot, pinned, origin_epoch)) = self.admit_sketch_with_epoch(
             sender,
@@ -778,6 +788,7 @@ impl PeerRing {
             origin_epoch,
             redundancy,
             peer_connected,
+            report_hop,
             pinned,
             snapshot: snapshot.as_ref(),
             now_ms,

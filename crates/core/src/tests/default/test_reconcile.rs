@@ -1062,7 +1062,7 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
                         node_a.did(),
                         &sketch,
                         redundancy,
-                        false,
+                        (false, None),
                         None,
                         t_ms,
                     )

@@ -177,9 +177,13 @@ impl Stabilizer {
             };
             let cooled_down = match route {
                 Some(current_route) => {
-                    let snap = match ownership_snapshot {
-                        Some(ref cached) => cached,
-                        None => ownership_snapshot.insert(self.dht.storage_target_snapshot()?),
+                    let (snap_epoch, snap) = match ownership_snapshot {
+                        Some((epoch, ref cached)) => (epoch, cached),
+                        None => {
+                            let (epoch, cached) = ownership_snapshot
+                                .insert(self.dht.storage_target_snapshot_with_epoch()?);
+                            (*epoch, &*cached)
+                        }
                     };
                     let ownership_fingerprint = if matches!(
                         destination,
@@ -191,7 +195,7 @@ impl Stabilizer {
                     };
                     self.transport.is_storage_repair_cooled_down_for_route(
                         &cursor,
-                        topology_epoch,
+                        snap_epoch.max(topology_epoch),
                         now_ms,
                         current_route,
                         ownership_fingerprint,

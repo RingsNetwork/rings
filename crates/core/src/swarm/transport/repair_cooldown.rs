@@ -392,7 +392,12 @@ impl SwarmTransport {
         if current_route != expected_route {
             return Ok(false);
         }
-        let snapshot = self.dht.storage_target_snapshot()?;
+        let (snap_epoch, snapshot) = self.dht.storage_target_snapshot_with_epoch()?;
+        // Reject stale pre-dispatch epochs before synchronizing the cooldown table so `sync_epoch`
+        // can never process epoch N+1 using epoch N+2's ownership brackets.
+        if snap_epoch != topology_epoch {
+            return Ok(false);
+        }
         let current_ownership = if matches!(
             cursor.destination(),
             StorageSyncDestination::PhysicalOwner(_)
@@ -413,7 +418,7 @@ impl SwarmTransport {
             .map_err(|_| Error::LockPoisoned)?
             .record_sent(
                 cursor,
-                topology_epoch,
+                snap_epoch,
                 fenced_ms,
                 sample.allow_rollback_rebase,
                 (current_route, current_ownership),

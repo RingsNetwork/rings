@@ -457,11 +457,13 @@ impl ReconcileCooldowns {
     }
 
     /// Return whether a divergent pull of already-held `(peer, key)` is still in cooldown at
-    /// `sample` (checking primary scan-resistant state first, then key-specific overflow).
+    /// `sample` for the currently selected `expected_report_hop` (checking primary scan-resistant
+    /// state first, then key-specific overflow).
     pub(super) fn is_divergent_pull_cooled_down(
         &mut self,
         peer: Did,
         key: Did,
+        expected_report_hop: Option<Did>,
         sample: CooldownSample,
     ) -> bool {
         let now_ms = self.elapsed_clock.advance(sample);
@@ -469,10 +471,14 @@ impl ReconcileCooldowns {
             return false;
         };
         let peer_epochs = &self.peer_epochs;
-        self.divergent_pulls
-            .is_active(peer, key, now_ms, current_epoch, None, |p| {
-                peer_epochs.get(&p).copied()
-            })
+        self.divergent_pulls.is_active(
+            peer,
+            key,
+            now_ms,
+            current_epoch,
+            Some(expected_report_hop),
+            |p| peer_epochs.get(&p).copied(),
+        )
     }
 
     /// Record that divergent pulls for already-held `(peer, keys)` were queued under `token` at
@@ -673,11 +679,13 @@ impl PeerRing {
             .commit_watched_peer_epoch(peer, guard))
     }
 
-    /// Return whether a divergent pull of already-held `(peer, key)` is inside its cooldown window.
+    /// Return whether a divergent pull of already-held `(peer, key)` is inside its cooldown window
+    /// for the currently selected `expected_report_hop`.
     pub(super) fn is_divergent_reconcile_pull_cooled_down(
         &self,
         peer: Did,
         key: Did,
+        expected_report_hop: Option<Did>,
         now_ms: u128,
     ) -> Result<bool> {
         let sample = self.cooldown_clock_reading(now_ms);
@@ -685,7 +693,7 @@ impl PeerRing {
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .is_divergent_pull_cooled_down(peer, key, sample))
+            .is_divergent_pull_cooled_down(peer, key, expected_report_hop, sample))
     }
 
     /// Record that divergent pulls for already-held `(peer, keys)` were queued under `token` at
@@ -796,10 +804,10 @@ mod tests {
         };
         assert!(page1
             .iter()
-            .all(|&k| cooldowns.is_divergent_pull_cooled_down(peer, k, t1)));
+            .all(|&k| cooldowns.is_divergent_pull_cooled_down(peer, k, None, t1)));
         assert!(page2
             .iter()
-            .all(|&k| cooldowns.is_divergent_pull_cooled_down(peer, k, t1)));
+            .all(|&k| cooldowns.is_divergent_pull_cooled_down(peer, k, None, t1)));
 
         // Even a burst exceeding the 2,048-entry primary cap cannot evict active page 1/page 2
         // entries, AND a 5th divergent page (512 keys) is still throttled via key-specific overflow.
@@ -809,28 +817,28 @@ mod tests {
         cooldowns.record_divergent_pulls(peer, &page5, t1, epoch, None);
         assert!(page1
             .iter()
-            .all(|&k| cooldowns.is_divergent_pull_cooled_down(peer, k, t1)));
+            .all(|&k| cooldowns.is_divergent_pull_cooled_down(peer, k, None, t1)));
         assert!(page2
             .iter()
-            .all(|&k| cooldowns.is_divergent_pull_cooled_down(peer, k, t1)));
+            .all(|&k| cooldowns.is_divergent_pull_cooled_down(peer, k, None, t1)));
         assert!(page5
             .iter()
-            .all(|&k| cooldowns.is_divergent_pull_cooled_down(peer, k, t1)));
+            .all(|&k| cooldowns.is_divergent_pull_cooled_down(peer, k, None, t1)));
 
         // Unrelated membership churn of >512 departing peers must NOT evict `peer`'s active epoch.
         for churn in 10_000..10_600u32 {
             cooldowns.bump_peer_epochs(&BTreeSet::from([Did::from(churn)]));
         }
-        assert!(cooldowns.is_divergent_pull_cooled_down(peer, page1[0], t1));
+        assert!(cooldowns.is_divergent_pull_cooled_down(peer, page1[0], None, t1));
 
-        // After 180 s, expired entries prune cleanly and new pages can be admitted.
+        // After 30 s, expired entries prune cleanly and new pages can be admitted.
         let t2 = CooldownSample {
             now_ms: 1_200_000,
             allow_rollback_rebase: false,
         };
-        assert!(!cooldowns.is_divergent_pull_cooled_down(peer, page1[0], t2));
+        assert!(!cooldowns.is_divergent_pull_cooled_down(peer, page1[0], None, t2));
         cooldowns.record_divergent_pulls(peer, &overflow_page[..512], t2, epoch, None);
-        assert!(cooldowns.is_divergent_pull_cooled_down(peer, overflow_page[0], t2));
+        assert!(cooldowns.is_divergent_pull_cooled_down(peer, overflow_page[0], None, t2));
     }
 
     /// A hot key pushed after `peer_entry_pushes` is saturated at capacity must still be

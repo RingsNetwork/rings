@@ -504,16 +504,26 @@ impl PeerRing {
         }
     }
 
-    /// Capture an atomic [`StorageTargetSnapshot`] of local topology and virtual-node ownership.
-    pub(crate) fn storage_target_snapshot(&self) -> Result<StorageTargetSnapshot> {
-        let state = self.topology_state()?;
+    /// Capture a consistent `(topology_epoch, StorageTargetSnapshot)` pair under a single
+    /// topology lock so repair cooldown synchronization never mixes a stale epoch with a newer
+    /// ownership snapshot.
+    pub(crate) fn storage_target_snapshot_with_epoch(
+        &self,
+    ) -> Result<(u64, StorageTargetSnapshot)> {
+        let (epoch, state) =
+            self.with_topology_state(|state| (self.topology_epoch().current(), state.clone()))?;
         let referenced = state.referenced_peers();
         let vnodes = self.storage_virtual_nodes_for_topology(&state);
-        Ok(StorageTargetSnapshot {
+        Ok((epoch, StorageTargetSnapshot {
             state,
             referenced,
             vnodes,
-        })
+        }))
+    }
+
+    /// Capture an atomic [`StorageTargetSnapshot`] of local topology and virtual-node ownership.
+    pub(crate) fn storage_target_snapshot(&self) -> Result<StorageTargetSnapshot> {
+        Ok(self.storage_target_snapshot_with_epoch()?.1)
     }
 
     /// Classify whether `placement_key` is owned locally or by a remote [`StorageSyncDestination`].
