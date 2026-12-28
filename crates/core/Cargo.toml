@@ -83,6 +83,7 @@ rings-algebra = { workspace = true }
 rings-chunk = { workspace = true }
 rings-codec = { workspace = true }
 rings-crypto = { workspace = true }
+rings-dranking = { workspace = true }
 rings-identity = { workspace = true }
 rings-measure = { workspace = true }
 rings-runtime = { workspace = true }
