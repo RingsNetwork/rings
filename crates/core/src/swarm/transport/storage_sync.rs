@@ -561,6 +561,9 @@ impl SwarmTransport {
 
     /// Send one-shot reverse `AdditiveRepair` deliveries back to `sender` when local join
     /// produced strictly newer carriers than `sender`'s pushed entries.
+    ///
+    /// Per-`(sender, placement_key)` push cooldowns break ping-pong loops on hot `EntryKind::Data`
+    /// carriers (such as presence registries) when concurrent writes change digests in flight.
     pub(crate) async fn send_reverse_reconcile_repairs(
         &self,
         sender: Did,
@@ -570,6 +573,7 @@ impl SwarmTransport {
             return Ok(());
         }
         let redundancy = self.storage_redundancy();
+        let now_ms = self.now_ms_i64();
         let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
         for joined in reverse_repairs {
             reverse_actions.push(
@@ -579,10 +583,35 @@ impl SwarmTransport {
         }
         let egress = self.protocol_egress();
         for delivery in PeerRingAction::from(reverse_actions).coalesced_storage_sync_deliveries()? {
-            let push = EntrySyncPush::from_delivery(delivery);
-            let _ = self
+            let mut push = EntrySyncPush::from_delivery(delivery);
+            let mut eligible = Vec::with_capacity(push.data.len());
+            for placed in push.data {
+                // Only throttle `EntryKind::Data` reverse pushes; relay inboxes are small and
+                // converge through explicit hold receipts.
+                if !placed.entry.kind.is_relay_inbox()
+                    && self.is_peer_entry_push_cooled_down(sender, placed.key, now_ms)?
+                {
+                    continue;
+                }
+                eligible.push(placed);
+            }
+            if eligible.is_empty() {
+                continue;
+            }
+            let sent_data_keys: Vec<Did> = eligible
+                .iter()
+                .filter(|placed| !placed.entry.kind.is_relay_inbox())
+                .map(|placed| placed.key)
+                .collect();
+            push.data = eligible;
+            let outcome = self
                 .send_storage_sync_or_defer(push, &egress, "reverse_reconcile_repair")
                 .await?;
+            if matches!(outcome, StorageSyncOutcome::Sent(_)) {
+                for key in sent_data_keys {
+                    self.record_peer_entry_push_sent(sender, key, now_ms)?;
+                }
+            }
         }
         Ok(())
     }

@@ -144,6 +144,11 @@ impl StorageSyncDeliveryCursor {
     pub(crate) const fn purpose(&self) -> StorageSyncPurpose {
         self.purpose
     }
+
+    /// Return the wire destination represented by this cursor key.
+    pub(crate) const fn destination(&self) -> StorageSyncDestination {
+        self.destination
+    }
 }
 
 impl StorageSyncDelivery {

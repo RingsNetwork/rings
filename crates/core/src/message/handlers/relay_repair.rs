@@ -129,6 +129,15 @@ pub(super) async fn handle_reconcile_request(
         )
         .await?;
     if !copies.is_empty() {
+        let pushed_data_keys: Vec<Did> = if request.scope == ReconcileScope::AffineStorage {
+            copies
+                .iter()
+                .filter(|placed| !placed.entry.kind.is_relay_inbox())
+                .map(|placed| placed.key)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let copy = PeerRingAction::sync_entries_for_repair(
             StorageSyncDestination::PhysicalOwner(requester),
             copies,
@@ -139,6 +148,14 @@ pub(super) async fn handle_reconcile_request(
             copy,
         )
         .await?;
+        // Record the `(requester, placement_key)` push cooldown so any reverse reconcile repair
+        // bouncing back from `requester` under concurrent writes terminates in one round-trip.
+        let now_ms = handler.transport.now_ms_i64();
+        for key in pushed_data_keys {
+            handler
+                .transport
+                .record_peer_entry_push_sent(requester, key, now_ms)?;
+        }
     }
     if let Some(sketch) = next_sketch {
         let msg = Message::EntrySync(EntrySync::ReconcileSketch(sketch));

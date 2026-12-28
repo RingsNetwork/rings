@@ -179,6 +179,18 @@ impl Stabilizer {
         let purpose = msg.purpose;
         let destination = msg.destination;
         let entries = msg.data.len();
+        let pushed_data_keys: Vec<Did> = match (purpose, destination) {
+            (
+                crate::dht::StorageSyncPurpose::AdditiveRepair,
+                crate::dht::StorageSyncDestination::PhysicalOwner(_),
+            ) => msg
+                .data
+                .iter()
+                .filter(|placed| !placed.entry.kind.is_relay_inbox())
+                .map(|placed| placed.key)
+                .collect(),
+            _ => Vec::new(),
+        };
         let next_hop = self.dht.next_hop_for_storage_sync(destination)?;
         if let Some(reason) = self.storage_repair_defer_reason(next_hop)? {
             self.log_storage_repair_deferred(destination, next_hop, entries, reason);
@@ -197,6 +209,12 @@ impl Stabilizer {
             Ok(StorageSyncOutcome::Sent(tx_id)) => {
                 self.transport
                     .record_storage_repair_sent(cursor, topology_epoch, now_ms)?;
+                if let crate::dht::StorageSyncDestination::PhysicalOwner(peer) = destination {
+                    for key in pushed_data_keys {
+                        self.transport
+                            .record_peer_entry_push_sent(peer, key, now_ms)?;
+                    }
+                }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
                 crate::simulation::record_repair_entries(entries);
                 tracing::debug!(
@@ -853,6 +871,83 @@ mod tests {
             )?;
         }
         assert_eq!(swarm.transport.storage_repair_cooldown_len_for_test()?, 512);
+        Ok(())
+    }
+
+    /// Verify that `PhysicalOwner` repair cooldowns survive unrelated `topology_epoch` bumps
+    /// while `PlacementKey` cooldowns still clear immediately on topology change.
+    #[test]
+    fn test_physical_owner_repair_cooldown_survives_unrelated_topology_epoch() -> Result<()> {
+        use crate::swarm::transport::STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS;
+        use crate::utils::ManualClock;
+
+        let clock = Arc::new(ManualClock::new(2_000_000));
+        let session = DelegateeKey::new_with_seckey(&SecretKey::random())?;
+        let swarm = rings_runtime::shared(
+            SwarmBuilder::new(
+                0,
+                crate::tests::test_transport("stun://stun.l.google.com:19302"),
+                Box::new(MemStorage::new()),
+                session,
+            )
+            .replay_storage(crate::tests::volatile_replay_storage())
+            .clock(clock.clone())
+            .build(),
+        );
+        let stabilizer = swarm.stabilizer();
+        let owner_peer: Did = SecretKey::random().address().into();
+        let repair_action = PeerRingAction::MultiActions(vec![
+            PeerRingAction::sync_entries_for_repair(
+                StorageSyncDestination::PlacementKey(Did::from(10u32)),
+                vec![PlacedEntry::new(
+                    Did::from(10u32),
+                    live_entry(Did::from(110u32), vec![], EntryKind::Data),
+                )],
+            ),
+            PeerRingAction::sync_entries_for_repair(
+                StorageSyncDestination::PhysicalOwner(owner_peer),
+                vec![PlacedEntry::new(
+                    Did::from(11u32),
+                    live_entry(Did::from(111u32), vec![], EntryKind::Data),
+                )],
+            ),
+        ]);
+        let deliveries = repair_action.clone().coalesced_storage_sync_deliveries()?;
+        let epoch0 = swarm.dht().topology_epoch().current();
+        let now_ms = swarm.transport.now_ms_i64();
+        for delivery in &deliveries {
+            swarm
+                .transport
+                .record_storage_repair_sent(delivery.cursor_key(), epoch0, now_ms)?;
+        }
+
+        // Unrelated peer admission advances `topology_epoch`: PlacementKey clears immediately,
+        // whereas PhysicalOwner remains cooled down to prevent churn-induced rebroadcast storms.
+        let unrelated_peer: Did = SecretKey::random().address().into();
+        let _ = swarm.dht().admit_connected(unrelated_peer, None)?;
+        let epoch1 = swarm.dht().topology_epoch().current();
+        assert!(epoch1 > epoch0);
+
+        let filtered = stabilizer.filter_cooled_down_deliveries(
+            repair_action.clone().coalesced_storage_sync_deliveries()?,
+            epoch1,
+            now_ms,
+        )?;
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(
+            filtered[0].cursor_key().destination(),
+            StorageSyncDestination::PlacementKey(Did::from(10u32))
+        );
+
+        // Once the cooldown window elapses, PhysicalOwner becomes eligible again.
+        clock.set(2_000_000 + u128::try_from(STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS).unwrap_or(0));
+        let after_expiry = swarm.transport.now_ms_i64();
+        let filtered_after = stabilizer.filter_cooled_down_deliveries(
+            repair_action.coalesced_storage_sync_deliveries()?,
+            epoch1,
+            after_expiry,
+        )?;
+        assert_eq!(filtered_after.len(), 2);
         Ok(())
     }
 

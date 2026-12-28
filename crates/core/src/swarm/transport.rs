@@ -28,6 +28,7 @@ use crate::delegation::Delegation;
 use crate::dht::Did;
 use crate::dht::PeerRing;
 use crate::dht::StorageSyncDeliveryCursor;
+use crate::dht::StorageSyncDestination;
 use crate::dht::StorageSyncPurpose;
 use crate::dht::VirtualNodeConfig;
 use crate::error::Error;
@@ -256,6 +257,9 @@ pub struct SwarmTransport {
     storage_repair_cursor: Mutex<Option<StorageSyncDeliveryCursor>>,
     /// Cooldowns suppressing redundant unchanged-topology additive storage repairs.
     storage_repair_cooldowns: Mutex<StorageRepairCooldowns>,
+    /// Per-`(peer, placement_key)` send timestamps (ms) throttling additive data-entry pushes
+    /// (reconcile answers and reverse repairs) to prevent ping-pong loops under concurrent writes.
+    peer_entry_push_cooldowns: Mutex<BTreeMap<(Did, Did), i64>>,
     /// Per-peer outbound frame schedulers.
     outbound_schedulers: OutboundSchedulers,
     /// The node's watcher of every detached send's first-frame admission.
@@ -420,6 +424,7 @@ impl SwarmTransport {
             inbound_tap: InboundTap::default(),
             storage_repair_cursor: Mutex::new(None),
             storage_repair_cooldowns: Mutex::new(StorageRepairCooldowns::default()),
+            peer_entry_push_cooldowns: Mutex::new(BTreeMap::new()),
             outbound_schedulers: OutboundSchedulers::new_with_clock(measure.clone(), clock.clone()),
             admission_watcher: payload_send::AdmissionWatcher::default(),
             app_originator: payload_send::AppOriginator::default(),
@@ -589,8 +594,10 @@ impl SwarmTransport {
     /// Whether steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` is still inside
     /// its unchanged-topology rebroadcast cooldown at `(topology_epoch, now_ms)`.
     ///
-    /// [`StorageSyncPurpose::OwnershipHandoff`] is never throttled, and advancing
-    /// `topology_epoch` clears all cooldown entries immediately.
+    /// [`StorageSyncPurpose::OwnershipHandoff`] is never throttled. Advancing `topology_epoch`
+    /// clears `PlacementKey` cooldowns immediately (since a new owner may now claim the key),
+    /// while retaining `PhysicalOwner` cooldowns so unrelated peer churn does not trigger a
+    /// fleet-wide rebroadcast storm.
     pub(crate) fn is_storage_repair_cooled_down(
         &self,
         cursor: &StorageSyncDeliveryCursor,
@@ -605,9 +612,12 @@ impl SwarmTransport {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         if cooldowns.topology_epoch != topology_epoch {
-            cooldowns.sent.clear();
+            cooldowns.sent.retain(|key, &mut sent_at| {
+                matches!(key.destination(), StorageSyncDestination::PhysicalOwner(_))
+                    && now_ms >= sent_at
+                    && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
+            });
             cooldowns.topology_epoch = topology_epoch;
-            return Ok(false);
         }
         Ok(cooldowns.sent.get(cursor).is_some_and(|&sent_at| {
             now_ms >= sent_at
@@ -631,7 +641,11 @@ impl SwarmTransport {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         if cooldowns.topology_epoch != topology_epoch {
-            cooldowns.sent.clear();
+            cooldowns.sent.retain(|key, &mut sent_at| {
+                matches!(key.destination(), StorageSyncDestination::PhysicalOwner(_))
+                    && now_ms >= sent_at
+                    && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
+            });
             cooldowns.topology_epoch = topology_epoch;
         }
         cooldowns.sent.retain(|_, &mut sent_at| {
@@ -651,6 +665,55 @@ impl SwarmTransport {
             }
         }
         cooldowns.sent.insert(cursor, now_ms);
+        Ok(())
+    }
+
+    /// Return whether an additive data-entry push to `peer` for `placement_key` is still inside
+    /// its cooldown window at `now_ms`.
+    pub(crate) fn is_peer_entry_push_cooled_down(
+        &self,
+        peer: Did,
+        placement_key: Did,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let cooldowns = self
+            .peer_entry_push_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        Ok(cooldowns
+            .get(&(peer, placement_key))
+            .is_some_and(|&sent_at| {
+                now_ms >= sent_at
+                    && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
+            }))
+    }
+
+    /// Record that an additive data-entry push was sent to `peer` for `placement_key` at `now_ms`.
+    pub(crate) fn record_peer_entry_push_sent(
+        &self,
+        peer: Did,
+        placement_key: Did,
+        now_ms: i64,
+    ) -> Result<()> {
+        let mut cooldowns = self
+            .peer_entry_push_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        cooldowns.retain(|_, &mut sent_at| {
+            now_ms >= sent_at
+                && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
+        });
+        let key = (peer, placement_key);
+        if cooldowns.len() >= STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES && !cooldowns.contains_key(&key) {
+            if let Some(oldest) = cooldowns
+                .iter()
+                .min_by_key(|(_, &sent_at)| sent_at)
+                .map(|(&k, _)| k)
+            {
+                cooldowns.remove(&oldest);
+            }
+        }
+        cooldowns.insert(key, now_ms);
         Ok(())
     }
 

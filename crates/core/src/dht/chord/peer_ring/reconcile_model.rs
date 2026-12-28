@@ -124,7 +124,20 @@ pub(super) struct ReconcileSessions {
     dominated: BTreeMap<(Did, Did), DominatedDigestPair>,
     /// Insertion-order queue bounding `dominated` at [`MAX_DOMINATED_DIGEST_ENTRIES`].
     dominated_order: VecDeque<(Did, Did)>,
+    /// Last divergent `AffineStorage` pull timestamp (ms) keyed by `(peer, placement_key)`.
+    ///
+    /// Suppresses repeated full-entry pulls of hot, already-held keys on every stabilization tick
+    /// while leaving missing-key recovery (`held == None`) completely unthrottled.
+    divergent_pull_cooldowns: BTreeMap<(Did, Did), u128>,
+    /// Insertion-order queue bounding `divergent_pull_cooldowns` at [`MAX_DOMINATED_DIGEST_ENTRIES`].
+    divergent_pull_cooldown_order: VecDeque<(Did, Did)>,
 }
+
+/// Cooldown before re-pulling an already-held divergent `AffineStorage` key from the same peer.
+///
+/// Matches `STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS` (180 s): normal writes already replicate
+/// directly to all affine owners, so anti-entropy only needs to re-reconcile hot keys periodically.
+pub(super) const AFFINE_DIVERGENT_PULL_COOLDOWN_MS: u128 = 180_000;
 
 /// Insert `(key, value)` into `(map, order)` with Sybil-isolated `!pinned` quota (`<= 8`) and
 /// total cap [`MAX_RECONCILE_SESSIONS`], ensuring `!pinned` peers never evict `pinned` entries.
@@ -180,6 +193,15 @@ impl ReconcileSessions {
         if had_dominated {
             self.dominated.retain(|&(p, _), _| p != peer);
             self.dominated_order.retain(|&(p, _)| p != peer);
+        }
+        let had_cooldown = self
+            .divergent_pull_cooldowns
+            .keys()
+            .any(|&(p, _)| p == peer);
+        if had_cooldown {
+            self.divergent_pull_cooldowns.retain(|&(p, _), _| p != peer);
+            self.divergent_pull_cooldown_order
+                .retain(|&(p, _)| p != peer);
         }
     }
 
@@ -245,6 +267,33 @@ impl ReconcileSessions {
         self.dominated.get(&(peer, key)).is_some_and(|pair| {
             pair.remote_digest == remote_digest && pair.local_digest == local_digest
         })
+    }
+
+    /// Return whether a divergent pull of already-held `(peer, key)` is still in cooldown at `now_ms`.
+    pub(super) fn is_divergent_pull_cooled_down(&self, peer: Did, key: Did, now_ms: u128) -> bool {
+        self.divergent_pull_cooldowns
+            .get(&(peer, key))
+            .is_some_and(|&pulled_at| {
+                now_ms >= pulled_at
+                    && now_ms.saturating_sub(pulled_at) < AFFINE_DIVERGENT_PULL_COOLDOWN_MS
+            })
+    }
+
+    /// Record that a divergent pull for already-held `(peer, key)` was requested at `now_ms`.
+    pub(super) fn record_divergent_pull(&mut self, peer: Did, key: Did, now_ms: u128) {
+        let map_key = (peer, key);
+        if self.divergent_pull_cooldowns.remove(&map_key).is_some() {
+            self.divergent_pull_cooldown_order
+                .retain(|existing| existing != &map_key);
+        }
+        while self.divergent_pull_cooldowns.len() >= MAX_DOMINATED_DIGEST_ENTRIES {
+            let Some(oldest) = self.divergent_pull_cooldown_order.pop_front() else {
+                break;
+            };
+            self.divergent_pull_cooldowns.remove(&oldest);
+        }
+        self.divergent_pull_cooldown_order.push_back(map_key);
+        self.divergent_pull_cooldowns.insert(map_key, now_ms);
     }
 
     /// Remove the active session for `key`, if present.

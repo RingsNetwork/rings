@@ -983,3 +983,171 @@ async fn test_unsolicited_request_rejected_and_strictly_newer_receiver_converges
     node_c.swarm.close().await?;
     Ok(())
 }
+
+/// Already-held divergent `AffineStorage` keys are throttled per `(peer, key)` inside the
+/// cooldown window so hot registries do not trigger full-entry pulls on every stabilization tick,
+/// while missing keys (`held == None`) are still pulled immediately.
+#[tokio::test]
+async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immediately(
+) -> Result<()> {
+    let k1 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000011")?;
+    let k2 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000022")?;
+    let redundancy = 4_u16;
+    let node_a = build_vnode_node(&k1, redundancy, 8)?;
+    let node_b = build_vnode_node(&k2, redundancy, 8)?;
+    node_a.dht().admit_connected(node_b.did(), None)?;
+    node_b.dht().admit_connected(node_a.did(), None)?;
+
+    let shared_b_slots =
+        seed_shared_entries(&node_a, &node_b, redundancy, "hot-registry", 0, 1, true).await?;
+    let hot_slot = shared_b_slots[0];
+    let now_ms = node_a.swarm.transport.now_ms();
+    let connected = std::collections::BTreeSet::from([node_b.did()]);
+
+    // Bump lifetime on `node_a` so `hot_slot` diverges from `node_b`.
+    let node_a_ref = &node_a;
+    let bump_a_slot = |offset_ms: u128| async move {
+        for (slot_key, mut entry) in node_a_ref.dht().storage.get_all().await? {
+            entry.expires_at_ms = Some(now_ms + offset_ms);
+            node_a_ref.dht().storage.put(&slot_key, &entry).await?;
+        }
+        Ok::<(), crate::error::Error>(())
+    };
+    bump_a_slot(300_000).await?;
+
+    let peel_wanted = |t_ms: u128| {
+        let node_a = &node_a;
+        let node_b = &node_b;
+        let connected = &connected;
+        async move {
+            let (_, mut offers) = node_a
+                .dht()
+                .plan_storage_republish(redundancy, connected, t_ms)
+                .await?;
+            let mut next_sketch = crate::dht::build_initial_reconcile_sketch(
+                ReconcileScope::AffineStorage,
+                offers.remove(&node_b.did()).unwrap_or_default(),
+            );
+            let mut wanted = std::collections::BTreeSet::new();
+            for _ in 0..4 {
+                let Some(sketch) = next_sketch.take() else {
+                    break;
+                };
+                let Some(req) = node_b
+                    .dht()
+                    .ingest_reconcile_sketch(node_a.did(), &sketch, redundancy, t_ms)
+                    .await?
+                else {
+                    break;
+                };
+                wanted.extend(req.wanted_keys.iter().copied());
+                let (_, cont) = node_a
+                    .dht()
+                    .answer_reconcile_request(node_b.did(), &req, redundancy, t_ms)
+                    .await?;
+                next_sketch = cont;
+            }
+            Ok::<_, crate::error::Error>(wanted)
+        }
+    };
+
+    // First divergent pass pulls `hot_slot` once and arms its cooldown.
+    let wanted_1 = peel_wanted(now_ms).await?;
+    assert!(wanted_1.contains(&hot_slot));
+
+    // 15 seconds later, `hot_slot` diverges again (new heartbeat) AND a brand-new missing key
+    // appears on `node_a`. `hot_slot` must stay cooled down while the missing key pulls at once.
+    bump_a_slot(420_000).await?;
+    let missing_b_slots =
+        seed_shared_entries(&node_a, &node_b, redundancy, "brand-new-key", 50, 1, false).await?;
+    let missing_slot = missing_b_slots[0];
+    let wanted_2 = peel_wanted(now_ms + 15_000).await?;
+    assert!(
+        !wanted_2.contains(&hot_slot),
+        "already-held divergent hot_slot must be throttled inside cooldown"
+    );
+    assert!(
+        wanted_2.contains(&missing_slot),
+        "missing key must not be delayed by divergent pull cooldown"
+    );
+
+    // Once the 180 s cooldown elapses, `hot_slot` becomes eligible to pull again.
+    let wanted_3 = peel_wanted(now_ms + 180_000).await?;
+    assert!(wanted_3.contains(&hot_slot));
+    Ok(())
+}
+
+/// Reverse reconcile repairs must not ping-pong when concurrent writes mutate a hot key in flight:
+/// once `node_a` has pushed `(node_b, key)`, a reverse repair arriving from `node_b` that joins
+/// with a newer local write on `node_a` must NOT bounce another `EntrySync::Push` back to `node_b`.
+#[tokio::test]
+async fn test_reverse_reconcile_repair_terminates_under_concurrent_writes() -> Result<()> {
+    let k1 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000011")?;
+    let k2 =
+        SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000022")?;
+    let redundancy = 4_u16;
+    let node_a = build_vnode_node(&k1, redundancy, 8)?;
+    let node_b = build_vnode_node(&k2, redundancy, 8)?;
+
+    manually_establish_connection(&node_a.swarm, &node_b.swarm).await;
+    wait_for_msgs([&node_a, &node_b]).await;
+    node_a.dht().admit_connected(node_b.did(), None)?;
+    node_b.dht().admit_connected(node_a.did(), None)?;
+
+    let b_slots = seed_shared_entries(&node_a, &node_b, redundancy, "pingpong", 0, 1, true).await?;
+    let now_ms = node_a.swarm.transport.now_ms();
+    let now_i64 = node_a.swarm.transport.now_ms_i64();
+
+    // Simulate `node_a` having just pushed all shared placements of this entry to `node_b`
+    // (as `handle_reconcile_request` or `send_planned_storage_repair` records).
+    for &slot in &b_slots {
+        node_a
+            .swarm
+            .transport
+            .record_peer_entry_push_sent(node_b.did(), slot, now_i64)?;
+    }
+
+    // Mutate `node_a`'s copy so it strictly dominates a reverse repair coming back from `node_b`.
+    let mut joined_entries = Vec::new();
+    for (slot_key, mut entry_a) in node_a.dht().storage.get_all().await? {
+        entry_a.expires_at_ms = Some(now_ms + 300_000);
+        node_a.dht().storage.put(&slot_key, &entry_a).await?;
+        joined_entries.push(entry_a);
+    }
+    while node_b.try_listen_once().await.is_some() {}
+
+    // `node_a` attempts reverse reconcile repair back to `node_b`: must be suppressed by cooldown!
+    node_a
+        .swarm
+        .transport
+        .send_reverse_reconcile_repairs(node_b.did(), &joined_entries)
+        .await?;
+    wait_until_result("ping-pong suppression quiescent", || {
+        Ok(swarms_quiescent([
+            node_a.swarm.as_ref(),
+            node_b.swarm.as_ref(),
+        ]))
+    })
+    .await?;
+
+    let mut bounced_pushes = 0_usize;
+    while let Some(payload) = node_b.try_listen_once().await {
+        if matches!(
+            payload.transaction.data::<Message>()?,
+            Message::EntrySync(EntrySync::Push(_))
+        ) {
+            bounced_pushes += 1;
+        }
+    }
+    assert_eq!(
+        bounced_pushes, 0,
+        "reverse reconcile repair must not bounce back to a peer inside its push cooldown"
+    );
+
+    node_a.swarm.close().await?;
+    node_b.swarm.close().await?;
+    Ok(())
+}

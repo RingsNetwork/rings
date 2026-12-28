@@ -112,6 +112,29 @@ impl PeerRing {
             .is_dominated_digest(peer, key, remote_digest, local_digest))
     }
 
+    /// Return whether a divergent pull of already-held `(peer, key)` is inside its cooldown window.
+    fn is_divergent_reconcile_pull_cooled_down(
+        &self,
+        peer: Did,
+        key: Did,
+        now_ms: u128,
+    ) -> Result<bool> {
+        Ok(self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .is_divergent_pull_cooled_down(peer, key, now_ms))
+    }
+
+    /// Record that a divergent pull for already-held `(peer, key)` was emitted at `now_ms`.
+    fn record_divergent_reconcile_pull(&self, peer: Did, key: Did, now_ms: u128) -> Result<()> {
+        self.reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .record_divergent_pull(peer, key, now_ms);
+        Ok(())
+    }
+
     /// Build a one-shot additive-repair action pushing `joined` back to connected `peer`'s
     /// placements when `joined` strictly dominates the copy `peer` just delivered (#1381, R2-02).
     pub(crate) fn reverse_repair_action_for_peer(
@@ -435,27 +458,47 @@ impl PeerRing {
             let held = self
                 .live_storage_entry(StorageKey::new(kind, candidate.key), ctx.now_ms)
                 .await?;
-            let should_pull = match held {
-                None => true,
+            let (should_pull, is_divergent_affine) = match held {
+                None => (true, false),
                 Some(entry) => {
                     // Skip slots occupied by a distinct coset-colliding `Entry::did`, slots gated
                     // by unmigrated pre-cutover removals, or stale remote digests already proven
                     // dominated by the current local copy (`local_entry >= remote_entry`, R2-02).
                     if entry.did != candidate.entry_did || entry.has_unproven_data_removals() {
-                        false
+                        (false, false)
                     } else {
                         let local_item = ReconcileItem::of_entry(candidate.key, &entry)?;
-                        local_item != *candidate
+                        let diverges = local_item != *candidate
                             && !self.is_dominated_reconcile_digest(
                                 ctx.sender,
                                 candidate.key,
                                 candidate.digest,
                                 local_item.digest,
+                            )?;
+                        if !diverges {
+                            (false, false)
+                        } else if scope == ReconcileScope::AffineStorage
+                            && self.is_divergent_reconcile_pull_cooled_down(
+                                ctx.sender,
+                                candidate.key,
+                                ctx.now_ms,
                             )?
+                        {
+                            // Already-held hot keys (such as presence registries) receive
+                            // concurrent heartbeats every few seconds; throttle full-entry
+                            // divergent pulls per `(peer, key)` while keeping missing-key pulls
+                            // immediate.
+                            (false, false)
+                        } else {
+                            (true, scope == ReconcileScope::AffineStorage)
+                        }
                     }
                 }
             };
             if should_pull {
+                if is_divergent_affine {
+                    self.record_divergent_reconcile_pull(ctx.sender, candidate.key, ctx.now_ms)?;
+                }
                 wanted.insert(candidate.key);
             }
         }
