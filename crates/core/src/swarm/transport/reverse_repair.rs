@@ -83,25 +83,22 @@ impl SwarmTransport {
             if let Some(guard) = hop_guard {
                 _hop_guards.push(guard);
             }
+            let mut pre_queue_guard =
+                self.pre_arm_detached_push_cooldown(sender, &sent_data_keys, owner_epoch, &token)?;
             let tracked_egress = egress.with_admission_token(&token);
             let outcome = self
                 .send_storage_sync_or_defer(push, &tracked_egress, "reverse_reconcile_repair")
                 .await?;
             if matches!(outcome, StorageSyncOutcome::Sent(_)) {
-                let completed_at_ms = self.now_ms();
+                if let Some(guard) = pre_queue_guard.as_mut() {
+                    guard.disarm();
+                }
                 for did in batch_dids {
                     sent_tokens_by_did
                         .entry(did)
                         .or_default()
                         .push(Arc::clone(&token));
                 }
-                self.record_peer_entry_pushes_sent(
-                    sender,
-                    &sent_data_keys,
-                    completed_at_ms,
-                    owner_epoch,
-                    Some(&token),
-                )?;
             } else {
                 incomplete_dids.extend(batch_dids);
             }

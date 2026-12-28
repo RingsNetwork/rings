@@ -177,6 +177,12 @@ impl DetachedSendWatchGuard {
         }
     }
 
+    /// Disarm drop-time cancellation without settling (used when transferring ownership of `token`
+    /// to the outbound worker's own watch guard after pre-queue arming succeeds).
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
     /// Mark this detached send as admitted and disarm drop-time cancellation.
     pub(crate) fn finish_admitted(&mut self) {
         if self.armed {

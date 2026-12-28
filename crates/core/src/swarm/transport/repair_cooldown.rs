@@ -457,6 +457,32 @@ impl SwarmTransport {
             .is_peer_entry_push_cooled_down(peer, placement_key, now_ms)
     }
 
+    /// Pre-arm provisional per-key push cooldowns BEFORE submitting a detached push to the
+    /// outbound worker, returning a drop-safe watch guard that callers disarm on `Sent` (handing
+    /// ownership to the worker) or drop to auto-revoke on `Deferred` / `Err` / task cancellation.
+    pub(crate) fn pre_arm_detached_push_cooldown(
+        &self,
+        peer: Did,
+        placement_keys: &[Did],
+        owner_epoch: u64,
+        token: &Arc<crate::dht::SendAdmissionToken>,
+    ) -> Result<Option<crate::dht::DetachedSendWatchGuard>> {
+        if placement_keys.is_empty() {
+            return Ok(None);
+        }
+        let guard =
+            self.dht
+                .detached_send_watch_guard(peer, uuid::Uuid::nil(), Some(Arc::clone(token)));
+        self.record_peer_entry_pushes_sent(
+            peer,
+            placement_keys,
+            self.now_ms(),
+            owner_epoch,
+            Some(token),
+        )?;
+        Ok(Some(guard))
+    }
+
     /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` at `now_ms`
     /// under a single cooldown lock if `expected_owner_epoch` is still current and `token` has
     /// not cancelled.

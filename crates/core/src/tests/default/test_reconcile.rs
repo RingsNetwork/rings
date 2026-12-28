@@ -1071,15 +1071,9 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
                     break;
                 };
                 if commit_cooldowns {
-                    node_b
-                        .dht()
-                        .commit_ingested_reconcile_session(ingested.deferred_session, None)?;
-                    let a_epoch = node_b.dht().peer_topology_epoch(node_a.did())?;
-                    node_b.dht().record_divergent_reconcile_pulls(
-                        node_a.did(),
-                        &ingested.divergent_affine_keys,
-                        ingested.fenced_now_ms,
-                        a_epoch,
+                    node_b.dht().commit_ingested_reconcile_session(
+                        ingested.deferred_session,
+                        (&ingested.divergent_affine_keys, ingested.fenced_now_ms),
                         None,
                     )?;
                 } else {
@@ -1091,13 +1085,7 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
                     );
                     node_b.dht().commit_ingested_reconcile_session(
                         ingested.deferred_session,
-                        Some(&pending),
-                    )?;
-                    node_b.dht().record_divergent_reconcile_pulls(
-                        node_a.did(),
-                        &ingested.divergent_affine_keys,
-                        ingested.fenced_now_ms,
-                        ingested.origin_epoch,
+                        (&ingested.divergent_affine_keys, ingested.fenced_now_ms),
                         Some(&pending),
                     )?;
                     node_b.dht().on_detached_send_cancelled(

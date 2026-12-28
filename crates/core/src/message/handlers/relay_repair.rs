@@ -127,16 +127,20 @@ pub(super) async fn handle_reconcile_sketch(
         ingested.origin_epoch,
         ingested.report_hop_epoch,
     )?;
-    // Fence stale reconciliation rounds BEFORE dispatching any network message: if an earlier
-    // rollback or concurrent round already advanced `session_revision`, abort without sending or
-    // arming cooldowns. Keep a drop guard until dispatch hands off to the outbound worker.
-    if !handler
-        .dht
-        .commit_ingested_reconcile_session(ingested.deferred_session, Some(&token))?
-    {
+    // Fence stale reconciliation rounds AND reserve provisional divergent-pull cooldowns
+    // atomically BEFORE dispatching any network message; keep a drop-safe watch guard until
+    // dispatch hands off to the outbound worker so pre-queue errors/drops roll back both.
+    if !handler.dht.commit_ingested_reconcile_session(
+        ingested.deferred_session,
+        (&ingested.divergent_affine_keys, ingested.fenced_now_ms),
+        Some(&token),
+    )? {
         return Ok(());
     }
-    let mut pre_queue_rollback = PreQueueRollbackGuard::new(&handler.dht, origin, &token);
+    let mut pre_queue_rollback =
+        handler
+            .dht
+            .detached_send_watch_guard(origin, uuid::Uuid::nil(), Some(Arc::clone(&token)));
     if let Some(route) = relayed_hop {
         egress
             .with_admission_token(&token)
@@ -149,13 +153,7 @@ pub(super) async fn handle_reconcile_sketch(
             .await?;
     }
     pre_queue_rollback.disarm();
-    handler.dht.record_divergent_reconcile_pulls(
-        origin,
-        &ingested.divergent_affine_keys,
-        ingested.fenced_now_ms,
-        ingested.origin_epoch,
-        Some(&token),
-    )
+    Ok(())
 }
 
 /// Answer an inbound [`EntryReconcileRequest`] from the authenticated origin by copying any
@@ -215,23 +213,25 @@ pub(super) async fn handle_reconcile_request(
                 }
                 None => (Arc::new(crate::dht::SendAdmissionToken::new()), None),
             };
+            let mut pre_queue_guard = owner_epoch
+                .map(|epoch| {
+                    handler.transport.pre_arm_detached_push_cooldown(
+                        requester,
+                        &pushed_data_keys,
+                        epoch,
+                        &token,
+                    )
+                })
+                .transpose()?
+                .flatten();
             let tracked_egress = egress.with_admission_token(&token);
             let outcome = handler
                 .transport
                 .send_storage_sync_or_defer(push, &tracked_egress, "reconcile_request_answer")
                 .await?;
-            // Record `(requester, placement_key)` cooldown bound to the pre-read `owner_epoch`
-            // and per-send `token`, only for batches actually queued (`Sent`).
-            if let Some(owner_epoch) = owner_epoch {
-                if matches!(outcome, StorageSyncOutcome::Sent(_)) && !pushed_data_keys.is_empty() {
-                    let completed_at_ms = handler.transport.now_ms();
-                    handler.transport.record_peer_entry_pushes_sent(
-                        requester,
-                        &pushed_data_keys,
-                        completed_at_ms,
-                        owner_epoch,
-                        Some(&token),
-                    )?;
+            if matches!(outcome, StorageSyncOutcome::Sent(_)) {
+                if let Some(guard) = pre_queue_guard.as_mut() {
+                    guard.disarm();
                 }
             }
             if has_next {
@@ -295,52 +295,6 @@ fn build_reconcile_reply_token(
         )),
     };
     Ok((token, Some(route)))
-}
-
-/// Cancel-safe guard rolling back a pre-committed pending session transition if report dispatch
-/// errors or is dropped before the outbound worker takes ownership of `token`.
-struct PreQueueRollbackGuard<'a> {
-    /// Owning DHT ring.
-    dht: &'a Arc<crate::dht::PeerRing>,
-    /// Target origin peer DID.
-    origin: Did,
-    /// Pending send admission token.
-    token: &'a crate::dht::SendAdmissionToken,
-    /// True until dispatch successfully hands the transfer to the outbound worker.
-    armed: bool,
-}
-
-impl<'a> PreQueueRollbackGuard<'a> {
-    /// Arm a new pre-queue rollback guard.
-    const fn new(
-        dht: &'a Arc<crate::dht::PeerRing>,
-        origin: Did,
-        token: &'a crate::dht::SendAdmissionToken,
-    ) -> Self {
-        Self {
-            dht,
-            origin,
-            token,
-            armed: true,
-        }
-    }
-
-    /// Disarm once the outbound send has been handed to the transport worker.
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PreQueueRollbackGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            drop(self.dht.on_detached_send_cancelled(
-                self.origin,
-                uuid::Uuid::nil(),
-                Some(self.token),
-            ));
-        }
-    }
 }
 
 /// Pre-resolved relayed report hop paired with an ephemeral transition watcher (no retained peer

@@ -598,6 +598,7 @@ impl PeerRing {
                     expected_session_revision,
                     effect: plan.session,
                 }),
+                (&[], 0),
                 None,
             )?;
             return Ok(None);
@@ -641,7 +642,8 @@ impl PeerRing {
         else {
             return Ok(None);
         };
-        let _ = self.commit_ingested_reconcile_session(ingested.deferred_session, None)?;
+        let _ =
+            self.commit_ingested_reconcile_session(ingested.deferred_session, (&[], 0), None)?;
         Ok(Some(ingested.request))
     }
 
@@ -664,14 +666,28 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         let precheck = reconcile_model::precheck_sketch(&sessions, session_key, sketch, now_ms)?;
+        let is_round_zero_offer = matches!(sketch.payload, ReconcilePayload::Symbols {
+            start_index: 0,
+            ..
+        });
+        // While a cursor-changing request is pending admission/delivery:
+        // - skip duplicate round-0 retries (`Settled { reply: Some(_) }`) so they cannot re-emit
+        //   the advanced cursor with empty wanted keys;
+        // - skip round-0 restarts when `ExhaustedFallback` removed the active session so they
+        //   cannot resume from the unconfirmed cursor before the pending request settles;
+        // - for any other restart that may fall back, pass the last CONFIRMED resume cursor.
         if cooldowns.has_pending_cursor_transition(session_key)
-            && matches!(precheck, SketchPrecheck::Settled { reply: Some(_), .. })
+            && (matches!(precheck, SketchPrecheck::Settled { reply: Some(_), .. })
+                || (is_round_zero_offer && !sessions.entries.contains_key(session_key)))
         {
             return Ok(None);
         }
+        let resume_after = cooldowns
+            .confirmed_resume_cursor(session_key)
+            .unwrap_or_else(|| sessions.fallback_cursor(session_key));
         Ok(Some((
             precheck,
-            sessions.fallback_cursor(session_key),
+            resume_after,
             cooldowns.session_revision(session_key),
         )))
     }
@@ -787,7 +803,7 @@ impl PeerRing {
             effect,
         };
         let Some(reply) = reply else {
-            let _ = self.commit_ingested_reconcile_session(Some(deferred), None)?;
+            let _ = self.commit_ingested_reconcile_session(Some(deferred), (&[], 0), None)?;
             return Ok(None);
         };
         Ok(Some(IngestedReconcileSketch::settled(
@@ -831,6 +847,7 @@ impl PeerRing {
                                 expected_session_revision,
                                 effect: SessionEffect::Remove,
                             }),
+                            (&[], 0),
                             None,
                         )?;
                         Ok(None)
@@ -852,6 +869,7 @@ impl PeerRing {
                             expected_session_revision,
                             effect: SessionEffect::Remove,
                         }),
+                        (&[], 0),
                         None,
                     )?;
                     return Ok(None);

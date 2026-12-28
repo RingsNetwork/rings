@@ -54,6 +54,17 @@ impl PendingCursorChains {
         self.chains.get(key).is_some_and(|chain| !chain.is_empty())
     }
 
+    /// Return the last confirmed fallback cursor before any currently pending transition for `key`,
+    /// or `None` if no pending transition exists for `key`.
+    pub(super) fn confirmed_resume_cursor(
+        &self,
+        key: &(Did, ReconcileScope),
+    ) -> Option<Option<Did>> {
+        self.chains
+            .get(key)
+            .and_then(|chain| chain.first().map(|t| t.previous_cursor))
+    }
+
     /// Append a pending transition to `key`'s ordered chain.
     pub(super) fn record(&mut self, key: (Did, ReconcileScope), t: PendingCursorTransition) {
         self.send_keys.insert(t.send_id, key);
@@ -194,19 +205,21 @@ pub(super) fn restore_tail_cursor_transition(
 }
 
 impl PeerRing {
-    /// Commit a deferred [`DeferredReconcileSession`] after the outbound `ReconcileRequest` has
-    /// been dispatched, validating `origin_epoch`, `report_hop_epoch`, `expected_session_revision`,
-    /// and `token` atomically under `reconcile_cooldowns -> reconcile_sessions`. If `token` is not
-    /// yet admitted, appends to the per-session pending cursor chain so cancellation before frame
-    /// admission restores the exact predecessor without overwriting newer confirmed progress.
+    /// Commit a deferred [`DeferredReconcileSession`] and (optionally) arm divergent pull
+    /// cooldowns atomically under `reconcile_cooldowns -> reconcile_sessions`, validating
+    /// `origin_epoch`, `report_hop_epoch`, `expected_session_revision`, and `token`.
     pub(crate) fn commit_ingested_reconcile_session(
         &self,
         deferred: Option<DeferredReconcileSession>,
+        divergent_pulls: (&[Did], u128),
         token: Option<&SendAdmissionToken>,
     ) -> Result<bool> {
         let Some(deferred) = deferred else {
             return Ok(true);
         };
+        let (divergent_keys, pull_now_ms) = divergent_pulls;
+        let pull_sample =
+            (!divergent_keys.is_empty()).then(|| self.cooldown_clock_reading(pull_now_ms));
         let mut cooldowns = self
             .reconcile_cooldowns
             .lock()
@@ -262,6 +275,19 @@ impl PeerRing {
                     },
                 );
             }
+        }
+        drop(sessions);
+        // Reserve provisional divergent-pull cooldowns under the SAME `reconcile_cooldowns` lock
+        // as the session commit so no concurrent sketch can observe the new revision without the
+        // cooldown active; pre-queue drop or send cancellation revokes both together.
+        if let Some(sample) = pull_sample {
+            cooldowns.record_divergent_pulls(
+                deferred.session_key.0,
+                divergent_keys,
+                sample,
+                deferred.origin_epoch,
+                token,
+            );
         }
         Ok(true)
     }

@@ -327,6 +327,14 @@ impl ReconcileCooldowns {
         self.pending_cursor_chains.has_pending(key)
     }
 
+    /// Return the last confirmed fallback cursor before any pending transition for `key`.
+    pub(super) fn confirmed_resume_cursor(
+        &self,
+        key: &(Did, ReconcileScope),
+    ) -> Option<Option<Did>> {
+        self.pending_cursor_chains.confirmed_resume_cursor(key)
+    }
+
     /// Append a pending fallback-cursor transition to `key`'s ordered chain.
     pub(super) fn record_pending_cursor_transition(
         &mut self,
@@ -707,27 +715,6 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?
             .is_divergent_pull_cooled_down(peer, key, expected_report_hop, sample))
-    }
-
-    /// Record that divergent pulls for already-held `(peer, keys)` were queued under `token` at
-    /// `fenced_now_ms`, skipping if `expected_owner_epoch` is stale or `token` cancelled.
-    pub(crate) fn record_divergent_reconcile_pulls(
-        &self,
-        peer: Did,
-        keys: &[Did],
-        fenced_now_ms: u128,
-        expected_owner_epoch: u64,
-        token: Option<&SendAdmissionToken>,
-    ) -> Result<()> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let sample = self.cooldown_clock_reading(fenced_now_ms);
-        self.reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .record_divergent_pulls(peer, keys, sample, expected_owner_epoch, token);
-        Ok(())
     }
 
     /// Return the distinct forwarding hop currently selected for `PhysicalOwner(peer)` (`None`
