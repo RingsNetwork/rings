@@ -353,13 +353,20 @@ impl ReconcileCooldowns {
 
     /// Promote any provisional push or pull cooldown tagged with `send_id` to confirmed, even if
     /// >4 overlapping sends evicted its provisional slot, and release its pending index entries.
-    pub(super) fn confirm_admitted_send(&mut self, send_id: u64) {
-        let now_ms = self.elapsed_clock.monotonic_ms;
+    ///
+    /// Push cooldowns refresh their start timestamp to terminal completion (`completed_at_ms`) so
+    /// slow multi-frame detached pushes still throttle bounce-backs when the peer receives them.
+    pub(super) fn confirm_admitted_send(&mut self, send_id: u64, sample: CooldownSample) {
+        let completed_at_ms = self.elapsed_clock.advance(sample);
         let peer_epochs = &self.peer_epochs;
         self.peer_entry_pushes
-            .confirm_send(send_id, now_ms, |p| peer_epochs.get(&p).copied());
+            .confirm_send(send_id, completed_at_ms, true, |p| {
+                peer_epochs.get(&p).copied()
+            });
         self.divergent_pulls
-            .confirm_send(send_id, now_ms, |p| peer_epochs.get(&p).copied());
+            .confirm_send(send_id, completed_at_ms, false, |p| {
+                peer_epochs.get(&p).copied()
+            });
     }
 
     /// Record a provisional dominance witness bound to all `tokens`, `expected_owner_epoch`, and
@@ -487,8 +494,18 @@ impl ReconcileCooldowns {
             return;
         }
         let send_id = token.and_then(|t| (!t.is_admitted()).then_some(t.id()));
-        self.divergent_pulls
-            .record_batch(peer, keys, now_ms, expected_owner_epoch, None, send_id);
+        let hop_epoch = token.and_then(|t| t.expected_peer_epoch().and_then(|f| f.secondary));
+        if hop_epoch.is_some_and(|(hop, epoch)| self.active_peer_epoch(hop) != Some(epoch)) {
+            return;
+        }
+        self.divergent_pulls.record_batch(
+            peer,
+            keys,
+            now_ms,
+            expected_owner_epoch,
+            hop_epoch,
+            send_id,
+        );
     }
 
     /// Return whether an additive data-entry push to `peer` for `placement_key` is still in
@@ -866,7 +883,7 @@ mod tests {
             Some(&token2),
         );
         token2.mark_admitted();
-        cooldowns.confirm_admitted_send(token2.id());
+        cooldowns.confirm_admitted_send(token2.id(), t0);
         let t1 = CooldownSample {
             now_ms: 5_015_000,
             allow_rollback_rebase: false,

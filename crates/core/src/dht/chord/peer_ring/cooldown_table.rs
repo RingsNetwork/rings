@@ -348,10 +348,11 @@ pub(super) struct TwoTierCooldownTable<
     /// Insertion-order queue bounding `overflow` in O(1).
     overflow_order: VecDeque<(Did, Did)>,
     /// Index from pending detached `send_id` to its recorded cooldown keys and timestamp.
+    ///
+    /// Preserved until terminal settlement (`confirm_send`, `revoke_send`, or `clear_peers`),
+    /// guaranteed drop-safe by `DetachedSendWatchGuard` so slow multi-frame transfers (>30 s) are
+    /// never prematurely evicted before completion.
     pending_index: BTreeMap<u64, IndexedProvisionalSend>,
-    /// Exact timestamp-ordered set `(sent_at_ms, send_id)` mirroring `pending_index` 1:1 so
-    /// settled sends are removed immediately and expired sends prune in O(1) amortized.
-    pending_order: BTreeSet<(u128, u64)>,
 }
 
 impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128> Default
@@ -363,7 +364,6 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             overflow: BTreeMap::new(),
             overflow_order: VecDeque::new(),
             pending_index: BTreeMap::new(),
-            pending_order: BTreeSet::new(),
         }
     }
 }
@@ -389,17 +389,12 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             }
         }
         if !self.pending_index.is_empty() {
-            let pending_order = &mut self.pending_order;
-            self.pending_index.retain(|&id, indexed| {
-                let keep = indexed
+            self.pending_index.retain(|_, indexed| {
+                indexed
                     .keys
                     .first()
                     .is_none_or(|&(p, _)| !peers.contains(&p))
-                    && indexed.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h));
-                if !keep {
-                    pending_order.remove(&(indexed.sent_at_ms, id));
-                }
-                keep
+                    && indexed.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h))
             });
         }
     }
@@ -493,32 +488,15 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
         if let (Some(id), Some(list)) = (send_id, indexed_keys) {
             if !list.is_empty() {
-                // `pending_order` mirrors `pending_index` 1:1 in exact `(sent_at_ms, send_id)`
-                // order, so expired entries pop from the front in O(1) amortized with zero stale
-                // accumulation from completed sends.
-                while let Some(&(sent_at_ms, oldest_id)) = self.pending_order.first() {
-                    if survives_prune(sent_at_ms, now_ms, COOLDOWN_MS) {
-                        break;
-                    }
-                    self.pending_order.pop_first();
-                    self.pending_index.remove(&oldest_id);
-                }
-                let mut inserted = false;
                 self.pending_index
                     .entry(id)
                     .and_modify(|existing| existing.keys.extend(list.iter().copied()))
-                    .or_insert_with(|| {
-                        inserted = true;
-                        IndexedProvisionalSend {
-                            sent_at_ms: now_ms,
-                            owner_epoch,
-                            hop_epoch,
-                            keys: list,
-                        }
+                    .or_insert_with(|| IndexedProvisionalSend {
+                        sent_at_ms: now_ms,
+                        owner_epoch,
+                        hop_epoch,
+                        keys: list,
                     });
-                if inserted {
-                    self.pending_order.insert((now_ms, id));
-                }
             }
         }
     }
@@ -528,7 +506,6 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         let Some(indexed) = self.pending_index.remove(&send_id) else {
             return;
         };
-        self.pending_order.remove(&(indexed.sent_at_ms, send_id));
         let mut removed_overflow = false;
         for key in indexed.keys {
             if let Some(entry) = self.primary.get_mut(&key) {
@@ -549,53 +526,46 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
     }
 
     /// Promote all provisional stamps tagged with `send_id` to confirmed, even if >4 overlapping
-    /// sends evicted `send_id` from a key's provisional list.
+    /// sends evicted `send_id` from a key's provisional list. When `refresh_to_completion` is
+    /// `true`, starts the confirmed cooldown window from `completed_at_ms` so slow multi-frame
+    /// pushes still throttle bounce-backs upon terminal completion.
     pub(super) fn confirm_send(
         &mut self,
         send_id: u64,
-        now_ms: u128,
+        completed_at_ms: u128,
+        refresh_to_completion: bool,
         active_epoch: impl Fn(Did) -> Option<u64>,
     ) {
         let Some(indexed) = self.pending_index.remove(&send_id) else {
             return;
         };
-        self.pending_order.remove(&(indexed.sent_at_ms, send_id));
         if indexed
             .hop_epoch
             .is_some_and(|(hop, epoch)| active_epoch(hop) != Some(epoch))
         {
             return;
         }
+        let stamp_ms = if refresh_to_completion {
+            completed_at_ms.max(indexed.sent_at_ms)
+        } else {
+            indexed.sent_at_ms
+        };
         let mut overflow_pruned = false;
         for key in indexed.keys {
             if active_epoch(key.0) != Some(indexed.owner_epoch) {
                 continue;
             }
             if let Some(entry) = self.primary.get_mut(&key) {
-                entry.confirm_send_at(
-                    send_id,
-                    indexed.sent_at_ms,
-                    indexed.owner_epoch,
-                    indexed.hop_epoch,
-                );
+                entry.confirm_send_at(send_id, stamp_ms, indexed.owner_epoch, indexed.hop_epoch);
             } else if let Some(entry) = self.overflow.get_mut(&key) {
-                entry.confirm_send_at(
-                    send_id,
-                    indexed.sent_at_ms,
-                    indexed.owner_epoch,
-                    indexed.hop_epoch,
-                );
-            } else if survives_prune(indexed.sent_at_ms, now_ms, COOLDOWN_MS) {
-                let confirmed = CooldownEntry::new(
-                    indexed.sent_at_ms,
-                    indexed.owner_epoch,
-                    indexed.hop_epoch,
-                    None,
-                );
+                entry.confirm_send_at(send_id, stamp_ms, indexed.owner_epoch, indexed.hop_epoch);
+            } else if survives_prune(stamp_ms, completed_at_ms, COOLDOWN_MS) {
+                let confirmed =
+                    CooldownEntry::new(stamp_ms, indexed.owner_epoch, indexed.hop_epoch, None);
                 if self.primary.len() < PRIMARY_CAP {
                     self.primary.insert(key, confirmed);
                 } else {
-                    self.insert_overflow(key, confirmed, now_ms, &mut overflow_pruned);
+                    self.insert_overflow(key, confirmed, completed_at_ms, &mut overflow_pruned);
                 }
             }
         }

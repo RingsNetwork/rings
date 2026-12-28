@@ -105,13 +105,51 @@ pub(super) async fn handle_reconcile_sketch(
         return Ok(());
     };
     let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(ingested.request));
-    // Allocate a per-send admission token fenced to `origin_epoch` so relayed multi-page requests
-    // that reuse `tx_id` cannot revoke an earlier page's cooldowns when a later page cancels.
-    let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
-        origin,
-        ingested.origin_epoch,
-    ));
     let egress = handler.transport.protocol_egress();
+    // Allocate a per-send admission token fenced to `origin_epoch` (and, for relayed reports, the
+    // resolved forwarding hop's epoch) so relayed multi-page requests cannot reuse `tx_id` or
+    // remain cooled down if the forwarding hop fails/changes.
+    let (token, _hop_guard) = if peer_connected {
+        (
+            Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+                origin,
+                ingested.origin_epoch,
+            )),
+            None,
+        )
+    } else {
+        let reply_via = ctx
+            .transaction
+            .reply_via
+            .filter(|_| reply.returns_through_reply_via());
+        let report_hop = egress
+            .next_hop_toward(
+                origin,
+                crate::dht::delivery::RouteStage::replying_via(reply_via),
+            )?
+            .peer;
+        if report_hop != origin && report_hop != handler.dht.did {
+            let hop_guard = handler.dht.watch_peer_transitions(report_hop)?;
+            let hop_epoch = handler.dht.peer_topology_epoch(report_hop)?;
+            (
+                Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch_pair(
+                    origin,
+                    ingested.origin_epoch,
+                    report_hop,
+                    hop_epoch,
+                )),
+                Some(hop_guard),
+            )
+        } else {
+            (
+                Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+                    origin,
+                    ingested.origin_epoch,
+                )),
+                None,
+            )
+        }
+    };
     let tracked_egress = egress.with_admission_token(&token);
     if peer_connected {
         let _ = tracked_egress.send_direct_message(reply, origin).await?;

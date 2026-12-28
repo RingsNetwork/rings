@@ -94,9 +94,10 @@ impl StorageRepairCooldowns {
         self.monotonic_ms
     }
 
-    /// Advance `topology_epoch`, clearing `PlacementKey` cooldowns and permanently evicting any
-    /// `PhysicalOwner` cooldown whose placement ownership bracket changed so it can never revive
-    /// if ownership later moves back.
+    /// Advance `topology_epoch`, clearing `PlacementKey` cooldowns and evicting any
+    /// `PhysicalOwner` cooldown whose placement ownership bracket changed (or conservatively
+    /// clearing all cooldowns when multiple topology transitions elapsed unobserved between
+    /// lookups, since an intermediate owner could have come and gone).
     fn sync_epoch(
         &mut self,
         topology_epoch: u64,
@@ -104,11 +105,15 @@ impl StorageRepairCooldowns {
         mut ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
     ) {
         if self.topology_epoch != topology_epoch {
-            self.sent.retain(|key, stamp| {
-                matches!(key.destination(), StorageSyncDestination::PhysicalOwner(_))
-                    && stamp.survives_prune(now_ms)
-                    && stamp.ownership_fingerprint == ownership_of(key)
-            });
+            if topology_epoch == self.topology_epoch.saturating_add(1) {
+                self.sent.retain(|key, stamp| {
+                    matches!(key.destination(), StorageSyncDestination::PhysicalOwner(_))
+                        && stamp.survives_prune(now_ms)
+                        && stamp.ownership_fingerprint == ownership_of(key)
+                });
+            } else {
+                self.sent.clear();
+            }
             self.topology_epoch = topology_epoch;
         }
     }

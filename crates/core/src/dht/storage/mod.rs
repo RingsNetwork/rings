@@ -546,8 +546,7 @@ impl PeerRing {
         &self,
         destination: StorageSyncDestination,
     ) -> Result<Option<Did>> {
-        let state = self.topology_state()?;
-        Ok(self.next_hop_for_storage_sync_in(&state, destination))
+        self.with_topology_state(|state| self.next_hop_for_storage_sync_in(state, destination))
     }
 
     /// Whether one topology snapshot proves this route now: the check of

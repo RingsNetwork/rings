@@ -170,13 +170,15 @@ impl PeerRing {
         Ok(())
     }
 
-    /// Return whether `(peer, key, remote_digest)` was already proven dominated by `local_digest`.
+    /// Return whether `(peer, key, remote_digest)` was already proven dominated by `local_digest`
+    /// under `expected_hop` (resolved once per filtering pass without cloning topology per key).
     fn is_dominated_reconcile_digest(
         &self,
         peer: Did,
         key: Did,
         remote_digest: [u8; 32],
         local_digest: [u8; 32],
+        expected_hop: Option<Did>,
         now_ms: u128,
     ) -> Result<bool> {
         if self
@@ -187,7 +189,6 @@ impl PeerRing {
         {
             return Ok(true);
         }
-        let expected_hop = self.current_forwarding_hop_for_owner(peer)?;
         let sample = self.cooldown_clock_reading(now_ms);
         Ok(self
             .reconcile_cooldowns
@@ -223,10 +224,11 @@ impl PeerRing {
             return Ok(());
         };
         token.mark_admitted();
+        let sample = self.cooldown_clock_reading(self.epoch_ms());
         self.reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .confirm_admitted_send(token.id());
+            .confirm_admitted_send(token.id(), sample);
         Ok(())
     }
 
@@ -614,6 +616,9 @@ impl PeerRing {
     ) -> Result<(WantedKeys, Vec<Did>)> {
         let mut wanted = BTreeSet::new();
         let mut divergent_affine_keys = Vec::new();
+        // Resolve the current forwarding hop once per filtering pass (borrowed under `topology`,
+        // zero `TopologyState` clone) rather than per divergent key.
+        let expected_hop = self.current_forwarding_hop_for_owner(ctx.sender)?;
         for candidate in candidates {
             if wanted.len() >= MAX_RECONCILE_WANTED_KEYS {
                 break;
@@ -640,6 +645,7 @@ impl PeerRing {
                                 candidate.key,
                                 candidate.digest,
                                 local_item.digest,
+                                expected_hop,
                                 ctx.now_ms,
                             )?;
                         let throttled_affine = scope == ReconcileScope::AffineStorage
