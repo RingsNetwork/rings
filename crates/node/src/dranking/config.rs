@@ -1,4 +1,8 @@
 //! Sovereign anchor specification and node-level DRanking configuration (`#1457`).
+//!
+//! Factored into two orthogonal axes:
+//! - [`DrankingRuntimeParams`]: immutable mathematical, windowing, and DoS budget parameters.
+//! - [`SovereignPolicy`]: single source of truth for the node's local anchor `s` and blocklist `sl`.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -7,6 +11,7 @@ use rings_core::dht::Did;
 use rings_core::dranking::EpochWindowPolicy;
 use rings_core::dranking::ReceiptBudgetPolicy;
 use rings_dranking::Anchor;
+use rings_dranking::DrankingError;
 use rings_dranking::ServiceMetering;
 use rings_dranking::TrustParams;
 use serde::Deserialize;
@@ -58,38 +63,108 @@ impl AnchorSpec {
     }
 }
 
-/// Checks whether at least one peer in `anchor` survives `blocklist` (`S_surv > 0`).
-pub(crate) fn has_surviving_anchor(anchor: &Anchor<Did>, blocklist: &BTreeSet<Did>) -> bool {
-    anchor
-        .iter()
-        .any(|(id, w)| w > 0.0 && !blocklist.contains(id))
+/// Maps `DrankingError::AllAnchorsRevoked` to the top-level [`DrankingNodeError::AllAnchorsRevoked`].
+pub(crate) fn map_surviving_error(err: DrankingError) -> DrankingNodeError {
+    match err {
+        DrankingError::AllAnchorsRevoked => DrankingNodeError::AllAnchorsRevoked,
+        other => DrankingNodeError::Algebra(other),
+    }
 }
 
-/// Computes the renormalized surviving anchor `s_act = s|_{V \ blocklist} / S_surv`.
+/// Immutable mathematical, windowing, and DoS budget parameters for a DRanking engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrankingRuntimeParams {
+    /// Validated `(alpha, gamma)` parameters.
+    pub(crate) params: TrustParams,
+    /// Validated `(mu_relay, mu_store)` metering weights.
+    pub(crate) metering: ServiceMetering,
+    /// Validated Law 1 row cap `w_max > 0`.
+    pub(crate) row_cap_w_max: f64,
+    /// Validated epoch windowing policy.
+    pub(crate) window_policy: EpochWindowPolicy,
+    /// Validated per-epoch DoS budget policy.
+    pub(crate) budget_policy: ReceiptBudgetPolicy,
+}
+
+/// Canonical mutable sovereign policy holding a node's active anchor `s` and local blocklist `sl`.
 ///
-/// Fails closed with [`DrankingNodeError::AllAnchorsRevoked`] if `blocklist` revokes every
-/// peer in `anchor`.
-pub(crate) fn surviving_anchor(
-    anchor: &Anchor<Did>,
-    blocklist: &BTreeSet<Did>,
-) -> Result<Anchor<Did>, DrankingNodeError> {
-    if !has_surviving_anchor(anchor, blocklist) {
-        return Err(DrankingNodeError::AllAnchorsRevoked);
+/// Invariant: `anchor.surviving(&blocklist)` is always `Ok(_)` (at least one anchor peer survives).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SovereignPolicy {
+    /// Active declarative anchor specification.
+    anchor_spec: AnchorSpec,
+    /// Resolved active anchor distribution `s`.
+    anchor: Anchor<Did>,
+    /// Persistent local blocklist `sl`.
+    blocklist: BTreeSet<Did>,
+}
+
+impl SovereignPolicy {
+    /// Constructs a validated sovereign policy, failing closed if `blocklist` revokes all anchors.
+    pub fn new(
+        self_did: Did,
+        anchor_spec: AnchorSpec,
+        blocklist: BTreeSet<Did>,
+    ) -> Result<Self, DrankingNodeError> {
+        let anchor = anchor_spec.resolve(self_did)?;
+        let _ = anchor.surviving(&blocklist).map_err(map_surviving_error)?;
+        Ok(Self {
+            anchor_spec,
+            anchor,
+            blocklist,
+        })
     }
-    let surviving_sum: f64 = anchor
-        .iter()
-        .filter(|(id, _)| !blocklist.contains(*id))
-        .map(|(_, w)| w)
-        .sum();
-    if surviving_sum <= 0.0 || !surviving_sum.is_finite() {
-        return Err(DrankingNodeError::AllAnchorsRevoked);
+
+    /// Returns the active declarative anchor specification.
+    pub const fn anchor_spec(&self) -> &AnchorSpec {
+        &self.anchor_spec
     }
-    let weights: BTreeMap<Did, f64> = anchor
-        .iter()
-        .filter(|(id, _)| !blocklist.contains(*id))
-        .map(|(&id, w)| (id, w / surviving_sum))
-        .collect();
-    Ok(Anchor::new(weights)?)
+
+    /// Returns the resolved active anchor `s`.
+    pub const fn anchor(&self) -> &Anchor<Did> {
+        &self.anchor
+    }
+
+    /// Returns the persistent local blocklist `sl`.
+    pub const fn blocklist(&self) -> &BTreeSet<Did> {
+        &self.blocklist
+    }
+
+    /// Computes the renormalized surviving anchor `s_act = s|_{V \ blocklist} / S_surv`.
+    pub fn surviving_anchor(&self) -> Result<Anchor<Did>, DrankingNodeError> {
+        self.anchor
+            .surviving(&self.blocklist)
+            .map_err(map_surviving_error)
+    }
+
+    /// Produces a candidate policy with `new_spec`, failing closed if fully revoked by `blocklist`.
+    pub fn with_anchor(
+        &self,
+        self_did: Did,
+        new_spec: AnchorSpec,
+    ) -> Result<Self, DrankingNodeError> {
+        Self::new(self_did, new_spec, self.blocklist.clone())
+    }
+
+    /// Produces a candidate policy with `peer` added to `blocklist`, failing closed if `S_surv == 0`.
+    pub fn with_blocked_peer(&self, peer: Did) -> Result<Self, DrankingNodeError> {
+        let mut next_blocklist = self.blocklist.clone();
+        next_blocklist.insert(peer);
+        let _ = self
+            .anchor
+            .surviving(&next_blocklist)
+            .map_err(map_surviving_error)?;
+        Ok(Self {
+            anchor_spec: self.anchor_spec.clone(),
+            anchor: self.anchor.clone(),
+            blocklist: next_blocklist,
+        })
+    }
+
+    /// Removes `peer` from `blocklist`, returning whether it was previously blocked.
+    pub fn unblock_peer(&mut self, peer: &Did) -> bool {
+        self.blocklist.remove(peer)
+    }
 }
 
 /// Default `alpha` helper for serde.
@@ -167,47 +242,32 @@ impl Default for DrankingNodeConfig {
 }
 
 impl DrankingNodeConfig {
-    /// Validates every parameter and resolves the anchor against `self_did`.
+    /// Validates every parameter and factors into `(DrankingRuntimeParams, SovereignPolicy)`.
     pub fn validate(&self, self_did: Did) -> Result<ValidatedDrankingConfig, DrankingNodeError> {
         let params = TrustParams::new(self.alpha, self.gamma)?;
         let metering = ServiceMetering::new(self.relay_weight, self.store_weight)?;
         if !self.row_cap_w_max.is_finite() || self.row_cap_w_max <= 0.0 {
             return Err(DrankingNodeError::InvalidRowCap(self.row_cap_w_max));
         }
-        let anchor = self.anchor.resolve(self_did)?;
-        if !has_surviving_anchor(&anchor, &self.blocklist) {
-            return Err(DrankingNodeError::AllAnchorsRevoked);
-        }
+        let policy = SovereignPolicy::new(self_did, self.anchor.clone(), self.blocklist.clone())?;
         Ok(ValidatedDrankingConfig {
-            anchor_spec: self.anchor.clone(),
-            anchor,
-            params,
-            metering,
-            row_cap_w_max: self.row_cap_w_max,
-            blocklist: self.blocklist.clone(),
-            window_policy: self.window_policy,
-            budget_policy: self.budget_policy,
+            runtime: DrankingRuntimeParams {
+                params,
+                metering,
+                row_cap_w_max: self.row_cap_w_max,
+                window_policy: self.window_policy,
+                budget_policy: self.budget_policy,
+            },
+            policy,
         })
     }
 }
 
-/// Validated, invariant-checked DRanking node configuration ready to construct an engine.
+/// Validated, orthogonally factored DRanking configuration ready to construct an engine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedDrankingConfig {
-    /// Original declarative anchor specification.
-    pub(crate) anchor_spec: AnchorSpec,
-    /// Resolved unit-mass anchor distribution `s`.
-    pub(crate) anchor: Anchor<Did>,
-    /// Validated `(alpha, gamma)` parameters.
-    pub(crate) params: TrustParams,
-    /// Validated `(mu_relay, mu_store)` metering weights.
-    pub(crate) metering: ServiceMetering,
-    /// Validated Law 1 row cap `w_max > 0`.
-    pub(crate) row_cap_w_max: f64,
-    /// Initial local blocklist (guaranteed to leave at least one anchor peer unrevoked).
-    pub(crate) blocklist: BTreeSet<Did>,
-    /// Validated epoch windowing policy.
-    pub(crate) window_policy: EpochWindowPolicy,
-    /// Validated per-epoch DoS budget policy.
-    pub(crate) budget_policy: ReceiptBudgetPolicy,
+    /// Immutable runtime algorithm, window, and budget parameters.
+    pub runtime: DrankingRuntimeParams,
+    /// Initial sovereign anchor and blocklist policy.
+    pub policy: SovereignPolicy,
 }

@@ -138,7 +138,7 @@ fn anchor_specs_yaml_roundtrip_and_fail_closed_validation() {
     // Subjective default config validates and puts 1.0 on self_did.
     let cfg = DrankingNodeConfig::default();
     let validated = cfg.validate(self_did).expect("default config valid");
-    assert_eq!(validated.anchor.weight(&self_did), 1.0);
+    assert_eq!(validated.policy.anchor().weight(&self_did), 1.0);
 
     // Uniform community seed list YAML round-trip.
     let uniform_cfg = DrankingNodeConfig {
@@ -150,8 +150,8 @@ fn anchor_specs_yaml_roundtrip_and_fail_closed_validation() {
     let yaml = serde_saphyr::to_string(&uniform_cfg).expect("yaml serialize");
     let decoded: DrankingNodeConfig = serde_saphyr::from_str(&yaml).expect("yaml parse");
     let v_uniform = decoded.validate(self_did).expect("uniform valid");
-    assert!((v_uniform.anchor.weight(&seed_a) - 0.5).abs() < 1e-12);
-    assert!((v_uniform.anchor.weight(&seed_b) - 0.5).abs() < 1e-12);
+    assert!((v_uniform.policy.anchor().weight(&seed_a) - 0.5).abs() < 1e-12);
+    assert!((v_uniform.policy.anchor().weight(&seed_b) - 0.5).abs() < 1e-12);
 
     // Weighted seed list validation.
     let mut weights = BTreeMap::new();
@@ -162,7 +162,7 @@ fn anchor_specs_yaml_roundtrip_and_fail_closed_validation() {
         ..DrankingNodeConfig::default()
     };
     let v_weighted = weighted_cfg.validate(self_did).expect("weighted valid");
-    assert!((v_weighted.anchor.weight(&seed_a) - 0.75).abs() < 1e-12);
+    assert!((v_weighted.policy.anchor().weight(&seed_a) - 0.75).abs() < 1e-12);
 
     // Blocklisting every anchor peer fails closed at config validation.
     let mut all_blocked = BTreeSet::new();
@@ -320,11 +320,18 @@ async fn snapshot_store_persists_anchor_blocklist_and_portable_receipt_archive()
         Err(DrankingNodeError::NonMonotonicEpoch { .. })
     ));
 
-    // Tampered snapshot (bad version or duplicate archive epoch) is rejected.
-    let mut bad_snap = engine.snapshot();
-    bad_snap.version = 999;
+    // Advancing a far-future epoch beyond `now_ms + clock_skew_ms` fails closed.
     assert!(matches!(
-        SovereignDrankingEngine::from_snapshot(self_did, TEST_NETWORK_ID, cfg, bad_snap),
-        Err(DrankingNodeError::UnsupportedSnapshotVersion { .. })
+        reloaded.advance_epoch(epoch + 10, now_ms),
+        Err(DrankingNodeError::Receipt(
+            rings_core::dranking::DrankingReceiptError::EpochTooFarInFuture { .. }
+        ))
     ));
+    assert_eq!(reloaded.last_applied_epoch(), Some(epoch));
+
+    // Tampered snapshot JSON (bad version) is rejected at serde deserialization time.
+    let mut snap_json: serde_json::Value =
+        serde_json::to_value(engine.snapshot()).expect("serialize snapshot");
+    snap_json["version"] = serde_json::json!(999);
+    assert!(serde_json::from_value::<DrankingSnapshot>(snap_json).is_err());
 }

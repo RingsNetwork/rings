@@ -43,9 +43,12 @@ impl DrankingSnapshotStore {
             .await
             .map_err(rings_core::error::Error::from)?
         {
-            Some(snapshot) => {
-                SovereignDrankingEngine::from_snapshot(self_did, network_id, config, snapshot)
-            }
+            Some(snapshot) => SovereignDrankingEngine::from_snapshot(
+                self_did,
+                network_id,
+                config.runtime,
+                snapshot,
+            ),
             None => SovereignDrankingEngine::new(self_did, network_id, config),
         }
     }
