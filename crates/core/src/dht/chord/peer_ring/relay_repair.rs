@@ -276,18 +276,22 @@ impl PeerRing {
 
     /// Atomically capture `(snapshot, pinned, origin_epoch)` for an inbound sketch.
     ///
-    /// Observes `sender`'s existing epoch without allocating before `classify_sketch_peer` so
-    /// rejected sketches from unseen peers can never evict another peer's epoch/cooldowns. If
-    /// `sender` transitioned during classification, rejects the stale attempt cleanly rather than
-    /// retrying with a stale `peer_connected` witness.
+    /// Uses `pre_connection_epoch` (captured before `get_connection` when supplied by the handler)
+    /// without allocating before `classify_sketch_peer`, so rejected sketches from unseen peers
+    /// never evict another peer's epoch/cooldowns and a disconnect between `get_connection` and
+    /// classification is rejected cleanly.
     fn admit_sketch_with_epoch(
         &self,
         sender: Did,
         scope: ReconcileScope,
         redundancy: u16,
         peer_connected: bool,
+        pre_connection_epoch: Option<Option<u64>>,
     ) -> Result<Option<(Option<StorageTargetSnapshot>, bool, u64)>> {
-        let epoch_before = self.active_peer_topology_epoch(sender)?;
+        let epoch_before = match pre_connection_epoch {
+            Some(epoch) => epoch,
+            None => self.active_peer_topology_epoch(sender)?,
+        };
         let snapshot = matches!(scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
             .transpose()?;
@@ -654,7 +658,9 @@ impl PeerRing {
         now_ms: u128,
     ) -> Result<Option<EntryReconcileRequest>> {
         Ok(self
-            .ingest_reconcile_sketch_with_connection(sender, sketch, redundancy, false, now_ms)
+            .ingest_reconcile_sketch_with_connection(
+                sender, sketch, redundancy, false, None, now_ms,
+            )
             .await?
             .map(|ingested| ingested.request))
     }
@@ -683,11 +689,17 @@ impl PeerRing {
         sketch: &EntryReconcileSketch,
         redundancy: u16,
         peer_connected: bool,
+        pre_connection_epoch: Option<Option<u64>>,
         now_ms: u128,
     ) -> Result<Option<IngestedReconcileSketch>> {
         let now_ms = self.read_epoch_ms_for(now_ms);
-        let Some((snapshot, pinned, origin_epoch)) =
-            self.admit_sketch_with_epoch(sender, sketch.scope, redundancy, peer_connected)?
+        let Some((snapshot, pinned, origin_epoch)) = self.admit_sketch_with_epoch(
+            sender,
+            sketch.scope,
+            redundancy,
+            peer_connected,
+            pre_connection_epoch,
+        )?
         else {
             return Ok(None);
         };
@@ -734,58 +746,76 @@ impl PeerRing {
             SketchPrecheck::NeedsLocalItems {
                 fallback_pages_remaining,
             } => {
-                let local_items = self.read_local_reconcile_items(ctx, sketch.scope).await?;
-                match &sketch.payload {
-                    ReconcilePayload::Fallback(page) => {
-                        let pages_remaining = fallback_pages_remaining.unwrap_or(0);
-                        match reconcile_model::evaluate_fallback_page(
-                            local_items,
-                            sketch.fingerprint,
-                            page,
-                            pages_remaining,
-                            now_ms,
-                        ) {
-                            Some(plan) => plan,
-                            None => {
-                                let _ = self.commit_session_effect(
-                                    session_key,
-                                    pinned,
-                                    origin_epoch,
-                                    SessionEffect::Remove,
-                                )?;
-                                return Ok(None);
-                            }
-                        }
-                    }
-                    ReconcilePayload::Symbols {
-                        start_index,
-                        symbols,
-                    } => {
-                        let decoder = Box::new(RibltDecoder::from_local_items(local_items));
-                        if decoder.local_fingerprint() == sketch.fingerprint {
-                            let _ = self.commit_session_effect(
-                                session_key,
-                                pinned,
-                                origin_epoch,
-                                SessionEffect::Remove,
-                            )?;
-                            return Ok(None);
-                        }
-                        reconcile_model::evaluate_symbol_round(
-                            decoder,
-                            *start_index,
-                            symbols,
-                            sketch.fingerprint,
-                            resume_after,
-                            now_ms,
-                        )
-                    }
-                }
+                let Some(plan) = self
+                    .evaluate_local_items_round(ctx, sketch, fallback_pages_remaining, resume_after)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                plan
             }
         };
 
         // 3. Commit session effect and materialize wanted keys.
         self.commit_round_plan(ctx, sketch, plan).await
+    }
+
+    /// Read live local storage items and evaluate one symbol or fallback reconciliation round.
+    async fn evaluate_local_items_round(
+        &self,
+        ctx: InboundReconcileContext<'_>,
+        sketch: &EntryReconcileSketch,
+        fallback_pages_remaining: Option<u16>,
+        resume_after: Option<Did>,
+    ) -> Result<Option<ReconcileRoundPlan>> {
+        let session_key = (ctx.sender, sketch.scope);
+        let local_items = self.read_local_reconcile_items(ctx, sketch.scope).await?;
+        match &sketch.payload {
+            ReconcilePayload::Fallback(page) => {
+                let pages_remaining = fallback_pages_remaining.unwrap_or(0);
+                match reconcile_model::evaluate_fallback_page(
+                    local_items,
+                    sketch.fingerprint,
+                    page,
+                    pages_remaining,
+                    ctx.now_ms,
+                ) {
+                    Some(plan) => Ok(Some(plan)),
+                    None => {
+                        let _ = self.commit_session_effect(
+                            session_key,
+                            ctx.pinned,
+                            ctx.origin_epoch,
+                            SessionEffect::Remove,
+                        )?;
+                        Ok(None)
+                    }
+                }
+            }
+            ReconcilePayload::Symbols {
+                start_index,
+                symbols,
+            } => {
+                let decoder = Box::new(RibltDecoder::from_local_items(local_items));
+                if decoder.local_fingerprint() == sketch.fingerprint {
+                    let _ = self.commit_session_effect(
+                        session_key,
+                        ctx.pinned,
+                        ctx.origin_epoch,
+                        SessionEffect::Remove,
+                    )?;
+                    return Ok(None);
+                }
+                Ok(Some(reconcile_model::evaluate_symbol_round(
+                    decoder,
+                    *start_index,
+                    symbols,
+                    sketch.fingerprint,
+                    resume_after,
+                    ctx.now_ms,
+                )))
+            }
+        }
     }
 
     /// Answer an inbound [`EntryReconcileRequest`] from `requester` (topology-only admission).

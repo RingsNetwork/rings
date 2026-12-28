@@ -91,6 +91,11 @@ impl StorageRepairCooldowns {
         }
     }
 
+    /// Return whether `cursor` currently has a recorded cooldown stamp.
+    pub(super) fn contains_cursor(&self, cursor: &StorageSyncDeliveryCursor) -> bool {
+        self.sent.contains_key(cursor)
+    }
+
     /// Return whether `cursor` is cooled down for `(topology_epoch, raw_now_ms, current_route)`.
     pub(super) fn is_cooled_down(
         &mut self,

@@ -188,8 +188,12 @@ pub(crate) struct StorageSyncBatch<'data> {
     /// The authenticated sender of the batch (its transaction signer), for the relocation law of
     /// relay inboxes.
     sender: Did,
-    /// Sender peer topology epoch captured before validating/persisting the batch.
-    sender_epoch: Option<u64>,
+    /// Non-allocating sender epoch observed before validating/persisting the batch.
+    sender_epoch_before: Option<Option<u64>>,
+    /// Lazily committed sender epoch allocated only once a persisted entry needs dominance/repair.
+    committed_sender_epoch: Option<u64>,
+    /// True once `commit_admitted_peer_epoch` detected that `sender` transitioned mid-batch.
+    sender_epoch_invalidated: bool,
     /// The principal that delivered the batch, charged with the removes it raises (#907).
     introducer: Principal,
     /// Purpose carried by the inbound sync message.
@@ -222,7 +226,9 @@ impl<'data> StorageSyncBatch<'data> {
         Self {
             now_ms,
             sender,
-            sender_epoch: None,
+            sender_epoch_before: None,
+            committed_sender_epoch: None,
+            sender_epoch_invalidated: false,
             introducer,
             purpose: msg.purpose,
             destination: msg.destination,
@@ -235,10 +241,37 @@ impl<'data> StorageSyncBatch<'data> {
         }
     }
 
-    /// Attach a pre-captured sender topology epoch before the first persistence step.
-    fn with_sender_epoch(mut self, sender_epoch: u64) -> Self {
-        self.sender_epoch = Some(sender_epoch);
+    /// Attach a non-allocating pre-batch sender epoch observation before validation/persistence.
+    fn with_sender_epoch_before(mut self, sender_epoch_before: Option<u64>) -> Self {
+        self.sender_epoch_before = Some(sender_epoch_before);
         self
+    }
+
+    /// Lazily commit `sender`'s topology epoch only after an entry is persisted and requires
+    /// dominance or reverse-repair bookkeeping; returns `Ok(None)` if `sender` transitioned.
+    fn resolve_sender_epoch(&mut self, transport: &SwarmTransport) -> Result<Option<u64>> {
+        if self.sender_epoch_invalidated {
+            return Ok(None);
+        }
+        if let Some(epoch) = self.committed_sender_epoch {
+            return Ok(Some(epoch));
+        }
+        let Some(expected_before) = self.sender_epoch_before else {
+            return Ok(None);
+        };
+        match transport
+            .dht
+            .commit_admitted_peer_epoch(self.sender, expected_before)?
+        {
+            Some(epoch) => {
+                self.committed_sender_epoch = Some(epoch);
+                Ok(Some(epoch))
+            }
+            None => {
+                self.sender_epoch_invalidated = true;
+                Ok(None)
+            }
+        }
     }
 
     /// Drive the batch to completion, yielding between entries when per-entry yielding is enabled.
@@ -414,33 +447,34 @@ impl<'data> StorageSyncBatch<'data> {
                         if !self.purpose.permits_source_cleanup()
                             && transport.get_connection(self.sender).is_some()
                         {
-                            let owner_epoch = match self.sender_epoch {
-                                Some(epoch) => epoch,
-                                None => {
-                                    let epoch = transport.dht.peer_topology_epoch(self.sender)?;
-                                    self.sender_epoch = Some(epoch);
-                                    epoch
-                                }
+                            if let Some(owner_epoch) = self.resolve_sender_epoch(transport)? {
+                                // Defer dominance recording until `send_reverse_reconcile_repairs`
+                                // confirms delivery (or finds no reverse copy needed), so cooldown
+                                // suppression never permanently hides a missed update on an
+                                // asymmetric edge.
+                                self.reverse_repairs.push(ReverseReconcileCandidate {
+                                    key,
+                                    remote_digest,
+                                    stored_digest,
+                                    owner_epoch,
+                                    entry: stored,
+                                });
+                            }
+                        } else if !self.sender_epoch_invalidated {
+                            let expected_epoch = if self.sender_epoch_before.is_some() {
+                                self.resolve_sender_epoch(transport)?
+                            } else {
+                                None
                             };
-                            // Defer dominance recording until `send_reverse_reconcile_repairs`
-                            // confirms delivery (or finds no reverse copy needed), so cooldown
-                            // suppression never permanently hides a missed update on an asymmetric
-                            // edge.
-                            self.reverse_repairs.push(ReverseReconcileCandidate {
-                                key,
-                                remote_digest,
-                                stored_digest,
-                                owner_epoch,
-                                entry: stored,
-                            });
-                        } else {
-                            transport.dht.record_dominated_reconcile_digest(
-                                self.sender,
-                                key,
-                                remote_digest,
-                                stored_digest,
-                                self.sender_epoch,
-                            )?;
+                            if !self.sender_epoch_invalidated {
+                                transport.dht.record_dominated_reconcile_digest(
+                                    self.sender,
+                                    key,
+                                    remote_digest,
+                                    stored_digest,
+                                    expected_epoch,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -599,11 +633,12 @@ impl SwarmTransport {
             true => Principal::Custody,
             false => introducer,
         };
-        // Capture `sender`'s topology epoch before persisting any entry so a peer replacement
-        // during per-entry yields cannot bind stale candidates to the replacement's epoch.
-        let sender_epoch = self.dht.peer_topology_epoch(sender)?;
+        // Observe `sender`'s existing topology epoch without allocating before validation so
+        // rejected/unadmitted batches never evict active peer epochs, while still fencing any
+        // peer replacement that occurs during per-entry persistence yields.
+        let sender_epoch_before = self.dht.active_peer_topology_epoch(sender)?;
         StorageSyncBatch::new(msg, sender, introducer, self.now_ms())
-            .with_sender_epoch(sender_epoch)
+            .with_sender_epoch_before(sender_epoch_before)
             .run(self)
             .await
     }

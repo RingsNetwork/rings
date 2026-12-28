@@ -36,12 +36,14 @@ pub(super) const PEER_ENTRY_PUSH_COOLDOWN_MS: u128 = 180_000;
 /// fallback scans never thrash-evict earlier pages' cooldowns.
 const MAX_DIVERGENT_PULL_COOLDOWNS: usize = MAX_RECONCILE_WANTED_KEYS * 4;
 
-/// Maximum number of `(peer, placement_key)` push cooldowns tracked simultaneously.
-///
-/// Sized to 4 full [`MAX_RECONCILE_WANTED_KEYS`] batches (2,048 keys); any overflow key beyond
-/// this cap falls back to per-peer overflow throttling (`peer_overflow_pushes`) so hot keys
-/// introduced after saturation still break concurrent-write reverse-repair ping-pong.
+/// Maximum number of `(peer, placement_key)` push cooldowns tracked simultaneously in the
+/// scan-resistant primary table.
 const MAX_PEER_ENTRY_PUSH_COOLDOWNS: usize = MAX_RECONCILE_WANTED_KEYS * 4;
+
+/// Maximum number of key-specific overflow `(peer, placement_key)` push cooldowns tracked when
+/// `peer_entry_pushes` is saturated, ensuring hot keys introduced after saturation break
+/// reverse-repair ping-pong without ever suppressing unsent placements for that peer.
+const MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS: usize = 256;
 
 /// Maximum number of concurrent provisional detached pushes retained per `(peer, placement_key)`.
 const MAX_PROVISIONAL_PUSHES_PER_KEY: usize = 4;
@@ -309,8 +311,6 @@ struct IndexedProvisionalSend {
     owner_epoch: u64,
     /// All `(peer, placement_key)` entries armed by this send.
     keys: Vec<(Did, Did)>,
-    /// Optional peer whose overflow push cooldown was armed because `peer_entry_pushes` was full.
-    overflow_peer: Option<Did>,
 }
 
 /// Bounded per-peer reconciliation cooldowns, provisional dominance witnesses, and globally
@@ -326,9 +326,11 @@ pub(super) struct ReconcileCooldowns {
     ///
     /// Bounded at [`MAX_PEER_ENTRY_PUSH_COOLDOWNS`] via scan-resistant admission.
     peer_entry_pushes: BTreeMap<(Did, Did), CooldownEntry>,
-    /// Per-peer overflow push cooldown fallback when `peer_entry_pushes` is saturated with active
-    /// entries, bounded implicitly by [`MAX_PEER_TOPOLOGY_EPOCHS`].
-    peer_overflow_pushes: BTreeMap<Did, CooldownEntry>,
+    /// Key-specific FIFO overflow push cooldowns used when `peer_entry_pushes` is saturated with
+    /// active entries, bounded at [`MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS`].
+    overflow_entry_pushes: BTreeMap<(Did, Did), CooldownEntry>,
+    /// Insertion-order queue bounding `overflow_entry_pushes` in O(1) without rescanning on refresh.
+    overflow_entry_push_order: VecDeque<(Did, Did)>,
     /// Provisional reverse-repair dominance witnesses keyed by `(peer, placement_key)`.
     provisional_dominated: BTreeMap<(Did, Did), ProvisionalDominated>,
     /// Insertion-order queue bounding `provisional_dominated` at [`MAX_PROVISIONAL_DOMINATED`].
@@ -393,11 +395,26 @@ impl ReconcileCooldowns {
     fn clear_peer_state(&mut self, peer: Did) {
         self.divergent_pulls.retain(|&(p, _), _| p != peer);
         self.peer_entry_pushes.retain(|&(p, _), _| p != peer);
-        self.peer_overflow_pushes.remove(&peer);
+        if self.overflow_entry_pushes.keys().any(|&(p, _)| p == peer) {
+            self.overflow_entry_pushes.retain(|&(p, _), _| p != peer);
+            self.overflow_entry_push_order.retain(|&(p, _)| p != peer);
+        }
         if self.provisional_dominated.keys().any(|&(p, _)| p == peer) {
             self.provisional_dominated.retain(|&(p, _), _| p != peer);
             self.provisional_dominated_order.retain(|&(p, _)| p != peer);
         }
+    }
+
+    /// Insert a key-specific overflow push entry with O(1) FIFO eviction at cap.
+    fn insert_overflow_push(&mut self, key: (Did, Did), entry: CooldownEntry) {
+        while self.overflow_entry_pushes.len() >= MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS {
+            let Some(oldest) = self.overflow_entry_push_order.pop_front() else {
+                break;
+            };
+            self.overflow_entry_pushes.remove(&oldest);
+        }
+        self.overflow_entry_push_order.push_back(key);
+        self.overflow_entry_pushes.insert(key, entry);
     }
 
     /// Revoke any provisional pull cooldown, push cooldown, or dominance witness tagged with
@@ -413,19 +430,22 @@ impl ReconcileCooldowns {
             }
         }
         if let Some(indexed) = self.provisional_push_index.remove(&send_id) {
+            let mut removed_overflow = false;
             for key in indexed.keys {
                 if let Some(entry) = self.peer_entry_pushes.get_mut(&key) {
                     if !entry.revoke_send(send_id) {
                         self.peer_entry_pushes.remove(&key);
                     }
-                }
-            }
-            if let Some(peer) = indexed.overflow_peer {
-                if let Some(entry) = self.peer_overflow_pushes.get_mut(&peer) {
+                } else if let Some(entry) = self.overflow_entry_pushes.get_mut(&key) {
                     if !entry.revoke_send(send_id) {
-                        self.peer_overflow_pushes.remove(&peer);
+                        self.overflow_entry_pushes.remove(&key);
+                        removed_overflow = true;
                     }
                 }
+            }
+            if removed_overflow {
+                self.overflow_entry_push_order
+                    .retain(|key| self.overflow_entry_pushes.contains_key(key));
             }
         }
         if self
@@ -451,28 +471,15 @@ impl ReconcileCooldowns {
                 }
                 if let Some(entry) = self.peer_entry_pushes.get_mut(&key) {
                     entry.confirm_send_at(send_id, indexed.sent_at_ms, indexed.owner_epoch);
-                } else if survives_prune(indexed.sent_at_ms, now_ms, PEER_ENTRY_PUSH_COOLDOWN_MS)
-                    && self.peer_entry_pushes.len() < MAX_PEER_ENTRY_PUSH_COOLDOWNS
-                {
-                    self.peer_entry_pushes.insert(
-                        key,
-                        CooldownEntry::new(indexed.sent_at_ms, indexed.owner_epoch, None),
-                    );
-                }
-            }
-            if let Some(peer) = indexed.overflow_peer {
-                if self.active_peer_epoch(peer) == Some(indexed.owner_epoch) {
-                    if let Some(entry) = self.peer_overflow_pushes.get_mut(&peer) {
-                        entry.confirm_send_at(send_id, indexed.sent_at_ms, indexed.owner_epoch);
-                    } else if survives_prune(
-                        indexed.sent_at_ms,
-                        now_ms,
-                        PEER_ENTRY_PUSH_COOLDOWN_MS,
-                    ) {
-                        self.peer_overflow_pushes.insert(
-                            peer,
-                            CooldownEntry::new(indexed.sent_at_ms, indexed.owner_epoch, None),
-                        );
+                } else if let Some(entry) = self.overflow_entry_pushes.get_mut(&key) {
+                    entry.confirm_send_at(send_id, indexed.sent_at_ms, indexed.owner_epoch);
+                } else if survives_prune(indexed.sent_at_ms, now_ms, PEER_ENTRY_PUSH_COOLDOWN_MS) {
+                    let confirmed =
+                        CooldownEntry::new(indexed.sent_at_ms, indexed.owner_epoch, None);
+                    if self.peer_entry_pushes.len() < MAX_PEER_ENTRY_PUSH_COOLDOWNS {
+                        self.peer_entry_pushes.insert(key, confirmed);
+                    } else {
+                        self.insert_overflow_push(key, confirmed);
                     }
                 }
             }
@@ -637,14 +644,13 @@ impl ReconcileCooldowns {
                         sent_at_ms: now_ms,
                         owner_epoch: expected_owner_epoch,
                         keys: list,
-                        overflow_peer: None,
                     });
             }
         }
     }
 
     /// Return whether an additive data-entry push to `peer` for `placement_key` is still in
-    /// cooldown at `sample` (checking per-key state first, then per-peer overflow fallback).
+    /// cooldown at `sample` (checking primary per-key state first, then key-specific overflow).
     pub(super) fn is_peer_entry_push_cooled_down(
         &mut self,
         peer: Did,
@@ -655,10 +661,11 @@ impl ReconcileCooldowns {
         let Some(current_epoch) = self.active_peer_epoch(peer) else {
             return false;
         };
-        if let Some(entry) = self.peer_entry_pushes.get(&(peer, placement_key)) {
+        let key = (peer, placement_key);
+        if let Some(entry) = self.peer_entry_pushes.get(&key) {
             return entry.is_active(now_ms, current_epoch, PEER_ENTRY_PUSH_COOLDOWN_MS);
         }
-        self.peer_overflow_pushes.get(&peer).is_some_and(|entry| {
+        self.overflow_entry_pushes.get(&key).is_some_and(|entry| {
             entry.is_active(now_ms, current_epoch, PEER_ENTRY_PUSH_COOLDOWN_MS)
         })
     }
@@ -666,8 +673,9 @@ impl ReconcileCooldowns {
     /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` at `sample`.
     ///
     /// Existing keys update in O(log N) without scanning the map; global expiry pruning is
-    /// deferred until an absent key actually needs capacity. If the table remains saturated with
-    /// active entries, records a per-peer overflow cooldown so hot keys still break ping-pong.
+    /// deferred until an absent key actually needs capacity. If the primary table remains
+    /// saturated with active entries, records the key in the key-specific FIFO overflow tier so
+    /// hot keys still break ping-pong without ever suppressing unsent placements for that peer.
     pub(super) fn record_peer_entry_pushes_sent(
         &mut self,
         peer: Did,
@@ -685,59 +693,41 @@ impl ReconcileCooldowns {
         }
         let send_id = token.and_then(|t| (!t.is_admitted()).then_some(t.id()));
         let mut pruned = false;
-        let mut overflow_recorded = false;
         let mut indexed_keys = send_id.map(|_| Vec::with_capacity(placement_keys.len()));
         for &placement_key in placement_keys {
             let key = (peer, placement_key);
             if let Some(existing) = self.peer_entry_pushes.get_mut(&key) {
                 existing.prune(now_ms, PEER_ENTRY_PUSH_COOLDOWN_MS);
                 existing.record(now_ms, expected_owner_epoch, send_id);
-                if let Some(ref mut list) = indexed_keys {
-                    list.push(key);
-                }
-                continue;
-            }
-            if self.peer_entry_pushes.len() >= MAX_PEER_ENTRY_PUSH_COOLDOWNS && !pruned {
-                self.peer_entry_pushes
-                    .retain(|_, entry| entry.prune(now_ms, PEER_ENTRY_PUSH_COOLDOWN_MS));
-                pruned = true;
-            }
-            if self.peer_entry_pushes.len() < MAX_PEER_ENTRY_PUSH_COOLDOWNS {
-                self.peer_entry_pushes.insert(
-                    key,
-                    CooldownEntry::new(now_ms, expected_owner_epoch, send_id),
-                );
-                if let Some(ref mut list) = indexed_keys {
-                    list.push(key);
-                }
+            } else if let Some(existing) = self.overflow_entry_pushes.get_mut(&key) {
+                existing.prune(now_ms, PEER_ENTRY_PUSH_COOLDOWN_MS);
+                existing.record(now_ms, expected_owner_epoch, send_id);
             } else {
-                overflow_recorded = true;
+                if self.peer_entry_pushes.len() >= MAX_PEER_ENTRY_PUSH_COOLDOWNS && !pruned {
+                    self.peer_entry_pushes
+                        .retain(|_, entry| entry.prune(now_ms, PEER_ENTRY_PUSH_COOLDOWN_MS));
+                    pruned = true;
+                }
+                let entry = CooldownEntry::new(now_ms, expected_owner_epoch, send_id);
+                if self.peer_entry_pushes.len() < MAX_PEER_ENTRY_PUSH_COOLDOWNS {
+                    self.peer_entry_pushes.insert(key, entry);
+                } else {
+                    self.insert_overflow_push(key, entry);
+                }
             }
-        }
-        if overflow_recorded {
-            self.peer_overflow_pushes
-                .entry(peer)
-                .and_modify(|existing| {
-                    existing.prune(now_ms, PEER_ENTRY_PUSH_COOLDOWN_MS);
-                    existing.record(now_ms, expected_owner_epoch, send_id);
-                })
-                .or_insert_with(|| CooldownEntry::new(now_ms, expected_owner_epoch, send_id));
+            if let Some(ref mut list) = indexed_keys {
+                list.push(key);
+            }
         }
         if let (Some(id), Some(list)) = (send_id, indexed_keys) {
-            if !list.is_empty() || overflow_recorded {
+            if !list.is_empty() {
                 self.provisional_push_index
                     .entry(id)
-                    .and_modify(|existing| {
-                        existing.keys.extend(list.iter().copied());
-                        if overflow_recorded {
-                            existing.overflow_peer = Some(peer);
-                        }
-                    })
+                    .and_modify(|existing| existing.keys.extend(list.iter().copied()))
                     .or_insert(IndexedProvisionalSend {
                         sent_at_ms: now_ms,
                         owner_epoch: expected_owner_epoch,
                         keys: list,
-                        overflow_peer: overflow_recorded.then_some(peer),
                     });
             }
         }
@@ -774,7 +764,7 @@ impl PeerRing {
     }
 
     /// Observe `peer`'s existing topology epoch without allocating or evicting any peer.
-    pub(super) fn active_peer_topology_epoch(&self, peer: Did) -> Result<Option<u64>> {
+    pub(crate) fn active_peer_topology_epoch(&self, peer: Did) -> Result<Option<u64>> {
         Ok(self
             .reconcile_cooldowns
             .lock()
@@ -784,7 +774,7 @@ impl PeerRing {
 
     /// Commit an admitted peer's epoch iff its active epoch is still `expected_before` (allocating
     /// only after admission succeeds); returns `Ok(None)` if `peer` transitioned in flight.
-    pub(super) fn commit_admitted_peer_epoch(
+    pub(crate) fn commit_admitted_peer_epoch(
         &self,
         peer: Did,
         expected_before: Option<u64>,
@@ -1000,6 +990,7 @@ mod tests {
             .map(Did::from)
             .collect();
         let hot_overflow_key = Did::from(999_999u32);
+        let unsent_overflow_key = Did::from(888_888u32);
 
         let t0 = CooldownSample {
             now_ms: 5_000_000,
@@ -1008,10 +999,12 @@ mod tests {
         cooldowns.record_peer_entry_pushes_sent(peer, &saturated_keys, t0, epoch, None);
         assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, t0));
 
-        // Pushing the overflow key with a pending token arms per-peer overflow throttling.
+        // Pushing the overflow key arms key-specific overflow throttling without starving other
+        // unsent placements for the same peer.
         let token = SendAdmissionToken::new();
         cooldowns.record_peer_entry_pushes_sent(peer, &[hot_overflow_key], t0, epoch, Some(&token));
         assert!(cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, t0));
+        assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, unsent_overflow_key, t0));
 
         // Cancelling that send revokes the overflow cooldown immediately.
         token.mark_cancelled();

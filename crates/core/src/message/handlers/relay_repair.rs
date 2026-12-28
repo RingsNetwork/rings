@@ -86,6 +86,9 @@ pub(super) async fn handle_reconcile_sketch(
 ) -> Result<()> {
     let ctx = context.payload();
     let origin = ctx.transaction.origin();
+    // Observe `origin`'s active epoch BEFORE reading `get_connection` so a disconnect between
+    // the connection check and sketch admission is caught by the epoch fence.
+    let epoch_before = handler.dht.active_peer_topology_epoch(origin)?;
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(origin).is_some();
     let Some(ingested) = handler
@@ -95,6 +98,7 @@ pub(super) async fn handle_reconcile_sketch(
             sketch,
             handler.transport.storage_redundancy(),
             peer_connected,
+            Some(epoch_before),
             context.now_ms(),
         )
         .await?

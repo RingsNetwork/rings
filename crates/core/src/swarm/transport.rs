@@ -600,6 +600,32 @@ impl SwarmTransport {
         }
     }
 
+    /// Return `(owner_epoch, next_hop_with_epoch)` bound to `destination` without allocating any
+    /// new peer topology epoch (`Ok(None)` if a physical owner or its hop has no active epoch).
+    fn active_destination_cooldown_route(
+        &self,
+        destination: StorageSyncDestination,
+    ) -> Result<Option<CooldownRoute>> {
+        match destination {
+            StorageSyncDestination::PhysicalOwner(peer) => {
+                let Some(owner_epoch) = self.dht.active_peer_topology_epoch(peer)? else {
+                    return Ok(None);
+                };
+                let next_hop = match self.dht.next_hop_for_storage_sync(destination)? {
+                    Some(hop) => {
+                        let Some(hop_epoch) = self.dht.active_peer_topology_epoch(hop)? else {
+                            return Ok(None);
+                        };
+                        Some((hop, hop_epoch))
+                    }
+                    None => None,
+                };
+                Ok(Some((owner_epoch, next_hop)))
+            }
+            StorageSyncDestination::PlacementKey(_) => Ok(Some((0, None))),
+        }
+    }
+
     /// Whether steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` is still inside
     /// its unchanged-topology rebroadcast cooldown at `(topology_epoch, now_ms)`.
     ///
@@ -616,7 +642,20 @@ impl SwarmTransport {
         if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
             return Ok(false);
         }
-        let current_route = self.destination_cooldown_route(cursor.destination())?;
+        // Fast path: skip route resolution and topology cloning when no cooldown exists for
+        // `cursor`, and never allocate peer epochs during read-only cooldown checks.
+        if !self
+            .storage_repair_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .contains_cursor(cursor)
+        {
+            return Ok(false);
+        }
+        let Some(current_route) = self.active_destination_cooldown_route(cursor.destination())?
+        else {
+            return Ok(false);
+        };
         let sample = self
             .dht
             .cooldown_clock_reading(u128::try_from(now_ms.max(0)).unwrap_or(0));
@@ -648,7 +687,10 @@ impl SwarmTransport {
         if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
             return Ok(false);
         }
-        let current_route = self.destination_cooldown_route(cursor.destination())?;
+        let Some(current_route) = self.active_destination_cooldown_route(cursor.destination())?
+        else {
+            return Ok(false);
+        };
         if current_route != expected_route {
             return Ok(false);
         }

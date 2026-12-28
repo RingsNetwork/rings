@@ -146,7 +146,8 @@ impl Stabilizer {
         Ok(StorageRepairOutcome::Complete)
     }
 
-    /// Filter out repair deliveries still inside their unchanged-topology rebroadcast cooldown.
+    /// Filter out repair deliveries still inside their unchanged-topology rebroadcast cooldown,
+    /// evaluating each distinct `(destination, purpose)` cursor at most once per planning pass.
     fn filter_cooled_down_deliveries(
         &self,
         deliveries: Vec<StorageSyncDelivery>,
@@ -154,12 +155,22 @@ impl Stabilizer {
         now_ms: i64,
     ) -> Result<Vec<StorageSyncDelivery>> {
         let mut eligible = Vec::with_capacity(deliveries.len());
+        let mut checked = std::collections::BTreeMap::new();
         for delivery in deliveries {
-            if !self.transport.is_storage_repair_cooled_down(
-                &delivery.cursor_key(),
-                topology_epoch,
-                now_ms,
-            )? {
+            let cursor = delivery.cursor_key();
+            let cooled_down = match checked.get(&cursor) {
+                Some(&cached) => cached,
+                None => {
+                    let result = self.transport.is_storage_repair_cooled_down(
+                        &cursor,
+                        topology_epoch,
+                        now_ms,
+                    )?;
+                    checked.insert(cursor, result);
+                    result
+                }
+            };
+            if !cooled_down {
                 eligible.push(delivery);
             }
         }
