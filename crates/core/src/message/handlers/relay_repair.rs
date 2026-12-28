@@ -293,12 +293,28 @@ fn watch_report_route(
             Err(crate::error::Error::RelayDestinationUnreachable { .. }) => return Ok(None),
             Err(err) => return Err(err),
         };
-    let distinct_hop = if hop.peer != peer && hop.peer != dht.did {
-        Some((hop.peer, dht.watch_peer_transitions(hop.peer)?))
-    } else {
-        None
-    };
-    Ok(Some(WatchedReportRoute { hop, distinct_hop }))
+    if hop.peer == peer || hop.peer == dht.did {
+        return Ok(Some(WatchedReportRoute {
+            hop,
+            distinct_hop: None,
+        }));
+    }
+    let guard = dht.watch_peer_transitions(hop.peer)?;
+    // Re-resolve the route AFTER registering `guard` so a disconnect/reconnect or route switch
+    // in the window between the first lookup and watcher registration is caught and deferred.
+    let rechecked =
+        match egress.next_hop_toward(peer, crate::dht::delivery::RouteStage::replying_via(None)) {
+            Ok(next) => next,
+            Err(crate::error::Error::RelayDestinationUnreachable { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+    if guard.is_invalidated() || rechecked != hop {
+        return Ok(None);
+    }
+    Ok(Some(WatchedReportRoute {
+        hop,
+        distinct_hop: Some((hop.peer, guard)),
+    }))
 }
 
 /// Dispatch a continuation [`EntryReconcileSketch`] fenced to `owner_epoch` (and, for relayed

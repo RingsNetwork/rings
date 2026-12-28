@@ -287,6 +287,11 @@ impl SwarmTransport {
         if let Some(hop) = self.dht.next_hop_for_storage_sync(destination)? {
             if hop != target && hop != self.dht.did {
                 let hop_guard = self.dht.watch_peer_transitions(hop)?;
+                // Re-resolve the route AFTER registering `hop_guard` so a route change or
+                // disconnect/reconnect before watcher registration defers cleanly.
+                if self.dht.next_hop_for_storage_sync(destination)? != Some(hop) {
+                    return Ok(None);
+                }
                 let Some(hop_epoch) = self.dht.commit_watched_peer_epoch(hop, &hop_guard)? else {
                     return Ok(None);
                 };
@@ -441,6 +446,7 @@ impl SwarmTransport {
 
     /// Return whether an additive data-entry push to `peer` for `placement_key` is still inside
     /// its cooldown window at `now_ms`.
+    #[cfg(test)]
     pub(crate) fn is_peer_entry_push_cooled_down(
         &self,
         peer: Did,

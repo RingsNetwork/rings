@@ -49,19 +49,27 @@ impl SwarmTransport {
         let mut _hop_guards = Vec::new();
         for delivery in PeerRingAction::from(reverse_actions).coalesced_storage_sync_deliveries()? {
             let mut push = EntrySyncPush::from_delivery(delivery);
-            let check_now_ms = self.now_ms();
-            let mut eligible = Vec::with_capacity(push.data.len());
-            for placed in push.data {
-                // Only throttle `EntryKind::Data` reverse pushes; relay inboxes are small and
-                // converge through explicit hold receipts.
-                if !placed.entry.kind.is_relay_inbox()
-                    && self.is_peer_entry_push_cooled_down(sender, placed.key, check_now_ms)?
-                {
-                    incomplete_dids.insert(placed.entry.did);
-                    continue;
-                }
-                eligible.push(placed);
+            if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
+                return Ok(());
             }
+            // Capture ONE fenced route BEFORE filtering `push.data` so cooldown checks and
+            // dispatch (which defers if routing switches away from `token`'s hop) use the exact
+            // same forwarding route.
+            let Some((token, hop_guard)) =
+                self.fenced_push_token(sender, owner_epoch, push.destination)?
+            else {
+                incomplete_dids.extend(push.data.iter().map(|placed| placed.entry.did));
+                continue;
+            };
+            let expected_hop = token
+                .expected_peer_epoch()
+                .and_then(|fence| fence.secondary.map(|(h, _)| h));
+            let eligible = self.filter_cooled_down_reverse_push_entries(
+                sender,
+                expected_hop,
+                push.data,
+                &mut incomplete_dids,
+            )?;
             if eligible.is_empty() {
                 continue;
             }
@@ -72,15 +80,6 @@ impl SwarmTransport {
                 .map(|placed| placed.key)
                 .collect();
             push.data = eligible;
-            if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
-                return Ok(());
-            }
-            let Some((token, hop_guard)) =
-                self.fenced_push_token(sender, owner_epoch, push.destination)?
-            else {
-                incomplete_dids.extend(batch_dids);
-                continue;
-            };
             if let Some(guard) = hop_guard {
                 _hop_guards.push(guard);
             }
@@ -115,6 +114,34 @@ impl SwarmTransport {
             &incomplete_dids,
             &sent_tokens_by_did,
         )
+    }
+
+    /// Filter out `EntryKind::Data` entries cooled down for `(sender, expected_hop)`, marking
+    /// skipped DIDs in `incomplete_dids` so dominance waits for the next unthrottled repair.
+    fn filter_cooled_down_reverse_push_entries(
+        &self,
+        sender: Did,
+        expected_hop: Option<Did>,
+        entries: Vec<crate::dht::entry::PlacedEntry>,
+        incomplete_dids: &mut BTreeSet<Did>,
+    ) -> Result<Vec<crate::dht::entry::PlacedEntry>> {
+        let check_now_ms = self.now_ms();
+        let mut eligible = Vec::with_capacity(entries.len());
+        for placed in entries {
+            if !placed.entry.kind.is_relay_inbox()
+                && self.dht.is_peer_entry_push_cooled_down_for_hop(
+                    sender,
+                    placed.key,
+                    expected_hop,
+                    check_now_ms,
+                )?
+            {
+                incomplete_dids.insert(placed.entry.did);
+                continue;
+            }
+            eligible.push(placed);
+        }
+        Ok(eligible)
     }
 
     /// Build reverse-repair actions for every candidate whose joined entry requires pushing back.

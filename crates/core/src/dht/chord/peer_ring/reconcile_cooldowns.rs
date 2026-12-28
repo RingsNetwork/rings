@@ -19,8 +19,9 @@ use super::cooldown_table::ElapsedClock;
 use super::cooldown_table::PeerEpochFence;
 use super::cooldown_table::SendAdmissionToken;
 use super::cooldown_table::TwoTierCooldownTable;
-use super::reconcile_session_commit::restore_fallback_cursor_if_matching;
-pub(super) use super::reconcile_session_commit::PendingCursorRollback;
+use super::reconcile_session_commit::restore_tail_cursor_transition;
+use super::reconcile_session_commit::PendingCursorChains;
+pub(super) use super::reconcile_session_commit::PendingCursorTransition;
 use super::PeerRing;
 use crate::dht::reconcile::ReconcileScope;
 use crate::dht::reconcile::MAX_RECONCILE_WANTED_KEYS;
@@ -142,8 +143,8 @@ pub(super) struct ReconcileCooldowns {
     provisional_dominated: BTreeMap<(Did, Did), ProvisionalDominated>,
     /// Insertion-order queue bounding `provisional_dominated` at [`MAX_PROVISIONAL_DOMINATED`].
     provisional_dominated_order: VecDeque<(Did, Did)>,
-    /// Pending fallback-cursor rollbacks keyed by detached `send_id`.
-    pending_cursor_rollbacks: BTreeMap<u64, PendingCursorRollback>,
+    /// Ordered per-session chains of pending fallback-cursor transitions.
+    pending_cursor_chains: PendingCursorChains,
     /// Globally monotonic revision counter fencing deferred session commits against concurrent rounds.
     next_session_revision: u64,
     /// Per-`(peer, scope)` revision incremented on every non-`Unchanged` `SessionEffect` apply.
@@ -292,8 +293,7 @@ impl ReconcileCooldowns {
                     .retain(|key| self.provisional_dominated.contains_key(key));
             }
         }
-        self.pending_cursor_rollbacks
-            .retain(|_, r| !peers.contains(&r.key.0));
+        self.pending_cursor_chains.clear_peers(peers);
         self.session_revisions
             .retain(|&(p, _), _| !peers.contains(&p));
     }
@@ -311,38 +311,37 @@ impl ReconcileCooldowns {
         self.next_session_revision
     }
 
-    /// Invalidate any pending fallback-cursor rollback for `key` because a newer `SessionEffect`
-    /// has taken ownership of that session's state.
+    /// Invalidate any pending fallback-cursor transition chain for `key`.
     pub(super) fn invalidate_pending_cursor_rollbacks(&mut self, key: (Did, ReconcileScope)) {
-        self.pending_cursor_rollbacks.retain(|_, r| r.key != key);
+        self.pending_cursor_chains.invalidate_key(key);
     }
 
-    /// Invalidate any pending fallback-cursor rollback and session revision for `peer`.
+    /// Invalidate any pending fallback-cursor chain and session revision for `peer`.
     pub(super) fn invalidate_pending_cursor_rollbacks_for_peer(&mut self, peer: Did) {
-        self.pending_cursor_rollbacks.retain(|_, r| r.key.0 != peer);
+        self.pending_cursor_chains.clear_peer(peer);
         self.session_revisions.retain(|&(p, _), _| p != peer);
     }
 
-    /// Record a pending fallback-cursor rollback for detached `send_id`.
-    pub(super) fn record_pending_cursor_rollback(
+    /// Append a pending fallback-cursor transition to `key`'s ordered chain.
+    pub(super) fn record_pending_cursor_transition(
         &mut self,
-        send_id: u64,
-        rollback: PendingCursorRollback,
+        key: (Did, ReconcileScope),
+        transition: PendingCursorTransition,
     ) {
-        self.pending_cursor_rollbacks.insert(send_id, rollback);
+        self.pending_cursor_chains.record(key, transition);
     }
 
-    /// Drop any pending fallback-cursor rollback for `send_id` once its request frame is admitted.
+    /// Confirm `send_id` and invalidate every older pending transition in the same session chain.
     pub(super) fn confirm_pending_cursor_rollback(&mut self, send_id: u64) {
-        self.pending_cursor_rollbacks.remove(&send_id);
+        self.pending_cursor_chains.confirm(send_id);
     }
 
-    /// Take any pending fallback-cursor rollback for cancelled `send_id`.
-    pub(super) fn take_pending_cursor_rollback(
+    /// Cancel `send_id` in its session chain, returning `(key, transition)` if it is the tail.
+    pub(super) fn cancel_pending_cursor_transition(
         &mut self,
         send_id: u64,
-    ) -> Option<PendingCursorRollback> {
-        self.pending_cursor_rollbacks.remove(&send_id)
+    ) -> Option<((Did, ReconcileScope), PendingCursorTransition)> {
+        self.pending_cursor_chains.cancel(send_id)
     }
 
     /// Revoke any provisional pull cooldown, push cooldown, or dominance witness tagged with
@@ -729,7 +728,25 @@ impl PeerRing {
     }
 
     /// Return whether an additive data-entry push to `peer` for `placement_key` is in cooldown
+    /// for an explicit pre-resolved `expected_hop` under the monotonic cooldown clock.
+    pub(crate) fn is_peer_entry_push_cooled_down_for_hop(
+        &self,
+        peer: Did,
+        placement_key: Did,
+        expected_hop: Option<Did>,
+        now_ms: u128,
+    ) -> Result<bool> {
+        let sample = self.cooldown_clock_reading(now_ms);
+        Ok(self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .is_peer_entry_push_cooled_down(peer, placement_key, expected_hop, sample))
+    }
+
+    /// Return whether an additive data-entry push to `peer` for `placement_key` is in cooldown
     /// for the currently selected forwarding route under the monotonic cooldown clock.
+    #[cfg(test)]
     pub(crate) fn is_peer_entry_push_cooled_down(
         &self,
         peer: Did,
@@ -739,12 +756,7 @@ impl PeerRing {
         // Resolve the current forwarding hop under `topology` BEFORE locking `reconcile_cooldowns`
         // to preserve strict lock ordering (`topology -> reconcile_cooldowns`).
         let expected_hop = self.current_forwarding_hop_for_owner(peer)?;
-        let sample = self.cooldown_clock_reading(now_ms);
-        Ok(self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .is_peer_entry_push_cooled_down(peer, placement_key, expected_hop, sample))
+        self.is_peer_entry_push_cooled_down_for_hop(peer, placement_key, expected_hop, now_ms)
     }
 
     /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` under a single
@@ -938,9 +950,10 @@ impl PeerRing {
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?;
             cooldowns.revoke_cancelled_send(token.id(), sample);
-            if let Some(rollback) = cooldowns.take_pending_cursor_rollback(token.id()) {
-                if restore_fallback_cursor_if_matching(&mut sessions, rollback) {
-                    cooldowns.bump_session_revision(rollback.key);
+            if let Some((key, transition)) = cooldowns.cancel_pending_cursor_transition(token.id())
+            {
+                if restore_tail_cursor_transition(&mut sessions, key, transition) {
+                    cooldowns.bump_session_revision(key);
                 }
             }
         }
@@ -1094,12 +1107,12 @@ mod tests {
         let mut cooldowns = ReconcileCooldowns::default();
 
         // 1. Prior fallback cursor at `prev_cursor`, then a pending fallback request advances it
-        //    to `advanced_cursor` and registers its rollback.
+        //    to `advanced_cursor` and appends to the pending chain.
         sessions.put_fallback_cursor(key, prev_cursor, true);
         sessions.put_fallback_cursor(key, advanced_cursor, true);
         let fallback_send = SendAdmissionToken::new();
-        cooldowns.record_pending_cursor_rollback(fallback_send.id(), PendingCursorRollback {
-            key,
+        cooldowns.record_pending_cursor_transition(key, PendingCursorTransition {
+            send_id: fallback_send.id(),
             pinned: true,
             previous_cursor: Some(prev_cursor),
             applied_cursor: Some(advanced_cursor),
@@ -1121,10 +1134,14 @@ mod tests {
 
         // 3. The earlier fallback request cancels before frame admission: rollback restores
         //    `prev_cursor` while leaving the active Peeling session intact.
-        let rollback = cooldowns
-            .take_pending_cursor_rollback(fallback_send.id())
+        let (rollback_key, transition) = cooldowns
+            .cancel_pending_cursor_transition(fallback_send.id())
             .expect("peeling restart must preserve pending fallback rollback");
-        restore_fallback_cursor_if_matching(&mut sessions, rollback);
+        assert!(restore_tail_cursor_transition(
+            &mut sessions,
+            rollback_key,
+            transition
+        ));
         assert_eq!(sessions.fallback_cursor(&key), Some(prev_cursor));
         assert!(matches!(
             sessions.entries.get(&key).map(|s| &s.phase),
