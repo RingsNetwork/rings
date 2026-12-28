@@ -674,10 +674,11 @@ impl PeerRing {
             start_index: 0,
             ..
         });
-        // While a cursor-changing request is pending admission/delivery, defer ANY round-0
-        // restart (same or changed fingerprint) and any settled retry until that pending request
-        // settles, while still allowing genuine `Fallback(_)` and `start_index > 0` continuations.
-        if cooldowns.has_pending_cursor_transition(session_key)
+        // While a non-expired cursor-changing request is pending admission/delivery, defer ANY
+        // round-0 restart (same or changed fingerprint) and any settled retry until that pending
+        // request settles or its session TTL elapses, while still allowing genuine `Fallback(_)`
+        // and `start_index > 0` continuations.
+        if cooldowns.has_unexpired_pending_cursor_transition(session_key, sample)
             && (is_round_zero_offer
                 || matches!(precheck, SketchPrecheck::Settled { reply: Some(_), .. }))
         {

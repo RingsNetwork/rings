@@ -117,6 +117,22 @@ impl PendingCursorChains {
         self.chains.get(key).is_some_and(|chain| !chain.is_empty())
     }
 
+    /// Return whether `key` has any non-expired (`age < ttl_ms`) pending cursor transition, so
+    /// an irrevocable `FIRST_FRAME_CLAIMED` transfer that stalls past `ttl_ms` stays tracked for
+    /// terminal settlement without permanently blocking round-0 restarts.
+    pub(super) fn has_unexpired_pending(
+        &self,
+        key: &(Did, ReconcileScope),
+        now_ms: u128,
+        ttl_ms: u128,
+    ) -> bool {
+        self.chains.get(key).is_some_and(|chain| {
+            chain
+                .iter()
+                .any(|t| now_ms.saturating_sub(t.recorded_at_ms) < ttl_ms)
+        })
+    }
+
     /// Return the last confirmed fallback cursor before any currently pending transition for `key`,
     /// or `None` if no pending transition exists for `key`.
     pub(super) fn confirmed_resume_cursor(
@@ -206,12 +222,25 @@ impl PendingCursorChains {
             let mut i = 0;
             while let Some(entry) = chain.get(i) {
                 if now_ms.saturating_sub(entry.recorded_at_ms) >= ttl_ms {
-                    if !entry.token.cancel_if_pending() && entry.token.is_admitted() {
-                        for confirmed in chain.drain(..=i) {
-                            self.send_keys.remove(&confirmed.send_id);
-                        }
-                        i = 0;
+                    // An irrevocable transfer (`FIRST_FRAME_CLAIMED`) can still succeed or fail
+                    // terminally: retain its transition in `chain` and `send_keys` until terminal
+                    // settlement rather than prematurely discarding its cursor progress.
+                    if entry.token.is_first_frame_claimed() {
+                        i += 1;
                         continue;
+                    }
+                    if !entry.token.cancel_if_pending() {
+                        if entry.token.is_admitted() {
+                            for confirmed in chain.drain(..=i) {
+                                self.send_keys.remove(&confirmed.send_id);
+                            }
+                            i = 0;
+                            continue;
+                        }
+                        if entry.token.is_first_frame_claimed() {
+                            i += 1;
+                            continue;
+                        }
                     }
                     let removed = chain.remove(i);
                     self.send_keys.remove(&removed.send_id);
@@ -397,6 +426,18 @@ impl ReconcileCooldowns {
     /// Return whether `key` currently has an unconfirmed pending cursor transition in flight.
     pub(super) fn has_pending_cursor_transition(&self, key: &(Did, ReconcileScope)) -> bool {
         self.pending_cursor_chains.has_pending(key)
+    }
+
+    /// Return whether `key` has a non-expired (`< RECONCILE_SESSION_IDLE_TTL_MS`) pending cursor
+    /// transition in flight at `sample`.
+    pub(super) fn has_unexpired_pending_cursor_transition(
+        &mut self,
+        key: &(Did, ReconcileScope),
+        sample: CooldownSample,
+    ) -> bool {
+        let now_ms = self.elapsed_clock.advance(sample);
+        self.pending_cursor_chains
+            .has_unexpired_pending(key, now_ms, RECONCILE_SESSION_IDLE_TTL_MS)
     }
 
     /// Return the last confirmed fallback cursor before any pending transition for `key`.

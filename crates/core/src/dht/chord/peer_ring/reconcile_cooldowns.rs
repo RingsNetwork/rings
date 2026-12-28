@@ -1509,6 +1509,72 @@ mod tests {
         ));
         assert!(cooldowns_one_free.is_peer_entry_push_cooled_down(peer, key_b, None, t0));
         assert!(!cooldowns_one_free.is_peer_entry_push_cooled_down(peer, key_a, None, t0));
+
+        // When overflow is full (256 confirmed) and primary has 1 free slot (after clearing an
+        // unrelated peer), a pending send A must NOT occupy that free primary slot, so a
+        // confirming send B takes the free primary slot instead of evicting confirmed overflow.
+        let mut cooldowns_primary_free = ReconcileCooldowns::default();
+        let peer_other = Did::from(0x56u32);
+        let epoch_p = cooldowns_primary_free.peer_topology_epoch(peer);
+        let epoch_other = cooldowns_primary_free.peer_topology_epoch(peer_other);
+        let primary_minus_one: Vec<Did> = (1u32..=(MAX_PEER_ENTRY_PUSH_COOLDOWNS as u32 - 1))
+            .map(Did::from)
+            .collect();
+        cooldowns_primary_free.record_peer_entry_pushes_sent(
+            peer,
+            &primary_minus_one,
+            t0,
+            epoch_p,
+            None,
+            None,
+        );
+        cooldowns_primary_free.record_peer_entry_pushes_sent(
+            peer_other,
+            &[Did::from(0x9000_0001u32)],
+            t0,
+            epoch_other,
+            None,
+            None,
+        );
+        let overflow_keys: Vec<Did> = (1u32..=(MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS as u32))
+            .map(|i| Did::from(0x5000_0000u32 + i))
+            .collect();
+        cooldowns_primary_free.record_peer_entry_pushes_sent(
+            peer,
+            &overflow_keys,
+            t0,
+            epoch_p,
+            None,
+            None,
+        );
+        // Clearing `peer_other` frees 1 primary slot while overflow remains full (256 confirmed).
+        cooldowns_primary_free.bump_peer_epochs(&BTreeSet::from([peer_other]));
+        let oldest_ovf = overflow_keys[0];
+        let pend_a = SendAdmissionToken::new();
+        let pend_b = SendAdmissionToken::new();
+        let k_a = Did::from(0xB000_0001u32);
+        let k_b = Did::from(0xB000_0002u32);
+        cooldowns_primary_free.record_peer_entry_pushes_sent(
+            peer,
+            &[k_a],
+            t0,
+            epoch_p,
+            None,
+            Some(&pend_a),
+        );
+        cooldowns_primary_free.record_peer_entry_pushes_sent(
+            peer,
+            &[k_b],
+            t0,
+            epoch_p,
+            None,
+            Some(&pend_b),
+        );
+        cooldowns_primary_free.confirm_admitted_send(pend_b.id(), t0);
+        cooldowns_primary_free.revoke_cancelled_send(pend_a.id(), t0);
+        assert!(cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, oldest_ovf, None, t0));
+        assert!(cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, k_b, None, t0));
+        assert!(!cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, k_a, None, t0));
     }
 
     /// At the TTL boundary, a token already marked `ADMITTED` (before `on_detached_send_admitted`
@@ -1560,5 +1626,36 @@ mod tests {
         tok_a.rollback_first_frame_claim();
         assert!(tok_a.cancel_if_pending());
         assert_eq!(tok_a.try_claim_first_frame(), None);
+
+        // A `FIRST_FRAME_CLAIMED` transition at TTL must be retained until terminal settlement
+        // (neither rolled back nor evicted from `send_keys`), while
+        // `has_unexpired_pending_cursor_transition` becomes `false` so round-0 restarts unblock.
+        let claimed_send = Arc::new(SendAdmissionToken::new());
+        assert_eq!(claimed_send.try_claim_first_frame(), Some(true));
+        let key2 = (Did::from(0x47u32), ReconcileScope::AffineStorage);
+        sessions.put_fallback_cursor(key2, prev_cursor, true);
+        sessions.put_fallback_cursor(key2, delivered_cursor, true);
+        let rec2 = cooldowns.advance_elapsed_clock(at_ttl);
+        cooldowns.record_pending_cursor_transition(key2, PendingCursorTransition {
+            send_id: claimed_send.id(),
+            token: Arc::clone(&claimed_send),
+            pinned: true,
+            previous_cursor: Some(prev_cursor),
+            previous_active_fallback: None,
+            applied_cursor: Some(delivered_cursor),
+            recorded_at_ms: rec2,
+        });
+        let at_ttl2 = CooldownSample {
+            now_ms: at_ttl.now_ms + RECONCILE_SESSION_IDLE_TTL_MS,
+            allow_rollback_rebase: false,
+        };
+        assert!(!cooldowns.expire_pending_cursor_transitions(key2, &mut sessions, at_ttl2));
+        assert!(cooldowns.has_pending_cursor_transition(&key2));
+        assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key2, at_ttl2));
+        assert_eq!(sessions.fallback_cursor(&key2), Some(delivered_cursor));
+        // Terminal confirmation still finds and clears the retained transition cleanly.
+        cooldowns.confirm_pending_cursor_rollback(claimed_send.id());
+        assert!(!cooldowns.has_pending_cursor_transition(&key2));
+        assert_eq!(sessions.fallback_cursor(&key2), Some(delivered_cursor));
     }
 }
