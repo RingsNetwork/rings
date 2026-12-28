@@ -90,6 +90,7 @@ rings-algebra = { workspace = true }
 rings-codec = { workspace = true }
 rings-core = { workspace = true, optional = true }
 rings-derive = { workspace = true, optional = true }
+rings-dranking = { workspace = true }
 rings-measure = { workspace = true }
 rings-network-policy = { workspace = true }
 rings-rpc = { workspace = true, optional = true }

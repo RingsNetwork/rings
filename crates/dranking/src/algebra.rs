@@ -139,6 +139,16 @@ impl<Id: Ord + Clone> Anchor<Id> {
             weights: self.weights.clone(),
         }
     }
+
+    /// Computes the renormalized surviving anchor `s_act = s|_{V \ blocklist} / S_surv`.
+    ///
+    /// Returns `Err(DrankingError::AllAnchorsRevoked)` if `blocklist` exhausts every peer
+    /// in the anchor support. Uses compensated Neumaier summation to match
+    /// `blocklisted_self_retaining_step`.
+    pub fn surviving(&self, blocklist: &BTreeSet<Id>) -> Result<Self, DrankingError> {
+        let s_act = renormalize_surviving_anchor(self, blocklist)?;
+        Self::new(s_act)
+    }
 }
 
 /// Validated non-negative, unit-mass trust distribution `t_k` (`sum t_k = 1`).

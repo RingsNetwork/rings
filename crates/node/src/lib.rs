@@ -23,6 +23,7 @@ pub mod consts;
 pub mod descriptor;
 #[cfg(all(rings_native, feature = "dns"))]
 pub mod dns_relay;
+pub mod dranking;
 pub mod error;
 pub mod extension;
 pub mod logging;
