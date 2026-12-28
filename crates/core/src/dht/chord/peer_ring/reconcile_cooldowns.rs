@@ -17,10 +17,10 @@ use super::cooldown_table::CooldownSample;
 pub(crate) use super::cooldown_table::DetachedSendWatchGuard;
 use super::cooldown_table::ElapsedClock;
 use super::cooldown_table::PeerEpochFence;
-pub(crate) use super::cooldown_table::PeerTransitionGuard;
 use super::cooldown_table::SendAdmissionToken;
 use super::cooldown_table::TwoTierCooldownTable;
 use super::reconcile_session_commit::restore_tail_cursor_transition;
+pub(crate) use super::reconcile_session_commit::PeerTransitionGuard;
 use super::reconcile_session_commit::PendingCursorChains;
 use super::PeerRing;
 use crate::dht::reconcile::ReconcileScope;
@@ -1468,5 +1468,97 @@ mod tests {
         cooldowns.revoke_cancelled_send(provisional_token.id(), t0);
         assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, provisional_key, None, t0));
         assert!(cooldowns.is_peer_entry_push_cooled_down(peer, oldest_overflow_key, None, t0));
+
+        // Even with 1 free overflow slot (255 confirmed overflow entries), a pending send A must
+        // stay in `pending_index` so a second send B that confirms first takes the free slot
+        // instead of evicting the oldest confirmed overflow entry.
+        let mut cooldowns_one_free = ReconcileCooldowns::default();
+        let epoch2 = cooldowns_one_free.peer_topology_epoch(peer);
+        let almost_full = MAX_PEER_ENTRY_PUSH_COOLDOWNS + MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS - 1;
+        let base_keys: Vec<Did> = (1u32..=(almost_full as u32)).map(Did::from).collect();
+        cooldowns_one_free.record_peer_entry_pushes_sent(peer, &base_keys, t0, epoch2, None, None);
+        let oldest_confirmed = base_keys[MAX_PEER_ENTRY_PUSH_COOLDOWNS];
+
+        let token_a = SendAdmissionToken::new();
+        let token_b = SendAdmissionToken::new();
+        let key_a = Did::from(0xA000_0001u32);
+        let key_b = Did::from(0xA000_0002u32);
+        cooldowns_one_free.record_peer_entry_pushes_sent(
+            peer,
+            &[key_a],
+            t0,
+            epoch2,
+            None,
+            Some(&token_a),
+        );
+        cooldowns_one_free.record_peer_entry_pushes_sent(
+            peer,
+            &[key_b],
+            t0,
+            epoch2,
+            None,
+            Some(&token_b),
+        );
+        cooldowns_one_free.confirm_admitted_send(token_b.id(), t0);
+        cooldowns_one_free.revoke_cancelled_send(token_a.id(), t0);
+        assert!(cooldowns_one_free.is_peer_entry_push_cooled_down(
+            peer,
+            oldest_confirmed,
+            None,
+            t0
+        ));
+        assert!(cooldowns_one_free.is_peer_entry_push_cooled_down(peer, key_b, None, t0));
+        assert!(!cooldowns_one_free.is_peer_entry_push_cooled_down(peer, key_a, None, t0));
+    }
+
+    /// At the TTL boundary, a token already marked `ADMITTED` (before `on_detached_send_admitted`
+    /// acquires `reconcile_cooldowns`) must be treated as confirmed rather than rolled back, and
+    /// `try_claim_first_frame` must be strictly mutually exclusive with `cancel_if_pending`.
+    #[test]
+    fn test_admitted_token_preserved_at_ttl_and_first_frame_claim_is_exclusive() {
+        let peer = Did::from(0x46u32);
+        let key = (peer, ReconcileScope::AffineStorage);
+        let prev_cursor = Did::from(0x11u32);
+        let delivered_cursor = Did::from(0x22u32);
+        let mut sessions = ReconcileSessions::default();
+        let mut cooldowns = ReconcileCooldowns::default();
+
+        sessions.put_fallback_cursor(key, prev_cursor, true);
+        sessions.put_fallback_cursor(key, delivered_cursor, true);
+        let admitted_send = Arc::new(SendAdmissionToken::new());
+        let t0 = CooldownSample {
+            now_ms: 1_000,
+            allow_rollback_rebase: false,
+        };
+        let recorded_at_ms = cooldowns.advance_elapsed_clock(t0);
+        cooldowns.record_pending_cursor_transition(key, PendingCursorTransition {
+            send_id: admitted_send.id(),
+            token: Arc::clone(&admitted_send),
+            pinned: true,
+            previous_cursor: Some(prev_cursor),
+            previous_active_fallback: None,
+            applied_cursor: Some(delivered_cursor),
+            recorded_at_ms,
+        });
+
+        // Simulate `on_detached_send_admitted` marking `ADMITTED` just before TTL expiration runs.
+        assert_eq!(admitted_send.try_claim_first_frame(), Some(true));
+        admitted_send.mark_admitted();
+        let at_ttl = CooldownSample {
+            now_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+            allow_rollback_rebase: false,
+        };
+        assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, at_ttl));
+        assert!(!cooldowns.has_pending_cursor_transition(&key));
+        assert_eq!(sessions.fallback_cursor(&key), Some(delivered_cursor));
+
+        // Verify hardware-atomic mutual exclusion between `try_claim_first_frame` and
+        // `cancel_if_pending`, plus rollback of an unclaimed first frame.
+        let tok_a = SendAdmissionToken::new();
+        assert_eq!(tok_a.try_claim_first_frame(), Some(true));
+        assert!(!tok_a.cancel_if_pending());
+        tok_a.rollback_first_frame_claim();
+        assert!(tok_a.cancel_if_pending());
+        assert_eq!(tok_a.try_claim_first_frame(), None);
     }
 }

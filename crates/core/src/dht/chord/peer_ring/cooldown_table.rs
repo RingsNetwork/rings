@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
@@ -68,6 +67,8 @@ impl SendAdmissionToken {
     const ADMITTED: u8 = 1;
     /// Cancelled or failed state.
     const CANCELLED: u8 = 2;
+    /// First frame irrevocably claimed for wire admission (mutually exclusive with cancellation).
+    const FIRST_FRAME_CLAIMED: u8 = 3;
 
     /// Allocate a fresh pending admission token for one outbound detached send.
     pub(crate) fn new() -> Self {
@@ -114,9 +115,7 @@ impl SendAdmissionToken {
         self.state.store(Self::CANCELLED, Ordering::Release);
     }
 
-    /// Cancel this send only if it is still `PENDING` (first frame not yet admitted), so expiring
-    /// a stalled pending cursor transition fences late dispatch without tearing down an already
-    /// admitted continuation transfer.
+    /// Cancel this send only if it is still `PENDING` (first frame not yet claimed/admitted).
     pub(super) fn cancel_if_pending(&self) -> bool {
         self.state
             .compare_exchange(
@@ -126,6 +125,32 @@ impl SendAdmissionToken {
                 Ordering::Acquire,
             )
             .is_ok()
+    }
+
+    /// Atomically claim first-frame admission (`PENDING -> FIRST_FRAME_CLAIMED`) mutually
+    /// exclusively with [`Self::cancel_if_pending`]. Returns `Some(true)` if newly claimed,
+    /// `Some(false)` if already claimed/admitted, or `None` if already cancelled/expired.
+    pub(crate) fn try_claim_first_frame(&self) -> Option<bool> {
+        match self.state.compare_exchange(
+            Self::PENDING,
+            Self::FIRST_FRAME_CLAIMED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Some(true),
+            Err(Self::CANCELLED) => None,
+            Err(_) => Some(false),
+        }
+    }
+
+    /// Roll back a `FIRST_FRAME_CLAIMED` transition when transport claim did not succeed.
+    pub(crate) fn rollback_first_frame_claim(&self) {
+        let _ = self.state.compare_exchange(
+            Self::FIRST_FRAME_CLAIMED,
+            Self::PENDING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// Return whether this send has already been admitted.
@@ -227,62 +252,6 @@ impl DetachedSendWatchGuard {
 impl Drop for DetachedSendWatchGuard {
     fn drop(&mut self) {
         self.finish_cancelled();
-    }
-}
-
-/// Inner state for [`PeerTransitionGuard`], unregistered from `ReconcileCooldowns` when the last
-/// clone drops.
-struct PeerTransitionGuardInner {
-    /// Owning ring whose `reconcile_cooldowns` holds this watcher registration.
-    ring: Arc<PeerRing>,
-    /// Observed peer identity.
-    peer: Did,
-    /// Unique watcher registration ID for O(1)-per-peer removal on drop.
-    id: u64,
-    /// Set to `true` atomically under `reconcile_cooldowns` if `peer` transitions.
-    invalidated: Arc<AtomicBool>,
-}
-
-impl Drop for PeerTransitionGuardInner {
-    fn drop(&mut self) {
-        if let Ok(mut cooldowns) = self.ring.reconcile_cooldowns.lock() {
-            cooldowns.unwatch_peer_transitions(self.peer, self.id);
-        }
-    }
-}
-
-/// Cloneable RAII guard tracking whether a specific `peer` underwent a topology transition while
-/// an operation or detached transfer was in flight, and pinning `peer`'s epoch against unrelated
-/// FIFO eviction until the last clone drops.
-///
-/// Uses `rings_runtime::shared` so wasm32 builds avoid `clippy::arc_with_non_send_sync`.
-#[derive(Clone)]
-pub(crate) struct PeerTransitionGuard {
-    /// Shared inner registration dropped once every holder (handler + detached permit) finishes.
-    inner: Arc<PeerTransitionGuardInner>,
-}
-
-impl PeerTransitionGuard {
-    /// Construct a new cloneable [`PeerTransitionGuard`] backed by `rings_runtime::shared`.
-    pub(super) fn new(
-        ring: Arc<PeerRing>,
-        peer: Did,
-        id: u64,
-        invalidated: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            inner: rings_runtime::shared(PeerTransitionGuardInner {
-                ring,
-                peer,
-                id,
-                invalidated,
-            }),
-        }
-    }
-
-    /// Return whether `peer` transitioned since this guard was created.
-    pub(crate) fn is_invalidated(&self) -> bool {
-        self.inner.invalidated.load(Ordering::Acquire)
     }
 }
 
@@ -677,19 +646,11 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                     .retain(|k| self.overflow.contains_key(k));
             }
         }
-        if self.overflow.len() >= OVERFLOW_CAP {
-            // Pending-only reservations are already tracked in `pending_index`/`pending_by_key`
-            // (consulted by `is_active` and promoted on `confirm_send`), so never evict an active
-            // overflow entry for an unconfirmed reservation that might cancel before admission.
-            if entry.confirmed_at_ms.is_none() {
-                return;
-            }
-            while self.overflow.len() >= OVERFLOW_CAP {
-                let Some(oldest) = self.overflow_order.pop_front() else {
-                    break;
-                };
-                self.overflow.remove(&oldest);
-            }
+        while self.overflow.len() >= OVERFLOW_CAP {
+            let Some(oldest) = self.overflow_order.pop_front() else {
+                break;
+            };
+            self.overflow.remove(&oldest);
         }
         self.note_overflow_expiry(&entry);
         self.overflow_order.push_back(key);
@@ -773,7 +734,10 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 if self.primary.len() < PRIMARY_CAP {
                     self.note_primary_expiry(&entry);
                     self.primary.insert(key, entry);
-                } else {
+                } else if send_id.is_none() {
+                    // Keep pending-only overflow reservations in `pending_index`/`pending_by_key`
+                    // until `confirm_send` so unconfirmed sends never occupy or evict confirmed
+                    // overflow slots.
                     self.insert_overflow(key, entry, now_ms);
                 }
             }

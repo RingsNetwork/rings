@@ -5,6 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::cooldown_table::CooldownSample;
@@ -21,6 +23,62 @@ use crate::dht::reconcile::ReconcileScope;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
+
+/// Inner state for [`PeerTransitionGuard`], unregistered from `ReconcileCooldowns` when the last
+/// clone drops.
+struct PeerTransitionGuardInner {
+    /// Owning ring whose `reconcile_cooldowns` holds this watcher registration.
+    ring: Arc<PeerRing>,
+    /// Observed peer identity.
+    peer: Did,
+    /// Unique watcher registration ID for O(1)-per-peer removal on drop.
+    id: u64,
+    /// Set to `true` atomically under `reconcile_cooldowns` if `peer` transitions.
+    invalidated: Arc<AtomicBool>,
+}
+
+impl Drop for PeerTransitionGuardInner {
+    fn drop(&mut self) {
+        if let Ok(mut cooldowns) = self.ring.reconcile_cooldowns.lock() {
+            cooldowns.unwatch_peer_transitions(self.peer, self.id);
+        }
+    }
+}
+
+/// Cloneable RAII guard tracking whether a specific `peer` underwent a topology transition while
+/// an operation or detached transfer was in flight, and pinning `peer`'s epoch against unrelated
+/// FIFO eviction until the last clone drops.
+///
+/// Uses `rings_runtime::shared` so wasm32 builds avoid `clippy::arc_with_non_send_sync`.
+#[derive(Clone)]
+pub(crate) struct PeerTransitionGuard {
+    /// Shared inner registration dropped once every holder (handler + detached permit) finishes.
+    inner: Arc<PeerTransitionGuardInner>,
+}
+
+impl PeerTransitionGuard {
+    /// Construct a new cloneable [`PeerTransitionGuard`] backed by `rings_runtime::shared`.
+    pub(super) fn new(
+        ring: Arc<PeerRing>,
+        peer: Did,
+        id: u64,
+        invalidated: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner: rings_runtime::shared(PeerTransitionGuardInner {
+                ring,
+                peer,
+                id,
+                invalidated,
+            }),
+        }
+    }
+
+    /// Return whether `peer` transitioned since this guard was created.
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.inner.invalidated.load(Ordering::Acquire)
+    }
+}
 
 /// Ordered per-session chains of pending fallback-cursor transitions paired with a reverse
 /// `send_id -> (peer, scope)` lookup index.
@@ -137,12 +195,26 @@ impl PendingCursorChains {
         let mut expired_tail = None;
         let mut remove_key = false;
         if let Some(chain) = self.chains.get_mut(&key) {
+            // Any transition whose token is already `ADMITTED` has succeeded on the wire (even if
+            // `on_detached_send_admitted` has not yet acquired `reconcile_cooldowns`): treat it
+            // and all older entries as confirmed rather than rolling them back.
+            if let Some(admitted_pos) = chain.iter().rposition(|t| t.token.is_admitted()) {
+                for confirmed in chain.drain(..=admitted_pos) {
+                    self.send_keys.remove(&confirmed.send_id);
+                }
+            }
             let mut i = 0;
             while let Some(entry) = chain.get(i) {
                 if now_ms.saturating_sub(entry.recorded_at_ms) >= ttl_ms {
+                    if !entry.token.cancel_if_pending() && entry.token.is_admitted() {
+                        for confirmed in chain.drain(..=i) {
+                            self.send_keys.remove(&confirmed.send_id);
+                        }
+                        i = 0;
+                        continue;
+                    }
                     let removed = chain.remove(i);
                     self.send_keys.remove(&removed.send_id);
-                    removed.token.cancel_if_pending();
                     if let Some(next) = chain.get_mut(i) {
                         next.previous_cursor = removed.previous_cursor;
                         next.previous_active_fallback = removed.previous_active_fallback;

@@ -316,6 +316,14 @@ pub(super) enum ChunkSendPermit {
 }
 
 impl ChunkSendPermit {
+    /// Return the optional per-send admission token bound to this permit (if any).
+    fn admission_token(&self) -> Option<&Arc<crate::dht::SendAdmissionToken>> {
+        match self {
+            Self::PeerEpoch { token, .. } => token.as_ref(),
+            Self::Always | Self::StorageSyncRoute { .. } => None,
+        }
+    }
+
     /// Pin all peers in `fence` against unrelated FIFO epoch eviction.
     fn pin_fence(
         dht: &Arc<PeerRing>,
@@ -655,8 +663,17 @@ fn build_transport_send_permit(
     let final_detached_admission = detached_admission.cloned();
     SendPermit::new(move || ctx.admits_with(|| true)).with_irrevocable_guard(move |claim| {
         let mut claimed = false;
+        let mut newly_claimed_token = false;
         let mut newly_detached = false;
         let _permitted = guard_ctx.admits_with(|| {
+            if guard_ctx.enforce_epoch_fence {
+                if let Some(token) = guard_ctx.route.admission_token() {
+                    let Some(newly) = token.try_claim_first_frame() else {
+                        return false;
+                    };
+                    newly_claimed_token = newly;
+                }
+            }
             if let Some(admission) = &final_detached_admission {
                 let Some(detached_claim) = admission.try_mark_irrevocable() else {
                     return false;
@@ -666,9 +683,16 @@ fn build_transport_send_permit(
             claimed = claim.try_claim();
             claimed
         });
-        if !claimed && newly_detached {
-            if let Some(admission) = &final_detached_admission {
-                admission.rollback_irrevocable_send();
+        if !claimed {
+            if newly_claimed_token {
+                if let Some(token) = guard_ctx.route.admission_token() {
+                    token.rollback_first_frame_claim();
+                }
+            }
+            if newly_detached {
+                if let Some(admission) = &final_detached_admission {
+                    admission.rollback_irrevocable_send();
+                }
             }
         }
     })
