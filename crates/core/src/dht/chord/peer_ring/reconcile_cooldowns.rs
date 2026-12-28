@@ -939,7 +939,9 @@ impl PeerRing {
                 .map_err(|_| Error::LockPoisoned)?;
             cooldowns.revoke_cancelled_send(token.id(), sample);
             if let Some(rollback) = cooldowns.take_pending_cursor_rollback(token.id()) {
-                restore_fallback_cursor_if_matching(&mut sessions, rollback);
+                if restore_fallback_cursor_if_matching(&mut sessions, rollback) {
+                    cooldowns.bump_session_revision(rollback.key);
+                }
             }
         }
         Ok(())

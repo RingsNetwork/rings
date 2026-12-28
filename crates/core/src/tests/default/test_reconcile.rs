@@ -1070,10 +1070,10 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
                 else {
                     break;
                 };
-                node_b
-                    .dht()
-                    .commit_ingested_reconcile_session(ingested.deferred_session, None)?;
                 if commit_cooldowns {
+                    node_b
+                        .dht()
+                        .commit_ingested_reconcile_session(ingested.deferred_session, None)?;
                     let a_epoch = node_b.dht().peer_topology_epoch(node_a.did())?;
                     node_b.dht().record_divergent_reconcile_pulls(
                         node_a.did(),
@@ -1081,6 +1081,29 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
                         ingested.fenced_now_ms,
                         a_epoch,
                         None,
+                    )?;
+                } else {
+                    // Exercise real provisional pull arming followed by detached-send cancellation
+                    // so the test fails if cancellation does not revoke the provisional cooldown.
+                    let pending = crate::dht::SendAdmissionToken::for_peer_epoch(
+                        node_a.did(),
+                        ingested.origin_epoch,
+                    );
+                    node_b.dht().commit_ingested_reconcile_session(
+                        ingested.deferred_session,
+                        Some(&pending),
+                    )?;
+                    node_b.dht().record_divergent_reconcile_pulls(
+                        node_a.did(),
+                        &ingested.divergent_affine_keys,
+                        ingested.fenced_now_ms,
+                        ingested.origin_epoch,
+                        Some(&pending),
+                    )?;
+                    node_b.dht().on_detached_send_cancelled(
+                        node_a.did(),
+                        uuid::Uuid::nil(),
+                        Some(&pending),
                     )?;
                 }
                 wanted.extend(ingested.request.wanted_keys.iter().copied());

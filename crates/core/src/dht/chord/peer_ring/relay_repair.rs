@@ -14,7 +14,6 @@ use super::reconcile_model;
 use super::reconcile_model::ReconcileRoundPlan;
 use super::reconcile_model::SessionEffect;
 use super::reconcile_model::SketchPrecheck;
-use super::reconcile_session_commit::effect_supersedes_fallback_cursor;
 pub(crate) use super::reconcile_session_commit::DeferredReconcileSession;
 use super::PeerRing;
 use crate::algebra::ReconcileItem;
@@ -178,36 +177,6 @@ impl PeerRing {
                 }
             }
         }
-    }
-
-    /// Apply a pure [`SessionEffect`] to [`Self::reconcile_sessions`] atomically iff `key.0`'s
-    /// peer topology epoch is still `expected_epoch`, returning `Ok(false)` if the peer
-    /// transitioned in flight (strict lock order: `reconcile_cooldowns -> reconcile_sessions`).
-    fn commit_session_effect(
-        &self,
-        key: (Did, ReconcileScope),
-        pinned: bool,
-        expected_epoch: u64,
-        effect: SessionEffect,
-    ) -> Result<bool> {
-        let mut cooldowns = self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        if cooldowns.active_peer_epoch(key.0) != Some(expected_epoch) {
-            return Ok(false);
-        }
-        if !matches!(effect, SessionEffect::Unchanged) {
-            cooldowns.bump_session_revision(key);
-            if effect_supersedes_fallback_cursor(&effect) {
-                cooldowns.invalidate_pending_cursor_rollbacks(key);
-            }
-            self.reconcile_sessions
-                .lock()
-                .map_err(|_| Error::LockPoisoned)?
-                .apply(key, pinned, effect);
-        }
-        Ok(true)
     }
 
     /// Atomically capture `(snapshot, pinned, origin_epoch)` for an inbound sketch.
@@ -780,7 +749,13 @@ impl PeerRing {
                 fallback_pages_remaining,
             } => {
                 let Some(plan) = self
-                    .evaluate_local_items_round(ctx, sketch, fallback_pages_remaining, resume_after)
+                    .evaluate_local_items_round(
+                        ctx,
+                        sketch,
+                        fallback_pages_remaining,
+                        resume_after,
+                        session_revision,
+                    )
                     .await?
                 else {
                     return Ok(None);
@@ -801,6 +776,7 @@ impl PeerRing {
         sketch: &EntryReconcileSketch,
         fallback_pages_remaining: Option<u16>,
         resume_after: Option<Did>,
+        expected_session_revision: u64,
     ) -> Result<Option<ReconcileRoundPlan>> {
         let session_key = (ctx.sender, sketch.scope);
         let local_items = self.read_local_reconcile_items(ctx, sketch.scope).await?;
@@ -816,11 +792,16 @@ impl PeerRing {
                 ) {
                     Some(plan) => Ok(Some(plan)),
                     None => {
-                        let _ = self.commit_session_effect(
-                            session_key,
-                            ctx.pinned,
-                            ctx.origin_epoch,
-                            SessionEffect::Remove,
+                        let _ = self.commit_ingested_reconcile_session(
+                            Some(DeferredReconcileSession {
+                                session_key,
+                                pinned: ctx.pinned,
+                                origin_epoch: ctx.origin_epoch,
+                                report_hop_epoch: ctx.report_hop_epoch,
+                                expected_session_revision,
+                                effect: SessionEffect::Remove,
+                            }),
+                            None,
                         )?;
                         Ok(None)
                     }
@@ -832,11 +813,16 @@ impl PeerRing {
             } => {
                 let decoder = Box::new(RibltDecoder::from_local_items(local_items));
                 if decoder.local_fingerprint() == sketch.fingerprint {
-                    let _ = self.commit_session_effect(
-                        session_key,
-                        ctx.pinned,
-                        ctx.origin_epoch,
-                        SessionEffect::Remove,
+                    let _ = self.commit_ingested_reconcile_session(
+                        Some(DeferredReconcileSession {
+                            session_key,
+                            pinned: ctx.pinned,
+                            origin_epoch: ctx.origin_epoch,
+                            report_hop_epoch: ctx.report_hop_epoch,
+                            expected_session_revision,
+                            effect: SessionEffect::Remove,
+                        }),
+                        None,
                     )?;
                     return Ok(None);
                 }
