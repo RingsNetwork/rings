@@ -906,9 +906,9 @@ impl SwarmTransport {
             .await?;
         let permit = if message_kind.requires_storage_route() {
             let message = payload.transaction.data::<Message>()?;
-            ChunkSendPermit::for_message(self.dht.clone(), did, &message, expected_peer_epoch)
+            ChunkSendPermit::for_message(self.dht.clone(), did, &message, expected_peer_epoch)?
         } else {
-            ChunkSendPermit::Always
+            ChunkSendPermit::for_peer_epoch(self.dht.clone(), expected_peer_epoch)?
         };
         let admitted = self
             .connection_for_send(

@@ -16,7 +16,6 @@ use crate::dht::StorageSyncDestination;
 use crate::error::Result;
 use crate::message::effects::core_actor_steps;
 use crate::message::effects::yield_core_actor_step;
-use crate::message::effects::CoreEffect;
 use crate::message::handlers::HandlerContext;
 use crate::message::types::EntryReconcileRequest;
 use crate::message::types::EntryReconcileSketch;
@@ -155,12 +154,12 @@ pub(super) async fn handle_reconcile_request(
             context.now_ms(),
         )
         .await?;
+    let egress = handler.transport.protocol_egress();
     if !copies.is_empty() {
         let copy = PeerRingAction::sync_entries_for_repair(
             StorageSyncDestination::PhysicalOwner(requester),
             copies,
         );
-        let egress = handler.transport.protocol_egress();
         for (delivery, has_next) in core_actor_steps(copy.coalesced_storage_sync_deliveries()?) {
             if requester_guard.is_invalidated() {
                 return Ok(());
@@ -175,10 +174,7 @@ pub(super) async fn handle_reconcile_request(
             } else {
                 Vec::new()
             };
-            let token = std::sync::Arc::new(match owner_epoch {
-                Some(epoch) => crate::dht::SendAdmissionToken::for_peer_epoch(requester, epoch),
-                None => crate::dht::SendAdmissionToken::new(),
-            });
+            let token = reconcile_send_token(requester, owner_epoch);
             let tracked_egress = egress.with_admission_token(&token);
             let outcome = handler
                 .transport
@@ -208,12 +204,26 @@ pub(super) async fn handle_reconcile_request(
             return Ok(());
         }
         let msg = Message::EntrySync(EntrySync::ReconcileSketch(sketch));
-        let effect = if peer_connected {
-            CoreEffect::send_direct_message(msg, requester)
+        // Bind continuation sketch dispatch to `owner_epoch` so a requester disconnect/rejoin
+        // during async sequence reservation or queueing never sends a stale session's sketch.
+        let token = reconcile_send_token(requester, owner_epoch);
+        let tracked_egress = egress.with_admission_token(&token);
+        if peer_connected {
+            let _ = tracked_egress.send_direct_message(msg, requester).await?;
         } else {
-            CoreEffect::send_report_message(ctx, msg)
-        };
-        handler.run_effects([effect]).await?;
+            tracked_egress.send_report_message(ctx, msg).await?;
+        }
     }
     Ok(())
+}
+
+/// Allocate a per-send admission token optionally fenced to `(peer, owner_epoch)`.
+fn reconcile_send_token(
+    peer: Did,
+    owner_epoch: Option<u64>,
+) -> Arc<crate::dht::SendAdmissionToken> {
+    Arc::new(match owner_epoch {
+        Some(epoch) => crate::dht::SendAdmissionToken::for_peer_epoch(peer, epoch),
+        None => crate::dht::SendAdmissionToken::new(),
+    })
 }

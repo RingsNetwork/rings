@@ -178,7 +178,7 @@ pub(crate) struct ReverseReconcileCandidate {
     pub(crate) owner_epoch: u64,
     /// Shared RAII guard keeping `sender`'s epoch pinned against unrelated FIFO eviction until
     /// `send_reverse_reconcile_repairs` finishes.
-    _sender_guard: Option<std::sync::Arc<crate::dht::PeerTransitionGuard>>,
+    _sender_guard: Option<crate::dht::PeerTransitionGuard>,
     /// Locally joined entry to push back to the sender if not cooled down.
     pub(crate) entry: Entry,
 }
@@ -194,7 +194,7 @@ pub(crate) struct StorageSyncBatch<'data> {
     /// Ephemeral RAII sender-specific transition guard set by `bump_peer_epochs` if `sender`
     /// leaves or changes membership during validation/persistence (zero retained epoch allocation,
     /// auto-removed on drop).
-    sender_guard: Option<std::sync::Arc<crate::dht::PeerTransitionGuard>>,
+    sender_guard: Option<crate::dht::PeerTransitionGuard>,
     /// Lazily committed sender epoch allocated only once a persisted entry needs dominance/repair.
     committed_sender_epoch: Option<u64>,
     /// True once `sender_invalidated` was observed tripped during this batch.
@@ -247,10 +247,7 @@ impl<'data> StorageSyncBatch<'data> {
     }
 
     /// Attach an ephemeral RAII sender-specific transition guard before validation/persistence.
-    fn with_sender_guard(
-        mut self,
-        sender_guard: std::sync::Arc<crate::dht::PeerTransitionGuard>,
-    ) -> Self {
+    fn with_sender_guard(mut self, sender_guard: crate::dht::PeerTransitionGuard) -> Self {
         self.sender_guard = Some(sender_guard);
         self
     }
@@ -646,7 +643,7 @@ impl SwarmTransport {
         // Register an ephemeral RAII sender-specific transition guard before validation so
         // rejected/identical batches allocate zero peer epochs, unrelated peer churn never
         // suppresses valid reverse repairs, and the guard cleans itself up on drop.
-        let sender_guard = std::sync::Arc::new(self.dht.watch_peer_transitions(sender)?);
+        let sender_guard = self.dht.watch_peer_transitions(sender)?;
         StorageSyncBatch::new(msg, sender, introducer, self.now_ms())
             .with_sender_guard(sender_guard)
             .run(self)

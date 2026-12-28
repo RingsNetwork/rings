@@ -924,24 +924,29 @@ impl PeerRing {
         {
             return Ok((Vec::new(), None, None));
         }
-        let owner_epoch =
-            if request.scope == ReconcileScope::AffineStorage && !request.wanted_keys.is_empty() {
-                match pre_connection_guard {
-                    Some(guard) => {
-                        let Some(epoch) = self.commit_watched_peer_epoch(requester, guard)? else {
-                            return Ok((Vec::new(), None, None));
-                        };
-                        Some(epoch)
-                    }
-                    None => Some(self.peer_topology_epoch(requester)?),
-                }
-            } else {
-                None
-            };
         let need_items = !matches!(
             request.continuation,
             crate::dht::reconcile::ReconcileContinuation::Complete
         );
+        // Commit `requester`'s epoch whenever we will either record `AffineStorage` push cooldowns
+        // or dispatch a continuation sketch, so both answer batches and continuations stay fenced
+        // through async preparation and frame admission.
+        let need_owner_epoch = (request.scope == ReconcileScope::AffineStorage
+            && !request.wanted_keys.is_empty())
+            || need_items;
+        let owner_epoch = if need_owner_epoch {
+            match pre_connection_guard {
+                Some(guard) => {
+                    let Some(epoch) = self.commit_watched_peer_epoch(requester, guard)? else {
+                        return Ok((Vec::new(), None, None));
+                    };
+                    Some(epoch)
+                }
+                None => Some(self.peer_topology_epoch(requester)?),
+            }
+        } else {
+            None
+        };
         let (copies, items) = match request.scope {
             ReconcileScope::RelayChain => {
                 let mut copies = Vec::new();

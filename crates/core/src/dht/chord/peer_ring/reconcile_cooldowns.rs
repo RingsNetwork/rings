@@ -56,13 +56,9 @@ const MAX_PROVISIONAL_DOMINATED: usize = 256;
 /// Maximum per-peer topology-epoch counters tracked simultaneously.
 const MAX_PEER_TOPOLOGY_EPOCHS: usize = 512;
 
-/// RAII guard tracking whether a specific `peer` underwent a topology transition while an
-/// operation (sketch admission, reconcile answer, or storage-sync batch) was in flight.
-///
-/// Allocates zero retained `peer_epochs` slots and automatically removes its registration (and
-/// empty per-peer bucket) from `ReconcileCooldowns::in_flight_watchers` on drop, error, or
-/// cancellation.
-pub(crate) struct PeerTransitionGuard {
+/// Inner state for [`PeerTransitionGuard`], unregistered from `ReconcileCooldowns` when the last
+/// clone drops.
+struct PeerTransitionGuardInner {
     /// Owning ring whose `reconcile_cooldowns` holds this watcher registration.
     ring: Arc<PeerRing>,
     /// Observed peer identity.
@@ -73,18 +69,29 @@ pub(crate) struct PeerTransitionGuard {
     invalidated: Arc<AtomicBool>,
 }
 
-impl PeerTransitionGuard {
-    /// Return whether `peer` transitioned since this guard was created.
-    pub(crate) fn is_invalidated(&self) -> bool {
-        self.invalidated.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for PeerTransitionGuard {
+impl Drop for PeerTransitionGuardInner {
     fn drop(&mut self) {
         if let Ok(mut cooldowns) = self.ring.reconcile_cooldowns.lock() {
             cooldowns.unwatch_peer_transitions(self.peer, self.id);
         }
+    }
+}
+
+/// Cloneable RAII guard tracking whether a specific `peer` underwent a topology transition while
+/// an operation or detached transfer was in flight, and pinning `peer`'s epoch against unrelated
+/// FIFO eviction until the last clone drops.
+///
+/// Uses `rings_runtime::shared` so wasm32 builds avoid `clippy::arc_with_non_send_sync`.
+#[derive(Clone)]
+pub(crate) struct PeerTransitionGuard {
+    /// Shared inner registration dropped once every holder (handler + detached permit) finishes.
+    inner: Arc<PeerTransitionGuardInner>,
+}
+
+impl PeerTransitionGuard {
+    /// Return whether `peer` transitioned since this guard was created.
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.inner.invalidated.load(Ordering::Acquire)
     }
 }
 
@@ -512,10 +519,12 @@ impl PeerRing {
             .map_err(|_| Error::LockPoisoned)?
             .register_peer_watcher(peer);
         Ok(PeerTransitionGuard {
-            ring: Arc::clone(self),
-            peer,
-            id,
-            invalidated,
+            inner: rings_runtime::shared(PeerTransitionGuardInner {
+                ring: Arc::clone(self),
+                peer,
+                id,
+                invalidated,
+            }),
         })
     }
 

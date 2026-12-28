@@ -281,6 +281,18 @@ pub(crate) enum SendCompletionOutcome {
 pub(super) enum ChunkSendPermit {
     /// Unconditionally permitted for ordinary non-storage-sync messages.
     Always,
+    /// Permitted only while `peer` remains at `epoch` (used for epoch-fenced control messages
+    /// such as reconcile requests and continuation sketches that have no storage-route target).
+    PeerEpoch {
+        /// Shared DHT handle queried to verify `peer`'s active topology epoch.
+        dht: Arc<PeerRing>,
+        /// Peer DID whose topology epoch must remain unchanged through frame admission.
+        peer: Did,
+        /// Captured non-zero topology epoch required for admission.
+        epoch: u64,
+        /// Keeps `peer`'s epoch pinned against FIFO eviction until this transfer finishes.
+        _pin: crate::dht::PeerTransitionGuard,
+    },
     /// Permitted only while the DHT still authorizes forwarding a storage sync to `next_hop`
     /// and any bound `(peer, epoch)` fence has not been invalidated by a peer transition.
     StorageSyncRoute {
@@ -292,25 +304,52 @@ pub(super) enum ChunkSendPermit {
         next_hop: Did,
         /// Optional `(peer, epoch)` fence enforced through async send preparation and admission.
         expected_peer_epoch: Option<(Did, u64)>,
+        /// Keeps the fenced peer's epoch pinned against FIFO eviction until this transfer finishes.
+        _pin: Option<crate::dht::PeerTransitionGuard>,
     },
 }
 
 impl ChunkSendPermit {
+    /// Construct an epoch-only permit when `expected_peer_epoch` is set, or [`Self::Always`].
+    pub(super) fn for_peer_epoch(
+        dht: Arc<PeerRing>,
+        expected_peer_epoch: Option<(Did, u64)>,
+    ) -> Result<Self> {
+        match expected_peer_epoch {
+            Some((peer, epoch)) => {
+                let pin = dht.watch_peer_transitions(peer)?;
+                Ok(Self::PeerEpoch {
+                    dht,
+                    peer,
+                    epoch,
+                    _pin: pin,
+                })
+            }
+            None => Ok(Self::Always),
+        }
+    }
+
     /// Construct the route permit appropriate for sending `message` via `next_hop`.
     pub(super) fn for_message(
         dht: Arc<PeerRing>,
         next_hop: Did,
         message: &Message,
         expected_peer_epoch: Option<(Did, u64)>,
-    ) -> Self {
+    ) -> Result<Self> {
         match message.storage_sync_destination() {
-            Some(destination) => Self::StorageSyncRoute {
-                dht,
-                destination,
-                next_hop,
-                expected_peer_epoch,
-            },
-            None => Self::Always,
+            Some(destination) => {
+                let pin = expected_peer_epoch
+                    .map(|(peer, _)| dht.watch_peer_transitions(peer))
+                    .transpose()?;
+                Ok(Self::StorageSyncRoute {
+                    dht,
+                    destination,
+                    next_hop,
+                    expected_peer_epoch,
+                    _pin: pin,
+                })
+            }
+            None => Self::for_peer_epoch(dht, expected_peer_epoch),
         }
     }
 
@@ -318,11 +357,19 @@ impl ChunkSendPermit {
     fn check(&self) -> std::result::Result<(), ChunkSendCancelReason> {
         match self {
             Self::Always => Ok(()),
+            Self::PeerEpoch {
+                dht, peer, epoch, ..
+            } => match dht.active_peer_topology_epoch(*peer) {
+                Ok(Some(active)) if active == *epoch => Ok(()),
+                Ok(_) => Err(ChunkSendCancelReason::RouteNoLongerPermitted),
+                Err(error) => Err(ChunkSendCancelReason::RouteCheckFailed(error)),
+            },
             Self::StorageSyncRoute {
                 dht,
                 destination,
                 next_hop,
                 expected_peer_epoch,
+                ..
             } => {
                 if let Some((peer, epoch)) = *expected_peer_epoch {
                     match dht.active_peer_topology_epoch(peer) {
@@ -344,11 +391,21 @@ impl ChunkSendPermit {
     fn admits(&self, final_condition: impl FnOnce() -> bool) -> bool {
         match self {
             Self::Always => final_condition(),
+            Self::PeerEpoch {
+                dht, peer, epoch, ..
+            } => matches!(
+                dht.with_topology_state(|_| {
+                    matches!(dht.active_peer_topology_epoch(*peer), Ok(Some(active)) if active == *epoch)
+                        && final_condition()
+                }),
+                Ok(true)
+            ),
             Self::StorageSyncRoute {
                 dht,
                 destination,
                 next_hop,
                 expected_peer_epoch,
+                ..
             } => matches!(
                 dht.with_permitted_storage_sync_route(*destination, *next_hop, || {
                     matches!(dht.peer_epoch_matches(*expected_peer_epoch), Ok(true))
