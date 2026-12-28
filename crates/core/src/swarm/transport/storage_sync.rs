@@ -176,6 +176,9 @@ pub(crate) struct ReverseReconcileCandidate {
     pub(crate) stored_digest: [u8; 32],
     /// Sender peer topology epoch captured before processing the inbound batch.
     pub(crate) owner_epoch: u64,
+    /// Shared RAII guard keeping `sender`'s epoch pinned against unrelated FIFO eviction until
+    /// `send_reverse_reconcile_repairs` finishes.
+    _sender_guard: Option<std::sync::Arc<crate::dht::PeerTransitionGuard>>,
     /// Locally joined entry to push back to the sender if not cooled down.
     pub(crate) entry: Entry,
 }
@@ -191,7 +194,7 @@ pub(crate) struct StorageSyncBatch<'data> {
     /// Ephemeral RAII sender-specific transition guard set by `bump_peer_epochs` if `sender`
     /// leaves or changes membership during validation/persistence (zero retained epoch allocation,
     /// auto-removed on drop).
-    sender_guard: Option<crate::dht::PeerTransitionGuard>,
+    sender_guard: Option<std::sync::Arc<crate::dht::PeerTransitionGuard>>,
     /// Lazily committed sender epoch allocated only once a persisted entry needs dominance/repair.
     committed_sender_epoch: Option<u64>,
     /// True once `sender_invalidated` was observed tripped during this batch.
@@ -244,7 +247,10 @@ impl<'data> StorageSyncBatch<'data> {
     }
 
     /// Attach an ephemeral RAII sender-specific transition guard before validation/persistence.
-    fn with_sender_guard(mut self, sender_guard: crate::dht::PeerTransitionGuard) -> Self {
+    fn with_sender_guard(
+        mut self,
+        sender_guard: std::sync::Arc<crate::dht::PeerTransitionGuard>,
+    ) -> Self {
         self.sender_guard = Some(sender_guard);
         self
     }
@@ -460,6 +466,7 @@ impl<'data> StorageSyncBatch<'data> {
                                     remote_digest,
                                     stored_digest,
                                     owner_epoch,
+                                    _sender_guard: self.sender_guard.clone(),
                                     entry: stored,
                                 });
                             }
@@ -639,7 +646,7 @@ impl SwarmTransport {
         // Register an ephemeral RAII sender-specific transition guard before validation so
         // rejected/identical batches allocate zero peer epochs, unrelated peer churn never
         // suppresses valid reverse repairs, and the guard cleans itself up on drop.
-        let sender_guard = self.dht.watch_peer_transitions(sender)?;
+        let sender_guard = std::sync::Arc::new(self.dht.watch_peer_transitions(sender)?);
         StorageSyncBatch::new(msg, sender, introducer, self.now_ms())
             .with_sender_guard(sender_guard)
             .run(self)
@@ -717,7 +724,10 @@ impl SwarmTransport {
             if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
                 return Ok(());
             }
-            let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::new());
+            let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+                sender,
+                owner_epoch,
+            ));
             let tracked_egress = egress.with_admission_token(&token);
             let outcome = self
                 .send_storage_sync_or_defer(push, &tracked_egress, "reverse_reconcile_repair")
@@ -896,6 +906,13 @@ impl SwarmTransport {
         msg: EntrySyncPush,
         send: StorageSyncSend<'_, '_, D>,
     ) -> Result<StorageSyncOutcome> {
+        let expected_peer_epoch = match send {
+            StorageSyncSend::Egress(egress) => egress.expected_peer_epoch(),
+            StorageSyncSend::Tracked => None,
+        };
+        if !self.dht.peer_epoch_matches(expected_peer_epoch)? {
+            return Ok(StorageSyncOutcome::Deferred);
+        }
         let destination = msg.destination.did();
         match self
             .dht
@@ -916,6 +933,11 @@ impl SwarmTransport {
                         Some(next_hop),
                     )
                     .await?;
+                // Revalidate the bound peer epoch after async sequence reservation so a peer
+                // disconnect/reconnect during `originate` never queues stale work on the replacement.
+                if !self.dht.peer_epoch_matches(expected_peer_epoch)? {
+                    return Ok(StorageSyncOutcome::Deferred);
+                }
                 let tx_id = payload.transaction.tx_id;
                 let records_cleanup_ack = msg.purpose.permits_source_cleanup();
                 if records_cleanup_ack {
@@ -928,9 +950,16 @@ impl SwarmTransport {
                     )?;
                 }
                 let send_outcome = match send {
-                    StorageSyncSend::Egress(egress) => {
-                        egress.send_payload_with_outcome(next_hop, payload).await
-                    }
+                    StorageSyncSend::Egress(egress) => egress
+                        .send_payload_with_outcome(next_hop, payload)
+                        .await
+                        .map(|outcome| {
+                            if egress.admission_token_cancelled() {
+                                SendCompletionOutcome::Cancelled
+                            } else {
+                                outcome
+                            }
+                        }),
                     StorageSyncSend::Tracked => self.send_payload_tracked(payload).await,
                 };
                 match send_outcome {

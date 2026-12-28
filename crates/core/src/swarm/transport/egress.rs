@@ -168,6 +168,18 @@ impl<'transport, D: Discipline> Egress<'transport, D> {
             discipline: PhantomData,
         }
     }
+
+    /// Return the optional `(peer, epoch)` fence bound to this egress's admission token.
+    pub(crate) fn expected_peer_epoch(&self) -> Option<(Did, u64)> {
+        self.admission_token
+            .and_then(|token| token.expected_peer_epoch())
+    }
+
+    /// Return whether this egress's admission token has already been cancelled.
+    pub(crate) fn admission_token_cancelled(&self) -> bool {
+        self.admission_token
+            .is_some_and(|token| token.is_cancelled())
+    }
 }
 
 impl SwarmTransport {

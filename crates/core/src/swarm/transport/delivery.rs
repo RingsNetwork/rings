@@ -281,7 +281,8 @@ pub(crate) enum SendCompletionOutcome {
 pub(super) enum ChunkSendPermit {
     /// Unconditionally permitted for ordinary non-storage-sync messages.
     Always,
-    /// Permitted only while the DHT still authorizes forwarding a storage sync to `next_hop`.
+    /// Permitted only while the DHT still authorizes forwarding a storage sync to `next_hop`
+    /// and any bound `(peer, epoch)` fence has not been invalidated by a peer transition.
     StorageSyncRoute {
         /// Shared DHT handle queried to verify the storage-sync route.
         dht: Arc<PeerRing>,
@@ -289,17 +290,25 @@ pub(super) enum ChunkSendPermit {
         destination: StorageSyncDestination,
         /// Next-hop peer DID authorized at send preparation time.
         next_hop: Did,
+        /// Optional `(peer, epoch)` fence enforced through async send preparation and admission.
+        expected_peer_epoch: Option<(Did, u64)>,
     },
 }
 
 impl ChunkSendPermit {
     /// Construct the route permit appropriate for sending `message` via `next_hop`.
-    pub(super) fn for_message(dht: Arc<PeerRing>, next_hop: Did, message: &Message) -> Self {
+    pub(super) fn for_message(
+        dht: Arc<PeerRing>,
+        next_hop: Did,
+        message: &Message,
+        expected_peer_epoch: Option<(Did, u64)>,
+    ) -> Self {
         match message.storage_sync_destination() {
             Some(destination) => Self::StorageSyncRoute {
                 dht,
                 destination,
                 next_hop,
+                expected_peer_epoch,
             },
             None => Self::Always,
         }
@@ -313,11 +322,21 @@ impl ChunkSendPermit {
                 dht,
                 destination,
                 next_hop,
-            } => match dht.storage_sync_route_still_permits(*destination, *next_hop) {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(ChunkSendCancelReason::RouteNoLongerPermitted),
-                Err(error) => Err(ChunkSendCancelReason::RouteCheckFailed(error)),
-            },
+                expected_peer_epoch,
+            } => {
+                if let Some((peer, epoch)) = *expected_peer_epoch {
+                    match dht.active_peer_topology_epoch(peer) {
+                        Ok(Some(active)) if active == epoch => {}
+                        Ok(_) => return Err(ChunkSendCancelReason::RouteNoLongerPermitted),
+                        Err(error) => return Err(ChunkSendCancelReason::RouteCheckFailed(error)),
+                    }
+                }
+                match dht.storage_sync_route_still_permits(*destination, *next_hop) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(ChunkSendCancelReason::RouteNoLongerPermitted),
+                    Err(error) => Err(ChunkSendCancelReason::RouteCheckFailed(error)),
+                }
+            }
         }
     }
 
@@ -329,8 +348,12 @@ impl ChunkSendPermit {
                 dht,
                 destination,
                 next_hop,
+                expected_peer_epoch,
             } => matches!(
-                dht.with_permitted_storage_sync_route(*destination, *next_hop, final_condition),
+                dht.with_permitted_storage_sync_route(*destination, *next_hop, || {
+                    matches!(dht.peer_epoch_matches(*expected_peer_epoch), Ok(true))
+                        && final_condition()
+                }),
                 Ok(Some(true))
             ),
         }

@@ -75,7 +75,7 @@ pub(crate) struct PeerTransitionGuard {
 
 impl PeerTransitionGuard {
     /// Return whether `peer` transitioned since this guard was created.
-    pub(super) fn is_invalidated(&self) -> bool {
+    pub(crate) fn is_invalidated(&self) -> bool {
         self.invalidated.load(Ordering::Acquire)
     }
 }
@@ -141,20 +141,35 @@ pub(super) struct ReconcileCooldowns {
 }
 
 impl ReconcileCooldowns {
-    /// Allocate a fresh globally unique non-zero epoch for `peer`, evicting the oldest peer if at cap.
+    /// Evict oldest `peer_epochs` entries down to `max_len`, skipping peers currently pinned by
+    /// an active [`PeerTransitionGuard`] so unrelated peer churn never evicts an in-flight epoch.
+    fn evict_idle_peer_epochs(&mut self, max_len: usize) {
+        let mut deferred = Vec::new();
+        while self.peer_epochs.len() > max_len {
+            let Some(oldest) = self.peer_epoch_order.pop_front() else {
+                break;
+            };
+            if self.in_flight_watchers.contains_key(&oldest) {
+                deferred.push(oldest);
+                continue;
+            }
+            self.peer_epochs.remove(&oldest);
+            self.clear_peers_state(&BTreeSet::from([oldest]));
+        }
+        for peer in deferred.into_iter().rev() {
+            self.peer_epoch_order.push_front(peer);
+        }
+    }
+
+    /// Allocate a fresh globally unique non-zero epoch for `peer`, evicting the oldest idle peer
+    /// if at cap.
     fn insert_fresh_peer_epoch(&mut self, peer: Did) -> u64 {
         self.next_peer_epoch = self.next_peer_epoch.saturating_add(1);
         let next = self.next_peer_epoch;
         if self.peer_epochs.remove(&peer).is_some() {
             self.peer_epoch_order.retain(|existing| existing != &peer);
         }
-        while self.peer_epochs.len() >= MAX_PEER_TOPOLOGY_EPOCHS {
-            let Some(oldest) = self.peer_epoch_order.pop_front() else {
-                break;
-            };
-            self.peer_epochs.remove(&oldest);
-            self.clear_peers_state(&BTreeSet::from([oldest]));
-        }
+        self.evict_idle_peer_epochs(MAX_PEER_TOPOLOGY_EPOCHS.saturating_sub(1));
         self.peer_epoch_order.push_back(peer);
         self.peer_epochs.insert(peer, next);
         next
@@ -186,7 +201,8 @@ impl ReconcileCooldowns {
         (id, flag)
     }
 
-    /// Remove an expired watcher registration and drop the peer bucket once empty.
+    /// Remove an expired watcher registration, drop the peer bucket once empty, and trim any
+    /// temporary epoch-table overflow now that the peer is idle.
     fn unwatch_peer_transitions(&mut self, peer: Did, id: u64) {
         let remove_bucket = if let Some(watchers) = self.in_flight_watchers.get_mut(&peer) {
             watchers.retain(|(wid, _)| *wid != id);
@@ -196,6 +212,9 @@ impl ReconcileCooldowns {
         };
         if remove_bucket {
             self.in_flight_watchers.remove(&peer);
+            if self.peer_epochs.len() > MAX_PEER_TOPOLOGY_EPOCHS {
+                self.evict_idle_peer_epochs(MAX_PEER_TOPOLOGY_EPOCHS);
+            }
         }
     }
 
@@ -472,6 +491,14 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?
             .active_peer_epoch(peer))
+    }
+
+    /// Return whether an optional `(peer, epoch)` fence still matches `peer`'s active epoch.
+    pub(crate) fn peer_epoch_matches(&self, expected: Option<(Did, u64)>) -> Result<bool> {
+        match expected {
+            None => Ok(true),
+            Some((peer, epoch)) => Ok(self.active_peer_topology_epoch(peer)? == Some(epoch)),
+        }
     }
 
     /// Register an ephemeral RAII per-peer transition guard without allocating a retained epoch.

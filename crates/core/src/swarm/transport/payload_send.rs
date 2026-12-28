@@ -461,18 +461,14 @@ impl SwarmTransport {
                     QueueAdmission::Tracked,
                     stop_token,
                     None,
+                    None,
                 )
                 .fuse();
             pin_mut!(prepare);
             select! {
                 result = prepare => result?,
                 _ = timeout => {
-                    self.log_tracked_payload_timeout(
-                        did,
-                        tracked_timeout,
-                        cleanup_grace,
-                        completion_bound,
-                    );
+                    self.log_tracked_payload_timeout(did, tracked_timeout, cleanup_grace, completion_bound);
                     return Ok(SendCompletionOutcome::Cancelled);
                 }
             }
@@ -638,6 +634,7 @@ impl SwarmTransport {
                 QueueAdmission::Waiting,
                 timeout_budget,
                 &mut deadline,
+                None,
             )
             .await?
         {
@@ -658,6 +655,7 @@ impl SwarmTransport {
         queue_admission: QueueAdmission,
         timeout_budget: Duration,
         mut deadline: &mut (impl FusedFuture<Output = ()> + Unpin),
+        expected_peer_epoch: Option<(Did, u64)>,
     ) -> Result<Option<EnqueuedDetached>> {
         let admission = DetachedAdmission::new();
         let prepared = {
@@ -668,6 +666,7 @@ impl SwarmTransport {
                     queue_admission,
                     admission.stop_token(),
                     Some(admission.clone()),
+                    expected_peer_epoch,
                 )
                 .fuse();
             pin_mut!(prepare);
@@ -717,13 +716,22 @@ impl SwarmTransport {
         let tx_id = payload.transaction.tx_id;
         let timeout_budget = deadline.unwrap_or_else(first_frame_deadline);
         let mut deadline = Box::pin(sleep(timeout_budget).fuse());
+        let expected = cooldown_token
+            .as_ref()
+            .and_then(|t| t.expected_peer_epoch());
         let Some(enqueued) = self
-            .enqueue_detached(did, payload, admission, timeout_budget, &mut deadline)
+            .enqueue_detached(
+                did,
+                payload,
+                admission,
+                timeout_budget,
+                &mut deadline,
+                expected,
+            )
             .await?
         else {
-            let _ = self
-                .dht
-                .on_detached_send_cancelled(did, tx_id, cooldown_token.as_deref());
+            let tok = cooldown_token.as_deref();
+            drop(self.dht.on_detached_send_cancelled(did, tx_id, tok));
             return Ok(());
         };
         let (local, dht) = (self.dht.did, self.dht.clone());
@@ -736,11 +744,9 @@ impl SwarmTransport {
                 let token = cooldown_token.as_deref();
                 match enqueued.await_admission(deadline).await {
                     Ok(SendCompletionOutcome::Succeeded) => drop(dht.on_detached_send_admitted(token)),
-                    Ok(SendCompletionOutcome::Cancelled) => {
-                        let _ = dht.on_detached_send_cancelled(did, tx_id, token);
-                    }
+                    Ok(SendCompletionOutcome::Cancelled) => drop(dht.on_detached_send_cancelled(did, tx_id, token)),
                     Err(error) => {
-                        let _ = dht.on_detached_send_cancelled(did, tx_id, token);
+                        drop(dht.on_detached_send_cancelled(did, tx_id, token));
                         tracing::warn!(
                             local = %local, peer = %did, error = ?error,
                             "transport backpressure: a queued protocol payload was dropped before its first frame was admitted"
@@ -881,26 +887,26 @@ impl SwarmTransport {
         queue_admission: QueueAdmission,
         stop: StopToken,
         detached_admission: Option<DetachedAdmission>,
+        expected_peer_epoch: Option<(Did, u64)>,
     ) -> Result<Option<PreparedOutboundTransfer>> {
         let completion = queue_admission.completion();
         let preparation = self
             .inspect_outbound_preparation(did, &payload, completion)
             .await?;
-        let message_kind = preparation.message_kind;
-        let wire_bytes = preparation.wire_bytes;
-        let useful_bytes = preparation.useful_bytes;
+        let (message_kind, wire_bytes, useful_bytes) = (
+            preparation.message_kind,
+            preparation.wire_bytes,
+            preparation.useful_bytes,
+        );
         #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
         crate::simulation::record_outbound_submission(preparation.tx_id);
+        let demand = transfer_demand(message_kind, wire_bytes);
         let capacity_permit = self
-            .reserve_outbound_capacity(
-                did,
-                transfer_demand(message_kind, wire_bytes),
-                queue_admission,
-            )
+            .reserve_outbound_capacity(did, demand, queue_admission)
             .await?;
         let permit = if message_kind.requires_storage_route() {
             let message = payload.transaction.data::<Message>()?;
-            ChunkSendPermit::for_message(self.dht.clone(), did, &message)
+            ChunkSendPermit::for_message(self.dht.clone(), did, &message, expected_peer_epoch)
         } else {
             ChunkSendPermit::Always
         };
@@ -911,12 +917,15 @@ impl SwarmTransport {
                 preparation.records_missing_connection_failure,
             )
             .await?;
-        let Some(handle) =
-            admitted.with_current_connection(|_| self.outbound_schedulers.handle(did))?
+        if !self.dht.peer_epoch_matches(expected_peer_epoch)? {
+            return Ok(None);
+        }
+        let Some(handle) = admitted
+            .with_current_connection(|_| self.outbound_schedulers.handle(did))?
+            .transpose()?
         else {
             return Ok(None);
         };
-        let handle = handle?;
         let max_message_size = admitted.connection().max_message_size();
         let (link_wire_bytes, reserves) = if admitted.link_keys().is_some() {
             (payload.wire_size_on_keyed_link()?, WireReserves::PRODUCTION)
@@ -933,28 +942,19 @@ impl SwarmTransport {
         };
         admitted.ensure_current()?;
         tracing::debug!(
-            local = %self.dht.did,
-            next_hop = %preparation.next_hop,
-            destination = %preparation.destination,
-            relay_destination = %preparation.relay_destination,
-            tx_id = %preparation.tx_id,
-            message_kind = message_kind.as_str(),
-            bytes = wire_bytes,
-            max_message_size,
-            framing = ?plan,
+            local = %self.dht.did, next_hop = %preparation.next_hop, destination = %preparation.destination,
+            relay_destination = %preparation.relay_destination, tx_id = %preparation.tx_id,
+            message_kind = message_kind.as_str(), bytes = wire_bytes, max_message_size, framing = ?plan,
             "send payload start"
         );
-        let framed = self.frame_outbound_transfer(
-            OutboundTransferRoute::new(message_kind.class(), did, admitted.clone(), permit),
-            payload,
-            plan,
-            OutboundTransferProperties {
-                useful_bytes,
-                completion,
-                stop,
-                detached_admission,
-            },
-        )?;
+        let route = OutboundTransferRoute::new(message_kind.class(), did, admitted.clone(), permit);
+        let props = OutboundTransferProperties {
+            useful_bytes,
+            completion,
+            stop,
+            detached_admission,
+        };
+        let framed = self.frame_outbound_transfer(route, payload, plan, props)?;
         Ok(Some(PreparedOutboundTransfer {
             admitted,
             handle,
@@ -1126,6 +1126,7 @@ impl SwarmTransport {
                 QueueAdmission::Waiting,
                 admission.stop_token(),
                 Some(admission),
+                None,
             )
             .await?;
         let Some(prepared) = prepared else {
@@ -1148,6 +1149,7 @@ impl SwarmTransport {
                 QueueAdmission::Waiting,
                 admission.stop_token(),
                 Some(admission.clone()),
+                None,
             )
             .await?;
         let Some(prepared) = prepared else {

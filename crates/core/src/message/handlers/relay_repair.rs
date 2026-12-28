@@ -106,9 +106,12 @@ pub(super) async fn handle_reconcile_sketch(
         return Ok(());
     };
     let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(ingested.request));
-    // Allocate a per-send admission token so relayed multi-page requests that reuse `tx_id`
-    // cannot revoke an earlier page's cooldowns when a later page cancels.
-    let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::new());
+    // Allocate a per-send admission token fenced to `origin_epoch` so relayed multi-page requests
+    // that reuse `tx_id` cannot revoke an earlier page's cooldowns when a later page cancels.
+    let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+        origin,
+        ingested.origin_epoch,
+    ));
     let egress = handler.transport.protocol_egress();
     let tracked_egress = egress.with_admission_token(&token);
     if peer_connected {
@@ -159,6 +162,9 @@ pub(super) async fn handle_reconcile_request(
         );
         let egress = handler.transport.protocol_egress();
         for (delivery, has_next) in core_actor_steps(copy.coalesced_storage_sync_deliveries()?) {
+            if requester_guard.is_invalidated() {
+                return Ok(());
+            }
             let push = EntrySyncPush::from_delivery(delivery);
             let pushed_data_keys: Vec<Did> = if owner_epoch.is_some() {
                 push.data
@@ -169,7 +175,10 @@ pub(super) async fn handle_reconcile_request(
             } else {
                 Vec::new()
             };
-            let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::new());
+            let token = std::sync::Arc::new(match owner_epoch {
+                Some(epoch) => crate::dht::SendAdmissionToken::for_peer_epoch(requester, epoch),
+                None => crate::dht::SendAdmissionToken::new(),
+            });
             let tracked_egress = egress.with_admission_token(&token);
             let outcome = handler
                 .transport
@@ -195,6 +204,9 @@ pub(super) async fn handle_reconcile_request(
         }
     }
     if let Some(sketch) = next_sketch {
+        if requester_guard.is_invalidated() {
+            return Ok(());
+        }
         let msg = Message::EntrySync(EntrySync::ReconcileSketch(sketch));
         let effect = if peer_connected {
             CoreEffect::send_direct_message(msg, requester)

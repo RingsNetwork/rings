@@ -259,6 +259,14 @@ impl Stabilizer {
         }
         // Only allocate peer topology epochs for ready `AdditiveRepair` sends that participate
         // in rebroadcast cooldowns; deferred sends and `OwnershipHandoff` never allocate epochs.
+        let _owner_guard = match destination {
+            crate::dht::StorageSyncDestination::PhysicalOwner(owner)
+                if purpose == crate::dht::StorageSyncPurpose::AdditiveRepair =>
+            {
+                Some(self.dht.watch_peer_transitions(owner)?)
+            }
+            _ => None,
+        };
         let expected_route = if purpose == crate::dht::StorageSyncPurpose::AdditiveRepair {
             Some(self.transport.destination_cooldown_route(destination)?)
         } else {

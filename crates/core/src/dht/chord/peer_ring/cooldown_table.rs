@@ -23,6 +23,8 @@ static NEXT_SEND_ADMISSION_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct SendAdmissionToken {
     /// Globally unique per-send identity (non-zero, never reused).
     id: u64,
+    /// Optional `(peer, epoch)` fence enforced through async send preparation and frame admission.
+    expected_peer_epoch: Option<(Did, u64)>,
     /// `0` = pending, `1` = admitted (succeeded), `2` = cancelled/failed.
     state: AtomicU8,
 }
@@ -37,8 +39,19 @@ impl SendAdmissionToken {
 
     /// Allocate a fresh pending admission token for one outbound detached send.
     pub(crate) fn new() -> Self {
+        Self::with_expected_peer_epoch(None)
+    }
+
+    /// Allocate a fresh pending admission token fenced to `peer`'s captured topology `epoch`.
+    pub(crate) fn for_peer_epoch(peer: Did, epoch: u64) -> Self {
+        Self::with_expected_peer_epoch(Some((peer, epoch)))
+    }
+
+    /// Construct a pending admission token with an optional `(peer, epoch)` fence.
+    fn with_expected_peer_epoch(expected_peer_epoch: Option<(Did, u64)>) -> Self {
         Self {
             id: NEXT_SEND_ADMISSION_ID.fetch_add(1, Ordering::Relaxed),
+            expected_peer_epoch,
             state: AtomicU8::new(Self::PENDING),
         }
     }
@@ -46,6 +59,11 @@ impl SendAdmissionToken {
     /// Return this send's unique identity.
     pub(super) const fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Return the optional `(peer, epoch)` fence bound to this send.
+    pub(crate) const fn expected_peer_epoch(&self) -> Option<(Did, u64)> {
+        self.expected_peer_epoch
     }
 
     /// Mark this send as admitted (first frame accepted by transport).
@@ -64,7 +82,7 @@ impl SendAdmissionToken {
     }
 
     /// Return whether this send has already been cancelled or dropped.
-    pub(super) fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::CANCELLED
     }
 }

@@ -920,13 +920,19 @@ impl PeerRing {
             redundancy,
             peer_connected,
             snapshot.as_ref(),
-        )? {
+        )? || pre_connection_guard.is_some_and(PeerTransitionGuard::is_invalidated)
+        {
             return Ok((Vec::new(), None, None));
         }
         let owner_epoch =
             if request.scope == ReconcileScope::AffineStorage && !request.wanted_keys.is_empty() {
                 match pre_connection_guard {
-                    Some(guard) => self.commit_watched_peer_epoch(requester, guard)?,
+                    Some(guard) => {
+                        let Some(epoch) = self.commit_watched_peer_epoch(requester, guard)? else {
+                            return Ok((Vec::new(), None, None));
+                        };
+                        Some(epoch)
+                    }
                     None => Some(self.peer_topology_epoch(requester)?),
                 }
             } else {
@@ -977,6 +983,10 @@ impl PeerRing {
                 _ => (Vec::new(), Vec::new()),
             },
         };
+        // Discard invalidated answers if `requester` transitioned during the async storage scan.
+        if pre_connection_guard.is_some_and(PeerTransitionGuard::is_invalidated) {
+            return Ok((Vec::new(), None, None));
+        }
         let next_sketch = reconcile_model::build_continuation_sketch(
             request.scope,
             request.target_fingerprint,
