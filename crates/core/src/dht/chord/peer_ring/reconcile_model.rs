@@ -59,7 +59,7 @@ const MAX_DOMINATED_DIGEST_ENTRIES: usize = 1024;
 
 /// Idle time-to-live (milliseconds) after which a stalled cached session refreshes from live
 /// local storage on the next round-0 offer.
-const RECONCILE_SESSION_IDLE_TTL_MS: u128 = 60_000;
+pub(super) const RECONCILE_SESSION_IDLE_TTL_MS: u128 = 60_000;
 
 /// Phase-specific state of an active multi-round reconciliation session (`|Rep| == |Spec|`).
 #[derive(Clone, Debug)]

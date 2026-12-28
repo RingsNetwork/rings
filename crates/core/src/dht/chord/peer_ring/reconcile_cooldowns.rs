@@ -22,7 +22,6 @@ use super::cooldown_table::SendAdmissionToken;
 use super::cooldown_table::TwoTierCooldownTable;
 use super::reconcile_session_commit::restore_tail_cursor_transition;
 use super::reconcile_session_commit::PendingCursorChains;
-pub(super) use super::reconcile_session_commit::PendingCursorTransition;
 use super::PeerRing;
 use crate::dht::reconcile::ReconcileScope;
 use crate::dht::reconcile::MAX_RECONCILE_WANTED_KEYS;
@@ -106,7 +105,7 @@ pub(super) struct ReconcileCooldowns {
     /// Insertion-order queue bounding `provisional_dominated` at [`MAX_PROVISIONAL_DOMINATED`].
     provisional_dominated_order: VecDeque<(Did, Did)>,
     /// Ordered per-session chains of pending fallback-cursor transitions.
-    pending_cursor_chains: PendingCursorChains,
+    pub(super) pending_cursor_chains: PendingCursorChains,
     /// Globally monotonic revision counter fencing deferred session commits against concurrent rounds.
     next_session_revision: u64,
     /// Per-`(peer, scope)` revision incremented on every non-`Unchanged` `SessionEffect` apply.
@@ -123,7 +122,7 @@ pub(super) struct ReconcileCooldowns {
     /// Ephemeral per-peer transition flags for currently running operations, cleaned up on `Drop`.
     in_flight_watchers: BTreeMap<Did, Vec<(u64, Arc<AtomicBool>)>>,
     /// Elapsed-time monotonic projection shared by all reconcile/push cooldowns and dominance expiry.
-    elapsed_clock: ElapsedClock,
+    pub(super) elapsed_clock: ElapsedClock,
 }
 
 impl ReconcileCooldowns {
@@ -273,11 +272,6 @@ impl ReconcileCooldowns {
         self.next_session_revision
     }
 
-    /// Invalidate any pending fallback-cursor transition chain for `key`.
-    pub(super) fn invalidate_pending_cursor_rollbacks(&mut self, key: (Did, ReconcileScope)) {
-        self.pending_cursor_chains.invalidate_key(key);
-    }
-
     /// Invalidate any pending fallback-cursor chain and advance session revisions for `peer`
     /// monotonically (when `peer` is tracked) so in-flight sketches that captured revision `0`
     /// before `clear_reconcile_sessions_for_peer` cannot recreate the cleared session afterward.
@@ -288,41 +282,6 @@ impl ReconcileCooldowns {
                 self.bump_session_revision((peer, scope));
             }
         }
-    }
-
-    /// Return whether `key` currently has an unconfirmed pending cursor transition in flight.
-    pub(super) fn has_pending_cursor_transition(&self, key: &(Did, ReconcileScope)) -> bool {
-        self.pending_cursor_chains.has_pending(key)
-    }
-
-    /// Return the last confirmed fallback cursor before any pending transition for `key`.
-    pub(super) fn confirmed_resume_cursor(
-        &self,
-        key: &(Did, ReconcileScope),
-    ) -> Option<Option<Did>> {
-        self.pending_cursor_chains.confirmed_resume_cursor(key)
-    }
-
-    /// Append a pending fallback-cursor transition to `key`'s ordered chain.
-    pub(super) fn record_pending_cursor_transition(
-        &mut self,
-        key: (Did, ReconcileScope),
-        transition: PendingCursorTransition,
-    ) {
-        self.pending_cursor_chains.record(key, transition);
-    }
-
-    /// Confirm `send_id` and invalidate every older pending transition in the same session chain.
-    pub(super) fn confirm_pending_cursor_rollback(&mut self, send_id: u64) {
-        self.pending_cursor_chains.confirm(send_id);
-    }
-
-    /// Cancel `send_id` in its session chain, returning `(key, transition)` if it is the tail.
-    pub(super) fn cancel_pending_cursor_transition(
-        &mut self,
-        send_id: u64,
-    ) -> Option<((Did, ReconcileScope), PendingCursorTransition)> {
-        self.pending_cursor_chains.cancel(send_id)
     }
 
     /// Revoke any provisional pull cooldown, push cooldown, or dominance witness tagged with
@@ -1029,7 +988,9 @@ impl PeerRing {
 mod tests {
     use super::super::reconcile_model::ReconcileSessions;
     use super::super::reconcile_model::SessionPhase;
+    use super::super::reconcile_model::RECONCILE_SESSION_IDLE_TTL_MS;
     use super::super::reconcile_session_commit::effect_supersedes_fallback_cursor;
+    use super::super::reconcile_session_commit::PendingCursorTransition;
     use super::*;
 
     /// Multi-page divergent fallback (two full 512-key pages = 1,024 keys) and scans exceeding
@@ -1180,6 +1141,7 @@ mod tests {
             pinned: true,
             previous_cursor: Some(prev_cursor),
             applied_cursor: Some(advanced_cursor),
+            recorded_at_ms: 1_000,
         });
 
         // 2. A round-0 peeling sketch with a changed fingerprint stores a Peeling session without
@@ -1210,6 +1172,129 @@ mod tests {
         assert!(matches!(
             sessions.entries.get(&key).map(|s| &s.phase),
             Some(SessionPhase::Peeling(_))
+        ));
+    }
+
+    /// A stalled multi-frame pending cursor transition must expire after
+    /// `RECONCILE_SESSION_IDLE_TTL_MS`, rolling back its cursor/active fallback session and
+    /// unblocking subsequent round-0 offers.
+    #[test]
+    fn test_expired_pending_cursor_transition_rolls_back_and_unblocks_restarts() {
+        let peer = Did::from(0x43u32);
+        let key = (peer, ReconcileScope::AffineStorage);
+        let prev_cursor = Did::from(0x11u32);
+        let stalled_cursor = Did::from(0x22u32);
+        let mut sessions = ReconcileSessions::default();
+        let mut cooldowns = ReconcileCooldowns::default();
+
+        sessions.put_fallback_cursor(key, prev_cursor, true);
+        sessions.apply(
+            key,
+            true,
+            super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: crate::algebra::SetFingerprint::EMPTY,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(stalled_cursor),
+                    pages_remaining: 63,
+                },
+                updated_at_ms: 1_000,
+            },
+        );
+        let stalled_send = SendAdmissionToken::new();
+        let t0 = CooldownSample {
+            now_ms: 1_000,
+            allow_rollback_rebase: false,
+        };
+        let recorded_at_ms = cooldowns.advance_elapsed_clock(t0);
+        cooldowns.record_pending_cursor_transition(key, PendingCursorTransition {
+            send_id: stalled_send.id(),
+            pinned: true,
+            previous_cursor: Some(prev_cursor),
+            applied_cursor: Some(stalled_cursor),
+            recorded_at_ms,
+        });
+
+        // Before TTL elapses, the pending transition remains active and intact.
+        let before_ttl = CooldownSample {
+            now_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS - 1,
+            allow_rollback_rebase: false,
+        };
+        assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, before_ttl));
+        assert!(cooldowns.has_pending_cursor_transition(&key));
+        assert_eq!(sessions.fallback_cursor(&key), Some(stalled_cursor));
+
+        // Once TTL elapses, expiration rolls back `stalled_cursor` to `prev_cursor`, clears the
+        // stalled active Fallback session, and clears `has_pending_cursor_transition`.
+        let at_ttl = CooldownSample {
+            now_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+            allow_rollback_rebase: false,
+        };
+        assert!(cooldowns.expire_pending_cursor_transitions(key, &mut sessions, at_ttl));
+        assert!(!cooldowns.has_pending_cursor_transition(&key));
+        assert_eq!(sessions.fallback_cursor(&key), Some(prev_cursor));
+        assert!(!sessions.entries.contains_key(&key));
+        // Late cancellation of the stalled send is a safe no-op.
+        assert!(cooldowns
+            .cancel_pending_cursor_transition(stalled_send.id())
+            .is_none());
+    }
+
+    /// Cancelling a duplicate round-0 reply (`SessionEffect::Unchanged`) while `fallback_cursor`
+    /// is absent (refused/evicted) and an active fallback session holds `expected_after = Some(x)`
+    /// must NOT register a rollback or erase the confirmed active fallback session.
+    #[test]
+    fn test_cancelled_unchanged_duplicate_preserves_confirmed_active_fallback() {
+        let ring = PeerRing::new_with_storage(
+            Did::from(0x01u32),
+            3,
+            Box::new(crate::storage::MemStorage::new()),
+        );
+        let peer = Did::from(0x44u32);
+        let key = (peer, ReconcileScope::AffineStorage);
+        let confirmed_after = Did::from(0x33u32);
+        let origin_epoch = ring.peer_topology_epoch(peer).unwrap();
+
+        // Install a confirmed active Fallback session whose saved cursor was refused/evicted.
+        {
+            let mut sessions = ring.reconcile_sessions.lock().unwrap();
+            sessions.apply(
+                key,
+                false,
+                super::super::reconcile_model::SessionEffect::Store {
+                    remote_fingerprint: crate::algebra::SetFingerprint::EMPTY,
+                    phase: SessionPhase::Fallback {
+                        expected_after: Some(confirmed_after),
+                        pages_remaining: 63,
+                    },
+                    updated_at_ms: 1_000,
+                },
+            );
+            sessions.remove_fallback_cursor(&key);
+            assert_eq!(sessions.fallback_cursor(&key), None);
+        }
+
+        let dup_token = SendAdmissionToken::new();
+        let deferred = super::super::reconcile_session_commit::DeferredReconcileSession {
+            session_key: key,
+            pinned: false,
+            origin_epoch,
+            report_hop_epoch: None,
+            expected_session_revision: 0,
+            effect: super::super::reconcile_model::SessionEffect::Unchanged,
+        };
+        assert!(ring
+            .commit_ingested_reconcile_session(Some(deferred), (&[], 1_000), Some(&dup_token))
+            .unwrap());
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&dup_token))
+            .unwrap();
+
+        let sessions = ring.reconcile_sessions.lock().unwrap();
+        assert!(matches!(
+            sessions.entries.get(&key).map(|s| &s.phase),
+            Some(SessionPhase::Fallback {
+                expected_after: Some(after),
+                ..
+            }) if after == &confirmed_after
         ));
     }
 }

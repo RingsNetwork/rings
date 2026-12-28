@@ -657,14 +657,18 @@ impl PeerRing {
         sketch: &EntryReconcileSketch,
         now_ms: u128,
     ) -> Result<Option<(SketchPrecheck, Option<Did>, u64)>> {
-        let cooldowns = self
+        let sample = self.cooldown_clock_reading(now_ms);
+        let mut cooldowns = self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        let sessions = self
+        let mut sessions = self
             .reconcile_sessions
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
+        if cooldowns.expire_pending_cursor_transitions(*session_key, &mut sessions, sample) {
+            cooldowns.bump_session_revision(*session_key);
+        }
         let precheck = reconcile_model::precheck_sketch(&sessions, session_key, sketch, now_ms)?;
         let is_round_zero_offer = matches!(sketch.payload, ReconcilePayload::Symbols {
             start_index: 0,
