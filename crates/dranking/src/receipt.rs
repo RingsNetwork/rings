@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::algebra::neumaier_sum;
+use crate::algebra::NeumaierAcc;
 use crate::error::DrankingError;
 
 /// Resource-backed service kinds admitted into the propagated DRanking receipt graph.
@@ -120,6 +122,31 @@ pub struct NormalizedMatrix<Id: Ord> {
     rows: BTreeMap<Id, BTreeMap<Id, f64>>,
 }
 
+/// Maximum ULP-scale deserialization drift above `1.0` accepted for a normalized row
+/// before defensive rescaling to strict `sum <= 1.0` (handles default `serde_json`
+/// decimal parsing without `float_roundtrip`, e.g. `[1/13, 12/13]`).
+const ROW_SUM_DESER_TOLERANCE: f64 = 1e-12;
+
+/// Scales down and steps entries by 1 ULP if needed so the compensated row sum
+/// satisfies `neumaier_sum(row) <= 1.0` strictly.
+fn enforce_row_sum_at_most_one<Id: Ord>(row: &mut BTreeMap<Id, f64>) {
+    let norm_sum = neumaier_sum(row.values().copied());
+    if norm_sum > 1.0 {
+        for v in row.values_mut() {
+            *v /= norm_sum;
+        }
+        // Step each positive entry down by 1 ULP until strict `neumaier_sum <= 1.0` holds.
+        while neumaier_sum(row.values().copied()) > 1.0 {
+            for v in row.values_mut() {
+                if *v > 0.0 {
+                    *v = f64::from_bits(v.to_bits().saturating_sub(1));
+                }
+            }
+        }
+        row.retain(|_, v| *v > 0.0);
+    }
+}
+
 impl<Id: Ord> TryFrom<RawNormalizedMatrix<Id>> for NormalizedMatrix<Id> {
     type Error = DrankingError;
 
@@ -127,22 +154,24 @@ impl<Id: Ord> TryFrom<RawNormalizedMatrix<Id>> for NormalizedMatrix<Id> {
         let mut validated = BTreeMap::new();
         for (beneficiary, row) in raw.rows {
             let mut clean_row = BTreeMap::new();
-            let mut sum = 0.0;
+            let mut raw_sum = 0.0;
             for (provider, w) in row {
                 if !w.is_finite() || w < 0.0 {
                     return Err(DrankingError::InvalidWeight(w));
                 }
                 if w > 0.0 {
-                    sum += w;
-                    if !sum.is_finite() {
+                    raw_sum += w;
+                    if !raw_sum.is_finite() {
                         return Err(DrankingError::WeightOverflow);
                     }
                     clean_row.insert(provider, w);
                 }
             }
-            if sum > 1.0 {
+            let sum = neumaier_sum(clean_row.values().copied());
+            if sum > 1.0 + ROW_SUM_DESER_TOLERANCE {
                 return Err(DrankingError::InvalidMatrixRowSum(sum));
             }
+            enforce_row_sum_at_most_one(&mut clean_row);
             if !clean_row.is_empty() {
                 validated.insert(beneficiary, clean_row);
             }
@@ -188,7 +217,7 @@ impl<Id: Ord> NormalizedMatrix<Id> {
     pub fn row_sum(&self, beneficiary: &Id) -> f64 {
         self.rows
             .get(beneficiary)
-            .map(|row| row.values().sum())
+            .map(|row| neumaier_sum(row.values().copied()))
             .unwrap_or(0.0)
     }
 
@@ -252,13 +281,14 @@ fn normalize_row<Id: Ord>(
     row: BTreeMap<Id, f64>,
     w_max: f64,
 ) -> Result<BTreeMap<Id, f64>, DrankingError> {
-    let mut row_sum = 0.0;
+    let mut raw_sum = 0.0;
     for &w in row.values() {
-        row_sum += w;
-        if !row_sum.is_finite() {
+        raw_sum += w;
+        if !raw_sum.is_finite() {
             return Err(DrankingError::WeightOverflow);
         }
     }
+    let row_sum = neumaier_sum(row.values().copied());
     let denom = w_max.max(row_sum);
     if !denom.is_finite() || denom <= 0.0 {
         return Err(DrankingError::WeightOverflow);
@@ -274,21 +304,7 @@ fn normalize_row<Id: Ord>(
 
     // Guard against IEEE-754 rounding pushing `sum(w / denom)` above `1.0`
     // (e.g., 25 equal weights where `25 * (1.0 / 25.0) = 1.0 + 2^-52`).
-    let norm_sum: f64 = norm_row.values().sum();
-    if norm_sum > 1.0 {
-        for v in norm_row.values_mut() {
-            *v /= norm_sum;
-        }
-        // Step each positive entry down by 1 ULP until strict `sum <= 1.0` holds.
-        while norm_row.values().sum::<f64>() > 1.0 {
-            for v in norm_row.values_mut() {
-                if *v > 0.0 {
-                    *v = f64::from_bits(v.to_bits().saturating_sub(1));
-                }
-            }
-        }
-        norm_row.retain(|_, v| *v > 0.0);
-    }
+    enforce_row_sum_at_most_one(&mut norm_row);
 
     Ok(norm_row)
 }
@@ -308,7 +324,7 @@ pub fn aggregate_receipts<Id: Ord + Clone>(
     }
 
     let unique = deduplicate_fail_closed(receipts)?;
-    let mut raw: BTreeMap<Id, BTreeMap<Id, f64>> = BTreeMap::new();
+    let mut raw: BTreeMap<Id, BTreeMap<Id, NeumaierAcc>> = BTreeMap::new();
     for receipt in unique {
         let val = metering.weight(receipt.kind) * receipt.units;
         if !val.is_finite() {
@@ -316,16 +332,20 @@ pub fn aggregate_receipts<Id: Ord + Clone>(
         }
         if val > 0.0 {
             let row = raw.entry(receipt.key.beneficiary.clone()).or_default();
-            let cell = row.entry(receipt.provider.clone()).or_insert(0.0);
-            *cell += val;
-            if !cell.is_finite() {
+            let cell = row.entry(receipt.provider.clone()).or_default();
+            cell.add(val);
+            if !cell.finish().is_finite() {
                 return Err(DrankingError::WeightOverflow);
             }
         }
     }
 
     let mut normalized: BTreeMap<Id, BTreeMap<Id, f64>> = BTreeMap::new();
-    for (beneficiary, row) in raw {
+    for (beneficiary, row_acc) in raw {
+        let row: BTreeMap<Id, f64> = row_acc
+            .into_iter()
+            .map(|(provider, acc)| (provider, acc.finish()))
+            .collect();
         let norm_row = normalize_row(row, w_max)?;
         if !norm_row.is_empty() {
             normalized.insert(beneficiary, norm_row);

@@ -76,6 +76,9 @@ struct RawSimplex<Id: Ord> {
 /// Validated non-negative, unit-mass anchor distribution `s` (`sum s = 1`).
 ///
 /// Invariant: contains only strictly positive (`> 0.0`) entries summing to `1.0`.
+/// Deserialization is bit-for-bit idempotent under lossless IEEE-754 formats (e.g.,
+/// binary encodings or `serde_json` with `float_roundtrip`); lossy decimal parsers may
+/// perturb individual floats by a few ULPs while preserving unit mass.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     try_from = "RawSimplex<Id>",
@@ -117,7 +120,7 @@ impl<Id: Ord + Clone> Anchor<Id> {
         }
         let share = 1.0 / (unique.len() as f64);
         let weights = unique.into_iter().map(|id| (id, share)).collect();
-        Ok(Self { weights })
+        Self::new(weights)
     }
 
     /// Returns the anchor weight `s(id)` (`0.0` if absent).
@@ -141,6 +144,9 @@ impl<Id: Ord + Clone> Anchor<Id> {
 /// Validated non-negative, unit-mass trust distribution `t_k` (`sum t_k = 1`).
 ///
 /// Invariant: contains only strictly positive (`> 0.0`) entries summing to `1.0`.
+/// Deserialization is bit-for-bit idempotent under lossless IEEE-754 formats (e.g.,
+/// binary encodings or `serde_json` with `float_roundtrip`); lossy decimal parsers may
+/// perturb individual floats by a few ULPs while preserving unit mass.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     try_from = "RawSimplex<Id>",
@@ -174,12 +180,12 @@ impl<Id: Ord + Clone> TrustState<Id> {
 
     /// Returns the total mass `sum_v t_k(v)`.
     pub fn total_mass(&self) -> f64 {
-        self.weights.values().sum()
+        neumaier_sum(self.weights.values().copied())
     }
 
     /// Returns the total trust mass held by `subset`.
     pub fn subset_mass(&self, subset: &BTreeSet<Id>) -> f64 {
-        subset.iter().map(|id| self.weight(id)).sum()
+        neumaier_sum(subset.iter().map(|id| self.weight(id)))
     }
 
     /// Returns the number of strictly positive peers in the state carrier.
@@ -196,26 +202,61 @@ impl<Id: Ord + Clone> TrustState<Id> {
     pub fn l1_distance(&self, other: &Self) -> f64 {
         let mut keys: BTreeSet<&Id> = self.weights.keys().collect();
         keys.extend(other.weights.keys());
-        keys.into_iter()
-            .map(|id| (self.weight(id) - other.weight(id)).abs())
-            .sum()
+        neumaier_sum(
+            keys.into_iter()
+                .map(|id| (self.weight(id) - other.weight(id)).abs()),
+        )
     }
 }
 
-/// Validates a simplex map, strips explicit `0.0` entries, and renormalizes to unit mass.
+/// Streaming Neumaier compensated-summation accumulator.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct NeumaierAcc {
+    sum: f64,
+    c: f64,
+}
+
+impl NeumaierAcc {
+    /// Adds one finite value into the compensated sum.
+    pub(crate) fn add(&mut self, x: f64) {
+        let t = self.sum + x;
+        if self.sum.abs() >= x.abs() {
+            self.c += (self.sum - t) + x;
+        } else {
+            self.c += (x - t) + self.sum;
+        }
+        self.sum = t;
+    }
+
+    /// Returns the compensated total.
+    pub(crate) fn finish(self) -> f64 {
+        self.sum + self.c
+    }
+}
+
+/// Computes a compensated (Neumaier) sum to avoid rounding drift on large carriers.
+pub(crate) fn neumaier_sum(values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut acc = NeumaierAcc::default();
+    for x in values {
+        acc.add(x);
+    }
+    acc.finish()
+}
+
+/// Validates a simplex map, strips explicit `0.0` entries, and renormalizes to a unit-mass fixed point.
 fn canonicalize_simplex<Id: Ord>(
     weights: BTreeMap<Id, f64>,
     is_anchor: bool,
 ) -> Result<BTreeMap<Id, f64>, DrankingError> {
     let mut clean = BTreeMap::new();
-    let mut sum = 0.0;
+    let mut raw_sum = 0.0;
     for (id, w) in weights {
         if !w.is_finite() || w < 0.0 {
             return Err(DrankingError::InvalidWeight(w));
         }
         if w > 0.0 {
-            sum += w;
-            if !sum.is_finite() {
+            raw_sum += w;
+            if !raw_sum.is_finite() {
                 return Err(DrankingError::WeightOverflow);
             }
             clean.insert(id, w);
@@ -224,15 +265,30 @@ fn canonicalize_simplex<Id: Ord>(
     if is_anchor && clean.is_empty() {
         return Err(DrankingError::EmptyAnchor);
     }
+    let mut sum = neumaier_sum(clean.values().copied());
     if (sum - 1.0).abs() > MASS_TOLERANCE {
         return Err(DrankingError::NonUnitMass(sum));
     }
-    // Renormalize macroscopic drift (e.g., 2^-31) back to exact unit mass while leaving
-    // ULP-level summation noise untouched so serde round-trips remain bit-for-bit idempotent.
-    let ulp_band = 4.0 * (clean.len() as f64) * f64::EPSILON;
-    if (sum - 1.0).abs() > ulp_band {
-        for w in clean.values_mut() {
-            *w /= sum;
+    // Iteratively renormalize only while doing so strictly reduces `|sum - 1.0|`.
+    // This eliminates macroscopic drift (including `2^-50`) while converging to a
+    // fixed point so repeated construction and serde round-trips remain idempotent.
+    let mut err = (sum - 1.0).abs();
+    for _ in 0..4 {
+        if err == 0.0 {
+            break;
+        }
+        let candidate: Vec<f64> = clean.values().map(|&v| v / sum).collect();
+        let next_sum = neumaier_sum(candidate.iter().copied());
+        let next_err = (next_sum - 1.0).abs();
+        if next_err < err {
+            for (slot, val) in clean.values_mut().zip(candidate) {
+                *slot = val;
+            }
+            clean.retain(|_, v| *v > 0.0);
+            sum = next_sum;
+            err = next_err;
+        } else {
+            break;
         }
     }
     Ok(clean)
@@ -253,31 +309,36 @@ fn collect_universe<Id: Ord + Clone>(
 /// Computes `C_eff^T * t` where `C_eff[b, a] = C[b, a] + (1 - sum_a' C[b, a']) * 1_{a = b}`.
 ///
 /// Unspent row budget stays on signer `b` rather than evaporating or collapsing into seeds.
+/// Uses compensated summation for both row sums and per-destination flux accumulation so
+/// wide graphs do not incur artificial self-retention or fan-in precision loss.
 pub(crate) fn self_retain_flux<Id: Ord + Clone>(
     matrix: &NormalizedMatrix<Id>,
     state: &TrustState<Id>,
 ) -> BTreeMap<Id, f64> {
-    let mut flux: BTreeMap<Id, f64> = BTreeMap::new();
+    let mut flux: BTreeMap<Id, NeumaierAcc> = BTreeMap::new();
     for (b, &tb) in &state.weights {
         if tb <= 0.0 {
             continue;
         }
-        let mut row_sum = 0.0;
-        if let Some(row) = matrix.row(b) {
+        let row_sum = if let Some(row) = matrix.row(b) {
             for (a, &edge_weight) in row {
-                row_sum += edge_weight;
                 if edge_weight > 0.0 {
-                    *flux.entry(a.clone()).or_insert(0.0) += edge_weight * tb;
+                    flux.entry(a.clone()).or_default().add(edge_weight * tb);
                 }
             }
-        }
+            neumaier_sum(row.values().copied())
+        } else {
+            0.0
+        };
         // Clamp defect at 0.0 to guard against floating-point rounding above 1.0.
         let defect = (1.0 - row_sum).max(0.0);
         if defect > 0.0 {
-            *flux.entry(b.clone()).or_insert(0.0) += defect * tb;
+            flux.entry(b.clone()).or_default().add(defect * tb);
         }
     }
-    flux
+    flux.into_iter()
+        .map(|(id, acc)| (id, acc.finish()))
+        .collect()
 }
 
 /// Applies one epoch of the self-retaining damped trust operator (`selfRetainingStep`):
@@ -314,11 +375,12 @@ fn renormalize_surviving_anchor<Id: Ord + Clone>(
     anchor: &Anchor<Id>,
     blocklist: &BTreeSet<Id>,
 ) -> Result<BTreeMap<Id, f64>, DrankingError> {
-    let surviving_mass: f64 = anchor
-        .iter()
-        .filter(|(id, _)| !blocklist.contains(*id))
-        .map(|(_, w)| w)
-        .sum();
+    let surviving_mass = neumaier_sum(
+        anchor
+            .iter()
+            .filter(|(id, _)| !blocklist.contains(*id))
+            .map(|(_, w)| w),
+    );
     if surviving_mass <= 0.0 {
         return Err(DrankingError::AllAnchorsRevoked);
     }
@@ -354,40 +416,46 @@ pub fn blocklisted_self_retaining_step<Id: Ord + Clone>(
     let gamma = params.gamma();
 
     // Forfeited mass from revoked peers is redirected to `s_act` to preserve unit mass.
-    let slashed_mass: f64 = state
-        .iter()
-        .filter(|(id, _)| blocklist.contains(*id))
-        .map(|(_, w)| w)
-        .sum();
+    let slashed_mass = neumaier_sum(
+        state
+            .iter()
+            .filter(|(id, _)| blocklist.contains(*id))
+            .map(|(_, w)| w),
+    );
 
     // Compute `K^T * t'` where `K = selfRetainMat(C|_{U x U})`.
-    let mut flux: BTreeMap<Id, f64> = BTreeMap::new();
-    let mut flow_total = 0.0;
+    let mut flux_acc: BTreeMap<Id, NeumaierAcc> = BTreeMap::new();
     for (b, &tb) in &state.weights {
         if tb <= 0.0 || blocklist.contains(b) {
             continue;
         }
-        let mut restricted_row_sum = 0.0;
-        if let Some(row) = matrix.row(b) {
+        let restricted_row_sum = if let Some(row) = matrix.row(b) {
             for (a, &edge_weight) in row {
                 if blocklist.contains(a) || edge_weight <= 0.0 {
                     continue;
                 }
-                restricted_row_sum += edge_weight;
-                let contrib = edge_weight * tb;
-                *flux.entry(a.clone()).or_insert(0.0) += contrib;
-                flow_total += contrib;
+                flux_acc.entry(a.clone()).or_default().add(edge_weight * tb);
             }
-        }
+            neumaier_sum(
+                row.iter()
+                    .filter(|(a, &edge_weight)| !blocklist.contains(*a) && edge_weight > 0.0)
+                    .map(|(_, &edge_weight)| edge_weight),
+            )
+        } else {
+            0.0
+        };
         // Self-retention applies on unslashed `b` using the restricted row defect.
         let defect = (1.0 - restricted_row_sum).max(0.0);
         if defect > 0.0 {
-            let contrib = defect * tb;
-            *flux.entry(b.clone()).or_insert(0.0) += contrib;
-            flow_total += contrib;
+            flux_acc.entry(b.clone()).or_default().add(defect * tb);
         }
     }
 
+    let flux: BTreeMap<Id, f64> = flux_acc
+        .into_iter()
+        .map(|(id, acc)| (id, acc.finish()))
+        .collect();
+    let flow_total = neumaier_sum(flux.values().copied());
     let unpropagated = (1.0 - flow_total).max(0.0);
     let universe = collect_universe(state, anchor, matrix);
     let mut next = BTreeMap::new();

@@ -333,7 +333,7 @@ mod tests {
             Err(DrankingError::ZeroQuantizedTotal | DrankingError::CandidateMassTooSmall { .. })
         ));
 
-        // Scales above 2^53 are rejected to preserve exact f64 representation and prevent overflow.
+        // Scales above MAX_QUANTIZE_SCALE are rejected to keep quantization error well below 1 unit.
         assert!(matches!(
             quantize_global(&state, u64::MAX),
             Err(DrankingError::ScaleOutOfRange { .. })
@@ -411,37 +411,96 @@ mod tests {
         )
         .is_err());
 
-        // Simplex serde round-trip must be bit-for-bit idempotent (preserving [2, 3, 2] at M=7).
+        // Direct canonicalization is bit-for-bit idempotent (preserving lossless round-trips).
+        // Under default `serde_json` (without `float_roundtrip`), decimal parsing may perturb
+        // individual floats by a few ULPs while preserving all simplex invariants.
         let mut map = BTreeMap::new();
         map.insert(0u8, 2.0 / 7.0);
         map.insert(1u8, 3.0 / 7.0);
         map.insert(2u8, 2.0 / 7.0);
         let state = TrustState::new(map)?;
+        let rebuilt = TrustState::new(state.iter().map(|(&k, v)| (k, v)).collect())?;
+        assert_eq!(state, rebuilt);
         let json = serde_json::to_string(&state).map_err(|_| DrankingError::WeightOverflow)?;
         let decoded: TrustState<u8> =
             serde_json::from_str(&json).map_err(|_| DrankingError::WeightOverflow)?;
-        assert_eq!(state, decoded);
-        let q = quantize_global(&decoded, 7)?;
-        assert_eq!((q.weight(&0), q.weight(&1), q.weight(&2)), (2, 3, 2));
+        assert!((decoded.total_mass() - 1.0).abs() <= 4.0 * f64::EPSILON);
+        let q_dec = quantize_global(&decoded, 7)?;
+        assert!(q_dec.total() >= 7 - 3 && q_dec.total() <= 7);
 
-        // Macroscopic drift within 1e-9 (e.g. 2^-31) is renormalized so M = 2^33 quantization
-        // never exceeds scale and always survives serde round-trip.
-        let drift = f64::from(1u32) / f64::from(1u32 << 31);
-        for delta in [drift, -drift] {
+        let mut map11 = BTreeMap::new();
+        map11.insert(0u8, 1.0 / 11.0);
+        map11.insert(1u8, 10.0 / 11.0);
+        let state11 = TrustState::new(map11)?;
+        let rebuilt11 = TrustState::new(state11.iter().map(|(&k, v)| (k, v)).collect())?;
+        assert_eq!(state11, rebuilt11);
+        assert_eq!(
+            quantize_global(&state11, 11)?,
+            quantize_global(&rebuilt11, 11)?
+        );
+
+        // Macroscopic and tiny drifts (2^-31 and 2^-50) are renormalized to a unit-mass fixed
+        // point so quantization at MAX_QUANTIZE_SCALE always satisfies `M - N <= total <= M`.
+        let drift_31 = 1.0_f64 / f64::from(1u32 << 31);
+        let drift_50 = 1.0_f64 / ((1u64 << 50) as f64);
+        for delta in [drift_31, -drift_31, drift_50, -drift_50] {
             let mut m = BTreeMap::new();
             m.insert(0u8, 0.5);
             m.insert(1u8, 0.5 + delta);
             let st = TrustState::new(m)?;
-            let scale = 1u64 << 33;
+            let scale = MAX_QUANTIZE_SCALE;
             let qd = quantize_global(&st, scale)?;
             assert!(qd.total() <= scale);
+            assert!(qd.total() >= scale - 2);
             let q_json = serde_json::to_string(&qd).map_err(|_| DrankingError::WeightOverflow)?;
             let q_back: QuantizedWeights<u8> =
                 serde_json::from_str(&q_json).map_err(|_| DrankingError::WeightOverflow)?;
             assert_eq!(qd, q_back);
         }
 
-        // Lossless float_roundtrip JSON preserves [1/13, 12/13] normalized matrix strictly <= 1.0.
+        // Exact dyadic flooring prevents upward rounding on `Anchor::uniform(0..5)` at
+        // `MAX_QUANTIZE_SCALE - 3` (and `MAX_QUANTIZE_SCALE`), verifying exact per-peer weights.
+        let uniform5 = Anchor::uniform(0u8..5)?.to_initial_state();
+        let all5: BTreeSet<u8> = (0u8..5).collect();
+        for scale in [MAX_QUANTIZE_SCALE, MAX_QUANTIZE_SCALE - 3] {
+            let expected_each = scale / 5;
+            let qg = quantize_global(&uniform5, scale)?;
+            assert!(qg.total() <= scale && qg.total() >= scale - 5);
+            for p in 0u8..5 {
+                assert_eq!(qg.weight(&p), expected_each);
+            }
+            let qc = quantize_candidate_set(&uniform5, &all5, scale)?;
+            assert_eq!(qc, qg);
+        }
+
+        // `Anchor::uniform(0..49)` is canonicalized at construction so rebuilding or
+        // round-tripping never changes quantization at `M = 98`.
+        let uniform49 = Anchor::uniform(0u8..49)?;
+        let u49_state = uniform49.to_initial_state();
+        let u49_rebuilt = TrustState::new(u49_state.iter().map(|(&k, v)| (k, v)).collect())?;
+        assert_eq!(u49_state, u49_rebuilt);
+        assert_eq!(
+            quantize_global(&u49_state, 98)?,
+            quantize_global(&u49_rebuilt, 98)?
+        );
+
+        // Candidate-set precondition uses exact dyadic sum: `[0.5, 1/12, 1/12, 1/12, 1/12]`
+        // has exact stored sum < 5/6, so `M = 6` must reject `|E| = 5`.
+        let mut c_map = BTreeMap::new();
+        c_map.insert(0u8, 0.5);
+        for i in 1u8..=4 {
+            c_map.insert(i, 1.0 / 12.0);
+        }
+        c_map.insert(5u8, 1.0 / 6.0);
+        let c_state = TrustState::new(c_map)?;
+        let c_set: BTreeSet<u8> = (0u8..=4).collect();
+        assert!(matches!(
+            quantize_candidate_set(&c_state, &c_set, 6),
+            Err(DrankingError::CandidateMassTooSmall { .. })
+        ));
+
+        // Default `serde_json` (without `float_roundtrip`) preserves `[1/13, 12/13]` and wide
+        // rows (`[0.5, 20_000 * x, 0.5 - 20_000 * x]`) strictly `<= 1.0` while rejecting violations.
         let m1 = ServiceMetering::new(1.0, 1.0)?;
         let mat13 = aggregate_receipts(
             &[
@@ -454,7 +513,105 @@ mod tests {
         let j13 = serde_json::to_string(&mat13).map_err(|_| DrankingError::WeightOverflow)?;
         let mat13_back: NormalizedMatrix<u8> =
             serde_json::from_str(&j13).map_err(|_| DrankingError::WeightOverflow)?;
-        assert_eq!(mat13, mat13_back);
+        assert!(mat13_back.row_sum(&0) <= 1.0);
+        assert!((mat13_back.get(&0, &1) - mat13.get(&0, &1)).abs() <= 4.0 * f64::EPSILON);
+        assert!((mat13_back.get(&0, &2) - mat13.get(&0, &2)).abs() <= 4.0 * f64::EPSILON);
+
+        // Wide rows with 20,000 tiny entries (`13 * 2^-54` and `15 * 2^-54`) must survive
+        // default JSON round-trip and incur zero artificial self-retention or downscaling.
+        for coeff in [13.0_f64, 15.0_f64] {
+            let x = coeff * 2.0_f64.powi(-54);
+            let mut wide_receipts = Vec::with_capacity(20_002);
+            wide_receipts.push(ValidatedReceipt {
+                key: FreshnessKey {
+                    beneficiary: 0u32,
+                    epoch: 1,
+                    nonce: 0,
+                },
+                provider: 1u32,
+                kind: ServiceKind::Relay,
+                units: 0.5,
+                digest: [1u8; 32],
+            });
+            for i in 2u32..=20_001 {
+                wide_receipts.push(ValidatedReceipt {
+                    key: FreshnessKey {
+                        beneficiary: 0u32,
+                        epoch: 1,
+                        nonce: u64::from(i),
+                    },
+                    provider: i,
+                    kind: ServiceKind::Relay,
+                    units: x,
+                    digest: [2u8; 32],
+                });
+            }
+            wide_receipts.push(ValidatedReceipt {
+                key: FreshnessKey {
+                    beneficiary: 0u32,
+                    epoch: 1,
+                    nonce: 20_002,
+                },
+                provider: 20_002u32,
+                kind: ServiceKind::Relay,
+                units: 0.5 - 20_000.0 * x,
+                digest: [3u8; 32],
+            });
+            let wide_mat = aggregate_receipts(&wide_receipts, m1, 1.0)?;
+            assert!(wide_mat.row_sum(&0) <= 1.0);
+            let wide_json =
+                serde_json::to_string(&wide_mat).map_err(|_| DrankingError::WeightOverflow)?;
+            let wide_back: NormalizedMatrix<u32> =
+                serde_json::from_str(&wide_json).map_err(|_| DrankingError::WeightOverflow)?;
+            assert!(wide_back.row_sum(&0) <= 1.0);
+
+            let wide_params = TrustParams::new(0.5, 0.5)?;
+            let wide_anchor = Anchor::subjective(0u32);
+            let wide_t1 = self_retaining_step(
+                wide_params,
+                &wide_mat,
+                &wide_anchor,
+                &wide_anchor.to_initial_state(),
+            )?;
+            let wide_q = quantize_global(&wide_t1, 32_768)?;
+            assert_eq!(wide_q.weight(&1), 4096);
+        }
+
+        // Fan-in of 20,000 tiny weights into one target peer must preserve exact compensated flux
+        // (`M = 32768` -> target weight `8192`, not `8191`).
+        let x_fanin = 13.0_f64 * 2.0_f64.powi(-54);
+        let mut fanin_state_map = BTreeMap::new();
+        fanin_state_map.insert(0u32, 0.5);
+        for i in 1u32..=20_000 {
+            fanin_state_map.insert(i, x_fanin);
+        }
+        fanin_state_map.insert(20_001u32, 0.5 - 20_000.0 * x_fanin);
+        let fanin_state = TrustState::new(fanin_state_map)?;
+        let target_peer = 99_999u32;
+        let fanin_receipts: Vec<_> = (0u32..=20_001)
+            .map(|b| ValidatedReceipt {
+                key: FreshnessKey {
+                    beneficiary: b,
+                    epoch: 1,
+                    nonce: 1,
+                },
+                provider: target_peer,
+                kind: ServiceKind::Relay,
+                units: 1.0,
+                digest: [4u8; 32],
+            })
+            .collect();
+        let fanin_mat = aggregate_receipts(&fanin_receipts, m1, 1.0)?;
+        let fanin_params = TrustParams::new(0.5, 0.5)?;
+        let fanin_anchor = Anchor::subjective(0u32);
+        let fanin_t1 = self_retaining_step(fanin_params, &fanin_mat, &fanin_anchor, &fanin_state)?;
+        let fanin_q = quantize_global(&fanin_t1, 32_768)?;
+        assert_eq!(fanin_q.weight(&target_peer), 8192);
+
+        assert!(serde_json::from_str::<NormalizedMatrix<u8>>(
+            r#"{"rows":{"0":{"1":0.5,"2":0.500001}}}"#
+        )
+        .is_err());
         Ok(())
     }
 }

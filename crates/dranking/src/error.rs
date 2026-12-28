@@ -49,12 +49,12 @@ pub enum DrankingError {
     #[error("all anchor peers are blocklisted; configure a replacement anchor")]
     AllAnchorsRevoked,
 
-    /// Quantization scale `M` must not exceed `MAX_QUANTIZE_SCALE` (`2^53`).
-    #[error("quantization scale {scale} exceeds exact f64 integer bound {max_scale}")]
+    /// Quantization scale `M` must lie in `1..=MAX_QUANTIZE_SCALE` (`2^40`).
+    #[error("quantization scale {scale} must lie in 1..={max_scale}")]
     ScaleOutOfRange {
         /// Requested fixed-point scale `M`.
         scale: u64,
-        /// Maximum supported exact `f64` integer scale (`2^53`).
+        /// Maximum supported quantization scale (`2^40`).
         max_scale: u64,
     },
 
