@@ -716,9 +716,10 @@ impl SwarmTransport {
         let tx_id = payload.transaction.tx_id;
         let timeout_budget = deadline.unwrap_or_else(first_frame_deadline);
         let mut deadline = Box::pin(sleep(timeout_budget).fuse());
-        let expected = cooldown_token
-            .as_ref()
-            .and_then(|t| t.expected_peer_epoch());
+        let mut guard = self
+            .dht
+            .detached_send_watch_guard(did, tx_id, cooldown_token);
+        let expected = guard.expected_peer_epoch();
         let Some(enqueued) = self
             .enqueue_detached(
                 did,
@@ -730,23 +731,20 @@ impl SwarmTransport {
             )
             .await?
         else {
-            let tok = cooldown_token.as_deref();
-            drop(self.dht.on_detached_send_cancelled(did, tx_id, tok));
             return Ok(());
         };
-        let (local, dht) = (self.dht.did, self.dht.clone());
+        let local = self.dht.did;
         #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
         rings_transport::hot_path::record(rings_transport::hot_path::HotPath::ProtocolSend, 0);
         // The node's watcher watches the admission; an abandoned watch would leave the transfer
         // waiting for credit with no deadline, so it runs inline when no runtime can take it.
         self.admission_watcher
             .watch(Box::pin(async move {
-                let token = cooldown_token.as_deref();
                 match enqueued.await_admission(deadline).await {
-                    Ok(SendCompletionOutcome::Succeeded) => drop(dht.on_detached_send_admitted(token)),
-                    Ok(SendCompletionOutcome::Cancelled) => drop(dht.on_detached_send_cancelled(did, tx_id, token)),
+                    Ok(SendCompletionOutcome::Succeeded) => guard.finish_admitted(),
+                    Ok(SendCompletionOutcome::Cancelled) => guard.finish_cancelled(),
                     Err(error) => {
-                        drop(dht.on_detached_send_cancelled(did, tx_id, token));
+                        guard.finish_cancelled();
                         tracing::warn!(
                             local = %local, peer = %did, error = ?error,
                             "transport backpressure: a queued protocol payload was dropped before its first frame was admitted"

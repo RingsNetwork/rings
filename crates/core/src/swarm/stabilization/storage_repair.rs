@@ -257,21 +257,8 @@ impl Stabilizer {
             self.log_storage_repair_deferred(destination, next_hop, entries, reason);
             return Ok(RepairDeliveryResult::Deferred);
         }
-        // Only allocate peer topology epochs for ready `AdditiveRepair` sends that participate
-        // in rebroadcast cooldowns; deferred sends and `OwnershipHandoff` never allocate epochs.
-        let _owner_guard = match destination {
-            crate::dht::StorageSyncDestination::PhysicalOwner(owner)
-                if purpose == crate::dht::StorageSyncPurpose::AdditiveRepair =>
-            {
-                Some(self.dht.watch_peer_transitions(owner)?)
-            }
-            _ => None,
-        };
-        let expected_route = if purpose == crate::dht::StorageSyncPurpose::AdditiveRepair {
-            Some(self.transport.destination_cooldown_route(destination)?)
-        } else {
-            None
-        };
+        let _pinned_route = self.pin_and_capture_repair_route(purpose, destination, next_hop)?;
+        let expected_route = _pinned_route.as_ref().map(|(route, _)| *route);
         tracing::debug!(
             target: "rings_core::dht::stabilization",
             local = %self.dht.did,
@@ -341,6 +328,40 @@ impl Stabilizer {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Pin the owner and forwarding hop against unrelated FIFO epoch eviction before capturing
+    /// `destination`'s cooldown route for a ready `AdditiveRepair` send.
+    fn pin_and_capture_repair_route(
+        &self,
+        purpose: crate::dht::StorageSyncPurpose,
+        destination: crate::dht::StorageSyncDestination,
+        next_hop: Option<Did>,
+    ) -> Result<
+        Option<(
+            crate::swarm::transport::CooldownRoute,
+            Vec<crate::dht::PeerTransitionGuard>,
+        )>,
+    > {
+        if purpose != crate::dht::StorageSyncPurpose::AdditiveRepair {
+            return Ok(None);
+        }
+        let mut guards = Vec::with_capacity(2);
+        if let crate::dht::StorageSyncDestination::PhysicalOwner(owner) = destination {
+            guards.push(self.dht.watch_peer_transitions(owner)?);
+        }
+        if let Some(hop) = next_hop {
+            if hop != self.dht.did {
+                guards.push(self.dht.watch_peer_transitions(hop)?);
+            }
+        }
+        let route = self.transport.destination_cooldown_route(destination)?;
+        if let Some((bridge, _)) = route.1 {
+            if Some(bridge) != next_hop && bridge != self.dht.did {
+                guards.push(self.dht.watch_peer_transitions(bridge)?);
+            }
+        }
+        Ok(Some((route, guards)))
     }
 
     /// Emit a structured debug log when a storage-repair delivery is deferred.

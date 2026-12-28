@@ -928,12 +928,10 @@ impl PeerRing {
             request.continuation,
             crate::dht::reconcile::ReconcileContinuation::Complete
         );
-        // Commit `requester`'s epoch whenever we will either record `AffineStorage` push cooldowns
-        // or dispatch a continuation sketch, so both answer batches and continuations stay fenced
-        // through async preparation and frame admission.
-        let need_owner_epoch = (request.scope == ReconcileScope::AffineStorage
-            && !request.wanted_keys.is_empty())
-            || need_items;
+        // Commit `requester`'s epoch whenever we will either emit answer batches (any scope) or
+        // dispatch a continuation sketch, so every outbound reply stays fenced through async
+        // sequence reservation, queue preparation, and frame admission.
+        let need_owner_epoch = !request.wanted_keys.is_empty() || need_items;
         let owner_epoch = if need_owner_epoch {
             match pre_connection_guard {
                 Some(guard) => {

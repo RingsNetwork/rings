@@ -306,6 +306,14 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 self.overflow_order.retain(|&(p, _)| !peers.contains(&p));
             }
         }
+        if !self.pending_index.is_empty() {
+            self.pending_index.retain(|_, indexed| {
+                indexed
+                    .keys
+                    .first()
+                    .is_none_or(|&(p, _)| !peers.contains(&p))
+            });
+        }
     }
 
     /// Insert into the overflow tier, reclaiming expired overflow entries at most once per batch
@@ -388,6 +396,11 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
         if let (Some(id), Some(list)) = (send_id, indexed_keys) {
             if !list.is_empty() {
+                if !self.pending_index.is_empty() {
+                    self.pending_index.retain(|_, indexed| {
+                        survives_prune(indexed.sent_at_ms, now_ms, COOLDOWN_MS)
+                    });
+                }
                 self.pending_index
                     .entry(id)
                     .and_modify(|existing| existing.keys.extend(list.iter().copied()))

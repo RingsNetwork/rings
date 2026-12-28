@@ -95,6 +95,56 @@ impl PeerTransitionGuard {
     }
 }
 
+/// Drop-safe guard for a detached send's admission watch: revokes provisional cooldowns and
+/// `pending_index` entries if the watch is cancelled, fails, or is dropped before settling.
+pub(crate) struct DetachedSendWatchGuard {
+    /// Owning ring whose cooldown tables track this detached send.
+    ring: Arc<PeerRing>,
+    /// Next-hop peer DID for the detached send.
+    peer: Did,
+    /// Transaction ID for fallback cancellation bookkeeping.
+    tx_id: uuid::Uuid,
+    /// Per-send admission lifecycle token.
+    token: Option<Arc<SendAdmissionToken>>,
+    /// False once `finish_admitted` or `finish_cancelled` has already settled this send.
+    armed: bool,
+}
+
+impl DetachedSendWatchGuard {
+    /// Return the optional `(peer, epoch)` fence bound to this send's admission token.
+    pub(crate) fn expected_peer_epoch(&self) -> Option<(Did, u64)> {
+        self.token
+            .as_deref()
+            .and_then(SendAdmissionToken::expected_peer_epoch)
+    }
+
+    /// Mark this detached send as admitted and disarm drop-time cancellation.
+    pub(crate) fn finish_admitted(&mut self) {
+        if self.armed {
+            self.armed = false;
+            drop(self.ring.on_detached_send_admitted(self.token.as_deref()));
+        }
+    }
+
+    /// Mark this detached send as cancelled and disarm drop-time cancellation.
+    pub(crate) fn finish_cancelled(&mut self) {
+        if self.armed {
+            self.armed = false;
+            drop(self.ring.on_detached_send_cancelled(
+                self.peer,
+                self.tx_id,
+                self.token.as_deref(),
+            ));
+        }
+    }
+}
+
+impl Drop for DetachedSendWatchGuard {
+    fn drop(&mut self) {
+        self.finish_cancelled();
+    }
+}
+
 /// Provisional semilattice-dominance witness bound to every detached reverse-repair `send_id`
 /// required to deliver `local_digest`, the peer's epoch, and a retry deadline; revoked if ANY
 /// required batch cancels, the peer is replaced, or the retry bound elapses unconfirmed.
@@ -505,6 +555,23 @@ impl PeerRing {
         match expected {
             None => Ok(true),
             Some((peer, epoch)) => Ok(self.active_peer_topology_epoch(peer)? == Some(epoch)),
+        }
+    }
+
+    /// Create a drop-safe watch guard for a detached send so abandoning its admission watch still
+    /// cancels the token and cleans up any provisional cooldowns and `pending_index` entries.
+    pub(crate) fn detached_send_watch_guard(
+        self: &Arc<Self>,
+        peer: Did,
+        tx_id: uuid::Uuid,
+        token: Option<Arc<SendAdmissionToken>>,
+    ) -> DetachedSendWatchGuard {
+        DetachedSendWatchGuard {
+            ring: Arc::clone(self),
+            peer,
+            tx_id,
+            token,
+            armed: true,
         }
     }
 
