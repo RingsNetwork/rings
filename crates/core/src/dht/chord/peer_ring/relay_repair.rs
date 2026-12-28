@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use super::reconcile_cooldowns::SendAdmissionToken;
 use super::reconcile_model;
 use super::reconcile_model::ReconcileRoundPlan;
 use super::reconcile_model::SessionEffect;
@@ -101,6 +102,98 @@ struct InboundReconcileContext<'a> {
 }
 
 impl PeerRing {
+    /// Drop all active RIBLT reconciliation sessions and dominance witnesses for `peer`.
+    pub(super) fn clear_reconcile_sessions_for_peer(&self, peer: Did) -> Result<()> {
+        self.reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .remove_peer(peer);
+        Ok(())
+    }
+
+    /// Record that `local_digest` absorbed `remote_digest` from `peer` at `key` via `Entry::join`
+    /// so subsequent sketches from `peer` offering the same stale `remote_digest` settle silently.
+    ///
+    /// When `expected_owner_epoch` is `Some(epoch)`, validates that `peer` has not been replaced
+    /// since `epoch` was captured (locking `reconcile_cooldowns -> reconcile_sessions` atomically).
+    pub(crate) fn record_dominated_reconcile_digest(
+        &self,
+        peer: Did,
+        key: Did,
+        remote_digest: [u8; 32],
+        local_digest: [u8; 32],
+        expected_owner_epoch: Option<u64>,
+    ) -> Result<()> {
+        if peer == self.did || remote_digest == local_digest {
+            return Ok(());
+        }
+        let _epoch_guard = if let Some(expected_epoch) = expected_owner_epoch {
+            let cooldowns = self
+                .reconcile_cooldowns
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?;
+            if cooldowns.active_peer_epoch(peer) != Some(expected_epoch) {
+                return Ok(());
+            }
+            Some(cooldowns)
+        } else {
+            None
+        };
+        self.reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .record_dominated_digest(peer, key, remote_digest, local_digest);
+        Ok(())
+    }
+
+    /// Record a provisional dominance witness tied to all detached reverse-repair `tokens`,
+    /// `expected_owner_epoch`, and a bounded retry window starting at `now_ms`; automatically
+    /// revoked if any required batch cancels, the peer is replaced, or the window elapses.
+    pub(crate) fn record_provisional_dominated_reconcile_digest(
+        &self,
+        peer: Did,
+        key: Did,
+        digests: ([u8; 32], [u8; 32]),
+        expected_owner_epoch: u64,
+        now_ms: u128,
+        tokens: &[std::sync::Arc<SendAdmissionToken>],
+    ) -> Result<()> {
+        if peer == self.did || digests.0 == digests.1 {
+            return Ok(());
+        }
+        let sample = self.cooldown_clock_reading(now_ms);
+        self.reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .record_provisional_dominated(peer, key, digests, expected_owner_epoch, sample, tokens);
+        Ok(())
+    }
+
+    /// Return whether `(peer, key, remote_digest)` was already proven dominated by `local_digest`.
+    fn is_dominated_reconcile_digest(
+        &self,
+        peer: Did,
+        key: Did,
+        remote_digest: [u8; 32],
+        local_digest: [u8; 32],
+        now_ms: u128,
+    ) -> Result<bool> {
+        if self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .is_dominated_digest(peer, key, remote_digest, local_digest)
+        {
+            return Ok(true);
+        }
+        let sample = self.cooldown_clock_reading(now_ms);
+        Ok(self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .is_provisional_dominated(peer, key, remote_digest, local_digest, sample))
+    }
+
     /// Build a one-shot additive-repair action pushing `joined` back to connected `peer`'s
     /// placements when `joined` strictly dominates the copy `peer` just delivered (#1381, R2-02).
     pub(crate) fn reverse_repair_action_for_peer(
@@ -181,8 +274,12 @@ impl PeerRing {
         Ok(true)
     }
 
-    /// Atomically capture `(snapshot, pinned, origin_epoch)` for an inbound sketch so the
-    /// topology view and peer epoch belong to the exact same membership generation.
+    /// Atomically capture `(snapshot, pinned, origin_epoch)` for an inbound sketch.
+    ///
+    /// Observes `sender`'s existing epoch without allocating before `classify_sketch_peer` so
+    /// rejected sketches from unseen peers can never evict another peer's epoch/cooldowns. If
+    /// `sender` transitioned during classification, rejects the stale attempt cleanly rather than
+    /// retrying with a stale `peer_connected` witness.
     fn admit_sketch_with_epoch(
         &self,
         sender: Did,
@@ -190,22 +287,24 @@ impl PeerRing {
         redundancy: u16,
         peer_connected: bool,
     ) -> Result<Option<(Option<StorageTargetSnapshot>, bool, u64)>> {
-        loop {
-            let epoch_before = self.peer_topology_epoch(sender)?;
-            let snapshot = matches!(scope, ReconcileScope::AffineStorage)
-                .then(|| self.storage_target_snapshot())
-                .transpose()?;
-            let pinned = self.classify_sketch_peer(
-                sender,
-                scope,
-                redundancy,
-                peer_connected,
-                snapshot.as_ref(),
-            )?;
-            if self.peer_topology_epoch(sender)? == epoch_before {
-                return Ok(pinned.map(|is_pinned| (snapshot, is_pinned, epoch_before)));
-            }
-        }
+        let epoch_before = self.active_peer_topology_epoch(sender)?;
+        let snapshot = matches!(scope, ReconcileScope::AffineStorage)
+            .then(|| self.storage_target_snapshot())
+            .transpose()?;
+        let Some(pinned) = self.classify_sketch_peer(
+            sender,
+            scope,
+            redundancy,
+            peer_connected,
+            snapshot.as_ref(),
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(origin_epoch) = self.commit_admitted_peer_epoch(sender, epoch_before)? else {
+            return Ok(None);
+        };
+        Ok(Some((snapshot, pinned, origin_epoch)))
     }
 
     /// Classify whether `sender` may initiate or continue an inbound [`EntryReconcileSketch`],
