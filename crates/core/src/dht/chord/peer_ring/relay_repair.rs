@@ -187,12 +187,13 @@ impl PeerRing {
         {
             return Ok(true);
         }
+        let expected_hop = self.current_forwarding_hop_for_owner(peer)?;
         let sample = self.cooldown_clock_reading(now_ms);
         Ok(self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .is_provisional_dominated(peer, key, remote_digest, local_digest, sample))
+            .is_provisional_dominated(peer, key, remote_digest, local_digest, expected_hop, sample))
     }
 
     /// Advance topology epochs and atomically clear cooldowns, provisional witnesses, and

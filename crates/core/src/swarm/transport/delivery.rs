@@ -372,8 +372,9 @@ impl ChunkSendPermit {
         }
     }
 
-    /// Verify that this permit still allows sending a frame, returning a cancel reason otherwise.
-    fn check(&self) -> std::result::Result<(), ChunkSendCancelReason> {
+    /// Verify that this permit still allows admitting a frame (enforcing both epoch fences and
+    /// storage-sync route authorization).
+    fn check_before_admission(&self) -> std::result::Result<(), ChunkSendCancelReason> {
         match self {
             Self::Always => Ok(()),
             Self::PeerEpoch { dht, fence, .. } => match dht.peer_epoch_matches(Some(*fence)) {
@@ -399,6 +400,27 @@ impl ChunkSendPermit {
                     Err(error) => Err(ChunkSendCancelReason::RouteCheckFailed(error)),
                 }
             }
+        }
+    }
+
+    /// Verify that an already-accepted frame delivery may continue without closing the connection.
+    ///
+    /// Epoch-only changes (such as promoting a connected peer from unreferenced to referenced)
+    /// must NEVER tear down an already-accepted delivery or close a healthy connection; only a
+    /// revoked storage-sync route cancels an accepted delivery.
+    fn check_accepted_delivery(&self) -> std::result::Result<(), ChunkSendCancelReason> {
+        match self {
+            Self::Always | Self::PeerEpoch { .. } => Ok(()),
+            Self::StorageSyncRoute {
+                dht,
+                destination,
+                next_hop,
+                ..
+            } => match dht.storage_sync_route_still_permits(*destination, *next_hop) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(ChunkSendCancelReason::RouteNoLongerPermitted),
+                Err(error) => Err(ChunkSendCancelReason::RouteCheckFailed(error)),
+            },
         }
     }
 
@@ -488,7 +510,7 @@ pub(super) async fn send_data_with_timeout(
         if acceptance.is_irrevocable() {
             return await_irrevocable_send(send, timeout, admitted, did, bytes, context).await;
         }
-        if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop) {
+        if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop, true) {
             if acceptance.try_cancel() {
                 log_chunk_send_cancel(did, context, &reason);
                 return ChunkSendProgress::Cancelled(reason);
@@ -500,7 +522,7 @@ pub(super) async fn send_data_with_timeout(
         select! {
             result = send => {
                 if result.is_err() && !acceptance.is_irrevocable() {
-                    if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop) {
+                    if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop, true) {
                         log_chunk_send_cancel(did, context, &reason);
                         return ChunkSendProgress::Cancelled(reason);
                     }
@@ -644,10 +666,14 @@ pub(super) async fn record_measurement(
 }
 
 /// Check stop token, admission liveness, transport readiness, and route permit for cancellation.
+///
+/// `enforce_epoch_fence` is `true` before irrevocable frame admission and `false` while awaiting
+/// an already-accepted delivery so epoch-only transitions never close healthy connections.
 fn chunk_send_cancel_reason(
     admitted: &AdmittedConnection,
     permit: &ChunkSendPermit,
     stop: &TransferStop,
+    enforce_epoch_fence: bool,
 ) -> Option<ChunkSendCancelReason> {
     if stop.should_stop() {
         return Some(ChunkSendCancelReason::TransferStopped);
@@ -666,7 +692,11 @@ fn chunk_send_cancel_reason(
         return Some(ChunkSendCancelReason::TransportNotReady(readiness));
     }
 
-    permit.check().err()
+    if enforce_epoch_fence {
+        permit.check_before_admission().err()
+    } else {
+        permit.check_accepted_delivery().err()
+    }
 }
 
 /// Emit a structured debug or warning log describing a cancelled chunk send.
@@ -723,7 +753,7 @@ pub(super) async fn await_delivery_or_cancel(
     let stall_deadline = frame_deadline(CHANNEL_DELIVERY_TIMEOUT);
 
     loop {
-        if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop) {
+        if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop, false) {
             return cancel_accepted_delivery(admitted, did, phase, reason).await;
         }
         if delivery_stalled(
@@ -747,7 +777,7 @@ pub(super) async fn await_delivery_or_cancel(
         select! {
             result = delivery => {
                 if result.is_err() {
-                    if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop) {
+                    if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop, false) {
                         return cancel_accepted_delivery(admitted, did, phase, reason).await;
                     }
                 } else {

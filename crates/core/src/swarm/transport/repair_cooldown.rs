@@ -94,13 +94,20 @@ impl StorageRepairCooldowns {
         self.monotonic_ms
     }
 
-    /// Advance `topology_epoch`, clearing `PlacementKey` cooldowns while retaining unexpired
-    /// `PhysicalOwner` cooldowns.
-    fn sync_epoch(&mut self, topology_epoch: u64, now_ms: i64) {
+    /// Advance `topology_epoch`, clearing `PlacementKey` cooldowns and permanently evicting any
+    /// `PhysicalOwner` cooldown whose placement ownership bracket changed so it can never revive
+    /// if ownership later moves back.
+    fn sync_epoch(
+        &mut self,
+        topology_epoch: u64,
+        now_ms: i64,
+        mut ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
+    ) {
         if self.topology_epoch != topology_epoch {
             self.sent.retain(|key, stamp| {
                 matches!(key.destination(), StorageSyncDestination::PhysicalOwner(_))
                     && stamp.survives_prune(now_ms)
+                    && stamp.ownership_fingerprint == ownership_of(key)
             });
             self.topology_epoch = topology_epoch;
         }
@@ -118,11 +125,12 @@ impl StorageRepairCooldowns {
         topology_epoch: u64,
         raw_now_ms: i64,
         allow_rollback_rebase: bool,
-        current_route: CooldownRoute,
-        ownership_fingerprint: u64,
+        expected: (CooldownRoute, u64),
+        ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
     ) -> bool {
+        let (current_route, ownership_fingerprint) = expected;
         let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
-        self.sync_epoch(topology_epoch, now_ms);
+        self.sync_epoch(topology_epoch, now_ms, ownership_of);
         self.sent
             .get(cursor)
             .is_some_and(|stamp| stamp.is_active(now_ms, current_route, ownership_fingerprint))
@@ -135,11 +143,12 @@ impl StorageRepairCooldowns {
         topology_epoch: u64,
         raw_now_ms: i64,
         allow_rollback_rebase: bool,
-        current_route: CooldownRoute,
-        ownership_fingerprint: u64,
+        expected: (CooldownRoute, u64),
+        ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
     ) {
+        let (current_route, ownership_fingerprint) = expected;
         let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
-        self.sync_epoch(topology_epoch, now_ms);
+        self.sync_epoch(topology_epoch, now_ms, ownership_of);
         self.sent.retain(|_, stamp| stamp.survives_prune(now_ms));
         if self.sent.len() >= STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES
             && !self.sent.contains_key(&cursor)
@@ -292,7 +301,8 @@ impl SwarmTransport {
     }
 
     /// Evaluate whether `cursor` is cooled down against a pre-resolved `current_route` and
-    /// `ownership_fingerprint` (computed once per filtering pass from a shared snapshot).
+    /// `ownership_fingerprint`, using `ownership_of` to permanently evict any retained
+    /// `PhysicalOwner` stamps whose ownership bracket changed when `topology_epoch` advances.
     pub(crate) fn is_storage_repair_cooled_down_for_route(
         &self,
         cursor: &StorageSyncDeliveryCursor,
@@ -300,6 +310,7 @@ impl SwarmTransport {
         now_ms: i64,
         current_route: CooldownRoute,
         ownership_fingerprint: u64,
+        ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
     ) -> Result<bool> {
         let sample = self
             .dht
@@ -314,8 +325,8 @@ impl SwarmTransport {
                 topology_epoch,
                 fenced_ms,
                 sample.allow_rollback_rebase,
-                current_route,
-                ownership_fingerprint,
+                (current_route, ownership_fingerprint),
+                ownership_of,
             ))
     }
 
@@ -335,13 +346,22 @@ impl SwarmTransport {
         else {
             return Ok(false);
         };
-        let ownership_fingerprint = self.cursor_ownership_fingerprint(cursor)?;
+        let snapshot = self.dht.storage_target_snapshot()?;
+        let ownership_fingerprint = if matches!(
+            cursor.destination(),
+            StorageSyncDestination::PhysicalOwner(_)
+        ) {
+            snapshot.ownership_fingerprint(cursor.placement_keys())
+        } else {
+            0
+        };
         self.is_storage_repair_cooled_down_for_route(
             cursor,
             topology_epoch,
             now_ms,
             current_route,
             ownership_fingerprint,
+            |key| snapshot.ownership_fingerprint(key.placement_keys()),
         )
     }
 
@@ -367,7 +387,15 @@ impl SwarmTransport {
         if current_route != expected_route {
             return Ok(false);
         }
-        let current_ownership = self.cursor_ownership_fingerprint(&cursor)?;
+        let snapshot = self.dht.storage_target_snapshot()?;
+        let current_ownership = if matches!(
+            cursor.destination(),
+            StorageSyncDestination::PhysicalOwner(_)
+        ) {
+            snapshot.ownership_fingerprint(cursor.placement_keys())
+        } else {
+            0
+        };
         if current_ownership != expected_ownership {
             return Ok(false);
         }
@@ -383,8 +411,8 @@ impl SwarmTransport {
                 topology_epoch,
                 fenced_ms,
                 sample.allow_rollback_rebase,
-                current_route,
-                current_ownership,
+                (current_route, current_ownership),
+                |key| snapshot.ownership_fingerprint(key.placement_keys()),
             );
         Ok(true)
     }
@@ -453,11 +481,19 @@ impl SwarmTransport {
         expected_owner_epoch: u64,
         token: Option<&crate::dht::SendAdmissionToken>,
     ) -> Result<()> {
-        self.record_peer_entry_pushes_sent(
+        let hop_epoch = if token.is_none() {
+            self.destination_cooldown_route(StorageSyncDestination::PhysicalOwner(peer))?
+                .1
+                .filter(|&(hop, _)| hop != peer && hop != self.dht.did)
+        } else {
+            None
+        };
+        self.record_peer_entry_pushes_sent_with_hop(
             peer,
             &[placement_key],
             now_ms,
             expected_owner_epoch,
+            hop_epoch,
             token,
         )
     }

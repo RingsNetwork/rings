@@ -413,13 +413,14 @@ impl ReconcileCooldowns {
     }
 
     /// Return whether `(peer, key, remote_digest)` has an active, unexpired provisional dominance
-    /// witness matching `local_digest` and the peer's (and forwarding hops') current epochs.
+    /// witness matching `local_digest`, `peer`'s epoch, and the currently selected forwarding hop.
     pub(super) fn is_provisional_dominated(
         &mut self,
         peer: Did,
         key: Did,
         remote_digest: [u8; 32],
         local_digest: [u8; 32],
+        expected_hop: Option<Did>,
         sample: CooldownSample,
     ) -> bool {
         let now_ms = self.elapsed_clock.advance(sample);
@@ -430,10 +431,17 @@ impl ReconcileCooldowns {
         self.provisional_dominated
             .get(&(peer, key))
             .is_some_and(|w| {
+                let hop_matches = match expected_hop {
+                    None => w.hop_epochs.is_empty(),
+                    Some(hop) => {
+                        !w.hop_epochs.is_empty()
+                            && w.hop_epochs.iter().all(|&(h, epoch)| {
+                                h == hop && peer_epochs.get(&h).copied() == Some(epoch)
+                            })
+                    }
+                };
                 w.owner_epoch == current_epoch
-                    && w.hop_epochs
-                        .iter()
-                        .all(|&(hop, epoch)| peer_epochs.get(&hop).copied() == Some(epoch))
+                    && hop_matches
                     && w.remote_digest == remote_digest
                     && w.local_digest == local_digest
                     && now_ms >= w.recorded_at_ms
@@ -455,7 +463,7 @@ impl ReconcileCooldowns {
         };
         let peer_epochs = &self.peer_epochs;
         self.divergent_pulls
-            .is_active(peer, key, now_ms, current_epoch, |p| {
+            .is_active(peer, key, now_ms, current_epoch, None, |p| {
                 peer_epochs.get(&p).copied()
             })
     }
@@ -484,11 +492,13 @@ impl ReconcileCooldowns {
     }
 
     /// Return whether an additive data-entry push to `peer` for `placement_key` is still in
-    /// cooldown at `sample` (checking primary per-key state first, then key-specific overflow).
+    /// cooldown at `sample` for the currently selected `expected_hop` (checking primary per-key
+    /// state first, then key-specific overflow).
     pub(super) fn is_peer_entry_push_cooled_down(
         &mut self,
         peer: Did,
         placement_key: Did,
+        expected_hop: Option<Did>,
         sample: CooldownSample,
     ) -> bool {
         let now_ms = self.elapsed_clock.advance(sample);
@@ -496,10 +506,14 @@ impl ReconcileCooldowns {
             return false;
         };
         let peer_epochs = &self.peer_epochs;
-        self.peer_entry_pushes
-            .is_active(peer, placement_key, now_ms, current_epoch, |p| {
-                peer_epochs.get(&p).copied()
-            })
+        self.peer_entry_pushes.is_active(
+            peer,
+            placement_key,
+            now_ms,
+            current_epoch,
+            Some(expected_hop),
+            |p| peer_epochs.get(&p).copied(),
+        )
     }
 
     /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` at `sample`.
@@ -678,20 +692,31 @@ impl PeerRing {
         Ok(())
     }
 
+    /// Return the distinct forwarding hop currently selected for `PhysicalOwner(peer)` (`None`
+    /// when routed directly to `peer` or locally).
+    pub(super) fn current_forwarding_hop_for_owner(&self, peer: Did) -> Result<Option<Did>> {
+        Ok(self
+            .next_hop_for_storage_sync(crate::dht::StorageSyncDestination::PhysicalOwner(peer))?
+            .filter(|&hop| hop != peer && hop != self.did))
+    }
+
     /// Return whether an additive data-entry push to `peer` for `placement_key` is in cooldown
-    /// under the monotonic fenced read clock.
+    /// for the currently selected forwarding route under the monotonic cooldown clock.
     pub(crate) fn is_peer_entry_push_cooled_down(
         &self,
         peer: Did,
         placement_key: Did,
         now_ms: u128,
     ) -> Result<bool> {
+        // Resolve the current forwarding hop under `topology` BEFORE locking `reconcile_cooldowns`
+        // to preserve strict lock ordering (`topology -> reconcile_cooldowns`).
+        let expected_hop = self.current_forwarding_hop_for_owner(peer)?;
         let sample = self.cooldown_clock_reading(now_ms);
         Ok(self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .is_peer_entry_push_cooled_down(peer, placement_key, sample))
+            .is_peer_entry_push_cooled_down(peer, placement_key, expected_hop, sample))
     }
 
     /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` under a single
@@ -809,7 +834,7 @@ mod tests {
             allow_rollback_rebase: false,
         };
         cooldowns.record_peer_entry_pushes_sent(peer, &saturated_keys, t0, epoch, None, None);
-        assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, t0));
+        assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, None, t0));
 
         // Pushing the overflow key arms key-specific overflow throttling without starving other
         // unsent placements for the same peer.
@@ -822,13 +847,13 @@ mod tests {
             None,
             Some(&token),
         );
-        assert!(cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, t0));
-        assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, unsent_overflow_key, t0));
+        assert!(cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, None, t0));
+        assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, unsent_overflow_key, None, t0));
 
         // Cancelling that send revokes the overflow cooldown immediately.
         token.mark_cancelled();
         cooldowns.revoke_cancelled_send(token.id());
-        assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, t0));
+        assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, None, t0));
 
         // A confirmed overflow push stays active for 30 s and expires cleanly afterward.
         let token2 = SendAdmissionToken::new();
@@ -846,11 +871,11 @@ mod tests {
             now_ms: 5_015_000,
             allow_rollback_rebase: false,
         };
-        assert!(cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, t1));
+        assert!(cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, None, t1));
         let t2 = CooldownSample {
             now_ms: 5_200_000,
             allow_rollback_rebase: false,
         };
-        assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, t2));
+        assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, None, t2));
     }
 }

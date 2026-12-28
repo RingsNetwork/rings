@@ -203,15 +203,19 @@ impl CooldownEntry {
         entry
     }
 
-    /// Return whether any confirmed or provisional stamp in this entry is active at `now_ms`.
+    /// Return whether any confirmed or provisional stamp in this entry is active at `now_ms`,
+    /// matching `current_owner_epoch` and (when `check_hop` is `Some(expected)`) the currently
+    /// selected forwarding hop.
     fn is_active(
         &self,
         now_ms: u128,
         current_owner_epoch: u64,
         cooldown_ms: u128,
+        check_hop: Option<Option<Did>>,
         active_epoch: &impl Fn(Did) -> Option<u64>,
     ) -> bool {
         self.owner_epoch == current_owner_epoch
+            && check_hop.is_none_or(|expected| self.hop_epoch.map(|(h, _)| h) == expected)
             && self
                 .hop_epoch
                 .is_none_or(|(hop, epoch)| active_epoch(hop) == Some(epoch))
@@ -436,15 +440,16 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         key: Did,
         now_ms: u128,
         current_epoch: u64,
+        check_hop: Option<Option<Did>>,
         active_epoch: impl Fn(Did) -> Option<u64>,
     ) -> bool {
         let map_key = (peer, key);
         if let Some(entry) = self.primary.get(&map_key) {
-            return entry.is_active(now_ms, current_epoch, COOLDOWN_MS, &active_epoch);
+            return entry.is_active(now_ms, current_epoch, COOLDOWN_MS, check_hop, &active_epoch);
         }
-        self.overflow
-            .get(&map_key)
-            .is_some_and(|entry| entry.is_active(now_ms, current_epoch, COOLDOWN_MS, &active_epoch))
+        self.overflow.get(&map_key).is_some_and(|entry| {
+            entry.is_active(now_ms, current_epoch, COOLDOWN_MS, check_hop, &active_epoch)
+        })
     }
 
     /// Record a batch of keys for `peer` at `now_ms`, updating existing keys in O(log N) and

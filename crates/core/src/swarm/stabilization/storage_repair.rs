@@ -177,14 +177,14 @@ impl Stabilizer {
             };
             let cooled_down = match route {
                 Some(current_route) => {
+                    let snap = match ownership_snapshot {
+                        Some(ref cached) => cached,
+                        None => ownership_snapshot.insert(self.dht.storage_target_snapshot()?),
+                    };
                     let ownership_fingerprint = if matches!(
                         destination,
                         crate::dht::StorageSyncDestination::PhysicalOwner(_)
                     ) {
-                        let snap = match ownership_snapshot {
-                            Some(ref cached) => cached,
-                            None => ownership_snapshot.insert(self.dht.storage_target_snapshot()?),
-                        };
                         snap.ownership_fingerprint(cursor.placement_keys())
                     } else {
                         0
@@ -195,6 +195,7 @@ impl Stabilizer {
                         now_ms,
                         current_route,
                         ownership_fingerprint,
+                        |key| snap.ownership_fingerprint(key.placement_keys()),
                     )?
                 }
                 None => false,
