@@ -51,7 +51,7 @@ const MAX_RECONCILE_SESSIONS: usize = 64;
 const MAX_UNREFERENCED_RECONCILE_SESSIONS: usize = 8;
 
 /// Maximum cursor-paged fallback pages accepted in one reconciliation session (`64 * 512 = 32,768` items).
-const MAX_RECONCILE_FALLBACK_PAGES: u16 = 64;
+pub(super) const MAX_RECONCILE_FALLBACK_PAGES: u16 = 64;
 
 /// Maximum witnessed `(peer, key) -> (remote_digest, local_digest)` semilattice-dominance entries
 /// cached per [`super::PeerRing`] so `local_entry >= remote_entry` never triggers repeated pulls.

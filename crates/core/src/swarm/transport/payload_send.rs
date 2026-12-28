@@ -424,13 +424,13 @@ impl SwarmTransport {
     }
 
     /// Send `payload` under tracked completion semantics with explicit timeout and cleanup budgets.
-    pub(super) async fn send_payload_tracked_with_timeouts(
+    async fn send_payload_tracked_with_timeouts(
         &self,
         payload: MessagePayload,
         tracked_timeout: Duration,
         cleanup_grace: Duration,
         completion_bound: Duration,
-        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        admission: TransferAdmission,
     ) -> Result<SendCompletionOutcome> {
         let did = payload.relay.next_hop;
         let (mut stop, stop_token) = StopOnDrop::new();
@@ -443,7 +443,7 @@ impl SwarmTransport {
                     payload,
                     QueueAdmission::Tracked,
                     stop_token,
-                    TransferAdmission::tracked(expected_peer_epoch),
+                    admission,
                 )
                 .fuse();
             pin_mut!(prepare);
@@ -527,7 +527,7 @@ impl SwarmTransport {
             tracked_timeout,
             grace,
             completion_bound,
-            None,
+            TransferAdmission::tracked(None, None),
         )
         .await
     }
@@ -544,7 +544,7 @@ impl SwarmTransport {
             tracked_timeout,
             grace,
             tracked_timeout.saturating_add(grace),
-            None,
+            TransferAdmission::tracked(None, None),
         )
         .await
     }

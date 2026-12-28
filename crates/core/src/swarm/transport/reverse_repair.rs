@@ -41,18 +41,8 @@ impl SwarmTransport {
         if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
             return Ok(());
         }
-        let redundancy = self.storage_redundancy();
-        let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
-        let mut needs_reverse_did = BTreeSet::new();
-        for candidate in reverse_repairs {
-            let action =
-                self.dht
-                    .reverse_repair_action_for_peer(sender, &candidate.entry, redundancy)?;
-            if !matches!(action, PeerRingAction::None) {
-                needs_reverse_did.insert(candidate.entry.did);
-                reverse_actions.push(action);
-            }
-        }
+        let (reverse_actions, needs_reverse_did) =
+            self.collect_reverse_repair_actions(sender, reverse_repairs)?;
         let egress = self.protocol_egress();
         let mut incomplete_dids = BTreeSet::new();
         let mut sent_tokens_by_did: BTreeMap<Did, Vec<Arc<SendAdmissionToken>>> = BTreeMap::new();
@@ -85,8 +75,12 @@ impl SwarmTransport {
             if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
                 return Ok(());
             }
-            let (token, hop_guard) =
-                self.fenced_push_token(sender, owner_epoch, push.destination)?;
+            let Some((token, hop_guard)) =
+                self.fenced_push_token(sender, owner_epoch, push.destination)?
+            else {
+                incomplete_dids.extend(batch_dids);
+                continue;
+            };
             if let Some(guard) = hop_guard {
                 _hop_guards.push(guard);
             }
@@ -121,6 +115,27 @@ impl SwarmTransport {
             &incomplete_dids,
             &sent_tokens_by_did,
         )
+    }
+
+    /// Build reverse-repair actions for every candidate whose joined entry requires pushing back.
+    fn collect_reverse_repair_actions(
+        &self,
+        sender: Did,
+        reverse_repairs: &[ReverseReconcileCandidate],
+    ) -> Result<(Vec<PeerRingAction>, BTreeSet<Did>)> {
+        let redundancy = self.storage_redundancy();
+        let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
+        let mut needs_reverse_did = BTreeSet::new();
+        for candidate in reverse_repairs {
+            let action =
+                self.dht
+                    .reverse_repair_action_for_peer(sender, &candidate.entry, redundancy)?;
+            if !matches!(action, PeerRingAction::None) {
+                needs_reverse_did.insert(candidate.entry.did);
+                reverse_actions.push(action);
+            }
+        }
+        Ok((reverse_actions, needs_reverse_did))
     }
 
     /// Record permanent dominance (fenced by `owner_epoch`) for candidates needing no reverse push

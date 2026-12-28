@@ -220,9 +220,13 @@ pub(super) async fn handle_reconcile_request(
             };
             let (token, _hop_guard) = match owner_epoch {
                 Some(epoch) => {
-                    handler
+                    match handler
                         .transport
                         .fenced_push_token(requester, epoch, push.destination)?
+                    {
+                        Some(pair) => pair,
+                        None => continue,
+                    }
                 }
                 None => (Arc::new(crate::dht::SendAdmissionToken::new()), None),
             };

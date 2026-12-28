@@ -853,6 +853,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 let exp = entry.expiry_ms(COOLDOWN_MS);
                 self.overflow_next_expiry_ms = self.overflow_next_expiry_ms.map(|p| p.min(exp));
             } else if survives_prune(stamp_ms, completed_at_ms, COOLDOWN_MS) {
+                self.maybe_prune_primary(completed_at_ms);
                 let confirmed =
                     CooldownEntry::new(stamp_ms, indexed.owner_epoch, indexed.hop_epoch, None);
                 if self.primary.len() < PRIMARY_CAP {

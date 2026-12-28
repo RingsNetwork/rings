@@ -271,21 +271,26 @@ impl SwarmTransport {
 
     /// Allocate a per-send admission token fenced to `(target, owner_epoch)` AND, when
     /// `destination` routes through a distinct forwarding hop (finger or bridge), pin and fence
-    /// that hop's topology epoch as well.
+    /// that hop's topology epoch as well. Returns `Ok(None)` if the forwarding hop transitioned
+    /// while pinning its epoch so the caller defers the push cleanly.
     pub(crate) fn fenced_push_token(
         &self,
         target: Did,
         owner_epoch: u64,
         destination: StorageSyncDestination,
-    ) -> Result<(
-        Arc<crate::dht::SendAdmissionToken>,
-        Option<crate::dht::PeerTransitionGuard>,
-    )> {
+    ) -> Result<
+        Option<(
+            Arc<crate::dht::SendAdmissionToken>,
+            Option<crate::dht::PeerTransitionGuard>,
+        )>,
+    > {
         if let Some(hop) = self.dht.next_hop_for_storage_sync(destination)? {
             if hop != target && hop != self.dht.did {
                 let hop_guard = self.dht.watch_peer_transitions(hop)?;
-                let hop_epoch = self.dht.peer_topology_epoch(hop)?;
-                return Ok((
+                let Some(hop_epoch) = self.dht.commit_watched_peer_epoch(hop, &hop_guard)? else {
+                    return Ok(None);
+                };
+                return Ok(Some((
                     Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch_pair(
                         target,
                         owner_epoch,
@@ -293,16 +298,16 @@ impl SwarmTransport {
                         hop_epoch,
                     )),
                     Some(hop_guard),
-                ));
+                )));
             }
         }
-        Ok((
+        Ok(Some((
             Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
                 target,
                 owner_epoch,
             )),
             None,
-        ))
+        )))
     }
 
     /// Evaluate whether `cursor` is cooled down against a pre-resolved `current_route` and

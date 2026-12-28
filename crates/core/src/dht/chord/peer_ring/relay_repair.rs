@@ -9,12 +9,13 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use super::reconcile_cooldowns::effect_supersedes_fallback_cursor;
 use super::reconcile_cooldowns::PeerTransitionGuard;
 use super::reconcile_model;
 use super::reconcile_model::ReconcileRoundPlan;
 use super::reconcile_model::SessionEffect;
 use super::reconcile_model::SketchPrecheck;
+use super::reconcile_session_commit::effect_supersedes_fallback_cursor;
+pub(crate) use super::reconcile_session_commit::DeferredReconcileSession;
 use super::PeerRing;
 use crate::algebra::ReconcileItem;
 use crate::algebra::RibltDecoder;
@@ -51,22 +52,6 @@ pub(crate) const fn is_skippable_local_republish_error(err: &Error) -> bool {
             | Error::RemovalCapacityExhausted { .. }
             | Error::DataEntryWriteUnauthorized
     )
-}
-
-/// Deferred `ReconcileSessions` update produced by [`PeerRing::ingest_reconcile_sketch_with_connection`]
-/// and committed only after the outbound `ReconcileRequest` is successfully dispatched, so a
-/// cancelled or unreachable report send never advances fallback pagination cursors.
-pub(crate) struct DeferredReconcileSession {
-    /// Session key `(origin, scope)`.
-    session_key: (Did, ReconcileScope),
-    /// Priority tier in `ReconcileSessions`.
-    pinned: bool,
-    /// Committed origin peer topology epoch.
-    origin_epoch: u64,
-    /// Committed forwarding hop `(hop_did, hop_epoch)` when relayed.
-    report_hop_epoch: Option<(Did, u64)>,
-    /// Pure session transition to apply once dispatch succeeds.
-    effect: SessionEffect,
 }
 
 /// Result of ingesting an inbound [`EntryReconcileSketch`]: the outbound request to emit,
@@ -213,6 +198,7 @@ impl PeerRing {
             return Ok(false);
         }
         if !matches!(effect, SessionEffect::Unchanged) {
+            cooldowns.bump_session_revision(key);
             if effect_supersedes_fallback_cursor(&effect) {
                 cooldowns.invalidate_pending_cursor_rollbacks(key);
             }
@@ -603,66 +589,6 @@ impl PeerRing {
         Ok(true)
     }
 
-    /// Commit a deferred [`DeferredReconcileSession`] after the outbound `ReconcileRequest` has
-    /// been dispatched, validating `origin_epoch`, `report_hop_epoch`, and `token` atomically
-    /// under `reconcile_cooldowns -> reconcile_sessions`. If `token` is still pending, records a
-    /// fallback-cursor rollback entry so cancellation before frame admission restores the prior
-    /// cursor without overwriting newer session progress.
-    pub(crate) fn commit_ingested_reconcile_session(
-        &self,
-        deferred: Option<DeferredReconcileSession>,
-        token: Option<&super::cooldown_table::SendAdmissionToken>,
-    ) -> Result<bool> {
-        let Some(deferred) = deferred else {
-            return Ok(true);
-        };
-        let mut cooldowns = self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        // Check `token.is_cancelled()` AFTER acquiring `reconcile_cooldowns` so cancellation
-        // (`mark_cancelled` -> lock `reconcile_cooldowns`) and session commit + rollback
-        // registration are totally ordered under the same mutex.
-        if token.is_some_and(super::cooldown_table::SendAdmissionToken::is_cancelled)
-            || cooldowns.active_peer_epoch(deferred.session_key.0) != Some(deferred.origin_epoch)
-            || deferred
-                .report_hop_epoch
-                .is_some_and(|(hop, epoch)| cooldowns.active_peer_epoch(hop) != Some(epoch))
-        {
-            return Ok(false);
-        }
-        let mut sessions = self
-            .reconcile_sessions
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        let prev_cursor = sessions.fallback_cursor(&deferred.session_key);
-        // Only invalidate prior fallback-cursor rollbacks when this effect actually supersedes
-        // fallback pagination state; a fresh peeling restart leaves `fallback_cursors` untouched
-        // so a cancelling fallback request can still restore its undelivered page's cursor.
-        if effect_supersedes_fallback_cursor(&deferred.effect) {
-            cooldowns.invalidate_pending_cursor_rollbacks(deferred.session_key);
-        }
-        sessions.apply(deferred.session_key, deferred.pinned, deferred.effect);
-        // Do NOT re-filter `!t.is_cancelled()` here: if `on_detached_send_cancelled` set
-        // `CANCELLED` after our locked check above, it is currently waiting on `reconcile_cooldowns`
-        // and MUST find this rollback record as soon as we drop the lock.
-        if let Some(tok) = token.filter(|t| !t.is_admitted()) {
-            let new_cursor = sessions.fallback_cursor(&deferred.session_key);
-            if new_cursor != prev_cursor {
-                cooldowns.record_pending_cursor_rollback(
-                    tok.id(),
-                    super::reconcile_cooldowns::PendingCursorRollback {
-                        key: deferred.session_key,
-                        pinned: deferred.pinned,
-                        previous_cursor: prev_cursor,
-                        applied_cursor: new_cursor,
-                    },
-                );
-            }
-        }
-        Ok(true)
-    }
-
     /// Commit a [`ReconcileRoundPlan`]'s session effect and materialize the outbound request.
     ///
     /// When an outbound request is produced, defers applying `plan.session` into
@@ -673,6 +599,7 @@ impl PeerRing {
         ctx: InboundReconcileContext<'_>,
         sketch: &EntryReconcileSketch,
         plan: ReconcileRoundPlan,
+        expected_session_revision: u64,
     ) -> Result<Option<IngestedReconcileSketch>> {
         let (wanted_keys, divergent_affine_keys) = if plan.candidates.is_empty() {
             (WantedKeys::try_from_vec(Vec::new())?, Vec::new())
@@ -691,12 +618,18 @@ impl PeerRing {
             wanted_keys,
             plan.continuation,
         ) else {
-            // No outbound request needed (converged); commit session state synchronously now.
-            let _ = self.commit_session_effect(
-                (ctx.sender, sketch.scope),
-                ctx.pinned,
-                ctx.origin_epoch,
-                plan.session,
+            // No outbound request needed (converged); commit session state synchronously now
+            // only if no concurrent round already superseded this session revision.
+            let _ = self.commit_ingested_reconcile_session(
+                Some(DeferredReconcileSession {
+                    session_key: (ctx.sender, sketch.scope),
+                    pinned: ctx.pinned,
+                    origin_epoch: ctx.origin_epoch,
+                    report_hop_epoch: ctx.report_hop_epoch,
+                    expected_session_revision,
+                    effect: plan.session,
+                }),
+                None,
             )?;
             return Ok(None);
         };
@@ -711,6 +644,7 @@ impl PeerRing {
                 pinned: ctx.pinned,
                 origin_epoch: ctx.origin_epoch,
                 report_hop_epoch: ctx.report_hop_epoch,
+                expected_session_revision,
                 effect: plan.session,
             }),
         }))
@@ -742,13 +676,18 @@ impl PeerRing {
         Ok(Some(ingested.request))
     }
 
-    /// Evaluate the pure session precheck and saved fallback cursor under the session lock.
+    /// Evaluate the pure session precheck, saved fallback cursor, and per-session revision
+    /// atomically under `reconcile_cooldowns -> reconcile_sessions`.
     fn precheck_reconcile_sketch(
         &self,
         session_key: &(Did, ReconcileScope),
         sketch: &EntryReconcileSketch,
         now_ms: u128,
-    ) -> Result<(SketchPrecheck, Option<Did>)> {
+    ) -> Result<(SketchPrecheck, Option<Did>, u64)> {
+        let cooldowns = self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
         let sessions = self
             .reconcile_sessions
             .lock()
@@ -756,6 +695,7 @@ impl PeerRing {
         Ok((
             reconcile_model::precheck_sketch(&sessions, session_key, sketch, now_ms)?,
             sessions.fallback_cursor(session_key),
+            cooldowns.session_revision(session_key),
         ))
     }
 
@@ -791,7 +731,7 @@ impl PeerRing {
             now_ms,
         };
 
-        let (precheck, resume_after) =
+        let (precheck, resume_after, session_revision) =
             self.precheck_reconcile_sketch(&session_key, sketch, now_ms)?;
 
         // 2. Read storage (only when `NeedsLocalItems`) and evaluate pure round transition.
@@ -800,13 +740,16 @@ impl PeerRing {
                 if !self.sketch_epochs_still_active(ctx)? {
                     return Ok(None);
                 }
+                let deferred = DeferredReconcileSession {
+                    session_key,
+                    pinned: admitted.pinned,
+                    origin_epoch: admitted.origin_epoch,
+                    report_hop_epoch: admitted.report_hop_epoch,
+                    expected_session_revision: session_revision,
+                    effect: session,
+                };
                 let Some(reply) = reply else {
-                    let _ = self.commit_session_effect(
-                        session_key,
-                        admitted.pinned,
-                        admitted.origin_epoch,
-                        session,
-                    )?;
+                    let _ = self.commit_ingested_reconcile_session(Some(deferred), None)?;
                     return Ok(None);
                 };
                 return Ok(Some(IngestedReconcileSketch::settled(
@@ -814,13 +757,7 @@ impl PeerRing {
                     now_ms,
                     ctx.origin_epoch,
                     ctx.report_hop_epoch,
-                    Some(DeferredReconcileSession {
-                        session_key,
-                        pinned: admitted.pinned,
-                        origin_epoch: admitted.origin_epoch,
-                        report_hop_epoch: admitted.report_hop_epoch,
-                        effect: session,
-                    }),
+                    Some(deferred),
                 )));
             }
             SketchPrecheck::ResumeCachedSymbols {
@@ -853,7 +790,8 @@ impl PeerRing {
         };
 
         // 3. Commit session effect and materialize wanted keys.
-        self.commit_round_plan(ctx, sketch, plan).await
+        self.commit_round_plan(ctx, sketch, plan, session_revision)
+            .await
     }
 
     /// Read live local storage items and evaluate one symbol or fallback reconciliation round.

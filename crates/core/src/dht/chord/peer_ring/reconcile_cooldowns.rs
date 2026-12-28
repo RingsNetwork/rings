@@ -19,9 +19,8 @@ use super::cooldown_table::ElapsedClock;
 use super::cooldown_table::PeerEpochFence;
 use super::cooldown_table::SendAdmissionToken;
 use super::cooldown_table::TwoTierCooldownTable;
-use super::reconcile_model::ReconcileSessions;
-use super::reconcile_model::SessionEffect;
-use super::reconcile_model::SessionPhase;
+use super::reconcile_session_commit::restore_fallback_cursor_if_matching;
+pub(super) use super::reconcile_session_commit::PendingCursorRollback;
 use super::PeerRing;
 use crate::dht::reconcile::ReconcileScope;
 use crate::dht::reconcile::MAX_RECONCILE_WANTED_KEYS;
@@ -122,20 +121,6 @@ struct ProvisionalDominated {
     send_ids: Vec<u64>,
 }
 
-/// Rollback record restoring a fallback resume cursor if a detached `ReconcileRequest` send is
-/// cancelled before frame admission, without overwriting newer session progress.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct PendingCursorRollback {
-    /// Session key `(peer, scope)`.
-    pub(super) key: (Did, ReconcileScope),
-    /// Priority tier for `put_fallback_cursor`.
-    pub(super) pinned: bool,
-    /// Fallback cursor present before the detached send's `SessionEffect` was applied.
-    pub(super) previous_cursor: Option<Did>,
-    /// Fallback cursor after applying the detached send's `SessionEffect` (`None` when removed).
-    pub(super) applied_cursor: Option<Did>,
-}
-
 /// Bounded per-peer reconciliation cooldowns, provisional dominance witnesses, and globally
 /// monotonic peer topology-epoch counters.
 #[derive(Debug, Default)]
@@ -159,6 +144,10 @@ pub(super) struct ReconcileCooldowns {
     provisional_dominated_order: VecDeque<(Did, Did)>,
     /// Pending fallback-cursor rollbacks keyed by detached `send_id`.
     pending_cursor_rollbacks: BTreeMap<u64, PendingCursorRollback>,
+    /// Globally monotonic revision counter fencing deferred session commits against concurrent rounds.
+    next_session_revision: u64,
+    /// Per-`(peer, scope)` revision incremented on every non-`Unchanged` `SessionEffect` apply.
+    session_revisions: BTreeMap<(Did, ReconcileScope), u64>,
     /// Globally monotonic allocator for non-zero peer topology epochs (never reused after eviction).
     next_peer_epoch: u64,
     /// Current non-zero topology epoch per peer, allocated on first observation and bumped on
@@ -305,6 +294,21 @@ impl ReconcileCooldowns {
         }
         self.pending_cursor_rollbacks
             .retain(|_, r| !peers.contains(&r.key.0));
+        self.session_revisions
+            .retain(|&(p, _), _| !peers.contains(&p));
+    }
+
+    /// Return the current mutation revision for `key` (`0` if never mutated since last clear).
+    pub(super) fn session_revision(&self, key: &(Did, ReconcileScope)) -> u64 {
+        self.session_revisions.get(key).copied().unwrap_or(0)
+    }
+
+    /// Advance `key`'s mutation revision so any stale concurrent deferred commit is rejected.
+    pub(super) fn bump_session_revision(&mut self, key: (Did, ReconcileScope)) -> u64 {
+        self.next_session_revision = self.next_session_revision.wrapping_add(1).max(1);
+        self.session_revisions
+            .insert(key, self.next_session_revision);
+        self.next_session_revision
     }
 
     /// Invalidate any pending fallback-cursor rollback for `key` because a newer `SessionEffect`
@@ -313,9 +317,10 @@ impl ReconcileCooldowns {
         self.pending_cursor_rollbacks.retain(|_, r| r.key != key);
     }
 
-    /// Invalidate any pending fallback-cursor rollback for `peer`.
+    /// Invalidate any pending fallback-cursor rollback and session revision for `peer`.
     pub(super) fn invalidate_pending_cursor_rollbacks_for_peer(&mut self, peer: Did) {
         self.pending_cursor_rollbacks.retain(|_, r| r.key.0 != peer);
+        self.session_revisions.retain(|&(p, _), _| p != peer);
     }
 
     /// Record a pending fallback-cursor rollback for detached `send_id`.
@@ -941,59 +946,11 @@ impl PeerRing {
     }
 }
 
-/// Return whether `effect` supersedes saved fallback pagination state for its session key.
-///
-/// A fresh `SessionPhase::Peeling` restart leaves `fallback_cursors` untouched, so any pending
-/// rollback from an earlier in-flight fallback request must remain armed until that request settles.
-pub(super) const fn effect_supersedes_fallback_cursor(effect: &SessionEffect) -> bool {
-    matches!(
-        effect,
-        SessionEffect::Remove
-            | SessionEffect::ExhaustedFallback { .. }
-            | SessionEffect::Store {
-                phase: SessionPhase::Fallback { .. },
-                ..
-            }
-    )
-}
-
-/// Restore the pre-send fallback cursor ONLY if `sessions`'s saved cursor still equals
-/// `rollback.applied_cursor` (and, for cursor removal, no newer fallback session was created),
-/// never overwriting newer session progress.
-fn restore_fallback_cursor_if_matching(
-    sessions: &mut ReconcileSessions,
-    rollback: PendingCursorRollback,
-) {
-    if sessions.fallback_cursor(&rollback.key) != rollback.applied_cursor {
-        return;
-    }
-    if rollback.applied_cursor.is_none()
-        && matches!(
-            sessions.entries.get(&rollback.key).map(|s| &s.phase),
-            Some(SessionPhase::Fallback { .. })
-        )
-    {
-        return;
-    }
-    match rollback.previous_cursor {
-        Some(prev) => sessions.put_fallback_cursor(rollback.key, prev, rollback.pinned),
-        None => sessions.remove_fallback_cursor(&rollback.key),
-    }
-    if let Some(applied) = rollback.applied_cursor {
-        if matches!(
-            sessions.entries.get(&rollback.key).map(|s| &s.phase),
-            Some(SessionPhase::Fallback {
-                expected_after: Some(after),
-                ..
-            }) if *after == applied
-        ) {
-            sessions.remove(&rollback.key);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::reconcile_model::ReconcileSessions;
+    use super::super::reconcile_model::SessionPhase;
+    use super::super::reconcile_session_commit::effect_supersedes_fallback_cursor;
     use super::*;
 
     /// Multi-page divergent fallback (two full 512-key pages = 1,024 keys) and scans exceeding

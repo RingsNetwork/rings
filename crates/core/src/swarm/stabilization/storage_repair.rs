@@ -254,30 +254,24 @@ impl Stabilizer {
         Ok(Some(guard))
     }
 
-    /// Record repair-delivery cooldown and settle the pre-armed provisional per-key push cooldown
-    /// after a tracked storage repair succeeds.
+    /// Record the repair-delivery cooldown after a tracked storage repair succeeds (the per-key
+    /// push cooldown guard was already attached to the transfer and settled on final-frame delivery).
     fn record_sent_storage_repair_cooldowns(
         &self,
         cursor: crate::dht::StorageSyncDeliveryCursor,
         topology_epoch: u64,
         now_ms: i64,
         expected: (crate::swarm::transport::CooldownRoute, u64),
-        mut push_guard: Option<crate::dht::DetachedSendWatchGuard>,
     ) -> Result<()> {
         let (expected_route, expected_ownership) = expected;
         let completed_at_ms = self.transport.now_ms_i64().max(now_ms);
-        let recorded = self.transport.record_storage_repair_sent(
+        let _ = self.transport.record_storage_repair_sent(
             cursor,
             topology_epoch,
             completed_at_ms,
             expected_route,
             expected_ownership,
         )?;
-        if recorded {
-            if let Some(mut guard) = push_guard.take() {
-                guard.finish_admitted();
-            }
-        }
         Ok(())
     }
 
@@ -333,7 +327,7 @@ impl Stabilizer {
         );
         match self
             .transport
-            .send_storage_sync_tracked_on_route(msg, expected_route)
+            .send_storage_sync_tracked_on_route(msg, expected_route, push_guard)
             .await
         {
             Ok(StorageSyncOutcome::Sent(tx_id)) => {
@@ -343,7 +337,6 @@ impl Stabilizer {
                         topology_epoch,
                         now_ms,
                         (expected_route, expected_ownership),
-                        push_guard,
                     )?;
                 }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]

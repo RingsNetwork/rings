@@ -41,12 +41,16 @@ pub(super) struct TransferAdmission {
 }
 
 impl TransferAdmission {
-    /// Construct a tracked-send admission context with an optional peer-epoch fence.
-    pub(super) fn tracked(expected_peer_epoch: Option<crate::dht::PeerEpochFence>) -> Self {
+    /// Construct a tracked-send admission context with an optional peer-epoch fence and
+    /// terminal cooldown guard settled on final-frame delivery.
+    pub(super) fn tracked(
+        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
+    ) -> Self {
         Self {
             detached: None,
             expected_peer_epoch,
-            terminal_cooldown: None,
+            terminal_cooldown,
         }
     }
 
@@ -248,21 +252,23 @@ impl super::SwarmTransport {
         &self,
         payload: crate::message::MessagePayload,
     ) -> Result<SendCompletionOutcome> {
-        self.send_payload_tracked_fenced(payload, None).await
+        self.send_payload_tracked_fenced(payload, None, None).await
     }
 
-    /// Send a maintenance payload fenced to `expected_peer_epoch` and wait for all frames to stop.
+    /// Send a maintenance payload fenced to `expected_peer_epoch`, settling `terminal_cooldown`
+    /// as soon as the final frame is delivered (or revoked on cancellation/failure).
     pub(crate) async fn send_payload_tracked_fenced(
         &self,
         payload: crate::message::MessagePayload,
         expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
     ) -> Result<SendCompletionOutcome> {
         self.send_payload_tracked_with_timeouts(
             payload,
             super::TRACKED_PAYLOAD_TIMEOUT,
             OUTBOUND_PAYLOAD_CLEANUP_GRACE,
             super::TRACKED_PAYLOAD_COMPLETION_BOUND,
-            expected_peer_epoch,
+            TransferAdmission::tracked(expected_peer_epoch, terminal_cooldown),
         )
         .await
     }

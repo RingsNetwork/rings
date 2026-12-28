@@ -50,14 +50,17 @@ pub(super) struct StorageSyncAckCapability {
 }
 
 /// How a storage sync payload meets its next hop.
-#[derive(Clone, Copy)]
 enum StorageSyncSend<'s, 't, D> {
     /// Through an egress, under its discipline (see `swarm::transport::egress`), which the
     /// sender's context fixes: a handler holds only the protocol egress.
     Egress(&'s Egress<'t, D>),
     /// Return once every frame has completed or been cancelled: storage maintenance, inside its
-    /// own step deadline, optionally fenced to a captured [`super::CooldownRoute`].
-    Tracked(Option<super::CooldownRoute>),
+    /// own step deadline, optionally fenced to a captured [`super::CooldownRoute`] and carrying a
+    /// pre-armed push cooldown guard settled on final-frame delivery.
+    Tracked(
+        Option<super::CooldownRoute>,
+        Option<crate::dht::DetachedSendWatchGuard>,
+    ),
 }
 
 /// Outcome of one storage-sync send, enqueued, detached or tracked: local persistence,
@@ -752,7 +755,7 @@ impl SwarmTransport {
     /// Resolve any expected tracked forwarding hop and peer-epoch fence for `send`.
     fn storage_sync_epoch_fence<D: Discipline>(
         destination: StorageSyncDestination,
-        send: StorageSyncSend<'_, '_, D>,
+        send: &StorageSyncSend<'_, '_, D>,
     ) -> (Option<Did>, Option<crate::dht::PeerEpochFence>) {
         match send {
             StorageSyncSend::Egress(egress) => {
@@ -767,21 +770,23 @@ impl SwarmTransport {
                 });
                 (expected_hop, fence)
             }
-            StorageSyncSend::Tracked(None) => (None, None),
-            StorageSyncSend::Tracked(Some((owner_epoch, hop))) => {
+            StorageSyncSend::Tracked(None, _) => (None, None),
+            StorageSyncSend::Tracked(Some((owner_epoch, hop)), _) => {
                 let expected_hop = hop.map(|(h, _)| h);
                 let fence = match destination {
-                    StorageSyncDestination::PhysicalOwner(owner) if owner_epoch != 0 => match hop {
-                        Some((bridge, bridge_epoch)) if bridge != owner => {
-                            Some(crate::dht::PeerEpochFence::pair(
-                                owner,
-                                owner_epoch,
-                                bridge,
-                                bridge_epoch,
-                            ))
+                    StorageSyncDestination::PhysicalOwner(owner) if *owner_epoch != 0 => {
+                        match hop {
+                            Some((bridge, bridge_epoch)) if *bridge != owner => {
+                                Some(crate::dht::PeerEpochFence::pair(
+                                    owner,
+                                    *owner_epoch,
+                                    *bridge,
+                                    *bridge_epoch,
+                                ))
+                            }
+                            _ => Some(crate::dht::PeerEpochFence::single(owner, *owner_epoch)),
                         }
-                        _ => Some(crate::dht::PeerEpochFence::single(owner, owner_epoch)),
-                    },
+                    }
                     _ => hop.map(|(h, e)| crate::dht::PeerEpochFence::single(h, e)),
                 };
                 (expected_hop, fence)
@@ -799,7 +804,7 @@ impl SwarmTransport {
         send: StorageSyncSend<'_, '_, D>,
     ) -> Result<StorageSyncOutcome> {
         let (expected_tracked_hop, expected_peer_epoch) =
-            Self::storage_sync_epoch_fence(msg.destination, send);
+            Self::storage_sync_epoch_fence(msg.destination, &send);
         if !self.dht.peer_epoch_matches(expected_peer_epoch)? {
             return Ok(StorageSyncOutcome::Deferred);
         }
@@ -857,9 +862,13 @@ impl SwarmTransport {
                                 outcome
                             }
                         }),
-                    StorageSyncSend::Tracked(_) => {
-                        self.send_payload_tracked_fenced(payload, expected_peer_epoch)
-                            .await
+                    StorageSyncSend::Tracked(_, terminal_cooldown) => {
+                        self.send_payload_tracked_fenced(
+                            payload,
+                            expected_peer_epoch,
+                            terminal_cooldown,
+                        )
+                        .await
                     }
                 };
                 match send_outcome {
@@ -890,17 +899,23 @@ impl SwarmTransport {
         &self,
         msg: EntrySyncPush,
     ) -> Result<StorageSyncOutcome> {
-        self.send_storage_sync_tracked_on_route(msg, None).await
+        self.send_storage_sync_tracked_on_route(msg, None, None)
+            .await
     }
 
-    /// Send storage repair fenced to `expected_route` so cooldowns bind strictly to the hop used.
+    /// Send storage repair fenced to `expected_route` so cooldowns bind strictly to the hop used,
+    /// settling `terminal_cooldown` as soon as the final frame is delivered.
     pub(crate) async fn send_storage_sync_tracked_on_route(
         &self,
         msg: EntrySyncPush,
         expected_route: Option<super::CooldownRoute>,
+        terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
     ) -> Result<StorageSyncOutcome> {
-        self.send_storage_sync_as(msg, StorageSyncSend::<Protocol>::Tracked(expected_route))
-            .await
+        self.send_storage_sync_as(
+            msg,
+            StorageSyncSend::<Protocol>::Tracked(expected_route, terminal_cooldown),
+        )
+        .await
     }
 
     /// Send storage sync through `egress` as a deferrable data-plane effect. A read repair a
