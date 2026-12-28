@@ -120,7 +120,7 @@ pub(super) async fn handle_reconcile_sketch(
         return Ok(());
     };
     let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(ingested.request));
-    if peer_connected {
+    let token = if peer_connected {
         let token = Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
             origin,
             ingested.origin_epoch,
@@ -129,40 +129,41 @@ pub(super) async fn handle_reconcile_sketch(
             .with_admission_token(&token)
             .send_direct_message(reply, origin)
             .await?;
-        return handler.dht.record_divergent_reconcile_pulls(
-            origin,
-            &ingested.divergent_affine_keys,
-            ingested.fenced_now_ms,
-            ingested.origin_epoch,
-            Some(&token),
-        );
-    }
-    // Never fall back to re-resolving an unfenced hop via `send_report_message`: if no route
-    // existed before ingestion, fail explicitly so pull cooldowns are never recorded as direct
-    // for a newly-discovered relayed hop.
-    let Some(route) = watched_route else {
-        return Err(crate::error::Error::RelayDestinationUnreachable {
-            destination: origin,
-        });
+        token
+    } else {
+        // Never fall back to re-resolving an unfenced hop via `send_report_message`: if no route
+        // existed before ingestion, fail explicitly so pull cooldowns are never recorded as direct
+        // for a newly-discovered relayed hop.
+        let Some(route) = watched_route else {
+            return Err(crate::error::Error::RelayDestinationUnreachable {
+                destination: origin,
+            });
+        };
+        let token = match ingested.report_hop_epoch {
+            Some((hop, hop_epoch)) => {
+                Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch_pair(
+                    origin,
+                    ingested.origin_epoch,
+                    hop,
+                    hop_epoch,
+                ))
+            }
+            None => Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+                origin,
+                ingested.origin_epoch,
+            )),
+        };
+        egress
+            .with_admission_token(&token)
+            .send_report_message_via(ctx, reply, route.hop)
+            .await?;
+        token
     };
-    let token = match ingested.report_hop_epoch {
-        Some((hop, hop_epoch)) => Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch_pair(
-            origin,
-            ingested.origin_epoch,
-            hop,
-            hop_epoch,
-        )),
-        None => Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
-            origin,
-            ingested.origin_epoch,
-        )),
-    };
-    egress
-        .with_admission_token(&token)
-        .send_report_message_via(ctx, reply, route.hop)
-        .await?;
-    // Arm divergent pull cooldowns bound to this send's `token` and pre-captured `origin_epoch`;
-    // if the peer transitions or this detached send cancels, the entries are skipped or revoked.
+    // Commit pagination/session state and arm divergent pull cooldowns ONLY after dispatch
+    // succeeded, bound to `token` so pre-admission cancellation rolls back both.
+    let _ = handler
+        .dht
+        .commit_ingested_reconcile_session(ingested.deferred_session, Some(&token))?;
     handler.dht.record_divergent_reconcile_pulls(
         origin,
         &ingested.divergent_affine_keys,

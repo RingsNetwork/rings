@@ -1070,6 +1070,9 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
                 else {
                     break;
                 };
+                node_b
+                    .dht()
+                    .commit_ingested_reconcile_session(ingested.deferred_session, None)?;
                 if commit_cooldowns {
                     let a_epoch = node_b.dht().peer_topology_epoch(node_a.did())?;
                     node_b.dht().record_divergent_reconcile_pulls(

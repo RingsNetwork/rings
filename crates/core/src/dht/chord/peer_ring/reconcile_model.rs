@@ -78,11 +78,11 @@ pub(super) enum SessionPhase {
 
 /// Active multi-round reconciliation session pinned to a specific remote [`SetFingerprint`].
 #[derive(Clone, Debug)]
-struct ActiveSession {
+pub(super) struct ActiveSession {
     /// Remote set fingerprint announced when this phase was stored.
     remote_fingerprint: SetFingerprint,
     /// Active peeling or cursor-paged fallback phase.
-    phase: SessionPhase,
+    pub(super) phase: SessionPhase,
     /// Whether `(peer, scope)` is an authenticated topology / chain neighbor (`true`) rather than
     /// an unreferenced inbound connection (`false`).
     pinned: bool,
@@ -113,7 +113,7 @@ struct SavedFallbackCursor {
 #[derive(Debug, Default)]
 pub(super) struct ReconcileSessions {
     /// Active session map keyed by `(peer, scope)`.
-    entries: BTreeMap<(Did, ReconcileScope), ActiveSession>,
+    pub(super) entries: BTreeMap<(Did, ReconcileScope), ActiveSession>,
     /// Insertion-order queue used to evict the oldest session within each priority tier.
     order: VecDeque<(Did, ReconcileScope)>,
     /// Resume cursors for offers exceeding `MAX_RECONCILE_FALLBACK_PAGES * MAX_RECONCILE_FALLBACK_ITEMS`.
@@ -188,7 +188,7 @@ impl ReconcileSessions {
     }
 
     /// Remove any saved fallback resume cursor for `key`.
-    fn remove_fallback_cursor(&mut self, key: &(Did, ReconcileScope)) {
+    pub(super) fn remove_fallback_cursor(&mut self, key: &(Did, ReconcileScope)) {
         if self.fallback_cursors.remove(key).is_some() {
             self.fallback_cursor_order
                 .retain(|existing| existing != key);
@@ -196,13 +196,13 @@ impl ReconcileSessions {
     }
 
     /// Save `after` as the next bounded fallback session's starting cursor for `key`.
-    fn put_fallback_cursor(&mut self, key: (Did, ReconcileScope), after: Did, pinned: bool) {
+    pub(super) fn put_fallback_cursor(&mut self, k: (Did, ReconcileScope), after: Did, pin: bool) {
         insert_prioritized(
             &mut self.fallback_cursors,
             &mut self.fallback_cursor_order,
-            key,
-            SavedFallbackCursor { after, pinned },
-            pinned,
+            k,
+            SavedFallbackCursor { after, pinned: pin },
+            pin,
             |c| c.pinned,
         );
     }
@@ -247,7 +247,7 @@ impl ReconcileSessions {
     }
 
     /// Remove the active session for `key`, if present.
-    fn remove(&mut self, key: &(Did, ReconcileScope)) {
+    pub(super) fn remove(&mut self, key: &(Did, ReconcileScope)) {
         if self.entries.remove(key).is_some() {
             self.order.retain(|existing| existing != key);
         }

@@ -14,11 +14,15 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::cooldown_table::CooldownSample;
+pub(crate) use super::cooldown_table::DetachedSendWatchGuard;
 use super::cooldown_table::ElapsedClock;
 use super::cooldown_table::PeerEpochFence;
 use super::cooldown_table::SendAdmissionToken;
 use super::cooldown_table::TwoTierCooldownTable;
+use super::reconcile_model::ReconcileSessions;
+use super::reconcile_model::SessionPhase;
 use super::PeerRing;
+use crate::dht::reconcile::ReconcileScope;
 use crate::dht::reconcile::MAX_RECONCILE_WANTED_KEYS;
 use crate::dht::Did;
 use crate::error::Error;
@@ -98,56 +102,6 @@ impl PeerTransitionGuard {
     }
 }
 
-/// Drop-safe guard for a detached send's admission watch: revokes provisional cooldowns and
-/// `pending_index` entries if the watch is cancelled, fails, or is dropped before settling.
-pub(crate) struct DetachedSendWatchGuard {
-    /// Owning ring whose cooldown tables track this detached send.
-    ring: Arc<PeerRing>,
-    /// Next-hop peer DID for the detached send.
-    peer: Did,
-    /// Transaction ID for fallback cancellation bookkeeping.
-    tx_id: uuid::Uuid,
-    /// Per-send admission lifecycle token.
-    token: Option<Arc<SendAdmissionToken>>,
-    /// False once `finish_admitted` or `finish_cancelled` has already settled this send.
-    armed: bool,
-}
-
-impl DetachedSendWatchGuard {
-    /// Return the optional peer-epoch fence bound to this send's admission token.
-    pub(crate) fn expected_peer_epoch(&self) -> Option<PeerEpochFence> {
-        self.token
-            .as_deref()
-            .and_then(SendAdmissionToken::expected_peer_epoch)
-    }
-
-    /// Mark this detached send as admitted and disarm drop-time cancellation.
-    pub(crate) fn finish_admitted(&mut self) {
-        if self.armed {
-            self.armed = false;
-            drop(self.ring.on_detached_send_admitted(self.token.as_deref()));
-        }
-    }
-
-    /// Mark this detached send as cancelled and disarm drop-time cancellation.
-    pub(crate) fn finish_cancelled(&mut self) {
-        if self.armed {
-            self.armed = false;
-            drop(self.ring.on_detached_send_cancelled(
-                self.peer,
-                self.tx_id,
-                self.token.as_deref(),
-            ));
-        }
-    }
-}
-
-impl Drop for DetachedSendWatchGuard {
-    fn drop(&mut self) {
-        self.finish_cancelled();
-    }
-}
-
 /// Provisional semilattice-dominance witness bound to every detached reverse-repair `send_id`
 /// required to deliver `local_digest`, the peer's epoch, and a retry deadline; revoked if ANY
 /// required batch cancels, the peer is replaced, or the retry bound elapses unconfirmed.
@@ -165,6 +119,20 @@ struct ProvisionalDominated {
     recorded_at_ms: u128,
     /// Every detached reverse `EntrySync::Push` send identity required to deliver this entry.
     send_ids: Vec<u64>,
+}
+
+/// Rollback record restoring a fallback resume cursor if a detached `ReconcileRequest` send is
+/// cancelled before frame admission, without overwriting newer session progress.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PendingCursorRollback {
+    /// Session key `(peer, scope)`.
+    pub(super) key: (Did, ReconcileScope),
+    /// Priority tier for `put_fallback_cursor`.
+    pub(super) pinned: bool,
+    /// Fallback cursor present before the detached send's `SessionEffect` was applied.
+    pub(super) previous_cursor: Option<Did>,
+    /// Fallback cursor written by the detached send's `SessionEffect`.
+    pub(super) applied_cursor: Did,
 }
 
 /// Bounded per-peer reconciliation cooldowns, provisional dominance witnesses, and globally
@@ -188,6 +156,8 @@ pub(super) struct ReconcileCooldowns {
     provisional_dominated: BTreeMap<(Did, Did), ProvisionalDominated>,
     /// Insertion-order queue bounding `provisional_dominated` at [`MAX_PROVISIONAL_DOMINATED`].
     provisional_dominated_order: VecDeque<(Did, Did)>,
+    /// Pending fallback-cursor rollbacks keyed by detached `send_id`.
+    pending_cursor_rollbacks: BTreeMap<u64, PendingCursorRollback>,
     /// Globally monotonic allocator for non-zero peer topology epochs (never reused after eviction).
     next_peer_epoch: u64,
     /// Current non-zero topology epoch per peer, allocated on first observation and bumped on
@@ -332,13 +302,39 @@ impl ReconcileCooldowns {
                     .retain(|key| self.provisional_dominated.contains_key(key));
             }
         }
+        self.pending_cursor_rollbacks
+            .retain(|_, r| !peers.contains(&r.key.0));
+    }
+
+    /// Record a pending fallback-cursor rollback for detached `send_id`.
+    pub(super) fn record_pending_cursor_rollback(
+        &mut self,
+        send_id: u64,
+        rollback: PendingCursorRollback,
+    ) {
+        self.pending_cursor_rollbacks.insert(send_id, rollback);
+    }
+
+    /// Drop any pending fallback-cursor rollback for `send_id` once its request frame is admitted.
+    pub(super) fn confirm_pending_cursor_rollback(&mut self, send_id: u64) {
+        self.pending_cursor_rollbacks.remove(&send_id);
+    }
+
+    /// Take any pending fallback-cursor rollback for cancelled `send_id`.
+    pub(super) fn take_pending_cursor_rollback(
+        &mut self,
+        send_id: u64,
+    ) -> Option<PendingCursorRollback> {
+        self.pending_cursor_rollbacks.remove(&send_id)
     }
 
     /// Revoke any provisional pull cooldown, push cooldown, or dominance witness tagged with
-    /// `send_id` (O(batch_size) for indexed pull/push entries).
-    pub(super) fn revoke_cancelled_send(&mut self, send_id: u64) {
-        self.divergent_pulls.revoke_send(send_id);
-        self.peer_entry_pushes.revoke_send(send_id);
+    /// `send_id` (O(batch_size * log P) for indexed pull/push entries), pruning expired stamps at
+    /// `sample` before checking whether an earlier overlapping pending send must be restored.
+    pub(super) fn revoke_cancelled_send(&mut self, send_id: u64, sample: CooldownSample) {
+        let now_ms = self.elapsed_clock.advance(sample);
+        self.divergent_pulls.revoke_send(send_id, now_ms);
+        self.peer_entry_pushes.revoke_send(send_id, now_ms);
         if self
             .provisional_dominated
             .values()
@@ -637,13 +633,7 @@ impl PeerRing {
         tx_id: uuid::Uuid,
         token: Option<Arc<SendAdmissionToken>>,
     ) -> DetachedSendWatchGuard {
-        DetachedSendWatchGuard {
-            ring: Arc::clone(self),
-            peer,
-            tx_id,
-            token,
-            armed: true,
-        }
+        DetachedSendWatchGuard::new(Arc::clone(self), peer, tx_id, token)
     }
 
     /// Register an ephemeral RAII per-peer transition guard without allocating a retained epoch.
@@ -886,7 +876,8 @@ impl PeerRing {
     }
 
     /// Handle admission of a detached protocol send: does zero work for unrelated sends (`None`),
-    /// and promotes provisional push/pull cooldowns for cooldown-tracked sends (`Some(token)`).
+    /// and promotes provisional push/pull cooldowns and confirms any pending fallback cursor
+    /// advancement for cooldown-tracked sends (`Some(token)`).
     pub(crate) fn on_detached_send_admitted(
         &self,
         token: Option<&SendAdmissionToken>,
@@ -896,16 +887,19 @@ impl PeerRing {
         };
         token.mark_admitted();
         let sample = self.cooldown_clock_reading(self.epoch_ms());
-        self.reconcile_cooldowns
+        let mut cooldowns = self
+            .reconcile_cooldowns
             .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .confirm_admitted_send(token.id(), sample);
+            .map_err(|_| Error::LockPoisoned)?;
+        cooldowns.confirm_admitted_send(token.id(), sample);
+        cooldowns.confirm_pending_cursor_rollback(token.id());
         Ok(())
     }
 
     /// Handle cancellation/drop of a detached protocol send: revokes any relay-custody declaration
-    /// for `(peer, tx_id)` and, if cooldown-tracked (`Some(token)`), marks `token` cancelled and
-    /// revokes its provisional cooldowns/dominance witnesses.
+    /// for `(peer, tx_id)` and, if cooldown-tracked (`Some(token)`), marks `token` cancelled,
+    /// revokes its provisional cooldowns/dominance witnesses, and rolls back any unconfirmed
+    /// fallback cursor advancement without overwriting newer session progress.
     pub(crate) fn on_detached_send_cancelled(
         &self,
         peer: Did,
@@ -915,12 +909,45 @@ impl PeerRing {
         self.clear_relay_custody_declaration(peer, tx_id)?;
         if let Some(token) = token {
             token.mark_cancelled();
-            self.reconcile_cooldowns
+            let sample = self.cooldown_clock_reading(self.epoch_ms());
+            let mut cooldowns = self
+                .reconcile_cooldowns
                 .lock()
-                .map_err(|_| Error::LockPoisoned)?
-                .revoke_cancelled_send(token.id());
+                .map_err(|_| Error::LockPoisoned)?;
+            let mut sessions = self
+                .reconcile_sessions
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?;
+            cooldowns.revoke_cancelled_send(token.id(), sample);
+            if let Some(rollback) = cooldowns.take_pending_cursor_rollback(token.id()) {
+                restore_fallback_cursor_if_matching(&mut sessions, rollback);
+            }
         }
         Ok(())
+    }
+}
+
+/// Restore the pre-send fallback cursor ONLY if `sessions`'s saved cursor still equals
+/// `rollback.applied_cursor`, never overwriting newer session progress.
+fn restore_fallback_cursor_if_matching(
+    sessions: &mut ReconcileSessions,
+    rollback: PendingCursorRollback,
+) {
+    if sessions.fallback_cursor(&rollback.key) != Some(rollback.applied_cursor) {
+        return;
+    }
+    match rollback.previous_cursor {
+        Some(prev) => sessions.put_fallback_cursor(rollback.key, prev, rollback.pinned),
+        None => sessions.remove_fallback_cursor(&rollback.key),
+    }
+    if matches!(
+        sessions.entries.get(&rollback.key).map(|s| &s.phase),
+        Some(SessionPhase::Fallback {
+            expected_after: Some(after),
+            ..
+        }) if *after == rollback.applied_cursor
+    ) {
+        sessions.remove(&rollback.key);
     }
 }
 
@@ -1026,7 +1053,7 @@ mod tests {
 
         // Cancelling that send revokes the overflow cooldown immediately.
         token.mark_cancelled();
-        cooldowns.revoke_cancelled_send(token.id());
+        cooldowns.revoke_cancelled_send(token.id(), t0);
         assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, None, t0));
 
         // A confirmed overflow push stays active for 30 s and expires cleanly afterward.

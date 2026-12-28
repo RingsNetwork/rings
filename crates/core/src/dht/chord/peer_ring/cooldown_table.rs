@@ -9,7 +9,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
+use super::PeerRing;
 use crate::dht::Did;
 
 /// Maximum concurrent provisional detached sends retained per `(peer, placement_key)`.
@@ -119,6 +121,75 @@ impl SendAdmissionToken {
     /// Return whether this send has already been cancelled or dropped.
     pub(crate) fn is_cancelled(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::CANCELLED
+    }
+}
+
+/// Drop-safe settlement guard for a detached cooldown-tracked outbound send.
+///
+/// Guarantees that if the detached send task is dropped/aborted (e.g., runtime shutdown or peer
+/// worker termination) before `finish_admitted` or `finish_cancelled` is called explicitly, its
+/// provisional cooldowns and relay-custody declaration are still revoked on `Drop`.
+pub(crate) struct DetachedSendWatchGuard {
+    /// Owning `PeerRing` holding cooldown and relay-custody state.
+    ring: Arc<PeerRing>,
+    /// Target peer for relay-custody cleanup.
+    peer: Did,
+    /// Transaction ID for relay-custody cleanup.
+    tx_id: uuid::Uuid,
+    /// Per-send admission lifecycle token.
+    token: Option<Arc<SendAdmissionToken>>,
+    /// False once `finish_admitted` or `finish_cancelled` has already settled this send.
+    armed: bool,
+}
+
+impl DetachedSendWatchGuard {
+    /// Arm a new drop-safe settlement guard for a detached send.
+    pub(super) const fn new(
+        ring: Arc<PeerRing>,
+        peer: Did,
+        tx_id: uuid::Uuid,
+        token: Option<Arc<SendAdmissionToken>>,
+    ) -> Self {
+        Self {
+            ring,
+            peer,
+            tx_id,
+            token,
+            armed: true,
+        }
+    }
+
+    /// Return the optional peer-epoch fence bound to this send's admission token.
+    pub(crate) fn expected_peer_epoch(&self) -> Option<PeerEpochFence> {
+        self.token
+            .as_deref()
+            .and_then(SendAdmissionToken::expected_peer_epoch)
+    }
+
+    /// Mark this detached send as admitted and disarm drop-time cancellation.
+    pub(crate) fn finish_admitted(&mut self) {
+        if self.armed {
+            self.armed = false;
+            drop(self.ring.on_detached_send_admitted(self.token.as_deref()));
+        }
+    }
+
+    /// Mark this detached send as cancelled and disarm drop-time cancellation.
+    pub(crate) fn finish_cancelled(&mut self) {
+        if self.armed {
+            self.armed = false;
+            drop(self.ring.on_detached_send_cancelled(
+                self.peer,
+                self.tx_id,
+                self.token.as_deref(),
+            ));
+        }
+    }
+}
+
+impl Drop for DetachedSendWatchGuard {
+    fn drop(&mut self) {
+        self.finish_cancelled();
     }
 }
 
@@ -324,6 +395,19 @@ impl CooldownEntry {
     }
 }
 
+/// Snapshot of an earlier still-pending detached send restored when newer overlapping sends cancel.
+#[derive(Clone, Copy, Debug)]
+struct PendingWitness {
+    /// Detached send identity.
+    send_id: u64,
+    /// Monotonic elapsed-clock timestamp (ms) when the send was recorded.
+    sent_at_ms: u128,
+    /// Globally unique peer topology epoch captured before dispatch.
+    owner_epoch: u64,
+    /// Optional forwarding hop `(hop_did, hop_epoch)` captured before dispatch.
+    hop_epoch: Option<(Did, u64)>,
+}
+
 /// Indexed metadata for one pending detached send so `confirm_send` can promote its cooldown
 /// timestamp even if >4 overlapping sends evicted its provisional slot.
 #[derive(Clone, Debug)]
@@ -367,6 +451,9 @@ pub(super) struct TwoTierCooldownTable<
     /// guaranteed drop-safe by `DetachedSendWatchGuard` so slow multi-frame transfers (>30 s) are
     /// never prematurely evicted before completion.
     pending_index: BTreeMap<u64, IndexedProvisionalSend>,
+    /// Per-key index of still-pending detached `send_id`s so revoking newer overlapping sends
+    /// restores an earlier still-pending witness in O(log P) without scanning unrelated batches.
+    pending_by_key: BTreeMap<(Did, Did), Vec<u64>>,
 }
 
 impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128> Default
@@ -380,6 +467,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             overflow_next_expiry_ms: None,
             overflow_order: VecDeque::new(),
             pending_index: BTreeMap::new(),
+            pending_by_key: BTreeMap::new(),
         }
     }
 }
@@ -446,6 +534,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             }
         }
         if !self.pending_index.is_empty() {
+            let before = self.pending_index.len();
             self.pending_index.retain(|_, indexed| {
                 indexed
                     .keys
@@ -453,6 +542,16 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                     .is_none_or(|&(p, _)| !peers.contains(&p))
                     && indexed.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h))
             });
+            if self.pending_index.len() != before {
+                let pending_index = &self.pending_index;
+                self.pending_by_key.retain(|&(p, _), ids| {
+                    if peers.contains(&p) {
+                        return false;
+                    }
+                    ids.retain(|id| pending_index.contains_key(id));
+                    !ids.is_empty()
+                });
+            }
         }
     }
 
@@ -551,6 +650,12 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
         if let (Some(id), Some(list)) = (send_id, indexed_keys) {
             if !list.is_empty() {
+                for &key in &list {
+                    let ids = self.pending_by_key.entry(key).or_default();
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
                 self.pending_index
                     .entry(id)
                     .and_modify(|existing| existing.keys.extend(list.iter().copied()))
@@ -564,63 +669,84 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
     }
 
-    /// Find the newest still-pending detached send in `pending_index` covering `key` so revoking
-    /// newer overlapping sends never leaves an active earlier send without a cooldown witness.
-    fn restore_pending_witness(
+    /// Remove `send_id` from `pending_by_key[key]` and return the newest remaining still-pending
+    /// detached send for `key`, if any, in O(log P) without scanning unrelated batches.
+    fn detach_pending_and_find_witness(
+        pending_by_key: &mut BTreeMap<(Did, Did), Vec<u64>>,
         pending_index: &BTreeMap<u64, IndexedProvisionalSend>,
         key: (Did, Did),
-    ) -> Option<CooldownEntry> {
-        pending_index
-            .iter()
-            .filter(|(_, indexed)| indexed.keys.contains(&key))
-            .max_by_key(|(&id, indexed)| (indexed.sent_at_ms, id))
-            .map(|(&id, indexed)| {
-                CooldownEntry::new(
-                    indexed.sent_at_ms,
-                    indexed.owner_epoch,
-                    indexed.hop_epoch,
-                    Some(id),
-                )
-            })
+        send_id: u64,
+    ) -> Option<PendingWitness> {
+        let mut remove_key = false;
+        let witness = pending_by_key.get_mut(&key).and_then(|ids| {
+            ids.retain(|&id| id != send_id);
+            if ids.is_empty() {
+                remove_key = true;
+                return None;
+            }
+            ids.iter()
+                .filter_map(|&id| {
+                    pending_index.get(&id).map(|indexed| PendingWitness {
+                        send_id: id,
+                        sent_at_ms: indexed.sent_at_ms,
+                        owner_epoch: indexed.owner_epoch,
+                        hop_epoch: indexed.hop_epoch,
+                    })
+                })
+                .max_by_key(|w| (w.sent_at_ms, w.send_id))
+        });
+        if remove_key {
+            pending_by_key.remove(&key);
+        }
+        witness
     }
 
-    /// Revoke all provisional stamps tagged with `send_id` in O(batch_size).
-    pub(super) fn revoke_send(&mut self, send_id: u64) {
+    /// Revoke `send_id` from `entry`, pruning expired stamps at `now_ms` and restoring any
+    /// still-pending overlapping send from `pending_by_key` when `entry.provisional` empties.
+    /// Returns `true` if `entry` still has an active confirmed or pending stamp.
+    fn revoke_entry_with_witness(
+        entry: &mut CooldownEntry,
+        send_id: u64,
+        now_ms: u128,
+        witness: Option<PendingWitness>,
+    ) -> bool {
+        entry.prune(now_ms, COOLDOWN_MS);
+        let _ = entry.revoke_send(send_id);
+        if entry.provisional.is_empty() {
+            if let Some(w) = witness {
+                entry.record(w.sent_at_ms, w.owner_epoch, w.hop_epoch, Some(w.send_id));
+            }
+        }
+        entry.confirmed_at_ms.is_some() || !entry.provisional.is_empty()
+    }
+
+    /// Revoke all provisional stamps tagged with `send_id` in O(batch_size * log P).
+    pub(super) fn revoke_send(&mut self, send_id: u64, now_ms: u128) {
         let Some(indexed) = self.pending_index.remove(&send_id) else {
             return;
         };
         let mut removed_overflow = false;
         for key in indexed.keys {
+            let witness = Self::detach_pending_and_find_witness(
+                &mut self.pending_by_key,
+                &self.pending_index,
+                key,
+                send_id,
+            );
             if let Some(entry) = self.primary.get_mut(&key) {
-                if !entry.revoke_send(send_id) {
-                    if let Some(restored) = Self::restore_pending_witness(&self.pending_index, key)
-                    {
-                        *entry = restored;
-                        let exp = entry.expiry_ms(COOLDOWN_MS);
-                        self.primary_next_expiry_ms =
-                            self.primary_next_expiry_ms.map(|p| p.min(exp));
-                    } else {
-                        self.primary.remove(&key);
-                    }
-                } else {
+                if Self::revoke_entry_with_witness(entry, send_id, now_ms, witness) {
                     let exp = entry.expiry_ms(COOLDOWN_MS);
                     self.primary_next_expiry_ms = self.primary_next_expiry_ms.map(|p| p.min(exp));
+                } else {
+                    self.primary.remove(&key);
                 }
             } else if let Some(entry) = self.overflow.get_mut(&key) {
-                if !entry.revoke_send(send_id) {
-                    if let Some(restored) = Self::restore_pending_witness(&self.pending_index, key)
-                    {
-                        *entry = restored;
-                        let exp = entry.expiry_ms(COOLDOWN_MS);
-                        self.overflow_next_expiry_ms =
-                            self.overflow_next_expiry_ms.map(|p| p.min(exp));
-                    } else {
-                        self.overflow.remove(&key);
-                        removed_overflow = true;
-                    }
-                } else {
+                if Self::revoke_entry_with_witness(entry, send_id, now_ms, witness) {
                     let exp = entry.expiry_ms(COOLDOWN_MS);
                     self.overflow_next_expiry_ms = self.overflow_next_expiry_ms.map(|p| p.min(exp));
+                } else {
+                    self.overflow.remove(&key);
+                    removed_overflow = true;
                 }
             }
         }
@@ -644,6 +770,16 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         let Some(indexed) = self.pending_index.remove(&send_id) else {
             return;
         };
+        for &key in &indexed.keys {
+            let mut remove_key = false;
+            if let Some(ids) = self.pending_by_key.get_mut(&key) {
+                ids.retain(|&id| id != send_id);
+                remove_key = ids.is_empty();
+            }
+            if remove_key {
+                self.pending_by_key.remove(&key);
+            }
+        }
         if indexed
             .hop_epoch
             .is_some_and(|(hop, epoch)| active_epoch(hop) != Some(epoch))
