@@ -655,6 +655,7 @@ impl PeerRing {
         &self,
         session_key: &(Did, ReconcileScope),
         sketch: &EntryReconcileSketch,
+        current_report_hop: Option<Did>,
         now_ms: u128,
     ) -> Result<Option<(SketchPrecheck, Option<Did>, u64)>> {
         let sample = self.cooldown_clock_reading(now_ms);
@@ -666,7 +667,12 @@ impl PeerRing {
             .reconcile_sessions
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        if cooldowns.expire_pending_cursor_transitions(*session_key, &mut sessions, sample) {
+        if cooldowns.expire_pending_cursor_transitions(
+            *session_key,
+            &mut sessions,
+            current_report_hop,
+            sample,
+        ) {
             cooldowns.bump_session_revision(*session_key);
         }
         // Resolve the confirmed resume frontier BEFORE `precheck_sketch` so both nonzero
@@ -701,9 +707,12 @@ impl PeerRing {
         // round-0 restart (same or changed fingerprint) and any settled retry until that pending
         // request settles or its session TTL elapses, while still allowing genuine `Fallback(_)`
         // and `start_index > 0` continuations.
-        if cooldowns.has_unexpired_pending_cursor_transition(session_key, sample)
-            && (is_round_zero_offer
-                || matches!(precheck, SketchPrecheck::Settled { reply: Some(_), .. }))
+        if cooldowns.has_unexpired_pending_cursor_transition(
+            session_key,
+            current_report_hop,
+            sample,
+        ) && (is_round_zero_offer
+            || matches!(precheck, SketchPrecheck::Settled { reply: Some(_), .. }))
         {
             return Ok(None);
         }
@@ -746,8 +755,9 @@ impl PeerRing {
             now_ms,
         };
 
+        let current_report_hop = admitted.report_hop_epoch.map(|(hop, _)| hop);
         let Some((precheck, resume_after, session_revision)) =
-            self.precheck_reconcile_sketch(&session_key, sketch, now_ms)?
+            self.precheck_reconcile_sketch(&session_key, sketch, current_report_hop, now_ms)?
         else {
             return Ok(None);
         };

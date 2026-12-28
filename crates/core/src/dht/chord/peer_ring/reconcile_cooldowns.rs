@@ -1230,7 +1230,7 @@ mod tests {
             now_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS - 1,
             allow_rollback_rebase: false,
         };
-        assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, before_ttl));
+        assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, None, before_ttl));
         assert!(cooldowns.has_pending_cursor_transition(&key));
         assert!(!stalled_send.is_cancelled());
         assert_eq!(sessions.fallback_cursor(&key), Some(stalled_cursor));
@@ -1242,7 +1242,7 @@ mod tests {
             now_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS,
             allow_rollback_rebase: false,
         };
-        assert!(cooldowns.expire_pending_cursor_transitions(key, &mut sessions, at_ttl));
+        assert!(cooldowns.expire_pending_cursor_transitions(key, &mut sessions, None, at_ttl));
         assert!(!cooldowns.has_pending_cursor_transition(&key));
         assert!(stalled_send.is_cancelled());
         assert_eq!(sessions.fallback_cursor(&key), Some(prev_cursor));
@@ -1456,7 +1456,12 @@ mod tests {
             },
         };
         let (precheck, resume_after, _) = ring
-            .precheck_reconcile_sketch(&key, &post_ttl_offer, 1_000 + RECONCILE_SESSION_IDLE_TTL_MS)
+            .precheck_reconcile_sketch(
+                &key,
+                &post_ttl_offer,
+                None,
+                1_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+            )
             .unwrap()
             .expect("post-TTL round-0 offer must proceed");
         assert!(matches!(
@@ -1520,6 +1525,7 @@ mod tests {
             .precheck_reconcile_sketch(
                 &key,
                 &followup_changed,
+                None,
                 1_000 + RECONCILE_SESSION_IDLE_TTL_MS + 500,
             )
             .unwrap()
@@ -1640,11 +1646,100 @@ mod tests {
             .precheck_reconcile_sketch(
                 &key,
                 &followup_changed,
+                None,
                 200_000 + RECONCILE_SESSION_IDLE_TTL_MS + 100,
             )
             .unwrap()
             .expect("fallback after failed claimed advance must proceed");
         assert_eq!(resume_after_fail, Some(cursor_a));
+
+        // Conversely, if a late `FIRST_FRAME_CLAIMED` advance `cursor_a -> cursor_b` SUCCEEDS
+        // while `Peeling` is active, confirming it MUST propagate `cursor_b` into
+        // `peeling_resume_cursors` so the next fallback does not repeat the delivered page.
+        {
+            let mut sessions = ring.reconcile_sessions.lock().unwrap();
+            sessions.apply(
+                key,
+                false,
+                super::super::reconcile_model::SessionEffect::Store {
+                    remote_fingerprint: post_ttl_offer.fingerprint,
+                    phase: SessionPhase::Fallback {
+                        expected_after: Some(cursor_a),
+                        pages_remaining: 63,
+                    },
+                    updated_at_ms: 300_000,
+                },
+            );
+        }
+        let rev_before_confirm = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let late_confirm_tok = Arc::new(SendAdmissionToken::new());
+        let adv_confirm_deferred =
+            super::super::reconcile_session_commit::DeferredReconcileSession {
+                session_key: key,
+                pinned: false,
+                origin_epoch,
+                report_hop_epoch: None,
+                expected_session_revision: rev_before_confirm,
+                effect: super::super::reconcile_model::SessionEffect::Store {
+                    remote_fingerprint: post_ttl_offer.fingerprint,
+                    phase: SessionPhase::Fallback {
+                        expected_after: Some(cursor_b),
+                        pages_remaining: 62,
+                    },
+                    updated_at_ms: 300_000,
+                },
+            };
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(adv_confirm_deferred),
+                (&[], 300_000),
+                Some(&late_confirm_tok),
+            )
+            .unwrap());
+        assert_eq!(late_confirm_tok.try_claim_first_frame(), Some(true));
+        let rev_peel_confirm = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let peel_before_confirm =
+            super::super::reconcile_session_commit::DeferredReconcileSession {
+                session_key: key,
+                pinned: false,
+                origin_epoch,
+                report_hop_epoch: None,
+                expected_session_revision: rev_peel_confirm,
+                effect: super::super::reconcile_model::SessionEffect::Store {
+                    remote_fingerprint: post_ttl_offer.fingerprint,
+                    phase: SessionPhase::Peeling(Box::new(
+                        crate::algebra::RibltDecoder::from_local_items(std::iter::empty()),
+                    )),
+                    updated_at_ms: 300_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+                },
+            };
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(peel_before_confirm),
+                (&[], 300_000 + RECONCILE_SESSION_IDLE_TTL_MS),
+                None,
+            )
+            .unwrap());
+        ring.on_detached_send_admitted(Some(&late_confirm_tok))
+            .unwrap();
+        let (_, resume_after_confirm, _) = ring
+            .precheck_reconcile_sketch(
+                &key,
+                &followup_changed,
+                None,
+                300_000 + RECONCILE_SESSION_IDLE_TTL_MS + 100,
+            )
+            .unwrap()
+            .expect("fallback after late confirmed advance must proceed");
+        assert_eq!(resume_after_confirm, Some(cursor_b));
     }
 
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
@@ -1903,7 +1998,7 @@ mod tests {
             now_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS,
             allow_rollback_rebase: false,
         };
-        assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, at_ttl));
+        assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, None, at_ttl));
         assert!(!cooldowns.has_pending_cursor_transition(&key));
         assert_eq!(sessions.fallback_cursor(&key), Some(delivered_cursor));
 
@@ -1946,9 +2041,9 @@ mod tests {
             now_ms: at_ttl.now_ms + RECONCILE_SESSION_IDLE_TTL_MS,
             allow_rollback_rebase: false,
         };
-        assert!(!cooldowns.expire_pending_cursor_transitions(key2, &mut sessions, at_ttl2));
+        assert!(!cooldowns.expire_pending_cursor_transitions(key2, &mut sessions, None, at_ttl2));
         assert!(cooldowns.has_pending_cursor_transition(&key2));
-        assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key2, at_ttl2));
+        assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key2, None, at_ttl2));
         assert_eq!(sessions.fallback_cursor(&key2), Some(delivered_cursor));
         let confirmed_resume = cooldowns
             .confirmed_resume_cursor(&key2)
@@ -2105,11 +2200,21 @@ mod tests {
             applied_cursor: Some(delivered_cursor),
             recorded_at_ms: rec3,
         });
-        assert!(cooldowns.has_unexpired_pending_cursor_transition(&key3, at_ttl2));
+        assert!(cooldowns.has_unexpired_pending_cursor_transition(&key3, Some(hop), at_ttl2));
+        // Switching to a replacement route (`hop2` or direct `None`) while `hop`'s epoch is still
+        // valid immediately unblocks the replacement route without waiting for TTL!
+        let hop2 = Did::from(0x4Au32);
+        assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key3, Some(hop2), at_ttl2));
+        assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key3, None, at_ttl2));
         // Departing hop invalidates `hop_ep` immediately -> rollback runs even at `dt = 0`.
         cooldowns.bump_peer_epochs(&BTreeSet::from([hop]));
-        assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key3, at_ttl2));
-        assert!(cooldowns.expire_pending_cursor_transitions(key3, &mut sessions, at_ttl2));
+        assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key3, Some(hop), at_ttl2));
+        assert!(cooldowns.expire_pending_cursor_transitions(
+            key3,
+            &mut sessions,
+            Some(hop),
+            at_ttl2
+        ));
         assert!(relayed_tok.is_cancelled());
         assert!(!cooldowns.has_pending_cursor_transition(&key3));
         assert_eq!(sessions.fallback_cursor(&key3), Some(prev_cursor));

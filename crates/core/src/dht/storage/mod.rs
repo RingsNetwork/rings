@@ -556,7 +556,16 @@ impl PeerRing {
         &self,
         destination: StorageSyncDestination,
     ) -> Result<Option<Did>> {
-        self.with_topology_state(|state| self.next_hop_for_storage_sync_in(state, destination))
+        match destination {
+            StorageSyncDestination::PhysicalOwner(_) => self
+                .with_topology_state(|state| self.next_hop_for_storage_sync_in(state, destination)),
+            StorageSyncDestination::PlacementKey(_) => {
+                // Take an owned topology snapshot before deriving/sorting virtual-node positions
+                // so `PlacementKey` lookups never hold the topology lock during vnode construction.
+                let state = self.topology_state()?;
+                Ok(self.next_hop_for_storage_sync_in(&state, destination))
+            }
+        }
     }
 
     /// Whether one topology snapshot proves this route now: the check of

@@ -156,16 +156,18 @@ impl PendingCursorChains {
         self.chains.entry(key).or_default().push(t);
     }
 
-    /// Confirm `send_id` and invalidate every older pending transition in the same chain.
-    pub(super) fn confirm(&mut self, send_id: u64) {
-        let Some(key) = self.send_keys.remove(&send_id) else {
-            return;
-        };
+    /// Confirm `send_id` and invalidate every older pending transition in the same chain,
+    /// returning `(key, applied_cursor)` so the caller can propagate the confirmed frontier into
+    /// any preserved `peeling_resume_cursors` entry.
+    pub(super) fn confirm(&mut self, send_id: u64) -> Option<((Did, ReconcileScope), Option<Did>)> {
+        let key = self.send_keys.remove(&send_id)?;
+        let mut confirmed_applied = None;
         let mut remove_key = false;
         if let Some(chain) = self.chains.get_mut(&key) {
             if let Some(pos) = chain.iter().position(|t| t.send_id == send_id) {
                 for older in chain.drain(..=pos) {
                     self.send_keys.remove(&older.send_id);
+                    confirmed_applied = Some(older.applied_cursor);
                 }
             }
             remove_key = chain.is_empty();
@@ -173,6 +175,7 @@ impl PendingCursorChains {
         if remove_key {
             self.chains.remove(&key);
         }
+        confirmed_applied.map(|applied| (key, applied))
     }
 
     /// Cancel `send_id`: splice `previous_cursor` into its successor if a newer pending transition
@@ -202,20 +205,22 @@ impl PendingCursorChains {
         result
     }
 
-    /// Expire pending transitions for `key` whose age `>= ttl_ms` OR whose forwarding report hop
-    /// has transitioned (`is_hop_invalidated`).
+    /// Expire pending transitions for `key` whose age `>= ttl_ms` OR whose forwarding report route
+    /// is invalidated (`is_route_invalidated`).
     ///
-    /// Cancels each expired/stale-hop send's admission token while still `PENDING` so a request
+    /// Cancels each expired/stale-route send's admission token while still `PENDING` so a request
     /// stalled before first-frame admission cannot dispatch after rollback, confirms already
-    /// `ADMITTED` sends, and retains already `FIRST_FRAME_CLAIMED` sends for terminal settlement.
+    /// `ADMITTED` sends (returning the newest confirmed `applied_cursor`), and retains already
+    /// `FIRST_FRAME_CLAIMED` sends for terminal settlement.
     pub(super) fn expire_for_key(
         &mut self,
         key: (Did, ReconcileScope),
         now_ms: u128,
         ttl_ms: u128,
-        is_hop_invalidated: impl Fn(Option<(Did, u64)>) -> bool,
-    ) -> Option<PendingCursorTransition> {
+        is_route_invalidated: impl Fn(Option<(Did, u64)>) -> bool,
+    ) -> (Option<PendingCursorTransition>, Option<Option<Did>>) {
         let mut expired_tail = None;
+        let mut last_confirmed_applied = None;
         let mut remove_key = false;
         if let Some(chain) = self.chains.get_mut(&key) {
             // Any transition whose token is already `ADMITTED` has succeeded on the wire (even if
@@ -224,12 +229,13 @@ impl PendingCursorChains {
             if let Some(admitted_pos) = chain.iter().rposition(|t| t.token.is_admitted()) {
                 for confirmed in chain.drain(..=admitted_pos) {
                     self.send_keys.remove(&confirmed.send_id);
+                    last_confirmed_applied = Some(confirmed.applied_cursor);
                 }
             }
             let mut i = 0;
             while let Some(entry) = chain.get(i) {
                 let stale = now_ms.saturating_sub(entry.recorded_at_ms) >= ttl_ms
-                    || is_hop_invalidated(
+                    || is_route_invalidated(
                         entry
                             .token
                             .expected_peer_epoch()
@@ -240,6 +246,7 @@ impl PendingCursorChains {
                         CancelPendingOutcome::Admitted => {
                             for confirmed in chain.drain(..=i) {
                                 self.send_keys.remove(&confirmed.send_id);
+                                last_confirmed_applied = Some(confirmed.applied_cursor);
                             }
                             i = 0;
                             continue;
@@ -270,7 +277,7 @@ impl PendingCursorChains {
         if remove_key {
             self.chains.remove(&key);
         }
-        expired_tail
+        (expired_tail, last_confirmed_applied)
     }
 }
 
@@ -452,10 +459,11 @@ impl ReconcileCooldowns {
     }
 
     /// Return whether `key` has a non-expired (`< RECONCILE_SESSION_IDLE_TTL_MS`) pending cursor
-    /// transition in flight at `sample` whose forwarding hop (if relayed) is still valid.
+    /// transition in flight at `sample` on `current_report_hop` whose forwarding hop is still valid.
     pub(super) fn has_unexpired_pending_cursor_transition(
         &mut self,
         key: &(Did, ReconcileScope),
+        current_report_hop: Option<Did>,
         sample: CooldownSample,
     ) -> bool {
         let now_ms = self.elapsed_clock.advance(sample);
@@ -465,7 +473,9 @@ impl ReconcileCooldowns {
             now_ms,
             RECONCILE_SESSION_IDLE_TTL_MS,
             |hop_epoch| {
-                hop_epoch.is_some_and(|(hop, epoch)| peer_epochs.get(&hop).copied() != Some(epoch))
+                hop_epoch.map(|(hop, _)| hop) != current_report_hop
+                    || hop_epoch
+                        .is_some_and(|(hop, epoch)| peer_epochs.get(&hop).copied() != Some(epoch))
             },
         )
     }
@@ -487,9 +497,33 @@ impl ReconcileCooldowns {
         self.pending_cursor_chains.record(key, transition);
     }
 
-    /// Confirm `send_id` and invalidate every older pending transition in the same session chain.
+    /// Propagate a confirmed transition's `applied_cursor` into `peeling_resume_cursors` when a
+    /// `Peeling` session is preserving a saturation-only cursor for `key`.
+    fn propagate_confirmed_cursor_to_peeling(
+        &mut self,
+        key: (Did, ReconcileScope),
+        applied_cursor: Option<Did>,
+    ) {
+        if let std::collections::btree_map::Entry::Occupied(mut entry) =
+            self.peeling_resume_cursors.entry(key)
+        {
+            match applied_cursor {
+                Some(after) => {
+                    entry.insert(after);
+                }
+                None => {
+                    entry.remove();
+                }
+            }
+        }
+    }
+
+    /// Confirm `send_id` and invalidate every older pending transition in the same session chain,
+    /// updating any preserved `peeling_resume_cursors` entry with the newly confirmed frontier.
     pub(super) fn confirm_pending_cursor_rollback(&mut self, send_id: u64) {
-        self.pending_cursor_chains.confirm(send_id);
+        if let Some((key, applied_cursor)) = self.pending_cursor_chains.confirm(send_id) {
+            self.propagate_confirmed_cursor_to_peeling(key, applied_cursor);
+        }
     }
 
     /// Advance and return the monotonic elapsed clock reading (ms) for `sample`.
@@ -498,24 +532,32 @@ impl ReconcileCooldowns {
     }
 
     /// Expire any pending fallback-cursor transitions for `key` older than
-    /// [`RECONCILE_SESSION_IDLE_TTL_MS`] or whose forwarding report hop has transitioned, rolling
-    /// back the stalled/stale tail transition in `sessions` so replacement routes unblock at once.
+    /// [`RECONCILE_SESSION_IDLE_TTL_MS`] or whose forwarding report route differs from
+    /// `current_report_hop` / has transitioned, rolling back the stalled/stale tail transition in
+    /// `sessions` so replacement routes unblock at once.
     pub(super) fn expire_pending_cursor_transitions(
         &mut self,
         key: (Did, ReconcileScope),
         sessions: &mut ReconcileSessions,
+        current_report_hop: Option<Did>,
         sample: CooldownSample,
     ) -> bool {
         let now_ms = self.elapsed_clock.advance(sample);
         let peer_epochs = &self.peer_epochs;
-        let Some(expired_tail) = self.pending_cursor_chains.expire_for_key(
+        let (expired_tail, last_confirmed_applied) = self.pending_cursor_chains.expire_for_key(
             key,
             now_ms,
             RECONCILE_SESSION_IDLE_TTL_MS,
             |hop_epoch| {
-                hop_epoch.is_some_and(|(hop, epoch)| peer_epochs.get(&hop).copied() != Some(epoch))
+                hop_epoch.map(|(hop, _)| hop) != current_report_hop
+                    || hop_epoch
+                        .is_some_and(|(hop, epoch)| peer_epochs.get(&hop).copied() != Some(epoch))
             },
-        ) else {
+        );
+        if let Some(applied_cursor) = last_confirmed_applied {
+            self.propagate_confirmed_cursor_to_peeling(key, applied_cursor);
+        }
+        let Some(expired_tail) = expired_tail else {
             return false;
         };
         restore_tail_cursor_transition(sessions, key, expired_tail)
