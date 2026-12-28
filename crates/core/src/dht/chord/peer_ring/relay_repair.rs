@@ -9,8 +9,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use super::reconcile_cooldowns::CooldownSample;
-use super::reconcile_cooldowns::SendAdmissionToken;
 use super::reconcile_model;
 use super::reconcile_model::ReconcileRoundPlan;
 use super::reconcile_model::SessionEffect;
@@ -103,262 +101,6 @@ struct InboundReconcileContext<'a> {
 }
 
 impl PeerRing {
-    /// Drop all active RIBLT reconciliation sessions and dominance witnesses for `peer`.
-    pub(super) fn clear_reconcile_sessions_for_peer(&self, peer: Did) -> Result<()> {
-        self.reconcile_sessions
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .remove_peer(peer);
-        Ok(())
-    }
-
-    /// Record that `local_digest` absorbed `remote_digest` from `peer` at `key` via `Entry::join`
-    /// so subsequent sketches from `peer` offering the same stale `remote_digest` settle silently.
-    ///
-    /// When `expected_owner_epoch` is `Some(epoch)`, validates that `peer` has not been replaced
-    /// since `epoch` was captured (locking `reconcile_cooldowns -> reconcile_sessions` atomically).
-    pub(crate) fn record_dominated_reconcile_digest(
-        &self,
-        peer: Did,
-        key: Did,
-        remote_digest: [u8; 32],
-        local_digest: [u8; 32],
-        expected_owner_epoch: Option<u64>,
-    ) -> Result<()> {
-        if peer == self.did || remote_digest == local_digest {
-            return Ok(());
-        }
-        let _epoch_guard = if let Some(expected_epoch) = expected_owner_epoch {
-            let cooldowns = self
-                .reconcile_cooldowns
-                .lock()
-                .map_err(|_| Error::LockPoisoned)?;
-            if cooldowns.active_peer_epoch(peer) != Some(expected_epoch) {
-                return Ok(());
-            }
-            Some(cooldowns)
-        } else {
-            None
-        };
-        self.reconcile_sessions
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .record_dominated_digest(peer, key, remote_digest, local_digest);
-        Ok(())
-    }
-
-    /// Resolve the live cooldown clock reading and whether `ElapsedClock` may rebase on backward
-    /// readings (only when an injected non-monotonic test clock is active).
-    ///
-    /// In production (`monotonic_read_guard == true`), `read_epoch_ms_for` already enforces an OS
-    /// monotonic floor, so any backward reading is a stale pre-await snapshot and must not rebase
-    /// `ElapsedClock`. Taking `caller_now_ms.max(self.clock.now_ms())` also refreshes stale
-    /// pre-await timestamps while honoring simulated future timestamps in tests.
-    pub(crate) fn cooldown_clock_reading(&self, caller_now_ms: u128) -> CooldownSample {
-        let now_ms = if self.monotonic_read_guard {
-            self.read_epoch_ms_for(caller_now_ms.max(self.clock.now_ms()))
-        } else {
-            self.read_epoch_ms_for(caller_now_ms)
-        };
-        CooldownSample {
-            now_ms,
-            allow_rollback_rebase: !self.monotonic_read_guard,
-        }
-    }
-
-    /// Record a provisional dominance witness tied to all detached reverse-repair `tokens`,
-    /// `expected_owner_epoch`, and a bounded retry window starting at `now_ms`; automatically
-    /// revoked if any required batch cancels, the peer is replaced, or the window elapses.
-    pub(crate) fn record_provisional_dominated_reconcile_digest(
-        &self,
-        peer: Did,
-        key: Did,
-        digests: ([u8; 32], [u8; 32]),
-        expected_owner_epoch: u64,
-        now_ms: u128,
-        tokens: &[std::sync::Arc<SendAdmissionToken>],
-    ) -> Result<()> {
-        if peer == self.did || digests.0 == digests.1 {
-            return Ok(());
-        }
-        let sample = self.cooldown_clock_reading(now_ms);
-        self.reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .record_provisional_dominated(peer, key, digests, expected_owner_epoch, sample, tokens);
-        Ok(())
-    }
-
-    /// Return whether `(peer, key, remote_digest)` was already proven dominated by `local_digest`.
-    fn is_dominated_reconcile_digest(
-        &self,
-        peer: Did,
-        key: Did,
-        remote_digest: [u8; 32],
-        local_digest: [u8; 32],
-        now_ms: u128,
-    ) -> Result<bool> {
-        if self
-            .reconcile_sessions
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .is_dominated_digest(peer, key, remote_digest, local_digest)
-        {
-            return Ok(true);
-        }
-        let sample = self.cooldown_clock_reading(now_ms);
-        Ok(self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .is_provisional_dominated(peer, key, remote_digest, local_digest, sample))
-    }
-
-    /// Return the monotonic topology epoch counter for `peer`.
-    pub(crate) fn peer_topology_epoch(&self, peer: Did) -> Result<u64> {
-        Ok(self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .peer_topology_epoch(peer))
-    }
-
-    /// Advance topology epochs and atomically clear cooldowns, provisional witnesses, and
-    /// permanent dominance witnesses/reconcile sessions for all `peers` under the strict
-    /// `topology -> reconcile_cooldowns -> reconcile_sessions` lock order.
-    pub(super) fn bump_peer_topology_epochs(&self, peers: &BTreeSet<Did>) -> Result<()> {
-        let mut cooldowns = self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        let mut sessions = self
-            .reconcile_sessions
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        for &peer in peers {
-            cooldowns.bump_peer_epoch(peer);
-            sessions.remove_peer(peer);
-        }
-        Ok(())
-    }
-
-    /// Return whether a divergent pull of already-held `(peer, key)` is inside its cooldown window.
-    fn is_divergent_reconcile_pull_cooled_down(
-        &self,
-        peer: Did,
-        key: Did,
-        now_ms: u128,
-    ) -> Result<bool> {
-        let sample = self.cooldown_clock_reading(now_ms);
-        Ok(self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .is_divergent_pull_cooled_down(peer, key, sample))
-    }
-
-    /// Record that divergent pulls for already-held `(peer, keys)` were queued under `token` at
-    /// `fenced_now_ms`, skipping if `expected_owner_epoch` is stale or `token` cancelled.
-    pub(crate) fn record_divergent_reconcile_pulls(
-        &self,
-        peer: Did,
-        keys: &[Did],
-        fenced_now_ms: u128,
-        expected_owner_epoch: u64,
-        token: Option<&SendAdmissionToken>,
-    ) -> Result<()> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let sample = self.cooldown_clock_reading(fenced_now_ms);
-        self.reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .record_divergent_pulls(peer, keys, sample, expected_owner_epoch, token);
-        Ok(())
-    }
-
-    /// Return whether an additive data-entry push to `peer` for `placement_key` is in cooldown
-    /// under the monotonic fenced read clock.
-    pub(crate) fn is_peer_entry_push_cooled_down(
-        &self,
-        peer: Did,
-        placement_key: Did,
-        now_ms: u128,
-    ) -> Result<bool> {
-        let sample = self.cooldown_clock_reading(now_ms);
-        Ok(self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .is_peer_entry_push_cooled_down(peer, placement_key, sample))
-    }
-
-    /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` under a single
-    /// cooldown lock and monotonic fenced read clock if `expected_owner_epoch` is still current
-    /// and `token` has not cancelled.
-    pub(crate) fn record_peer_entry_pushes_sent(
-        &self,
-        peer: Did,
-        placement_keys: &[Did],
-        now_ms: u128,
-        expected_owner_epoch: u64,
-        token: Option<&SendAdmissionToken>,
-    ) -> Result<()> {
-        if placement_keys.is_empty() {
-            return Ok(());
-        }
-        let sample = self.cooldown_clock_reading(now_ms);
-        self.reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .record_peer_entry_pushes_sent(
-                peer,
-                placement_keys,
-                sample,
-                expected_owner_epoch,
-                token,
-            );
-        Ok(())
-    }
-
-    /// Handle admission of a detached protocol send: does zero work for unrelated sends (`None`),
-    /// and promotes provisional push cooldowns for cooldown-tracked sends (`Some(token)`).
-    pub(crate) fn on_detached_send_admitted(
-        &self,
-        token: Option<&SendAdmissionToken>,
-    ) -> Result<()> {
-        let Some(token) = token else {
-            return Ok(());
-        };
-        token.mark_admitted();
-        self.reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .confirm_admitted_send(token.id());
-        Ok(())
-    }
-
-    /// Handle cancellation/drop of a detached protocol send: revokes any relay-custody declaration
-    /// for `(peer, tx_id)` and, if cooldown-tracked (`Some(token)`), marks `token` cancelled and
-    /// revokes its provisional cooldowns/dominance witnesses.
-    pub(crate) fn on_detached_send_cancelled(
-        &self,
-        peer: Did,
-        tx_id: uuid::Uuid,
-        token: Option<&SendAdmissionToken>,
-    ) -> Result<()> {
-        self.clear_relay_custody_declaration(peer, tx_id)?;
-        if let Some(token) = token {
-            token.mark_cancelled();
-            self.reconcile_cooldowns
-                .lock()
-                .map_err(|_| Error::LockPoisoned)?
-                .revoke_cancelled_send(token.id());
-        }
-        Ok(())
-    }
-
     /// Build a one-shot additive-repair action pushing `joined` back to connected `peer`'s
     /// placements when `joined` strictly dominates the copy `peer` just delivered (#1381, R2-02).
     pub(crate) fn reverse_repair_action_for_peer(
@@ -413,21 +155,57 @@ impl PeerRing {
         }
     }
 
-    /// Apply a pure [`SessionEffect`] to [`Self::reconcile_sessions`].
+    /// Apply a pure [`SessionEffect`] to [`Self::reconcile_sessions`] atomically iff `key.0`'s
+    /// peer topology epoch is still `expected_epoch`, returning `Ok(false)` if the peer
+    /// transitioned in flight (strict lock order: `reconcile_cooldowns -> reconcile_sessions`).
     fn commit_session_effect(
         &self,
         key: (Did, ReconcileScope),
         pinned: bool,
+        expected_epoch: u64,
         effect: SessionEffect,
-    ) -> Result<()> {
-        if matches!(effect, SessionEffect::Unchanged) {
-            return Ok(());
-        }
-        self.reconcile_sessions
+    ) -> Result<bool> {
+        let cooldowns = self
+            .reconcile_cooldowns
             .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .apply(key, pinned, effect);
-        Ok(())
+            .map_err(|_| Error::LockPoisoned)?;
+        if cooldowns.active_peer_epoch(key.0) != Some(expected_epoch) {
+            return Ok(false);
+        }
+        if !matches!(effect, SessionEffect::Unchanged) {
+            self.reconcile_sessions
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?
+                .apply(key, pinned, effect);
+        }
+        Ok(true)
+    }
+
+    /// Atomically capture `(snapshot, pinned, origin_epoch)` for an inbound sketch so the
+    /// topology view and peer epoch belong to the exact same membership generation.
+    fn admit_sketch_with_epoch(
+        &self,
+        sender: Did,
+        scope: ReconcileScope,
+        redundancy: u16,
+        peer_connected: bool,
+    ) -> Result<Option<(Option<StorageTargetSnapshot>, bool, u64)>> {
+        loop {
+            let epoch_before = self.peer_topology_epoch(sender)?;
+            let snapshot = matches!(scope, ReconcileScope::AffineStorage)
+                .then(|| self.storage_target_snapshot())
+                .transpose()?;
+            let pinned = self.classify_sketch_peer(
+                sender,
+                scope,
+                redundancy,
+                peer_connected,
+                snapshot.as_ref(),
+            )?;
+            if self.peer_topology_epoch(sender)? == epoch_before {
+                return Ok(pinned.map(|is_pinned| (snapshot, is_pinned, epoch_before)));
+            }
+        }
     }
 
     /// Classify whether `sender` may initiate or continue an inbound [`EntryReconcileSketch`],
@@ -739,7 +517,14 @@ impl PeerRing {
         sketch: &EntryReconcileSketch,
         plan: ReconcileRoundPlan,
     ) -> Result<Option<IngestedReconcileSketch>> {
-        self.commit_session_effect((ctx.sender, sketch.scope), ctx.pinned, plan.session)?;
+        if !self.commit_session_effect(
+            (ctx.sender, sketch.scope),
+            ctx.pinned,
+            ctx.origin_epoch,
+            plan.session,
+        )? {
+            return Ok(None);
+        }
         let (wanted_keys, divergent_affine_keys) = if plan.candidates.is_empty() {
             (WantedKeys::try_from_vec(Vec::new())?, Vec::new())
         } else {
@@ -802,23 +587,15 @@ impl PeerRing {
         now_ms: u128,
     ) -> Result<Option<IngestedReconcileSketch>> {
         let now_ms = self.read_epoch_ms_for(now_ms);
-        let snapshot = matches!(sketch.scope, ReconcileScope::AffineStorage)
-            .then(|| self.storage_target_snapshot())
-            .transpose()?;
-        let Some(pinned) = self.classify_sketch_peer(
-            sender,
-            sketch.scope,
-            redundancy,
-            peer_connected,
-            snapshot.as_ref(),
-        )?
+        let Some((snapshot, pinned, origin_epoch)) =
+            self.admit_sketch_with_epoch(sender, sketch.scope, redundancy, peer_connected)?
         else {
             return Ok(None);
         };
         let session_key = (sender, sketch.scope);
         let ctx = InboundReconcileContext {
             sender,
-            origin_epoch: self.peer_topology_epoch(sender)?,
+            origin_epoch,
             redundancy,
             peer_connected,
             pinned,
@@ -832,7 +609,9 @@ impl PeerRing {
         // 2. Read storage (only when `NeedsLocalItems`) and evaluate pure round transition.
         let plan = match precheck {
             SketchPrecheck::Settled { session, reply } => {
-                self.commit_session_effect(session_key, pinned, session)?;
+                if !self.commit_session_effect(session_key, pinned, origin_epoch, session)? {
+                    return Ok(None);
+                }
                 return Ok(
                     reply.map(|r| IngestedReconcileSketch::settled(r, now_ms, ctx.origin_epoch))
                 );
@@ -869,9 +648,10 @@ impl PeerRing {
                         ) {
                             Some(plan) => plan,
                             None => {
-                                self.commit_session_effect(
+                                let _ = self.commit_session_effect(
                                     session_key,
                                     pinned,
+                                    origin_epoch,
                                     SessionEffect::Remove,
                                 )?;
                                 return Ok(None);
@@ -884,7 +664,12 @@ impl PeerRing {
                     } => {
                         let decoder = Box::new(RibltDecoder::from_local_items(local_items));
                         if decoder.local_fingerprint() == sketch.fingerprint {
-                            self.commit_session_effect(session_key, pinned, SessionEffect::Remove)?;
+                            let _ = self.commit_session_effect(
+                                session_key,
+                                pinned,
+                                origin_epoch,
+                                SessionEffect::Remove,
+                            )?;
                             return Ok(None);
                         }
                         reconcile_model::evaluate_symbol_round(
