@@ -776,12 +776,13 @@ impl OutboundWorker {
 
     /// Process a completed frame delivery event, resuming or terminating its waiting transfer.
     fn handle_delivery(&mut self, event: DeliveryEvent) {
-        let Some(transfer) = self.ready.take_waiting(event.class, event.id) else {
+        let Some(mut transfer) = self.ready.take_waiting(event.class, event.id) else {
             debug_assert!(false, "delivery must identify a waiting in-flight transfer");
             return;
         };
         match event.result {
             ChunkSendProgress::Ready(Ok(())) => {
+                transfer.item_mut().scheduled.transfer.on_frame_delivered();
                 self.ready.make_runnable(transfer);
             }
             ChunkSendProgress::Ready(Err(error)) => {

@@ -773,6 +773,155 @@ impl PeerRing {
             );
         Ok(())
     }
+
+    /// Drop all active RIBLT reconciliation sessions and dominance witnesses for `peer`.
+    pub(super) fn clear_reconcile_sessions_for_peer(&self, peer: Did) -> Result<()> {
+        self.reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .remove_peers(&BTreeSet::from([peer]));
+        Ok(())
+    }
+
+    /// Record that `local_digest` absorbed `remote_digest` from `peer` at `key` via `Entry::join`
+    /// so subsequent sketches from `peer` offering the same stale `remote_digest` settle silently.
+    ///
+    /// When `expected_owner_epoch` is `Some(epoch)`, validates that `peer` has not been replaced
+    /// since `epoch` was captured (locking `reconcile_cooldowns -> reconcile_sessions` atomically).
+    pub(crate) fn record_dominated_reconcile_digest(
+        &self,
+        peer: Did,
+        key: Did,
+        remote_digest: [u8; 32],
+        local_digest: [u8; 32],
+        expected_owner_epoch: Option<u64>,
+    ) -> Result<()> {
+        if peer == self.did || remote_digest == local_digest {
+            return Ok(());
+        }
+        let _epoch_guard = if let Some(expected_epoch) = expected_owner_epoch {
+            let cooldowns = self
+                .reconcile_cooldowns
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?;
+            if cooldowns.active_peer_epoch(peer) != Some(expected_epoch) {
+                return Ok(());
+            }
+            Some(cooldowns)
+        } else {
+            None
+        };
+        self.reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .record_dominated_digest(peer, key, remote_digest, local_digest);
+        Ok(())
+    }
+
+    /// Record a provisional dominance witness tied to all detached reverse-repair `tokens`,
+    /// `expected_owner_epoch`, and a bounded retry window starting at `now_ms`; automatically
+    /// revoked if any required batch cancels, the peer is replaced, or the window elapses.
+    pub(crate) fn record_provisional_dominated_reconcile_digest(
+        &self,
+        peer: Did,
+        key: Did,
+        digests: ([u8; 32], [u8; 32]),
+        expected_owner_epoch: u64,
+        now_ms: u128,
+        tokens: &[std::sync::Arc<SendAdmissionToken>],
+    ) -> Result<()> {
+        if peer == self.did || digests.0 == digests.1 {
+            return Ok(());
+        }
+        let sample = self.cooldown_clock_reading(now_ms);
+        self.reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .record_provisional_dominated(peer, key, digests, expected_owner_epoch, sample, tokens);
+        Ok(())
+    }
+
+    /// Return whether `(peer, key, remote_digest)` was already proven dominated by `local_digest`
+    /// under `expected_hop` (resolved once per filtering pass without cloning topology per key).
+    pub(super) fn is_dominated_reconcile_digest(
+        &self,
+        peer: Did,
+        key: Did,
+        remote_digest: [u8; 32],
+        local_digest: [u8; 32],
+        expected_hop: Option<Did>,
+        now_ms: u128,
+    ) -> Result<bool> {
+        if self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .is_dominated_digest(peer, key, remote_digest, local_digest)
+        {
+            return Ok(true);
+        }
+        let sample = self.cooldown_clock_reading(now_ms);
+        Ok(self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .is_provisional_dominated(peer, key, remote_digest, local_digest, expected_hop, sample))
+    }
+
+    /// Advance topology epochs and atomically clear cooldowns, provisional witnesses, and
+    /// permanent dominance witnesses/reconcile sessions for all `peers` under the strict
+    /// `topology -> reconcile_cooldowns -> reconcile_sessions` lock order.
+    pub(super) fn bump_peer_topology_epochs(&self, peers: &BTreeSet<Did>) -> Result<()> {
+        let mut cooldowns = self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        let mut sessions = self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        cooldowns.bump_peer_epochs(peers);
+        sessions.remove_peers(peers);
+        Ok(())
+    }
+
+    /// Handle admission of a detached protocol send: does zero work for unrelated sends (`None`),
+    /// and promotes provisional push/pull cooldowns for cooldown-tracked sends (`Some(token)`).
+    pub(crate) fn on_detached_send_admitted(
+        &self,
+        token: Option<&SendAdmissionToken>,
+    ) -> Result<()> {
+        let Some(token) = token else {
+            return Ok(());
+        };
+        token.mark_admitted();
+        let sample = self.cooldown_clock_reading(self.epoch_ms());
+        self.reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .confirm_admitted_send(token.id(), sample);
+        Ok(())
+    }
+
+    /// Handle cancellation/drop of a detached protocol send: revokes any relay-custody declaration
+    /// for `(peer, tx_id)` and, if cooldown-tracked (`Some(token)`), marks `token` cancelled and
+    /// revokes its provisional cooldowns/dominance witnesses.
+    pub(crate) fn on_detached_send_cancelled(
+        &self,
+        peer: Did,
+        tx_id: uuid::Uuid,
+        token: Option<&SendAdmissionToken>,
+    ) -> Result<()> {
+        self.clear_relay_custody_declaration(peer, tx_id)?;
+        if let Some(token) = token {
+            token.mark_cancelled();
+            self.reconcile_cooldowns
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?
+                .revoke_cancelled_send(token.id());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

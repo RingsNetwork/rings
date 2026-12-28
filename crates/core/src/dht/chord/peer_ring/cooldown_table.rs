@@ -564,6 +564,26 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
     }
 
+    /// Find the newest still-pending detached send in `pending_index` covering `key` so revoking
+    /// newer overlapping sends never leaves an active earlier send without a cooldown witness.
+    fn restore_pending_witness(
+        pending_index: &BTreeMap<u64, IndexedProvisionalSend>,
+        key: (Did, Did),
+    ) -> Option<CooldownEntry> {
+        pending_index
+            .iter()
+            .filter(|(_, indexed)| indexed.keys.contains(&key))
+            .max_by_key(|(&id, indexed)| (indexed.sent_at_ms, id))
+            .map(|(&id, indexed)| {
+                CooldownEntry::new(
+                    indexed.sent_at_ms,
+                    indexed.owner_epoch,
+                    indexed.hop_epoch,
+                    Some(id),
+                )
+            })
+    }
+
     /// Revoke all provisional stamps tagged with `send_id` in O(batch_size).
     pub(super) fn revoke_send(&mut self, send_id: u64) {
         let Some(indexed) = self.pending_index.remove(&send_id) else {
@@ -573,15 +593,31 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         for key in indexed.keys {
             if let Some(entry) = self.primary.get_mut(&key) {
                 if !entry.revoke_send(send_id) {
-                    self.primary.remove(&key);
+                    if let Some(restored) = Self::restore_pending_witness(&self.pending_index, key)
+                    {
+                        *entry = restored;
+                        let exp = entry.expiry_ms(COOLDOWN_MS);
+                        self.primary_next_expiry_ms =
+                            self.primary_next_expiry_ms.map(|p| p.min(exp));
+                    } else {
+                        self.primary.remove(&key);
+                    }
                 } else {
                     let exp = entry.expiry_ms(COOLDOWN_MS);
                     self.primary_next_expiry_ms = self.primary_next_expiry_ms.map(|p| p.min(exp));
                 }
             } else if let Some(entry) = self.overflow.get_mut(&key) {
                 if !entry.revoke_send(send_id) {
-                    self.overflow.remove(&key);
-                    removed_overflow = true;
+                    if let Some(restored) = Self::restore_pending_witness(&self.pending_index, key)
+                    {
+                        *entry = restored;
+                        let exp = entry.expiry_ms(COOLDOWN_MS);
+                        self.overflow_next_expiry_ms =
+                            self.overflow_next_expiry_ms.map(|p| p.min(exp));
+                    } else {
+                        self.overflow.remove(&key);
+                        removed_overflow = true;
+                    }
                 } else {
                     let exp = entry.expiry_ms(COOLDOWN_MS);
                     self.overflow_next_expiry_ms = self.overflow_next_expiry_ms.map(|p| p.min(exp));

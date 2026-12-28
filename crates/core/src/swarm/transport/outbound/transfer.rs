@@ -399,6 +399,16 @@ impl OutboundTransfer {
         self.terminal_cooldown = guard;
     }
 
+    /// Settle the terminal cooldown guard as admitted as soon as the final frame is delivered,
+    /// without waiting for another credit-gated scheduling turn to reach [`Self::take_final`].
+    pub(super) fn on_frame_delivered(&mut self) {
+        if self.source.remainder() == FrameRemainder::Final {
+            if let Some(mut guard) = self.terminal_cooldown.take() {
+                guard.finish_admitted();
+            }
+        }
+    }
+
     /// Take the final completion result for this transfer, if not already published.
     pub(super) fn take_final(
         &mut self,
