@@ -360,6 +360,12 @@ impl<'data> StorageSyncBatch<'data> {
     /// Validate the next inbound entry, transitioning to `Persist` once all entries are checked.
     fn validate_one(&mut self, transport: &SwarmTransport) -> Result<Option<StorageSyncBatchStep>> {
         let Some(placed) = self.data.get(self.validate_index) else {
+            // Bind an admitted batch (`!accepted.is_empty()`) to a peer-specific epoch BEFORE the
+            // first async persistence step/yield so unrelated peer churn cannot invalidate it,
+            // while rejected/empty batches still allocate zero epochs.
+            if !self.accepted.is_empty() {
+                let _ = self.resolve_sender_epoch(transport)?;
+            }
             self.phase = StorageSyncBatchPhase::Persist;
             return Ok(None);
         };

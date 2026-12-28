@@ -1120,8 +1120,16 @@ mod tests {
             after_expiry,
         )?);
 
-        // A wall-clock rollback exceeding 180 s must NOT disarm peer-entry push throttling because
-        // push cooldowns use the monotonic fenced read clock (`read_epoch_ms_for`).
+        // A wall-clock rollback exceeding 180 s (even after admitting an HLC-bearing entry that
+        // raises the HLC floor) must keep push throttling active on rollback AND still expire it
+        // once 180 s of elapsed time passes on the injected clock.
+        let mut hlc_entry = live_entry(Did::from(77u32), vec![], EntryKind::Data);
+        hlc_entry.crdt.register = Some(crate::dht::entry::EntryVersion::new(
+            after_expiry_u128,
+            owner_peer,
+            owner_peer,
+        ));
+        swarm.dht().observe_admitted_entry_hlc(&hlc_entry);
         swarm.transport.record_peer_entry_push_sent(
             owner_peer,
             Did::from(77u32),
@@ -1129,12 +1137,22 @@ mod tests {
             owner_route_live.0,
             None,
         )?;
-        clock.set(after_expiry_u128.saturating_sub(300_000));
-        let rolled_back = swarm.transport.now_ms();
+        let rolled_back_ms = after_expiry_u128.saturating_sub(3_600_000);
+        clock.set(rolled_back_ms);
+        assert!(
+            swarm.dht().read_epoch_ms_for(rolled_back_ms + 180_000) > rolled_back_ms + 180_000,
+            "HLC floor must pin read_epoch_ms_for while cooldown clock remains independent"
+        );
         assert!(swarm.transport.is_peer_entry_push_cooled_down(
             owner_peer,
             Did::from(77u32),
-            rolled_back,
+            rolled_back_ms,
+        )?);
+        clock.set(rolled_back_ms + 180_000);
+        assert!(!swarm.transport.is_peer_entry_push_cooled_down(
+            owner_peer,
+            Did::from(77u32),
+            rolled_back_ms + 180_000,
         )?);
         Ok(())
     }

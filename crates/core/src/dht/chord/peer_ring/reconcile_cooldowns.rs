@@ -45,29 +45,18 @@ const MAX_OVERFLOW_DIVERGENT_PULL_COOLDOWNS: usize = MAX_RECONCILE_WANTED_KEYS;
 /// scan-resistant primary table.
 const MAX_PEER_ENTRY_PUSH_COOLDOWNS: usize = MAX_RECONCILE_WANTED_KEYS * 4;
 
-/// Maximum number of key-specific overflow `(peer, placement_key)` push cooldowns tracked when
-/// `peer_entry_pushes` is saturated, ensuring hot keys introduced after saturation break
-/// reverse-repair ping-pong without ever suppressing unsent placements for that peer.
+/// Maximum key-specific overflow push cooldowns tracked when `peer_entry_pushes` is saturated.
 const MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS: usize = 256;
-
-/// Maximum number of concurrent provisional detached pushes retained per `(peer, placement_key)`.
+/// Maximum concurrent provisional detached pushes retained per `(peer, placement_key)`.
 const MAX_PROVISIONAL_PUSHES_PER_KEY: usize = 4;
-
-/// Maximum number of provisional reverse-repair dominance witnesses tracked simultaneously.
+/// Maximum provisional reverse-repair dominance witnesses tracked simultaneously.
 const MAX_PROVISIONAL_DOMINATED: usize = 256;
-
-/// Maximum number of per-peer topology-epoch counters tracked simultaneously.
+/// Maximum per-peer topology-epoch counters tracked simultaneously.
 const MAX_PEER_TOPOLOGY_EPOCHS: usize = 512;
-
 /// Global monotonic allocator for per-send cooldown admission tokens (never reused across pages).
 static NEXT_SEND_ADMISSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Atomic lifecycle state of a single detached cooldown-tracked outbound send.
-///
-/// Allocated only by sends that arm provisional cooldowns or dominance witnesses, so unrelated
-/// protocol traffic pays zero lock or scan cost in `AdmissionWatcher`, reused `tx_id`s never
-/// collide across pages, and cancellation/admission evidence stays live as long as the caller
-/// holds its `Arc<SendAdmissionToken>`.
 #[derive(Debug)]
 pub(crate) struct SendAdmissionToken {
     /// Globally unique per-send identity (non-zero, never reused).
@@ -389,10 +378,16 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
     }
 
-    /// Insert into the overflow tier, reclaiming expired overflow entries before evicting any
-    /// active entry in FIFO order at `OVERFLOW_CAP`.
-    fn insert_overflow(&mut self, key: (Did, Did), entry: CooldownEntry, now_ms: u128) {
-        if self.overflow.len() >= OVERFLOW_CAP {
+    /// Insert into the overflow tier, reclaiming expired overflow entries at most once per batch
+    /// (`overflow_pruned`) before evicting any active entry in FIFO order at `OVERFLOW_CAP`.
+    fn insert_overflow(
+        &mut self,
+        key: (Did, Did),
+        entry: CooldownEntry,
+        now_ms: u128,
+        overflow_pruned: &mut bool,
+    ) {
+        if self.overflow.len() >= OVERFLOW_CAP && !*overflow_pruned {
             let before = self.overflow.len();
             self.overflow
                 .retain(|_, existing| existing.prune(now_ms, COOLDOWN_MS));
@@ -400,6 +395,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 self.overflow_order
                     .retain(|k| self.overflow.contains_key(k));
             }
+            *overflow_pruned = true;
         }
         while self.overflow.len() >= OVERFLOW_CAP {
             let Some(oldest) = self.overflow_order.pop_front() else {
@@ -432,7 +428,8 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         owner_epoch: u64,
         send_id: Option<u64>,
     ) {
-        let mut pruned = false;
+        let mut primary_pruned = false;
+        let mut overflow_pruned = false;
         let mut indexed_keys = send_id.map(|_| Vec::with_capacity(keys.len()));
         for &placement_key in keys {
             let key = (peer, placement_key);
@@ -443,16 +440,16 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 existing.prune(now_ms, COOLDOWN_MS);
                 existing.record(now_ms, owner_epoch, send_id);
             } else {
-                if self.primary.len() >= PRIMARY_CAP && !pruned {
+                if self.primary.len() >= PRIMARY_CAP && !primary_pruned {
                     self.primary
                         .retain(|_, entry| entry.prune(now_ms, COOLDOWN_MS));
-                    pruned = true;
+                    primary_pruned = true;
                 }
                 let entry = CooldownEntry::new(now_ms, owner_epoch, send_id);
                 if self.primary.len() < PRIMARY_CAP {
                     self.primary.insert(key, entry);
                 } else {
-                    self.insert_overflow(key, entry, now_ms);
+                    self.insert_overflow(key, entry, now_ms, &mut overflow_pruned);
                 }
             }
             if let Some(ref mut list) = indexed_keys {
@@ -508,6 +505,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         let Some(indexed) = self.pending_index.remove(&send_id) else {
             return;
         };
+        let mut overflow_pruned = false;
         for key in indexed.keys {
             if active_epoch(key.0) != Some(indexed.owner_epoch) {
                 continue;
@@ -521,7 +519,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 if self.primary.len() < PRIMARY_CAP {
                     self.primary.insert(key, confirmed);
                 } else {
-                    self.insert_overflow(key, confirmed, now_ms);
+                    self.insert_overflow(key, confirmed, now_ms, &mut overflow_pruned);
                 }
             }
         }
@@ -859,7 +857,9 @@ impl PeerRing {
         let now_ms = if self.monotonic_read_guard {
             self.read_epoch_ms_for(caller_now_ms.max(self.clock.now_ms()))
         } else {
-            self.read_epoch_ms_for(self.clock.now_ms())
+            // Sample the injected test clock directly (independent of HLC-floor clamping) so a
+            // rollback after admitting an HLC-bearing entry still expires cooldowns after 180 s.
+            self.clock.now_ms()
         };
         CooldownSample {
             now_ms,
