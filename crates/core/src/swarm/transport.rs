@@ -257,9 +257,9 @@ pub struct SwarmTransport {
     storage_repair_cursor: Mutex<Option<StorageSyncDeliveryCursor>>,
     /// Cooldowns suppressing redundant unchanged-topology additive storage repairs.
     storage_repair_cooldowns: Mutex<StorageRepairCooldowns>,
-    /// Per-`(peer, placement_key)` send timestamps (ms) throttling additive data-entry pushes
-    /// (reconcile answers and reverse repairs) to prevent ping-pong loops under concurrent writes.
-    peer_entry_push_cooldowns: Mutex<BTreeMap<(Did, Did), i64>>,
+    /// Per-`(peer, placement_key)` send stamps throttling additive data-entry pushes (reconcile
+    /// answers and reverse repairs) to prevent ping-pong loops under concurrent writes.
+    peer_entry_push_cooldowns: Mutex<BTreeMap<(Did, Did), CooldownStamp>>,
     /// Per-peer outbound frame schedulers.
     outbound_schedulers: OutboundSchedulers,
     /// The node's watcher of every detached send's first-frame admission.
@@ -307,13 +307,49 @@ pub(crate) const STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS: i64 = 180_000;
 /// Maximum number of repair delivery cursors tracked in [`StorageRepairCooldowns`].
 const STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES: usize = 512;
 
+/// Recorded send timestamp and destination peer epoch for a bounded repair cooldown entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CooldownStamp {
+    /// Epoch timestamp in milliseconds when the delivery was sent.
+    sent_at_ms: i64,
+    /// Per-peer topology epoch of the destination physical owner (`0` for `PlacementKey`).
+    owner_epoch: u64,
+}
+
+impl CooldownStamp {
+    /// Return whether this stamp is still active at `now_ms` for `current_owner_epoch`.
+    const fn is_active(self, now_ms: i64, current_owner_epoch: u64) -> bool {
+        self.owner_epoch == current_owner_epoch
+            && now_ms >= self.sent_at_ms
+            && now_ms.saturating_sub(self.sent_at_ms) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
+    }
+
+    /// Return whether this stamp should survive pruning at `now_ms` (never evicts newer concurrent stamps).
+    const fn survives_prune(self, now_ms: i64) -> bool {
+        self.sent_at_ms > now_ms
+            || now_ms.saturating_sub(self.sent_at_ms) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
+    }
+}
+
 /// Per-epoch cooldown state suppressing redundant unchanged-topology additive repairs.
 #[derive(Debug, Default)]
 struct StorageRepairCooldowns {
     /// Topology epoch for which `sent` timestamps were recorded.
     topology_epoch: u64,
-    /// Last send timestamp (ms) keyed by destination/purpose cursor.
-    sent: BTreeMap<StorageSyncDeliveryCursor, i64>,
+    /// Last send stamp keyed by destination/purpose cursor.
+    sent: BTreeMap<StorageSyncDeliveryCursor, CooldownStamp>,
+}
+
+/// Advance `cooldowns.topology_epoch` to `topology_epoch`, clearing `PlacementKey` cooldowns
+/// immediately while retaining unexpired `PhysicalOwner` cooldowns.
+fn sync_cooldown_epoch(cooldowns: &mut StorageRepairCooldowns, topology_epoch: u64, now_ms: i64) {
+    if cooldowns.topology_epoch != topology_epoch {
+        cooldowns.sent.retain(|key, stamp| {
+            matches!(key.destination(), StorageSyncDestination::PhysicalOwner(_))
+                && stamp.survives_prune(now_ms)
+        });
+        cooldowns.topology_epoch = topology_epoch;
+    }
 }
 
 /// Backoff state for one candidate peer after consecutive dial failures.
@@ -591,13 +627,21 @@ impl SwarmTransport {
         Ok(())
     }
 
+    /// Return the owner epoch bound to `destination` (`0` for `PlacementKey`).
+    fn destination_owner_epoch(&self, destination: StorageSyncDestination) -> Result<u64> {
+        match destination {
+            StorageSyncDestination::PhysicalOwner(peer) => self.dht.peer_topology_epoch(peer),
+            StorageSyncDestination::PlacementKey(_) => Ok(0),
+        }
+    }
+
     /// Whether steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` is still inside
     /// its unchanged-topology rebroadcast cooldown at `(topology_epoch, now_ms)`.
     ///
     /// [`StorageSyncPurpose::OwnershipHandoff`] is never throttled. Advancing `topology_epoch`
     /// clears `PlacementKey` cooldowns immediately (since a new owner may now claim the key),
-    /// while retaining `PhysicalOwner` cooldowns so unrelated peer churn does not trigger a
-    /// fleet-wide rebroadcast storm.
+    /// while retaining `PhysicalOwner(peer)` cooldowns across unrelated peer churn and
+    /// invalidating them immediately if `peer` itself disconnects or rejoins.
     pub(crate) fn is_storage_repair_cooled_down(
         &self,
         cursor: &StorageSyncDeliveryCursor,
@@ -607,22 +651,16 @@ impl SwarmTransport {
         if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
             return Ok(false);
         }
+        let owner_epoch = self.destination_owner_epoch(cursor.destination())?;
         let mut cooldowns = self
             .storage_repair_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        if cooldowns.topology_epoch != topology_epoch {
-            cooldowns.sent.retain(|key, &mut sent_at| {
-                matches!(key.destination(), StorageSyncDestination::PhysicalOwner(_))
-                    && now_ms >= sent_at
-                    && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
-            });
-            cooldowns.topology_epoch = topology_epoch;
-        }
-        Ok(cooldowns.sent.get(cursor).is_some_and(|&sent_at| {
-            now_ms >= sent_at
-                && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
-        }))
+        sync_cooldown_epoch(&mut cooldowns, topology_epoch, now_ms);
+        Ok(cooldowns
+            .sent
+            .get(cursor)
+            .is_some_and(|stamp| stamp.is_active(now_ms, owner_epoch)))
     }
 
     /// Record that steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` was sent at
@@ -636,35 +674,40 @@ impl SwarmTransport {
         if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
             return Ok(());
         }
+        let owner_epoch = self.destination_owner_epoch(cursor.destination())?;
         let mut cooldowns = self
             .storage_repair_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        if cooldowns.topology_epoch != topology_epoch {
-            cooldowns.sent.retain(|key, &mut sent_at| {
-                matches!(key.destination(), StorageSyncDestination::PhysicalOwner(_))
-                    && now_ms >= sent_at
-                    && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
-            });
-            cooldowns.topology_epoch = topology_epoch;
-        }
-        cooldowns.sent.retain(|_, &mut sent_at| {
-            now_ms >= sent_at
-                && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
-        });
+        sync_cooldown_epoch(&mut cooldowns, topology_epoch, now_ms);
+        cooldowns
+            .sent
+            .retain(|_, stamp| stamp.survives_prune(now_ms));
         if cooldowns.sent.len() >= STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES
             && !cooldowns.sent.contains_key(&cursor)
         {
             if let Some(oldest) = cooldowns
                 .sent
                 .iter()
-                .min_by_key(|(_, &sent_at)| sent_at)
+                .min_by_key(|(_, stamp)| stamp.sent_at_ms)
                 .map(|(key, _)| key.clone())
             {
                 cooldowns.sent.remove(&oldest);
             }
         }
-        cooldowns.sent.insert(cursor, now_ms);
+        let stamp = CooldownStamp {
+            sent_at_ms: now_ms,
+            owner_epoch,
+        };
+        cooldowns
+            .sent
+            .entry(cursor)
+            .and_modify(|existing| {
+                if existing.owner_epoch != owner_epoch || now_ms > existing.sent_at_ms {
+                    *existing = stamp;
+                }
+            })
+            .or_insert(stamp);
         Ok(())
     }
 
@@ -676,16 +719,14 @@ impl SwarmTransport {
         placement_key: Did,
         now_ms: i64,
     ) -> Result<bool> {
+        let owner_epoch = self.dht.peer_topology_epoch(peer)?;
         let cooldowns = self
             .peer_entry_push_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         Ok(cooldowns
             .get(&(peer, placement_key))
-            .is_some_and(|&sent_at| {
-                now_ms >= sent_at
-                    && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
-            }))
+            .is_some_and(|stamp| stamp.is_active(now_ms, owner_epoch)))
     }
 
     /// Record that an additive data-entry push was sent to `peer` for `placement_key` at `now_ms`.
@@ -695,25 +736,34 @@ impl SwarmTransport {
         placement_key: Did,
         now_ms: i64,
     ) -> Result<()> {
+        let owner_epoch = self.dht.peer_topology_epoch(peer)?;
         let mut cooldowns = self
             .peer_entry_push_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        cooldowns.retain(|_, &mut sent_at| {
-            now_ms >= sent_at
-                && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
-        });
+        cooldowns.retain(|_, stamp| stamp.survives_prune(now_ms));
         let key = (peer, placement_key);
         if cooldowns.len() >= STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES && !cooldowns.contains_key(&key) {
             if let Some(oldest) = cooldowns
                 .iter()
-                .min_by_key(|(_, &sent_at)| sent_at)
+                .min_by_key(|(_, stamp)| stamp.sent_at_ms)
                 .map(|(&k, _)| k)
             {
                 cooldowns.remove(&oldest);
             }
         }
-        cooldowns.insert(key, now_ms);
+        let stamp = CooldownStamp {
+            sent_at_ms: now_ms,
+            owner_epoch,
+        };
+        cooldowns
+            .entry(key)
+            .and_modify(|existing| {
+                if existing.owner_epoch != owner_epoch || now_ms > existing.sent_at_ms {
+                    *existing = stamp;
+                }
+            })
+            .or_insert(stamp);
         Ok(())
     }
 

@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::storage::run_storage_repair_transport_effects;
 use crate::algebra::ReconcileItem;
 use crate::dht::build_initial_reconcile_sketch;
 use crate::dht::Did;
@@ -20,12 +19,14 @@ use crate::message::handlers::HandlerContext;
 use crate::message::types::EntryReconcileRequest;
 use crate::message::types::EntryReconcileSketch;
 use crate::message::types::EntrySync;
+use crate::message::types::EntrySyncPush;
 use crate::message::types::EntrySyncReport;
 use crate::message::types::Message;
 use crate::message::types::ReconcileScope;
 use crate::message::MessageHandler;
 use crate::message::PayloadSender;
 use crate::swarm::stabilization::StorageRepairOutcome;
+use crate::swarm::transport::StorageSyncOutcome;
 use crate::swarm::transport::SwarmTransport;
 
 /// Send round-0 [`EntryReconcileSketch`] offers to each target peer in `offers`, returning
@@ -85,7 +86,7 @@ pub(super) async fn handle_reconcile_sketch(
     let origin = ctx.transaction.origin();
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(origin).is_some();
-    let Some(request) = handler
+    let Some(ingested) = handler
         .dht
         .ingest_reconcile_sketch_with_connection(
             origin,
@@ -98,13 +99,19 @@ pub(super) async fn handle_reconcile_sketch(
     else {
         return Ok(());
     };
-    let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request));
+    let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(ingested.request));
     let effect = if peer_connected {
         CoreEffect::send_direct_message(reply, origin)
     } else {
         CoreEffect::send_report_message(ctx, reply)
     };
-    handler.run_effects([effect]).await
+    handler.run_effects([effect]).await?;
+    // Arm divergent pull cooldowns only after the request is actually admitted to the transport.
+    handler.dht.record_divergent_reconcile_pulls(
+        origin,
+        &ingested.divergent_affine_keys,
+        context.now_ms(),
+    )
 }
 
 /// Answer an inbound [`EntryReconcileRequest`] from the authenticated origin by copying any
@@ -129,32 +136,38 @@ pub(super) async fn handle_reconcile_request(
         )
         .await?;
     if !copies.is_empty() {
-        let pushed_data_keys: Vec<Did> = if request.scope == ReconcileScope::AffineStorage {
-            copies
-                .iter()
-                .filter(|placed| !placed.entry.kind.is_relay_inbox())
-                .map(|placed| placed.key)
-                .collect()
-        } else {
-            Vec::new()
-        };
         let copy = PeerRingAction::sync_entries_for_repair(
             StorageSyncDestination::PhysicalOwner(requester),
             copies,
         );
-        run_storage_repair_transport_effects(
-            &handler.transport,
-            &handler.transport.protocol_egress(),
-            copy,
-        )
-        .await?;
-        // Record the `(requester, placement_key)` push cooldown so any reverse reconcile repair
-        // bouncing back from `requester` under concurrent writes terminates in one round-trip.
-        let now_ms = handler.transport.now_ms_i64();
-        for key in pushed_data_keys {
-            handler
+        let egress = handler.transport.protocol_egress();
+        for delivery in copy.coalesced_storage_sync_deliveries()? {
+            let push = EntrySyncPush::from_delivery(delivery);
+            let pushed_data_keys: Vec<Did> = if request.scope == ReconcileScope::AffineStorage {
+                push.data
+                    .iter()
+                    .filter(|placed| !placed.entry.kind.is_relay_inbox())
+                    .map(|placed| placed.key)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let outcome = handler
                 .transport
-                .record_peer_entry_push_sent(requester, key, now_ms)?;
+                .send_storage_sync_or_defer(push, &egress, "reconcile_request_answer")
+                .await?;
+            // Record `(requester, placement_key)` cooldown only for batches actually sent so
+            // deferred sends never suppress legitimate reverse repairs.
+            if matches!(outcome, StorageSyncOutcome::Sent(_)) && !pushed_data_keys.is_empty() {
+                let completed_at_ms = handler.transport.now_ms_i64();
+                for key in pushed_data_keys {
+                    handler.transport.record_peer_entry_push_sent(
+                        requester,
+                        key,
+                        completed_at_ms,
+                    )?;
+                }
+            }
         }
     }
     if let Some(sketch) = next_sketch {

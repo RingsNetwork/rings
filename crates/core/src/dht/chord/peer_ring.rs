@@ -81,6 +81,7 @@ mod relay_custody;
 use relay_custody::KeptRelayHold;
 use relay_custody::RelayHolderHints;
 /// Pure state transitions and planners for Rateless IBLT reconciliation (#1381).
+mod reconcile_cooldowns;
 mod reconcile_model;
 pub(crate) use reconcile_model::build_initial_reconcile_sketch;
 /// Thin effect shell binding [`reconcile_model`] to [`PeerRing`] storage and locks (#1381).
@@ -201,6 +202,8 @@ pub struct PeerRing {
     relay_chain_losses: Epoch,
     /// Bounded FIFO cache of active multi-round RIBLT reconciliation decoders (#1381).
     reconcile_sessions: Mutex<reconcile_model::ReconcileSessions>,
+    /// Bounded per-peer reconciliation pull cooldowns and peer topology-epoch counters.
+    reconcile_cooldowns: Mutex<reconcile_cooldowns::ReconcileCooldowns>,
 }
 
 /// Construction.
@@ -285,6 +288,7 @@ impl PeerRing {
             relay_chain_repair_due: AtomicBool::new(false),
             relay_chain_losses: Epoch::default(),
             reconcile_sessions: Mutex::new(reconcile_model::ReconcileSessions::default()),
+            reconcile_cooldowns: Mutex::new(reconcile_cooldowns::ReconcileCooldowns::default()),
         }
     }
 
@@ -552,6 +556,7 @@ impl PeerRing {
             deferred_proof,
             now_ms,
         })?;
+        self.bump_peer_topology_epoch(peer)?;
         Ok(self.topology_multi_actions(actions))
     }
 
@@ -587,6 +592,7 @@ impl PeerRing {
         })?;
         self.forget_relay_custody(did)?;
         self.clear_reconcile_sessions_for_peer(did)?;
+        self.bump_peer_topology_epoch(did)?;
         self.cancel_connect_lookup_for_peer(did)?;
         if chain_neighbour {
             self.relay_chain_changed();
@@ -609,6 +615,7 @@ impl PeerRing {
         (sender != self.did)
             .then(|| {
                 self.clear_reconcile_sessions_for_peer(sender)?;
+                self.bump_peer_topology_epoch(sender)?;
                 let (previous, next) = self.relay_chain_neighbours()?;
                 let chain_neighbour = previous == Some(sender) || next == Some(sender);
                 let (_, acted) = self.transition(|state, _| {

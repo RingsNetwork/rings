@@ -51,6 +51,26 @@ pub(crate) const fn is_skippable_local_republish_error(err: &Error) -> bool {
     )
 }
 
+/// Result of ingesting an inbound [`EntryReconcileSketch`]: the outbound request to emit plus
+/// any already-held divergent `AffineStorage` keys whose pull cooldowns must be armed once the
+/// request is actually admitted to the transport.
+pub(crate) struct IngestedReconcileSketch {
+    /// Outbound reconciliation request to send back to the sketch origin.
+    pub(crate) request: EntryReconcileRequest,
+    /// Already-held `AffineStorage` placement keys requested due to digest divergence.
+    pub(crate) divergent_affine_keys: Vec<Did>,
+}
+
+impl IngestedReconcileSketch {
+    /// Wrap a continuation-only request that carries no newly requested divergent `AffineStorage` keys.
+    const fn without_divergent_keys(request: EntryReconcileRequest) -> Self {
+        Self {
+            request,
+            divergent_affine_keys: Vec::new(),
+        }
+    }
+}
+
 /// Per-frame topology and clock context shared across inbound sketch shell steps.
 #[derive(Clone, Copy)]
 struct InboundReconcileContext<'a> {
@@ -112,6 +132,24 @@ impl PeerRing {
             .is_dominated_digest(peer, key, remote_digest, local_digest))
     }
 
+    /// Return the monotonic topology epoch counter for `peer`.
+    pub(crate) fn peer_topology_epoch(&self, peer: Did) -> Result<u64> {
+        Ok(self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .peer_topology_epoch(peer))
+    }
+
+    /// Advance `peer`'s topology epoch and clear its divergent-pull cooldowns.
+    pub(super) fn bump_peer_topology_epoch(&self, peer: Did) -> Result<()> {
+        self.reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .bump_peer_epoch(peer);
+        Ok(())
+    }
+
     /// Return whether a divergent pull of already-held `(peer, key)` is inside its cooldown window.
     fn is_divergent_reconcile_pull_cooled_down(
         &self,
@@ -120,18 +158,29 @@ impl PeerRing {
         now_ms: u128,
     ) -> Result<bool> {
         Ok(self
-            .reconcile_sessions
+            .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
             .is_divergent_pull_cooled_down(peer, key, now_ms))
     }
 
-    /// Record that a divergent pull for already-held `(peer, key)` was emitted at `now_ms`.
-    fn record_divergent_reconcile_pull(&self, peer: Did, key: Did, now_ms: u128) -> Result<()> {
-        self.reconcile_sessions
+    /// Record that divergent pulls for already-held `(peer, keys)` were admitted at `now_ms`.
+    pub(crate) fn record_divergent_reconcile_pulls(
+        &self,
+        peer: Did,
+        keys: &[Did],
+        now_ms: u128,
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut cooldowns = self
+            .reconcile_cooldowns
             .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .record_divergent_pull(peer, key, now_ms);
+            .map_err(|_| Error::LockPoisoned)?;
+        for &key in keys {
+            cooldowns.record_divergent_pull(peer, key, now_ms);
+        }
         Ok(())
     }
 
@@ -440,14 +489,17 @@ impl PeerRing {
         }
     }
 
-    /// Filter pure candidate items against live storage slots to find keys missing or divergent.
+    /// Filter pure candidate items against live storage slots to find keys missing or divergent,
+    /// returning both the wanted keys and the subset that were already-held divergent
+    /// `AffineStorage` keys (whose cooldowns are armed only after request admission).
     async fn filter_wanted_remote_items(
         &self,
         ctx: InboundReconcileContext<'_>,
         scope: ReconcileScope,
         candidates: &[ReconcileItem],
-    ) -> Result<WantedKeys> {
+    ) -> Result<(WantedKeys, Vec<Did>)> {
         let mut wanted = BTreeSet::new();
+        let mut divergent_affine_keys = Vec::new();
         for candidate in candidates {
             if wanted.len() >= MAX_RECONCILE_WANTED_KEYS {
                 break;
@@ -497,12 +549,15 @@ impl PeerRing {
             };
             if should_pull {
                 if is_divergent_affine {
-                    self.record_divergent_reconcile_pull(ctx.sender, candidate.key, ctx.now_ms)?;
+                    divergent_affine_keys.push(candidate.key);
                 }
                 wanted.insert(candidate.key);
             }
         }
-        WantedKeys::try_from_vec(wanted.into_iter().collect())
+        Ok((
+            WantedKeys::try_from_vec(wanted.into_iter().collect())?,
+            divergent_affine_keys,
+        ))
     }
 
     /// Commit a [`ReconcileRoundPlan`]'s session effect and materialize the outbound request.
@@ -511,10 +566,10 @@ impl PeerRing {
         ctx: InboundReconcileContext<'_>,
         sketch: &EntryReconcileSketch,
         plan: ReconcileRoundPlan,
-    ) -> Result<Option<EntryReconcileRequest>> {
+    ) -> Result<Option<IngestedReconcileSketch>> {
         self.commit_session_effect((ctx.sender, sketch.scope), ctx.pinned, plan.session)?;
-        let wanted_keys = if plan.candidates.is_empty() {
-            WantedKeys::try_from_vec(Vec::new())?
+        let (wanted_keys, divergent_affine_keys) = if plan.candidates.is_empty() {
+            (WantedKeys::try_from_vec(Vec::new())?, Vec::new())
         } else {
             self.filter_wanted_remote_items(ctx, sketch.scope, &plan.candidates)
                 .await?
@@ -524,7 +579,11 @@ impl PeerRing {
             sketch.fingerprint,
             wanted_keys,
             plan.continuation,
-        ))
+        )
+        .map(|request| IngestedReconcileSketch {
+            request,
+            divergent_affine_keys,
+        }))
     }
 
     /// Process an inbound [`EntryReconcileSketch`] from `sender` (topology-only admission).
@@ -536,8 +595,10 @@ impl PeerRing {
         redundancy: u16,
         now_ms: u128,
     ) -> Result<Option<EntryReconcileRequest>> {
-        self.ingest_reconcile_sketch_with_connection(sender, sketch, redundancy, false, now_ms)
-            .await
+        Ok(self
+            .ingest_reconcile_sketch_with_connection(sender, sketch, redundancy, false, now_ms)
+            .await?
+            .map(|ingested| ingested.request))
     }
 
     /// Process an inbound [`EntryReconcileSketch`] from `sender` with explicit link-liveness witness.
@@ -548,7 +609,7 @@ impl PeerRing {
         redundancy: u16,
         peer_connected: bool,
         now_ms: u128,
-    ) -> Result<Option<EntryReconcileRequest>> {
+    ) -> Result<Option<IngestedReconcileSketch>> {
         let now_ms = self.read_epoch_ms_for(now_ms);
         let snapshot = matches!(sketch.scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
@@ -589,7 +650,7 @@ impl PeerRing {
         let plan = match precheck {
             SketchPrecheck::Settled { session, reply } => {
                 self.commit_session_effect(session_key, pinned, session)?;
-                return Ok(reply);
+                return Ok(reply.map(IngestedReconcileSketch::without_divergent_keys));
             }
             SketchPrecheck::ResumeCachedSymbols {
                 decoder,
