@@ -228,6 +228,16 @@ impl CooldownEntry {
                     .any(|&(ts, _)| is_within_cooldown(ts, now_ms, cooldown_ms)))
     }
 
+    /// Return the earliest `now_ms` at which this entry has zero surviving stamps and can be pruned.
+    fn expiry_ms(&self, cooldown_ms: u128) -> u128 {
+        let latest_ts = self
+            .provisional
+            .iter()
+            .map(|&(ts, _)| ts)
+            .fold(self.confirmed_at_ms.unwrap_or(0), u128::max);
+        latest_ts.saturating_add(cooldown_ms)
+    }
+
     /// Drop expired timestamps and return `true` if any active stamp remains.
     fn prune(&mut self, now_ms: u128, cooldown_ms: u128) -> bool {
         if self
@@ -343,8 +353,12 @@ pub(super) struct TwoTierCooldownTable<
 > {
     /// Scan-resistant primary cooldown map.
     primary: BTreeMap<(Did, Did), CooldownEntry>,
+    /// Lower bound on the earliest `now_ms` at which any `primary` entry can expire (`None` = unknown).
+    primary_next_expiry_ms: Option<u128>,
     /// Key-specific FIFO overflow cooldown map used when `primary` is saturated.
     overflow: BTreeMap<(Did, Did), CooldownEntry>,
+    /// Lower bound on the earliest `now_ms` at which any `overflow` entry can expire (`None` = unknown).
+    overflow_next_expiry_ms: Option<u128>,
     /// Insertion-order queue bounding `overflow` in O(1).
     overflow_order: VecDeque<(Did, Did)>,
     /// Index from pending detached `send_id` to its recorded cooldown keys and timestamp.
@@ -361,7 +375,9 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
     fn default() -> Self {
         Self {
             primary: BTreeMap::new(),
+            primary_next_expiry_ms: None,
             overflow: BTreeMap::new(),
+            overflow_next_expiry_ms: None,
             overflow_order: VecDeque::new(),
             pending_index: BTreeMap::new(),
         }
@@ -371,12 +387,50 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
 impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128>
     TwoTierCooldownTable<PRIMARY_CAP, OVERFLOW_CAP, COOLDOWN_MS>
 {
+    /// Tighten the cached lower bound on the earliest `primary` expiry after an insert or mutation.
+    fn note_primary_expiry(&mut self, entry: &CooldownEntry) {
+        let exp = entry.expiry_ms(COOLDOWN_MS);
+        self.primary_next_expiry_ms = self.primary_next_expiry_ms.map(|prev| prev.min(exp));
+    }
+
+    /// Tighten the cached lower bound on the earliest `overflow` expiry after an insert or mutation.
+    fn note_overflow_expiry(&mut self, entry: &CooldownEntry) {
+        let exp = entry.expiry_ms(COOLDOWN_MS);
+        self.overflow_next_expiry_ms = self.overflow_next_expiry_ms.map(|prev| prev.min(exp));
+    }
+
+    /// Prune expired entries from `primary` only when saturated AND at least one entry can expire,
+    /// caching the exact minimum surviving expiry so subsequent saturated batches skip scanning in O(1).
+    fn maybe_prune_primary(&mut self, now_ms: u128) {
+        if self.primary.len() < PRIMARY_CAP
+            || self
+                .primary_next_expiry_ms
+                .is_some_and(|earliest| now_ms < earliest)
+        {
+            return;
+        }
+        let mut earliest: Option<u128> = None;
+        self.primary.retain(|_, entry| {
+            if entry.prune(now_ms, COOLDOWN_MS) {
+                let exp = entry.expiry_ms(COOLDOWN_MS);
+                earliest = Some(earliest.map_or(exp, |prev| prev.min(exp)));
+                true
+            } else {
+                false
+            }
+        });
+        self.primary_next_expiry_ms = earliest;
+    }
+
     /// Remove all entries belonging to or routed via any peer in `peers` in a single pass per tier.
     pub(super) fn clear_peers(&mut self, peers: &BTreeSet<Did>) {
         if !self.primary.is_empty() {
             self.primary.retain(|&(p, _), entry| {
                 !peers.contains(&p) && entry.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h))
             });
+            if self.primary.is_empty() {
+                self.primary_next_expiry_ms = None;
+            }
         }
         if !self.overflow.is_empty() {
             let before = self.overflow.len();
@@ -386,6 +440,9 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             if self.overflow.len() != before {
                 self.overflow_order
                     .retain(|key| self.overflow.contains_key(key));
+            }
+            if self.overflow.is_empty() {
+                self.overflow_next_expiry_ms = None;
             }
         }
         if !self.pending_index.is_empty() {
@@ -399,24 +456,30 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
     }
 
-    /// Insert into the overflow tier, reclaiming expired overflow entries at most once per batch
-    /// (`overflow_pruned`) before evicting any active entry in FIFO order at `OVERFLOW_CAP`.
-    fn insert_overflow(
-        &mut self,
-        key: (Did, Did),
-        entry: CooldownEntry,
-        now_ms: u128,
-        overflow_pruned: &mut bool,
-    ) {
-        if self.overflow.len() >= OVERFLOW_CAP && !*overflow_pruned {
+    /// Insert into the overflow tier, reclaiming expired overflow entries only when at least one
+    /// entry can expire before evicting any active entry in FIFO order at `OVERFLOW_CAP`.
+    fn insert_overflow(&mut self, key: (Did, Did), entry: CooldownEntry, now_ms: u128) {
+        if self.overflow.len() >= OVERFLOW_CAP
+            && self
+                .overflow_next_expiry_ms
+                .is_none_or(|earliest| now_ms >= earliest)
+        {
             let before = self.overflow.len();
-            self.overflow
-                .retain(|_, existing| existing.prune(now_ms, COOLDOWN_MS));
+            let mut earliest: Option<u128> = None;
+            self.overflow.retain(|_, existing| {
+                if existing.prune(now_ms, COOLDOWN_MS) {
+                    let exp = existing.expiry_ms(COOLDOWN_MS);
+                    earliest = Some(earliest.map_or(exp, |prev| prev.min(exp)));
+                    true
+                } else {
+                    false
+                }
+            });
+            self.overflow_next_expiry_ms = earliest;
             if self.overflow.len() != before {
                 self.overflow_order
                     .retain(|k| self.overflow.contains_key(k));
             }
-            *overflow_pruned = true;
         }
         while self.overflow.len() >= OVERFLOW_CAP {
             let Some(oldest) = self.overflow_order.pop_front() else {
@@ -424,6 +487,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             };
             self.overflow.remove(&oldest);
         }
+        self.note_overflow_expiry(&entry);
         self.overflow_order.push_back(key);
         self.overflow.insert(key, entry);
     }
@@ -458,28 +522,27 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         hop_epoch: Option<(Did, u64)>,
         send_id: Option<u64>,
     ) {
-        let mut primary_pruned = false;
-        let mut overflow_pruned = false;
         let mut indexed_keys = send_id.map(|_| Vec::with_capacity(keys.len()));
         for &placement_key in keys {
             let key = (peer, placement_key);
             if let Some(existing) = self.primary.get_mut(&key) {
                 existing.prune(now_ms, COOLDOWN_MS);
                 existing.record(now_ms, owner_epoch, hop_epoch, send_id);
+                let exp = existing.expiry_ms(COOLDOWN_MS);
+                self.primary_next_expiry_ms = self.primary_next_expiry_ms.map(|p| p.min(exp));
             } else if let Some(existing) = self.overflow.get_mut(&key) {
                 existing.prune(now_ms, COOLDOWN_MS);
                 existing.record(now_ms, owner_epoch, hop_epoch, send_id);
+                let exp = existing.expiry_ms(COOLDOWN_MS);
+                self.overflow_next_expiry_ms = self.overflow_next_expiry_ms.map(|p| p.min(exp));
             } else {
-                if self.primary.len() >= PRIMARY_CAP && !primary_pruned {
-                    self.primary
-                        .retain(|_, entry| entry.prune(now_ms, COOLDOWN_MS));
-                    primary_pruned = true;
-                }
+                self.maybe_prune_primary(now_ms);
                 let entry = CooldownEntry::new(now_ms, owner_epoch, hop_epoch, send_id);
                 if self.primary.len() < PRIMARY_CAP {
+                    self.note_primary_expiry(&entry);
                     self.primary.insert(key, entry);
                 } else {
-                    self.insert_overflow(key, entry, now_ms, &mut overflow_pruned);
+                    self.insert_overflow(key, entry, now_ms);
                 }
             }
             if let Some(ref mut list) = indexed_keys {
@@ -511,11 +574,17 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             if let Some(entry) = self.primary.get_mut(&key) {
                 if !entry.revoke_send(send_id) {
                     self.primary.remove(&key);
+                } else {
+                    let exp = entry.expiry_ms(COOLDOWN_MS);
+                    self.primary_next_expiry_ms = self.primary_next_expiry_ms.map(|p| p.min(exp));
                 }
             } else if let Some(entry) = self.overflow.get_mut(&key) {
                 if !entry.revoke_send(send_id) {
                     self.overflow.remove(&key);
                     removed_overflow = true;
+                } else {
+                    let exp = entry.expiry_ms(COOLDOWN_MS);
+                    self.overflow_next_expiry_ms = self.overflow_next_expiry_ms.map(|p| p.min(exp));
                 }
             }
         }
@@ -550,22 +619,26 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         } else {
             indexed.sent_at_ms
         };
-        let mut overflow_pruned = false;
         for key in indexed.keys {
             if active_epoch(key.0) != Some(indexed.owner_epoch) {
                 continue;
             }
             if let Some(entry) = self.primary.get_mut(&key) {
                 entry.confirm_send_at(send_id, stamp_ms, indexed.owner_epoch, indexed.hop_epoch);
+                let exp = entry.expiry_ms(COOLDOWN_MS);
+                self.primary_next_expiry_ms = self.primary_next_expiry_ms.map(|p| p.min(exp));
             } else if let Some(entry) = self.overflow.get_mut(&key) {
                 entry.confirm_send_at(send_id, stamp_ms, indexed.owner_epoch, indexed.hop_epoch);
+                let exp = entry.expiry_ms(COOLDOWN_MS);
+                self.overflow_next_expiry_ms = self.overflow_next_expiry_ms.map(|p| p.min(exp));
             } else if survives_prune(stamp_ms, completed_at_ms, COOLDOWN_MS) {
                 let confirmed =
                     CooldownEntry::new(stamp_ms, indexed.owner_epoch, indexed.hop_epoch, None);
                 if self.primary.len() < PRIMARY_CAP {
+                    self.note_primary_expiry(&confirmed);
                     self.primary.insert(key, confirmed);
                 } else {
-                    self.insert_overflow(key, confirmed, completed_at_ms, &mut overflow_pruned);
+                    self.insert_overflow(key, confirmed, completed_at_ms);
                 }
             }
         }

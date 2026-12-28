@@ -393,15 +393,22 @@ impl SwarmTransport {
             return Ok(false);
         }
         let (snap_epoch, snapshot) = self.dht.storage_target_snapshot_with_epoch()?;
-        // Reject stale pre-dispatch epochs before synchronizing the cooldown table so `sync_epoch`
-        // can never process epoch N+1 using epoch N+2's ownership brackets.
-        if snap_epoch != topology_epoch {
-            return Ok(false);
-        }
-        let current_ownership = if matches!(
+        let is_physical_owner = matches!(
             cursor.destination(),
             StorageSyncDestination::PhysicalOwner(_)
-        ) {
+        );
+        // Non-`PhysicalOwner` destinations depend on the exact ring epoch, so any topology step
+        // invalidates the send. For `PhysicalOwner`, a single unrelated peer transition bumps
+        // `snap_epoch` to `topology_epoch + 1` while keeping `current_route == expected_route`
+        // and `current_ownership == expected_ownership` intact; preserve the completed cooldown
+        // under `snap_epoch` while still rejecting multi-step jumps where an intermediate owner
+        // could have appeared and left in flight.
+        let epoch_valid = snap_epoch == topology_epoch
+            || (is_physical_owner && snap_epoch == topology_epoch.saturating_add(1));
+        if !epoch_valid {
+            return Ok(false);
+        }
+        let current_ownership = if is_physical_owner {
             snapshot.ownership_fingerprint(cursor.placement_keys())
         } else {
             0
