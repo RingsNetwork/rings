@@ -393,14 +393,28 @@ type CooldownKey = (Did, Did, Option<Did>);
 /// timestamp even if >4 overlapping sends evicted its provisional slot.
 #[derive(Clone, Debug)]
 struct IndexedProvisionalSend {
-    /// Monotonic elapsed-clock timestamp (ms) when the send was recorded.
+    /// Monotonic elapsed-clock timestamp (ms) when the send was recorded or refreshed.
     sent_at_ms: u128,
+    /// True once the final frame of a multi-frame transfer is in flight (`refresh_pending_send`),
+    /// keeping suppression active until terminal delivery or failure even past `COOLDOWN_MS`.
+    final_frame_in_flight: bool,
     /// Globally unique peer topology epoch captured before dispatch.
     owner_epoch: u64,
     /// Optional forwarding hop `(hop_did, hop_epoch)` captured before dispatch.
     hop_epoch: Option<(Did, u64)>,
     /// All `(peer, placement_key, hop)` entries armed by this send.
     keys: Vec<CooldownKey>,
+}
+
+impl IndexedProvisionalSend {
+    /// Sort key used in `pending_by_key` so final-frame-in-flight sends always dominate `next_back`.
+    const fn sort_ts(&self) -> u128 {
+        if self.final_frame_in_flight {
+            u128::MAX
+        } else {
+            self.sent_at_ms
+        }
+    }
 }
 
 /// Two-tier bounded cooldown table keyed by `(peer, placement_key, forwarding_hop)`.
@@ -613,7 +627,8 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                         && indexed
                             .hop_epoch
                             .is_none_or(|(h, ep)| active_epoch(h) == Some(ep))
-                        && is_within_cooldown(indexed.sent_at_ms, now_ms, COOLDOWN_MS)
+                        && (indexed.final_frame_in_flight
+                            || is_within_cooldown(indexed.sent_at_ms, now_ms, COOLDOWN_MS))
                 })
             })
         })
@@ -669,21 +684,22 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 return;
             }
             let list: Vec<CooldownKey> = keys.iter().map(|&k| (peer, k, hop)).collect();
-            let effective_ts = self
+            let effective_sort_ts = self
                 .pending_index
                 .get(&id)
-                .map_or(now_ms, |existing| existing.sent_at_ms);
+                .map_or(now_ms, IndexedProvisionalSend::sort_ts);
             for &key in &list {
                 self.pending_by_key
                     .entry(key)
                     .or_default()
-                    .insert((effective_ts, id));
+                    .insert((effective_sort_ts, id));
             }
             self.pending_index
                 .entry(id)
                 .and_modify(|existing| existing.keys.extend(list.iter().copied()))
                 .or_insert_with(|| IndexedProvisionalSend {
-                    sent_at_ms: effective_ts,
+                    sent_at_ms: now_ms,
+                    final_frame_in_flight: false,
                     owner_epoch,
                     hop_epoch,
                     keys: list,
@@ -724,27 +740,29 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         let Some(indexed) = self.pending_index.remove(&send_id) else {
             return;
         };
+        let sort_ts = indexed.sort_ts();
         for key in indexed.keys {
-            Self::detach_pending_key(&mut self.pending_by_key, key, indexed.sent_at_ms, send_id);
+            Self::detach_pending_key(&mut self.pending_by_key, key, sort_ts, send_id);
         }
     }
 
-    /// Refresh the provisional timestamp of pending `send_id` to `now_ms` without confirming it,
-    /// so slow multi-frame pushes (>30 s) stay suppressed through final-frame flight while still
-    /// revoking cleanly if the final frame cancels or fails.
+    /// Mark pending `send_id` as final-frame-in-flight and refresh its timestamp to `now_ms`,
+    /// keeping suppression active until terminal delivery or failure even if unrelated peer
+    /// traffic keeps the connection alive past `COOLDOWN_MS`.
     pub(super) fn refresh_pending_send(&mut self, send_id: u64, now_ms: u128) {
         let Some(indexed) = self.pending_index.get_mut(&send_id) else {
             return;
         };
-        if now_ms <= indexed.sent_at_ms {
-            return;
-        }
-        let old_ts = indexed.sent_at_ms;
-        indexed.sent_at_ms = now_ms;
-        for &key in &indexed.keys {
-            if let Some(entries) = self.pending_by_key.get_mut(&key) {
-                entries.remove(&(old_ts, send_id));
-                entries.insert((now_ms, send_id));
+        let old_sort_ts = indexed.sort_ts();
+        indexed.sent_at_ms = indexed.sent_at_ms.max(now_ms);
+        indexed.final_frame_in_flight = true;
+        let new_sort_ts = indexed.sort_ts();
+        if new_sort_ts != old_sort_ts {
+            for &key in &indexed.keys {
+                if let Some(entries) = self.pending_by_key.get_mut(&key) {
+                    entries.remove(&(old_sort_ts, send_id));
+                    entries.insert((new_sort_ts, send_id));
+                }
             }
         }
     }
@@ -763,8 +781,9 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         let Some(indexed) = self.pending_index.remove(&send_id) else {
             return;
         };
+        let sort_ts = indexed.sort_ts();
         for &key in &indexed.keys {
-            Self::detach_pending_key(&mut self.pending_by_key, key, indexed.sent_at_ms, send_id);
+            Self::detach_pending_key(&mut self.pending_by_key, key, sort_ts, send_id);
         }
         if indexed
             .hop_epoch

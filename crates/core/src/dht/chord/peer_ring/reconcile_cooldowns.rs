@@ -1536,6 +1536,42 @@ mod tests {
                 ..
             } if after == Some(cursor_a)
         ));
+
+        // Now apply a pending terminal `Remove` directly from that `Peeling` session (which holds
+        // `cursor_a` only in `peeling_resume_cursors`) and cancel it under pinned saturation:
+        // rollback MUST restore `cursor_a` into `sessions.entries`!
+        let rev_peeling = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let peel_remove_token = Arc::new(SendAdmissionToken::new());
+        let peel_remove_deferred =
+            super::super::reconcile_session_commit::DeferredReconcileSession {
+                session_key: key,
+                pinned: false,
+                origin_epoch,
+                report_hop_epoch: None,
+                expected_session_revision: rev_peeling,
+                effect: super::super::reconcile_model::SessionEffect::Remove,
+            };
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(peel_remove_deferred),
+                (&[], 1_000 + RECONCILE_SESSION_IDLE_TTL_MS + 600),
+                Some(&peel_remove_token),
+            )
+            .unwrap());
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&peel_remove_token))
+            .unwrap();
+        let sessions = ring.reconcile_sessions.lock().unwrap();
+        assert!(matches!(
+            sessions.entries.get(&key).map(|s| &s.phase),
+            Some(SessionPhase::Fallback {
+                expected_after: Some(after),
+                ..
+            }) if after == &cursor_a
+        ));
     }
 
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
@@ -1686,6 +1722,43 @@ mod tests {
         assert!(cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, oldest_ovf, None, t0));
         assert!(cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, k_b, None, t0));
         assert!(!cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, k_a, None, t0));
+
+        // A final-frame-in-flight push (`refresh_pending_push_send`) stays suppressed even >30 s
+        // after final-frame admission, revokes immediately on failure, and starts the bounded 30 s
+        // confirmed window upon completion.
+        let slow_tok = SendAdmissionToken::new();
+        let slow_key = Did::from(0xC000_0001u32);
+        cooldowns_primary_free.record_peer_entry_pushes_sent(
+            peer,
+            &[slow_key],
+            t0,
+            epoch_p,
+            None,
+            Some(&slow_tok),
+        );
+        cooldowns_primary_free.refresh_pending_push_send(slow_tok.id(), t0);
+        let after_45s = CooldownSample {
+            now_ms: t0.now_ms + PEER_ENTRY_PUSH_COOLDOWN_MS + 15_000,
+            allow_rollback_rebase: false,
+        };
+        assert!(
+            cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, slow_key, None, after_45s)
+        );
+        cooldowns_primary_free.confirm_admitted_send(slow_tok.id(), after_45s);
+        let after_65s = CooldownSample {
+            now_ms: after_45s.now_ms + PEER_ENTRY_PUSH_COOLDOWN_MS - 10_000,
+            allow_rollback_rebase: false,
+        };
+        assert!(
+            cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, slow_key, None, after_65s)
+        );
+        let after_75s = CooldownSample {
+            now_ms: after_45s.now_ms + PEER_ENTRY_PUSH_COOLDOWN_MS,
+            allow_rollback_rebase: false,
+        };
+        assert!(
+            !cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, slow_key, None, after_75s)
+        );
     }
 
     /// At the TTL boundary, a token already marked `ADMITTED` (before `on_detached_send_admitted`
@@ -1853,17 +1926,51 @@ mod tests {
             at_ttl2.now_ms,
         )
         .unwrap();
-        assert!(matches!(
-            same_fp_precheck,
-            super::super::reconcile_model::SketchPrecheck::Settled {
-                reply: Some(crate::dht::reconcile::EntryReconcileRequest {
-                    continuation: crate::dht::reconcile::ReconcileContinuation::FallbackItems {
-                        after,
-                    },
+        let super::super::reconcile_model::SketchPrecheck::Settled {
+            session: retry_effect,
+            reply:
+                Some(crate::dht::reconcile::EntryReconcileRequest {
+                    continuation:
+                        crate::dht::reconcile::ReconcileContinuation::FallbackItems { after },
                     ..
                 }),
-                ..
-            } if after == Some(prev_cursor)
+        } = same_fp_precheck
+        else {
+            panic!("expected Settled FallbackItems retry");
+        };
+        assert_eq!(after, Some(prev_cursor));
+        // Applying `retry_effect` aligns the active session frontier to `prev_cursor` so the
+        // requested fallback page containing keys in `(prev_cursor, delivered_cursor]` is accepted
+        // by `precheck_fallback` instead of being rejected as non-advancing!
+        sessions.apply(key2, true, retry_effect);
+        let page_in_gap = crate::dht::reconcile::EntryReconcileSketch {
+            scope: ReconcileScope::AffineStorage,
+            fingerprint: same_fp,
+            payload: crate::dht::reconcile::ReconcilePayload::Fallback(
+                crate::dht::reconcile::FallbackPage::More(
+                    crate::dht::reconcile::NonEmptyAscItems::try_from_vec(vec![
+                        crate::algebra::ReconcileItem::new(
+                            Did::from(0x15u32),
+                            Did::from(0x15u32),
+                            [5u8; 32],
+                        ),
+                    ])
+                    .unwrap(),
+                ),
+            ),
+        };
+        assert!(matches!(
+            super::super::reconcile_model::precheck_sketch(
+                &sessions,
+                &key2,
+                &page_in_gap,
+                confirmed_resume,
+                at_ttl2.now_ms,
+            )
+            .unwrap(),
+            super::super::reconcile_model::SketchPrecheck::NeedsLocalItems {
+                fallback_pages_remaining: Some(_),
+            }
         ));
         // Terminal confirmation still finds and clears the retained transition cleanly.
         cooldowns.confirm_pending_cursor_rollback(claimed_send.id());

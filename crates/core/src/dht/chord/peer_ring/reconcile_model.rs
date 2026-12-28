@@ -603,29 +603,34 @@ pub(super) fn precheck_sketch(
                     if is_fresh && active.remote_fingerprint == sketch.fingerprint {
                         let pending = match &active.phase {
                             SessionPhase::Peeling(decoder) if decoder.symbols_ingested() > 0 => {
-                                Some(next_continuation(decoder.symbols_ingested()))
+                                Some((
+                                    SessionEffect::Unchanged,
+                                    next_continuation(decoder.symbols_ingested()),
+                                ))
                             }
                             SessionPhase::Fallback {
-                                expected_after: _,
+                                expected_after,
                                 pages_remaining,
                             } if *pages_remaining > 0 => {
-                                Some(ReconcileContinuation::FallbackItems {
+                                let eff = if *expected_after == resume_after {
+                                    SessionEffect::Unchanged
+                                } else {
+                                    store_initial_fallback(sketch.fingerprint, resume_after, now_ms)
+                                };
+                                Some((eff, ReconcileContinuation::FallbackItems {
                                     after: resume_after,
-                                })
+                                }))
                             }
                             _ => None,
                         };
-                        if let Some(continuation) = pending {
+                        if let Some((session, continuation)) = pending {
                             let reply = build_request_if_needed(
                                 sketch.scope,
                                 sketch.fingerprint,
                                 WantedKeys::try_from_vec(Vec::new())?,
                                 continuation,
                             );
-                            return Ok(SketchPrecheck::Settled {
-                                session: SessionEffect::Unchanged,
-                                reply,
-                            });
+                            return Ok(SketchPrecheck::Settled { session, reply });
                         }
                     }
                 }
@@ -633,7 +638,10 @@ pub(super) fn precheck_sketch(
                     fallback_pages_remaining: None,
                 });
             }
-            let Some(active) = sessions.get_active(session_key) else {
+            let Some(active) = sessions
+                .get_active(session_key)
+                .filter(|active| active.remote_fingerprint == sketch.fingerprint)
+            else {
                 return Ok(SketchPrecheck::Settled {
                     session: store_initial_fallback(sketch.fingerprint, resume_after, now_ms),
                     reply: Some(fallback_from_cursor_request(
@@ -643,16 +651,6 @@ pub(super) fn precheck_sketch(
                     )?),
                 });
             };
-            if active.remote_fingerprint != sketch.fingerprint {
-                return Ok(SketchPrecheck::Settled {
-                    session: store_initial_fallback(sketch.fingerprint, resume_after, now_ms),
-                    reply: Some(fallback_from_cursor_request(
-                        sketch.scope,
-                        sketch.fingerprint,
-                        resume_after,
-                    )?),
-                });
-            }
             let SessionPhase::Peeling(decoder) = &active.phase else {
                 return Ok(SketchPrecheck::Settled {
                     session: SessionEffect::Unchanged,

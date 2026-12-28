@@ -390,10 +390,13 @@ pub(super) fn restore_tail_cursor_transition(
     mutated
 }
 
-/// Return a snapshot of the active fallback session for `key` when its `expected_after` is set.
+/// Return a snapshot of the active fallback frontier for `key` (either directly from an active
+/// `SessionPhase::Fallback`, or from an active `SessionPhase::Peeling` that is preserving a
+/// saturation-only `peeling_resume` cursor).
 fn active_fallback_snapshot(
     sessions: &ReconcileSessions,
     key: &(Did, ReconcileScope),
+    peeling_resume: Option<Did>,
 ) -> Option<ActiveFallbackSnapshot> {
     let session = sessions.entries.get(key)?;
     match session.phase {
@@ -406,6 +409,12 @@ fn active_fallback_snapshot(
             pages_remaining,
             updated_at_ms: session.updated_at_ms,
         }),
+        SessionPhase::Peeling(_) => peeling_resume.map(|expected_after| ActiveFallbackSnapshot {
+            remote_fingerprint: session.remote_fingerprint,
+            expected_after,
+            pages_remaining: MAX_RECONCILE_FALLBACK_PAGES,
+            updated_at_ms: session.updated_at_ms,
+        }),
         _ => None,
     }
 }
@@ -415,7 +424,7 @@ pub(super) fn active_fallback_after(
     sessions: &ReconcileSessions,
     key: &(Did, ReconcileScope),
 ) -> Option<Did> {
-    active_fallback_snapshot(sessions, key).map(|s| s.expected_after)
+    active_fallback_snapshot(sessions, key, None).map(|s| s.expected_after)
 }
 
 impl ReconcileCooldowns {
@@ -602,16 +611,11 @@ impl PeerRing {
             ..
         });
         let prev_cursor = sessions.fallback_cursor(&deferred.session_key);
-        let prev_active_fallback = active_fallback_snapshot(&sessions, &deferred.session_key);
-        let prev_effective_cursor = prev_cursor
-            .or_else(|| prev_active_fallback.map(|s| s.expected_after))
-            .or_else(|| {
-                sessions
-                    .entries
-                    .contains_key(&deferred.session_key)
-                    .then(|| cooldowns.peeling_resume_cursor(&deferred.session_key))
-                    .flatten()
-            });
+        let prev_peeling_resume = cooldowns.peeling_resume_cursor(&deferred.session_key);
+        let prev_active_fallback =
+            active_fallback_snapshot(&sessions, &deferred.session_key, prev_peeling_resume);
+        let prev_effective_cursor =
+            prev_cursor.or_else(|| prev_active_fallback.map(|s| s.expected_after));
         if !is_unchanged {
             cooldowns.bump_session_revision(deferred.session_key);
         }
