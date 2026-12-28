@@ -670,15 +670,12 @@ impl PeerRing {
             start_index: 0,
             ..
         });
-        // While a cursor-changing request is pending admission/delivery:
-        // - skip duplicate round-0 retries (`Settled { reply: Some(_) }`) so they cannot re-emit
-        //   the advanced cursor with empty wanted keys;
-        // - skip round-0 restarts when `ExhaustedFallback` removed the active session so they
-        //   cannot resume from the unconfirmed cursor before the pending request settles;
-        // - for any other restart that may fall back, pass the last CONFIRMED resume cursor.
+        // While a cursor-changing request is pending admission/delivery, defer ANY round-0
+        // restart (same or changed fingerprint) and any settled retry until that pending request
+        // settles, while still allowing genuine `Fallback(_)` and `start_index > 0` continuations.
         if cooldowns.has_pending_cursor_transition(session_key)
-            && (matches!(precheck, SketchPrecheck::Settled { reply: Some(_), .. })
-                || (is_round_zero_offer && !sessions.entries.contains_key(session_key)))
+            && (is_round_zero_offer
+                || matches!(precheck, SketchPrecheck::Settled { reply: Some(_), .. }))
         {
             return Ok(None);
         }

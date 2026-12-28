@@ -278,10 +278,16 @@ impl ReconcileCooldowns {
         self.pending_cursor_chains.invalidate_key(key);
     }
 
-    /// Invalidate any pending fallback-cursor chain and session revision for `peer`.
+    /// Invalidate any pending fallback-cursor chain and advance session revisions for `peer`
+    /// monotonically (when `peer` is tracked) so in-flight sketches that captured revision `0`
+    /// before `clear_reconcile_sessions_for_peer` cannot recreate the cleared session afterward.
     pub(super) fn invalidate_pending_cursor_rollbacks_for_peer(&mut self, peer: Did) {
         self.pending_cursor_chains.clear_peer(peer);
-        self.session_revisions.retain(|&(p, _), _| p != peer);
+        if self.peer_epochs.contains_key(&peer) {
+            for scope in [ReconcileScope::AffineStorage, ReconcileScope::RelayChain] {
+                self.bump_session_revision((peer, scope));
+            }
+        }
     }
 
     /// Return whether `key` currently has an unconfirmed pending cursor transition in flight.

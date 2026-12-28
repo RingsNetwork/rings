@@ -612,23 +612,23 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             }
         }
         if !self.pending_index.is_empty() {
-            let before = self.pending_index.len();
+            let mut removed_keys = Vec::new();
             self.pending_index.retain(|_, indexed| {
-                indexed
+                let keep = indexed
                     .keys
                     .first()
                     .is_none_or(|&(p, _, _)| !peers.contains(&p))
-                    && indexed.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h))
+                    && indexed.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h));
+                if !keep {
+                    removed_keys.extend(indexed.keys.iter().copied());
+                }
+                keep
             });
-            if self.pending_index.len() != before {
-                let pending_index = &self.pending_index;
-                self.pending_by_key.retain(|&(p, _, hop), ids| {
-                    if peers.contains(&p) || hop.is_some_and(|h| peers.contains(&h)) {
-                        return false;
-                    }
-                    ids.retain(|id| pending_index.contains_key(id));
-                    !ids.is_empty()
-                });
+            // Each `CooldownKey = (owner, placement_key, hop)` in `removed_keys` belongs to an
+            // invalidated owner or hop, so removing its bucket directly avoids scanning unrelated
+            // peers' pending workloads.
+            for key in removed_keys {
+                self.pending_by_key.remove(&key);
             }
         }
     }
