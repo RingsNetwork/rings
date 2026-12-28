@@ -497,20 +497,14 @@ impl ReceiptWindowPool {
     }
 
     /// Verifies and admits a signed receipt at local wall-clock time `now_ms`.
+    /// Validates epoch window, future skew, freeze state, overlay ID, and attestation timestamps.
     ///
-    /// Order of checks is designed for DoS resistance:
-    /// 1. Advance monotonic clock and enforce epoch-window, future-skew, and freeze bounds.
-    /// 2. Cheap structural, overlay, and attestation timestamp checks (including `<= now + skew`).
-    /// 3. Fast-path for already-poisoned keys and exact wire-identical duplicates.
-    /// 4. Per-signer and global storage caps (allowing conflict proofs against existing keys).
-    /// 5. Per-epoch signature verification CPU budget check and dual-signature verification.
-    /// 6. Deterministic fail-closed dedup transition (`Unique` -> `Conflicted` retaining both
-    ///    canonical witnesses for RIBLT conflict propagation).
-    pub fn admit(
+    /// Returns `(effective_now, current_epoch, win_start, win_end)` on success.
+    fn validate_admit_bounds(
         &mut self,
-        receipt: SignedServiceReceiptV2,
+        receipt: &SignedServiceReceiptV2,
         now_ms: u64,
-    ) -> Result<AdmitOutcome, DrankingReceiptError> {
+    ) -> Result<(u64, u64, u64, u64), DrankingReceiptError> {
         let effective_now = self.advance_clock(now_ms);
         let epoch = receipt.claim.epoch;
         let current_epoch = self.window_policy.epoch_for_ms(effective_now);
@@ -535,7 +529,6 @@ impl ReceiptWindowPool {
             });
         };
         if self.is_epoch_frozen(epoch, effective_now) {
-            // Persist freeze on retained bucket when expiration is observed via `admit`.
             if let Some(bucket) = self.buckets.get_mut(&epoch) {
                 bucket.frozen = true;
             }
@@ -545,11 +538,8 @@ impl ReceiptWindowPool {
             });
         }
 
-        // Enforce both epoch-boundary skew and caller-supplied live future-clock skew
-        // (`ts_ms <= now_ms + clock_skew_ms`), while using the monotonic high-water mark for expiry.
+        // Enforce both epoch-boundary skew and caller-supplied live future-clock skew.
         let win_end = raw_win_end.min(now_ms.saturating_add(self.window_policy.clock_skew_ms));
-
-        // Cheap structural and overlay checks before touching per-epoch state or CPU budgets.
         if receipt.claim.network_id != self.network_id {
             return Err(DrankingReceiptError::NetworkMismatch {
                 expected: self.network_id,
@@ -569,63 +559,71 @@ impl ReceiptWindowPool {
                 });
             }
         }
+        Ok((effective_now, current_epoch, win_start, win_end))
+    }
 
-        let key = receipt.claim.freshness_key();
-        let signer = key.beneficiary;
-        let incoming_digest = receipt.claim.canonical_digest();
-
-        // Fast-path and storage-cap checks against any existing bucket, without allocating a new
-        // bucket or pruning older epochs before cryptographic verification succeeds.
-        let is_existing_key = if let Some(bucket) = self.buckets.get(&epoch) {
-            match bucket.entries.get(&key) {
-                Some(BucketEntry::Conflicted {
-                    first_digest,
-                    second_digest,
-                    ..
-                }) if incoming_digest == *first_digest
-                    || incoming_digest == *second_digest
-                    || incoming_digest > *second_digest =>
-                {
-                    return Ok(AdmitOutcome::Conflicted);
-                }
-                Some(BucketEntry::Conflicted { .. }) => true,
-                Some(BucketEntry::Unique { signed, .. }) if **signed == receipt => {
-                    return Ok(AdmitOutcome::Duplicate);
-                }
-                Some(BucketEntry::Unique { .. }) => true,
-                None => false,
+    /// Checks fast-path conflict/duplicate hits and per-signer/global storage caps without
+    /// allocating a new bucket or pruning older epochs prior to signature verification.
+    fn check_fast_path_and_storage_caps(
+        &self,
+        epoch: u64,
+        key: &FreshnessKey<Did>,
+        signer: Did,
+        receipt: &SignedServiceReceiptV2,
+        incoming_digest: [u8; 32],
+    ) -> Result<Option<AdmitOutcome>, DrankingReceiptError> {
+        let Some(bucket) = self.buckets.get(&epoch) else {
+            return Ok(None);
+        };
+        let is_existing_key = match bucket.entries.get(key) {
+            Some(BucketEntry::Conflicted {
+                first_digest,
+                second_digest,
+                ..
+            }) if incoming_digest == *first_digest
+                || incoming_digest == *second_digest
+                || incoming_digest > *second_digest =>
+            {
+                return Ok(Some(AdmitOutcome::Conflicted));
             }
-        } else {
-            false
+            Some(BucketEntry::Conflicted { .. }) => true,
+            Some(BucketEntry::Unique { signed, .. }) if **signed == *receipt => {
+                return Ok(Some(AdmitOutcome::Duplicate));
+            }
+            Some(BucketEntry::Unique { .. }) => true,
+            None => false,
         };
 
         // Storage caps apply only to brand-new keys; conflict proofs against an existing key
         // remain admissible so an equivocating signer cannot fill its quota to hide conflicts.
         if !is_existing_key {
-            if let Some(bucket) = self.buckets.get(&epoch) {
-                let signer_count = bucket.per_signer_keys.get(&signer).copied().unwrap_or(0);
-                if signer_count >= self.budget_policy.max_receipts_per_signer_per_epoch {
-                    return Err(DrankingReceiptError::PerSignerBudgetExceeded {
-                        signer,
-                        limit: self.budget_policy.max_receipts_per_signer_per_epoch,
-                    });
-                }
-                if bucket.entries.len() >= self.budget_policy.max_total_receipts_per_epoch {
-                    return Err(DrankingReceiptError::GlobalBudgetExceeded {
-                        limit: self.budget_policy.max_total_receipts_per_epoch,
-                    });
-                }
+            let signer_count = bucket.per_signer_keys.get(&signer).copied().unwrap_or(0);
+            if signer_count >= self.budget_policy.max_receipts_per_signer_per_epoch {
+                return Err(DrankingReceiptError::PerSignerBudgetExceeded {
+                    signer,
+                    limit: self.budget_policy.max_receipts_per_signer_per_epoch,
+                });
+            }
+            if bucket.entries.len() >= self.budget_policy.max_total_receipts_per_epoch {
+                return Err(DrankingReceiptError::GlobalBudgetExceeded {
+                    limit: self.budget_policy.max_total_receipts_per_epoch,
+                });
             }
         }
+        Ok(None)
+    }
 
-        // Expire old verification counters independently of retained buckets so repeated failed
-        // verifications across successive epochs never accumulate unboundedly.
+    /// Expires stale verification counters and charges one dual-signed receipt verification unit.
+    fn charge_verification_budget(
+        &mut self,
+        epoch: u64,
+        effective_now: u64,
+    ) -> Result<(), DrankingReceiptError> {
         let min_open = self.min_open_epoch;
         let window_policy = self.window_policy;
         self.verifications_used
             .retain(|&ep, _| ep >= min_open && !window_policy.is_epoch_expired(ep, effective_now));
 
-        // Enforce per-epoch receipt verification budget before running dual-sig verify.
         let used = self.verifications_used.entry(epoch).or_insert(0);
         if *used >= self.budget_policy.max_verifications_per_epoch {
             return Err(DrankingReceiptError::VerificationBudgetExceeded {
@@ -633,25 +631,19 @@ impl ReceiptWindowPool {
             });
         }
         *used += 1;
+        Ok(())
+    }
 
-        let verified = receipt.verify_in_window(self.network_id, win_start, win_end)?;
-        let validated = verified.to_dranking_receipt();
-        let digest = verified.digest();
-
-        // Only after verification succeeds, enforce `max_retained_epochs` before allocating a new
-        // epoch bucket so forged future-epoch receipts can never evict valid retained epochs.
-        if !self.buckets.contains_key(&epoch) {
-            let highest_bucket = self.buckets.keys().next_back().copied().unwrap_or(0);
-            self.prune_with_anchor(current_epoch.max(highest_bucket).max(epoch));
-            if epoch < self.min_open_epoch {
-                return Err(DrankingReceiptError::EpochClosed {
-                    epoch,
-                    current_epoch,
-                });
-            }
-        }
-        let bucket = self.buckets.entry(epoch).or_default();
-
+    /// Inserts an already-verified receipt into `bucket`, transitioning `Unique` -> `Conflicted`
+    /// and canonicalizing 3+-way conflicts to the two lexicographically smallest verified digests.
+    fn insert_verified_into_bucket(
+        bucket: &mut EpochBucket,
+        key: FreshnessKey<Did>,
+        signer: Did,
+        receipt: SignedServiceReceiptV2,
+        validated: ValidatedReceipt<Did>,
+        digest: [u8; 32],
+    ) -> AdmitOutcome {
         match bucket.entries.remove(&key) {
             None => {
                 bucket.by_digest.insert(digest, key.clone());
@@ -660,7 +652,7 @@ impl ReceiptWindowPool {
                     signed: Box::new(receipt),
                     validated,
                 });
-                Ok(AdmitOutcome::Admitted)
+                AdmitOutcome::Admitted
             }
             Some(BucketEntry::Unique {
                 signed: existing_signed,
@@ -670,14 +662,12 @@ impl ReceiptWindowPool {
                     signed: existing_signed,
                     validated: existing_validated,
                 });
-                Ok(AdmitOutcome::Duplicate)
+                AdmitOutcome::Duplicate
             }
             Some(BucketEntry::Unique {
                 signed: existing_signed,
                 validated: existing_validated,
             }) => {
-                // Fail-closed conflict: retain both canonical witnesses (ordered by digest) and
-                // index both digests so RIBLT reconciliation propagates the conflict to peers.
                 bucket.by_digest.insert(digest, key.clone());
                 let incoming_signed = Box::new(receipt);
                 let (first, first_digest, second, second_digest) =
@@ -702,7 +692,7 @@ impl ReceiptWindowPool {
                     second,
                     second_digest,
                 });
-                Ok(AdmitOutcome::Conflicted)
+                AdmitOutcome::Conflicted
             }
             Some(BucketEntry::Conflicted {
                 first,
@@ -710,8 +700,6 @@ impl ReceiptWindowPool {
                 second,
                 second_digest,
             }) => {
-                // 3+-way conflict canonicalization: retain the two lexicographically smallest
-                // verified digests across all arrivals so RIBLT converges regardless of order.
                 if digest < second_digest && digest != first_digest {
                     bucket.by_digest.remove(&second_digest);
                     bucket.by_digest.insert(digest, key.clone());
@@ -736,9 +724,60 @@ impl ReceiptWindowPool {
                         second_digest,
                     });
                 }
-                Ok(AdmitOutcome::Conflicted)
+                AdmitOutcome::Conflicted
             }
         }
+    }
+
+    /// Verifies and admits a signed receipt at local wall-clock time `now_ms`.
+    ///
+    /// Order of checks is designed for DoS resistance:
+    /// 1. Advance monotonic clock and enforce epoch-window, future-skew, and freeze bounds.
+    /// 2. Cheap structural, overlay, and attestation timestamp checks (including `<= now + skew`).
+    /// 3. Fast-path for already-poisoned keys and exact wire-identical duplicates.
+    /// 4. Per-signer and global storage caps (allowing conflict proofs against existing keys).
+    /// 5. Per-epoch receipt verification CPU budget check and dual-signature verification.
+    /// 6. Post-verification retention pruning and deterministic fail-closed dedup transition.
+    pub fn admit(
+        &mut self,
+        receipt: SignedServiceReceiptV2,
+        now_ms: u64,
+    ) -> Result<AdmitOutcome, DrankingReceiptError> {
+        let (effective_now, current_epoch, win_start, win_end) =
+            self.validate_admit_bounds(&receipt, now_ms)?;
+        let epoch = receipt.claim.epoch;
+        let key = receipt.claim.freshness_key();
+        let signer = key.beneficiary;
+        let incoming_digest = receipt.claim.canonical_digest();
+
+        if let Some(outcome) =
+            self.check_fast_path_and_storage_caps(epoch, &key, signer, &receipt, incoming_digest)?
+        {
+            return Ok(outcome);
+        }
+
+        self.charge_verification_budget(epoch, effective_now)?;
+        let verified = receipt.verify_in_window(self.network_id, win_start, win_end)?;
+        let validated = verified.to_dranking_receipt();
+        let digest = verified.digest();
+
+        // Only after verification succeeds, enforce `max_retained_epochs` before allocating a new
+        // epoch bucket so forged future-epoch receipts can never evict valid retained epochs.
+        if !self.buckets.contains_key(&epoch) {
+            let highest_bucket = self.buckets.keys().next_back().copied().unwrap_or(0);
+            self.prune_with_anchor(current_epoch.max(highest_bucket).max(epoch));
+            if epoch < self.min_open_epoch {
+                return Err(DrankingReceiptError::EpochClosed {
+                    epoch,
+                    current_epoch,
+                });
+            }
+        }
+
+        let bucket = self.buckets.entry(epoch).or_default();
+        Ok(Self::insert_verified_into_bucket(
+            bucket, key, signer, receipt, validated, digest,
+        ))
     }
 
     /// Returns the number of surviving (non-conflicted) receipts in `epoch`.
