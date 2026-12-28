@@ -551,20 +551,23 @@ impl PeerRing {
         peer: Did,
         deferred_proof: Option<FingerFixRequest>,
     ) -> Result<PeerRingAction> {
-        let was_known = self.with_topology_state(|state| {
+        let is_referenced = |state: &TopologyState| {
             state.predecessor() == Some(peer)
                 || state.predecessors.contains(&peer)
                 || state.successors.contains(&peer)
                 || state.fingers.contains(&Some(peer))
-        })?;
+        };
+        let was_referenced = self.with_topology_state(is_referenced)?;
         let actions = self.transition_topology_at(|now_ms| TopologyEvent::Admit {
             peer,
             deferred_proof,
             now_ms,
         })?;
-        // Only invalidate cooldowns on a genuine absent -> present membership transition so
-        // repeated successor-report mentions of an already-live peer preserve its cooldowns.
-        if !was_known {
+        let now_referenced = self.with_topology_state(is_referenced)?;
+        // Only invalidate cooldowns on a verified absent -> referenced membership transition so
+        // repeated successor-report admissions (whether already referenced or left unreferenced)
+        // preserve cooldowns on live peers.
+        if !was_referenced && now_referenced {
             self.bump_peer_topology_epoch(peer)?;
         }
         Ok(self.topology_multi_actions(actions))

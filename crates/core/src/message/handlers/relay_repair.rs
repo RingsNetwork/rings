@@ -86,6 +86,7 @@ pub(super) async fn handle_reconcile_sketch(
 ) -> Result<()> {
     let ctx = context.payload();
     let origin = ctx.transaction.origin();
+    let origin_epoch = handler.dht.peer_topology_epoch(origin)?;
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(origin).is_some();
     let Some(ingested) = handler
@@ -116,13 +117,14 @@ pub(super) async fn handle_reconcile_sketch(
             .await?;
         ctx.transaction.tx_id
     };
-    // Arm divergent pull cooldowns tagged with `tx_id` using the same fenced read clock that
-    // evaluated expiry; if the detached send cancels or is superseded, `clear_cancelled_protocol_send`
-    // revokes these provisional entries automatically.
+    // Arm divergent pull cooldowns tagged with `tx_id` and pre-captured `origin_epoch` using the
+    // same fenced read clock that evaluated expiry; if the peer transitions or the detached send
+    // cancels, the provisional entries are skipped or revoked automatically.
     handler.dht.record_divergent_reconcile_pulls(
         origin,
         &ingested.divergent_affine_keys,
         ingested.fenced_now_ms,
+        origin_epoch,
         Some(tx_id),
     )
 }
@@ -174,7 +176,7 @@ pub(super) async fn handle_reconcile_request(
             // and `tx_id`, only for batches actually queued (`Sent`).
             if let StorageSyncOutcome::Sent(tx_id) = outcome {
                 if !pushed_data_keys.is_empty() {
-                    let completed_at_ms = handler.transport.now_ms_i64();
+                    let completed_at_ms = handler.transport.now_ms();
                     for key in pushed_data_keys {
                         handler.transport.record_peer_entry_push_sent(
                             requester,

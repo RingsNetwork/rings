@@ -612,11 +612,12 @@ impl SwarmTransport {
             }
         }
         let egress = self.protocol_egress();
+        let owner_epoch = self.dht.peer_topology_epoch(sender)?;
         let mut incomplete_dids = std::collections::BTreeSet::new();
+        let mut sent_tx_by_did: BTreeMap<Did, uuid::Uuid> = BTreeMap::new();
         for delivery in PeerRingAction::from(reverse_actions).coalesced_storage_sync_deliveries()? {
             let mut push = EntrySyncPush::from_delivery(delivery);
-            let check_now_ms = self.now_ms_i64();
-            let owner_epoch = self.dht.peer_topology_epoch(sender)?;
+            let check_now_ms = self.now_ms();
             let mut eligible = Vec::with_capacity(push.data.len());
             for placed in push.data {
                 // Only throttle `EntryKind::Data` reverse pushes; relay inboxes are small and
@@ -643,7 +644,10 @@ impl SwarmTransport {
                 .send_storage_sync_or_defer(push, &egress, "reverse_reconcile_repair")
                 .await?;
             if let StorageSyncOutcome::Sent(tx_id) = outcome {
-                let completed_at_ms = self.now_ms_i64();
+                let completed_at_ms = self.now_ms();
+                for did in batch_dids {
+                    sent_tx_by_did.insert(did, tx_id);
+                }
                 for key in sent_data_keys {
                     self.record_peer_entry_push_sent(
                         sender,
@@ -658,15 +662,26 @@ impl SwarmTransport {
             }
         }
         for candidate in reverse_repairs {
-            if !needs_reverse_did.contains(&candidate.entry.did)
-                || !incomplete_dids.contains(&candidate.entry.did)
-            {
+            if !needs_reverse_did.contains(&candidate.entry.did) {
                 self.dht.record_dominated_reconcile_digest(
                     sender,
                     candidate.key,
                     candidate.remote_digest,
                     candidate.stored_digest,
                 )?;
+            } else if !incomplete_dids.contains(&candidate.entry.did) {
+                if let Some(&tx_id) = sent_tx_by_did.get(&candidate.entry.did) {
+                    // Bind provisional dominance to the reverse push's `tx_id` and `owner_epoch`
+                    // so cancellation or peer replacement revokes it automatically.
+                    self.dht.record_provisional_dominated_reconcile_digest(
+                        sender,
+                        candidate.key,
+                        candidate.remote_digest,
+                        candidate.stored_digest,
+                        owner_epoch,
+                        tx_id,
+                    )?;
+                }
             }
         }
         Ok(())

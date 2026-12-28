@@ -304,19 +304,28 @@ pub(crate) const STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS: i64 = 180_000;
 /// Maximum number of repair delivery cursors tracked in [`StorageRepairCooldowns`].
 const STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES: usize = 512;
 
-/// Recorded send timestamp and destination peer epoch for a bounded repair cooldown entry.
+/// Recorded send timestamp, destination peer epoch, and resolved route hop for a repair cooldown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CooldownStamp {
     /// Epoch timestamp in milliseconds when the delivery was sent.
     sent_at_ms: i64,
     /// Per-peer topology epoch of the destination physical owner (`0` for `PlacementKey`).
     owner_epoch: u64,
+    /// Next hop selected at send time (`None` for `PlacementKey`); invalidates bridged
+    /// `PhysicalOwner` cooldowns immediately if the bridge route changes.
+    next_hop: Option<Did>,
 }
 
 impl CooldownStamp {
-    /// Return whether this stamp is still active at `now_ms` for `current_owner_epoch`.
-    const fn is_active(self, now_ms: i64, current_owner_epoch: u64) -> bool {
+    /// Return whether this stamp is still active at `now_ms` for `(current_owner_epoch, next_hop)`.
+    fn is_active(
+        self,
+        now_ms: i64,
+        current_owner_epoch: u64,
+        current_next_hop: Option<Did>,
+    ) -> bool {
         self.owner_epoch == current_owner_epoch
+            && self.next_hop == current_next_hop
             && now_ms >= self.sent_at_ms
             && now_ms.saturating_sub(self.sent_at_ms) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
     }
@@ -623,14 +632,17 @@ impl SwarmTransport {
         Ok(())
     }
 
-    /// Return the owner epoch bound to `destination` (`0` for `PlacementKey`).
-    pub(crate) fn destination_owner_epoch(
+    /// Return `(owner_epoch, next_hop)` bound to `destination` (`(0, None)` for `PlacementKey`).
+    pub(crate) fn destination_cooldown_route(
         &self,
         destination: StorageSyncDestination,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Option<Did>)> {
         match destination {
-            StorageSyncDestination::PhysicalOwner(peer) => self.dht.peer_topology_epoch(peer),
-            StorageSyncDestination::PlacementKey(_) => Ok(0),
+            StorageSyncDestination::PhysicalOwner(peer) => Ok((
+                self.dht.peer_topology_epoch(peer)?,
+                self.dht.next_hop_for_storage_sync(destination)?,
+            )),
+            StorageSyncDestination::PlacementKey(_) => Ok((0, None)),
         }
     }
 
@@ -640,7 +652,7 @@ impl SwarmTransport {
     /// [`StorageSyncPurpose::OwnershipHandoff`] is never throttled. Advancing `topology_epoch`
     /// clears `PlacementKey` cooldowns immediately (since a new owner may now claim the key),
     /// while retaining `PhysicalOwner(peer)` cooldowns across unrelated peer churn and
-    /// invalidating them immediately if `peer` itself disconnects or rejoins.
+    /// invalidating them immediately if `peer` itself transitions or its bridge next-hop changes.
     pub(crate) fn is_storage_repair_cooled_down(
         &self,
         cursor: &StorageSyncDeliveryCursor,
@@ -650,7 +662,7 @@ impl SwarmTransport {
         if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
             return Ok(false);
         }
-        let owner_epoch = self.destination_owner_epoch(cursor.destination())?;
+        let (owner_epoch, next_hop) = self.destination_cooldown_route(cursor.destination())?;
         let mut cooldowns = self
             .storage_repair_cooldowns
             .lock()
@@ -659,26 +671,27 @@ impl SwarmTransport {
         Ok(cooldowns
             .sent
             .get(cursor)
-            .is_some_and(|stamp| stamp.is_active(now_ms, owner_epoch)))
+            .is_some_and(|stamp| stamp.is_active(now_ms, owner_epoch, next_hop)))
     }
 
     /// Record that steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` was sent at
-    /// `(topology_epoch, now_ms)` for `expected_owner_epoch`, skipping if that owner transitioned
-    /// while the send was in flight.
+    /// `(topology_epoch, now_ms)` for `expected_route`, skipping if that owner or bridge route
+    /// transitioned while the send was in flight.
     pub(crate) fn record_storage_repair_sent(
         &self,
         cursor: StorageSyncDeliveryCursor,
         topology_epoch: u64,
         now_ms: i64,
-        expected_owner_epoch: u64,
+        expected_route: (u64, Option<Did>),
     ) -> Result<()> {
         if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
             return Ok(());
         }
-        let owner_epoch = self.destination_owner_epoch(cursor.destination())?;
-        if owner_epoch != expected_owner_epoch {
+        let current_route = self.destination_cooldown_route(cursor.destination())?;
+        if current_route != expected_route {
             return Ok(());
         }
+        let (owner_epoch, next_hop) = current_route;
         let mut cooldowns = self
             .storage_repair_cooldowns
             .lock()
@@ -702,12 +715,16 @@ impl SwarmTransport {
         let stamp = CooldownStamp {
             sent_at_ms: now_ms,
             owner_epoch,
+            next_hop,
         };
         cooldowns
             .sent
             .entry(cursor)
             .and_modify(|existing| {
-                if existing.owner_epoch != owner_epoch || now_ms > existing.sent_at_ms {
+                if existing.owner_epoch != owner_epoch
+                    || existing.next_hop != next_hop
+                    || now_ms > existing.sent_at_ms
+                {
                     *existing = stamp;
                 }
             })
@@ -716,24 +733,25 @@ impl SwarmTransport {
     }
 
     /// Return whether an additive data-entry push to `peer` for `placement_key` is still inside
-    /// its cooldown window at `now_ms`.
+    /// its cooldown window at `now_ms` (fenced through the monotonic read clock).
     pub(crate) fn is_peer_entry_push_cooled_down(
         &self,
         peer: Did,
         placement_key: Did,
-        now_ms: i64,
+        now_ms: u128,
     ) -> Result<bool> {
         self.dht
             .is_peer_entry_push_cooled_down(peer, placement_key, now_ms)
     }
 
-    /// Record an additive data-entry push to `peer` for `placement_key` at `now_ms` if
-    /// `expected_owner_epoch` is still current and `tx_id` has not cancelled.
+    /// Record an additive data-entry push to `peer` for `placement_key` at `now_ms` (fenced
+    /// through the monotonic read clock) if `expected_owner_epoch` is still current and `tx_id`
+    /// has not cancelled.
     pub(crate) fn record_peer_entry_push_sent(
         &self,
         peer: Did,
         placement_key: Did,
-        now_ms: i64,
+        now_ms: u128,
         expected_owner_epoch: u64,
         tx_id: Option<uuid::Uuid>,
     ) -> Result<()> {

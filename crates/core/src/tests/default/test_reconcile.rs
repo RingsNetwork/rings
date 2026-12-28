@@ -1049,10 +1049,12 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
                     break;
                 };
                 if commit_cooldowns {
+                    let a_epoch = node_b.dht().peer_topology_epoch(node_a.did())?;
                     node_b.dht().record_divergent_reconcile_pulls(
                         node_a.did(),
                         &ingested.divergent_affine_keys,
                         ingested.fenced_now_ms,
+                        a_epoch,
                         None,
                     )?;
                 }
@@ -1118,7 +1120,6 @@ async fn test_reverse_reconcile_repair_terminates_under_concurrent_writes() -> R
 
     let b_slots = seed_shared_entries(&node_a, &node_b, redundancy, "pingpong", 0, 1, true).await?;
     let now_ms = node_a.swarm.transport.now_ms();
-    let now_i64 = node_a.swarm.transport.now_ms_i64();
 
     // Simulate `node_a` having just pushed all shared placements of this entry to `node_b`
     // (as `handle_reconcile_request` or `send_planned_storage_repair` records).
@@ -1127,7 +1128,7 @@ async fn test_reverse_reconcile_repair_terminates_under_concurrent_writes() -> R
         node_a.swarm.transport.record_peer_entry_push_sent(
             node_b.did(),
             slot,
-            now_i64,
+            now_ms,
             b_epoch,
             None,
         )?;

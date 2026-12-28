@@ -120,6 +120,35 @@ impl PeerRing {
         Ok(())
     }
 
+    /// Record a provisional dominance witness tied to a detached reverse-repair `tx_id` and
+    /// `expected_owner_epoch`; automatically revoked if the detached send cancels or the peer is
+    /// replaced.
+    pub(crate) fn record_provisional_dominated_reconcile_digest(
+        &self,
+        peer: Did,
+        key: Did,
+        remote_digest: [u8; 32],
+        local_digest: [u8; 32],
+        expected_owner_epoch: u64,
+        tx_id: uuid::Uuid,
+    ) -> Result<()> {
+        if peer == self.did || remote_digest == local_digest {
+            return Ok(());
+        }
+        self.reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .record_provisional_dominated(
+                peer,
+                key,
+                remote_digest,
+                local_digest,
+                expected_owner_epoch,
+                tx_id,
+            );
+        Ok(())
+    }
+
     /// Return whether `(peer, key, remote_digest)` was already proven dominated by `local_digest`.
     fn is_dominated_reconcile_digest(
         &self,
@@ -128,11 +157,19 @@ impl PeerRing {
         remote_digest: [u8; 32],
         local_digest: [u8; 32],
     ) -> Result<bool> {
-        Ok(self
+        if self
             .reconcile_sessions
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .is_dominated_digest(peer, key, remote_digest, local_digest))
+            .is_dominated_digest(peer, key, remote_digest, local_digest)
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .is_provisional_dominated(peer, key, remote_digest, local_digest))
     }
 
     /// Return the monotonic topology epoch counter for `peer`.
@@ -168,12 +205,13 @@ impl PeerRing {
     }
 
     /// Record that divergent pulls for already-held `(peer, keys)` were queued under `tx_id` at
-    /// `fenced_now_ms`.
+    /// `fenced_now_ms`, skipping if `expected_owner_epoch` is stale or `tx_id` cancelled.
     pub(crate) fn record_divergent_reconcile_pulls(
         &self,
         peer: Did,
         keys: &[Did],
         fenced_now_ms: u128,
+        expected_owner_epoch: u64,
         tx_id: Option<uuid::Uuid>,
     ) -> Result<()> {
         if keys.is_empty() {
@@ -184,39 +222,48 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         for &key in keys {
-            cooldowns.record_divergent_pull(peer, key, fenced_now_ms, tx_id);
+            cooldowns.record_divergent_pull(peer, key, fenced_now_ms, expected_owner_epoch, tx_id);
         }
         Ok(())
     }
 
-    /// Return whether an additive data-entry push to `peer` for `placement_key` is in cooldown.
+    /// Return whether an additive data-entry push to `peer` for `placement_key` is in cooldown
+    /// under the monotonic fenced read clock.
     pub(crate) fn is_peer_entry_push_cooled_down(
         &self,
         peer: Did,
         placement_key: Did,
-        now_ms: i64,
+        now_ms: u128,
     ) -> Result<bool> {
+        let fenced_now_ms = self.read_epoch_ms_for(now_ms);
         Ok(self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .is_peer_entry_push_cooled_down(peer, placement_key, now_ms))
+            .is_peer_entry_push_cooled_down(peer, placement_key, fenced_now_ms))
     }
 
-    /// Record an additive data-entry push to `peer` for `placement_key` if `expected_owner_epoch`
-    /// is still current and `tx_id` has not cancelled.
+    /// Record an additive data-entry push to `peer` for `placement_key` under the monotonic
+    /// fenced read clock if `expected_owner_epoch` is still current and `tx_id` has not cancelled.
     pub(crate) fn record_peer_entry_push_sent(
         &self,
         peer: Did,
         placement_key: Did,
-        now_ms: i64,
+        now_ms: u128,
         expected_owner_epoch: u64,
         tx_id: Option<uuid::Uuid>,
     ) -> Result<()> {
+        let fenced_now_ms = self.read_epoch_ms_for(now_ms);
         self.reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record_peer_entry_push_sent(peer, placement_key, now_ms, expected_owner_epoch, tx_id);
+            .record_peer_entry_push_sent(
+                peer,
+                placement_key,
+                fenced_now_ms,
+                expected_owner_epoch,
+                tx_id,
+            );
         Ok(())
     }
 
