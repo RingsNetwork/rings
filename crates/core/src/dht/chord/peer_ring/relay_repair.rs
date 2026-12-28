@@ -647,82 +647,6 @@ impl PeerRing {
         Ok(Some(ingested.request))
     }
 
-    /// Evaluate the pure session precheck, saved fallback cursor, and per-session revision
-    /// atomically under `reconcile_cooldowns -> reconcile_sessions`. Returns `Ok(None)` only for
-    /// a duplicate round-0 retry (`Settled { reply: Some(_) }`) while a cursor-changing request is
-    /// still pending, so valid fallback continuations and changed-fingerprint offers proceed at once.
-    pub(super) fn precheck_reconcile_sketch(
-        &self,
-        session_key: &(Did, ReconcileScope),
-        sketch: &EntryReconcileSketch,
-        current_report_hop: Option<Did>,
-        now_ms: u128,
-    ) -> Result<Option<(SketchPrecheck, Option<Did>, u64)>> {
-        let sample = self.cooldown_clock_reading(now_ms);
-        let mut cooldowns = self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        let mut sessions = self
-            .reconcile_sessions
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        if cooldowns.expire_pending_cursor_transitions(
-            *session_key,
-            &mut sessions,
-            current_report_hop,
-            sample,
-        ) {
-            cooldowns.bump_session_revision(*session_key);
-        }
-        // Resolve the confirmed resume frontier BEFORE `precheck_sketch` so both nonzero
-        // changed-fingerprint fallback restarts and post-TTL peeling restarts after saturation
-        // rollback use the confirmed cursor (never a speculative pending cursor or `None`).
-        let resume_after = cooldowns
-            .confirmed_resume_cursor(session_key)
-            .unwrap_or_else(|| {
-                sessions
-                    .fallback_cursor(session_key)
-                    .or_else(|| {
-                        super::reconcile_session_commit::active_fallback_after(
-                            &sessions,
-                            session_key,
-                        )
-                    })
-                    .or_else(|| {
-                        sessions
-                            .entries
-                            .contains_key(session_key)
-                            .then(|| cooldowns.peeling_resume_cursor(session_key))
-                            .flatten()
-                    })
-            });
-        let precheck =
-            reconcile_model::precheck_sketch(&sessions, session_key, sketch, resume_after, now_ms)?;
-        let is_round_zero_offer = matches!(sketch.payload, ReconcilePayload::Symbols {
-            start_index: 0,
-            ..
-        });
-        // While a non-expired cursor-changing request is pending admission/delivery, defer ANY
-        // round-0 restart (same or changed fingerprint) and any settled retry until that pending
-        // request settles or its session TTL elapses, while still allowing genuine `Fallback(_)`
-        // and `start_index > 0` continuations.
-        if cooldowns.has_unexpired_pending_cursor_transition(
-            session_key,
-            current_report_hop,
-            sample,
-        ) && (is_round_zero_offer
-            || matches!(precheck, SketchPrecheck::Settled { reply: Some(_), .. }))
-        {
-            return Ok(None);
-        }
-        Ok(Some((
-            precheck,
-            resume_after,
-            cooldowns.session_revision(session_key),
-        )))
-    }
-
     /// Process an inbound [`EntryReconcileSketch`] from `sender` with explicit link-liveness
     /// witness and optional `(origin_guard, report_hop_guard)` transition guards.
     pub(crate) async fn ingest_reconcile_sketch_with_connection(
@@ -755,9 +679,13 @@ impl PeerRing {
             now_ms,
         };
 
-        let current_report_hop = admitted.report_hop_epoch.map(|(hop, _)| hop);
-        let Some((precheck, resume_after, session_revision)) =
-            self.precheck_reconcile_sketch(&session_key, sketch, current_report_hop, now_ms)?
+        let Some((precheck, resume_after, session_revision)) = self.precheck_reconcile_sketch(
+            &session_key,
+            sketch,
+            admitted.origin_epoch,
+            admitted.report_hop_epoch,
+            now_ms,
+        )?
         else {
             return Ok(None);
         };

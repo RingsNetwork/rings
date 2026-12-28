@@ -97,7 +97,13 @@ pub(super) async fn handle_reconcile_sketch(
     let watched_route = if peer_connected {
         None
     } else {
-        watch_report_route(&handler.dht, &egress, origin)?
+        let Some(route) = watch_report_route(&handler.dht, &egress, origin)? else {
+            // No stable forwarding route for a non-direct reply: defer cleanly BEFORE ingestion
+            // so we never mutate session state or cancel an in-flight relayed request without a
+            // replacement route.
+            return Ok(());
+        };
+        Some(route)
     };
     let hop_guard_arg = watched_route.as_ref().and_then(|route| {
         route

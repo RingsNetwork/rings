@@ -90,7 +90,7 @@ struct ProvisionalDominated {
 pub(super) struct ReconcileCooldowns {
     /// Active divergent `AffineStorage` pull cooldowns (primary + key-specific overflow), bounded
     /// to 30 s so failed answers, reverse-repair retries, and registry heartbeats stay fresh.
-    divergent_pulls: TwoTierCooldownTable<
+    pub(super) divergent_pulls: TwoTierCooldownTable<
         MAX_DIVERGENT_PULL_COOLDOWNS,
         MAX_OVERFLOW_DIVERGENT_PULL_COOLDOWNS,
         AFFINE_DIVERGENT_PULL_COOLDOWN_MS,
@@ -109,7 +109,8 @@ pub(super) struct ReconcileCooldowns {
     pub(super) pending_cursor_chains: PendingCursorChains,
     /// Confirmed fallback resume cursor preserved while an active `Peeling` session replaces a
     /// saturation-only active fallback session whose saved cursor was refused (`len <= 64`).
-    pub(super) peeling_resume_cursors: BTreeMap<(Did, ReconcileScope), Did>,
+    /// `None` tracks a pending first-page (`None -> B`) advance so late confirmation populates `B`.
+    pub(super) peeling_resume_cursors: BTreeMap<(Did, ReconcileScope), Option<Did>>,
     /// Globally monotonic revision counter fencing deferred session commits against concurrent rounds.
     next_session_revision: u64,
     /// Per-`(peer, scope)` revision incremented on every non-`Unchanged` `SessionEffect` apply.
@@ -1459,6 +1460,7 @@ mod tests {
             .precheck_reconcile_sketch(
                 &key,
                 &post_ttl_offer,
+                origin_epoch,
                 None,
                 1_000 + RECONCILE_SESSION_IDLE_TTL_MS,
             )
@@ -1525,6 +1527,7 @@ mod tests {
             .precheck_reconcile_sketch(
                 &key,
                 &followup_changed,
+                origin_epoch,
                 None,
                 1_000 + RECONCILE_SESSION_IDLE_TTL_MS + 500,
             )
@@ -1646,6 +1649,7 @@ mod tests {
             .precheck_reconcile_sketch(
                 &key,
                 &followup_changed,
+                origin_epoch,
                 None,
                 200_000 + RECONCILE_SESSION_IDLE_TTL_MS + 100,
             )
@@ -1734,12 +1738,102 @@ mod tests {
             .precheck_reconcile_sketch(
                 &key,
                 &followup_changed,
+                origin_epoch,
                 None,
                 300_000 + RECONCILE_SESSION_IDLE_TTL_MS + 100,
             )
             .unwrap()
             .expect("fallback after late confirmed advance must proceed");
         assert_eq!(resume_after_confirm, Some(cursor_b));
+
+        // First-page case (`None -> cursor_b`): even when the confirmed cursor before peeling is
+        // `None`, late confirmation of `None -> cursor_b` MUST still populate `cursor_b` into
+        // `peeling_resume_cursors`.
+        {
+            let mut sessions = ring.reconcile_sessions.lock().unwrap();
+            sessions.remove(&key);
+            sessions.remove_fallback_cursor(&key);
+        }
+        let rev_first_page = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let first_page_tok = Arc::new(SendAdmissionToken::new());
+        let first_page_deferred =
+            super::super::reconcile_session_commit::DeferredReconcileSession {
+                session_key: key,
+                pinned: false,
+                origin_epoch,
+                report_hop_epoch: None,
+                expected_session_revision: rev_first_page,
+                effect: super::super::reconcile_model::SessionEffect::Store {
+                    remote_fingerprint: post_ttl_offer.fingerprint,
+                    phase: SessionPhase::Fallback {
+                        expected_after: Some(cursor_b),
+                        pages_remaining: 63,
+                    },
+                    updated_at_ms: 400_000,
+                },
+            };
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(first_page_deferred),
+                (&[], 400_000),
+                Some(&first_page_tok),
+            )
+            .unwrap());
+        assert_eq!(first_page_tok.try_claim_first_frame(), Some(true));
+        let rev_peel_first = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let peel_over_first = super::super::reconcile_session_commit::DeferredReconcileSession {
+            session_key: key,
+            pinned: false,
+            origin_epoch,
+            report_hop_epoch: None,
+            expected_session_revision: rev_peel_first,
+            effect: super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: post_ttl_offer.fingerprint,
+                phase: SessionPhase::Peeling(Box::new(
+                    crate::algebra::RibltDecoder::from_local_items(std::iter::empty()),
+                )),
+                updated_at_ms: 400_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+            },
+        };
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(peel_over_first),
+                (&[], 400_000 + RECONCILE_SESSION_IDLE_TTL_MS),
+                None,
+            )
+            .unwrap());
+        ring.on_detached_send_admitted(Some(&first_page_tok))
+            .unwrap();
+        let (_, resume_after_first_confirm, _) = ring
+            .precheck_reconcile_sketch(
+                &key,
+                &followup_changed,
+                origin_epoch,
+                None,
+                400_000 + RECONCILE_SESSION_IDLE_TTL_MS + 100,
+            )
+            .unwrap()
+            .expect("fallback after late-confirmed first page must proceed");
+        assert_eq!(resume_after_first_confirm, Some(cursor_b));
+        // A stale `origin_epoch` must return `Ok(None)` without mutating or cancelling anything.
+        assert!(ring
+            .precheck_reconcile_sketch(
+                &key,
+                &followup_changed,
+                origin_epoch.wrapping_add(99),
+                None,
+                400_000 + RECONCILE_SESSION_IDLE_TTL_MS + 200,
+            )
+            .unwrap()
+            .is_none());
     }
 
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
@@ -2200,23 +2294,32 @@ mod tests {
             applied_cursor: Some(delivered_cursor),
             recorded_at_ms: rec3,
         });
+        let pulled_key = Did::from(0x50u32);
+        cooldowns.record_divergent_pulls(
+            origin,
+            &[pulled_key],
+            at_ttl2,
+            origin_ep,
+            Some(relayed_tok.as_ref()),
+        );
+        assert!(cooldowns.is_divergent_pull_cooled_down(origin, pulled_key, Some(hop), at_ttl2));
         assert!(cooldowns.has_unexpired_pending_cursor_transition(&key3, Some(hop), at_ttl2));
         // Switching to a replacement route (`hop2` or direct `None`) while `hop`'s epoch is still
         // valid immediately unblocks the replacement route without waiting for TTL!
         let hop2 = Did::from(0x4Au32);
         assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key3, Some(hop2), at_ttl2));
         assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key3, None, at_ttl2));
-        // Departing hop invalidates `hop_ep` immediately -> rollback runs even at `dt = 0`.
-        cooldowns.bump_peer_epochs(&BTreeSet::from([hop]));
-        assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key3, Some(hop), at_ttl2));
+        // Expiring due to route switch cancels the pending transition AND revokes its provisional
+        // divergent-pull cooldown under the same lock so switching back does not suppress pulls.
         assert!(cooldowns.expire_pending_cursor_transitions(
             key3,
             &mut sessions,
-            Some(hop),
+            Some(hop2),
             at_ttl2
         ));
         assert!(relayed_tok.is_cancelled());
         assert!(!cooldowns.has_pending_cursor_transition(&key3));
         assert_eq!(sessions.fallback_cursor(&key3), Some(prev_cursor));
+        assert!(!cooldowns.is_divergent_pull_cooled_down(origin, pulled_key, Some(hop), at_ttl2));
     }
 }

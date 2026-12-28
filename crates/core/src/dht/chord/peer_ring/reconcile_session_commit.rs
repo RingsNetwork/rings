@@ -13,13 +13,17 @@ use super::cooldown_table::CancelPendingOutcome;
 use super::cooldown_table::CooldownSample;
 use super::cooldown_table::SendAdmissionToken;
 use super::reconcile_cooldowns::ReconcileCooldowns;
+use super::reconcile_model;
 use super::reconcile_model::ReconcileSessions;
 use super::reconcile_model::SessionEffect;
 use super::reconcile_model::SessionPhase;
+use super::reconcile_model::SketchPrecheck;
 use super::reconcile_model::MAX_RECONCILE_FALLBACK_PAGES;
 use super::reconcile_model::RECONCILE_SESSION_IDLE_TTL_MS;
 use super::PeerRing;
 use crate::algebra::SetFingerprint;
+use crate::dht::reconcile::EntryReconcileSketch;
+use crate::dht::reconcile::ReconcilePayload;
 use crate::dht::reconcile::ReconcileScope;
 use crate::dht::Did;
 use crate::error::Error;
@@ -79,6 +83,16 @@ impl PeerTransitionGuard {
     pub(crate) fn is_invalidated(&self) -> bool {
         self.inner.invalidated.load(Ordering::Acquire)
     }
+}
+
+/// Outcome of expiring stale/invalidated pending cursor transitions for one session key.
+pub(super) struct ExpireCursorOutcome {
+    /// Cancelled tail transition to roll back in `ReconcileSessions`, if any.
+    pub(super) expired_tail: Option<PendingCursorTransition>,
+    /// Applied cursor of the newest `ADMITTED` transition drained as confirmed, if any.
+    pub(super) last_confirmed_applied: Option<Option<Did>>,
+    /// Every cancelled `send_id` whose provisional divergent-pull cooldowns must be revoked.
+    pub(super) cancelled_send_ids: Vec<u64>,
 }
 
 /// Ordered per-session chains of pending fallback-cursor transitions paired with a reverse
@@ -218,9 +232,10 @@ impl PendingCursorChains {
         now_ms: u128,
         ttl_ms: u128,
         is_route_invalidated: impl Fn(Option<(Did, u64)>) -> bool,
-    ) -> (Option<PendingCursorTransition>, Option<Option<Did>>) {
+    ) -> ExpireCursorOutcome {
         let mut expired_tail = None;
         let mut last_confirmed_applied = None;
+        let mut cancelled_send_ids = Vec::new();
         let mut remove_key = false;
         if let Some(chain) = self.chains.get_mut(&key) {
             // Any transition whose token is already `ADMITTED` has succeeded on the wire (even if
@@ -260,6 +275,7 @@ impl PendingCursorChains {
                         CancelPendingOutcome::Cancelled => {
                             let removed = chain.remove(i);
                             self.send_keys.remove(&removed.send_id);
+                            cancelled_send_ids.push(removed.send_id);
                             if let Some(next) = chain.get_mut(i) {
                                 next.previous_cursor = removed.previous_cursor;
                                 next.previous_active_fallback = removed.previous_active_fallback;
@@ -277,7 +293,11 @@ impl PendingCursorChains {
         if remove_key {
             self.chains.remove(&key);
         }
-        (expired_tail, last_confirmed_applied)
+        ExpireCursorOutcome {
+            expired_tail,
+            last_confirmed_applied,
+            cancelled_send_ids,
+        }
     }
 }
 
@@ -498,7 +518,8 @@ impl ReconcileCooldowns {
     }
 
     /// Propagate a confirmed transition's `applied_cursor` into `peeling_resume_cursors` when a
-    /// `Peeling` session is preserving a saturation-only cursor for `key`.
+    /// `Peeling` session is preserving a saturation-only cursor (including `None -> Some(B)` for
+    /// a late-confirmed first fallback page) for `key`.
     fn propagate_confirmed_cursor_to_peeling(
         &mut self,
         key: (Did, ReconcileScope),
@@ -509,7 +530,7 @@ impl ReconcileCooldowns {
         {
             match applied_cursor {
                 Some(after) => {
-                    entry.insert(after);
+                    entry.insert(Some(after));
                 }
                 None => {
                     entry.remove();
@@ -533,8 +554,8 @@ impl ReconcileCooldowns {
 
     /// Expire any pending fallback-cursor transitions for `key` older than
     /// [`RECONCILE_SESSION_IDLE_TTL_MS`] or whose forwarding report route differs from
-    /// `current_report_hop` / has transitioned, rolling back the stalled/stale tail transition in
-    /// `sessions` so replacement routes unblock at once.
+    /// `current_report_hop` / has transitioned, revoking their provisional pull cooldowns and
+    /// rolling back the stalled/stale tail transition in `sessions`.
     pub(super) fn expire_pending_cursor_transitions(
         &mut self,
         key: (Did, ReconcileScope),
@@ -544,7 +565,7 @@ impl ReconcileCooldowns {
     ) -> bool {
         let now_ms = self.elapsed_clock.advance(sample);
         let peer_epochs = &self.peer_epochs;
-        let (expired_tail, last_confirmed_applied) = self.pending_cursor_chains.expire_for_key(
+        let outcome = self.pending_cursor_chains.expire_for_key(
             key,
             now_ms,
             RECONCILE_SESSION_IDLE_TTL_MS,
@@ -554,10 +575,13 @@ impl ReconcileCooldowns {
                         .is_some_and(|(hop, epoch)| peer_epochs.get(&hop).copied() != Some(epoch))
             },
         );
-        if let Some(applied_cursor) = last_confirmed_applied {
+        for send_id in outcome.cancelled_send_ids {
+            self.divergent_pulls.revoke_send(send_id, now_ms);
+        }
+        if let Some(applied_cursor) = outcome.last_confirmed_applied {
             self.propagate_confirmed_cursor_to_peeling(key, applied_cursor);
         }
-        let Some(expired_tail) = expired_tail else {
+        let Some(expired_tail) = outcome.expired_tail else {
             return false;
         };
         restore_tail_cursor_transition(sessions, key, expired_tail)
@@ -566,12 +590,12 @@ impl ReconcileCooldowns {
     /// Return the preserved fallback resume cursor for an active `Peeling` session under
     /// cursor-table saturation, if any.
     pub(super) fn peeling_resume_cursor(&self, key: &(Did, ReconcileScope)) -> Option<Did> {
-        self.peeling_resume_cursors.get(key).copied()
+        self.peeling_resume_cursors.get(key).copied().flatten()
     }
 
-    /// Preserve a saturation-only confirmed fallback frontier across a `Peeling` restart (using
-    /// `confirmed_resume_cursor` when a pending chain is active so speculative cursors are never
-    /// saved), and clear it once the active session leaves `Peeling`.
+    /// Preserve a saturation-only confirmed fallback frontier across a `Peeling` restart (tracking
+    /// `None` as well when a first-page `None -> B` advance is still pending so late confirmation
+    /// can populate `B`), and clear it once the active session leaves `Peeling`.
     fn sync_peeling_resume_cursor(
         &mut self,
         key: (Did, ReconcileScope),
@@ -585,15 +609,12 @@ impl ReconcileCooldowns {
                 let confirmed_after = self
                     .confirmed_resume_cursor(&key)
                     .unwrap_or_else(|| prev_active_fallback.map(|s| s.expected_after));
-                match confirmed_after {
-                    Some(after) => {
-                        self.peeling_resume_cursors
-                            .retain(|k, _| sessions.entries.contains_key(k));
-                        self.peeling_resume_cursors.insert(key, after);
-                    }
-                    None => {
-                        self.peeling_resume_cursors.remove(&key);
-                    }
+                if confirmed_after.is_some() || self.has_pending_cursor_transition(&key) {
+                    self.peeling_resume_cursors
+                        .retain(|k, _| sessions.entries.contains_key(k));
+                    self.peeling_resume_cursors.insert(key, confirmed_after);
+                } else {
+                    self.peeling_resume_cursors.remove(&key);
                 }
             }
         } else if !matches!(
@@ -645,6 +666,86 @@ impl ReconcileCooldowns {
 }
 
 impl PeerRing {
+    /// Evaluate the pure session precheck, confirmed fallback resume cursor, and per-session
+    /// revision atomically under `reconcile_cooldowns -> reconcile_sessions`, validating
+    /// `origin_epoch` and `report_hop_epoch` before expiring any stale pending transitions.
+    pub(super) fn precheck_reconcile_sketch(
+        &self,
+        session_key: &(Did, ReconcileScope),
+        sketch: &EntryReconcileSketch,
+        origin_epoch: u64,
+        report_hop_epoch: Option<(Did, u64)>,
+        now_ms: u128,
+    ) -> Result<Option<(SketchPrecheck, Option<Did>, u64)>> {
+        let sample = self.cooldown_clock_reading(now_ms);
+        let mut cooldowns = self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        // Validate the sketch's captured origin and forwarding-hop epochs BEFORE expiring or
+        // rolling back any pending transitions so a stale paused handler can never cancel a
+        // replacement route established after reconnect.
+        if cooldowns.active_peer_epoch(session_key.0) != Some(origin_epoch)
+            || report_hop_epoch
+                .is_some_and(|(hop, epoch)| cooldowns.active_peer_epoch(hop) != Some(epoch))
+        {
+            return Ok(None);
+        }
+        let current_report_hop = report_hop_epoch.map(|(hop, _)| hop);
+        let mut sessions = self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        if cooldowns.expire_pending_cursor_transitions(
+            *session_key,
+            &mut sessions,
+            current_report_hop,
+            sample,
+        ) {
+            cooldowns.bump_session_revision(*session_key);
+        }
+        // Resolve the confirmed resume frontier BEFORE `precheck_sketch` so both nonzero
+        // changed-fingerprint fallback restarts and post-TTL peeling restarts after saturation
+        // rollback use the confirmed cursor (never a speculative pending cursor or `None`).
+        let resume_after = cooldowns
+            .confirmed_resume_cursor(session_key)
+            .unwrap_or_else(|| {
+                sessions
+                    .fallback_cursor(session_key)
+                    .or_else(|| active_fallback_after(&sessions, session_key))
+                    .or_else(|| {
+                        sessions
+                            .entries
+                            .contains_key(session_key)
+                            .then(|| cooldowns.peeling_resume_cursor(session_key))
+                            .flatten()
+                    })
+            });
+        let precheck =
+            reconcile_model::precheck_sketch(&sessions, session_key, sketch, resume_after, now_ms)?;
+        let is_round_zero_offer = matches!(sketch.payload, ReconcilePayload::Symbols {
+            start_index: 0,
+            ..
+        });
+        // While a non-expired cursor-changing request is pending admission/delivery on the same
+        // route, defer ANY round-0 restart (same or changed fingerprint) and any settled retry
+        // until that pending request settles, while still allowing `Fallback(_)` and `start_index > 0`.
+        if cooldowns.has_unexpired_pending_cursor_transition(
+            session_key,
+            current_report_hop,
+            sample,
+        ) && (is_round_zero_offer
+            || matches!(precheck, SketchPrecheck::Settled { reply: Some(_), .. }))
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            precheck,
+            resume_after,
+            cooldowns.session_revision(session_key),
+        )))
+    }
+
     /// Commit a deferred [`DeferredReconcileSession`] and (optionally) arm divergent pull
     /// cooldowns atomically under `reconcile_cooldowns -> reconcile_sessions`, validating
     /// `origin_epoch`, `report_hop_epoch`, `expected_session_revision`, and `token`.
