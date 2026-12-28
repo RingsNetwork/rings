@@ -258,11 +258,21 @@ impl PeerRing {
         // `CANCELLED` after our locked check above, it is currently waiting on `reconcile_cooldowns`
         // and MUST find this transition as soon as we drop the lock.
         if let Some(tok) = pending_token {
-            let new_cursor = sessions.fallback_cursor(&deferred.session_key);
-            // Register a pending cursor transition only when the cursor actually changed OR when
-            // a superseding effect (e.g. `SessionEffect::Remove`) must chain onto an already
-            // pending rollback so its confirmation invalidates the older rollback.
-            if new_cursor != prev_cursor
+            // Track both the saved cursor AND the active fallback session frontier so an
+            // unreferenced peer whose `put_fallback_cursor` was refused under cursor-table
+            // saturation still registers a rollback clearing its active `expected_after` on cancel.
+            let active_fallback_after = match sessions
+                .entries
+                .get(&deferred.session_key)
+                .map(|s| &s.phase)
+            {
+                Some(SessionPhase::Fallback { expected_after, .. }) => *expected_after,
+                _ => None,
+            };
+            let applied_cursor = sessions
+                .fallback_cursor(&deferred.session_key)
+                .or(active_fallback_after);
+            if applied_cursor != prev_cursor
                 || (supersedes && cooldowns.has_pending_cursor_transition(&deferred.session_key))
             {
                 cooldowns.record_pending_cursor_transition(
@@ -271,7 +281,7 @@ impl PeerRing {
                         send_id: tok.id(),
                         pinned: deferred.pinned,
                         previous_cursor: prev_cursor,
-                        applied_cursor: new_cursor,
+                        applied_cursor,
                     },
                 );
             }

@@ -17,6 +17,7 @@ use super::cooldown_table::CooldownSample;
 pub(crate) use super::cooldown_table::DetachedSendWatchGuard;
 use super::cooldown_table::ElapsedClock;
 use super::cooldown_table::PeerEpochFence;
+pub(crate) use super::cooldown_table::PeerTransitionGuard;
 use super::cooldown_table::SendAdmissionToken;
 use super::cooldown_table::TwoTierCooldownTable;
 use super::reconcile_session_commit::restore_tail_cursor_transition;
@@ -63,45 +64,6 @@ const MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS: usize = 256;
 const MAX_PROVISIONAL_DOMINATED: usize = 256;
 /// Maximum per-peer topology-epoch counters tracked simultaneously.
 const MAX_PEER_TOPOLOGY_EPOCHS: usize = 512;
-
-/// Inner state for [`PeerTransitionGuard`], unregistered from `ReconcileCooldowns` when the last
-/// clone drops.
-struct PeerTransitionGuardInner {
-    /// Owning ring whose `reconcile_cooldowns` holds this watcher registration.
-    ring: Arc<PeerRing>,
-    /// Observed peer identity.
-    peer: Did,
-    /// Unique watcher registration ID for O(1)-per-peer removal on drop.
-    id: u64,
-    /// Set to `true` atomically under `reconcile_cooldowns` if `peer` transitions.
-    invalidated: Arc<AtomicBool>,
-}
-
-impl Drop for PeerTransitionGuardInner {
-    fn drop(&mut self) {
-        if let Ok(mut cooldowns) = self.ring.reconcile_cooldowns.lock() {
-            cooldowns.unwatch_peer_transitions(self.peer, self.id);
-        }
-    }
-}
-
-/// Cloneable RAII guard tracking whether a specific `peer` underwent a topology transition while
-/// an operation or detached transfer was in flight, and pinning `peer`'s epoch against unrelated
-/// FIFO eviction until the last clone drops.
-///
-/// Uses `rings_runtime::shared` so wasm32 builds avoid `clippy::arc_with_non_send_sync`.
-#[derive(Clone)]
-pub(crate) struct PeerTransitionGuard {
-    /// Shared inner registration dropped once every holder (handler + detached permit) finishes.
-    inner: Arc<PeerTransitionGuardInner>,
-}
-
-impl PeerTransitionGuard {
-    /// Return whether `peer` transitioned since this guard was created.
-    pub(crate) fn is_invalidated(&self) -> bool {
-        self.inner.invalidated.load(Ordering::Acquire)
-    }
-}
 
 /// Provisional semilattice-dominance witness bound to every detached reverse-repair `send_id`
 /// required to deliver `local_digest`, the peer's epoch, and a retry deadline; revoked if ANY
@@ -227,7 +189,7 @@ impl ReconcileCooldowns {
 
     /// Remove an expired watcher registration, drop the peer bucket once empty, and trim any
     /// temporary epoch-table overflow now that the peer is idle.
-    fn unwatch_peer_transitions(&mut self, peer: Did, id: u64) {
+    pub(super) fn unwatch_peer_transitions(&mut self, peer: Did, id: u64) {
         let remove_bucket = if let Some(watchers) = self.in_flight_watchers.get_mut(&peer) {
             watchers.retain(|(wid, _)| *wid != id);
             watchers.is_empty()
@@ -544,6 +506,7 @@ impl ReconcileCooldowns {
     /// Return whether an additive data-entry push to `peer` for `placement_key` is still in
     /// cooldown at `sample` for the currently selected `expected_hop` (checking primary per-key
     /// state first, then key-specific overflow).
+    #[cfg(test)]
     pub(super) fn is_peer_entry_push_cooled_down(
         &mut self,
         peer: Did,
@@ -564,6 +527,60 @@ impl ReconcileCooldowns {
             expected_hop,
             |p| peer_epochs.get(&p).copied(),
         )
+    }
+
+    /// Atomically filter `placement_keys` against active push cooldowns for `(peer, hop)` AND
+    /// reserve provisional cooldown stamps for every eligible key under a single cooldown lock,
+    /// returning the set of newly reserved keys so concurrent reverse repairs cannot race.
+    pub(super) fn filter_and_reserve_peer_entry_pushes(
+        &mut self,
+        peer: Did,
+        placement_keys: &[Did],
+        sample: CooldownSample,
+        expected_owner_epoch: u64,
+        token: &SendAdmissionToken,
+    ) -> BTreeSet<Did> {
+        let now_ms = self.elapsed_clock.advance(sample);
+        let hop_epoch = token.expected_peer_epoch().and_then(|f| f.secondary);
+        if placement_keys.is_empty()
+            || token.is_cancelled()
+            || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
+            || hop_epoch.is_some_and(|(hop, epoch)| self.active_peer_epoch(hop) != Some(epoch))
+        {
+            return BTreeSet::new();
+        }
+        let expected_hop = hop_epoch.map(|(hop, _)| hop);
+        let peer_epochs = &self.peer_epochs;
+        let mut reserved = Vec::with_capacity(placement_keys.len());
+        let mut reserved_set = BTreeSet::new();
+        for &key in placement_keys {
+            if reserved_set.contains(&key) {
+                continue;
+            }
+            if !self.peer_entry_pushes.is_active(
+                peer,
+                key,
+                now_ms,
+                expected_owner_epoch,
+                expected_hop,
+                |p| peer_epochs.get(&p).copied(),
+            ) {
+                reserved_set.insert(key);
+                reserved.push(key);
+            }
+        }
+        if !reserved.is_empty() {
+            let send_id = (!token.is_admitted()).then_some(token.id());
+            self.peer_entry_pushes.record_batch(
+                peer,
+                &reserved,
+                now_ms,
+                expected_owner_epoch,
+                hop_epoch,
+                send_id,
+            );
+        }
+        reserved_set
     }
 
     /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` at `sample`.
@@ -677,14 +694,12 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?
             .register_peer_watcher(peer);
-        Ok(PeerTransitionGuard {
-            inner: rings_runtime::shared(PeerTransitionGuardInner {
-                ring: Arc::clone(self),
-                peer,
-                id,
-                invalidated,
-            }),
-        })
+        Ok(PeerTransitionGuard::new(
+            Arc::clone(self),
+            peer,
+            id,
+            invalidated,
+        ))
     }
 
     /// Atomically allocate/reuse `peer`'s epoch iff `guard` did not observe `peer` transition.
@@ -725,8 +740,36 @@ impl PeerRing {
             .filter(|&hop| hop != peer && hop != self.did))
     }
 
+    /// Atomically filter `placement_keys` against active push cooldowns for `token`'s fenced route
+    /// AND reserve provisional cooldown stamps for every eligible key under one cooldown lock.
+    pub(crate) fn filter_and_reserve_peer_entry_pushes(
+        &self,
+        peer: Did,
+        placement_keys: &[Did],
+        now_ms: u128,
+        expected_owner_epoch: u64,
+        token: &SendAdmissionToken,
+    ) -> Result<BTreeSet<Did>> {
+        if placement_keys.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let sample = self.cooldown_clock_reading(now_ms);
+        Ok(self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .filter_and_reserve_peer_entry_pushes(
+                peer,
+                placement_keys,
+                sample,
+                expected_owner_epoch,
+                token,
+            ))
+    }
+
     /// Return whether an additive data-entry push to `peer` for `placement_key` is in cooldown
     /// for an explicit pre-resolved `expected_hop` under the monotonic cooldown clock.
+    #[cfg(test)]
     pub(crate) fn is_peer_entry_push_cooled_down_for_hop(
         &self,
         peer: Did,

@@ -61,12 +61,18 @@ impl SwarmTransport {
                 incomplete_dids.extend(push.data.iter().map(|placed| placed.entry.did));
                 continue;
             };
-            let expected_hop = token
-                .expected_peer_epoch()
-                .and_then(|fence| fence.secondary.map(|(h, _)| h));
-            let eligible = self.filter_cooled_down_reverse_push_entries(
+            // Atomically check cooldown eligibility AND reserve provisional push cooldowns for all
+            // eligible `EntryKind::Data` keys under one cooldown lock so concurrent reverse repairs
+            // on different inbound connections cannot race past throttling.
+            let mut pre_queue_guard = self.dht.detached_send_watch_guard(
                 sender,
-                expected_hop,
+                uuid::Uuid::nil(),
+                Some(Arc::clone(&token)),
+            );
+            let eligible = self.filter_and_reserve_reverse_push_entries(
+                sender,
+                owner_epoch,
+                &token,
                 push.data,
                 &mut incomplete_dids,
             )?;
@@ -74,25 +80,16 @@ impl SwarmTransport {
                 continue;
             }
             let batch_dids: Vec<Did> = eligible.iter().map(|placed| placed.entry.did).collect();
-            let sent_data_keys: Vec<Did> = eligible
-                .iter()
-                .filter(|placed| !placed.entry.kind.is_relay_inbox())
-                .map(|placed| placed.key)
-                .collect();
             push.data = eligible;
             if let Some(guard) = hop_guard {
                 _hop_guards.push(guard);
             }
-            let mut pre_queue_guard =
-                self.pre_arm_detached_push_cooldown(sender, &sent_data_keys, owner_epoch, &token)?;
             let tracked_egress = egress.with_admission_token(&token);
             let outcome = self
                 .send_storage_sync_or_defer(push, &tracked_egress, "reverse_reconcile_repair")
                 .await?;
             if matches!(outcome, StorageSyncOutcome::Sent(_)) {
-                if let Some(guard) = pre_queue_guard.as_mut() {
-                    guard.disarm();
-                }
+                pre_queue_guard.disarm();
                 for did in batch_dids {
                     sent_tokens_by_did
                         .entry(did)
@@ -113,26 +110,32 @@ impl SwarmTransport {
         )
     }
 
-    /// Filter out `EntryKind::Data` entries cooled down for `(sender, expected_hop)`, marking
-    /// skipped DIDs in `incomplete_dids` so dominance waits for the next unthrottled repair.
-    fn filter_cooled_down_reverse_push_entries(
+    /// Atomically filter out cooled-down `EntryKind::Data` entries and reserve provisional push
+    /// cooldowns for every eligible key under one cooldown lock, marking skipped DIDs in
+    /// `incomplete_dids` so dominance waits for the next unthrottled repair.
+    fn filter_and_reserve_reverse_push_entries(
         &self,
         sender: Did,
-        expected_hop: Option<Did>,
+        owner_epoch: u64,
+        token: &SendAdmissionToken,
         entries: Vec<crate::dht::entry::PlacedEntry>,
         incomplete_dids: &mut BTreeSet<Did>,
     ) -> Result<Vec<crate::dht::entry::PlacedEntry>> {
-        let check_now_ms = self.now_ms();
+        let candidate_data_keys: Vec<Did> = entries
+            .iter()
+            .filter(|placed| !placed.entry.kind.is_relay_inbox())
+            .map(|placed| placed.key)
+            .collect();
+        let reserved = self.dht.filter_and_reserve_peer_entry_pushes(
+            sender,
+            &candidate_data_keys,
+            self.now_ms(),
+            owner_epoch,
+            token,
+        )?;
         let mut eligible = Vec::with_capacity(entries.len());
         for placed in entries {
-            if !placed.entry.kind.is_relay_inbox()
-                && self.dht.is_peer_entry_push_cooled_down_for_hop(
-                    sender,
-                    placed.key,
-                    expected_hop,
-                    check_now_ms,
-                )?
-            {
+            if !placed.entry.kind.is_relay_inbox() && !reserved.contains(&placed.key) {
                 incomplete_dids.insert(placed.entry.did);
                 continue;
             }
