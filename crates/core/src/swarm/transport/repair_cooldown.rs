@@ -1,12 +1,17 @@
 //! Bounded repair-delivery cooldown table for [`super::SwarmTransport`].
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use super::SwarmTransport;
 use super::STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES;
 use super::STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS;
 use crate::dht::Did;
 use crate::dht::StorageSyncDeliveryCursor;
 use crate::dht::StorageSyncDestination;
+use crate::dht::StorageSyncPurpose;
+use crate::error::Error;
+use crate::error::Result;
 
 /// Route identity for a repair cooldown: `(owner_epoch, next_hop_with_epoch)`.
 ///
@@ -15,19 +20,29 @@ use crate::dht::StorageSyncDestination;
 /// or its bridge invalidates the cooldown immediately.
 pub(crate) type CooldownRoute = (u64, Option<(Did, u64)>);
 
-/// Recorded send timestamp and route identity for a bounded repair cooldown entry.
+/// Recorded send timestamp, route identity, and placement ownership bracket fingerprint for a
+/// bounded repair cooldown entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CooldownStamp {
     /// Monotonic elapsed-projected timestamp in milliseconds when the delivery was sent.
     sent_at_ms: i64,
     /// Route identity captured before dispatch.
     route: CooldownRoute,
+    /// Ownership-bracket fingerprint of the delivery's placement keys at send time.
+    ownership_fingerprint: u64,
 }
 
 impl CooldownStamp {
-    /// Return whether this stamp is still active at projected `now_ms` for `current_route`.
-    fn is_active(self, now_ms: i64, current_route: CooldownRoute) -> bool {
+    /// Return whether this stamp is still active at projected `now_ms` for `current_route` and
+    /// `ownership_fingerprint`.
+    fn is_active(
+        self,
+        now_ms: i64,
+        current_route: CooldownRoute,
+        ownership_fingerprint: u64,
+    ) -> bool {
         self.route == current_route
+            && self.ownership_fingerprint == ownership_fingerprint
             && now_ms >= self.sent_at_ms
             && now_ms.saturating_sub(self.sent_at_ms) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
     }
@@ -96,7 +111,7 @@ impl StorageRepairCooldowns {
         self.sent.contains_key(cursor)
     }
 
-    /// Return whether `cursor` is cooled down for `(topology_epoch, raw_now_ms, current_route)`.
+    /// Return whether `cursor` is cooled down for `(topology_epoch, raw_now_ms, current_route, ownership_fingerprint)`.
     pub(super) fn is_cooled_down(
         &mut self,
         cursor: &StorageSyncDeliveryCursor,
@@ -104,15 +119,16 @@ impl StorageRepairCooldowns {
         raw_now_ms: i64,
         allow_rollback_rebase: bool,
         current_route: CooldownRoute,
+        ownership_fingerprint: u64,
     ) -> bool {
         let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
         self.sync_epoch(topology_epoch, now_ms);
         self.sent
             .get(cursor)
-            .is_some_and(|stamp| stamp.is_active(now_ms, current_route))
+            .is_some_and(|stamp| stamp.is_active(now_ms, current_route, ownership_fingerprint))
     }
 
-    /// Record a send for `cursor` at `(topology_epoch, raw_now_ms, current_route)`.
+    /// Record a send for `cursor` at `(topology_epoch, raw_now_ms, current_route, ownership_fingerprint)`.
     pub(super) fn record_sent(
         &mut self,
         cursor: StorageSyncDeliveryCursor,
@@ -120,6 +136,7 @@ impl StorageRepairCooldowns {
         raw_now_ms: i64,
         allow_rollback_rebase: bool,
         current_route: CooldownRoute,
+        ownership_fingerprint: u64,
     ) {
         let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
         self.sync_epoch(topology_epoch, now_ms);
@@ -139,11 +156,15 @@ impl StorageRepairCooldowns {
         let stamp = CooldownStamp {
             sent_at_ms: now_ms,
             route: current_route,
+            ownership_fingerprint,
         };
         self.sent
             .entry(cursor)
             .and_modify(|existing| {
-                if existing.route != current_route || now_ms > existing.sent_at_ms {
+                if existing.route != current_route
+                    || existing.ownership_fingerprint != ownership_fingerprint
+                    || now_ms > existing.sent_at_ms
+                {
                     *existing = stamp;
                 }
             })
@@ -154,5 +175,263 @@ impl StorageRepairCooldowns {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.sent.len()
+    }
+}
+
+impl SwarmTransport {
+    /// Return `(owner_epoch, next_hop_with_epoch)` bound to `destination` (`(0, None)` for `PlacementKey`).
+    pub(crate) fn destination_cooldown_route(
+        &self,
+        destination: StorageSyncDestination,
+    ) -> Result<CooldownRoute> {
+        match destination {
+            StorageSyncDestination::PhysicalOwner(peer) => {
+                let owner_epoch = self.dht.peer_topology_epoch(peer)?;
+                let next_hop = match self.dht.next_hop_for_storage_sync(destination)? {
+                    Some(hop) => Some((hop, self.dht.peer_topology_epoch(hop)?)),
+                    None => None,
+                };
+                Ok((owner_epoch, next_hop))
+            }
+            StorageSyncDestination::PlacementKey(_) => Ok((0, None)),
+        }
+    }
+
+    /// Return `(owner_epoch, next_hop_with_epoch)` bound to `destination` without allocating any
+    /// new peer topology epoch (`Ok(None)` if a physical owner or its hop has no active epoch).
+    pub(crate) fn active_destination_cooldown_route(
+        &self,
+        destination: StorageSyncDestination,
+    ) -> Result<Option<CooldownRoute>> {
+        match destination {
+            StorageSyncDestination::PhysicalOwner(peer) => {
+                let Some(owner_epoch) = self.dht.active_peer_topology_epoch(peer)? else {
+                    return Ok(None);
+                };
+                let next_hop = match self.dht.next_hop_for_storage_sync(destination)? {
+                    Some(hop) => {
+                        let Some(hop_epoch) = self.dht.active_peer_topology_epoch(hop)? else {
+                            return Ok(None);
+                        };
+                        Some((hop, hop_epoch))
+                    }
+                    None => None,
+                };
+                Ok(Some((owner_epoch, next_hop)))
+            }
+            StorageSyncDestination::PlacementKey(_) => Ok(Some((0, None))),
+        }
+    }
+
+    /// Return whether `cursor` currently has a recorded cooldown entry (fast-path check).
+    pub(crate) fn has_storage_repair_cooldown(
+        &self,
+        cursor: &StorageSyncDeliveryCursor,
+    ) -> Result<bool> {
+        if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
+            return Ok(false);
+        }
+        Ok(self
+            .storage_repair_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .contains_cursor(cursor))
+    }
+
+    /// Compute the ownership-bracket fingerprint for `cursor`'s placement keys (0 for `PlacementKey`).
+    fn cursor_ownership_fingerprint(&self, cursor: &StorageSyncDeliveryCursor) -> Result<u64> {
+        if !matches!(
+            cursor.destination(),
+            StorageSyncDestination::PhysicalOwner(_)
+        ) {
+            return Ok(0);
+        }
+        Ok(self
+            .dht
+            .storage_target_snapshot()?
+            .ownership_fingerprint(cursor.placement_keys()))
+    }
+
+    /// Allocate a per-send admission token fenced to `(target, owner_epoch)` AND, when
+    /// `destination` routes through a distinct forwarding hop (finger or bridge), pin and fence
+    /// that hop's topology epoch as well.
+    pub(crate) fn fenced_push_token(
+        &self,
+        target: Did,
+        owner_epoch: u64,
+        destination: StorageSyncDestination,
+    ) -> Result<(
+        Arc<crate::dht::SendAdmissionToken>,
+        Option<crate::dht::PeerTransitionGuard>,
+    )> {
+        if let Some(hop) = self.dht.next_hop_for_storage_sync(destination)? {
+            if hop != target && hop != self.dht.did {
+                let hop_guard = self.dht.watch_peer_transitions(hop)?;
+                let hop_epoch = self.dht.peer_topology_epoch(hop)?;
+                return Ok((
+                    Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch_pair(
+                        target,
+                        owner_epoch,
+                        hop,
+                        hop_epoch,
+                    )),
+                    Some(hop_guard),
+                ));
+            }
+        }
+        Ok((
+            Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+                target,
+                owner_epoch,
+            )),
+            None,
+        ))
+    }
+
+    /// Evaluate whether `cursor` is cooled down against a pre-resolved `current_route`.
+    pub(crate) fn is_storage_repair_cooled_down_for_route(
+        &self,
+        cursor: &StorageSyncDeliveryCursor,
+        topology_epoch: u64,
+        now_ms: i64,
+        current_route: CooldownRoute,
+    ) -> Result<bool> {
+        let ownership_fingerprint = self.cursor_ownership_fingerprint(cursor)?;
+        let sample = self
+            .dht
+            .cooldown_clock_reading(u128::try_from(now_ms.max(0)).unwrap_or(0));
+        let fenced_ms = i64::try_from(sample.now_ms).unwrap_or(i64::MAX);
+        Ok(self
+            .storage_repair_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .is_cooled_down(
+                cursor,
+                topology_epoch,
+                fenced_ms,
+                sample.allow_rollback_rebase,
+                current_route,
+                ownership_fingerprint,
+            ))
+    }
+
+    /// Whether steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` is still inside
+    /// its unchanged-topology rebroadcast cooldown at `(topology_epoch, now_ms)`.
+    #[cfg(test)]
+    pub(crate) fn is_storage_repair_cooled_down(
+        &self,
+        cursor: &StorageSyncDeliveryCursor,
+        topology_epoch: u64,
+        now_ms: i64,
+    ) -> Result<bool> {
+        if !self.has_storage_repair_cooldown(cursor)? {
+            return Ok(false);
+        }
+        let Some(current_route) = self.active_destination_cooldown_route(cursor.destination())?
+        else {
+            return Ok(false);
+        };
+        self.is_storage_repair_cooled_down_for_route(cursor, topology_epoch, now_ms, current_route)
+    }
+
+    /// Record that steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` was sent at
+    /// `(topology_epoch, now_ms)` for `expected_route`, returning `Ok(true)` if recorded or
+    /// `Ok(false)` if skipped because the purpose was not `AdditiveRepair` or the owner/bridge
+    /// route transitioned while the send was in flight.
+    pub(crate) fn record_storage_repair_sent(
+        &self,
+        cursor: StorageSyncDeliveryCursor,
+        topology_epoch: u64,
+        now_ms: i64,
+        expected_route: CooldownRoute,
+    ) -> Result<bool> {
+        if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
+            return Ok(false);
+        }
+        let Some(current_route) = self.active_destination_cooldown_route(cursor.destination())?
+        else {
+            return Ok(false);
+        };
+        if current_route != expected_route {
+            return Ok(false);
+        }
+        let ownership_fingerprint = self.cursor_ownership_fingerprint(&cursor)?;
+        let sample = self
+            .dht
+            .cooldown_clock_reading(u128::try_from(now_ms.max(0)).unwrap_or(0));
+        let fenced_ms = i64::try_from(sample.now_ms).unwrap_or(i64::MAX);
+        self.storage_repair_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .record_sent(
+                cursor,
+                topology_epoch,
+                fenced_ms,
+                sample.allow_rollback_rebase,
+                current_route,
+                ownership_fingerprint,
+            );
+        Ok(true)
+    }
+
+    /// Return whether an additive data-entry push to `peer` for `placement_key` is still inside
+    /// its cooldown window at `now_ms`.
+    pub(crate) fn is_peer_entry_push_cooled_down(
+        &self,
+        peer: Did,
+        placement_key: Did,
+        now_ms: u128,
+    ) -> Result<bool> {
+        self.dht
+            .is_peer_entry_push_cooled_down(peer, placement_key, now_ms)
+    }
+
+    /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` at `now_ms`
+    /// under a single cooldown lock if `expected_owner_epoch` is still current and `token` has
+    /// not cancelled.
+    pub(crate) fn record_peer_entry_pushes_sent(
+        &self,
+        peer: Did,
+        placement_keys: &[Did],
+        now_ms: u128,
+        expected_owner_epoch: u64,
+        token: Option<&crate::dht::SendAdmissionToken>,
+    ) -> Result<()> {
+        self.dht.record_peer_entry_pushes_sent(
+            peer,
+            placement_keys,
+            now_ms,
+            expected_owner_epoch,
+            token,
+        )
+    }
+
+    /// Record a single additive data-entry push to `peer` for `placement_key` at `now_ms`.
+    #[cfg(test)]
+    pub(crate) fn record_peer_entry_push_sent(
+        &self,
+        peer: Did,
+        placement_key: Did,
+        now_ms: u128,
+        expected_owner_epoch: u64,
+        token: Option<&crate::dht::SendAdmissionToken>,
+    ) -> Result<()> {
+        self.record_peer_entry_pushes_sent(
+            peer,
+            &[placement_key],
+            now_ms,
+            expected_owner_epoch,
+            token,
+        )
+    }
+
+    /// Return the current entry count in the repair cooldown table for unit tests.
+    #[cfg(test)]
+    pub(crate) fn storage_repair_cooldown_len_for_test(&self) -> Result<usize> {
+        let cooldowns = self
+            .storage_repair_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        Ok(cooldowns.len())
     }
 }

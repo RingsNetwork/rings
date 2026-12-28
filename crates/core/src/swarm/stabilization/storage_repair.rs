@@ -1028,7 +1028,7 @@ mod tests {
             PeerRingAction::sync_entries_for_repair(
                 StorageSyncDestination::PhysicalOwner(owner_peer),
                 vec![PlacedEntry::new(
-                    Did::from(11u32),
+                    owner_peer,
                     live_entry(Did::from(111u32), vec![], EntryKind::Data),
                 )],
             ),

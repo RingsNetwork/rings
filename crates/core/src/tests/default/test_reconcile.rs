@@ -997,14 +997,32 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
         SecretKey::try_from("0000000000000000000000000000000000000000000000000000000000000022")?;
     let redundancy = 4_u16;
     let node_a = build_vnode_node(&k1, redundancy, 8)?;
-    let node_b = build_vnode_node(&k2, redundancy, 8)?;
+    let now_ms = node_a.swarm.transport.now_ms();
+    let clock_b = std::sync::Arc::new(crate::utils::ManualClock::new(now_ms));
+    let node_b = {
+        let delegatee_key = DelegateeKey::new_with_seckey(&k2)?;
+        let builder = SwarmBuilder::new(
+            crate::tests::TEST_NETWORK_ID,
+            crate::tests::test_transport(TEST_TRAVERSAL_SERVERS),
+            Box::new(MemStorage::new()),
+            delegatee_key,
+        )
+        .dht_finger_table_size(TEST_DHT_FINGER_TABLE_SIZE)
+        .dht_storage_redundancy(redundancy)
+        .dht_virtual_nodes(8)
+        .replay_storage(crate::tests::volatile_replay_storage())
+        .relay_storage(crate::tests::volatile_relay_storage())
+        .relay_replication(crate::tests::ungated_relay_replication())
+        .origin_quota(fixture_origin_quota()?)
+        .clock(clock_b.clone());
+        Node::build(builder)
+    };
     node_a.dht().admit_connected(node_b.did(), None)?;
     node_b.dht().admit_connected(node_a.did(), None)?;
 
     let shared_b_slots =
         seed_shared_entries(&node_a, &node_b, redundancy, "hot-registry", 0, 1, true).await?;
     let hot_slot = shared_b_slots[0];
-    let now_ms = node_a.swarm.transport.now_ms();
     let connected = std::collections::BTreeSet::from([node_b.did()]);
 
     // Bump lifetime on `node_a` so `hot_slot` diverges from `node_b`.
@@ -1021,8 +1039,10 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
     let peel_wanted = |t_ms: u128, commit_cooldowns: bool| {
         let node_a = &node_a;
         let node_b = &node_b;
+        let clock_b = &clock_b;
         let connected = &connected;
         async move {
+            clock_b.set(t_ms);
             let (_, mut offers) = node_a
                 .dht()
                 .plan_storage_republish(redundancy, connected, t_ms)

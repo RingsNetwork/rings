@@ -159,6 +159,8 @@ struct ProvisionalDominated {
     local_digest: [u8; 32],
     /// Globally unique peer topology epoch captured before reverse dispatch.
     owner_epoch: u64,
+    /// Distinct forwarding hop `(hop_did, hop_epoch)` pairs used by the reverse batches.
+    hop_epochs: Vec<(Did, u64)>,
     /// Monotonic elapsed-clock timestamp (ms) when this provisional witness was recorded.
     recorded_at_ms: u128,
     /// Every detached reverse `EntrySync::Push` send identity required to deliver this entry.
@@ -322,11 +324,12 @@ impl ReconcileCooldowns {
         self.peer_entry_pushes.clear_peers(peers);
         if !self.provisional_dominated.is_empty() {
             let before = self.provisional_dominated.len();
-            self.provisional_dominated
-                .retain(|&(p, _), _| !peers.contains(&p));
+            self.provisional_dominated.retain(|&(p, _), witness| {
+                !peers.contains(&p) && !witness.hop_epochs.iter().any(|(h, _)| peers.contains(h))
+            });
             if self.provisional_dominated.len() != before {
                 self.provisional_dominated_order
-                    .retain(|&(p, _)| !peers.contains(&p));
+                    .retain(|key| self.provisional_dominated.contains_key(key));
             }
         }
     }
@@ -372,9 +375,16 @@ impl ReconcileCooldowns {
     ) {
         let (remote_digest, local_digest) = digests;
         let recorded_at_ms = self.elapsed_clock.advance(sample);
+        let hop_epochs: Vec<(Did, u64)> = tokens
+            .iter()
+            .filter_map(|token| token.expected_peer_epoch().and_then(|f| f.secondary))
+            .collect();
         if tokens.is_empty()
             || tokens.iter().any(|token| token.is_cancelled())
             || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
+            || hop_epochs
+                .iter()
+                .any(|&(hop, epoch)| self.active_peer_epoch(hop) != Some(epoch))
         {
             return;
         }
@@ -396,13 +406,14 @@ impl ReconcileCooldowns {
                 remote_digest,
                 local_digest,
                 owner_epoch: expected_owner_epoch,
+                hop_epochs,
                 recorded_at_ms,
                 send_ids,
             });
     }
 
     /// Return whether `(peer, key, remote_digest)` has an active, unexpired provisional dominance
-    /// witness matching `local_digest` and the peer's current topology epoch at `sample`.
+    /// witness matching `local_digest` and the peer's (and forwarding hops') current epochs.
     pub(super) fn is_provisional_dominated(
         &mut self,
         peer: Did,
@@ -415,10 +426,14 @@ impl ReconcileCooldowns {
         let Some(current_epoch) = self.active_peer_epoch(peer) else {
             return false;
         };
+        let peer_epochs = &self.peer_epochs;
         self.provisional_dominated
             .get(&(peer, key))
             .is_some_and(|w| {
                 w.owner_epoch == current_epoch
+                    && w.hop_epochs
+                        .iter()
+                        .all(|&(hop, epoch)| peer_epochs.get(&hop).copied() == Some(epoch))
                     && w.remote_digest == remote_digest
                     && w.local_digest == local_digest
                     && now_ms >= w.recorded_at_ms
@@ -438,8 +453,11 @@ impl ReconcileCooldowns {
         let Some(current_epoch) = self.active_peer_epoch(peer) else {
             return false;
         };
+        let peer_epochs = &self.peer_epochs;
         self.divergent_pulls
-            .is_active(peer, key, now_ms, current_epoch)
+            .is_active(peer, key, now_ms, current_epoch, |p| {
+                peer_epochs.get(&p).copied()
+            })
     }
 
     /// Record that divergent pulls for already-held `(peer, keys)` were queued under `token` at
@@ -462,7 +480,7 @@ impl ReconcileCooldowns {
         }
         let send_id = token.and_then(|t| (!t.is_admitted()).then_some(t.id()));
         self.divergent_pulls
-            .record_batch(peer, keys, now_ms, expected_owner_epoch, send_id);
+            .record_batch(peer, keys, now_ms, expected_owner_epoch, None, send_id);
     }
 
     /// Return whether an additive data-entry push to `peer` for `placement_key` is still in
@@ -477,8 +495,11 @@ impl ReconcileCooldowns {
         let Some(current_epoch) = self.active_peer_epoch(peer) else {
             return false;
         };
+        let peer_epochs = &self.peer_epochs;
         self.peer_entry_pushes
-            .is_active(peer, placement_key, now_ms, current_epoch)
+            .is_active(peer, placement_key, now_ms, current_epoch, |p| {
+                peer_epochs.get(&p).copied()
+            })
     }
 
     /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` at `sample`.
@@ -496,9 +517,11 @@ impl ReconcileCooldowns {
         token: Option<&SendAdmissionToken>,
     ) {
         let now_ms = self.elapsed_clock.advance(sample);
+        let hop_epoch = token.and_then(|t| t.expected_peer_epoch().and_then(|f| f.secondary));
         if placement_keys.is_empty()
             || token.is_some_and(SendAdmissionToken::is_cancelled)
             || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
+            || hop_epoch.is_some_and(|(hop, epoch)| self.active_peer_epoch(hop) != Some(epoch))
         {
             return;
         }
@@ -508,6 +531,7 @@ impl ReconcileCooldowns {
             placement_keys,
             now_ms,
             expected_owner_epoch,
+            hop_epoch,
             send_id,
         );
     }
@@ -517,17 +541,13 @@ impl PeerRing {
     /// Resolve the live cooldown clock reading and whether `ElapsedClock` may rebase on backward
     /// readings (only when an injected non-monotonic test clock is active).
     ///
-    /// In production (`monotonic_read_guard == true`), `read_epoch_ms_for` already enforces an OS
-    /// monotonic floor, so any backward reading is a stale pre-await snapshot and must not rebase
-    /// `ElapsedClock`. For injected test clocks (`monotonic_read_guard == false`), always sample
-    /// `self.clock.now_ms()` live at the bookkeeping boundary rather than trusting a potentially
-    /// stale pre-await `caller_now_ms` snapshot.
-    pub(crate) fn cooldown_clock_reading(&self, caller_now_ms: u128) -> CooldownSample {
-        let now_ms = if self.monotonic_read_guard {
-            self.read_epoch_ms_for(caller_now_ms.max(self.clock.now_ms()))
+    /// In production (`monotonic_read_guard && !is_simulated_epoch_ms()`), samples the ring's OS
+    /// monotonic elapsed clock (`read_clock_origin.elapsed()`) directly so neither forward/backward
+    /// wall-clock adjustments nor admitted HLC floors can prematurely expire cooldowns.
+    pub(crate) fn cooldown_clock_reading(&self, _caller_now_ms: u128) -> CooldownSample {
+        let now_ms = if self.monotonic_read_guard && !crate::utils::is_simulated_epoch_ms() {
+            self.read_clock_origin.elapsed().as_millis()
         } else {
-            // Sample the injected test clock directly (independent of HLC-floor clamping) so a
-            // rollback after admitting an HLC-bearing entry still expires cooldowns after 180 s.
             self.clock.now_ms()
         };
         CooldownSample {

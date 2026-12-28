@@ -56,6 +56,7 @@ impl SwarmTransport {
         let egress = self.protocol_egress();
         let mut incomplete_dids = BTreeSet::new();
         let mut sent_tokens_by_did: BTreeMap<Did, Vec<Arc<SendAdmissionToken>>> = BTreeMap::new();
+        let mut _hop_guards = Vec::new();
         for delivery in PeerRingAction::from(reverse_actions).coalesced_storage_sync_deliveries()? {
             let mut push = EntrySyncPush::from_delivery(delivery);
             let check_now_ms = self.now_ms();
@@ -84,7 +85,11 @@ impl SwarmTransport {
             if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
                 return Ok(());
             }
-            let token = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
+            let (token, hop_guard) =
+                self.fenced_push_token(sender, owner_epoch, push.destination)?;
+            if let Some(guard) = hop_guard {
+                _hop_guards.push(guard);
+            }
             let tracked_egress = egress.with_admission_token(&token);
             let outcome = self
                 .send_storage_sync_or_defer(push, &tracked_egress, "reverse_reconcile_repair")

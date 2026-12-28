@@ -206,16 +206,24 @@ impl StorageVirtualNodes {
     /// `0` when all `vnode_did < key`) equals the unique minimum under
     /// `(dist(key, vnode_did), owner_did, index)`.
     pub fn owner_for_key(&self, key: Did) -> Option<Did> {
-        if self.sorted_positions.is_empty() {
+        self.owner_and_predecessor_for_key(key)
+            .map(|(owner, _)| owner)
+    }
+
+    /// Return `(owner_did, predecessor_owner_did)` for `key` on the sorted virtual-node ring.
+    pub fn owner_and_predecessor_for_key(&self, key: Did) -> Option<(Did, Did)> {
+        let len = self.sorted_positions.len();
+        if len == 0 {
             return None;
         }
         let idx = self
             .sorted_positions
             .partition_point(|position| position.vnode_did < key);
-        self.sorted_positions
-            .get(idx)
-            .or_else(|| self.sorted_positions.first())
-            .map(|position| position.owner_did)
+        let succ_idx = if idx < len { idx } else { 0 };
+        let pred_idx = if succ_idx == 0 { len - 1 } else { succ_idx - 1 };
+        let succ = self.sorted_positions.get(succ_idx)?;
+        let pred = self.sorted_positions.get(pred_idx)?;
+        Some((succ.owner_did, pred.owner_did))
     }
 
     /// Build and sort all derived positions for `owners` under `config`.

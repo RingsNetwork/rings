@@ -149,6 +149,11 @@ impl StorageSyncDeliveryCursor {
     pub(crate) const fn destination(&self) -> StorageSyncDestination {
         self.destination
     }
+
+    /// Return the sorted placement keys belonging to this delivery batch.
+    pub(crate) fn placement_keys(&self) -> &[Did] {
+        &self.placement_keys
+    }
 }
 
 impl StorageSyncDelivery {
@@ -248,6 +253,56 @@ impl StorageTargetSnapshot {
             referenced: self.referenced.clone(),
             vnodes: self.vnodes.with_extra_owner(peer),
         }
+    }
+
+    /// Compute a 64-bit fingerprint of the ring ownership bracket `(owner, predecessor_owner)`
+    /// for every placement key in `keys`, so `PhysicalOwner` repair cooldowns invalidate when any
+    /// membership change alters ownership or boundary predecessors of those placements while
+    /// surviving unrelated churn elsewhere on the ring.
+    pub(crate) fn ownership_fingerprint(&self, keys: &[Did]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_did = |h: &mut u64, did: Did| {
+            for byte in did.as_bytes() {
+                *h ^= u64::from(*byte);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let physical_ring: Option<Vec<Did>> = self
+            .vnodes
+            .owner_for_key(self.state.local)
+            .is_none()
+            .then(|| {
+                let mut peers: Vec<Did> = self
+                    .referenced
+                    .iter()
+                    .copied()
+                    .chain(self.state.bridged.keys().copied())
+                    .chain(std::iter::once(self.state.local))
+                    .collect();
+                peers.sort_unstable();
+                peers.dedup();
+                peers
+            });
+        for &key in keys {
+            mix_did(&mut hash, key);
+            if let Some((owner, pred)) = self.vnodes.owner_and_predecessor_for_key(key) {
+                mix_did(&mut hash, owner);
+                mix_did(&mut hash, pred);
+            } else if let Some(peers) = physical_ring.as_ref().filter(|p| !p.is_empty()) {
+                let idx = peers.partition_point(|peer| *peer < key);
+                let succ_idx = if idx < peers.len() { idx } else { 0 };
+                let pred_idx = if succ_idx == 0 {
+                    peers.len() - 1
+                } else {
+                    succ_idx - 1
+                };
+                if let (Some(&succ), Some(&pred)) = (peers.get(succ_idx), peers.get(pred_idx)) {
+                    mix_did(&mut hash, succ);
+                    mix_did(&mut hash, pred);
+                }
+            }
+        }
+        hash
     }
 
     /// Classify whether `placement_key` is owned locally or by a remote [`StorageSyncDestination`]

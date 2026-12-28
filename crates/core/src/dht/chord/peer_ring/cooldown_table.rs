@@ -76,6 +76,12 @@ impl SendAdmissionToken {
         Self::with_expected_peer_epoch(Some(PeerEpochFence::single(peer, epoch)))
     }
 
+    /// Allocate a fresh pending admission token fenced to both `(peer, epoch)` and its forwarding
+    /// `(hop, hop_epoch)`.
+    pub(crate) fn for_peer_epoch_pair(peer: Did, epoch: u64, hop: Did, hop_epoch: u64) -> Self {
+        Self::with_expected_peer_epoch(Some(PeerEpochFence::pair(peer, epoch, hop, hop_epoch)))
+    }
+
     /// Construct a pending admission token with an optional peer-epoch fence.
     fn with_expected_peer_epoch(expected_peer_epoch: Option<PeerEpochFence>) -> Self {
         Self {
@@ -165,11 +171,14 @@ const fn survives_prune(sent_at_ms: u128, now_ms: u128, cooldown_ms: u128) -> bo
     sent_at_ms > now_ms || now_ms.saturating_sub(sent_at_ms) < cooldown_ms
 }
 
-/// Active cooldown state for one `(peer, placement_key)` under a single peer topology epoch.
+/// Active cooldown state for one `(peer, placement_key)` under a single peer topology epoch
+/// (and optional forwarding hop epoch when routed through a distinct finger or bridge).
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CooldownEntry {
     /// Globally unique peer topology epoch for all timestamps in this entry.
     owner_epoch: u64,
+    /// Optional forwarding hop `(hop_did, hop_epoch)` that carried the latest stamp.
+    hop_epoch: Option<(Did, u64)>,
     /// Latest confirmed (non-revocable) send timestamp (ms), if any.
     confirmed_at_ms: Option<u128>,
     /// Active provisional detached sends `(sent_at_ms, send_id)`.
@@ -178,19 +187,34 @@ struct CooldownEntry {
 
 impl CooldownEntry {
     /// Create a new cooldown entry with a single confirmed or provisional stamp.
-    fn new(now_ms: u128, owner_epoch: u64, send_id: Option<u64>) -> Self {
+    fn new(
+        now_ms: u128,
+        owner_epoch: u64,
+        hop_epoch: Option<(Did, u64)>,
+        send_id: Option<u64>,
+    ) -> Self {
         let mut entry = Self {
             owner_epoch,
+            hop_epoch,
             confirmed_at_ms: None,
             provisional: Vec::new(),
         };
-        entry.record(now_ms, owner_epoch, send_id);
+        entry.record(now_ms, owner_epoch, hop_epoch, send_id);
         entry
     }
 
     /// Return whether any confirmed or provisional stamp in this entry is active at `now_ms`.
-    fn is_active(&self, now_ms: u128, current_owner_epoch: u64, cooldown_ms: u128) -> bool {
+    fn is_active(
+        &self,
+        now_ms: u128,
+        current_owner_epoch: u64,
+        cooldown_ms: u128,
+        active_epoch: &impl Fn(Did) -> Option<u64>,
+    ) -> bool {
         self.owner_epoch == current_owner_epoch
+            && self
+                .hop_epoch
+                .is_none_or(|(hop, epoch)| active_epoch(hop) == Some(epoch))
             && (self
                 .confirmed_at_ms
                 .is_some_and(|ts| is_within_cooldown(ts, now_ms, cooldown_ms))
@@ -240,9 +264,16 @@ impl CooldownEntry {
     }
 
     /// Record a confirmed (`send_id: None`) or provisional (`send_id: Some(..)`) send at `now_ms`.
-    fn record(&mut self, now_ms: u128, owner_epoch: u64, send_id: Option<u64>) {
-        if self.owner_epoch != owner_epoch {
+    fn record(
+        &mut self,
+        now_ms: u128,
+        owner_epoch: u64,
+        hop_epoch: Option<(Did, u64)>,
+        send_id: Option<u64>,
+    ) {
+        if self.owner_epoch != owner_epoch || self.hop_epoch != hop_epoch {
             self.owner_epoch = owner_epoch;
+            self.hop_epoch = hop_epoch;
             self.confirmed_at_ms = None;
             self.provisional.clear();
         }
@@ -280,6 +311,8 @@ struct IndexedProvisionalSend {
     sent_at_ms: u128,
     /// Globally unique peer topology epoch captured before dispatch.
     owner_epoch: u64,
+    /// Optional forwarding hop `(hop_did, hop_epoch)` captured before dispatch.
+    hop_epoch: Option<(Did, u64)>,
     /// All `(peer, placement_key)` entries armed by this send.
     keys: Vec<(Did, Did)>,
 }
@@ -305,9 +338,9 @@ pub(super) struct TwoTierCooldownTable<
     overflow_order: VecDeque<(Did, Did)>,
     /// Index from pending detached `send_id` to its recorded cooldown keys and timestamp.
     pending_index: BTreeMap<u64, IndexedProvisionalSend>,
-    /// Recording-order queue `(sent_at_ms, send_id)` so expired pending indexes prune in
-    /// timestamp order (O(1) amortized) even when lower-ID tokens record after higher-ID tokens.
-    pending_order: VecDeque<(u128, u64)>,
+    /// Exact timestamp-ordered set `(sent_at_ms, send_id)` mirroring `pending_index` 1:1 so
+    /// settled sends are removed immediately and expired sends prune in O(1) amortized.
+    pending_order: BTreeSet<(u128, u64)>,
 }
 
 impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128> Default
@@ -319,7 +352,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             overflow: BTreeMap::new(),
             overflow_order: VecDeque::new(),
             pending_index: BTreeMap::new(),
-            pending_order: VecDeque::new(),
+            pending_order: BTreeSet::new(),
         }
     }
 }
@@ -327,24 +360,35 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
 impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128>
     TwoTierCooldownTable<PRIMARY_CAP, OVERFLOW_CAP, COOLDOWN_MS>
 {
-    /// Remove all entries belonging to any peer in `peers` in a single pass per tier.
+    /// Remove all entries belonging to or routed via any peer in `peers` in a single pass per tier.
     pub(super) fn clear_peers(&mut self, peers: &BTreeSet<Did>) {
         if !self.primary.is_empty() {
-            self.primary.retain(|&(p, _), _| !peers.contains(&p));
+            self.primary.retain(|&(p, _), entry| {
+                !peers.contains(&p) && entry.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h))
+            });
         }
         if !self.overflow.is_empty() {
             let before = self.overflow.len();
-            self.overflow.retain(|&(p, _), _| !peers.contains(&p));
+            self.overflow.retain(|&(p, _), entry| {
+                !peers.contains(&p) && entry.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h))
+            });
             if self.overflow.len() != before {
-                self.overflow_order.retain(|&(p, _)| !peers.contains(&p));
+                self.overflow_order
+                    .retain(|key| self.overflow.contains_key(key));
             }
         }
         if !self.pending_index.is_empty() {
-            self.pending_index.retain(|_, indexed| {
-                indexed
+            let pending_order = &mut self.pending_order;
+            self.pending_index.retain(|&id, indexed| {
+                let keep = indexed
                     .keys
                     .first()
                     .is_none_or(|&(p, _)| !peers.contains(&p))
+                    && indexed.hop_epoch.is_none_or(|(h, _)| !peers.contains(&h));
+                if !keep {
+                    pending_order.remove(&(indexed.sent_at_ms, id));
+                }
+                keep
             });
         }
     }
@@ -379,14 +423,21 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
     }
 
     /// Return whether `(peer, key)` has an active cooldown at `now_ms` for `current_epoch`.
-    pub(super) fn is_active(&self, peer: Did, key: Did, now_ms: u128, current_epoch: u64) -> bool {
+    pub(super) fn is_active(
+        &self,
+        peer: Did,
+        key: Did,
+        now_ms: u128,
+        current_epoch: u64,
+        active_epoch: impl Fn(Did) -> Option<u64>,
+    ) -> bool {
         let map_key = (peer, key);
         if let Some(entry) = self.primary.get(&map_key) {
-            return entry.is_active(now_ms, current_epoch, COOLDOWN_MS);
+            return entry.is_active(now_ms, current_epoch, COOLDOWN_MS, &active_epoch);
         }
         self.overflow
             .get(&map_key)
-            .is_some_and(|entry| entry.is_active(now_ms, current_epoch, COOLDOWN_MS))
+            .is_some_and(|entry| entry.is_active(now_ms, current_epoch, COOLDOWN_MS, &active_epoch))
     }
 
     /// Record a batch of keys for `peer` at `now_ms`, updating existing keys in O(log N) and
@@ -397,6 +448,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         keys: &[Did],
         now_ms: u128,
         owner_epoch: u64,
+        hop_epoch: Option<(Did, u64)>,
         send_id: Option<u64>,
     ) {
         let mut primary_pruned = false;
@@ -406,17 +458,17 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             let key = (peer, placement_key);
             if let Some(existing) = self.primary.get_mut(&key) {
                 existing.prune(now_ms, COOLDOWN_MS);
-                existing.record(now_ms, owner_epoch, send_id);
+                existing.record(now_ms, owner_epoch, hop_epoch, send_id);
             } else if let Some(existing) = self.overflow.get_mut(&key) {
                 existing.prune(now_ms, COOLDOWN_MS);
-                existing.record(now_ms, owner_epoch, send_id);
+                existing.record(now_ms, owner_epoch, hop_epoch, send_id);
             } else {
                 if self.primary.len() >= PRIMARY_CAP && !primary_pruned {
                     self.primary
                         .retain(|_, entry| entry.prune(now_ms, COOLDOWN_MS));
                     primary_pruned = true;
                 }
-                let entry = CooldownEntry::new(now_ms, owner_epoch, send_id);
+                let entry = CooldownEntry::new(now_ms, owner_epoch, hop_epoch, send_id);
                 if self.primary.len() < PRIMARY_CAP {
                     self.primary.insert(key, entry);
                 } else {
@@ -429,23 +481,15 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
         if let (Some(id), Some(list)) = (send_id, indexed_keys) {
             if !list.is_empty() {
-                // `pending_order` is appended in monotonic `ElapsedClock` recording order, so
-                // popping expired/settled entries from the front is exact and O(1) amortized
-                // regardless of async token allocation order.
-                while let Some(&(sent_at_ms, oldest_id)) = self.pending_order.front() {
-                    if !self.pending_index.contains_key(&oldest_id) {
-                        self.pending_order.pop_front();
-                        continue;
-                    }
+                // `pending_order` mirrors `pending_index` 1:1 in exact `(sent_at_ms, send_id)`
+                // order, so expired entries pop from the front in O(1) amortized with zero stale
+                // accumulation from completed sends.
+                while let Some(&(sent_at_ms, oldest_id)) = self.pending_order.first() {
                     if survives_prune(sent_at_ms, now_ms, COOLDOWN_MS) {
                         break;
                     }
-                    self.pending_order.pop_front();
-                    if self.pending_index.get(&oldest_id).is_some_and(|indexed| {
-                        !survives_prune(indexed.sent_at_ms, now_ms, COOLDOWN_MS)
-                    }) {
-                        self.pending_index.remove(&oldest_id);
-                    }
+                    self.pending_order.pop_first();
+                    self.pending_index.remove(&oldest_id);
                 }
                 let mut inserted = false;
                 self.pending_index
@@ -456,11 +500,12 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                         IndexedProvisionalSend {
                             sent_at_ms: now_ms,
                             owner_epoch,
+                            hop_epoch,
                             keys: list,
                         }
                     });
                 if inserted {
-                    self.pending_order.push_back((now_ms, id));
+                    self.pending_order.insert((now_ms, id));
                 }
             }
         }
@@ -471,6 +516,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         let Some(indexed) = self.pending_index.remove(&send_id) else {
             return;
         };
+        self.pending_order.remove(&(indexed.sent_at_ms, send_id));
         let mut removed_overflow = false;
         for key in indexed.keys {
             if let Some(entry) = self.primary.get_mut(&key) {
@@ -501,6 +547,13 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         let Some(indexed) = self.pending_index.remove(&send_id) else {
             return;
         };
+        self.pending_order.remove(&(indexed.sent_at_ms, send_id));
+        if indexed
+            .hop_epoch
+            .is_some_and(|(hop, epoch)| active_epoch(hop) != Some(epoch))
+        {
+            return;
+        }
         let mut overflow_pruned = false;
         for key in indexed.keys {
             if active_epoch(key.0) != Some(indexed.owner_epoch) {
@@ -511,7 +564,12 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             } else if let Some(entry) = self.overflow.get_mut(&key) {
                 entry.confirm_send_at(send_id, indexed.sent_at_ms, indexed.owner_epoch);
             } else if survives_prune(indexed.sent_at_ms, now_ms, COOLDOWN_MS) {
-                let confirmed = CooldownEntry::new(indexed.sent_at_ms, indexed.owner_epoch, None);
+                let confirmed = CooldownEntry::new(
+                    indexed.sent_at_ms,
+                    indexed.owner_epoch,
+                    indexed.hop_epoch,
+                    None,
+                );
                 if self.primary.len() < PRIMARY_CAP {
                     self.primary.insert(key, confirmed);
                 } else {

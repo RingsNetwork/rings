@@ -755,7 +755,11 @@ impl SwarmTransport {
         send: StorageSyncSend<'_, '_, D>,
     ) -> (Option<Did>, Option<crate::dht::PeerEpochFence>) {
         match send {
-            StorageSyncSend::Egress(egress) => (None, egress.expected_peer_epoch()),
+            StorageSyncSend::Egress(egress) => {
+                let fence = egress.expected_peer_epoch();
+                let expected_hop = fence.and_then(|f| f.secondary.map(|(h, _)| h));
+                (expected_hop, fence)
+            }
             StorageSyncSend::Tracked(None) => (None, None),
             StorageSyncSend::Tracked(Some((owner_epoch, hop))) => {
                 let expected_hop = hop.map(|(h, _)| h);

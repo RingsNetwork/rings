@@ -174,7 +174,14 @@ pub(super) async fn handle_reconcile_request(
             } else {
                 Vec::new()
             };
-            let token = reconcile_send_token(requester, owner_epoch);
+            let (token, _hop_guard) = match owner_epoch {
+                Some(epoch) => {
+                    handler
+                        .transport
+                        .fenced_push_token(requester, epoch, push.destination)?
+                }
+                None => (Arc::new(crate::dht::SendAdmissionToken::new()), None),
+            };
             let tracked_egress = egress.with_admission_token(&token);
             let outcome = handler
                 .transport
