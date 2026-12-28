@@ -670,12 +670,13 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
     }
 
     /// Remove `send_id` from `pending_by_key[key]` and return the newest remaining still-pending
-    /// detached send for `key`, if any, in O(log P) without scanning unrelated batches.
+    /// detached send for `key` (preferring one matching `preferred_route`), in O(log P).
     fn detach_pending_and_find_witness(
         pending_by_key: &mut BTreeMap<(Did, Did), Vec<u64>>,
         pending_index: &BTreeMap<u64, IndexedProvisionalSend>,
         key: (Did, Did),
         send_id: u64,
+        preferred_route: Option<(u64, Option<(Did, u64)>)>,
     ) -> Option<PendingWitness> {
         let mut remove_key = false;
         let witness = pending_by_key.get_mut(&key).and_then(|ids| {
@@ -693,7 +694,10 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                         hop_epoch: indexed.hop_epoch,
                     })
                 })
-                .max_by_key(|w| (w.sent_at_ms, w.send_id))
+                .max_by_key(|w| {
+                    let route_match = preferred_route == Some((w.owner_epoch, w.hop_epoch));
+                    (route_match, w.sent_at_ms, w.send_id)
+                })
         });
         if remove_key {
             pending_by_key.remove(&key);
@@ -702,7 +706,8 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
     }
 
     /// Revoke `send_id` from `entry`, pruning expired stamps at `now_ms` and restoring any
-    /// still-pending overlapping send from `pending_by_key` when `entry.provisional` empties.
+    /// compatible still-pending overlapping send from `pending_by_key` when `entry.provisional`
+    /// empties, without letting an old-route pending send overwrite a surviving confirmed cooldown.
     /// Returns `true` if `entry` still has an active confirmed or pending stamp.
     fn revoke_entry_with_witness(
         entry: &mut CooldownEntry,
@@ -714,7 +719,14 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         let _ = entry.revoke_send(send_id);
         if entry.provisional.is_empty() {
             if let Some(w) = witness {
-                entry.record(w.sent_at_ms, w.owner_epoch, w.hop_epoch, Some(w.send_id));
+                let compatible_route =
+                    w.owner_epoch == entry.owner_epoch && w.hop_epoch == entry.hop_epoch;
+                if compatible_route
+                    || (entry.confirmed_at_ms.is_none()
+                        && survives_prune(w.sent_at_ms, now_ms, COOLDOWN_MS))
+                {
+                    entry.record(w.sent_at_ms, w.owner_epoch, w.hop_epoch, Some(w.send_id));
+                }
             }
         }
         entry.confirmed_at_ms.is_some() || !entry.provisional.is_empty()
@@ -727,11 +739,17 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         };
         let mut removed_overflow = false;
         for key in indexed.keys {
+            let preferred_route = self
+                .primary
+                .get(&key)
+                .or_else(|| self.overflow.get(&key))
+                .map(|entry| (entry.owner_epoch, entry.hop_epoch));
             let witness = Self::detach_pending_and_find_witness(
                 &mut self.pending_by_key,
                 &self.pending_index,
                 key,
                 send_id,
+                preferred_route,
             );
             if let Some(entry) = self.primary.get_mut(&key) {
                 if Self::revoke_entry_with_witness(entry, send_id, now_ms, witness) {

@@ -131,8 +131,8 @@ pub(super) struct PendingCursorRollback {
     pub(super) pinned: bool,
     /// Fallback cursor present before the detached send's `SessionEffect` was applied.
     pub(super) previous_cursor: Option<Did>,
-    /// Fallback cursor written by the detached send's `SessionEffect`.
-    pub(super) applied_cursor: Did,
+    /// Fallback cursor after applying the detached send's `SessionEffect` (`None` when removed).
+    pub(super) applied_cursor: Option<Did>,
 }
 
 /// Bounded per-peer reconciliation cooldowns, provisional dominance witnesses, and globally
@@ -928,26 +928,32 @@ impl PeerRing {
 }
 
 /// Restore the pre-send fallback cursor ONLY if `sessions`'s saved cursor still equals
-/// `rollback.applied_cursor`, never overwriting newer session progress.
+/// `rollback.applied_cursor` (and, for cursor removal, no newer active session was created),
+/// never overwriting newer session progress.
 fn restore_fallback_cursor_if_matching(
     sessions: &mut ReconcileSessions,
     rollback: PendingCursorRollback,
 ) {
-    if sessions.fallback_cursor(&rollback.key) != Some(rollback.applied_cursor) {
+    if sessions.fallback_cursor(&rollback.key) != rollback.applied_cursor {
+        return;
+    }
+    if rollback.applied_cursor.is_none() && sessions.entries.contains_key(&rollback.key) {
         return;
     }
     match rollback.previous_cursor {
         Some(prev) => sessions.put_fallback_cursor(rollback.key, prev, rollback.pinned),
         None => sessions.remove_fallback_cursor(&rollback.key),
     }
-    if matches!(
-        sessions.entries.get(&rollback.key).map(|s| &s.phase),
-        Some(SessionPhase::Fallback {
-            expected_after: Some(after),
-            ..
-        }) if *after == rollback.applied_cursor
-    ) {
-        sessions.remove(&rollback.key);
+    if let Some(applied) = rollback.applied_cursor {
+        if matches!(
+            sessions.entries.get(&rollback.key).map(|s| &s.phase),
+            Some(SessionPhase::Fallback {
+                expected_after: Some(after),
+                ..
+            }) if *after == applied
+        ) {
+            sessions.remove(&rollback.key);
+        }
     }
 }
 

@@ -612,14 +612,15 @@ impl PeerRing {
         let Some(deferred) = deferred else {
             return Ok(true);
         };
-        if token.is_some_and(super::cooldown_table::SendAdmissionToken::is_cancelled) {
-            return Ok(false);
-        }
         let mut cooldowns = self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        if cooldowns.active_peer_epoch(deferred.session_key.0) != Some(deferred.origin_epoch)
+        // Check `token.is_cancelled()` AFTER acquiring `reconcile_cooldowns` so cancellation
+        // (`mark_cancelled` -> lock `reconcile_cooldowns`) and session commit + rollback
+        // registration are totally ordered under the same mutex.
+        if token.is_some_and(super::cooldown_table::SendAdmissionToken::is_cancelled)
+            || cooldowns.active_peer_epoch(deferred.session_key.0) != Some(deferred.origin_epoch)
             || deferred
                 .report_hop_epoch
                 .is_some_and(|(hop, epoch)| cooldowns.active_peer_epoch(hop) != Some(epoch))
@@ -634,14 +635,14 @@ impl PeerRing {
         sessions.apply(deferred.session_key, deferred.pinned, deferred.effect);
         if let Some(tok) = token.filter(|t| !t.is_admitted() && !t.is_cancelled()) {
             let new_cursor = sessions.fallback_cursor(&deferred.session_key);
-            if let Some(applied_cursor) = new_cursor.filter(|_| new_cursor != prev_cursor) {
+            if new_cursor != prev_cursor {
                 cooldowns.record_pending_cursor_rollback(
                     tok.id(),
                     super::reconcile_cooldowns::PendingCursorRollback {
                         key: deferred.session_key,
                         pinned: deferred.pinned,
                         previous_cursor: prev_cursor,
-                        applied_cursor,
+                        applied_cursor: new_cursor,
                     },
                 );
             }
