@@ -76,6 +76,7 @@ pub use rings_crypto::base58_check;
 pub use rings_identity as identity;
 pub use rings_identity::delegation;
 pub mod dht;
+pub mod dranking;
 #[cfg(all(feature = "dummy", not(target_family = "wasm")))]
 pub mod dummy_simulation;
 pub mod ecc;

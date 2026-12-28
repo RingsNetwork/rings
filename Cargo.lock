@@ -4592,6 +4592,7 @@ dependencies = [
  "rings-codec",
  "rings-crypto",
  "rings-derive",
+ "rings-dranking",
  "rings-identity",
  "rings-measure",
  "rings-runtime",
