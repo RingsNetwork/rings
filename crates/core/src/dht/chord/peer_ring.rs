@@ -484,12 +484,22 @@ impl PeerRing {
         let old_referenced = topology.state.referenced_peers();
         let new_referenced = next.state.referenced_peers();
         let referenced_changed = new_referenced != old_referenced;
+        let bridged_changed = topology.state.bridged != next.state.bridged;
         let routes_changed = !next.state.routes_equal(&topology.state);
-        let membership_changed: Vec<Did> = if referenced_changed {
+        if referenced_changed {
             let referenced: Vec<Did> = new_referenced.iter().copied().collect();
             topology.successor_sync.retain_current(&referenced);
-            old_referenced
-                .symmetric_difference(&new_referenced)
+        }
+        let membership_changed: Vec<Did> = if referenced_changed || bridged_changed {
+            // Include bridged physical owners alongside direct referenced peers so bridged
+            // owners that are withdrawn and re-advertised through the same bridge also get
+            // fresh per-peer topology epochs for repair cooldown invalidation.
+            let mut old_known = old_referenced;
+            old_known.extend(topology.state.bridged.keys().copied());
+            let mut new_known = new_referenced;
+            new_known.extend(next.state.bridged.keys().copied());
+            old_known
+                .symmetric_difference(&new_known)
                 .copied()
                 .collect()
         } else {

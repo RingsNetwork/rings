@@ -144,10 +144,20 @@ impl PeerRing {
         if peer == self.did || digests.0 == digests.1 {
             return Ok(());
         }
+        // Use the same fenced read-epoch clock domain as `is_provisional_dominated` and push
+        // cooldowns so `ReconcileCooldowns::elapsed_clock` never mixes raw and fenced readings.
+        let fenced_now_ms = self.read_epoch_ms_for(now_ms);
         self.reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record_provisional_dominated(peer, key, digests, expected_owner_epoch, now_ms, tx_ids);
+            .record_provisional_dominated(
+                peer,
+                key,
+                digests,
+                expected_owner_epoch,
+                fenced_now_ms,
+                tx_ids,
+            );
         Ok(())
     }
 

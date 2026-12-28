@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
+use crate::dht::reconcile::MAX_RECONCILE_WANTED_KEYS;
 use crate::dht::Did;
 
 /// Cooldown before re-pulling an already-held divergent `AffineStorage` key from the same peer.
@@ -22,10 +23,16 @@ pub(super) const AFFINE_DIVERGENT_PULL_COOLDOWN_MS: u128 = 180_000;
 pub(super) const PEER_ENTRY_PUSH_COOLDOWN_MS: u128 = 180_000;
 
 /// Maximum number of `(peer, placement_key)` divergent-pull cooldowns tracked simultaneously.
-const MAX_DIVERGENT_PULL_COOLDOWNS: usize = 256;
+///
+/// Sized to at least one full [`MAX_RECONCILE_WANTED_KEYS`] fallback batch so a single divergent
+/// request never evicts its own earlier cooldown stamps.
+const MAX_DIVERGENT_PULL_COOLDOWNS: usize = MAX_RECONCILE_WANTED_KEYS;
 
 /// Maximum number of `(peer, placement_key)` push cooldowns tracked simultaneously.
 const MAX_PEER_ENTRY_PUSH_COOLDOWNS: usize = 512;
+
+/// Maximum number of concurrent provisional detached pushes retained per `(peer, placement_key)`.
+const MAX_PROVISIONAL_PUSHES_PER_KEY: usize = 4;
 
 /// Maximum number of provisional reverse-repair dominance witnesses tracked simultaneously.
 const MAX_PROVISIONAL_DOMINATED: usize = 256;
@@ -81,29 +88,114 @@ struct DivergentPullStamp {
     tx_id: Option<uuid::Uuid>,
 }
 
-/// Recorded additive data-entry push cooldown stamp bound to a specific peer topology epoch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PeerPushStamp {
-    /// Monotonic elapsed-clock timestamp (ms) when the push completed or was queued.
-    sent_at_ms: u128,
-    /// Globally unique peer topology epoch captured before dispatch.
-    owner_epoch: u64,
-    /// Transaction ID of the outbound `EntrySync::Push`, if sent via detached protocol egress.
-    tx_id: Option<uuid::Uuid>,
+/// Return whether `sent_at_ms` is within the active push cooldown window at `now_ms`.
+const fn is_within_push_cooldown(sent_at_ms: u128, now_ms: u128) -> bool {
+    now_ms >= sent_at_ms && now_ms.saturating_sub(sent_at_ms) < PEER_ENTRY_PUSH_COOLDOWN_MS
 }
 
-impl PeerPushStamp {
-    /// Return whether this push stamp is still active at `now_ms` for `current_owner_epoch`.
-    const fn is_active(self, now_ms: u128, current_owner_epoch: u64) -> bool {
-        self.owner_epoch == current_owner_epoch
-            && now_ms >= self.sent_at_ms
-            && now_ms.saturating_sub(self.sent_at_ms) < PEER_ENTRY_PUSH_COOLDOWN_MS
+/// Return whether `sent_at_ms` should survive pruning at `now_ms` (never evicts newer stamps).
+const fn survives_push_prune(sent_at_ms: u128, now_ms: u128) -> bool {
+    sent_at_ms > now_ms || now_ms.saturating_sub(sent_at_ms) < PEER_ENTRY_PUSH_COOLDOWN_MS
+}
+
+/// Active push cooldown state for one `(peer, placement_key)` under a single peer topology epoch.
+///
+/// Tracks the latest confirmed (non-revocable, `tx_id: None`) push separately from provisional
+/// detached sends (`tx_id: Some(..)`) so cancelling a later detached send never erases an earlier
+/// confirmed or still-active provisional cooldown.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PeerPushEntry {
+    /// Globally unique peer topology epoch for all timestamps in this entry.
+    owner_epoch: u64,
+    /// Latest confirmed (non-revocable) push timestamp (ms), if any.
+    confirmed_at_ms: Option<u128>,
+    /// Active provisional detached pushes `(sent_at_ms, tx_id)`.
+    provisional: Vec<(u128, uuid::Uuid)>,
+}
+
+impl PeerPushEntry {
+    /// Create a new push cooldown entry with a single confirmed or provisional stamp.
+    fn new(now_ms: u128, owner_epoch: u64, tx_id: Option<uuid::Uuid>) -> Self {
+        let mut entry = Self {
+            owner_epoch,
+            confirmed_at_ms: None,
+            provisional: Vec::new(),
+        };
+        entry.record(now_ms, owner_epoch, tx_id);
+        entry
     }
 
-    /// Return whether this stamp should survive pruning at `now_ms` (never evicts newer stamps).
-    const fn survives_prune(self, now_ms: u128) -> bool {
-        self.sent_at_ms > now_ms
-            || now_ms.saturating_sub(self.sent_at_ms) < PEER_ENTRY_PUSH_COOLDOWN_MS
+    /// Return whether any confirmed or provisional stamp in this entry is active at `now_ms`.
+    fn is_active(&self, now_ms: u128, current_owner_epoch: u64) -> bool {
+        self.owner_epoch == current_owner_epoch
+            && (self
+                .confirmed_at_ms
+                .is_some_and(|ts| is_within_push_cooldown(ts, now_ms))
+                || self
+                    .provisional
+                    .iter()
+                    .any(|&(ts, _)| is_within_push_cooldown(ts, now_ms)))
+    }
+
+    /// Return the newest timestamp recorded in this entry (used for capacity eviction).
+    fn latest_sent_at_ms(&self) -> u128 {
+        self.provisional
+            .iter()
+            .map(|&(ts, _)| ts)
+            .chain(self.confirmed_at_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Drop expired timestamps and return `true` if any active stamp remains.
+    fn prune(&mut self, now_ms: u128) -> bool {
+        if self
+            .confirmed_at_ms
+            .is_some_and(|ts| !survives_push_prune(ts, now_ms))
+        {
+            self.confirmed_at_ms = None;
+        }
+        self.provisional
+            .retain(|&(ts, _)| survives_push_prune(ts, now_ms));
+        self.confirmed_at_ms.is_some() || !self.provisional.is_empty()
+    }
+
+    /// Revoke only provisional stamps matching `tx_id`, returning `true` if any stamp remains.
+    fn revoke_tx(&mut self, tx_id: uuid::Uuid) -> bool {
+        self.provisional.retain(|&(_, id)| id != tx_id);
+        self.confirmed_at_ms.is_some() || !self.provisional.is_empty()
+    }
+
+    /// Record a confirmed (`tx_id: None`) or provisional (`tx_id: Some(..)`) push at `now_ms`.
+    fn record(&mut self, now_ms: u128, owner_epoch: u64, tx_id: Option<uuid::Uuid>) {
+        if self.owner_epoch != owner_epoch {
+            self.owner_epoch = owner_epoch;
+            self.confirmed_at_ms = None;
+            self.provisional.clear();
+        }
+        match tx_id {
+            None => {
+                self.confirmed_at_ms =
+                    Some(self.confirmed_at_ms.map_or(now_ms, |prev| prev.max(now_ms)));
+            }
+            Some(id) => {
+                if let Some(existing) = self.provisional.iter_mut().find(|(_, eid)| *eid == id) {
+                    existing.0 = existing.0.max(now_ms);
+                    return;
+                }
+                if self.provisional.len() >= MAX_PROVISIONAL_PUSHES_PER_KEY {
+                    if let Some((oldest_idx, _)) = self
+                        .provisional
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, (ts, _))| *ts)
+                    {
+                        self.provisional.remove(oldest_idx);
+                    }
+                }
+                self.provisional.push((now_ms, id));
+            }
+        }
     }
 }
 
@@ -132,8 +224,8 @@ pub(super) struct ReconcileCooldowns {
     divergent_pulls: BTreeMap<(Did, Did), DivergentPullStamp>,
     /// Insertion-order queue bounding `divergent_pulls` at [`MAX_DIVERGENT_PULL_COOLDOWNS`].
     divergent_pull_order: VecDeque<(Did, Did)>,
-    /// Last additive data-entry push stamp keyed by `(peer, placement_key)`.
-    peer_entry_pushes: BTreeMap<(Did, Did), PeerPushStamp>,
+    /// Active additive data-entry push cooldowns keyed by `(peer, placement_key)`.
+    peer_entry_pushes: BTreeMap<(Did, Did), PeerPushEntry>,
     /// Provisional reverse-repair dominance witnesses keyed by `(peer, placement_key)`.
     provisional_dominated: BTreeMap<(Did, Did), ProvisionalDominated>,
     /// Insertion-order queue bounding `provisional_dominated` at [`MAX_PROVISIONAL_DOMINATED`].
@@ -213,7 +305,7 @@ impl ReconcileCooldowns {
         self.divergent_pull_order
             .retain(|key| self.divergent_pulls.contains_key(key));
         self.peer_entry_pushes
-            .retain(|_, stamp| stamp.tx_id != Some(tx_id));
+            .retain(|_, entry| entry.revoke_tx(tx_id));
         self.provisional_dominated
             .retain(|_, witness| !witness.tx_ids.contains(&tx_id));
         self.provisional_dominated_order
@@ -381,7 +473,7 @@ impl ReconcileCooldowns {
             return;
         }
         self.peer_entry_pushes
-            .retain(|_, stamp| stamp.survives_prune(now_ms));
+            .retain(|_, entry| entry.prune(now_ms));
         let key = (peer, placement_key);
         if self.peer_entry_pushes.len() >= MAX_PEER_ENTRY_PUSH_COOLDOWNS
             && !self.peer_entry_pushes.contains_key(&key)
@@ -389,24 +481,15 @@ impl ReconcileCooldowns {
             if let Some(oldest) = self
                 .peer_entry_pushes
                 .iter()
-                .min_by_key(|(_, stamp)| stamp.sent_at_ms)
+                .min_by_key(|(_, entry)| entry.latest_sent_at_ms())
                 .map(|(&k, _)| k)
             {
                 self.peer_entry_pushes.remove(&oldest);
             }
         }
-        let stamp = PeerPushStamp {
-            sent_at_ms: now_ms,
-            owner_epoch: expected_owner_epoch,
-            tx_id,
-        };
         self.peer_entry_pushes
             .entry(key)
-            .and_modify(|existing| {
-                if existing.owner_epoch != expected_owner_epoch || now_ms > existing.sent_at_ms {
-                    *existing = stamp;
-                }
-            })
-            .or_insert(stamp);
+            .and_modify(|existing| existing.record(now_ms, expected_owner_epoch, tx_id))
+            .or_insert_with(|| PeerPushEntry::new(now_ms, expected_owner_epoch, tx_id));
     }
 }
