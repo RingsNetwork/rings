@@ -1297,4 +1297,125 @@ mod tests {
             }) if after == &confirmed_after
         ));
     }
+
+    /// When a saved fallback cursor was evicted/refused while an active fallback session holds a
+    /// confirmed `expected_after = Some(A)`, cancelling a real page advance `A -> B` must restore
+    /// `A` (via `fallback_cursor`, or in-place on the active session if `fallback_cursors` refuses
+    /// unreferenced inserts under saturation).
+    #[test]
+    fn test_cancelled_fallback_advance_preserves_confirmed_active_frontier() {
+        let ring = PeerRing::new_with_storage(
+            Did::from(0x01u32),
+            3,
+            Box::new(crate::storage::MemStorage::new()),
+        );
+        let peer = Did::from(0x45u32);
+        let key = (peer, ReconcileScope::AffineStorage);
+        let cursor_a = Did::from(0x31u32);
+        let cursor_b = Did::from(0x32u32);
+        let origin_epoch = ring.peer_topology_epoch(peer).unwrap();
+
+        // Saturate `fallback_cursors` (64 slots) with pinned peers so `put_fallback_cursor(_, _, false)`
+        // is refused, while keeping an active confirmed Fallback session at `cursor_a`.
+        {
+            let mut sessions = ring.reconcile_sessions.lock().unwrap();
+            for i in 1u32..=64u32 {
+                sessions.put_fallback_cursor(
+                    (Did::from(0x1000u32 + i), ReconcileScope::AffineStorage),
+                    Did::from(i),
+                    true,
+                );
+            }
+            sessions.apply(
+                key,
+                false,
+                super::super::reconcile_model::SessionEffect::Store {
+                    remote_fingerprint: crate::algebra::SetFingerprint::EMPTY,
+                    phase: SessionPhase::Fallback {
+                        expected_after: Some(cursor_a),
+                        pages_remaining: 63,
+                    },
+                    updated_at_ms: 1_000,
+                },
+            );
+            assert_eq!(sessions.fallback_cursor(&key), None);
+        }
+
+        // Advance `cursor_a -> cursor_b` with a pending detached token, then cancel it.
+        let advance_token = SendAdmissionToken::new();
+        let deferred = super::super::reconcile_session_commit::DeferredReconcileSession {
+            session_key: key,
+            pinned: false,
+            origin_epoch,
+            report_hop_epoch: None,
+            expected_session_revision: 0,
+            effect: super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: crate::algebra::SetFingerprint::EMPTY,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(cursor_b),
+                    pages_remaining: 62,
+                },
+                updated_at_ms: 2_000,
+            },
+        };
+        assert!(ring
+            .commit_ingested_reconcile_session(Some(deferred), (&[], 2_000), Some(&advance_token))
+            .unwrap());
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&advance_token))
+            .unwrap();
+
+        // Even though `fallback_cursors` refused unreferenced insertion, the active fallback
+        // session was rewound in-place back to `cursor_a` instead of being deleted.
+        let sessions = ring.reconcile_sessions.lock().unwrap();
+        assert!(matches!(
+            sessions.entries.get(&key).map(|s| &s.phase),
+            Some(SessionPhase::Fallback {
+                expected_after: Some(after),
+                pages_remaining: 63,
+            }) if after == &cursor_a
+        ));
+    }
+
+    /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
+    /// provisional detached reservation must stay in `pending_index`/`pending_by_key` without
+    /// evicting confirmed overflow entries, so cancelling it preserves all confirmed throttles.
+    #[test]
+    fn test_cancelled_provisional_batch_does_not_evict_confirmed_overflow_cooldowns() {
+        let mut cooldowns = ReconcileCooldowns::default();
+        let peer = Did::from(0x55u32);
+        let epoch = cooldowns.peer_topology_epoch(peer);
+        let t0 = CooldownSample {
+            now_ms: 1_000_000,
+            allow_rollback_rebase: false,
+        };
+
+        // Saturate both primary (`MAX_PEER_ENTRY_PUSH_COOLDOWNS`) and overflow
+        // (`MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS`) with confirmed push cooldowns.
+        let total_confirmed = MAX_PEER_ENTRY_PUSH_COOLDOWNS + MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS;
+        let confirmed_keys: Vec<Did> = (1u32..=(total_confirmed as u32)).map(Did::from).collect();
+        cooldowns.record_peer_entry_pushes_sent(peer, &confirmed_keys, t0, epoch, None, None);
+        let oldest_overflow_key = confirmed_keys[MAX_PEER_ENTRY_PUSH_COOLDOWNS];
+        assert!(cooldowns.is_peer_entry_push_cooled_down(peer, oldest_overflow_key, None, t0));
+
+        // Record a provisional detached batch while both tiers are saturated.
+        let provisional_token = SendAdmissionToken::new();
+        let provisional_key = Did::from((total_confirmed as u32) + 100);
+        cooldowns.record_peer_entry_pushes_sent(
+            peer,
+            &[provisional_key],
+            t0,
+            epoch,
+            None,
+            Some(&provisional_token),
+        );
+        // Both the oldest confirmed overflow entry AND the pending provisional key are active.
+        assert!(cooldowns.is_peer_entry_push_cooled_down(peer, oldest_overflow_key, None, t0));
+        assert!(cooldowns.is_peer_entry_push_cooled_down(peer, provisional_key, None, t0));
+
+        // Revoking the cancelled provisional send clears only the provisional key and preserves
+        // the confirmed overflow entry untouched.
+        cooldowns.revoke_cancelled_send(provisional_token.id(), t0);
+        assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, provisional_key, None, t0));
+        assert!(cooldowns.is_peer_entry_push_cooled_down(peer, oldest_overflow_key, None, t0));
+    }
 }

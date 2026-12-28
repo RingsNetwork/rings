@@ -658,11 +658,19 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                     .retain(|k| self.overflow.contains_key(k));
             }
         }
-        while self.overflow.len() >= OVERFLOW_CAP {
-            let Some(oldest) = self.overflow_order.pop_front() else {
-                break;
-            };
-            self.overflow.remove(&oldest);
+        if self.overflow.len() >= OVERFLOW_CAP {
+            // Pending-only reservations are already tracked in `pending_index`/`pending_by_key`
+            // (consulted by `is_active` and promoted on `confirm_send`), so never evict an active
+            // overflow entry for an unconfirmed reservation that might cancel before admission.
+            if entry.confirmed_at_ms.is_none() {
+                return;
+            }
+            while self.overflow.len() >= OVERFLOW_CAP {
+                let Some(oldest) = self.overflow_order.pop_front() else {
+                    break;
+                };
+                self.overflow.remove(&oldest);
+            }
         }
         self.note_overflow_expiry(&entry);
         self.overflow_order.push_back(key);

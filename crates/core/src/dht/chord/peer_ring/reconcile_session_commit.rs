@@ -232,15 +232,31 @@ pub(super) fn restore_tail_cursor_transition(
         mutated = true;
     }
     if let Some(applied) = transition.applied_cursor {
-        if matches!(
-            sessions.entries.get(&key).map(|s| &s.phase),
-            Some(SessionPhase::Fallback {
+        let saved_cursor = sessions.fallback_cursor(&key);
+        if let Some(session) = sessions.entries.get_mut(&key) {
+            if let SessionPhase::Fallback {
                 expected_after: Some(after),
-                ..
-            }) if *after == applied
-        ) {
-            sessions.remove(&key);
-            mutated = true;
+                pages_remaining,
+            } = &mut session.phase
+            {
+                if *after == applied {
+                    if let Some(prev) = transition.previous_cursor {
+                        if saved_cursor != Some(prev) {
+                            // `put_fallback_cursor` was refused under unreferenced saturation:
+                            // rewind the active session in-place so the confirmed frontier `prev`
+                            // is preserved instead of dropping the session and restarting from 0.
+                            *after = prev;
+                            *pages_remaining = pages_remaining
+                                .saturating_add(1)
+                                .min(MAX_RECONCILE_FALLBACK_PAGES);
+                            mutated = true;
+                            return mutated;
+                        }
+                    }
+                    sessions.remove(&key);
+                    mutated = true;
+                }
+            }
         }
     }
     mutated
@@ -396,7 +412,7 @@ impl PeerRing {
                         PendingCursorTransition {
                             send_id: tok.id(),
                             pinned: deferred.pinned,
-                            previous_cursor: prev_cursor,
+                            previous_cursor: prev_effective_cursor,
                             applied_cursor,
                             recorded_at_ms,
                         },
