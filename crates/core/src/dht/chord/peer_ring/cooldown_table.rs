@@ -244,9 +244,16 @@ impl CooldownEntry {
     }
 
     /// Promote any provisional stamp matching `send_id` into the confirmed (non-revocable) stamp,
-    /// using `fallback_sent_at_ms` when `send_id` had been evicted from `provisional`.
-    fn confirm_send_at(&mut self, send_id: u64, fallback_sent_at_ms: u128, owner_epoch: u64) {
-        if self.owner_epoch != owner_epoch {
+    /// using `fallback_sent_at_ms` when `send_id` had been evicted from `provisional`, only if
+    /// both `owner_epoch` and `hop_epoch` still match this entry.
+    fn confirm_send_at(
+        &mut self,
+        send_id: u64,
+        fallback_sent_at_ms: u128,
+        owner_epoch: u64,
+        hop_epoch: Option<(Did, u64)>,
+    ) {
+        if self.owner_epoch != owner_epoch || self.hop_epoch != hop_epoch {
             return;
         }
         let mut promoted = Some(fallback_sent_at_ms);
@@ -560,9 +567,19 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 continue;
             }
             if let Some(entry) = self.primary.get_mut(&key) {
-                entry.confirm_send_at(send_id, indexed.sent_at_ms, indexed.owner_epoch);
+                entry.confirm_send_at(
+                    send_id,
+                    indexed.sent_at_ms,
+                    indexed.owner_epoch,
+                    indexed.hop_epoch,
+                );
             } else if let Some(entry) = self.overflow.get_mut(&key) {
-                entry.confirm_send_at(send_id, indexed.sent_at_ms, indexed.owner_epoch);
+                entry.confirm_send_at(
+                    send_id,
+                    indexed.sent_at_ms,
+                    indexed.owner_epoch,
+                    indexed.hop_epoch,
+                );
             } else if survives_prune(indexed.sent_at_ms, now_ms, COOLDOWN_MS) {
                 let confirmed = CooldownEntry::new(
                     indexed.sent_at_ms,

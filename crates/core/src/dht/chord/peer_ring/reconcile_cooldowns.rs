@@ -514,10 +514,12 @@ impl ReconcileCooldowns {
         placement_keys: &[Did],
         sample: CooldownSample,
         expected_owner_epoch: u64,
+        explicit_hop_epoch: Option<(Did, u64)>,
         token: Option<&SendAdmissionToken>,
     ) {
         let now_ms = self.elapsed_clock.advance(sample);
-        let hop_epoch = token.and_then(|t| t.expected_peer_epoch().and_then(|f| f.secondary));
+        let hop_epoch = explicit_hop_epoch
+            .or_else(|| token.and_then(|t| t.expected_peer_epoch().and_then(|f| f.secondary)));
         if placement_keys.is_empty()
             || token.is_some_and(SendAdmissionToken::is_cancelled)
             || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
@@ -693,14 +695,15 @@ impl PeerRing {
     }
 
     /// Record a batch of additive data-entry pushes to `peer` for `placement_keys` under a single
-    /// cooldown lock and monotonic fenced read clock if `expected_owner_epoch` is still current
-    /// and `token` has not cancelled.
+    /// cooldown lock, optionally bound to an explicit forwarding `hop_epoch` (for confirmed tracked
+    /// repairs) or a detached `token` carrying its own fence.
     pub(crate) fn record_peer_entry_pushes_sent(
         &self,
         peer: Did,
         placement_keys: &[Did],
         now_ms: u128,
         expected_owner_epoch: u64,
+        hop_epoch: Option<(Did, u64)>,
         token: Option<&SendAdmissionToken>,
     ) -> Result<()> {
         if placement_keys.is_empty() {
@@ -715,6 +718,7 @@ impl PeerRing {
                 placement_keys,
                 sample,
                 expected_owner_epoch,
+                hop_epoch,
                 token,
             );
         Ok(())
@@ -804,13 +808,20 @@ mod tests {
             now_ms: 5_000_000,
             allow_rollback_rebase: false,
         };
-        cooldowns.record_peer_entry_pushes_sent(peer, &saturated_keys, t0, epoch, None);
+        cooldowns.record_peer_entry_pushes_sent(peer, &saturated_keys, t0, epoch, None, None);
         assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, t0));
 
         // Pushing the overflow key arms key-specific overflow throttling without starving other
         // unsent placements for the same peer.
         let token = SendAdmissionToken::new();
-        cooldowns.record_peer_entry_pushes_sent(peer, &[hot_overflow_key], t0, epoch, Some(&token));
+        cooldowns.record_peer_entry_pushes_sent(
+            peer,
+            &[hot_overflow_key],
+            t0,
+            epoch,
+            None,
+            Some(&token),
+        );
         assert!(cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, t0));
         assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, unsent_overflow_key, t0));
 
@@ -819,13 +830,14 @@ mod tests {
         cooldowns.revoke_cancelled_send(token.id());
         assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, t0));
 
-        // A confirmed overflow push stays active for 180 s and expires cleanly afterward.
+        // A confirmed overflow push stays active for 30 s and expires cleanly afterward.
         let token2 = SendAdmissionToken::new();
         cooldowns.record_peer_entry_pushes_sent(
             peer,
             &[hot_overflow_key],
             t0,
             epoch,
+            None,
             Some(&token2),
         );
         token2.mark_admitted();

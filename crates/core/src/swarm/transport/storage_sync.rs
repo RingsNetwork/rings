@@ -757,7 +757,14 @@ impl SwarmTransport {
         match send {
             StorageSyncSend::Egress(egress) => {
                 let fence = egress.expected_peer_epoch();
-                let expected_hop = fence.and_then(|f| f.secondary.map(|(h, _)| h));
+                // For a fenced `PhysicalOwner` push with no secondary hop, the send was planned as
+                // direct to `fence.primary.0`; defer if a closer successor now intercepts it.
+                let expected_hop = fence.and_then(|f| {
+                    f.secondary.map(|(h, _)| h).or_else(|| {
+                        matches!(destination, StorageSyncDestination::PhysicalOwner(_))
+                            .then_some(f.primary.0)
+                    })
+                });
                 (expected_hop, fence)
             }
             StorageSyncSend::Tracked(None) => (None, None),

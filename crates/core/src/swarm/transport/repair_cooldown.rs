@@ -239,7 +239,10 @@ impl SwarmTransport {
     }
 
     /// Compute the ownership-bracket fingerprint for `cursor`'s placement keys (0 for `PlacementKey`).
-    fn cursor_ownership_fingerprint(&self, cursor: &StorageSyncDeliveryCursor) -> Result<u64> {
+    pub(crate) fn cursor_ownership_fingerprint(
+        &self,
+        cursor: &StorageSyncDeliveryCursor,
+    ) -> Result<u64> {
         if !matches!(
             cursor.destination(),
             StorageSyncDestination::PhysicalOwner(_)
@@ -288,15 +291,16 @@ impl SwarmTransport {
         ))
     }
 
-    /// Evaluate whether `cursor` is cooled down against a pre-resolved `current_route`.
+    /// Evaluate whether `cursor` is cooled down against a pre-resolved `current_route` and
+    /// `ownership_fingerprint` (computed once per filtering pass from a shared snapshot).
     pub(crate) fn is_storage_repair_cooled_down_for_route(
         &self,
         cursor: &StorageSyncDeliveryCursor,
         topology_epoch: u64,
         now_ms: i64,
         current_route: CooldownRoute,
+        ownership_fingerprint: u64,
     ) -> Result<bool> {
-        let ownership_fingerprint = self.cursor_ownership_fingerprint(cursor)?;
         let sample = self
             .dht
             .cooldown_clock_reading(u128::try_from(now_ms.max(0)).unwrap_or(0));
@@ -331,19 +335,27 @@ impl SwarmTransport {
         else {
             return Ok(false);
         };
-        self.is_storage_repair_cooled_down_for_route(cursor, topology_epoch, now_ms, current_route)
+        let ownership_fingerprint = self.cursor_ownership_fingerprint(cursor)?;
+        self.is_storage_repair_cooled_down_for_route(
+            cursor,
+            topology_epoch,
+            now_ms,
+            current_route,
+            ownership_fingerprint,
+        )
     }
 
     /// Record that steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` was sent at
-    /// `(topology_epoch, now_ms)` for `expected_route`, returning `Ok(true)` if recorded or
-    /// `Ok(false)` if skipped because the purpose was not `AdditiveRepair` or the owner/bridge
-    /// route transitioned while the send was in flight.
+    /// `(topology_epoch, now_ms)` for `(expected_route, expected_ownership)`, returning `Ok(true)`
+    /// if recorded or `Ok(false)` if skipped because the purpose was not `AdditiveRepair`, the
+    /// owner/bridge route transitioned, or placement ownership changed while the send was in flight.
     pub(crate) fn record_storage_repair_sent(
         &self,
         cursor: StorageSyncDeliveryCursor,
         topology_epoch: u64,
         now_ms: i64,
         expected_route: CooldownRoute,
+        expected_ownership: u64,
     ) -> Result<bool> {
         if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
             return Ok(false);
@@ -355,7 +367,10 @@ impl SwarmTransport {
         if current_route != expected_route {
             return Ok(false);
         }
-        let ownership_fingerprint = self.cursor_ownership_fingerprint(&cursor)?;
+        let current_ownership = self.cursor_ownership_fingerprint(&cursor)?;
+        if current_ownership != expected_ownership {
+            return Ok(false);
+        }
         let sample = self
             .dht
             .cooldown_clock_reading(u128::try_from(now_ms.max(0)).unwrap_or(0));
@@ -369,7 +384,7 @@ impl SwarmTransport {
                 fenced_ms,
                 sample.allow_rollback_rebase,
                 current_route,
-                ownership_fingerprint,
+                current_ownership,
             );
         Ok(true)
     }
@@ -397,11 +412,33 @@ impl SwarmTransport {
         expected_owner_epoch: u64,
         token: Option<&crate::dht::SendAdmissionToken>,
     ) -> Result<()> {
+        self.record_peer_entry_pushes_sent_with_hop(
+            peer,
+            placement_keys,
+            now_ms,
+            expected_owner_epoch,
+            None,
+            token,
+        )
+    }
+
+    /// Record a batch of additive data-entry pushes to `peer` bound to an explicit forwarding
+    /// `hop_epoch` (for confirmed tracked repairs) or a detached `token`.
+    pub(crate) fn record_peer_entry_pushes_sent_with_hop(
+        &self,
+        peer: Did,
+        placement_keys: &[Did],
+        now_ms: u128,
+        expected_owner_epoch: u64,
+        hop_epoch: Option<(Did, u64)>,
+        token: Option<&crate::dht::SendAdmissionToken>,
+    ) -> Result<()> {
         self.dht.record_peer_entry_pushes_sent(
             peer,
             placement_keys,
             now_ms,
             expected_owner_epoch,
+            hop_epoch,
             token,
         )
     }
