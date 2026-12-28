@@ -106,6 +106,9 @@ pub(super) struct ReconcileCooldowns {
     provisional_dominated_order: VecDeque<(Did, Did)>,
     /// Ordered per-session chains of pending fallback-cursor transitions.
     pub(super) pending_cursor_chains: PendingCursorChains,
+    /// Confirmed fallback resume cursor preserved while an active `Peeling` session replaces a
+    /// saturation-only active fallback session whose saved cursor was refused (`len <= 64`).
+    pub(super) peeling_resume_cursors: BTreeMap<(Did, ReconcileScope), Did>,
     /// Globally monotonic revision counter fencing deferred session commits against concurrent rounds.
     next_session_revision: u64,
     /// Per-`(peer, scope)` revision incremented on every non-`Unchanged` `SessionEffect` apply.
@@ -255,6 +258,8 @@ impl ReconcileCooldowns {
             }
         }
         self.pending_cursor_chains.clear_peers(peers);
+        self.peeling_resume_cursors
+            .retain(|&(p, _), _| !peers.contains(&p));
         self.session_revisions
             .retain(|&(p, _), _| !peers.contains(&p));
     }
@@ -277,6 +282,7 @@ impl ReconcileCooldowns {
     /// before `clear_reconcile_sessions_for_peer` cannot recreate the cleared session afterward.
     pub(super) fn invalidate_pending_cursor_rollbacks_for_peer(&mut self, peer: Did) {
         self.pending_cursor_chains.clear_peer(peer);
+        self.peeling_resume_cursors.retain(|&(p, _), _| p != peer);
         if self.peer_epochs.contains_key(&peer) {
             for scope in [ReconcileScope::AffineStorage, ReconcileScope::RelayChain] {
                 self.bump_session_revision((peer, scope));
@@ -1459,6 +1465,77 @@ mod tests {
             }
         ));
         assert_eq!(resume_after, Some(cursor_a));
+
+        // Commit a `Peeling` restart (as `evaluate_symbol_round` produces when requesting
+        // `MoreSymbols`), replacing the active Fallback session with `SessionPhase::Peeling`.
+        let rev_before_peeling = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let peeling_deferred = super::super::reconcile_session_commit::DeferredReconcileSession {
+            session_key: key,
+            pinned: false,
+            origin_epoch,
+            report_hop_epoch: None,
+            expected_session_revision: rev_before_peeling,
+            effect: super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: post_ttl_offer.fingerprint,
+                phase: SessionPhase::Peeling(Box::new(
+                    crate::algebra::RibltDecoder::from_local_items(std::iter::empty()),
+                )),
+                updated_at_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+            },
+        };
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(peeling_deferred),
+                (&[], 1_000 + RECONCILE_SESSION_IDLE_TTL_MS),
+                None,
+            )
+            .unwrap());
+
+        // Now send a subsequent nonzero symbol window with a changed fingerprint (triggering
+        // fallback from Peeling): the emitted `FallbackItems` request MUST still resume from
+        // `Some(cursor_a)` rather than restarting from `None`.
+        let followup_changed = crate::dht::reconcile::EntryReconcileSketch {
+            scope: ReconcileScope::AffineStorage,
+            fingerprint: crate::algebra::SetFingerprint::of_items([
+                crate::algebra::ReconcileItem::new(
+                    Did::from(0x78u32),
+                    Did::from(0x78u32),
+                    [9u8; 32],
+                ),
+            ]),
+            payload: crate::dht::reconcile::ReconcilePayload::Symbols {
+                start_index: 4,
+                symbols: crate::dht::reconcile::SymbolWindow::try_from_vec(vec![
+                    crate::algebra::CodedSymbol::default(),
+                ])
+                .unwrap(),
+            },
+        };
+        let (fallback_precheck, fallback_resume, _) = ring
+            .precheck_reconcile_sketch(
+                &key,
+                &followup_changed,
+                1_000 + RECONCILE_SESSION_IDLE_TTL_MS + 500,
+            )
+            .unwrap()
+            .expect("followup nonzero window must settle into fallback");
+        assert_eq!(fallback_resume, Some(cursor_a));
+        assert!(matches!(
+            fallback_precheck,
+            super::super::reconcile_model::SketchPrecheck::Settled {
+                reply: Some(crate::dht::reconcile::EntryReconcileRequest {
+                    continuation: crate::dht::reconcile::ReconcileContinuation::FallbackItems {
+                        after,
+                    },
+                    ..
+                }),
+                ..
+            } if after == Some(cursor_a)
+        ));
     }
 
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
@@ -1726,6 +1803,58 @@ mod tests {
         .unwrap();
         assert!(matches!(
             precheck,
+            super::super::reconcile_model::SketchPrecheck::Settled {
+                reply: Some(crate::dht::reconcile::EntryReconcileRequest {
+                    continuation: crate::dht::reconcile::ReconcileContinuation::FallbackItems {
+                        after,
+                    },
+                    ..
+                }),
+                ..
+            } if after == Some(prev_cursor)
+        ));
+        // Also verify same-fingerprint round-0 retry while the active fallback session still
+        // appears fresh (e.g., HLC-pinned read clock) uses confirmed `prev_cursor`, NOT
+        // speculative `delivered_cursor`.
+        let same_fp =
+            crate::algebra::SetFingerprint::of_items([crate::algebra::ReconcileItem::new(
+                Did::from(0x89u32),
+                Did::from(0x89u32),
+                [9u8; 32],
+            )]);
+        sessions.apply(
+            key2,
+            true,
+            super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: same_fp,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(delivered_cursor),
+                    pages_remaining: 62,
+                },
+                updated_at_ms: at_ttl2.now_ms,
+            },
+        );
+        let same_fp_round0 = crate::dht::reconcile::EntryReconcileSketch {
+            scope: ReconcileScope::AffineStorage,
+            fingerprint: same_fp,
+            payload: crate::dht::reconcile::ReconcilePayload::Symbols {
+                start_index: 0,
+                symbols: crate::dht::reconcile::SymbolWindow::try_from_vec(vec![
+                    crate::algebra::CodedSymbol::default(),
+                ])
+                .unwrap(),
+            },
+        };
+        let same_fp_precheck = super::super::reconcile_model::precheck_sketch(
+            &sessions,
+            &key2,
+            &same_fp_round0,
+            confirmed_resume,
+            at_ttl2.now_ms,
+        )
+        .unwrap();
+        assert!(matches!(
+            same_fp_precheck,
             super::super::reconcile_model::SketchPrecheck::Settled {
                 reply: Some(crate::dht::reconcile::EntryReconcileRequest {
                     continuation: crate::dht::reconcile::ReconcileContinuation::FallbackItems {

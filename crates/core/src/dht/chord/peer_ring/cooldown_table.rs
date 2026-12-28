@@ -432,9 +432,9 @@ pub(super) struct TwoTierCooldownTable<
     /// guaranteed drop-safe by `DetachedSendWatchGuard` so slow multi-frame transfers (>30 s) are
     /// never prematurely evicted before completion.
     pending_index: BTreeMap<u64, IndexedProvisionalSend>,
-    /// Per-key ordered set of still-pending detached `send_id`s so confirm, cancel, and witness
-    /// restoration stay O(log P) even under heavy hot-key overlap.
-    pending_by_key: BTreeMap<CooldownKey, BTreeSet<u64>>,
+    /// Per-key timestamp-ordered set of still-pending `(sent_at_ms, send_id)` tuples so
+    /// `is_active` checks only the newest pending witness in O(log P) without linear scans.
+    pending_by_key: BTreeMap<CooldownKey, BTreeSet<(u128, u64)>>,
 }
 
 impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128> Default
@@ -602,11 +602,12 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }) {
             return true;
         }
-        // Consult indexed pending detached sends whenever cached entries do not establish an
-        // active cooldown (absent OR expired/recreated after overflow eviction).
-        self.pending_by_key.get(&map_key).is_some_and(|ids| {
-            ids.iter().rev().any(|id| {
-                self.pending_index.get(id).is_some_and(|indexed| {
+        // Consult only the latest timestamp-ordered pending detached send for `map_key` in
+        // O(log P): all live entries under `map_key = (peer, key, expected_hop)` share the active
+        // peer/hop epochs (cleared on epoch transition), so the newest `sent_at_ms` dominates.
+        self.pending_by_key.get(&map_key).is_some_and(|entries| {
+            entries.iter().next_back().is_some_and(|&(_, id)| {
+                self.pending_index.get(&id).is_some_and(|indexed| {
                     indexed.owner_epoch == current_epoch
                         && indexed.hop_epoch.map(|(h, _)| h) == expected_hop
                         && indexed
@@ -668,14 +669,21 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 return;
             }
             let list: Vec<CooldownKey> = keys.iter().map(|&k| (peer, k, hop)).collect();
+            let effective_ts = self
+                .pending_index
+                .get(&id)
+                .map_or(now_ms, |existing| existing.sent_at_ms);
             for &key in &list {
-                self.pending_by_key.entry(key).or_default().insert(id);
+                self.pending_by_key
+                    .entry(key)
+                    .or_default()
+                    .insert((effective_ts, id));
             }
             self.pending_index
                 .entry(id)
                 .and_modify(|existing| existing.keys.extend(list.iter().copied()))
                 .or_insert_with(|| IndexedProvisionalSend {
-                    sent_at_ms: now_ms,
+                    sent_at_ms: effective_ts,
                     owner_epoch,
                     hop_epoch,
                     keys: list,
@@ -693,16 +701,17 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
     }
 
-    /// Remove `send_id` from `pending_by_key[key]` in O(log P).
+    /// Remove `(sent_at_ms, send_id)` from `pending_by_key[key]` in O(log P).
     fn detach_pending_key(
-        pending_by_key: &mut BTreeMap<CooldownKey, BTreeSet<u64>>,
+        pending_by_key: &mut BTreeMap<CooldownKey, BTreeSet<(u128, u64)>>,
         key: CooldownKey,
+        sent_at_ms: u128,
         send_id: u64,
     ) {
         let mut remove_key = false;
-        if let Some(ids) = pending_by_key.get_mut(&key) {
-            ids.remove(&send_id);
-            remove_key = ids.is_empty();
+        if let Some(entries) = pending_by_key.get_mut(&key) {
+            entries.remove(&(sent_at_ms, send_id));
+            remove_key = entries.is_empty();
         }
         if remove_key {
             pending_by_key.remove(&key);
@@ -716,7 +725,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             return;
         };
         for key in indexed.keys {
-            Self::detach_pending_key(&mut self.pending_by_key, key, send_id);
+            Self::detach_pending_key(&mut self.pending_by_key, key, indexed.sent_at_ms, send_id);
         }
     }
 
@@ -724,8 +733,19 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
     /// so slow multi-frame pushes (>30 s) stay suppressed through final-frame flight while still
     /// revoking cleanly if the final frame cancels or fails.
     pub(super) fn refresh_pending_send(&mut self, send_id: u64, now_ms: u128) {
-        if let Some(indexed) = self.pending_index.get_mut(&send_id) {
-            indexed.sent_at_ms = indexed.sent_at_ms.max(now_ms);
+        let Some(indexed) = self.pending_index.get_mut(&send_id) else {
+            return;
+        };
+        if now_ms <= indexed.sent_at_ms {
+            return;
+        }
+        let old_ts = indexed.sent_at_ms;
+        indexed.sent_at_ms = now_ms;
+        for &key in &indexed.keys {
+            if let Some(entries) = self.pending_by_key.get_mut(&key) {
+                entries.remove(&(old_ts, send_id));
+                entries.insert((now_ms, send_id));
+            }
         }
     }
 
@@ -744,7 +764,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             return;
         };
         for &key in &indexed.keys {
-            Self::detach_pending_key(&mut self.pending_by_key, key, send_id);
+            Self::detach_pending_key(&mut self.pending_by_key, key, indexed.sent_at_ms, send_id);
         }
         if indexed
             .hop_epoch

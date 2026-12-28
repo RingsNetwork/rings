@@ -487,6 +487,69 @@ impl ReconcileCooldowns {
         restore_tail_cursor_transition(sessions, key, expired_tail)
     }
 
+    /// Return the preserved fallback resume cursor for an active `Peeling` session under
+    /// cursor-table saturation, if any.
+    pub(super) fn peeling_resume_cursor(&self, key: &(Did, ReconcileScope)) -> Option<Did> {
+        self.peeling_resume_cursors.get(key).copied()
+    }
+
+    /// Preserve a saturation-only active fallback frontier across a `Peeling` restart, and clear
+    /// it once the active session leaves `Peeling`.
+    fn sync_peeling_resume_cursor(
+        &mut self,
+        key: (Did, ReconcileScope),
+        is_peeling_store: bool,
+        prev_cursor: Option<Did>,
+        prev_active_fallback: Option<ActiveFallbackSnapshot>,
+        sessions: &ReconcileSessions,
+    ) {
+        if is_peeling_store {
+            if prev_cursor.is_none() {
+                if let Some(after) = prev_active_fallback.map(|s| s.expected_after) {
+                    self.peeling_resume_cursors
+                        .retain(|k, _| sessions.entries.contains_key(k));
+                    self.peeling_resume_cursors.insert(key, after);
+                }
+            }
+        } else if !matches!(
+            sessions.entries.get(&key).map(|s| &s.phase),
+            Some(SessionPhase::Peeling(_))
+        ) {
+            self.peeling_resume_cursors.remove(&key);
+        }
+    }
+
+    /// Record a pending cursor rollback entry after `sessions.apply` when a superseding effect
+    /// advances/changes the effective frontier or extends an existing pending chain.
+    fn record_pending_transition_after_apply(
+        &mut self,
+        sessions: &ReconcileSessions,
+        target: ((Did, ReconcileScope), bool),
+        previous: (Option<Did>, Option<ActiveFallbackSnapshot>),
+        tok: &Arc<SendAdmissionToken>,
+        clock_sample: Option<CooldownSample>,
+    ) {
+        let (key, pinned) = target;
+        let (prev_effective_cursor, prev_active_fallback) = previous;
+        let applied_cursor = sessions
+            .fallback_cursor(&key)
+            .or_else(|| active_fallback_after(sessions, &key));
+        if applied_cursor != prev_effective_cursor || self.has_pending_cursor_transition(&key) {
+            let recorded_at_ms = clock_sample
+                .map(|sample| self.advance_elapsed_clock(sample))
+                .unwrap_or(0);
+            self.record_pending_cursor_transition(key, PendingCursorTransition {
+                send_id: tok.id(),
+                token: Arc::clone(tok),
+                pinned,
+                previous_cursor: prev_effective_cursor,
+                previous_active_fallback: prev_active_fallback,
+                applied_cursor,
+                recorded_at_ms,
+            });
+        }
+    }
+
     /// Cancel `send_id` in its session chain, returning `(key, transition)` if it is the tail.
     pub(super) fn cancel_pending_cursor_transition(
         &mut self,
@@ -534,53 +597,49 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         let is_unchanged = matches!(deferred.effect, SessionEffect::Unchanged);
+        let is_peeling_store = matches!(deferred.effect, SessionEffect::Store {
+            phase: SessionPhase::Peeling(_),
+            ..
+        });
         let prev_cursor = sessions.fallback_cursor(&deferred.session_key);
         let prev_active_fallback = active_fallback_snapshot(&sessions, &deferred.session_key);
-        let prev_effective_cursor =
-            prev_cursor.or_else(|| prev_active_fallback.map(|s| s.expected_after));
+        let prev_effective_cursor = prev_cursor
+            .or_else(|| prev_active_fallback.map(|s| s.expected_after))
+            .or_else(|| {
+                sessions
+                    .entries
+                    .contains_key(&deferred.session_key)
+                    .then(|| cooldowns.peeling_resume_cursor(&deferred.session_key))
+                    .flatten()
+            });
         if !is_unchanged {
             cooldowns.bump_session_revision(deferred.session_key);
         }
         let pending_token = token.filter(|t| !t.is_admitted());
         let supersedes = effect_supersedes_fallback_cursor(&deferred.effect);
-        // Only invalidate earlier pending rollbacks when a CONFIRMED (non-pending) effect
-        // supersedes fallback pagination state; overlapping pending fallback sends append to the
-        // explicit chain back to the last confirmed cursor.
         if pending_token.is_none() && supersedes {
             cooldowns.invalidate_pending_cursor_rollbacks(deferred.session_key);
         }
         sessions.apply(deferred.session_key, deferred.pinned, deferred.effect);
+        cooldowns.sync_peeling_resume_cursor(
+            deferred.session_key,
+            is_peeling_store,
+            prev_cursor,
+            prev_active_fallback,
+            &sessions,
+        );
         // Do NOT re-filter `!t.is_cancelled()` here: if `on_detached_send_cancelled` set
         // `CANCELLED` after our locked check above, it is currently waiting on `reconcile_cooldowns`
         // and MUST find this transition as soon as we drop the lock.
         if supersedes {
             if let Some(tok) = pending_token {
-                // Compare the effective frontier (saved cursor OR active fallback `expected_after`)
-                // before and after `apply` so refused/evicted saved cursors still roll back real
-                // advances while `SessionEffect::Unchanged` duplicate replies never erase a
-                // previously confirmed active fallback session on cancel.
-                let applied_cursor = sessions
-                    .fallback_cursor(&deferred.session_key)
-                    .or_else(|| active_fallback_after(&sessions, &deferred.session_key));
-                if applied_cursor != prev_effective_cursor
-                    || cooldowns.has_pending_cursor_transition(&deferred.session_key)
-                {
-                    let recorded_at_ms = clock_sample
-                        .map(|sample| cooldowns.advance_elapsed_clock(sample))
-                        .unwrap_or(0);
-                    cooldowns.record_pending_cursor_transition(
-                        deferred.session_key,
-                        PendingCursorTransition {
-                            send_id: tok.id(),
-                            token: Arc::clone(tok),
-                            pinned: deferred.pinned,
-                            previous_cursor: prev_effective_cursor,
-                            previous_active_fallback: prev_active_fallback,
-                            applied_cursor,
-                            recorded_at_ms,
-                        },
-                    );
-                }
+                cooldowns.record_pending_transition_after_apply(
+                    &sessions,
+                    (deferred.session_key, deferred.pinned),
+                    (prev_effective_cursor, prev_active_fallback),
+                    tok,
+                    clock_sample,
+                );
             }
         }
         drop(sessions);

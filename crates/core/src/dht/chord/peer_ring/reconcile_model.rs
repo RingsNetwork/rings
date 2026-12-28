@@ -606,11 +606,11 @@ pub(super) fn precheck_sketch(
                                 Some(next_continuation(decoder.symbols_ingested()))
                             }
                             SessionPhase::Fallback {
-                                expected_after,
+                                expected_after: _,
                                 pages_remaining,
                             } if *pages_remaining > 0 => {
                                 Some(ReconcileContinuation::FallbackItems {
-                                    after: *expected_after,
+                                    after: resume_after,
                                 })
                             }
                             _ => None,

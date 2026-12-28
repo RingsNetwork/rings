@@ -675,9 +675,21 @@ impl PeerRing {
         let resume_after = cooldowns
             .confirmed_resume_cursor(session_key)
             .unwrap_or_else(|| {
-                sessions.fallback_cursor(session_key).or_else(|| {
-                    super::reconcile_session_commit::active_fallback_after(&sessions, session_key)
-                })
+                sessions
+                    .fallback_cursor(session_key)
+                    .or_else(|| {
+                        super::reconcile_session_commit::active_fallback_after(
+                            &sessions,
+                            session_key,
+                        )
+                    })
+                    .or_else(|| {
+                        sessions
+                            .entries
+                            .contains_key(session_key)
+                            .then(|| cooldowns.peeling_resume_cursor(session_key))
+                            .flatten()
+                    })
             });
         let precheck =
             reconcile_model::precheck_sketch(&sessions, session_key, sketch, resume_after, now_ms)?;
