@@ -120,8 +120,8 @@ impl PeerRing {
         Ok(())
     }
 
-    /// Record a provisional dominance witness tied to a detached reverse-repair `tx_id` and
-    /// `expected_owner_epoch`; automatically revoked if the detached send cancels or the peer is
+    /// Record a provisional dominance witness tied to all detached reverse-repair `tx_ids` and
+    /// `expected_owner_epoch`; automatically revoked if any required batch cancels or the peer is
     /// replaced.
     pub(crate) fn record_provisional_dominated_reconcile_digest(
         &self,
@@ -130,7 +130,7 @@ impl PeerRing {
         remote_digest: [u8; 32],
         local_digest: [u8; 32],
         expected_owner_epoch: u64,
-        tx_id: uuid::Uuid,
+        tx_ids: Vec<uuid::Uuid>,
     ) -> Result<()> {
         if peer == self.did || remote_digest == local_digest {
             return Ok(());
@@ -144,7 +144,7 @@ impl PeerRing {
                 remote_digest,
                 local_digest,
                 expected_owner_epoch,
-                tx_id,
+                tx_ids,
             );
         Ok(())
     }

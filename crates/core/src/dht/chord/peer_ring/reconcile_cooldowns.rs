@@ -73,9 +73,10 @@ impl PeerPushStamp {
     }
 }
 
-/// Provisional semilattice-dominance witness bound to the detached reverse-repair `tx_id` and
-/// peer epoch, revoked automatically if the detached reverse send cancels or the peer is replaced.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Provisional semilattice-dominance witness bound to every detached reverse-repair `tx_id`
+/// required to deliver `local_digest` and the peer's epoch; revoked if ANY required batch cancels
+/// or the peer is replaced.
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ProvisionalDominated {
     /// Digest of the sender's pushed entry before local join.
     remote_digest: [u8; 32],
@@ -83,8 +84,8 @@ struct ProvisionalDominated {
     local_digest: [u8; 32],
     /// Globally unique peer topology epoch captured before reverse dispatch.
     owner_epoch: u64,
-    /// Transaction ID of the detached reverse `EntrySync::Push` that must deliver `local_digest`.
-    tx_id: uuid::Uuid,
+    /// Every detached reverse `EntrySync::Push` transaction ID required to deliver this entry.
+    tx_ids: Vec<uuid::Uuid>,
 }
 
 /// Bounded per-peer reconciliation cooldowns, provisional dominance witnesses, and globally
@@ -101,9 +102,10 @@ pub(super) struct ReconcileCooldowns {
     provisional_dominated: BTreeMap<(Did, Did), ProvisionalDominated>,
     /// Insertion-order queue bounding `provisional_dominated` at [`MAX_PROVISIONAL_DOMINATED`].
     provisional_dominated_order: VecDeque<(Did, Did)>,
-    /// Globally monotonic allocator for peer topology epochs (never reused after eviction).
+    /// Globally monotonic allocator for non-zero peer topology epochs (never reused after eviction).
     next_peer_epoch: u64,
-    /// Current topology epoch per peer, bumped on real membership transitions (join/remove/leave).
+    /// Current non-zero topology epoch per peer, allocated on first observation and bumped on
+    /// real membership transitions (join/remove/acted leave).
     peer_epochs: BTreeMap<Did, u64>,
     /// Insertion-order queue bounding `peer_epochs` at [`MAX_PEER_TOPOLOGY_EPOCHS`].
     peer_epoch_order: VecDeque<Did>,
@@ -119,14 +121,9 @@ impl ReconcileCooldowns {
         self.clock_floor_ms = self.clock_floor_ms.max(now_ms);
         self.clock_floor_ms
     }
-    /// Return the current topology epoch for `peer` (`0` if never transitioned or evicted).
-    pub(super) fn peer_topology_epoch(&self, peer: Did) -> u64 {
-        self.peer_epochs.get(&peer).copied().unwrap_or(0)
-    }
 
-    /// Assign `peer` a fresh globally unique topology epoch and clear its cooldowns and
-    /// provisional dominance witnesses.
-    pub(super) fn bump_peer_epoch(&mut self, peer: Did) {
+    /// Allocate a fresh globally unique non-zero epoch for `peer`, evicting the oldest peer if at cap.
+    fn insert_fresh_peer_epoch(&mut self, peer: Did) -> u64 {
         self.next_peer_epoch = self.next_peer_epoch.saturating_add(1);
         let next = self.next_peer_epoch;
         if self.peer_epochs.remove(&peer).is_some() {
@@ -141,6 +138,27 @@ impl ReconcileCooldowns {
         }
         self.peer_epoch_order.push_back(peer);
         self.peer_epochs.insert(peer, next);
+        next
+    }
+
+    /// Return the current non-zero topology epoch for `peer`, allocating a fresh unique epoch if
+    /// `peer` has not been observed (or was evicted), so evicted epochs can never be reused.
+    pub(super) fn peer_topology_epoch(&mut self, peer: Did) -> u64 {
+        if let Some(&epoch) = self.peer_epochs.get(&peer) {
+            return epoch;
+        }
+        self.insert_fresh_peer_epoch(peer)
+    }
+
+    /// Return `peer`'s currently active epoch if present, without allocating on eviction.
+    fn active_peer_epoch(&self, peer: Did) -> Option<u64> {
+        self.peer_epochs.get(&peer).copied()
+    }
+
+    /// Assign `peer` a fresh globally unique topology epoch and clear its cooldowns and
+    /// provisional dominance witnesses.
+    pub(super) fn bump_peer_epoch(&mut self, peer: Did) {
+        let _ = self.insert_fresh_peer_epoch(peer);
         self.clear_peer_state(peer);
     }
 
@@ -167,7 +185,7 @@ impl ReconcileCooldowns {
         self.peer_entry_pushes
             .retain(|_, stamp| stamp.tx_id != Some(tx_id));
         self.provisional_dominated
-            .retain(|_, witness| witness.tx_id != tx_id);
+            .retain(|_, witness| !witness.tx_ids.contains(&tx_id));
         self.provisional_dominated_order
             .retain(|key| self.provisional_dominated.contains_key(key));
         if !self.cancelled_tx_ids.contains(&tx_id) {
@@ -183,7 +201,7 @@ impl ReconcileCooldowns {
         tx_id.is_some_and(|id| self.cancelled_tx_ids.contains(&id))
     }
 
-    /// Record a provisional dominance witness bound to `tx_id` and `expected_owner_epoch`.
+    /// Record a provisional dominance witness bound to all `tx_ids` and `expected_owner_epoch`.
     pub(super) fn record_provisional_dominated(
         &mut self,
         peer: Did,
@@ -191,10 +209,11 @@ impl ReconcileCooldowns {
         remote_digest: [u8; 32],
         local_digest: [u8; 32],
         expected_owner_epoch: u64,
-        tx_id: uuid::Uuid,
+        tx_ids: Vec<uuid::Uuid>,
     ) {
-        if self.is_tx_cancelled(Some(tx_id))
-            || self.peer_topology_epoch(peer) != expected_owner_epoch
+        if tx_ids.is_empty()
+            || tx_ids.iter().any(|&id| self.is_tx_cancelled(Some(id)))
+            || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
         {
             return;
         }
@@ -215,7 +234,7 @@ impl ReconcileCooldowns {
                 remote_digest,
                 local_digest,
                 owner_epoch: expected_owner_epoch,
-                tx_id,
+                tx_ids,
             });
     }
 
@@ -228,7 +247,9 @@ impl ReconcileCooldowns {
         remote_digest: [u8; 32],
         local_digest: [u8; 32],
     ) -> bool {
-        let current_epoch = self.peer_topology_epoch(peer);
+        let Some(current_epoch) = self.active_peer_epoch(peer) else {
+            return false;
+        };
         self.provisional_dominated
             .get(&(peer, key))
             .is_some_and(|w| {
@@ -240,7 +261,9 @@ impl ReconcileCooldowns {
 
     /// Return whether a divergent pull of already-held `(peer, key)` is still in cooldown at `now_ms`.
     pub(super) fn is_divergent_pull_cooled_down(&self, peer: Did, key: Did, now_ms: u128) -> bool {
-        let current_epoch = self.peer_topology_epoch(peer);
+        let Some(current_epoch) = self.active_peer_epoch(peer) else {
+            return false;
+        };
         self.divergent_pulls.get(&(peer, key)).is_some_and(|stamp| {
             stamp.owner_epoch == current_epoch
                 && now_ms >= stamp.pulled_at_ms
@@ -258,7 +281,8 @@ impl ReconcileCooldowns {
         expected_owner_epoch: u64,
         tx_id: Option<uuid::Uuid>,
     ) {
-        if self.is_tx_cancelled(tx_id) || self.peer_topology_epoch(peer) != expected_owner_epoch {
+        if self.is_tx_cancelled(tx_id) || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
+        {
             return;
         }
         let map_key = (peer, key);
@@ -295,7 +319,9 @@ impl ReconcileCooldowns {
         now_ms: u128,
     ) -> bool {
         let now_ms = self.fence_now_ms(now_ms);
-        let current_epoch = self.peer_topology_epoch(peer);
+        let Some(current_epoch) = self.active_peer_epoch(peer) else {
+            return false;
+        };
         self.peer_entry_pushes
             .get(&(peer, placement_key))
             .is_some_and(|stamp| stamp.is_active(now_ms, current_epoch))
@@ -312,7 +338,8 @@ impl ReconcileCooldowns {
         tx_id: Option<uuid::Uuid>,
     ) {
         let now_ms = self.fence_now_ms(now_ms);
-        if self.is_tx_cancelled(tx_id) || self.peer_topology_epoch(peer) != expected_owner_epoch {
+        if self.is_tx_cancelled(tx_id) || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
+        {
             return;
         }
         self.peer_entry_pushes

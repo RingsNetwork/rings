@@ -922,9 +922,16 @@ mod tests {
             .build(),
         );
         let stabilizer = swarm.stabilizer();
-        let owner_peer: Did = SecretKey::random().address().into();
-        // Admit `owner_peer` first so its physical-owner route (`Some(owner_peer)`) is already
-        // established before testing unrelated peer churn.
+        let peer_a: Did = SecretKey::random().address().into();
+        let peer_b: Did = SecretKey::random().address().into();
+        // Order deterministically clockwise from `local` so `owner_peer` remains the direct
+        // successor when `unrelated_peer` joins farther around the ring.
+        let (owner_peer, unrelated_peer) =
+            if Did::cmp_from_observer(swarm.did(), peer_a, peer_b) == std::cmp::Ordering::Less {
+                (peer_a, peer_b)
+            } else {
+                (peer_b, peer_a)
+            };
         let _ = swarm.dht().admit_connected(owner_peer, None)?;
         let repair_action = PeerRingAction::MultiActions(vec![
             PeerRingAction::sync_entries_for_repair(
@@ -959,7 +966,6 @@ mod tests {
 
         // Unrelated peer admission advances `topology_epoch`: PlacementKey clears immediately,
         // whereas PhysicalOwner remains cooled down to prevent churn-induced rebroadcast storms.
-        let unrelated_peer: Did = SecretKey::random().address().into();
         let _ = swarm.dht().admit_connected(unrelated_peer, None)?;
         let epoch1 = swarm.dht().topology_epoch().current();
         assert!(epoch1 > epoch0);

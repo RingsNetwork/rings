@@ -628,7 +628,6 @@ impl PeerRing {
         (sender != self.did)
             .then(|| {
                 self.clear_reconcile_sessions_for_peer(sender)?;
-                self.bump_peer_topology_epoch(sender)?;
                 let (previous, next) = self.relay_chain_neighbours()?;
                 let chain_neighbour = previous == Some(sender) || next == Some(sender);
                 let (_, acted) = self.transition(|state, _| {
@@ -667,6 +666,7 @@ impl PeerRing {
                 })?;
                 acted
                     .then(|| -> Result<TopologyRemoval> {
+                        self.bump_peer_topology_epoch(sender)?;
                         self.forget_relay_custody(sender)?;
                         chain_neighbour.then(|| self.relay_chain_changed());
                         Ok(TopologyRemoval::Referenced)
