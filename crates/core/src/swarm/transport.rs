@@ -635,21 +635,22 @@ impl SwarmTransport {
     }
 
     /// Record that steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` was sent at
-    /// `(topology_epoch, now_ms)` for `expected_route`, skipping if that owner or bridge route
-    /// transitioned while the send was in flight.
+    /// `(topology_epoch, now_ms)` for `expected_route`, returning `Ok(true)` if recorded or
+    /// `Ok(false)` if skipped because the purpose was not `AdditiveRepair` or the owner/bridge
+    /// route transitioned while the send was in flight.
     pub(crate) fn record_storage_repair_sent(
         &self,
         cursor: StorageSyncDeliveryCursor,
         topology_epoch: u64,
         now_ms: i64,
         expected_route: CooldownRoute,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
-            return Ok(());
+            return Ok(false);
         }
         let current_route = self.destination_cooldown_route(cursor.destination())?;
         if current_route != expected_route {
-            return Ok(());
+            return Ok(false);
         }
         let sample = self
             .dht
@@ -665,7 +666,7 @@ impl SwarmTransport {
                 sample.allow_rollback_rebase,
                 current_route,
             );
-        Ok(())
+        Ok(true)
     }
 
     /// Return whether an additive data-entry push to `peer` for `placement_key` is still inside

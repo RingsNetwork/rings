@@ -216,22 +216,24 @@ impl Stabilizer {
                 // Read a fresh timestamp on send completion and bind to the pre-send route so a
                 // slow tracked send cannot evict newer cooldowns or stamp a restarted owner/bridge.
                 let completed_at_ms = self.transport.now_ms_i64().max(now_ms);
-                self.transport.record_storage_repair_sent(
+                let recorded = self.transport.record_storage_repair_sent(
                     cursor,
                     topology_epoch,
                     completed_at_ms,
                     expected_route,
                 )?;
-                if let crate::dht::StorageSyncDestination::PhysicalOwner(peer) = destination {
-                    let completed_u128 = self.transport.now_ms();
-                    for key in pushed_data_keys {
-                        self.transport.record_peer_entry_push_sent(
-                            peer,
-                            key,
-                            completed_u128,
-                            expected_route.0,
-                            None,
-                        )?;
+                if recorded {
+                    if let crate::dht::StorageSyncDestination::PhysicalOwner(peer) = destination {
+                        let completed_u128 = self.transport.now_ms();
+                        for key in pushed_data_keys {
+                            self.transport.record_peer_entry_push_sent(
+                                peer,
+                                key,
+                                completed_u128,
+                                expected_route.0,
+                                None,
+                            )?;
+                        }
                     }
                 }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]

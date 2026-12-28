@@ -223,12 +223,19 @@ impl PeerRing {
             .peer_topology_epoch(peer))
     }
 
-    /// Advance `peer`'s topology epoch and clear its divergent-pull cooldowns.
+    /// Advance `peer`'s topology epoch and atomically clear both its cooldowns/provisional
+    /// witnesses and its permanent dominance witnesses/reconcile sessions under the
+    /// `reconcile_cooldowns -> reconcile_sessions` lock order.
     pub(super) fn bump_peer_topology_epoch(&self, peer: Did) -> Result<()> {
-        self.reconcile_cooldowns
+        let mut cooldowns = self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        cooldowns.bump_peer_epoch(peer);
+        self.reconcile_sessions
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .bump_peer_epoch(peer);
+            .remove_peer(peer);
         Ok(())
     }
 
