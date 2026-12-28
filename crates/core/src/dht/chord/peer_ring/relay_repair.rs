@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use super::cooldown_table::SendAdmissionToken;
 use super::reconcile_cooldowns::PeerEpochObservation;
-use super::reconcile_cooldowns::SendAdmissionToken;
 use super::reconcile_model;
 use super::reconcile_model::ReconcileRoundPlan;
 use super::reconcile_model::SessionEffect;
@@ -108,7 +108,7 @@ impl PeerRing {
         self.reconcile_sessions
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .remove_peer(peer);
+            .remove_peers(&BTreeSet::from([peer]));
         Ok(())
     }
 
@@ -208,9 +208,7 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         cooldowns.bump_peer_epochs(peers);
-        for &peer in peers {
-            sessions.remove_peer(peer);
-        }
+        sessions.remove_peers(peers);
         Ok(())
     }
 

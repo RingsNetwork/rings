@@ -28,7 +28,6 @@ pub use chord::ChargedRemove;
 pub use chord::EntryStorage;
 pub(crate) use chord::LookupSettlement;
 pub(crate) use chord::OperateRoute;
-pub(crate) use chord::PeerEpochObservation;
 pub use chord::PeerRing;
 pub use chord::PeerRingAction;
 pub(crate) use chord::PlacementLookup;

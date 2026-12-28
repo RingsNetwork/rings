@@ -170,17 +170,16 @@ fn insert_prioritized<V>(
 }
 
 impl ReconcileSessions {
-    /// Drop all active reconciliation sessions, resume cursors, and cached dominance witnesses for `peer`.
-    pub(super) fn remove_peer(&mut self, peer: Did) {
-        for scope in [ReconcileScope::AffineStorage, ReconcileScope::RelayChain] {
-            self.remove(&(peer, scope));
-            self.remove_fallback_cursor(&(peer, scope));
+    /// Drop all active reconciliation sessions, resume cursors, and dominance witnesses for `peers`.
+    pub(super) fn remove_peers(&mut self, peers: &BTreeSet<Did>) {
+        for &peer in peers {
+            for scope in [ReconcileScope::AffineStorage, ReconcileScope::RelayChain] {
+                self.remove(&(peer, scope));
+                self.remove_fallback_cursor(&(peer, scope));
+            }
         }
-        let had_dominated = self.dominated.keys().any(|&(p, _)| p == peer);
-        if had_dominated {
-            self.dominated.retain(|&(p, _), _| p != peer);
-            self.dominated_order.retain(|&(p, _)| p != peer);
-        }
+        self.dominated.retain(|&(p, _), _| !peers.contains(&p));
+        self.dominated_order.retain(|&(p, _)| !peers.contains(&p));
     }
 
     /// Saved fallback resume cursor for `key`, if a prior bounded fallback session had `FallbackPage::More`.

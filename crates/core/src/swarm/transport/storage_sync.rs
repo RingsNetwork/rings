@@ -188,11 +188,12 @@ pub(crate) struct StorageSyncBatch<'data> {
     /// The authenticated sender of the batch (its transaction signer), for the relocation law of
     /// relay inboxes.
     sender: Did,
-    /// Non-allocating sender epoch observed before validating/persisting the batch.
-    sender_epoch_before: Option<crate::dht::PeerEpochObservation>,
+    /// Ephemeral sender-specific transition flag set by `bump_peer_epochs` if `sender` leaves or
+    /// changes membership during validation/persistence (zero retained epoch allocation).
+    sender_invalidated: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Lazily committed sender epoch allocated only once a persisted entry needs dominance/repair.
     committed_sender_epoch: Option<u64>,
-    /// True once `commit_admitted_peer_epoch` detected that `sender` transitioned mid-batch.
+    /// True once `sender_invalidated` was observed tripped during this batch.
     sender_epoch_invalidated: bool,
     /// The principal that delivered the batch, charged with the removes it raises (#907).
     introducer: Principal,
@@ -226,7 +227,7 @@ impl<'data> StorageSyncBatch<'data> {
         Self {
             now_ms,
             sender,
-            sender_epoch_before: None,
+            sender_invalidated: None,
             committed_sender_epoch: None,
             sender_epoch_invalidated: false,
             introducer,
@@ -241,17 +242,18 @@ impl<'data> StorageSyncBatch<'data> {
         }
     }
 
-    /// Attach a non-allocating pre-batch sender epoch observation before validation/persistence.
-    fn with_sender_epoch_before(
+    /// Attach an ephemeral sender-specific transition watcher before validation/persistence.
+    fn with_sender_watcher(
         mut self,
-        sender_epoch_before: crate::dht::PeerEpochObservation,
+        sender_invalidated: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
-        self.sender_epoch_before = Some(sender_epoch_before);
+        self.sender_invalidated = Some(sender_invalidated);
         self
     }
 
-    /// Lazily commit `sender`'s topology epoch only after an entry is persisted and requires
-    /// dominance or reverse-repair bookkeeping; returns `Ok(None)` if `sender` transitioned.
+    /// Lazily commit `sender`'s topology epoch only once a persisted entry actually needs
+    /// dominance or reverse-repair bookkeeping; immune to unrelated peer churn and allocates zero
+    /// epochs for rejected or identical/no-op batches.
     fn resolve_sender_epoch(&mut self, transport: &SwarmTransport) -> Result<Option<u64>> {
         if self.sender_epoch_invalidated {
             return Ok(None);
@@ -259,12 +261,12 @@ impl<'data> StorageSyncBatch<'data> {
         if let Some(epoch) = self.committed_sender_epoch {
             return Ok(Some(epoch));
         }
-        let Some(expected_before) = self.sender_epoch_before else {
+        let Some(ref invalidated) = self.sender_invalidated else {
             return Ok(None);
         };
         match transport
             .dht
-            .commit_admitted_peer_epoch(self.sender, expected_before)?
+            .commit_watched_peer_epoch(self.sender, invalidated)?
         {
             Some(epoch) => {
                 self.committed_sender_epoch = Some(epoch);
@@ -360,12 +362,6 @@ impl<'data> StorageSyncBatch<'data> {
     /// Validate the next inbound entry, transitioning to `Persist` once all entries are checked.
     fn validate_one(&mut self, transport: &SwarmTransport) -> Result<Option<StorageSyncBatchStep>> {
         let Some(placed) = self.data.get(self.validate_index) else {
-            // Bind an admitted batch (`!accepted.is_empty()`) to a peer-specific epoch BEFORE the
-            // first async persistence step/yield so unrelated peer churn cannot invalidate it,
-            // while rejected/empty batches still allocate zero epochs.
-            if !self.accepted.is_empty() {
-                let _ = self.resolve_sender_epoch(transport)?;
-            }
             self.phase = StorageSyncBatchPhase::Persist;
             return Ok(None);
         };
@@ -470,7 +466,7 @@ impl<'data> StorageSyncBatch<'data> {
                                 });
                             }
                         } else if !self.sender_epoch_invalidated {
-                            let expected_epoch = if self.sender_epoch_before.is_some() {
+                            let expected_epoch = if self.sender_invalidated.is_some() {
                                 self.resolve_sender_epoch(transport)?
                             } else {
                                 None
@@ -642,12 +638,12 @@ impl SwarmTransport {
             true => Principal::Custody,
             false => introducer,
         };
-        // Observe `sender`'s existing topology epoch without allocating before validation so
-        // rejected/unadmitted batches never evict active peer epochs, while still fencing any
-        // peer replacement that occurs during per-entry persistence yields.
-        let sender_epoch_before = self.dht.observe_peer_topology_epoch(sender)?;
+        // Register an ephemeral sender-specific transition watcher before validation so rejected
+        // or identical batches allocate zero peer epochs and unrelated peer churn during yields
+        // never suppresses valid reverse repairs.
+        let sender_watcher = self.dht.watch_peer_transitions(sender)?;
         StorageSyncBatch::new(msg, sender, introducer, self.now_ms())
-            .with_sender_epoch_before(sender_epoch_before)
+            .with_sender_watcher(sender_watcher)
             .run(self)
             .await
     }

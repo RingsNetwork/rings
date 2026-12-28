@@ -82,9 +82,9 @@ mod relay_custody;
 use relay_custody::KeptRelayHold;
 use relay_custody::RelayHolderHints;
 /// Pure state transitions and planners for Rateless IBLT reconciliation (#1381).
+mod cooldown_table;
 mod reconcile_cooldowns;
-pub(crate) use reconcile_cooldowns::PeerEpochObservation;
-pub(crate) use reconcile_cooldowns::SendAdmissionToken;
+pub(crate) use cooldown_table::SendAdmissionToken;
 mod reconcile_model;
 pub(crate) use reconcile_model::build_initial_reconcile_sketch;
 /// Thin effect shell binding [`reconcile_model`] to [`PeerRing`] storage and locks (#1381).
