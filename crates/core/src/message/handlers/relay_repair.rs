@@ -136,6 +136,9 @@ pub(super) async fn handle_reconcile_request(
 ) -> Result<()> {
     let ctx = context.payload();
     let requester = ctx.transaction.origin();
+    // Observe `requester`'s active epoch BEFORE reading `get_connection` and awaiting storage
+    // reads so a disconnect/re-admission cannot bind stale answer copies to the replacement peer.
+    let epoch_before = handler.dht.observe_peer_topology_epoch(requester)?;
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(requester).is_some();
     let (copies, next_sketch) = handler
@@ -149,6 +152,17 @@ pub(super) async fn handle_reconcile_request(
         )
         .await?;
     if !copies.is_empty() {
+        let owner_epoch = if request.scope == ReconcileScope::AffineStorage {
+            let Some(epoch) = handler
+                .dht
+                .commit_admitted_peer_epoch(requester, epoch_before)?
+            else {
+                return Ok(());
+            };
+            Some(epoch)
+        } else {
+            None
+        };
         let copy = PeerRingAction::sync_entries_for_repair(
             StorageSyncDestination::PhysicalOwner(requester),
             copies,
@@ -156,7 +170,7 @@ pub(super) async fn handle_reconcile_request(
         let egress = handler.transport.protocol_egress();
         for (delivery, has_next) in core_actor_steps(copy.coalesced_storage_sync_deliveries()?) {
             let push = EntrySyncPush::from_delivery(delivery);
-            let pushed_data_keys: Vec<Did> = if request.scope == ReconcileScope::AffineStorage {
+            let pushed_data_keys: Vec<Did> = if owner_epoch.is_some() {
                 push.data
                     .iter()
                     .filter(|placed| !placed.entry.kind.is_relay_inbox())
@@ -165,24 +179,25 @@ pub(super) async fn handle_reconcile_request(
             } else {
                 Vec::new()
             };
-            let owner_epoch = handler.dht.peer_topology_epoch(requester)?;
             let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::new());
             let tracked_egress = egress.with_admission_token(&token);
             let outcome = handler
                 .transport
                 .send_storage_sync_or_defer(push, &tracked_egress, "reconcile_request_answer")
                 .await?;
-            // Record `(requester, placement_key)` cooldown bound to the pre-send `owner_epoch`
+            // Record `(requester, placement_key)` cooldown bound to the pre-read `owner_epoch`
             // and per-send `token`, only for batches actually queued (`Sent`).
-            if matches!(outcome, StorageSyncOutcome::Sent(_)) && !pushed_data_keys.is_empty() {
-                let completed_at_ms = handler.transport.now_ms();
-                handler.transport.record_peer_entry_pushes_sent(
-                    requester,
-                    &pushed_data_keys,
-                    completed_at_ms,
-                    owner_epoch,
-                    Some(&token),
-                )?;
+            if let Some(owner_epoch) = owner_epoch {
+                if matches!(outcome, StorageSyncOutcome::Sent(_)) && !pushed_data_keys.is_empty() {
+                    let completed_at_ms = handler.transport.now_ms();
+                    handler.transport.record_peer_entry_pushes_sent(
+                        requester,
+                        &pushed_data_keys,
+                        completed_at_ms,
+                        owner_epoch,
+                        Some(&token),
+                    )?;
+                }
             }
             if has_next {
                 yield_core_actor_step().await;

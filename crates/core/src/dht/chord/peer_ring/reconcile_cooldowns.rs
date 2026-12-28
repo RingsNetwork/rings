@@ -375,12 +375,17 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
 impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128>
     TwoTierCooldownTable<PRIMARY_CAP, OVERFLOW_CAP, COOLDOWN_MS>
 {
-    /// Remove all entries belonging to `peer`.
-    fn clear_peer(&mut self, peer: Did) {
-        self.primary.retain(|&(p, _), _| p != peer);
-        if self.overflow.keys().any(|&(p, _)| p == peer) {
-            self.overflow.retain(|&(p, _), _| p != peer);
-            self.overflow_order.retain(|&(p, _)| p != peer);
+    /// Remove all entries belonging to any peer in `peers` in a single pass per tier.
+    fn clear_peers(&mut self, peers: &BTreeSet<Did>) {
+        if !self.primary.is_empty() {
+            self.primary.retain(|&(p, _), _| !peers.contains(&p));
+        }
+        if !self.overflow.is_empty() {
+            let before = self.overflow.len();
+            self.overflow.retain(|&(p, _), _| !peers.contains(&p));
+            if self.overflow.len() != before {
+                self.overflow_order.retain(|&(p, _)| !peers.contains(&p));
+            }
         }
     }
 
@@ -560,7 +565,7 @@ impl ReconcileCooldowns {
                 break;
             };
             self.peer_epochs.remove(&oldest);
-            self.clear_peer_state(oldest);
+            self.clear_peers_state(&BTreeSet::from([oldest]));
         }
         self.peer_epoch_order.push_back(peer);
         self.peer_epochs.insert(peer, next);
@@ -603,32 +608,49 @@ impl ReconcileCooldowns {
                 (self.active_peer_epoch(peer) == Some(expected)).then_some(expected)
             }
             PeerEpochObservation::Absent { membership_gen } => {
-                if self.membership_gen != membership_gen || self.active_peer_epoch(peer).is_some() {
+                if self.membership_gen != membership_gen {
                     return None;
                 }
+                // Reuse any epoch concurrently allocated for `peer` while `membership_gen`
+                // remained unchanged (no membership transition occurred).
                 Some(self.peer_topology_epoch(peer))
             }
         }
     }
 
-    /// Invalidate `peer`'s current topology epoch and clear its cooldowns and provisional
-    /// dominance witnesses WITHOUT allocating a retained slot for departing/unseen peers, so
-    /// unrelated membership churn cannot evict live peers with active cooldowns.
-    pub(super) fn bump_peer_epoch(&mut self, peer: Did) {
-        self.membership_gen = self.membership_gen.saturating_add(1);
-        if self.peer_epochs.remove(&peer).is_some() {
-            self.peer_epoch_order.retain(|existing| existing != &peer);
+    /// Invalidate epochs and clear cooldowns for all `peers` in one batched pass per table,
+    /// skipping table scans completely for peers that never held a retained epoch.
+    pub(super) fn bump_peer_epochs(&mut self, peers: &BTreeSet<Did>) {
+        if peers.is_empty() {
+            return;
         }
-        self.clear_peer_state(peer);
+        self.membership_gen = self.membership_gen.saturating_add(1);
+        let mut had_retained = BTreeSet::new();
+        for &peer in peers {
+            if self.peer_epochs.remove(&peer).is_some() {
+                had_retained.insert(peer);
+            }
+        }
+        if had_retained.is_empty() {
+            return;
+        }
+        self.peer_epoch_order
+            .retain(|existing| !had_retained.contains(existing));
+        self.clear_peers_state(&had_retained);
     }
 
-    /// Drop all divergent-pull cooldowns, push cooldowns, and provisional dominance for `peer`.
-    fn clear_peer_state(&mut self, peer: Did) {
-        self.divergent_pulls.clear_peer(peer);
-        self.peer_entry_pushes.clear_peer(peer);
-        if self.provisional_dominated.keys().any(|&(p, _)| p == peer) {
-            self.provisional_dominated.retain(|&(p, _), _| p != peer);
-            self.provisional_dominated_order.retain(|&(p, _)| p != peer);
+    /// Drop all divergent-pull cooldowns, push cooldowns, and provisional dominance for `peers`.
+    fn clear_peers_state(&mut self, peers: &BTreeSet<Did>) {
+        self.divergent_pulls.clear_peers(peers);
+        self.peer_entry_pushes.clear_peers(peers);
+        if !self.provisional_dominated.is_empty() {
+            let before = self.provisional_dominated.len();
+            self.provisional_dominated
+                .retain(|&(p, _), _| !peers.contains(&p));
+            if self.provisional_dominated.len() != before {
+                self.provisional_dominated_order
+                    .retain(|&(p, _)| !peers.contains(&p));
+            }
         }
     }
 
@@ -888,8 +910,8 @@ impl PeerRing {
             .reconcile_sessions
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
+        cooldowns.bump_peer_epochs(peers);
         for &peer in peers {
-            cooldowns.bump_peer_epoch(peer);
             sessions.remove_peer(peer);
         }
         Ok(())
@@ -1028,7 +1050,7 @@ mod tests {
 
         // Unrelated membership churn of >512 departing peers must NOT evict `peer`'s active epoch.
         for churn in 10_000..10_600u32 {
-            cooldowns.bump_peer_epoch(Did::from(churn));
+            cooldowns.bump_peer_epochs(&BTreeSet::from([Did::from(churn)]));
         }
         assert!(cooldowns.is_divergent_pull_cooled_down(peer, page1[0], t1));
 

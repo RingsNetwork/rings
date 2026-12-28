@@ -672,6 +672,11 @@ impl PeerRing {
             self.filter_wanted_remote_items(ctx, sketch.scope, &plan.candidates)
                 .await?
         };
+        // Revalidate `origin_epoch` after async storage reads so a peer disconnect/re-admission
+        // during filtering discards the stale request instead of sending it to the replacement.
+        if self.active_peer_topology_epoch(ctx.sender)? != Some(ctx.origin_epoch) {
+            return Ok(None);
+        }
         Ok(reconcile_model::build_request_if_needed(
             sketch.scope,
             sketch.fingerprint,
