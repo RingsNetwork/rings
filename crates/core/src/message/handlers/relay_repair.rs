@@ -102,29 +102,24 @@ pub(super) async fn handle_reconcile_sketch(
         return Ok(());
     };
     let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(ingested.request));
-    let tx_id = if peer_connected {
-        handler
-            .transport
-            .protocol_egress()
-            .send_direct_message(reply, origin)
-            .await?
+    // Allocate a per-send admission token so relayed multi-page requests that reuse `tx_id`
+    // cannot revoke an earlier page's cooldowns when a later page cancels.
+    let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::new());
+    let egress = handler.transport.protocol_egress();
+    let tracked_egress = egress.with_admission_token(&token);
+    if peer_connected {
+        let _ = tracked_egress.send_direct_message(reply, origin).await?;
     } else {
-        handler
-            .transport
-            .protocol_egress()
-            .send_report_message(ctx, reply)
-            .await?;
-        ctx.transaction.tx_id
-    };
-    // Arm divergent pull cooldowns tagged with `tx_id` and pre-captured `origin_epoch` using the
-    // same fenced read clock that evaluated expiry; if the peer transitions or the detached send
-    // cancels, the provisional entries are skipped or revoked automatically.
+        tracked_egress.send_report_message(ctx, reply).await?;
+    }
+    // Arm divergent pull cooldowns bound to this send's `token` and pre-captured `origin_epoch`;
+    // if the peer transitions or this detached send cancels, the entries are skipped or revoked.
     handler.dht.record_divergent_reconcile_pulls(
         origin,
         &ingested.divergent_affine_keys,
         ingested.fenced_now_ms,
         ingested.origin_epoch,
-        Some(tx_id),
+        Some(&token),
     )
 }
 
@@ -167,24 +162,24 @@ pub(super) async fn handle_reconcile_request(
                 Vec::new()
             };
             let owner_epoch = handler.dht.peer_topology_epoch(requester)?;
+            let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::new());
+            let tracked_egress = egress.with_admission_token(&token);
             let outcome = handler
                 .transport
-                .send_storage_sync_or_defer(push, &egress, "reconcile_request_answer")
+                .send_storage_sync_or_defer(push, &tracked_egress, "reconcile_request_answer")
                 .await?;
             // Record `(requester, placement_key)` cooldown bound to the pre-send `owner_epoch`
-            // and `tx_id`, only for batches actually queued (`Sent`).
-            if let StorageSyncOutcome::Sent(tx_id) = outcome {
-                if !pushed_data_keys.is_empty() {
-                    let completed_at_ms = handler.transport.now_ms();
-                    for key in pushed_data_keys {
-                        handler.transport.record_peer_entry_push_sent(
-                            requester,
-                            key,
-                            completed_at_ms,
-                            owner_epoch,
-                            Some(tx_id),
-                        )?;
-                    }
+            // and per-send `token`, only for batches actually queued (`Sent`).
+            if matches!(outcome, StorageSyncOutcome::Sent(_)) && !pushed_data_keys.is_empty() {
+                let completed_at_ms = handler.transport.now_ms();
+                for key in pushed_data_keys {
+                    handler.transport.record_peer_entry_push_sent(
+                        requester,
+                        key,
+                        completed_at_ms,
+                        owner_epoch,
+                        Some(&token),
+                    )?;
                 }
             }
             if has_next {

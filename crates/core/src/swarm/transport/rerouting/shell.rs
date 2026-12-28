@@ -112,7 +112,7 @@ impl SwarmTransport {
         let result = match admission {
             QueueAdmission::Waiting => self.send_payload_admitted(payload).await,
             admission => self
-                .send_payload_enqueued(hop.peer, payload, admission, None)
+                .send_payload_enqueued(hop.peer, payload, admission, None, None)
                 .await
                 .map(|()| SendCompletionOutcome::Succeeded),
         };

@@ -712,6 +712,7 @@ impl SwarmTransport {
         payload: MessagePayload,
         admission: QueueAdmission,
         deadline: Option<Duration>,
+        cooldown_token: Option<std::sync::Arc<crate::dht::SendAdmissionToken>>,
     ) -> Result<()> {
         let tx_id = payload.transaction.tx_id;
         let timeout_budget = deadline.unwrap_or_else(first_frame_deadline);
@@ -720,30 +721,29 @@ impl SwarmTransport {
             .enqueue_detached(did, payload, admission, timeout_budget, &mut deadline)
             .await?
         else {
-            let _ = self.dht.clear_cancelled_protocol_send(did, tx_id);
+            let _ = self
+                .dht
+                .on_detached_send_cancelled(did, tx_id, cooldown_token.as_deref());
             return Ok(());
         };
-        let local = self.dht.did;
-        let dht = self.dht.clone();
+        let (local, dht) = (self.dht.did, self.dht.clone());
         #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
         rings_transport::hot_path::record(rings_transport::hot_path::HotPath::ProtocolSend, 0);
         // The node's watcher watches the admission; an abandoned watch would leave the transfer
         // waiting for credit with no deadline, so it runs inline when no runtime can take it.
         self.admission_watcher
             .watch(Box::pin(async move {
+                let token = cooldown_token.as_deref();
                 match enqueued.await_admission(deadline).await {
-                    Ok(SendCompletionOutcome::Succeeded) => {
-                        let _ = dht.confirm_admitted_protocol_send(tx_id);
-                    }
+                    Ok(SendCompletionOutcome::Succeeded) => drop(dht.on_detached_send_admitted(token)),
                     Ok(SendCompletionOutcome::Cancelled) => {
-                        let _ = dht.clear_cancelled_protocol_send(did, tx_id);
+                        let _ = dht.on_detached_send_cancelled(did, tx_id, token);
                     }
                     Err(error) => {
-                        let _ = dht.clear_cancelled_protocol_send(did, tx_id);
+                        let _ = dht.on_detached_send_cancelled(did, tx_id, token);
                         tracing::warn!(
                             local = %local, peer = %did, error = ?error,
-                            "transport backpressure: a queued protocol payload was dropped before \
-                             its first frame was admitted"
+                            "transport backpressure: a queued protocol payload was dropped before its first frame was admitted"
                         );
                     }
                 }

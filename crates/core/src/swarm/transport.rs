@@ -617,11 +617,21 @@ impl SwarmTransport {
             return Ok(false);
         }
         let current_route = self.destination_cooldown_route(cursor.destination())?;
+        let sample = self
+            .dht
+            .cooldown_clock_reading(u128::try_from(now_ms.max(0)).unwrap_or(0));
+        let fenced_ms = i64::try_from(sample.now_ms).unwrap_or(i64::MAX);
         Ok(self
             .storage_repair_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .is_cooled_down(cursor, topology_epoch, now_ms, current_route))
+            .is_cooled_down(
+                cursor,
+                topology_epoch,
+                fenced_ms,
+                sample.allow_rollback_rebase,
+                current_route,
+            ))
     }
 
     /// Record that steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` was sent at
@@ -641,10 +651,20 @@ impl SwarmTransport {
         if current_route != expected_route {
             return Ok(());
         }
+        let sample = self
+            .dht
+            .cooldown_clock_reading(u128::try_from(now_ms.max(0)).unwrap_or(0));
+        let fenced_ms = i64::try_from(sample.now_ms).unwrap_or(i64::MAX);
         self.storage_repair_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record_sent(cursor, topology_epoch, now_ms, current_route);
+            .record_sent(
+                cursor,
+                topology_epoch,
+                fenced_ms,
+                sample.allow_rollback_rebase,
+                current_route,
+            );
         Ok(())
     }
 
@@ -661,7 +681,7 @@ impl SwarmTransport {
     }
 
     /// Record an additive data-entry push to `peer` for `placement_key` at `now_ms` (fenced
-    /// through the monotonic read clock) if `expected_owner_epoch` is still current and `tx_id`
+    /// through the monotonic read clock) if `expected_owner_epoch` is still current and `token`
     /// has not cancelled.
     pub(crate) fn record_peer_entry_push_sent(
         &self,
@@ -669,14 +689,14 @@ impl SwarmTransport {
         placement_key: Did,
         now_ms: u128,
         expected_owner_epoch: u64,
-        tx_id: Option<uuid::Uuid>,
+        token: Option<&crate::dht::SendAdmissionToken>,
     ) -> Result<()> {
         self.dht.record_peer_entry_push_sent(
             peer,
             placement_key,
             now_ms,
             expected_owner_epoch,
-            tx_id,
+            token,
         )
     }
 

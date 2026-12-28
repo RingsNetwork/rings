@@ -8,6 +8,9 @@
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
 
 use crate::dht::reconcile::MAX_RECONCILE_WANTED_KEYS;
 use crate::dht::Did;
@@ -40,17 +43,72 @@ const MAX_PROVISIONAL_DOMINATED: usize = 256;
 /// Maximum number of per-peer topology-epoch counters tracked simultaneously.
 const MAX_PEER_TOPOLOGY_EPOCHS: usize = 512;
 
-/// Maximum number of recently cancelled protocol send `tx_id`s remembered to fence races where
-/// a detached send cancels synchronously before its caller records the provisional entry.
-const MAX_CANCELLED_TX_IDS: usize = 64;
+/// Global monotonic allocator for per-send cooldown admission tokens (never reused across pages).
+static NEXT_SEND_ADMISSION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Atomic lifecycle state of a single detached cooldown-tracked outbound send.
+///
+/// Allocated only by sends that arm provisional cooldowns or dominance witnesses, so unrelated
+/// protocol traffic pays zero lock or scan cost in `AdmissionWatcher`, reused `tx_id`s never
+/// collide across pages, and cancellation/admission evidence stays live as long as the caller
+/// holds its `Arc<SendAdmissionToken>`.
+#[derive(Debug)]
+pub(crate) struct SendAdmissionToken {
+    /// Globally unique per-send identity (non-zero, never reused).
+    id: u64,
+    /// `0` = pending, `1` = admitted (succeeded), `2` = cancelled/failed.
+    state: AtomicU8,
+}
+
+impl SendAdmissionToken {
+    /// Pending admission state.
+    const PENDING: u8 = 0;
+    /// Admitted (succeeded) state.
+    const ADMITTED: u8 = 1;
+    /// Cancelled or failed state.
+    const CANCELLED: u8 = 2;
+
+    /// Allocate a fresh pending admission token for one outbound detached send.
+    pub(crate) fn new() -> Self {
+        Self {
+            id: NEXT_SEND_ADMISSION_ID.fetch_add(1, Ordering::Relaxed),
+            state: AtomicU8::new(Self::PENDING),
+        }
+    }
+
+    /// Return this send's unique identity.
+    pub(super) const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Mark this send as admitted (first frame accepted by transport).
+    pub(super) fn mark_admitted(&self) {
+        self.state.store(Self::ADMITTED, Ordering::Release);
+    }
+
+    /// Mark this send as cancelled or dropped before admission.
+    pub(super) fn mark_cancelled(&self) {
+        self.state.store(Self::CANCELLED, Ordering::Release);
+    }
+
+    /// Return whether this send has already been admitted.
+    pub(super) fn is_admitted(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::ADMITTED
+    }
+
+    /// Return whether this send has already been cancelled or dropped.
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::CANCELLED
+    }
+}
 
 /// Clock sample passed from [`PeerRing`] into [`ReconcileCooldowns`].
 #[derive(Clone, Copy, Debug)]
-pub(super) struct CooldownSample {
+pub(crate) struct CooldownSample {
     /// Fenced read-epoch timestamp in milliseconds.
-    pub(super) now_ms: u128,
+    pub(crate) now_ms: u128,
     /// Whether backward steps may rebase `ElapsedClock` (true only for non-monotonic test clocks).
-    pub(super) allow_rollback_rebase: bool,
+    pub(crate) allow_rollback_rebase: bool,
 }
 
 /// Monotonic elapsed-time projection over caller-supplied millisecond readings (`u128`).
@@ -93,15 +151,15 @@ impl ElapsedClock {
     }
 }
 
-/// Recorded divergent-pull cooldown stamp, optionally linked to the detached request `tx_id`.
+/// Recorded divergent-pull cooldown stamp, optionally linked to a detached send identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DivergentPullStamp {
     /// Monotonic elapsed-clock timestamp (ms) when the divergent pull was emitted.
     pulled_at_ms: u128,
     /// Globally unique peer topology epoch captured after peer classification.
     owner_epoch: u64,
-    /// Transaction ID of the outbound `ReconcileRequest`, if sent via detached protocol egress.
-    tx_id: Option<uuid::Uuid>,
+    /// Per-send admission token identity of the outbound `ReconcileRequest`, if pending admission.
+    send_id: Option<u64>,
 }
 
 /// Return whether `sent_at_ms` is within the active push cooldown window at `now_ms`.
@@ -116,8 +174,8 @@ const fn survives_push_prune(sent_at_ms: u128, now_ms: u128) -> bool {
 
 /// Active push cooldown state for one `(peer, placement_key)` under a single peer topology epoch.
 ///
-/// Tracks the latest confirmed (non-revocable, `tx_id: None`) push separately from provisional
-/// detached sends (`tx_id: Some(..)`) so cancelling a later detached send never erases an earlier
+/// Tracks the latest confirmed (non-revocable, `send_id: None`) push separately from provisional
+/// detached sends (`send_id: Some(..)`) so cancelling a later detached send never erases an earlier
 /// confirmed or still-active provisional cooldown.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PeerPushEntry {
@@ -125,19 +183,19 @@ struct PeerPushEntry {
     owner_epoch: u64,
     /// Latest confirmed (non-revocable) push timestamp (ms), if any.
     confirmed_at_ms: Option<u128>,
-    /// Active provisional detached pushes `(sent_at_ms, tx_id)`.
-    provisional: Vec<(u128, uuid::Uuid)>,
+    /// Active provisional detached pushes `(sent_at_ms, send_id)`.
+    provisional: Vec<(u128, u64)>,
 }
 
 impl PeerPushEntry {
     /// Create a new push cooldown entry with a single confirmed or provisional stamp.
-    fn new(now_ms: u128, owner_epoch: u64, tx_id: Option<uuid::Uuid>) -> Self {
+    fn new(now_ms: u128, owner_epoch: u64, send_id: Option<u64>) -> Self {
         let mut entry = Self {
             owner_epoch,
             confirmed_at_ms: None,
             provisional: Vec::new(),
         };
-        entry.record(now_ms, owner_epoch, tx_id);
+        entry.record(now_ms, owner_epoch, send_id);
         entry
     }
 
@@ -176,17 +234,17 @@ impl PeerPushEntry {
         self.confirmed_at_ms.is_some() || !self.provisional.is_empty()
     }
 
-    /// Revoke only provisional stamps matching `tx_id`, returning `true` if any stamp remains.
-    fn revoke_tx(&mut self, tx_id: uuid::Uuid) -> bool {
-        self.provisional.retain(|&(_, id)| id != tx_id);
+    /// Revoke only provisional stamps matching `send_id`, returning `true` if any stamp remains.
+    fn revoke_send(&mut self, send_id: u64) -> bool {
+        self.provisional.retain(|&(_, id)| id != send_id);
         self.confirmed_at_ms.is_some() || !self.provisional.is_empty()
     }
 
-    /// Promote any provisional stamp matching `tx_id` into the confirmed (non-revocable) stamp.
-    fn confirm_tx(&mut self, tx_id: uuid::Uuid) {
+    /// Promote any provisional stamp matching `send_id` into the confirmed (non-revocable) stamp.
+    fn confirm_send(&mut self, send_id: u64) {
         let mut promoted = None;
         self.provisional.retain(|&(ts, id)| {
-            if id == tx_id {
+            if id == send_id {
                 promoted = Some(promoted.map_or(ts, |prev: u128| prev.max(ts)));
                 false
             } else {
@@ -198,14 +256,14 @@ impl PeerPushEntry {
         }
     }
 
-    /// Record a confirmed (`tx_id: None`) or provisional (`tx_id: Some(..)`) push at `now_ms`.
-    fn record(&mut self, now_ms: u128, owner_epoch: u64, tx_id: Option<uuid::Uuid>) {
+    /// Record a confirmed (`send_id: None`) or provisional (`send_id: Some(..)`) push at `now_ms`.
+    fn record(&mut self, now_ms: u128, owner_epoch: u64, send_id: Option<u64>) {
         if self.owner_epoch != owner_epoch {
             self.owner_epoch = owner_epoch;
             self.confirmed_at_ms = None;
             self.provisional.clear();
         }
-        match tx_id {
+        match send_id {
             None => {
                 self.confirmed_at_ms =
                     Some(self.confirmed_at_ms.map_or(now_ms, |prev| prev.max(now_ms)));
@@ -231,7 +289,7 @@ impl PeerPushEntry {
     }
 }
 
-/// Provisional semilattice-dominance witness bound to every detached reverse-repair `tx_id`
+/// Provisional semilattice-dominance witness bound to every detached reverse-repair `send_id`
 /// required to deliver `local_digest`, the peer's epoch, and a retry deadline; revoked if ANY
 /// required batch cancels, the peer is replaced, or the retry bound elapses unconfirmed.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -244,8 +302,8 @@ struct ProvisionalDominated {
     owner_epoch: u64,
     /// Monotonic elapsed-clock timestamp (ms) when this provisional witness was recorded.
     recorded_at_ms: u128,
-    /// Every detached reverse `EntrySync::Push` transaction ID required to deliver this entry.
-    tx_ids: Vec<uuid::Uuid>,
+    /// Every detached reverse `EntrySync::Push` send identity required to deliver this entry.
+    send_ids: Vec<u64>,
 }
 
 /// Bounded per-peer reconciliation cooldowns, provisional dominance witnesses, and globally
@@ -269,11 +327,11 @@ pub(super) struct ReconcileCooldowns {
     peer_epochs: BTreeMap<Did, u64>,
     /// Insertion-order queue bounding `peer_epochs` at [`MAX_PEER_TOPOLOGY_EPOCHS`].
     peer_epoch_order: VecDeque<Did>,
-    /// Bounded FIFO of recently cancelled detached protocol `tx_id`s.
-    cancelled_tx_ids: VecDeque<uuid::Uuid>,
-    /// Bounded FIFO of recently admitted detached protocol `tx_id`s to handle admission finishing
-    /// before the caller records its push cooldown stamp.
-    admitted_tx_ids: VecDeque<uuid::Uuid>,
+    /// Index from pending `send_id` to `(peer, placement_key)` entries in `peer_entry_pushes`,
+    /// so admission confirmation/cancellation is O(batch_size) instead of scanning all 512 entries.
+    provisional_push_index: BTreeMap<u64, Vec<(Did, Did)>>,
+    /// Index from pending `send_id` to `(peer, placement_key)` entries in `divergent_pulls`.
+    divergent_pull_index: BTreeMap<u64, Vec<(Did, Did)>>,
     /// Elapsed-time monotonic projection shared by all reconcile/push cooldowns and dominance expiry.
     elapsed_clock: ElapsedClock,
 }
@@ -308,7 +366,7 @@ impl ReconcileCooldowns {
     }
 
     /// Return `peer`'s currently active epoch if present, without allocating on eviction.
-    fn active_peer_epoch(&self, peer: Did) -> Option<u64> {
+    pub(super) fn active_peer_epoch(&self, peer: Did) -> Option<u64> {
         self.peer_epochs.get(&peer).copied()
     }
 
@@ -333,52 +391,68 @@ impl ReconcileCooldowns {
     }
 
     /// Revoke any provisional pull cooldown, push cooldown, or dominance witness tagged with
-    /// `tx_id`, and remember `tx_id` briefly to fence synchronous cancellation races.
-    pub(super) fn revoke_cancelled_tx(&mut self, tx_id: uuid::Uuid) {
-        self.divergent_pulls
-            .retain(|_, stamp| stamp.tx_id != Some(tx_id));
-        self.divergent_pull_order
-            .retain(|key| self.divergent_pulls.contains_key(key));
-        self.peer_entry_pushes
-            .retain(|_, entry| entry.revoke_tx(tx_id));
-        self.provisional_dominated
-            .retain(|_, witness| !witness.tx_ids.contains(&tx_id));
-        self.provisional_dominated_order
-            .retain(|key| self.provisional_dominated.contains_key(key));
-        if !self.cancelled_tx_ids.contains(&tx_id) {
-            if self.cancelled_tx_ids.len() >= MAX_CANCELLED_TX_IDS {
-                self.cancelled_tx_ids.pop_front();
+    /// `send_id` (O(batch_size) for indexed pull/push entries).
+    pub(super) fn revoke_cancelled_send(&mut self, send_id: u64) {
+        if let Some(keys) = self.divergent_pull_index.remove(&send_id) {
+            let mut removed_any = false;
+            for key in keys {
+                if self
+                    .divergent_pulls
+                    .get(&key)
+                    .is_some_and(|stamp| stamp.send_id == Some(send_id))
+                {
+                    self.divergent_pulls.remove(&key);
+                    removed_any = true;
+                }
             }
-            self.cancelled_tx_ids.push_back(tx_id);
-        }
-    }
-
-    /// Promote any provisional push cooldown tagged with `tx_id` to confirmed, and remember
-    /// `tx_id` briefly so an admission completing before `record_peer_entry_push_sent` still
-    /// records as confirmed.
-    pub(super) fn confirm_admitted_tx(&mut self, tx_id: uuid::Uuid) {
-        for entry in self.peer_entry_pushes.values_mut() {
-            entry.confirm_tx(tx_id);
-        }
-        if !self.admitted_tx_ids.contains(&tx_id) {
-            if self.admitted_tx_ids.len() >= MAX_CANCELLED_TX_IDS {
-                self.admitted_tx_ids.pop_front();
+            if removed_any {
+                self.divergent_pull_order
+                    .retain(|key| self.divergent_pulls.contains_key(key));
             }
-            self.admitted_tx_ids.push_back(tx_id);
+        }
+        if let Some(keys) = self.provisional_push_index.remove(&send_id) {
+            for key in keys {
+                if let Some(entry) = self.peer_entry_pushes.get_mut(&key) {
+                    if !entry.revoke_send(send_id) {
+                        self.peer_entry_pushes.remove(&key);
+                    }
+                }
+            }
+        }
+        if self
+            .provisional_dominated
+            .values()
+            .any(|w| w.send_ids.contains(&send_id))
+        {
+            self.provisional_dominated
+                .retain(|_, witness| !witness.send_ids.contains(&send_id));
+            self.provisional_dominated_order
+                .retain(|key| self.provisional_dominated.contains_key(key));
         }
     }
 
-    /// Return whether `tx_id` was already observed as cancelled by the detached admission watcher.
-    fn is_tx_cancelled(&self, tx_id: Option<uuid::Uuid>) -> bool {
-        tx_id.is_some_and(|id| self.cancelled_tx_ids.contains(&id))
+    /// Promote any provisional push cooldown tagged with `send_id` to confirmed and release its
+    /// pending send index entries (O(batch_size)).
+    pub(super) fn confirm_admitted_send(&mut self, send_id: u64) {
+        if let Some(keys) = self.provisional_push_index.remove(&send_id) {
+            for key in keys {
+                if let Some(entry) = self.peer_entry_pushes.get_mut(&key) {
+                    entry.confirm_send(send_id);
+                }
+            }
+        }
+        if let Some(keys) = self.divergent_pull_index.remove(&send_id) {
+            for key in keys {
+                if let Some(stamp) = self.divergent_pulls.get_mut(&key) {
+                    if stamp.send_id == Some(send_id) {
+                        stamp.send_id = None;
+                    }
+                }
+            }
+        }
     }
 
-    /// Return whether `tx_id` was already observed as admitted by the detached admission watcher.
-    fn is_tx_admitted(&self, tx_id: Option<uuid::Uuid>) -> bool {
-        tx_id.is_some_and(|id| self.admitted_tx_ids.contains(&id))
-    }
-
-    /// Record a provisional dominance witness bound to all `tx_ids`, `expected_owner_epoch`, and
+    /// Record a provisional dominance witness bound to all `tokens`, `expected_owner_epoch`, and
     /// a bounded retry deadline (`PEER_ENTRY_PUSH_COOLDOWN_MS`) starting at `sample`.
     pub(super) fn record_provisional_dominated(
         &mut self,
@@ -387,16 +461,17 @@ impl ReconcileCooldowns {
         digests: ([u8; 32], [u8; 32]),
         expected_owner_epoch: u64,
         sample: CooldownSample,
-        tx_ids: Vec<uuid::Uuid>,
+        tokens: &[std::sync::Arc<SendAdmissionToken>],
     ) {
         let (remote_digest, local_digest) = digests;
         let recorded_at_ms = self.elapsed_clock.advance(sample);
-        if tx_ids.is_empty()
-            || tx_ids.iter().any(|&id| self.is_tx_cancelled(Some(id)))
+        if tokens.is_empty()
+            || tokens.iter().any(|token| token.is_cancelled())
             || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
         {
             return;
         }
+        let send_ids: Vec<u64> = tokens.iter().map(|token| token.id()).collect();
         let map_key = (peer, key);
         if self.provisional_dominated.remove(&map_key).is_some() {
             self.provisional_dominated_order
@@ -415,7 +490,7 @@ impl ReconcileCooldowns {
                 local_digest,
                 owner_epoch: expected_owner_epoch,
                 recorded_at_ms,
-                tx_ids,
+                send_ids,
             });
     }
 
@@ -462,21 +537,23 @@ impl ReconcileCooldowns {
         })
     }
 
-    /// Record that a divergent pull for already-held `(peer, key)` was queued under `tx_id` at
-    /// `sample`, skipping if `expected_owner_epoch` is stale or `tx_id` cancelled.
+    /// Record that a divergent pull for already-held `(peer, key)` was queued under `token` at
+    /// `sample`, skipping if `expected_owner_epoch` is stale or `token` already cancelled.
     pub(super) fn record_divergent_pull(
         &mut self,
         peer: Did,
         key: Did,
         sample: CooldownSample,
         expected_owner_epoch: u64,
-        tx_id: Option<uuid::Uuid>,
+        token: Option<&SendAdmissionToken>,
     ) {
         let now_ms = self.elapsed_clock.advance(sample);
-        if self.is_tx_cancelled(tx_id) || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
+        if token.is_some_and(SendAdmissionToken::is_cancelled)
+            || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
         {
             return;
         }
+        let send_id = token.and_then(|t| (!t.is_admitted()).then_some(t.id()));
         let map_key = (peer, key);
         let stamp = match self.divergent_pulls.remove(&map_key) {
             Some(prev)
@@ -487,7 +564,7 @@ impl ReconcileCooldowns {
             _ => DivergentPullStamp {
                 pulled_at_ms: now_ms,
                 owner_epoch: expected_owner_epoch,
-                tx_id,
+                send_id,
             },
         };
         self.divergent_pull_order
@@ -500,6 +577,12 @@ impl ReconcileCooldowns {
         }
         self.divergent_pull_order.push_back(map_key);
         self.divergent_pulls.insert(map_key, stamp);
+        if let Some(id) = stamp.send_id {
+            self.divergent_pull_index
+                .entry(id)
+                .or_default()
+                .push(map_key);
+        }
     }
 
     /// Return whether an additive data-entry push to `peer` for `placement_key` is still in
@@ -520,25 +603,22 @@ impl ReconcileCooldowns {
     }
 
     /// Record an additive data-entry push to `peer` for `placement_key` at `sample` if
-    /// `expected_owner_epoch` is still current and `tx_id` has not already cancelled.
+    /// `expected_owner_epoch` is still current and `token` has not already cancelled.
     pub(super) fn record_peer_entry_push_sent(
         &mut self,
         peer: Did,
         placement_key: Did,
         sample: CooldownSample,
         expected_owner_epoch: u64,
-        tx_id: Option<uuid::Uuid>,
+        token: Option<&SendAdmissionToken>,
     ) {
         let now_ms = self.elapsed_clock.advance(sample);
-        if self.is_tx_cancelled(tx_id) || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
+        if token.is_some_and(SendAdmissionToken::is_cancelled)
+            || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
         {
             return;
         }
-        let effective_tx_id = if self.is_tx_admitted(tx_id) {
-            None
-        } else {
-            tx_id
-        };
+        let send_id = token.and_then(|t| (!t.is_admitted()).then_some(t.id()));
         self.peer_entry_pushes
             .retain(|_, entry| entry.prune(now_ms));
         let key = (peer, placement_key);
@@ -556,7 +636,10 @@ impl ReconcileCooldowns {
         }
         self.peer_entry_pushes
             .entry(key)
-            .and_modify(|existing| existing.record(now_ms, expected_owner_epoch, effective_tx_id))
-            .or_insert_with(|| PeerPushEntry::new(now_ms, expected_owner_epoch, effective_tx_id));
+            .and_modify(|existing| existing.record(now_ms, expected_owner_epoch, send_id))
+            .or_insert_with(|| PeerPushEntry::new(now_ms, expected_owner_epoch, send_id));
+        if let Some(id) = send_id {
+            self.provisional_push_index.entry(id).or_default().push(key);
+        }
     }
 }

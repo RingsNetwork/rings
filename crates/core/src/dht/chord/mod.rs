@@ -23,6 +23,7 @@ pub use peer_ring::PeerRing;
 pub(crate) use peer_ring::ReplicaAcknowledgement;
 pub(crate) use peer_ring::ReplicationStep;
 pub(crate) use peer_ring::RingTopology;
+pub(crate) use peer_ring::SendAdmissionToken;
 pub(crate) use storage::LookupSettlement;
 pub(crate) use storage::OperateRoute;
 pub(crate) use storage::PlacementLookup;

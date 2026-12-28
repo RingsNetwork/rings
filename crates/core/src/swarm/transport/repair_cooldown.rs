@@ -53,9 +53,13 @@ pub(super) struct StorageRepairCooldowns {
 }
 
 impl StorageRepairCooldowns {
-    /// Project `raw_ms` onto an elapsed-time monotonic clock so a backward wall-clock jump
-    /// neither disarms active cooldowns nor extends them by the rollback duration.
-    fn fence_now_ms(&mut self, raw_ms: i64) -> i64 {
+    /// Project `raw_ms` onto an elapsed-time monotonic clock.
+    ///
+    /// When `allow_rollback_rebase` is `false` (OS-monotonic production clock), a backward sample
+    /// is a stale pre-await snapshot and must NOT rebase `last_raw_ms` (which would double-count
+    /// elapsed time on the next fresh reading). When `true` (injected `ManualClock` in tests), a
+    /// backward step rebases `last_raw_ms` so cooldowns still expire after a simulated rollback.
+    fn fence_now_ms(&mut self, raw_ms: i64, allow_rollback_rebase: bool) -> i64 {
         match self.last_raw_ms {
             None => {
                 self.last_raw_ms = Some(raw_ms);
@@ -66,8 +70,10 @@ impl StorageRepairCooldowns {
                     self.monotonic_ms = self
                         .monotonic_ms
                         .saturating_add(raw_ms.saturating_sub(prev));
+                    self.last_raw_ms = Some(raw_ms);
+                } else if allow_rollback_rebase {
+                    self.last_raw_ms = Some(raw_ms);
                 }
-                self.last_raw_ms = Some(raw_ms);
             }
         }
         self.monotonic_ms
@@ -91,9 +97,10 @@ impl StorageRepairCooldowns {
         cursor: &StorageSyncDeliveryCursor,
         topology_epoch: u64,
         raw_now_ms: i64,
+        allow_rollback_rebase: bool,
         current_route: CooldownRoute,
     ) -> bool {
-        let now_ms = self.fence_now_ms(raw_now_ms);
+        let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
         self.sync_epoch(topology_epoch, now_ms);
         self.sent
             .get(cursor)
@@ -106,9 +113,10 @@ impl StorageRepairCooldowns {
         cursor: StorageSyncDeliveryCursor,
         topology_epoch: u64,
         raw_now_ms: i64,
+        allow_rollback_rebase: bool,
         current_route: CooldownRoute,
     ) {
-        let now_ms = self.fence_now_ms(raw_now_ms);
+        let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
         self.sync_epoch(topology_epoch, now_ms);
         self.sent.retain(|_, stamp| stamp.survives_prune(now_ms));
         if self.sent.len() >= STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES

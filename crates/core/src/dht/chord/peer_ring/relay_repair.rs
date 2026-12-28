@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use super::reconcile_cooldowns::CooldownSample;
+use super::reconcile_cooldowns::SendAdmissionToken;
 use super::reconcile_model;
 use super::reconcile_model::ReconcileRoundPlan;
 use super::reconcile_model::SessionEffect;
@@ -113,16 +114,32 @@ impl PeerRing {
 
     /// Record that `local_digest` absorbed `remote_digest` from `peer` at `key` via `Entry::join`
     /// so subsequent sketches from `peer` offering the same stale `remote_digest` settle silently.
+    ///
+    /// When `expected_owner_epoch` is `Some(epoch)`, validates that `peer` has not been replaced
+    /// since `epoch` was captured (locking `reconcile_cooldowns -> reconcile_sessions` atomically).
     pub(crate) fn record_dominated_reconcile_digest(
         &self,
         peer: Did,
         key: Did,
         remote_digest: [u8; 32],
         local_digest: [u8; 32],
+        expected_owner_epoch: Option<u64>,
     ) -> Result<()> {
         if peer == self.did || remote_digest == local_digest {
             return Ok(());
         }
+        let _epoch_guard = if let Some(expected_epoch) = expected_owner_epoch {
+            let cooldowns = self
+                .reconcile_cooldowns
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?;
+            if cooldowns.active_peer_epoch(peer) != Some(expected_epoch) {
+                return Ok(());
+            }
+            Some(cooldowns)
+        } else {
+            None
+        };
         self.reconcile_sessions
             .lock()
             .map_err(|_| Error::LockPoisoned)?
@@ -137,7 +154,7 @@ impl PeerRing {
     /// monotonic floor, so any backward reading is a stale pre-await snapshot and must not rebase
     /// `ElapsedClock`. Taking `caller_now_ms.max(self.clock.now_ms())` also refreshes stale
     /// pre-await timestamps while honoring simulated future timestamps in tests.
-    fn cooldown_clock_reading(&self, caller_now_ms: u128) -> CooldownSample {
+    pub(crate) fn cooldown_clock_reading(&self, caller_now_ms: u128) -> CooldownSample {
         let now_ms = if self.monotonic_read_guard {
             self.read_epoch_ms_for(caller_now_ms.max(self.clock.now_ms()))
         } else {
@@ -149,7 +166,7 @@ impl PeerRing {
         }
     }
 
-    /// Record a provisional dominance witness tied to all detached reverse-repair `tx_ids`,
+    /// Record a provisional dominance witness tied to all detached reverse-repair `tokens`,
     /// `expected_owner_epoch`, and a bounded retry window starting at `now_ms`; automatically
     /// revoked if any required batch cancels, the peer is replaced, or the window elapses.
     pub(crate) fn record_provisional_dominated_reconcile_digest(
@@ -159,7 +176,7 @@ impl PeerRing {
         digests: ([u8; 32], [u8; 32]),
         expected_owner_epoch: u64,
         now_ms: u128,
-        tx_ids: Vec<uuid::Uuid>,
+        tokens: &[std::sync::Arc<SendAdmissionToken>],
     ) -> Result<()> {
         if peer == self.did || digests.0 == digests.1 {
             return Ok(());
@@ -168,7 +185,7 @@ impl PeerRing {
         self.reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record_provisional_dominated(peer, key, digests, expected_owner_epoch, sample, tx_ids);
+            .record_provisional_dominated(peer, key, digests, expected_owner_epoch, sample, tokens);
         Ok(())
     }
 
@@ -230,15 +247,15 @@ impl PeerRing {
             .is_divergent_pull_cooled_down(peer, key, sample))
     }
 
-    /// Record that divergent pulls for already-held `(peer, keys)` were queued under `tx_id` at
-    /// `fenced_now_ms`, skipping if `expected_owner_epoch` is stale or `tx_id` cancelled.
+    /// Record that divergent pulls for already-held `(peer, keys)` were queued under `token` at
+    /// `fenced_now_ms`, skipping if `expected_owner_epoch` is stale or `token` cancelled.
     pub(crate) fn record_divergent_reconcile_pulls(
         &self,
         peer: Did,
         keys: &[Did],
         fenced_now_ms: u128,
         expected_owner_epoch: u64,
-        tx_id: Option<uuid::Uuid>,
+        token: Option<&SendAdmissionToken>,
     ) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
@@ -249,7 +266,7 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         for &key in keys {
-            cooldowns.record_divergent_pull(peer, key, sample, expected_owner_epoch, tx_id);
+            cooldowns.record_divergent_pull(peer, key, sample, expected_owner_epoch, token);
         }
         Ok(())
     }
@@ -271,41 +288,57 @@ impl PeerRing {
     }
 
     /// Record an additive data-entry push to `peer` for `placement_key` under the monotonic
-    /// fenced read clock if `expected_owner_epoch` is still current and `tx_id` has not cancelled.
+    /// fenced read clock if `expected_owner_epoch` is still current and `token` has not cancelled.
     pub(crate) fn record_peer_entry_push_sent(
         &self,
         peer: Did,
         placement_key: Did,
         now_ms: u128,
         expected_owner_epoch: u64,
-        tx_id: Option<uuid::Uuid>,
+        token: Option<&SendAdmissionToken>,
     ) -> Result<()> {
         let sample = self.cooldown_clock_reading(now_ms);
         self.reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record_peer_entry_push_sent(peer, placement_key, sample, expected_owner_epoch, tx_id);
+            .record_peer_entry_push_sent(peer, placement_key, sample, expected_owner_epoch, token);
         Ok(())
     }
 
-    /// Promote any provisional push cooldown tagged with `tx_id` to confirmed once its detached
-    /// protocol send has been admitted by transport.
-    pub(crate) fn confirm_admitted_protocol_send(&self, tx_id: uuid::Uuid) -> Result<()> {
+    /// Handle admission of a detached protocol send: does zero work for unrelated sends (`None`),
+    /// and promotes provisional push cooldowns for cooldown-tracked sends (`Some(token)`).
+    pub(crate) fn on_detached_send_admitted(
+        &self,
+        token: Option<&SendAdmissionToken>,
+    ) -> Result<()> {
+        let Some(token) = token else {
+            return Ok(());
+        };
+        token.mark_admitted();
         self.reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .confirm_admitted_tx(tx_id);
+            .confirm_admitted_send(token.id());
         Ok(())
     }
 
-    /// Revoke provisional relay-custody declarations and reconcile/push cooldowns tagged with a
-    /// detached protocol send `tx_id` that was cancelled or superseded before admission.
-    pub(crate) fn clear_cancelled_protocol_send(&self, peer: Did, tx_id: uuid::Uuid) -> Result<()> {
+    /// Handle cancellation/drop of a detached protocol send: revokes any relay-custody declaration
+    /// for `(peer, tx_id)` and, if cooldown-tracked (`Some(token)`), marks `token` cancelled and
+    /// revokes its provisional cooldowns/dominance witnesses.
+    pub(crate) fn on_detached_send_cancelled(
+        &self,
+        peer: Did,
+        tx_id: uuid::Uuid,
+        token: Option<&SendAdmissionToken>,
+    ) -> Result<()> {
         self.clear_relay_custody_declaration(peer, tx_id)?;
-        self.reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .revoke_cancelled_tx(tx_id);
+        if let Some(token) = token {
+            token.mark_cancelled();
+            self.reconcile_cooldowns
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?
+                .revoke_cancelled_send(token.id());
+        }
         Ok(())
     }
 

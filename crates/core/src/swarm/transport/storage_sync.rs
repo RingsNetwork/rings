@@ -419,6 +419,7 @@ impl<'data> StorageSyncBatch<'data> {
                                 key,
                                 remote_digest,
                                 stored_digest,
+                                None,
                             )?;
                         }
                     }
@@ -599,6 +600,9 @@ impl SwarmTransport {
         if reverse_repairs.is_empty() || self.get_connection(sender).is_none() {
             return Ok(());
         }
+        // Capture `owner_epoch` before inspecting topology or sending reverse batches so any
+        // peer replacement invalidates both permanent and provisional dominance witnesses.
+        let owner_epoch = self.dht.peer_topology_epoch(sender)?;
         let redundancy = self.storage_redundancy();
         let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
         let mut needs_reverse_did = std::collections::BTreeSet::new();
@@ -612,9 +616,11 @@ impl SwarmTransport {
             }
         }
         let egress = self.protocol_egress();
-        let owner_epoch = self.dht.peer_topology_epoch(sender)?;
         let mut incomplete_dids = std::collections::BTreeSet::new();
-        let mut sent_txs_by_did: BTreeMap<Did, Vec<uuid::Uuid>> = BTreeMap::new();
+        let mut sent_tokens_by_did: BTreeMap<
+            Did,
+            Vec<std::sync::Arc<crate::dht::SendAdmissionToken>>,
+        > = BTreeMap::new();
         for delivery in PeerRingAction::from(reverse_actions).coalesced_storage_sync_deliveries()? {
             let mut push = EntrySyncPush::from_delivery(delivery);
             let check_now_ms = self.now_ms();
@@ -640,16 +646,18 @@ impl SwarmTransport {
                 .map(|placed| placed.key)
                 .collect();
             push.data = eligible;
+            let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::new());
+            let tracked_egress = egress.with_admission_token(&token);
             let outcome = self
-                .send_storage_sync_or_defer(push, &egress, "reverse_reconcile_repair")
+                .send_storage_sync_or_defer(push, &tracked_egress, "reverse_reconcile_repair")
                 .await?;
-            if let StorageSyncOutcome::Sent(tx_id) = outcome {
+            if matches!(outcome, StorageSyncOutcome::Sent(_)) {
                 let completed_at_ms = self.now_ms();
                 for did in batch_dids {
-                    let txs = sent_txs_by_did.entry(did).or_default();
-                    if !txs.contains(&tx_id) {
-                        txs.push(tx_id);
-                    }
+                    sent_tokens_by_did
+                        .entry(did)
+                        .or_default()
+                        .push(std::sync::Arc::clone(&token));
                 }
                 for key in sent_data_keys {
                     self.record_peer_entry_push_sent(
@@ -657,7 +665,7 @@ impl SwarmTransport {
                         key,
                         completed_at_ms,
                         owner_epoch,
-                        Some(tx_id),
+                        Some(&token),
                     )?;
                 }
             } else {
@@ -670,12 +678,12 @@ impl SwarmTransport {
             reverse_repairs,
             &needs_reverse_did,
             &incomplete_dids,
-            &sent_txs_by_did,
+            &sent_tokens_by_did,
         )
     }
 
-    /// Record permanent dominance for candidates needing no reverse push and provisional
-    /// `tx_ids`-bound dominance for candidates whose reverse batches were all queued.
+    /// Record permanent dominance (fenced by `owner_epoch`) for candidates needing no reverse push
+    /// and provisional token-bound dominance for candidates whose reverse batches were all queued.
     fn record_reverse_reconcile_dominance(
         &self,
         sender: Did,
@@ -683,7 +691,7 @@ impl SwarmTransport {
         reverse_repairs: &[ReverseReconcileCandidate],
         needs_reverse_did: &std::collections::BTreeSet<Did>,
         incomplete_dids: &std::collections::BTreeSet<Did>,
-        sent_txs_by_did: &BTreeMap<Did, Vec<uuid::Uuid>>,
+        sent_tokens_by_did: &BTreeMap<Did, Vec<std::sync::Arc<crate::dht::SendAdmissionToken>>>,
     ) -> Result<()> {
         for candidate in reverse_repairs {
             if !needs_reverse_did.contains(&candidate.entry.did) {
@@ -692,9 +700,10 @@ impl SwarmTransport {
                     candidate.key,
                     candidate.remote_digest,
                     candidate.stored_digest,
+                    Some(owner_epoch),
                 )?;
             } else if !incomplete_dids.contains(&candidate.entry.did) {
-                if let Some(tx_ids) = sent_txs_by_did.get(&candidate.entry.did) {
+                if let Some(tokens) = sent_tokens_by_did.get(&candidate.entry.did) {
                     let recorded_at_ms = self.now_ms();
                     self.dht.record_provisional_dominated_reconcile_digest(
                         sender,
@@ -702,7 +711,7 @@ impl SwarmTransport {
                         (candidate.remote_digest, candidate.stored_digest),
                         owner_epoch,
                         recorded_at_ms,
-                        tx_ids.clone(),
+                        tokens,
                     )?;
                 }
             }
