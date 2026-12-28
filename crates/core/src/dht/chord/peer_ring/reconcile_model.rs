@@ -584,6 +584,7 @@ pub(super) fn precheck_sketch(
     sessions: &ReconcileSessions,
     session_key: &(Did, ReconcileScope),
     sketch: &EntryReconcileSketch,
+    resume_after: Option<Did>,
     now_ms: u128,
 ) -> Result<SketchPrecheck> {
     if sketch.fingerprint.is_empty_set() {
@@ -632,7 +633,6 @@ pub(super) fn precheck_sketch(
                     fallback_pages_remaining: None,
                 });
             }
-            let resume_after = sessions.fallback_cursor(session_key);
             let Some(active) = sessions.get_active(session_key) else {
                 return Ok(SketchPrecheck::Settled {
                     session: store_initial_fallback(sketch.fingerprint, resume_after, now_ms),

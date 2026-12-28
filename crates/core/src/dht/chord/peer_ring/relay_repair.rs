@@ -651,7 +651,7 @@ impl PeerRing {
     /// atomically under `reconcile_cooldowns -> reconcile_sessions`. Returns `Ok(None)` only for
     /// a duplicate round-0 retry (`Settled { reply: Some(_) }`) while a cursor-changing request is
     /// still pending, so valid fallback continuations and changed-fingerprint offers proceed at once.
-    fn precheck_reconcile_sketch(
+    pub(super) fn precheck_reconcile_sketch(
         &self,
         session_key: &(Did, ReconcileScope),
         sketch: &EntryReconcileSketch,
@@ -669,7 +669,18 @@ impl PeerRing {
         if cooldowns.expire_pending_cursor_transitions(*session_key, &mut sessions, sample) {
             cooldowns.bump_session_revision(*session_key);
         }
-        let precheck = reconcile_model::precheck_sketch(&sessions, session_key, sketch, now_ms)?;
+        // Resolve the confirmed resume frontier BEFORE `precheck_sketch` so both nonzero
+        // changed-fingerprint fallback restarts and post-TTL peeling restarts after saturation
+        // rollback use the confirmed cursor (never a speculative pending cursor or `None`).
+        let resume_after = cooldowns
+            .confirmed_resume_cursor(session_key)
+            .unwrap_or_else(|| {
+                sessions.fallback_cursor(session_key).or_else(|| {
+                    super::reconcile_session_commit::active_fallback_after(&sessions, session_key)
+                })
+            });
+        let precheck =
+            reconcile_model::precheck_sketch(&sessions, session_key, sketch, resume_after, now_ms)?;
         let is_round_zero_offer = matches!(sketch.payload, ReconcilePayload::Symbols {
             start_index: 0,
             ..
@@ -684,9 +695,6 @@ impl PeerRing {
         {
             return Ok(None);
         }
-        let resume_after = cooldowns
-            .confirmed_resume_cursor(session_key)
-            .unwrap_or_else(|| sessions.fallback_cursor(session_key));
         Ok(Some((
             precheck,
             resume_after,

@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use super::cooldown_table::CancelPendingOutcome;
 use super::cooldown_table::CooldownSample;
 use super::cooldown_table::SendAdmissionToken;
 use super::reconcile_cooldowns::ReconcileCooldowns;
@@ -222,33 +223,30 @@ impl PendingCursorChains {
             let mut i = 0;
             while let Some(entry) = chain.get(i) {
                 if now_ms.saturating_sub(entry.recorded_at_ms) >= ttl_ms {
-                    // An irrevocable transfer (`FIRST_FRAME_CLAIMED`) can still succeed or fail
-                    // terminally: retain its transition in `chain` and `send_keys` until terminal
-                    // settlement rather than prematurely discarding its cursor progress.
-                    if entry.token.is_first_frame_claimed() {
-                        i += 1;
-                        continue;
-                    }
-                    if !entry.token.cancel_if_pending() {
-                        if entry.token.is_admitted() {
+                    match entry.token.cancel_if_pending() {
+                        CancelPendingOutcome::Admitted => {
                             for confirmed in chain.drain(..=i) {
                                 self.send_keys.remove(&confirmed.send_id);
                             }
                             i = 0;
                             continue;
                         }
-                        if entry.token.is_first_frame_claimed() {
+                        CancelPendingOutcome::FirstFrameClaimed => {
+                            // Irrevocable on the wire: retain in `chain`/`send_keys` until
+                            // terminal settlement rather than discarding its cursor progress.
                             i += 1;
                             continue;
                         }
-                    }
-                    let removed = chain.remove(i);
-                    self.send_keys.remove(&removed.send_id);
-                    if let Some(next) = chain.get_mut(i) {
-                        next.previous_cursor = removed.previous_cursor;
-                        next.previous_active_fallback = removed.previous_active_fallback;
-                    } else {
-                        expired_tail = Some(removed);
+                        CancelPendingOutcome::Cancelled => {
+                            let removed = chain.remove(i);
+                            self.send_keys.remove(&removed.send_id);
+                            if let Some(next) = chain.get_mut(i) {
+                                next.previous_cursor = removed.previous_cursor;
+                                next.previous_active_fallback = removed.previous_active_fallback;
+                            } else {
+                                expired_tail = Some(removed);
+                            }
+                        }
                     }
                 } else {
                     i += 1;
@@ -413,7 +411,10 @@ fn active_fallback_snapshot(
 }
 
 /// Return the active fallback session's `expected_after` frontier for `key`, if any.
-fn active_fallback_after(sessions: &ReconcileSessions, key: &(Did, ReconcileScope)) -> Option<Did> {
+pub(super) fn active_fallback_after(
+    sessions: &ReconcileSessions,
+    key: &(Did, ReconcileScope),
+) -> Option<Did> {
     active_fallback_snapshot(sessions, key).map(|s| s.expected_after)
 }
 

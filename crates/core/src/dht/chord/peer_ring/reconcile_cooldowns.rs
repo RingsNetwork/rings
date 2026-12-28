@@ -1417,14 +1417,48 @@ mod tests {
         ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&terminal_token))
             .unwrap();
 
-        let sessions = ring.reconcile_sessions.lock().unwrap();
+        {
+            let sessions = ring.reconcile_sessions.lock().unwrap();
+            assert!(matches!(
+                sessions.entries.get(&key).map(|s| &s.phase),
+                Some(SessionPhase::Fallback {
+                    expected_after: Some(after),
+                    pages_remaining: 63,
+                }) if after == &cursor_a
+            ));
+        }
+
+        // Now send an actual subsequent round-0 offer AFTER the restored `updated_at_ms` (1_000)
+        // has expired past `RECONCILE_SESSION_IDLE_TTL_MS`: `precheck_reconcile_sketch` enters
+        // `NeedsLocalItems` and MUST preserve `cursor_a` as `resume_after` instead of `None`.
+        let post_ttl_offer = crate::dht::reconcile::EntryReconcileSketch {
+            scope: ReconcileScope::AffineStorage,
+            fingerprint: crate::algebra::SetFingerprint::of_items([
+                crate::algebra::ReconcileItem::new(
+                    Did::from(0x77u32),
+                    Did::from(0x77u32),
+                    [7u8; 32],
+                ),
+            ]),
+            payload: crate::dht::reconcile::ReconcilePayload::Symbols {
+                start_index: 0,
+                symbols: crate::dht::reconcile::SymbolWindow::try_from_vec(vec![
+                    crate::algebra::CodedSymbol::default(),
+                ])
+                .unwrap(),
+            },
+        };
+        let (precheck, resume_after, _) = ring
+            .precheck_reconcile_sketch(&key, &post_ttl_offer, 1_000 + RECONCILE_SESSION_IDLE_TTL_MS)
+            .unwrap()
+            .expect("post-TTL round-0 offer must proceed");
         assert!(matches!(
-            sessions.entries.get(&key).map(|s| &s.phase),
-            Some(SessionPhase::Fallback {
-                expected_after: Some(after),
-                pages_remaining: 63,
-            }) if after == &cursor_a
+            precheck,
+            super::super::reconcile_model::SketchPrecheck::NeedsLocalItems {
+                fallback_pages_remaining: None
+            }
         ));
+        assert_eq!(resume_after, Some(cursor_a));
     }
 
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
@@ -1619,17 +1653,25 @@ mod tests {
         assert_eq!(sessions.fallback_cursor(&key), Some(delivered_cursor));
 
         // Verify hardware-atomic mutual exclusion between `try_claim_first_frame` and
-        // `cancel_if_pending`, plus rollback of an unclaimed first frame.
+        // `cancel_if_pending` (returning single-observation `CancelPendingOutcome`), plus rollback
+        // of an unclaimed first frame.
         let tok_a = SendAdmissionToken::new();
         assert_eq!(tok_a.try_claim_first_frame(), Some(true));
-        assert!(!tok_a.cancel_if_pending());
+        assert_eq!(
+            tok_a.cancel_if_pending(),
+            super::super::cooldown_table::CancelPendingOutcome::FirstFrameClaimed
+        );
         tok_a.rollback_first_frame_claim();
-        assert!(tok_a.cancel_if_pending());
+        assert_eq!(
+            tok_a.cancel_if_pending(),
+            super::super::cooldown_table::CancelPendingOutcome::Cancelled
+        );
         assert_eq!(tok_a.try_claim_first_frame(), None);
 
         // A `FIRST_FRAME_CLAIMED` transition at TTL must be retained until terminal settlement
         // (neither rolled back nor evicted from `send_keys`), while
-        // `has_unexpired_pending_cursor_transition` becomes `false` so round-0 restarts unblock.
+        // `has_unexpired_pending_cursor_transition` becomes `false` so round-0 restarts unblock
+        // and nonzero changed-fingerprint prechecks use the confirmed cursor `prev_cursor`.
         let claimed_send = Arc::new(SendAdmissionToken::new());
         assert_eq!(claimed_send.try_claim_first_frame(), Some(true));
         let key2 = (Did::from(0x47u32), ReconcileScope::AffineStorage);
@@ -1653,6 +1695,47 @@ mod tests {
         assert!(cooldowns.has_pending_cursor_transition(&key2));
         assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key2, at_ttl2));
         assert_eq!(sessions.fallback_cursor(&key2), Some(delivered_cursor));
+        let confirmed_resume = cooldowns
+            .confirmed_resume_cursor(&key2)
+            .unwrap_or_else(|| sessions.fallback_cursor(&key2));
+        assert_eq!(confirmed_resume, Some(prev_cursor));
+        let nonzero_changed = crate::dht::reconcile::EntryReconcileSketch {
+            scope: ReconcileScope::AffineStorage,
+            fingerprint: crate::algebra::SetFingerprint::of_items([
+                crate::algebra::ReconcileItem::new(
+                    Did::from(0x88u32),
+                    Did::from(0x88u32),
+                    [8u8; 32],
+                ),
+            ]),
+            payload: crate::dht::reconcile::ReconcilePayload::Symbols {
+                start_index: 4,
+                symbols: crate::dht::reconcile::SymbolWindow::try_from_vec(vec![
+                    crate::algebra::CodedSymbol::default(),
+                ])
+                .unwrap(),
+            },
+        };
+        let precheck = super::super::reconcile_model::precheck_sketch(
+            &sessions,
+            &key2,
+            &nonzero_changed,
+            confirmed_resume,
+            at_ttl2.now_ms,
+        )
+        .unwrap();
+        assert!(matches!(
+            precheck,
+            super::super::reconcile_model::SketchPrecheck::Settled {
+                reply: Some(crate::dht::reconcile::EntryReconcileRequest {
+                    continuation: crate::dht::reconcile::ReconcileContinuation::FallbackItems {
+                        after,
+                    },
+                    ..
+                }),
+                ..
+            } if after == Some(prev_cursor)
+        ));
         // Terminal confirmation still finds and clears the retained transition cleanly.
         cooldowns.confirm_pending_cursor_rollback(claimed_send.id());
         assert!(!cooldowns.has_pending_cursor_transition(&key2));

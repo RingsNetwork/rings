@@ -46,6 +46,17 @@ impl PeerEpochFence {
     }
 }
 
+/// Outcome of atomically attempting to cancel a pending [`SendAdmissionToken`] on TTL expiry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CancelPendingOutcome {
+    /// Transitioned `PENDING -> CANCELLED` (or already `CANCELLED`).
+    Cancelled,
+    /// Already `FIRST_FRAME_CLAIMED` (irrevocable on the wire; retain until terminal settlement).
+    FirstFrameClaimed,
+    /// Already `ADMITTED` (delivered on the wire; treat as confirmed rather than rolling back).
+    Admitted,
+}
+
 /// Atomic lifecycle state of a single detached cooldown-tracked outbound send.
 #[derive(Debug)]
 pub(crate) struct SendAdmissionToken {
@@ -112,16 +123,20 @@ impl SendAdmissionToken {
         self.state.store(Self::CANCELLED, Ordering::Release);
     }
 
-    /// Cancel this send only if it is still `PENDING` (first frame not yet claimed/admitted).
-    pub(super) fn cancel_if_pending(&self) -> bool {
-        self.state
-            .compare_exchange(
-                Self::PENDING,
-                Self::CANCELLED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+    /// Atomically cancel this send only if it is still `PENDING`, returning the single observed
+    /// state on CAS failure so callers distinguish `FirstFrameClaimed`, `Admitted`, and `Cancelled`
+    /// without racy follow-up loads.
+    pub(super) fn cancel_if_pending(&self) -> CancelPendingOutcome {
+        match self.state.compare_exchange(
+            Self::PENDING,
+            Self::CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(Self::CANCELLED) => CancelPendingOutcome::Cancelled,
+            Err(Self::FIRST_FRAME_CLAIMED) => CancelPendingOutcome::FirstFrameClaimed,
+            Err(_) => CancelPendingOutcome::Admitted,
+        }
     }
 
     /// Atomically claim first-frame admission (`PENDING -> FIRST_FRAME_CLAIMED`) mutually
@@ -153,11 +168,6 @@ impl SendAdmissionToken {
     /// Return whether this send has already been admitted.
     pub(super) fn is_admitted(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::ADMITTED
-    }
-
-    /// Return whether this send has irrevocably claimed its first frame and awaits settlement.
-    pub(super) fn is_first_frame_claimed(&self) -> bool {
-        self.state.load(Ordering::Acquire) == Self::FIRST_FRAME_CLAIMED
     }
 
     /// Return whether this send has already been cancelled or dropped.

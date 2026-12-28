@@ -28,7 +28,7 @@ fn pure_receiver_step_with_pin(
 ) -> Result<Option<EntryReconcileRequest>> {
     let key = (peer, sketch.scope);
     let resume_after = sessions.fallback_cursor(&key);
-    let plan = match precheck_sketch(sessions, &key, sketch, now_ms)? {
+    let plan = match precheck_sketch(sessions, &key, sketch, resume_after, now_ms)? {
         SketchPrecheck::Settled { session, reply } => {
             sessions.apply(key, pinned, session);
             return Ok(reply);
@@ -152,7 +152,7 @@ fn law_active_session_never_stutters_silently_on_round_zero_offer() -> Result<()
         };
         visited_frontiers.push(next_index);
         for dt in [0_u128, 1_000, 30_000, RECONCILE_SESSION_IDLE_TTL_MS - 1] {
-            match precheck_sketch(&sessions, &key, &sketch_0, t0 + dt)? {
+            match precheck_sketch(&sessions, &key, &sketch_0, None, t0 + dt)? {
                 SketchPrecheck::Settled {
                     session: SessionEffect::Unchanged,
                     reply: Some(retry_req),
@@ -175,7 +175,7 @@ fn law_active_session_never_stutters_silently_on_round_zero_offer() -> Result<()
             RECONCILE_SESSION_IDLE_TTL_MS + 5_000,
         ] {
             assert!(matches!(
-                precheck_sketch(&sessions, &key, &sketch_0, t0 + dt)?,
+                precheck_sketch(&sessions, &key, &sketch_0, None, t0 + dt)?,
                 SketchPrecheck::NeedsLocalItems {
                     fallback_pages_remaining: None
                 }
@@ -350,7 +350,7 @@ fn law_unsolicited_or_non_advancing_fallback_pages_terminate_without_storage_io(
     // 1. Unsolicited Fallback with no session -> Settled(None), zero DB reads.
     let mut sessions = ReconcileSessions::default();
     assert!(matches!(
-        precheck_sketch(&sessions, &key, &one_item_more(2), now_ms)?,
+        precheck_sketch(&sessions, &key, &one_item_more(2), None, now_ms)?,
         SketchPrecheck::Settled {
             session: SessionEffect::Unchanged,
             reply: None
@@ -367,7 +367,7 @@ fn law_unsolicited_or_non_advancing_fallback_pages_terminate_without_storage_io(
     // Repeating `one_item_more(2)` or regressing `one_item_more(1)` settles with `None` before DB read!
     for stale_idx in [1_u32, 2_u32] {
         assert!(matches!(
-            precheck_sketch(&sessions, &key, &one_item_more(stale_idx), now_ms)?,
+            precheck_sketch(&sessions, &key, &one_item_more(stale_idx), None, now_ms)?,
             SketchPrecheck::Settled {
                 session: SessionEffect::Unchanged,
                 reply: None
