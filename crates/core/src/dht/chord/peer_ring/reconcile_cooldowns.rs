@@ -24,13 +24,11 @@ use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
 
-/// Short retry cooldown (30 s) for an unanswered divergent `AffineStorage` pull request, well
-/// below the 90 s registration freshness window so a backpressure-deferred answer retries promptly.
-pub(super) const AFFINE_DIVERGENT_PULL_RETRY_COOLDOWN_MS: u128 = 30_000;
-
-/// Full steady-state cooldown (180 s) once an inbound `EntrySync::Push` from the same peer
-/// actually reconciles the divergent `AffineStorage` key.
-pub(super) const AFFINE_DIVERGENT_PULL_COOLDOWN_MS: u128 = 180_000;
+/// Cooldown (30 s) before re-pulling an already-held divergent `AffineStorage` key from the same
+/// peer. Matches the 30 s default registry heartbeat cadence and stays strictly within the 90 s
+/// descriptor freshness window so a replica relying on affine reconciliation never loses live
+/// registrants while still capping per-key anti-entropy pulls during hot-key churn.
+pub(super) const AFFINE_DIVERGENT_PULL_COOLDOWN_MS: u128 = 30_000;
 
 /// Cooldown before resending an additive data-entry push to the same `(peer, placement_key)` and
 /// retry bound for unconfirmed provisional reverse-repair dominance witnesses.
@@ -169,12 +167,12 @@ struct ProvisionalDominated {
 /// monotonic peer topology-epoch counters.
 #[derive(Debug, Default)]
 pub(super) struct ReconcileCooldowns {
-    /// Active divergent `AffineStorage` pull cooldowns (primary + key-specific overflow),
-    /// starting at the 30 s retry window and promoted to 180 s once an inbound push reconciles.
+    /// Active divergent `AffineStorage` pull cooldowns (primary + key-specific overflow), bounded
+    /// to 30 s so failed answers, reverse-repair retries, and registry heartbeats stay fresh.
     divergent_pulls: TwoTierCooldownTable<
         MAX_DIVERGENT_PULL_COOLDOWNS,
         MAX_OVERFLOW_DIVERGENT_PULL_COOLDOWNS,
-        AFFINE_DIVERGENT_PULL_RETRY_COOLDOWN_MS,
+        AFFINE_DIVERGENT_PULL_COOLDOWN_MS,
     >,
     /// Active additive data-entry push cooldowns (primary + key-specific overflow).
     peer_entry_pushes: TwoTierCooldownTable<
@@ -633,39 +631,6 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?
             .is_divergent_pull_cooled_down(peer, key, sample))
-    }
-
-    /// Promote an outstanding, unexpired divergent pull cooldown for `(peer, key)` to the full
-    /// 180 s steady-state cooldown once an inbound `EntrySync::Push` from `peer` reconciles `key`.
-    ///
-    /// Validates `sender_guard` atomically under `reconcile_cooldowns` so a stale batch from a
-    /// replaced peer never promotes the replacement peer's unanswered pull.
-    pub(crate) fn confirm_reconciled_pull(
-        &self,
-        peer: Did,
-        key: Did,
-        now_ms: u128,
-        sender_guard: Option<&PeerTransitionGuard>,
-    ) -> Result<()> {
-        let sample = self.cooldown_clock_reading(now_ms);
-        let mut cooldowns = self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        if sender_guard.is_some_and(PeerTransitionGuard::is_invalidated) {
-            return Ok(());
-        }
-        let mono_ms = cooldowns.elapsed_clock.advance(sample);
-        if let Some(owner_epoch) = cooldowns.active_peer_epoch(peer) {
-            cooldowns.divergent_pulls.promote_confirmed(
-                peer,
-                key,
-                mono_ms,
-                owner_epoch,
-                AFFINE_DIVERGENT_PULL_COOLDOWN_MS,
-            );
-        }
-        Ok(())
     }
 
     /// Record that divergent pulls for already-held `(peer, keys)` were queued under `token` at

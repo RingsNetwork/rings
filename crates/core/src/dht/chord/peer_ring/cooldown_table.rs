@@ -170,10 +170,6 @@ const fn survives_prune(sent_at_ms: u128, now_ms: u128, cooldown_ms: u128) -> bo
 struct CooldownEntry {
     /// Globally unique peer topology epoch for all timestamps in this entry.
     owner_epoch: u64,
-    /// Active cooldown duration (ms) for this entry (may be upgraded on reconciliation).
-    cooldown_ms: u128,
-    /// True only while an unexpired pull recorded via `record` is still awaiting its first answer.
-    awaiting_answer: bool,
     /// Latest confirmed (non-revocable) send timestamp (ms), if any.
     confirmed_at_ms: Option<u128>,
     /// Active provisional detached sends `(sent_at_ms, send_id)`.
@@ -182,66 +178,45 @@ struct CooldownEntry {
 
 impl CooldownEntry {
     /// Create a new cooldown entry with a single confirmed or provisional stamp.
-    fn new(now_ms: u128, owner_epoch: u64, send_id: Option<u64>, cooldown_ms: u128) -> Self {
+    fn new(now_ms: u128, owner_epoch: u64, send_id: Option<u64>) -> Self {
         let mut entry = Self {
             owner_epoch,
-            cooldown_ms,
-            awaiting_answer: false,
             confirmed_at_ms: None,
             provisional: Vec::new(),
         };
-        entry.record(now_ms, owner_epoch, send_id, cooldown_ms);
+        entry.record(now_ms, owner_epoch, send_id);
         entry
     }
 
     /// Return whether any confirmed or provisional stamp in this entry is active at `now_ms`.
-    fn is_active(&self, now_ms: u128, current_owner_epoch: u64) -> bool {
+    fn is_active(&self, now_ms: u128, current_owner_epoch: u64, cooldown_ms: u128) -> bool {
         self.owner_epoch == current_owner_epoch
             && (self
                 .confirmed_at_ms
-                .is_some_and(|ts| is_within_cooldown(ts, now_ms, self.cooldown_ms))
+                .is_some_and(|ts| is_within_cooldown(ts, now_ms, cooldown_ms))
                 || self
                     .provisional
                     .iter()
-                    .any(|&(ts, _)| is_within_cooldown(ts, now_ms, self.cooldown_ms)))
+                    .any(|&(ts, _)| is_within_cooldown(ts, now_ms, cooldown_ms)))
     }
 
     /// Drop expired timestamps and return `true` if any active stamp remains.
-    fn prune(&mut self, now_ms: u128) -> bool {
+    fn prune(&mut self, now_ms: u128, cooldown_ms: u128) -> bool {
         if self
             .confirmed_at_ms
-            .is_some_and(|ts| !survives_prune(ts, now_ms, self.cooldown_ms))
+            .is_some_and(|ts| !survives_prune(ts, now_ms, cooldown_ms))
         {
             self.confirmed_at_ms = None;
         }
         self.provisional
-            .retain(|&(ts, _)| survives_prune(ts, now_ms, self.cooldown_ms));
-        let alive = self.confirmed_at_ms.is_some() || !self.provisional.is_empty();
-        if !alive {
-            self.awaiting_answer = false;
-        }
-        alive
-    }
-
-    /// Consume an outstanding, unexpired pull and upgrade it to a confirmed stamp with at least
-    /// `new_cooldown_ms` duration; ignores expired or already-confirmed entries.
-    fn promote_confirmed(&mut self, now_ms: u128, owner_epoch: u64, new_cooldown_ms: u128) {
-        if !self.prune(now_ms) || !self.awaiting_answer || !self.is_active(now_ms, owner_epoch) {
-            return;
-        }
-        self.awaiting_answer = false;
-        self.cooldown_ms = self.cooldown_ms.max(new_cooldown_ms);
-        self.confirmed_at_ms = Some(self.confirmed_at_ms.map_or(now_ms, |prev| prev.max(now_ms)));
+            .retain(|&(ts, _)| survives_prune(ts, now_ms, cooldown_ms));
+        self.confirmed_at_ms.is_some() || !self.provisional.is_empty()
     }
 
     /// Revoke only provisional stamps matching `send_id`, returning `true` if any stamp remains.
     fn revoke_send(&mut self, send_id: u64) -> bool {
         self.provisional.retain(|&(_, id)| id != send_id);
-        let alive = self.confirmed_at_ms.is_some() || !self.provisional.is_empty();
-        if !alive {
-            self.awaiting_answer = false;
-        }
-        alive
+        self.confirmed_at_ms.is_some() || !self.provisional.is_empty()
     }
 
     /// Promote any provisional stamp matching `send_id` into the confirmed (non-revocable) stamp,
@@ -265,19 +240,12 @@ impl CooldownEntry {
     }
 
     /// Record a confirmed (`send_id: None`) or provisional (`send_id: Some(..)`) send at `now_ms`.
-    fn record(&mut self, now_ms: u128, owner_epoch: u64, send_id: Option<u64>, cooldown_ms: u128) {
-        let had_active = self.confirmed_at_ms.is_some() || !self.provisional.is_empty();
-        if self.owner_epoch != owner_epoch || !had_active {
-            // Reset duration when starting a new epoch or after all prior stamps expired, so a
-            // previously promoted 180 s entry reverts to the 30 s retry window on its next pull.
+    fn record(&mut self, now_ms: u128, owner_epoch: u64, send_id: Option<u64>) {
+        if self.owner_epoch != owner_epoch {
             self.owner_epoch = owner_epoch;
-            self.cooldown_ms = cooldown_ms;
             self.confirmed_at_ms = None;
             self.provisional.clear();
-        } else {
-            self.cooldown_ms = self.cooldown_ms.max(cooldown_ms);
         }
-        self.awaiting_answer = true;
         match send_id {
             None => {
                 self.confirmed_at_ms =
@@ -388,7 +356,8 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
     ) {
         if self.overflow.len() >= OVERFLOW_CAP && !*overflow_pruned {
             let before = self.overflow.len();
-            self.overflow.retain(|_, existing| existing.prune(now_ms));
+            self.overflow
+                .retain(|_, existing| existing.prune(now_ms, COOLDOWN_MS));
             if self.overflow.len() != before {
                 self.overflow_order
                     .retain(|k| self.overflow.contains_key(k));
@@ -409,29 +378,11 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
     pub(super) fn is_active(&self, peer: Did, key: Did, now_ms: u128, current_epoch: u64) -> bool {
         let map_key = (peer, key);
         if let Some(entry) = self.primary.get(&map_key) {
-            return entry.is_active(now_ms, current_epoch);
+            return entry.is_active(now_ms, current_epoch, COOLDOWN_MS);
         }
         self.overflow
             .get(&map_key)
-            .is_some_and(|entry| entry.is_active(now_ms, current_epoch))
-    }
-
-    /// Upgrade an already-tracked `(peer, key)` cooldown to confirmed with `new_cooldown_ms`
-    /// without allocating any new slot for untracked keys.
-    pub(super) fn promote_confirmed(
-        &mut self,
-        peer: Did,
-        key: Did,
-        now_ms: u128,
-        owner_epoch: u64,
-        new_cooldown_ms: u128,
-    ) {
-        let map_key = (peer, key);
-        if let Some(entry) = self.primary.get_mut(&map_key) {
-            entry.promote_confirmed(now_ms, owner_epoch, new_cooldown_ms);
-        } else if let Some(entry) = self.overflow.get_mut(&map_key) {
-            entry.promote_confirmed(now_ms, owner_epoch, new_cooldown_ms);
-        }
+            .is_some_and(|entry| entry.is_active(now_ms, current_epoch, COOLDOWN_MS))
     }
 
     /// Record a batch of keys for `peer` at `now_ms`, updating existing keys in O(log N) and
@@ -450,17 +401,18 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         for &placement_key in keys {
             let key = (peer, placement_key);
             if let Some(existing) = self.primary.get_mut(&key) {
-                existing.prune(now_ms);
-                existing.record(now_ms, owner_epoch, send_id, COOLDOWN_MS);
+                existing.prune(now_ms, COOLDOWN_MS);
+                existing.record(now_ms, owner_epoch, send_id);
             } else if let Some(existing) = self.overflow.get_mut(&key) {
-                existing.prune(now_ms);
-                existing.record(now_ms, owner_epoch, send_id, COOLDOWN_MS);
+                existing.prune(now_ms, COOLDOWN_MS);
+                existing.record(now_ms, owner_epoch, send_id);
             } else {
                 if self.primary.len() >= PRIMARY_CAP && !primary_pruned {
-                    self.primary.retain(|_, entry| entry.prune(now_ms));
+                    self.primary
+                        .retain(|_, entry| entry.prune(now_ms, COOLDOWN_MS));
                     primary_pruned = true;
                 }
-                let entry = CooldownEntry::new(now_ms, owner_epoch, send_id, COOLDOWN_MS);
+                let entry = CooldownEntry::new(now_ms, owner_epoch, send_id);
                 if self.primary.len() < PRIMARY_CAP {
                     self.primary.insert(key, entry);
                 } else {
@@ -538,8 +490,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             } else if let Some(entry) = self.overflow.get_mut(&key) {
                 entry.confirm_send_at(send_id, indexed.sent_at_ms, indexed.owner_epoch);
             } else if survives_prune(indexed.sent_at_ms, now_ms, COOLDOWN_MS) {
-                let confirmed =
-                    CooldownEntry::new(indexed.sent_at_ms, indexed.owner_epoch, None, COOLDOWN_MS);
+                let confirmed = CooldownEntry::new(indexed.sent_at_ms, indexed.owner_epoch, None);
                 if self.primary.len() < PRIMARY_CAP {
                     self.primary.insert(key, confirmed);
                 } else {

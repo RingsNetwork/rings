@@ -29,6 +29,49 @@ use crate::swarm::transport::outbound::OutboundCompletion;
 use crate::swarm::transport::timeouts::OUTBOUND_PAYLOAD_CLEANUP_GRACE;
 use crate::swarm::transport::AdmittedConnection;
 
+/// Optional detached-admission, peer-epoch fence, and terminal cooldown context passed into
+/// `SwarmTransport::prepare_outbound_transfer`.
+pub(super) struct TransferAdmission {
+    /// Optional detached first-frame admission coordinator.
+    pub(super) detached: Option<crate::swarm::transport::outbound::DetachedAdmission>,
+    /// Optional peer-epoch fence enforced through async send preparation and frame admission.
+    pub(super) expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+    /// Optional terminal cooldown guard settled once all chunks succeed or fail.
+    pub(super) terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
+}
+
+impl TransferAdmission {
+    /// Construct a tracked-send admission context with an optional peer-epoch fence.
+    pub(super) fn tracked(expected_peer_epoch: Option<crate::dht::PeerEpochFence>) -> Self {
+        Self {
+            detached: None,
+            expected_peer_epoch,
+            terminal_cooldown: None,
+        }
+    }
+
+    /// Construct a detached-send admission context with optional epoch fence and cooldown guard.
+    pub(super) fn detached(
+        detached: crate::swarm::transport::outbound::DetachedAdmission,
+        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
+    ) -> Self {
+        Self {
+            detached: Some(detached),
+            expected_peer_epoch,
+            terminal_cooldown,
+        }
+    }
+
+    /// Construct a detached-only admission context with no epoch fence or cooldown guard.
+    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+    pub(super) fn detached_only(
+        detached: crate::swarm::transport::outbound::DetachedAdmission,
+    ) -> Self {
+        Self::detached(detached, None, None)
+    }
+}
+
 /// What a submitted transfer's completion is: published later by the worker, or settled at
 /// submission because the worker was gone.
 pub(super) enum TransferReceipt {

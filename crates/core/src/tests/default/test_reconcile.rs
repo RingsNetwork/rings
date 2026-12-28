@@ -1095,38 +1095,12 @@ async fn test_divergent_affine_pull_is_cooled_down_while_missing_keys_pull_immed
         "missing key must not be delayed by divergent pull cooldown"
     );
 
-    // Unanswered divergent pull uses the short 30 s retry window so a backpressure-deferred
-    // answer recovers well before the 90 s registration freshness window.
-    let wanted_retry = peel_wanted(now_ms + 31_000, true).await?;
+    // Once the 30 s cooldown elapses (strictly within the 90 s registration freshness window),
+    // `hot_slot` becomes eligible to pull again.
+    let wanted_3 = peel_wanted(now_ms + 31_000, true).await?;
     assert!(
-        wanted_retry.contains(&hot_slot),
-        "unanswered divergent pull must retry after 30 s retry window"
-    );
-
-    // Once `node_b` actually reconciles `hot_slot` from `node_a`, its cooldown promotes to the
-    // full 180 s steady-state window (and repeated pushes must not keep extending it).
-    node_b
-        .dht()
-        .confirm_reconciled_pull(node_a.did(), hot_slot, now_ms + 31_000, None)?;
-    node_b
-        .dht()
-        .confirm_reconciled_pull(node_a.did(), hot_slot, now_ms + 115_000, None)?;
-    bump_a_slot(500_000).await?;
-    let wanted_reconciled = peel_wanted(now_ms + 120_000, true).await?;
-    assert!(
-        !wanted_reconciled.contains(&hot_slot),
-        "reconciled divergent pull must stay throttled for the full 180 s steady-state cooldown"
-    );
-
-    // Once the 180 s cooldown elapses from the first confirmation, `hot_slot` becomes eligible
-    // again AND resets back to the 30 s retry window if that next pull goes unanswered.
-    let wanted_3 = peel_wanted(now_ms + 212_000, true).await?;
-    assert!(wanted_3.contains(&hot_slot));
-    bump_a_slot(600_000).await?;
-    let wanted_4 = peel_wanted(now_ms + 243_000, true).await?;
-    assert!(
-        wanted_4.contains(&hot_slot),
-        "second unanswered pull after confirmed 180 s expiry must revert to 30 s retry window"
+        wanted_3.contains(&hot_slot),
+        "divergent pull must become eligible again after 30 s cooldown"
     );
     Ok(())
 }

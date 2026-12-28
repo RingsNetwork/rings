@@ -447,20 +447,6 @@ impl<'data> StorageSyncBatch<'data> {
             .await
         {
             Ok(stored) => {
-                if self.sender != transport.dht.did
-                    && !stored.kind.is_relay_inbox()
-                    && !self.sender_epoch_invalidated
-                {
-                    // Promote any outstanding 30 s divergent-pull retry cooldown for `(sender, key)`
-                    // to 180 s, fenced atomically to `sender_guard` so a replaced peer's stale batch
-                    // never promotes the replacement's unanswered pull.
-                    transport.dht.confirm_reconciled_pull(
-                        self.sender,
-                        key,
-                        self.now_ms,
-                        self.sender_guard.as_ref(),
-                    )?;
-                }
                 if let Some(remote_digest) = remote_digest {
                     let stored_digest = ReconcileItem::of_entry(key, &stored)?.digest;
                     if stored_digest != remote_digest {
