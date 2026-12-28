@@ -20,6 +20,7 @@ use super::cooldown_table::PeerEpochFence;
 use super::cooldown_table::SendAdmissionToken;
 use super::cooldown_table::TwoTierCooldownTable;
 use super::reconcile_model::ReconcileSessions;
+use super::reconcile_model::SessionEffect;
 use super::reconcile_model::SessionPhase;
 use super::PeerRing;
 use crate::dht::reconcile::ReconcileScope;
@@ -940,8 +941,24 @@ impl PeerRing {
     }
 }
 
+/// Return whether `effect` supersedes saved fallback pagination state for its session key.
+///
+/// A fresh `SessionPhase::Peeling` restart leaves `fallback_cursors` untouched, so any pending
+/// rollback from an earlier in-flight fallback request must remain armed until that request settles.
+pub(super) const fn effect_supersedes_fallback_cursor(effect: &SessionEffect) -> bool {
+    matches!(
+        effect,
+        SessionEffect::Remove
+            | SessionEffect::ExhaustedFallback { .. }
+            | SessionEffect::Store {
+                phase: SessionPhase::Fallback { .. },
+                ..
+            }
+    )
+}
+
 /// Restore the pre-send fallback cursor ONLY if `sessions`'s saved cursor still equals
-/// `rollback.applied_cursor` (and, for cursor removal, no newer active session was created),
+/// `rollback.applied_cursor` (and, for cursor removal, no newer fallback session was created),
 /// never overwriting newer session progress.
 fn restore_fallback_cursor_if_matching(
     sessions: &mut ReconcileSessions,
@@ -950,7 +967,12 @@ fn restore_fallback_cursor_if_matching(
     if sessions.fallback_cursor(&rollback.key) != rollback.applied_cursor {
         return;
     }
-    if rollback.applied_cursor.is_none() && sessions.entries.contains_key(&rollback.key) {
+    if rollback.applied_cursor.is_none()
+        && matches!(
+            sessions.entries.get(&rollback.key).map(|s| &s.phase),
+            Some(SessionPhase::Fallback { .. })
+        )
+    {
         return;
     }
     match rollback.previous_cursor {
@@ -1097,5 +1119,57 @@ mod tests {
             allow_rollback_rebase: false,
         };
         assert!(!cooldowns.is_peer_entry_push_cooled_down(peer, hot_overflow_key, None, t2));
+    }
+
+    /// A peeling restart (changed fingerprint) leaves `fallback_cursors` untouched and must NOT
+    /// invalidate a pending rollback from an earlier in-flight fallback request; cancelling that
+    /// earlier request must still restore the prior fallback cursor while keeping the peeling
+    /// session intact.
+    #[test]
+    fn test_peeling_restart_preserves_pending_fallback_cursor_rollback() {
+        let peer = Did::from(0x42u32);
+        let key = (peer, ReconcileScope::AffineStorage);
+        let prev_cursor = Did::from(0x10u32);
+        let advanced_cursor = Did::from(0x20u32);
+        let mut sessions = ReconcileSessions::default();
+        let mut cooldowns = ReconcileCooldowns::default();
+
+        // 1. Prior fallback cursor at `prev_cursor`, then a pending fallback request advances it
+        //    to `advanced_cursor` and registers its rollback.
+        sessions.put_fallback_cursor(key, prev_cursor, true);
+        sessions.put_fallback_cursor(key, advanced_cursor, true);
+        let fallback_send = SendAdmissionToken::new();
+        cooldowns.record_pending_cursor_rollback(fallback_send.id(), PendingCursorRollback {
+            key,
+            pinned: true,
+            previous_cursor: Some(prev_cursor),
+            applied_cursor: Some(advanced_cursor),
+        });
+
+        // 2. A round-0 peeling sketch with a changed fingerprint stores a Peeling session without
+        //    touching `fallback_cursors` or superseding `fallback_send`'s rollback.
+        let peeling_effect = super::super::reconcile_model::SessionEffect::Store {
+            remote_fingerprint: crate::algebra::SetFingerprint::EMPTY,
+            phase: SessionPhase::Peeling(Box::new(crate::algebra::RibltDecoder::from_local_items(
+                std::iter::empty(),
+            ))),
+            updated_at_ms: 1_000,
+        };
+        assert!(!effect_supersedes_fallback_cursor(&peeling_effect));
+        sessions.apply(key, true, peeling_effect);
+        assert_eq!(sessions.fallback_cursor(&key), Some(advanced_cursor));
+        assert!(sessions.entries.contains_key(&key));
+
+        // 3. The earlier fallback request cancels before frame admission: rollback restores
+        //    `prev_cursor` while leaving the active Peeling session intact.
+        let rollback = cooldowns
+            .take_pending_cursor_rollback(fallback_send.id())
+            .expect("peeling restart must preserve pending fallback rollback");
+        restore_fallback_cursor_if_matching(&mut sessions, rollback);
+        assert_eq!(sessions.fallback_cursor(&key), Some(prev_cursor));
+        assert!(matches!(
+            sessions.entries.get(&key).map(|s| &s.phase),
+            Some(SessionPhase::Peeling(_))
+        ));
     }
 }

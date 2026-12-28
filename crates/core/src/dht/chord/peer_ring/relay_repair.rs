@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use super::reconcile_cooldowns::effect_supersedes_fallback_cursor;
 use super::reconcile_cooldowns::PeerTransitionGuard;
 use super::reconcile_model;
 use super::reconcile_model::ReconcileRoundPlan;
@@ -212,7 +213,9 @@ impl PeerRing {
             return Ok(false);
         }
         if !matches!(effect, SessionEffect::Unchanged) {
-            cooldowns.invalidate_pending_cursor_rollbacks(key);
+            if effect_supersedes_fallback_cursor(&effect) {
+                cooldowns.invalidate_pending_cursor_rollbacks(key);
+            }
             self.reconcile_sessions
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?
@@ -633,7 +636,10 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         let prev_cursor = sessions.fallback_cursor(&deferred.session_key);
-        if !matches!(deferred.effect, SessionEffect::Unchanged) {
+        // Only invalidate prior fallback-cursor rollbacks when this effect actually supersedes
+        // fallback pagination state; a fresh peeling restart leaves `fallback_cursors` untouched
+        // so a cancelling fallback request can still restore its undelivered page's cursor.
+        if effect_supersedes_fallback_cursor(&deferred.effect) {
             cooldowns.invalidate_pending_cursor_rollbacks(deferred.session_key);
         }
         sessions.apply(deferred.session_key, deferred.pinned, deferred.effect);

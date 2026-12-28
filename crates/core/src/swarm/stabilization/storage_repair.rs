@@ -212,14 +212,57 @@ impl Stabilizer {
     }
 
     /// Record repair and per-key push cooldowns for a completed tracked `AdditiveRepair` send.
+    /// Arm a provisional per-key push cooldown BEFORE a tracked `PhysicalOwner` repair becomes
+    /// visible on the wire so an early reverse-repair reply cannot bounce another push; the
+    /// returned guard promotes the stamp on completion or revokes it on cancellation/failure/drop.
+    fn arm_tracked_push_cooldown(
+        &self,
+        destination: crate::dht::StorageSyncDestination,
+        expected_route: Option<crate::swarm::transport::CooldownRoute>,
+        pushed_data_keys: &[Did],
+    ) -> Result<Option<crate::dht::DetachedSendWatchGuard>> {
+        let (crate::dht::StorageSyncDestination::PhysicalOwner(peer), Some(route)) =
+            (destination, expected_route)
+        else {
+            return Ok(None);
+        };
+        if pushed_data_keys.is_empty() {
+            return Ok(None);
+        }
+        let hop_epoch = route
+            .1
+            .filter(|&(hop, _)| hop != peer && hop != self.dht.did);
+        let token = std::sync::Arc::new(match hop_epoch {
+            Some((hop, he)) => {
+                crate::dht::SendAdmissionToken::for_peer_epoch_pair(peer, route.0, hop, he)
+            }
+            None => crate::dht::SendAdmissionToken::for_peer_epoch(peer, route.0),
+        });
+        let guard = self.dht.detached_send_watch_guard(
+            peer,
+            uuid::Uuid::nil(),
+            Some(std::sync::Arc::clone(&token)),
+        );
+        self.transport.record_peer_entry_pushes_sent_with_hop(
+            peer,
+            pushed_data_keys,
+            self.transport.now_ms(),
+            route.0,
+            hop_epoch,
+            Some(&token),
+        )?;
+        Ok(Some(guard))
+    }
+
+    /// Record repair-delivery cooldown and settle the pre-armed provisional per-key push cooldown
+    /// after a tracked storage repair succeeds.
     fn record_sent_storage_repair_cooldowns(
         &self,
         cursor: crate::dht::StorageSyncDeliveryCursor,
-        destination: crate::dht::StorageSyncDestination,
         topology_epoch: u64,
         now_ms: i64,
         expected: (crate::swarm::transport::CooldownRoute, u64),
-        pushed_data_keys: &[Did],
+        mut push_guard: Option<crate::dht::DetachedSendWatchGuard>,
     ) -> Result<()> {
         let (expected_route, expected_ownership) = expected;
         let completed_at_ms = self.transport.now_ms_i64().max(now_ms);
@@ -231,19 +274,8 @@ impl Stabilizer {
             expected_ownership,
         )?;
         if recorded {
-            if let crate::dht::StorageSyncDestination::PhysicalOwner(peer) = destination {
-                let completed_u128 = self.transport.now_ms();
-                let hop_epoch = expected_route
-                    .1
-                    .filter(|&(hop, _)| hop != peer && hop != self.dht.did);
-                self.transport.record_peer_entry_pushes_sent_with_hop(
-                    peer,
-                    pushed_data_keys,
-                    completed_u128,
-                    expected_route.0,
-                    hop_epoch,
-                    None,
-                )?;
+            if let Some(mut guard) = push_guard.take() {
+                guard.finish_admitted();
             }
         }
         Ok(())
@@ -288,6 +320,8 @@ impl Stabilizer {
             self.pin_and_capture_repair_route(purpose, destination, &cursor, next_hop)?;
         let expected_route = _pinned_route.as_ref().map(|(route, _, _)| *route);
         let expected_ownership = _pinned_route.as_ref().map_or(0, |(_, fp, _)| *fp);
+        let push_guard =
+            self.arm_tracked_push_cooldown(destination, expected_route, &pushed_data_keys)?;
         tracing::debug!(
             target: "rings_core::dht::stabilization",
             local = %self.dht.did,
@@ -306,11 +340,10 @@ impl Stabilizer {
                 if let Some(expected_route) = expected_route {
                     self.record_sent_storage_repair_cooldowns(
                         cursor,
-                        destination,
                         topology_epoch,
                         now_ms,
                         (expected_route, expected_ownership),
-                        &pushed_data_keys,
+                        push_guard,
                     )?;
                 }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]

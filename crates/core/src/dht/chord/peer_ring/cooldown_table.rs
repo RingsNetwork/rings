@@ -615,14 +615,28 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 &active_epoch,
             );
         }
-        self.overflow.get(&map_key).is_some_and(|entry| {
-            entry.is_active(
+        if let Some(entry) = self.overflow.get(&map_key) {
+            return entry.is_active(
                 now_ms,
                 current_epoch,
                 COOLDOWN_MS,
                 Some(expected_hop),
                 &active_epoch,
-            )
+            );
+        }
+        // Consult indexed pending detached sends on a cache miss so overflow eviction under
+        // saturation never drops active suppression for an in-flight send.
+        self.pending_by_key.get(&map_key).is_some_and(|ids| {
+            ids.iter().any(|id| {
+                self.pending_index.get(id).is_some_and(|indexed| {
+                    indexed.owner_epoch == current_epoch
+                        && indexed.hop_epoch.map(|(h, _)| h) == expected_hop
+                        && indexed
+                            .hop_epoch
+                            .is_none_or(|(h, ep)| active_epoch(h) == Some(ep))
+                        && is_within_cooldown(indexed.sent_at_ms, now_ms, COOLDOWN_MS)
+                })
+            })
         })
     }
 
