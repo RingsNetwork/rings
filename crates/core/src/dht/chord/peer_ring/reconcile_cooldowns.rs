@@ -30,9 +30,11 @@ use crate::error::Result;
 /// registrants while still capping per-key anti-entropy pulls during hot-key churn.
 pub(super) const AFFINE_DIVERGENT_PULL_COOLDOWN_MS: u128 = 30_000;
 
-/// Cooldown before resending an additive data-entry push to the same `(peer, placement_key)` and
-/// retry bound for unconfirmed provisional reverse-repair dominance witnesses.
-pub(super) const PEER_ENTRY_PUSH_COOLDOWN_MS: u128 = 180_000;
+/// Cooldown (30 s) before resending an additive data-entry push to the same `(peer, placement_key)`
+/// and retry bound for unconfirmed provisional reverse-repair dominance witnesses. Matches the
+/// 30 s default registry heartbeat cadence so asymmetric-edge reverse repairs stay strictly within
+/// the 90 s descriptor freshness window while still breaking concurrent-write ping-pong loops.
+pub(super) const PEER_ENTRY_PUSH_COOLDOWN_MS: u128 = 30_000;
 
 /// Maximum number of `(peer, placement_key)` divergent-pull cooldowns tracked simultaneously.
 ///

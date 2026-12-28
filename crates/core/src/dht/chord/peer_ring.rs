@@ -505,9 +505,18 @@ impl PeerRing {
                 .copied()
                 .collect();
             if bridged_changed {
-                let old_bridged: BTreeSet<Did> = topology.state.bridged.keys().copied().collect();
-                let new_bridged: BTreeSet<Did> = next.state.bridged.keys().copied().collect();
-                changed.extend(old_bridged.symmetric_difference(&new_bridged).copied());
+                // Include added/removed bridged owners AND retained owners whose forwarding bridge
+                // changed so per-key push cooldowns and provisional dominance reset on bridge swap.
+                for (&owner, old_bridge) in &topology.state.bridged {
+                    if next.state.bridged.get(&owner) != Some(old_bridge) {
+                        changed.insert(owner);
+                    }
+                }
+                for (&owner, new_bridge) in &next.state.bridged {
+                    if topology.state.bridged.get(&owner) != Some(new_bridge) {
+                        changed.insert(owner);
+                    }
+                }
             }
             changed
         } else {

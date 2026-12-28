@@ -305,6 +305,9 @@ pub(super) struct TwoTierCooldownTable<
     overflow_order: VecDeque<(Did, Did)>,
     /// Index from pending detached `send_id` to its recorded cooldown keys and timestamp.
     pending_index: BTreeMap<u64, IndexedProvisionalSend>,
+    /// Recording-order queue `(sent_at_ms, send_id)` so expired pending indexes prune in
+    /// timestamp order (O(1) amortized) even when lower-ID tokens record after higher-ID tokens.
+    pending_order: VecDeque<(u128, u64)>,
 }
 
 impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128> Default
@@ -316,6 +319,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             overflow: BTreeMap::new(),
             overflow_order: VecDeque::new(),
             pending_index: BTreeMap::new(),
+            pending_order: VecDeque::new(),
         }
     }
 }
@@ -425,22 +429,39 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
         if let (Some(id), Some(list)) = (send_id, indexed_keys) {
             if !list.is_empty() {
-                // `send_id` is globally monotonic and `sent_at_ms` is monotonically non-decreasing,
-                // so popping expired entries from the front is O(1) amortized (no full-map scan).
-                while let Some((&oldest_id, oldest)) = self.pending_index.first_key_value() {
-                    if survives_prune(oldest.sent_at_ms, now_ms, COOLDOWN_MS) {
+                // `pending_order` is appended in monotonic `ElapsedClock` recording order, so
+                // popping expired/settled entries from the front is exact and O(1) amortized
+                // regardless of async token allocation order.
+                while let Some(&(sent_at_ms, oldest_id)) = self.pending_order.front() {
+                    if !self.pending_index.contains_key(&oldest_id) {
+                        self.pending_order.pop_front();
+                        continue;
+                    }
+                    if survives_prune(sent_at_ms, now_ms, COOLDOWN_MS) {
                         break;
                     }
-                    self.pending_index.remove(&oldest_id);
+                    self.pending_order.pop_front();
+                    if self.pending_index.get(&oldest_id).is_some_and(|indexed| {
+                        !survives_prune(indexed.sent_at_ms, now_ms, COOLDOWN_MS)
+                    }) {
+                        self.pending_index.remove(&oldest_id);
+                    }
                 }
+                let mut inserted = false;
                 self.pending_index
                     .entry(id)
                     .and_modify(|existing| existing.keys.extend(list.iter().copied()))
-                    .or_insert(IndexedProvisionalSend {
-                        sent_at_ms: now_ms,
-                        owner_epoch,
-                        keys: list,
+                    .or_insert_with(|| {
+                        inserted = true;
+                        IndexedProvisionalSend {
+                            sent_at_ms: now_ms,
+                            owner_epoch,
+                            keys: list,
+                        }
                     });
+                if inserted {
+                    self.pending_order.push_back((now_ms, id));
+                }
             }
         }
     }
