@@ -86,9 +86,9 @@ pub(super) async fn handle_reconcile_sketch(
 ) -> Result<()> {
     let ctx = context.payload();
     let origin = ctx.transaction.origin();
-    // Observe `origin`'s active epoch BEFORE reading `get_connection` so a disconnect between
-    // the connection check and sketch admission is caught by the epoch fence.
-    let epoch_before = handler.dht.observe_peer_topology_epoch(origin)?;
+    // Register an ephemeral per-peer transition guard BEFORE reading `get_connection` so a
+    // disconnect of `origin` is caught while unrelated peer churn never discards first sketches.
+    let origin_guard = handler.dht.watch_peer_transitions(origin)?;
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(origin).is_some();
     let Some(ingested) = handler
@@ -98,7 +98,7 @@ pub(super) async fn handle_reconcile_sketch(
             sketch,
             handler.transport.storage_redundancy(),
             peer_connected,
-            Some(epoch_before),
+            Some(&origin_guard),
             context.now_ms(),
         )
         .await?
@@ -136,10 +136,9 @@ pub(super) async fn handle_reconcile_request(
 ) -> Result<()> {
     let ctx = context.payload();
     let requester = ctx.transaction.origin();
-    // Observe `requester`'s active epoch BEFORE reading `get_connection` and commit it
-    // synchronously on admission (before async storage reads) so unrelated peer churn during
-    // storage reads never discards the repair answer or continuation sketch.
-    let epoch_before = handler.dht.observe_peer_topology_epoch(requester)?;
+    // Register an ephemeral per-peer transition guard BEFORE reading `get_connection` and commit
+    // `requester`'s epoch synchronously on admission so unrelated peer churn never affects it.
+    let requester_guard = handler.dht.watch_peer_transitions(requester)?;
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(requester).is_some();
     let (copies, next_sketch, owner_epoch) = handler
@@ -149,7 +148,7 @@ pub(super) async fn handle_reconcile_request(
             request,
             handler.transport.storage_redundancy(),
             peer_connected,
-            Some(epoch_before),
+            Some(&requester_guard),
             context.now_ms(),
         )
         .await?;

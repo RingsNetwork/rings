@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use super::cooldown_table::SendAdmissionToken;
-use super::reconcile_cooldowns::PeerEpochObservation;
+use super::reconcile_cooldowns::PeerTransitionGuard;
 use super::reconcile_model;
 use super::reconcile_model::ReconcileRoundPlan;
 use super::reconcile_model::SessionEffect;
@@ -331,22 +331,18 @@ impl PeerRing {
 
     /// Atomically capture `(snapshot, pinned, origin_epoch)` for an inbound sketch.
     ///
-    /// Uses `pre_connection_epoch` (captured before `get_connection` when supplied by the handler)
-    /// without allocating before `classify_sketch_peer`, so rejected sketches from unseen peers
-    /// never evict another peer's epoch/cooldowns and a disconnect between `get_connection` and
-    /// classification is rejected cleanly.
+    /// Uses `pre_connection_guard` (registered before `get_connection` when supplied by the
+    /// handler) without allocating before `classify_sketch_peer`, so rejected sketches from unseen
+    /// peers never evict another peer's epoch/cooldowns, unrelated peer churn never discards a
+    /// first sketch, and a disconnect of `sender` itself is rejected cleanly.
     fn admit_sketch_with_epoch(
         &self,
         sender: Did,
         scope: ReconcileScope,
         redundancy: u16,
         peer_connected: bool,
-        pre_connection_epoch: Option<PeerEpochObservation>,
+        pre_connection_guard: Option<&PeerTransitionGuard>,
     ) -> Result<Option<(Option<StorageTargetSnapshot>, bool, u64)>> {
-        let epoch_before = match pre_connection_epoch {
-            Some(observation) => observation,
-            None => self.observe_peer_topology_epoch(sender)?,
-        };
         let snapshot = matches!(scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
             .transpose()?;
@@ -360,8 +356,14 @@ impl PeerRing {
         else {
             return Ok(None);
         };
-        let Some(origin_epoch) = self.commit_admitted_peer_epoch(sender, epoch_before)? else {
-            return Ok(None);
+        let origin_epoch = match pre_connection_guard {
+            Some(guard) => {
+                let Some(epoch) = self.commit_watched_peer_epoch(sender, guard)? else {
+                    return Ok(None);
+                };
+                epoch
+            }
+            None => self.peer_topology_epoch(sender)?,
         };
         Ok(Some((snapshot, pinned, origin_epoch)))
     }
@@ -749,7 +751,7 @@ impl PeerRing {
         sketch: &EntryReconcileSketch,
         redundancy: u16,
         peer_connected: bool,
-        pre_connection_epoch: Option<PeerEpochObservation>,
+        pre_connection_guard: Option<&PeerTransitionGuard>,
         now_ms: u128,
     ) -> Result<Option<IngestedReconcileSketch>> {
         let now_ms = self.read_epoch_ms_for(now_ms);
@@ -758,7 +760,7 @@ impl PeerRing {
             sketch.scope,
             redundancy,
             peer_connected,
-            pre_connection_epoch,
+            pre_connection_guard,
         )?
         else {
             return Ok(None);
@@ -905,7 +907,7 @@ impl PeerRing {
         request: &EntryReconcileRequest,
         redundancy: u16,
         peer_connected: bool,
-        pre_connection_epoch: Option<PeerEpochObservation>,
+        pre_connection_guard: Option<&PeerTransitionGuard>,
         now_ms: u128,
     ) -> Result<(Vec<PlacedEntry>, Option<EntryReconcileSketch>, Option<u64>)> {
         let now_ms = self.read_epoch_ms_for(now_ms);
@@ -923,8 +925,8 @@ impl PeerRing {
         }
         let owner_epoch =
             if request.scope == ReconcileScope::AffineStorage && !request.wanted_keys.is_empty() {
-                match pre_connection_epoch {
-                    Some(obs) => self.commit_admitted_peer_epoch(requester, obs)?,
+                match pre_connection_guard {
+                    Some(guard) => self.commit_watched_peer_epoch(requester, guard)?,
                     None => Some(self.peer_topology_epoch(requester)?),
                 }
             } else {

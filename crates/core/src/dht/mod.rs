@@ -30,6 +30,7 @@ pub(crate) use chord::LookupSettlement;
 pub(crate) use chord::OperateRoute;
 pub use chord::PeerRing;
 pub use chord::PeerRingAction;
+pub(crate) use chord::PeerTransitionGuard;
 pub(crate) use chord::PlacementLookup;
 pub use chord::RemoteAction as PeerRingRemoteAction;
 pub use chord::RemovalRecord;

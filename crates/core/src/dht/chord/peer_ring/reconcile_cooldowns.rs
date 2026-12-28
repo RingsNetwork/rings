@@ -12,7 +12,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Weak;
 
 use super::cooldown_table::CooldownSample;
 use super::cooldown_table::ElapsedClock;
@@ -57,20 +56,36 @@ const MAX_PROVISIONAL_DOMINATED: usize = 256;
 /// Maximum per-peer topology-epoch counters tracked simultaneously.
 const MAX_PEER_TOPOLOGY_EPOCHS: usize = 512;
 
-/// Non-allocating pre-admission observation of a peer's topology epoch.
+/// RAII guard tracking whether a specific `peer` underwent a topology transition while an
+/// operation (sketch admission, reconcile answer, or storage-sync batch) was in flight.
 ///
-/// Captures either the peer's active epoch (unaffected by unrelated peer churn) or the global
-/// membership generation when the peer has no allocated epoch yet, so `commit_admitted_peer_epoch`
-/// can detect any intervening transition without retaining slots for departing peers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PeerEpochObservation {
-    /// Peer already had an active topology epoch.
-    Active(u64),
-    /// Peer had no allocated epoch at `membership_gen`.
-    Absent {
-        /// Global count of `bump_peer_epoch` invalidations observed when the peer was absent.
-        membership_gen: u64,
-    },
+/// Allocates zero retained `peer_epochs` slots and automatically removes its registration (and
+/// empty per-peer bucket) from `ReconcileCooldowns::in_flight_watchers` on drop, error, or
+/// cancellation.
+pub(crate) struct PeerTransitionGuard {
+    /// Owning ring whose `reconcile_cooldowns` holds this watcher registration.
+    ring: Arc<PeerRing>,
+    /// Observed peer identity.
+    peer: Did,
+    /// Unique watcher registration ID for O(1)-per-peer removal on drop.
+    id: u64,
+    /// Set to `true` atomically under `reconcile_cooldowns` if `peer` transitions.
+    invalidated: Arc<AtomicBool>,
+}
+
+impl PeerTransitionGuard {
+    /// Return whether `peer` transitioned since this guard was created.
+    pub(super) fn is_invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for PeerTransitionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut cooldowns) = self.ring.reconcile_cooldowns.lock() {
+            cooldowns.unwatch_peer_transitions(self.peer, self.id);
+        }
+    }
 }
 
 /// Provisional semilattice-dominance witness bound to every detached reverse-repair `send_id`
@@ -112,18 +127,15 @@ pub(super) struct ReconcileCooldowns {
     provisional_dominated_order: VecDeque<(Did, Did)>,
     /// Globally monotonic allocator for non-zero peer topology epochs (never reused after eviction).
     next_peer_epoch: u64,
-    /// Monotonic counter incremented on every `bump_peer_epoch` invalidation so absent-peer
-    /// observations detect intervening membership transitions without retaining departed peers.
-    membership_gen: u64,
     /// Current non-zero topology epoch per peer, allocated on first observation and bumped on
     /// real membership transitions (join/remove/acted leave).
     peer_epochs: BTreeMap<Did, u64>,
     /// Insertion-order queue bounding `peer_epochs` at [`MAX_PEER_TOPOLOGY_EPOCHS`].
     peer_epoch_order: VecDeque<Did>,
-    /// Ephemeral per-sender transition flags for currently running `StorageSyncBatch`es so
-    /// batches detect sender-specific transitions without allocating retained peer epochs or
-    /// falsely invalidating on unrelated peer churn.
-    in_flight_watchers: BTreeMap<Did, Vec<Weak<AtomicBool>>>,
+    /// Monotonic allocator for ephemeral [`PeerTransitionGuard`] registrations.
+    next_watcher_id: u64,
+    /// Ephemeral per-peer transition flags for currently running operations, cleaned up on `Drop`.
+    in_flight_watchers: BTreeMap<Did, Vec<(u64, Arc<AtomicBool>)>>,
     /// Elapsed-time monotonic projection shared by all reconcile/push cooldowns and dominance expiry.
     elapsed_clock: ElapsedClock,
 }
@@ -162,55 +174,38 @@ impl ReconcileCooldowns {
         self.peer_epochs.get(&peer).copied()
     }
 
-    /// Non-allocating observation of `peer`'s current epoch (or `membership_gen` if absent).
-    pub(super) fn observe_peer_epoch(&self, peer: Did) -> PeerEpochObservation {
-        match self.active_peer_epoch(peer) {
-            Some(epoch) => PeerEpochObservation::Active(epoch),
-            None => PeerEpochObservation::Absent {
-                membership_gen: self.membership_gen,
-            },
-        }
-    }
-
-    /// Commit an admitted peer's epoch iff `observation` is still valid; returns `None` if an
-    /// intervening membership transition invalidated the observation.
-    pub(super) fn commit_observed_peer_epoch(
-        &mut self,
-        peer: Did,
-        observation: PeerEpochObservation,
-    ) -> Option<u64> {
-        match observation {
-            PeerEpochObservation::Active(expected) => {
-                (self.active_peer_epoch(peer) == Some(expected)).then_some(expected)
-            }
-            PeerEpochObservation::Absent { membership_gen } => {
-                if self.membership_gen != membership_gen {
-                    return None;
-                }
-                // Reuse any epoch concurrently allocated for `peer` while `membership_gen`
-                // remained unchanged (no membership transition occurred).
-                Some(self.peer_topology_epoch(peer))
-            }
-        }
-    }
-
-    /// Register an ephemeral per-peer transition flag (auto-pruned when dropped) without
-    /// allocating a retained `peer_epochs` slot.
-    pub(super) fn watch_peer_transitions(&mut self, peer: Did) -> Arc<AtomicBool> {
+    /// Register an ephemeral per-peer transition flag without allocating a retained epoch slot.
+    fn register_peer_watcher(&mut self, peer: Did) -> (u64, Arc<AtomicBool>) {
+        self.next_watcher_id = self.next_watcher_id.saturating_add(1);
+        let id = self.next_watcher_id;
         let flag = Arc::new(AtomicBool::new(false));
-        let entry = self.in_flight_watchers.entry(peer).or_default();
-        entry.retain(|weak| weak.strong_count() > 0);
-        entry.push(Arc::downgrade(&flag));
-        flag
+        self.in_flight_watchers
+            .entry(peer)
+            .or_default()
+            .push((id, Arc::clone(&flag)));
+        (id, flag)
     }
 
-    /// Atomically check `invalidated` and allocate/reuse `peer`'s topology epoch only when needed.
+    /// Remove an expired watcher registration and drop the peer bucket once empty.
+    fn unwatch_peer_transitions(&mut self, peer: Did, id: u64) {
+        let remove_bucket = if let Some(watchers) = self.in_flight_watchers.get_mut(&peer) {
+            watchers.retain(|(wid, _)| *wid != id);
+            watchers.is_empty()
+        } else {
+            false
+        };
+        if remove_bucket {
+            self.in_flight_watchers.remove(&peer);
+        }
+    }
+
+    /// Atomically check `guard` and allocate/reuse `peer`'s topology epoch only when needed.
     pub(super) fn commit_watched_peer_epoch(
         &mut self,
         peer: Did,
-        invalidated: &AtomicBool,
+        guard: &PeerTransitionGuard,
     ) -> Option<u64> {
-        if invalidated.load(Ordering::Acquire) {
+        if guard.is_invalidated() {
             return None;
         }
         Some(self.peer_topology_epoch(peer))
@@ -222,14 +217,11 @@ impl ReconcileCooldowns {
         if peers.is_empty() {
             return;
         }
-        self.membership_gen = self.membership_gen.saturating_add(1);
         let mut had_retained = BTreeSet::new();
         for &peer in peers {
             if let Some(watchers) = self.in_flight_watchers.remove(&peer) {
-                for weak in watchers {
-                    if let Some(flag) = weak.upgrade() {
-                        flag.store(true, Ordering::Release);
-                    }
+                for (_, flag) in watchers {
+                    flag.store(true, Ordering::Release);
                 }
             }
             if self.peer_epochs.remove(&peer).is_some() {
@@ -482,49 +474,35 @@ impl PeerRing {
             .active_peer_epoch(peer))
     }
 
-    /// Register an ephemeral per-peer transition flag without allocating a retained epoch slot.
-    pub(crate) fn watch_peer_transitions(&self, peer: Did) -> Result<Arc<AtomicBool>> {
-        Ok(self
+    /// Register an ephemeral RAII per-peer transition guard without allocating a retained epoch.
+    pub(crate) fn watch_peer_transitions(
+        self: &Arc<Self>,
+        peer: Did,
+    ) -> Result<PeerTransitionGuard> {
+        let (id, invalidated) = self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .watch_peer_transitions(peer))
+            .register_peer_watcher(peer);
+        Ok(PeerTransitionGuard {
+            ring: Arc::clone(self),
+            peer,
+            id,
+            invalidated,
+        })
     }
 
-    /// Atomically allocate/reuse `peer`'s epoch iff its ephemeral transition flag was not tripped.
+    /// Atomically allocate/reuse `peer`'s epoch iff `guard` did not observe `peer` transition.
     pub(crate) fn commit_watched_peer_epoch(
         &self,
         peer: Did,
-        invalidated: &AtomicBool,
+        guard: &PeerTransitionGuard,
     ) -> Result<Option<u64>> {
         Ok(self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .commit_watched_peer_epoch(peer, invalidated))
-    }
-
-    /// Observe `peer`'s current epoch or global membership generation without allocating.
-    pub(crate) fn observe_peer_topology_epoch(&self, peer: Did) -> Result<PeerEpochObservation> {
-        Ok(self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .observe_peer_epoch(peer))
-    }
-
-    /// Commit an admitted peer's epoch iff `observation` is still valid (allocating only after
-    /// admission succeeds); returns `Ok(None)` if an intervening transition invalidated it.
-    pub(crate) fn commit_admitted_peer_epoch(
-        &self,
-        peer: Did,
-        observation: PeerEpochObservation,
-    ) -> Result<Option<u64>> {
-        Ok(self
-            .reconcile_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .commit_observed_peer_epoch(peer, observation))
+            .commit_watched_peer_epoch(peer, guard))
     }
 
     /// Return whether a divergent pull of already-held `(peer, key)` is inside its cooldown window.

@@ -188,9 +188,10 @@ pub(crate) struct StorageSyncBatch<'data> {
     /// The authenticated sender of the batch (its transaction signer), for the relocation law of
     /// relay inboxes.
     sender: Did,
-    /// Ephemeral sender-specific transition flag set by `bump_peer_epochs` if `sender` leaves or
-    /// changes membership during validation/persistence (zero retained epoch allocation).
-    sender_invalidated: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Ephemeral RAII sender-specific transition guard set by `bump_peer_epochs` if `sender`
+    /// leaves or changes membership during validation/persistence (zero retained epoch allocation,
+    /// auto-removed on drop).
+    sender_guard: Option<crate::dht::PeerTransitionGuard>,
     /// Lazily committed sender epoch allocated only once a persisted entry needs dominance/repair.
     committed_sender_epoch: Option<u64>,
     /// True once `sender_invalidated` was observed tripped during this batch.
@@ -227,7 +228,7 @@ impl<'data> StorageSyncBatch<'data> {
         Self {
             now_ms,
             sender,
-            sender_invalidated: None,
+            sender_guard: None,
             committed_sender_epoch: None,
             sender_epoch_invalidated: false,
             introducer,
@@ -242,12 +243,9 @@ impl<'data> StorageSyncBatch<'data> {
         }
     }
 
-    /// Attach an ephemeral sender-specific transition watcher before validation/persistence.
-    fn with_sender_watcher(
-        mut self,
-        sender_invalidated: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
-        self.sender_invalidated = Some(sender_invalidated);
+    /// Attach an ephemeral RAII sender-specific transition guard before validation/persistence.
+    fn with_sender_guard(mut self, sender_guard: crate::dht::PeerTransitionGuard) -> Self {
+        self.sender_guard = Some(sender_guard);
         self
     }
 
@@ -261,12 +259,12 @@ impl<'data> StorageSyncBatch<'data> {
         if let Some(epoch) = self.committed_sender_epoch {
             return Ok(Some(epoch));
         }
-        let Some(ref invalidated) = self.sender_invalidated else {
+        let Some(ref guard) = self.sender_guard else {
             return Ok(None);
         };
         match transport
             .dht
-            .commit_watched_peer_epoch(self.sender, invalidated)?
+            .commit_watched_peer_epoch(self.sender, guard)?
         {
             Some(epoch) => {
                 self.committed_sender_epoch = Some(epoch);
@@ -466,7 +464,7 @@ impl<'data> StorageSyncBatch<'data> {
                                 });
                             }
                         } else if !self.sender_epoch_invalidated {
-                            let expected_epoch = if self.sender_invalidated.is_some() {
+                            let expected_epoch = if self.sender_guard.is_some() {
                                 self.resolve_sender_epoch(transport)?
                             } else {
                                 None
@@ -638,12 +636,12 @@ impl SwarmTransport {
             true => Principal::Custody,
             false => introducer,
         };
-        // Register an ephemeral sender-specific transition watcher before validation so rejected
-        // or identical batches allocate zero peer epochs and unrelated peer churn during yields
-        // never suppresses valid reverse repairs.
-        let sender_watcher = self.dht.watch_peer_transitions(sender)?;
+        // Register an ephemeral RAII sender-specific transition guard before validation so
+        // rejected/identical batches allocate zero peer epochs, unrelated peer churn never
+        // suppresses valid reverse repairs, and the guard cleans itself up on drop.
+        let sender_guard = self.dht.watch_peer_transitions(sender)?;
         StorageSyncBatch::new(msg, sender, introducer, self.now_ms())
-            .with_sender_watcher(sender_watcher)
+            .with_sender_guard(sender_guard)
             .run(self)
             .await
     }
@@ -667,10 +665,12 @@ impl SwarmTransport {
         if self.get_connection(sender).is_none() {
             return Ok(());
         }
-        // Use the `owner_epoch` captured before the inbound batch persisted its entries so any
-        // peer replacement during batch persistence or reverse dispatch invalidates both
-        // permanent and provisional dominance witnesses.
+        // Use the `owner_epoch` captured before the inbound batch persisted its entries and
+        // discard stale work immediately if `sender` was already replaced.
         let owner_epoch = first.owner_epoch;
+        if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
+            return Ok(());
+        }
         let redundancy = self.storage_redundancy();
         let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
         let mut needs_reverse_did = std::collections::BTreeSet::new();
@@ -714,6 +714,9 @@ impl SwarmTransport {
                 .map(|placed| placed.key)
                 .collect();
             push.data = eligible;
+            if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
+                return Ok(());
+            }
             let token = std::sync::Arc::new(crate::dht::SendAdmissionToken::new());
             let tracked_egress = egress.with_admission_token(&token);
             let outcome = self

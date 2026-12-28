@@ -85,6 +85,7 @@ use relay_custody::RelayHolderHints;
 mod cooldown_table;
 mod reconcile_cooldowns;
 pub(crate) use cooldown_table::SendAdmissionToken;
+pub(crate) use reconcile_cooldowns::PeerTransitionGuard;
 mod reconcile_model;
 pub(crate) use reconcile_model::build_initial_reconcile_sketch;
 /// Thin effect shell binding [`reconcile_model`] to [`PeerRing`] storage and locks (#1381).
