@@ -541,11 +541,12 @@ fn precheck_fallback(
             }
             let first_key = page.items().first().map(|item| item.key);
             let last_key = page.items().last().map(|item| item.key);
-            // Allow wraparound to the start of the key space on an initial resumed page OR when a
-            // changed snapshot genuinely shrank at/below `expected_after` (`last_key <= cursor`),
-            // rejecting overlapping reordered pages (`first_key <= cursor < last_key`).
+            // Allow wraparound on an initial resumed page or a genuinely shrunk changed snapshot
+            // (`last_key < cursor` for `More`, `last_key <= cursor` for `Last`).
             let is_valid_changed_wrap = active.remote_fingerprint != remote_fingerprint
-                && expected_after.is_some_and(|cursor| last_key.is_some_and(|k| k <= cursor));
+                && matches!((*expected_after, last_key, page), (Some(c), Some(k), FallbackPage::More(_)) if k < c)
+                || (active.remote_fingerprint != remote_fingerprint
+                    && matches!((*expected_after, last_key, page), (Some(c), Some(k), FallbackPage::Last(_)) if k <= c));
             let allow_wraparound =
                 *pages_remaining == MAX_RECONCILE_FALLBACK_PAGES || is_valid_changed_wrap;
             if !allow_wraparound

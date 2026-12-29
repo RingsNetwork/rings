@@ -575,6 +575,7 @@ impl ReconcileCooldowns {
         {
             entry.insert(confirmed_entry);
         }
+        let mut session_mutated = false;
         if chain_emptied {
             match confirmed_entry {
                 Some((after, pages)) => {
@@ -591,6 +592,7 @@ impl ReconcileCooldowns {
                             if *expected_after != Some(after) {
                                 *expected_after = Some(after);
                                 *pages_remaining = pages;
+                                session_mutated = true;
                             }
                             self.peeling_resume_cursors.remove(&key);
                             reconciled_active = true;
@@ -609,6 +611,7 @@ impl ReconcileCooldowns {
                                 },
                                 updated_at_ms: snapshot.updated_at_ms,
                             });
+                            session_mutated = true;
                         }
                     }
                 }
@@ -616,11 +619,15 @@ impl ReconcileCooldowns {
                     sessions.remove_fallback_cursor(&key);
                     if sessions.entries.contains_key(&key) {
                         self.peeling_resume_cursors.insert(key, None);
+                        session_mutated = true;
                     } else {
                         self.peeling_resume_cursors.remove(&key);
                     }
                 }
             }
+        }
+        if session_mutated {
+            self.bump_session_revision(key);
         }
         self.bump_confirm_revision(key);
     }

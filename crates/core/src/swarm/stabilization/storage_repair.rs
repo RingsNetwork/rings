@@ -180,6 +180,7 @@ impl Stabilizer {
             .transport
             .storage_repair_window_start(&ordered, STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP)?;
         keyed.rotate_left(start);
+        let first_examined = keyed.first().map(|(cursor, _)| cursor.clone());
         let rotated = keyed.into_iter().map(|(_, delivery)| delivery).collect();
         let (selected, last_examined, examined) = self.filter_cooled_down_deliveries_bounded(
             rotated,
@@ -190,14 +191,32 @@ impl Stabilizer {
                 MAX_EXAMINED_PER_STEP,
             )),
         )?;
-        if let Some(cursor) = selected
-            .last()
-            .map(StorageSyncDelivery::cursor_key)
-            .or(last_examined)
-        {
-            self.transport.advance_storage_repair_cursor(cursor)?;
+        if let Some(last) = selected.last() {
+            self.transport
+                .advance_storage_repair_cursor(last.cursor_key())?;
+            return Ok((selected, false));
         }
-        let has_unexamined = selected.is_empty() && examined < total;
+        let has_unexamined = match (first_examined, last_examined) {
+            (Some(first), Some(last)) if examined < total => {
+                let next_idx = (start + examined) % total;
+                match ordered.get(next_idx) {
+                    Some(next_cursor) => self.transport.advance_storage_repair_cooldown_scan(
+                        first,
+                        last,
+                        next_cursor,
+                    )?,
+                    None => {
+                        self.transport.advance_storage_repair_cursor(last)?;
+                        false
+                    }
+                }
+            }
+            (_, Some(last)) => {
+                self.transport.advance_storage_repair_cursor(last)?;
+                false
+            }
+            _ => false,
+        };
         Ok((selected, has_unexamined))
     }
 
@@ -903,6 +922,32 @@ mod tests {
             selected_destination(&swarm.stabilizer(), &[1, 2, 3])?,
             Did::from(3u32)
         );
+        // With 9 all-cooled deliveries (exceeding MAX_EXAMINED_PER_STEP = 8), pass 1 defers with
+        // unexamined candidates remaining and pass 2 completes the full cooldown-only rotation.
+        let epoch = swarm.dht().topology_epoch().current();
+        let now_ms = swarm.transport.now_ms_i64();
+        let nine = repair_deliveries(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
+        for item in &nine {
+            let fp = crate::swarm::transport::delivery_content_fingerprint(item.data())?;
+            swarm.transport.record_storage_repair_sent(
+                item.cursor_key(),
+                epoch,
+                now_ms,
+                ((0, None), 0, fp),
+            )?;
+        }
+        let (sel1, more1) = swarm.stabilizer().select_eligible_repair_window(
+            repair_deliveries(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?,
+            epoch,
+            now_ms,
+        )?;
+        assert!(sel1.is_empty() && more1);
+        let (sel2, more2) = swarm.stabilizer().select_eligible_repair_window(
+            repair_deliveries(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?,
+            epoch,
+            now_ms,
+        )?;
+        assert!(sel2.is_empty() && !more2);
         Ok(())
     }
 

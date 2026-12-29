@@ -253,8 +253,12 @@ pub struct SwarmTransport {
     /// Test builds: every payload entering the logical inbound stage; see [`InboundTap`].
     #[cfg(test)]
     inbound_tap: InboundTap,
-    /// Cursor tracking progress across incremental storage repair passes.
-    storage_repair_cursor: Mutex<Option<StorageSyncDeliveryCursor>>,
+    /// `(cursor, cooldown_scan_anchor)` tracking incremental storage-repair rotation and
+    /// full-rotation completion across bounded cooldown-only scans.
+    storage_repair_cursor: Mutex<(
+        Option<StorageSyncDeliveryCursor>,
+        Option<StorageSyncDeliveryCursor>,
+    )>,
     /// Cooldowns suppressing redundant unchanged-topology additive storage repairs.
     storage_repair_cooldowns: Mutex<StorageRepairCooldowns>,
     /// Per-peer outbound frame schedulers.
@@ -414,7 +418,7 @@ impl SwarmTransport {
             frames: Arc::default(),
             #[cfg(test)]
             inbound_tap: InboundTap::default(),
-            storage_repair_cursor: Mutex::new(None),
+            storage_repair_cursor: Mutex::new((None, None)),
             storage_repair_cooldowns: Mutex::new(StorageRepairCooldowns::default()),
             outbound_schedulers: OutboundSchedulers::new_with_clock(measure.clone(), clock.clone()),
             admission_watcher: payload_send::AdmissionWatcher::default(),
@@ -551,11 +555,11 @@ impl SwarmTransport {
         if ordered.is_empty() || window == 0 {
             return Ok(0);
         }
-        let cursor = self
+        let state = self
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        let start = match cursor.as_ref() {
+        let start = match state.0.as_ref() {
             Some(previous) => {
                 let next = ordered.partition_point(|candidate| candidate <= previous);
                 if next == ordered.len() {
@@ -569,26 +573,59 @@ impl SwarmTransport {
         Ok(start)
     }
 
-    /// Advance the fair scheduling cursor after selecting one repair delivery.
+    /// Advance the fair scheduling cursor after selecting a repair delivery and clear any active
+    /// cooldown-only scan anchor.
     pub(crate) fn advance_storage_repair_cursor(
         &self,
         scheduled: StorageSyncDeliveryCursor,
     ) -> Result<()> {
-        let mut cursor = self
+        let mut state = self
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        *cursor = Some(scheduled);
+        state.0 = Some(scheduled);
+        state.1 = None;
         Ok(())
+    }
+
+    /// Advance the scheduling cursor across a cooldown-only scan slice `[first_examined .. next_cursor)`
+    /// (with `last_examined` as the final inspected cursor), returning `true` if unexamined
+    /// deliveries still remain in the current rotation or `false` once a full rotation completes.
+    pub(crate) fn advance_storage_repair_cooldown_scan(
+        &self,
+        first_examined: StorageSyncDeliveryCursor,
+        last_examined: StorageSyncDeliveryCursor,
+        next_cursor: &StorageSyncDeliveryCursor,
+    ) -> Result<bool> {
+        let mut state = self
+            .storage_repair_cursor
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        state.0 = Some(last_examined);
+        let Some(anchor) = state.1.as_ref() else {
+            state.1 = Some(first_examined);
+            return Ok(true);
+        };
+        let completed_rotation = if &first_examined < next_cursor {
+            &first_examined <= anchor && anchor <= next_cursor
+        } else {
+            anchor >= &first_examined || anchor <= next_cursor
+        };
+        if completed_rotation {
+            state.1 = None;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
     }
 
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(crate) fn storage_repair_cursor_for_simulation(&self) -> Result<Option<String>> {
-        let cursor = self
+        let state = self
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        Ok(cursor.as_ref().map(|cursor| format!("{cursor:?}")))
+        Ok(state.0.as_ref().map(|cursor| format!("{cursor:?}")))
     }
 
     /// The session key this node currently signs with.
