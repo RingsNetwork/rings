@@ -957,3 +957,25 @@ pub(super) struct PendingCursorTransition {
     /// how long a stalled multi-frame transfer can defer round-0 restarts.
     pub(super) recorded_at_ms: u128,
 }
+
+/// Outcome of confirming one pending cursor transition and draining any superseded predecessors.
+pub(super) struct ConfirmCursorOutcome {
+    /// Session key `(peer, scope)` of the confirmed transition.
+    pub(super) key: (Did, crate::dht::reconcile::ReconcileScope),
+    /// Confirmed transition drained from the chain.
+    pub(super) confirmed: PendingCursorTransition,
+    /// Whether draining emptied `key`'s pending chain.
+    pub(super) chain_emptied: bool,
+    /// Still-`PENDING` predecessor `send_id`s cancelled during prefix drain.
+    pub(super) cancelled_send_ids: Vec<u64>,
+}
+
+/// Outcome of expiring stale/invalidated pending cursor transitions for one session key.
+pub(super) struct ExpireCursorOutcome {
+    /// Cancelled tail transition to roll back in `ReconcileSessions`, if any.
+    pub(super) expired_tail: Option<PendingCursorTransition>,
+    /// Newest `ADMITTED` transition drained as confirmed plus whether the chain is now empty.
+    pub(super) last_confirmed: Option<(PendingCursorTransition, bool)>,
+    /// Every cancelled `send_id` whose provisional divergent-pull cooldowns must be revoked.
+    pub(super) cancelled_send_ids: Vec<u64>,
+}

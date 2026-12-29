@@ -2161,6 +2161,7 @@ mod tests {
             new_fp_retry_precheck,
             super::super::reconcile_model::SketchPrecheck::Settled {
                 session: super::super::reconcile_model::SessionEffect::RestoreFallback(
+                    _,
                     Some(after),
                     64,
                     _,
@@ -2455,6 +2456,7 @@ mod tests {
                         report_hop_epoch: None,
                         expected_session_revision: rev1,
                         effect: super::super::reconcile_model::SessionEffect::RestoreFallback(
+                            offer.fingerprint,
                             Some(cursor_a),
                             63,
                             1_100,
@@ -2562,6 +2564,7 @@ mod tests {
             retry_precheck,
             super::super::reconcile_model::SketchPrecheck::Settled {
                 session: super::super::reconcile_model::SessionEffect::RestoreFallback(
+                    _,
                     None,
                     MAX_RECONCILE_FALLBACK_PAGES,
                     2_100,
@@ -2733,6 +2736,7 @@ mod tests {
             peel_retry_precheck,
             super::super::reconcile_model::SketchPrecheck::Settled {
                 session: super::super::reconcile_model::SessionEffect::RestoreFallback(
+                    _,
                     None,
                     MAX_RECONCILE_FALLBACK_PAGES,
                     4_100,

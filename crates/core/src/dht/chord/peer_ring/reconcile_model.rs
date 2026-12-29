@@ -266,14 +266,17 @@ impl ReconcileSessions {
                 self.remove(&key);
                 self.put_fallback_cursor(key, next_after, pinned);
             }
-            SessionEffect::RestoreFallback(expected_after, pages_remaining, updated_at_ms) => {
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.phase = SessionPhase::Fallback {
+            SessionEffect::RestoreFallback(fp, expected_after, pages_remaining, updated_at_ms) => {
+                self.put(
+                    key,
+                    fp,
+                    SessionPhase::Fallback {
                         expected_after,
                         pages_remaining,
-                    };
-                    entry.updated_at_ms = updated_at_ms;
-                }
+                    },
+                    pinned,
+                    updated_at_ms,
+                );
             }
             SessionEffect::Store {
                 remote_fingerprint,
@@ -337,8 +340,8 @@ pub(super) enum SessionEffect {
         /// Last key inspected in the 64th `FallbackPage::More` page.
         next_after: Did,
     },
-    /// Re-anchor an active fallback session on retry without overwriting saved cursor progress.
-    RestoreFallback(Option<Did>, u16, u128),
+    /// Re-anchor or enter a fallback retry session without overwriting saved cursor progress.
+    RestoreFallback(SetFingerprint, Option<Did>, u16, u128),
     /// Save or replace the cached session phase for `(peer, scope)`.
     Store {
         /// Remote snapshot fingerprint bound to `phase`.
@@ -395,24 +398,6 @@ pub(super) struct AffineRepublishPlan {
     pub(super) remote_actions: PeerRingAction,
     /// Canonical `(placement_key, digest)` sets to reconcile via RIBLT per connected VNode peer.
     pub(super) sketches: BTreeMap<Did, Vec<ReconcileItem>>,
-}
-
-/// Construct a [`SessionEffect::Store`] entering cursor-paged `Fallback` from `expected_after`
-/// with `pages_remaining` budget.
-const fn store_fallback_with_budget(
-    remote_fingerprint: SetFingerprint,
-    expected_after: Option<Did>,
-    pages_remaining: u16,
-    updated_at_ms: u128,
-) -> SessionEffect {
-    SessionEffect::Store {
-        remote_fingerprint,
-        phase: SessionPhase::Fallback {
-            expected_after,
-            pages_remaining,
-        },
-        updated_at_ms,
-    }
 }
 
 /// Return whether `candidate` outranks `incumbent` for canonical ownership of `candidate.key`
@@ -603,7 +588,7 @@ fn precheck_round_zero(
                 let pages = resume_pages.unwrap_or_else(|| {
                     resume_after.map_or(MAX_RECONCILE_FALLBACK_PAGES, |_| *pages_remaining)
                 });
-                SessionEffect::RestoreFallback(resume_after, pages, now_ms)
+                SessionEffect::RestoreFallback(sketch.fingerprint, resume_after, pages, now_ms)
             };
             Some((eff, ReconcileContinuation::FallbackItems {
                 after: resume_after,
@@ -661,7 +646,7 @@ pub(super) fn precheck_sketch(
                 .filter(|active| active.remote_fingerprint == sketch.fingerprint)
             else {
                 return Ok(SketchPrecheck::Settled {
-                    session: store_fallback_with_budget(
+                    session: SessionEffect::RestoreFallback(
                         sketch.fingerprint,
                         resume_after,
                         MAX_RECONCILE_FALLBACK_PAGES,
@@ -739,9 +724,12 @@ pub(super) fn evaluate_symbol_round(
                     phase: SessionPhase::Peeling(decoder),
                     updated_at_ms: now_ms,
                 },
-                ReconcileContinuation::FallbackItems { after } => {
-                    store_fallback_with_budget(remote_fingerprint, after, fallback_budget, now_ms)
-                }
+                ReconcileContinuation::FallbackItems { after } => SessionEffect::RestoreFallback(
+                    remote_fingerprint,
+                    after,
+                    fallback_budget,
+                    now_ms,
+                ),
                 ReconcileContinuation::Complete => SessionEffect::Remove,
             };
             ReconcileRoundPlan {
@@ -752,7 +740,7 @@ pub(super) fn evaluate_symbol_round(
         }
         // Corrupted stream or 64-bit checksum collision: switch monotonically to paged fallback.
         Err(_) => ReconcileRoundPlan {
-            session: store_fallback_with_budget(
+            session: SessionEffect::RestoreFallback(
                 remote_fingerprint,
                 resume_after,
                 fallback_budget,

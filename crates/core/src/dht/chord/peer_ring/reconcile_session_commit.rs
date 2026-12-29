@@ -9,8 +9,10 @@ use std::sync::Arc;
 
 pub(super) use super::cooldown_table::ActiveFallbackSnapshot;
 use super::cooldown_table::CancelPendingOutcome;
+pub(super) use super::cooldown_table::ConfirmCursorOutcome;
 use super::cooldown_table::CooldownSample;
 pub(crate) use super::cooldown_table::DeferredReconcileSession;
+pub(super) use super::cooldown_table::ExpireCursorOutcome;
 pub(crate) use super::cooldown_table::PeerTransitionGuard;
 pub(super) use super::cooldown_table::PendingCursorTransition;
 use super::cooldown_table::SendAdmissionToken;
@@ -33,28 +35,6 @@ use crate::error::Result;
 
 /// Confirmed fallback resume frontier `(cursor, remaining_pages)`.
 pub(super) type ResumeFrontier = (Option<Did>, Option<u16>);
-
-/// Outcome of confirming one pending cursor transition and draining any superseded predecessors.
-pub(super) struct ConfirmCursorOutcome {
-    /// Session key `(peer, scope)` of the confirmed transition.
-    pub(super) key: (Did, ReconcileScope),
-    /// Confirmed transition drained from the chain.
-    pub(super) confirmed: PendingCursorTransition,
-    /// Whether draining emptied `key`'s pending chain.
-    pub(super) chain_emptied: bool,
-    /// Still-`PENDING` predecessor `send_id`s cancelled during prefix drain.
-    pub(super) cancelled_send_ids: Vec<u64>,
-}
-
-/// Outcome of expiring stale/invalidated pending cursor transitions for one session key.
-pub(super) struct ExpireCursorOutcome {
-    /// Cancelled tail transition to roll back in `ReconcileSessions`, if any.
-    pub(super) expired_tail: Option<PendingCursorTransition>,
-    /// Newest `ADMITTED` transition drained as confirmed plus whether the chain is now empty.
-    pub(super) last_confirmed: Option<(PendingCursorTransition, bool)>,
-    /// Every cancelled `send_id` whose provisional divergent-pull cooldowns must be revoked.
-    pub(super) cancelled_send_ids: Vec<u64>,
-}
 
 /// Preserve `fallback_pages` when `confirmed` shares `target_fingerprint`; otherwise reset to
 /// [`MAX_RECONCILE_FALLBACK_PAGES`] so shrunk-snapshot wraparound stays eligible.
@@ -712,45 +692,43 @@ impl ReconcileCooldowns {
         self.peeling_resume_cursors.get(key).copied()
     }
 
-    /// Preserve a saturation-only confirmed fallback frontier across non-superseding retry stores
-    /// (resetting budget to 64 on fingerprint changes), and clear it on superseding transitions.
+    /// Preserve the confirmed fallback frontier and remaining budget across non-superseding retry
+    /// stores (even when `fallback_cursors` accepted the cursor, resetting budget to 64 on
+    /// fingerprint changes), and clear it on superseding transitions.
     fn sync_peeling_resume_cursor(
         &mut self,
         key: (Did, ReconcileScope),
         is_non_superseding_store: bool,
-        prev_cursor: Option<Did>,
         prev_active_fallback: Option<ActiveFallbackSnapshot>,
         sessions: &ReconcileSessions,
     ) {
         if is_non_superseding_store {
-            if prev_cursor.is_none() {
-                let origin_snapshot = self
-                    .pending_cursor_chains
-                    .confirmed_resume_snapshot(&key)
-                    .or(prev_active_fallback);
-                let new_fp = sessions.entries.get(&key).map(|s| s.remote_fingerprint);
-                let raw_entry = self
-                    .confirmed_resume_entry(&key)
-                    .map(|(c, p)| c.map(|did| (did, p.unwrap_or(MAX_RECONCILE_FALLBACK_PAGES))))
-                    .unwrap_or_else(|| {
-                        prev_active_fallback
-                            .and_then(|s| s.expected_after.map(|c| (c, s.pages_remaining)))
-                    });
-                let confirmed_entry = raw_entry.map(|(c, base)| {
-                    (
-                        c,
-                        new_fp.map_or(base, |fp| {
-                            confirmed_budget_for_fingerprint(origin_snapshot, fp, base)
-                        }),
-                    )
+            let origin_snapshot = self
+                .pending_cursor_chains
+                .confirmed_resume_snapshot(&key)
+                .or(prev_active_fallback);
+            let new_fp = sessions.entries.get(&key).map(|s| s.remote_fingerprint);
+            let raw_entry = self
+                .confirmed_resume_entry(&key)
+                .map(|(c, p)| c.map(|did| (did, p.unwrap_or(MAX_RECONCILE_FALLBACK_PAGES))))
+                .unwrap_or_else(|| {
+                    prev_active_fallback
+                        .and_then(|s| s.expected_after.map(|c| (c, s.pages_remaining)))
                 });
-                if confirmed_entry.is_some() || self.has_pending_cursor_transition(&key) {
-                    self.peeling_resume_cursors
-                        .retain(|k, _| sessions.entries.contains_key(k));
-                    self.peeling_resume_cursors.insert(key, confirmed_entry);
-                } else {
-                    self.peeling_resume_cursors.remove(&key);
-                }
+            let confirmed_entry = raw_entry.map(|(c, base)| {
+                (
+                    c,
+                    new_fp.map_or(base, |fp| {
+                        confirmed_budget_for_fingerprint(origin_snapshot, fp, base)
+                    }),
+                )
+            });
+            if confirmed_entry.is_some() || self.has_pending_cursor_transition(&key) {
+                self.peeling_resume_cursors
+                    .retain(|k, _| sessions.entries.contains_key(k));
+                self.peeling_resume_cursors.insert(key, confirmed_entry);
+            } else {
+                self.peeling_resume_cursors.remove(&key);
             }
         } else {
             self.peeling_resume_cursors.remove(&key);
@@ -802,6 +780,58 @@ impl ReconcileCooldowns {
     ) -> Option<((Did, ReconcileScope), PendingCursorTransition)> {
         self.pending_cursor_chains.cancel(send_id)
     }
+    /// Resolve the confirmed resume frontier and remaining page budget for `session_key` against
+    /// `sketch_fp` so retries preserve confirmed cursor progress without replenishing the budget
+    /// (and reset budget when `sketch_fp` differs from the active/confirmed snapshot).
+    fn resolve_resume_frontier(
+        &self,
+        sessions: &ReconcileSessions,
+        session_key: &(Did, ReconcileScope),
+        sketch_fp: SetFingerprint,
+    ) -> ResumeFrontier {
+        if let Some((cursor, pages)) = self.confirmed_resume_entry(session_key) {
+            let origin = self
+                .pending_cursor_chains
+                .confirmed_resume_snapshot(session_key);
+            let adjusted = pages.map(|p| confirmed_budget_for_fingerprint(origin, sketch_fp, p));
+            return (cursor, adjusted);
+        }
+        let same_fp = sessions
+            .entries
+            .get(session_key)
+            .is_some_and(|s| s.remote_fingerprint == sketch_fp);
+        if let Some(cursor) = sessions.fallback_cursor(session_key) {
+            let pages = same_fp
+                .then(|| {
+                    active_fallback_snapshot(sessions, session_key, None)
+                        .filter(|s| s.expected_after == Some(cursor))
+                        .map(|s| s.pages_remaining)
+                        .or_else(|| {
+                            self.peeling_resume_entry(session_key)
+                                .flatten()
+                                .filter(|&(c, _)| c == cursor)
+                                .map(|(_, p)| p)
+                        })
+                })
+                .flatten();
+            return (Some(cursor), pages);
+        }
+        if let Some(override_entry) = sessions
+            .entries
+            .contains_key(session_key)
+            .then(|| self.peeling_resume_entry(session_key))
+            .flatten()
+        {
+            return match override_entry {
+                Some((cursor, pages)) => (Some(cursor), same_fp.then_some(pages)),
+                None => (None, None),
+            };
+        }
+        match active_fallback_snapshot(sessions, session_key, None) {
+            Some(snap) => (snap.expected_after, same_fp.then_some(snap.pages_remaining)),
+            None => (None, None),
+        }
+    }
 }
 
 impl PeerRing {
@@ -838,40 +868,8 @@ impl PeerRing {
         if cooldowns.expire_pending_cursor_transitions(*session_key, &mut sessions, sample) {
             cooldowns.bump_session_revision(*session_key);
         }
-        // Resolve the confirmed resume frontier AND its remaining page budget BEFORE
-        // `precheck_sketch` so route-switch retries, changed-fingerprint fallback restarts, and
-        // post-TTL retries never lose confirmed cursor progress or replenish the page budget.
-        let (resume_after, resume_pages) = match cooldowns.confirmed_resume_entry(session_key) {
-            Some((cursor, pages)) => {
-                let origin = cooldowns
-                    .pending_cursor_chains
-                    .confirmed_resume_snapshot(session_key);
-                let adjusted =
-                    pages.map(|p| confirmed_budget_for_fingerprint(origin, sketch.fingerprint, p));
-                (cursor, adjusted)
-            }
-            None => match sessions.fallback_cursor(session_key) {
-                Some(cursor) => {
-                    let pages = active_fallback_snapshot(&sessions, session_key, None)
-                        .filter(|s| s.expected_after == Some(cursor))
-                        .map(|s| s.pages_remaining);
-                    (Some(cursor), pages)
-                }
-                None => match sessions
-                    .entries
-                    .contains_key(session_key)
-                    .then(|| cooldowns.peeling_resume_entry(session_key))
-                    .flatten()
-                {
-                    Some(Some((cursor, pages))) => (Some(cursor), Some(pages)),
-                    Some(None) => (None, None),
-                    None => match active_fallback_snapshot(&sessions, session_key, None) {
-                        Some(snap) => (snap.expected_after, Some(snap.pages_remaining)),
-                        None => (None, None),
-                    },
-                },
-            },
-        };
+        let (resume_after, resume_pages) =
+            cooldowns.resolve_resume_frontier(&sessions, session_key, sketch.fingerprint);
         let precheck = reconcile_model::precheck_sketch(
             &sessions,
             session_key,
@@ -965,7 +963,6 @@ impl PeerRing {
             cooldowns.sync_peeling_resume_cursor(
                 deferred.session_key,
                 is_non_superseding_store,
-                prev_cursor,
                 prev_active_fallback,
                 &sessions,
             );
