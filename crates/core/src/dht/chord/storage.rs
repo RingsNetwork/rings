@@ -1186,7 +1186,7 @@ impl PeerRing {
         now_ms: u128,
     ) -> Result<Option<Entry>> {
         live_entry(
-            &CarrierStore::Whole(&self.cache),
+            &CarrierStore::Whole(&self.cache, None),
             &entry_key.to_string(),
             now_ms,
             Projection::ReturnedOnly,
@@ -1210,7 +1210,7 @@ impl PeerRing {
         let key = op.entry().did.to_string();
         let _transition = self.cache_transition.lock().await;
         match operate_live_entry(
-            &CarrierStore::Whole(&self.cache),
+            &CarrierStore::Whole(&self.cache, None),
             &key,
             op,
             self.did,
@@ -1241,7 +1241,7 @@ impl PeerRing {
         let key = admitted.as_entry().did.to_string();
         let _transition = self.cache_transition.lock().await;
         let stored = join_live_entry(
-            &CarrierStore::Whole(&self.cache),
+            &CarrierStore::Whole(&self.cache, None),
             &key,
             admitted,
             Principal::Local,

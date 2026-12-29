@@ -852,33 +852,31 @@ impl Drop for UnfinishedRemovalDelete<'_> {
 
 /// Poll an in-flight op in place so repeated cancellations never drop the underlying future.
 async fn poll_in_flight_slot(writes: &mut Option<InFlightStorageOp>) {
-    poll_fn(|cx| match writes.as_mut() {
-        Some(fut) => {
-            let poll = fut.as_mut().poll(cx);
-            if poll.is_ready() {
-                *writes = None;
-            }
-            poll
+    poll_fn(|cx| {
+        let Some(fut) = writes.as_mut() else {
+            return Poll::Ready(());
+        };
+        let poll = fut.as_mut().poll(cx);
+        if poll.is_ready() {
+            *writes = None;
         }
-        None => Poll::Ready(()),
+        poll
     })
     .await;
 }
 
-/// Store `op_fut` into `writes` and poll it in place across caller cancellation.
-async fn run_in_flight_storage_op(
-    writes: &mut Option<InFlightStorageOp>,
-    op_fut: InFlightStorageOp,
-) {
-    *writes = Some(op_fut);
-    poll_in_flight_slot(writes).await;
+/// Bump `rev` (if present) after a `CarrierStore::Whole` mutation and map the storage result.
+fn finish_whole_op(rev: Option<&RemovalIndex>, res: rings_storage::Result<()>) -> Result<()> {
+    if let Some(index) = rev {
+        index.bump_write_rev();
+    }
+    Ok(res?)
 }
 
-/// The store of one carrier kind: a whole store (relay inboxes, the fetch cache), or the data
-/// store factored into element and remove sides.
+/// The store of one carrier kind: whole (relay/cache) or factored (element + remove sides).
 pub(crate) enum CarrierStore<'a> {
-    /// A store of whole carriers.
-    Whole(&'a EntryStorage),
+    /// Whole carriers, optionally bumping a revision index on write/remove (relay storage).
+    Whole(&'a EntryStorage, Option<&'a RemovalIndex>),
     /// The factored data store.
     Factored {
         /// The element sides.
@@ -988,7 +986,7 @@ impl CarrierStore<'_> {
     /// The carrier stored at `key`. Takes no lock once recovered.
     pub(crate) async fn get(&self, key: &str) -> Result<Option<Entry>> {
         match self {
-            Self::Whole(store) => Ok(store.get(key).await?),
+            Self::Whole(store, _) => Ok(store.get(key).await?),
             Self::Factored {
                 elements,
                 removals,
@@ -1020,7 +1018,7 @@ impl CarrierStore<'_> {
         now_ms: u128,
     ) -> Result<()> {
         let (elements, removals, index) = match self {
-            Self::Whole(store) => return Ok(store.put(key, value).await?),
+            Self::Whole(store, rev) => return finish_whole_op(*rev, store.put(key, value).await),
             Self::Factored {
                 elements,
                 removals,
@@ -1065,7 +1063,8 @@ impl CarrierStore<'_> {
                     };
                     inner.finish_removal_op(&outcome_out, written);
                 });
-                run_in_flight_storage_op(&mut writes, op_fut).await;
+                *writes = Some(op_fut);
+                poll_in_flight_slot(&mut writes).await;
                 let written = outcome
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1100,7 +1099,7 @@ impl CarrierStore<'_> {
     /// Pre: the caller holds the storage transition.
     pub(crate) async fn remove(&self, key: &str) -> Result<()> {
         match self {
-            Self::Whole(store) => Ok(store.remove(key).await?),
+            Self::Whole(store, rev) => finish_whole_op(*rev, store.remove(key).await),
             Self::Factored {
                 elements,
                 removals,
@@ -1136,7 +1135,8 @@ impl CarrierStore<'_> {
                         let removed = removals_cloned.remove(&key_owned).await;
                         inner.finish_removal_op(&outcome_out, removed);
                     });
-                    run_in_flight_storage_op(&mut writes, op_fut).await;
+                    *writes = Some(op_fut);
+                    poll_in_flight_slot(&mut writes).await;
                     let removed = outcome
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -1159,7 +1159,7 @@ impl CarrierStore<'_> {
     /// every remove side whose element side was evicted on its own.
     pub(crate) async fn get_all(&self) -> Result<Vec<(String, Entry)>> {
         let (elements, removals, index) = match self {
-            Self::Whole(store) => return Ok(store.get_all().await?),
+            Self::Whole(store, _) => return Ok(store.get_all().await?),
             Self::Factored {
                 elements,
                 removals,

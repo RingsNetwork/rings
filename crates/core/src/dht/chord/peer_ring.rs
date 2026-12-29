@@ -450,7 +450,10 @@ impl PeerRing {
                 removals: &self.removal_storage,
                 index: &self.removal_index,
             }),
-            EntryKind::RelayMessage => self.relay_storage.as_ref().map(CarrierStore::Whole),
+            EntryKind::RelayMessage => self
+                .relay_storage
+                .as_ref()
+                .map(|store| CarrierStore::Whole(store, Some(&self.removal_index))),
         }
     }
 

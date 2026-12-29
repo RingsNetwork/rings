@@ -110,7 +110,8 @@ where V: Clone + Send + Sync
     }
 
     async fn put(&self, key: &str, value: &V) -> Result<()> {
-        self.write()?.put(key.to_owned(), value.clone());
+        let mut table = self.write()?;
+        table.put(key.to_owned(), value.clone());
         self.mutations
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
@@ -126,14 +127,16 @@ where V: Clone + Send + Sync
     }
 
     async fn remove(&self, key: &str) -> Result<()> {
-        self.write()?.slots.remove(key);
+        let mut table = self.write()?;
+        table.slots.remove(key);
         self.mutations
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
     async fn clear(&self) -> Result<()> {
-        self.write()?.slots.clear();
+        let mut table = self.write()?;
+        table.slots.clear();
         self.mutations
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
