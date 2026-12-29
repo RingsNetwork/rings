@@ -680,9 +680,13 @@ impl IdbStorage {
         let scope = storage.scope(IdbTransactionMode::Readwrite)?;
         scope.start_clock(storage.byte_cap.is_some()).await?;
         scope.done().await?;
-        // Opening under a smaller row or byte budget immediately restores the configured bound.
         storage.prune().await?;
         Ok(storage)
+    }
+
+    /// Mutations committed through this handle (database-wide only under exclusive ownership).
+    pub fn local_mutation_count(&self) -> u64 {
+        self.mutations.load(Ordering::Acquire)
     }
 
     /// Open a transaction over both object stores with the store's durability.
@@ -1047,10 +1051,6 @@ where V: DeserializeOwned + Serialize + Sized
 
     async fn count(&self) -> Result<u32> {
         self.scope(IdbTransactionMode::Readonly)?.count().await
-    }
-
-    fn mutation_count(&self) -> Option<u64> {
-        Some(self.mutations.load(Ordering::Acquire))
     }
 }
 

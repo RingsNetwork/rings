@@ -149,14 +149,17 @@ pub(super) struct ReconcileCooldowns {
 
 impl ReconcileCooldowns {
     /// Evict oldest `peer_epochs` entries down to `max_len`, skipping peers currently pinned by
-    /// an active [`PeerTransitionGuard`] so unrelated peer churn never evicts an in-flight epoch.
-    fn evict_idle_peer_epochs(&mut self, max_len: usize) {
+    /// an active [`PeerTransitionGuard`] or an unsettled pending cursor transition so unrelated
+    /// peer churn never evicts an in-flight epoch or drops a needed cursor rollback.
+    pub(super) fn evict_idle_peer_epochs(&mut self, max_len: usize) {
         let mut deferred = Vec::new();
         while self.peer_epochs.len() > max_len {
             let Some(oldest) = self.peer_epoch_order.pop_front() else {
                 break;
             };
-            if self.in_flight_watchers.contains_key(&oldest) {
+            if self.in_flight_watchers.contains_key(&oldest)
+                || self.pending_cursor_chains.has_pending_for_peer(oldest)
+            {
                 deferred.push(oldest);
                 continue;
             }
@@ -168,6 +171,11 @@ impl ReconcileCooldowns {
         for peer in deferred.into_iter().rev() {
             self.peer_epoch_order.push_front(peer);
         }
+    }
+
+    /// Trim any temporary `peer_epochs` overflow down to [`MAX_PEER_TOPOLOGY_EPOCHS`].
+    pub(super) fn trim_overflow_peer_epochs(&mut self) {
+        self.evict_idle_peer_epochs(MAX_PEER_TOPOLOGY_EPOCHS);
     }
 
     /// Allocate a fresh globally unique non-zero epoch for `peer`, evicting the oldest idle peer

@@ -326,17 +326,15 @@ impl Stabilizer {
         keyed.rotate_left(start);
         let first_examined = keyed.first().map(|(cursor, _)| cursor.clone());
         let rotated = keyed.into_iter().map(|(_, delivery)| delivery).collect();
-        let max_examined = if backends_tracked {
-            MAX_EXAMINED_PER_STEP
-        } else {
-            total
-        };
         let (selected, last_examined, examined, cooldown_window) = self
             .filter_cooled_down_deliveries_bounded(
                 rotated,
                 topology_epoch,
                 now_ms,
-                Some((STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP, max_examined)),
+                Some((
+                    STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP,
+                    MAX_EXAMINED_PER_STEP,
+                )),
             )?;
         if let Some(last) = selected.last() {
             self.transport

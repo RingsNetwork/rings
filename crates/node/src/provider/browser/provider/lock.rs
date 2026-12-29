@@ -360,7 +360,9 @@ where V: DeserializeOwned + Serialize + Sized
     }
 
     fn mutation_count(&self) -> Option<u64> {
-        <IdbStorage as KvStorageInterface<V>>::mutation_count(&self.inner)
+        // The exclusive Web Lock guarantees this `LockedBrowserStorage` is the sole writer to
+        // its IndexedDB database in the origin, so the handle's counter is database-wide.
+        Some(self.inner.local_mutation_count())
     }
 }
 
