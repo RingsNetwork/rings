@@ -84,6 +84,8 @@ pub(super) struct StorageRepairCooldowns {
     monotonic_ms: i64,
     /// Last send stamp keyed by destination/purpose cursor.
     sent: BTreeMap<StorageSyncDeliveryCursor, CooldownStamp>,
+    /// Monotonic revision bumped whenever retained suppression is cleared, evicted, removed, or replaced.
+    table_rev: u64,
 }
 
 impl StorageRepairCooldowns {
@@ -121,8 +123,9 @@ impl StorageRepairCooldowns {
         if topology_epoch < self.topology_epoch {
             return false;
         }
-        if topology_epoch > self.topology_epoch.saturating_add(1) {
+        if topology_epoch > self.topology_epoch.saturating_add(1) && !self.sent.is_empty() {
             self.sent.clear();
+            self.table_rev = self.table_rev.wrapping_add(1);
         }
         self.topology_epoch = topology_epoch;
         true
@@ -180,6 +183,7 @@ impl StorageRepairCooldowns {
                 stamp.validated_epoch = effective_epoch;
             } else {
                 self.sent.remove(cursor);
+                self.table_rev = self.table_rev.wrapping_add(1);
                 return None;
             }
         }
@@ -211,9 +215,13 @@ impl StorageRepairCooldowns {
         if !self.sync_epoch(topology_epoch) {
             return false;
         }
+        let before_prune = self.sent.len();
         self.sent.retain(|key, stamp| {
             stamp.survives_prune(now_ms) && Self::epoch_still_reachable(key, *stamp, topology_epoch)
         });
+        if self.sent.len() != before_prune {
+            self.table_rev = self.table_rev.wrapping_add(1);
+        }
         if self.sent.len() >= STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES
             && !self.sent.contains_key(&cursor)
         {
@@ -224,6 +232,7 @@ impl StorageRepairCooldowns {
                 .map(|(key, _)| key.clone())
             {
                 self.sent.remove(&oldest);
+                self.table_rev = self.table_rev.wrapping_add(1);
             }
         }
         let stamp = CooldownStamp {
@@ -233,6 +242,7 @@ impl StorageRepairCooldowns {
             ownership_fingerprint,
             content_fingerprint,
         };
+        let mut replaced = false;
         self.sent
             .entry(cursor)
             .and_modify(|existing| {
@@ -242,9 +252,13 @@ impl StorageRepairCooldowns {
                     || now_ms > existing.sent_at_ms
                 {
                     *existing = stamp;
+                    replaced = true;
                 }
             })
             .or_insert(stamp);
+        if replaced {
+            self.table_rev = self.table_rev.wrapping_add(1);
+        }
         true
     }
 
@@ -376,6 +390,15 @@ impl SwarmTransport {
             )),
             None,
         )))
+    }
+
+    /// Return the monotonic revision bumped whenever repair cooldown suppression is removed/replaced.
+    pub(crate) fn storage_repair_cooldown_rev(&self) -> Result<u64> {
+        Ok(self
+            .storage_repair_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .table_rev)
     }
 
     /// Sample the current projected monotonic cooldown clock (ms) AFTER filtering/hashing so

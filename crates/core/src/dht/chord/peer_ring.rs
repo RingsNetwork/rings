@@ -467,11 +467,12 @@ impl PeerRing {
     }
 
     /// Return the monotonic committed data-storage write revision combining remove-side commits
-    /// and backend element-store mutations (including cancelled `FileStorage::blocking` commits).
+    /// and both backend stores' mutation counters (including cancelled `FileStorage::blocking` ops).
     pub(crate) fn storage_write_rev(&self) -> u64 {
         self.removal_index
             .write_rev()
             .wrapping_add(self.storage.mutation_count())
+            .wrapping_add(self.removal_storage.mutation_count())
     }
 
     /// Await any caller-cancelled in-flight remove-side writes so `storage_write_rev` and
