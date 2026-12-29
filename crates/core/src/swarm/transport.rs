@@ -253,12 +253,8 @@ pub struct SwarmTransport {
     /// Test builds: every payload entering the logical inbound stage; see [`InboundTap`].
     #[cfg(test)]
     inbound_tap: InboundTap,
-    /// `(cursor, cooldown_scan_anchor)` tracking incremental storage-repair rotation and
-    /// full-rotation completion across bounded cooldown-only scans.
-    storage_repair_cursor: Mutex<(
-        Option<StorageSyncDeliveryCursor>,
-        Option<StorageSyncDeliveryCursor>,
-    )>,
+    /// Fair rotation cursor and cooldown-only scan anchor for incremental storage repair.
+    storage_repair_cursor: Mutex<StorageRepairCursorState>,
     /// Cooldowns suppressing redundant unchanged-topology additive storage repairs.
     storage_repair_cooldowns: Mutex<StorageRepairCooldowns>,
     /// Per-peer outbound frame schedulers.
@@ -282,6 +278,13 @@ pub struct SwarmTransport {
     /// Injectable cryptographic RNG capability.
     rng: SharedRng,
 }
+
+/// `(cursor, cooldown_scan_anchor)` tracking fair storage-repair rotation and full-rotation
+/// completion bound to the ordered delivery plan's digest.
+type StorageRepairCursorState = (
+    Option<StorageSyncDeliveryCursor>,
+    Option<(u64, StorageSyncDeliveryCursor)>,
+);
 
 /// Map from peer DID to its recorded disconnect timestamp and generation.
 type MeasuredDisconnectMap = BTreeMap<Did, MeasuredDisconnect>;
@@ -588,11 +591,23 @@ impl SwarmTransport {
         Ok(())
     }
 
+    /// Clear any active cooldown-only scan anchor (e.g., when the repair plan becomes empty).
+    pub(crate) fn clear_storage_repair_cooldown_scan(&self) -> Result<()> {
+        let mut state = self
+            .storage_repair_cursor
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        state.1 = None;
+        Ok(())
+    }
+
     /// Advance the scheduling cursor across a cooldown-only scan slice `[first_examined .. next_cursor)`
-    /// (with `last_examined` as the final inspected cursor), returning `true` if unexamined
-    /// deliveries still remain in the current rotation or `false` once a full rotation completes.
+    /// for ordered candidate-set digest `plan_digest` (with `last_examined` as the final inspected
+    /// cursor), resetting the anchor if `plan_digest` changed and returning `true` if unexamined
+    /// deliveries still remain or `false` once a full rotation over the unchanged plan completes.
     pub(crate) fn advance_storage_repair_cooldown_scan(
         &self,
+        plan_digest: u64,
         first_examined: StorageSyncDeliveryCursor,
         last_examined: StorageSyncDeliveryCursor,
         next_cursor: &StorageSyncDeliveryCursor,
@@ -602,10 +617,14 @@ impl SwarmTransport {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         state.0 = Some(last_examined);
-        let Some(anchor) = state.1.as_ref() else {
-            state.1 = Some(first_examined);
+        let Some((saved_digest, anchor)) = state.1.as_ref() else {
+            state.1 = Some((plan_digest, first_examined));
             return Ok(true);
         };
+        if *saved_digest != plan_digest {
+            state.1 = Some((plan_digest, first_examined));
+            return Ok(true);
+        }
         let completed_rotation = if &first_examined < next_cursor {
             &first_examined <= anchor && anchor <= next_cursor
         } else {

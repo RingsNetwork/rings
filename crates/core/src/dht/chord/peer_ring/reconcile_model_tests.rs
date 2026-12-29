@@ -381,84 +381,33 @@ fn law_unsolicited_or_non_advancing_fallback_pages_terminate_without_storage_io(
             }
         ));
     }
-    // A wrapped page from a CHANGED remote snapshot (shrunk below cursor 2: `last_key <= 2`)
-    // MUST be accepted even when `pages_remaining < MAX_RECONCILE_FALLBACK_PAGES`.
+    // Delayed backwards pages from ANOTHER snapshot (`first_key <= 2`) must ALSO be rejected while
+    // `pages_remaining < MAX_RECONCILE_FALLBACK_PAGES` so reordered old-snapshot responses cannot
+    // rewind pagination or delete the active session.
     let shrunk_fp = SetFingerprint::of_items([synthetic_item(1)]);
-    let wrapped_changed = EntryReconcileSketch {
+    let delayed_old_more = EntryReconcileSketch {
         scope,
         fingerprint: shrunk_fp,
         payload: ReconcilePayload::Fallback(FallbackPage::More(
             NonEmptyAscItems::try_from_vec(vec![synthetic_item(1)]).expect("non-empty"),
         )),
     };
-    assert!(matches!(
-        precheck_sketch(&sessions, &key, &wrapped_changed, (None, None), now_ms)?,
-        SketchPrecheck::NeedsLocalItems {
-            fallback_pages_remaining: Some(63)
-        }
-    ));
-    // An overlapping reordered page from a changed snapshot (`first_key = 1 <= 2 < last_key = 3`)
-    // CANNOT be a legitimate wraparound and MUST be rejected.
-    let overlap_fp = SetFingerprint::of_items([synthetic_item(1), synthetic_item(3)]);
-    let overlapping_changed = EntryReconcileSketch {
+    let delayed_old_last = EntryReconcileSketch {
         scope,
-        fingerprint: overlap_fp,
-        payload: ReconcilePayload::Fallback(FallbackPage::More(
-            NonEmptyAscItems::try_from_vec(vec![synthetic_item(1), synthetic_item(3)])
-                .expect("non-empty"),
-        )),
-    };
-    assert!(matches!(
-        precheck_sketch(&sessions, &key, &overlapping_changed, (None, None), now_ms)?,
-        SketchPrecheck::Settled {
-            session: SessionEffect::Unchanged,
-            reply: None
-        }
-    ));
-    // A changed-snapshot `More` page ending AT cursor 2 (`last_key == 2`) CANNOT be a legitimate
-    // wraparound (since `More` guarantees a key > 2), whereas `Last` ending at 2 is valid.
-    let at_cursor_fp = SetFingerprint::of_items([synthetic_item(1), synthetic_item(2)]);
-    let more_ending_at_cursor = EntryReconcileSketch {
-        scope,
-        fingerprint: at_cursor_fp,
-        payload: ReconcilePayload::Fallback(FallbackPage::More(
-            NonEmptyAscItems::try_from_vec(vec![synthetic_item(1), synthetic_item(2)])
-                .expect("non-empty"),
-        )),
-    };
-    assert!(matches!(
-        precheck_sketch(
-            &sessions,
-            &key,
-            &more_ending_at_cursor,
-            (None, None),
-            now_ms
-        )?,
-        SketchPrecheck::Settled {
-            session: SessionEffect::Unchanged,
-            reply: None
-        }
-    ));
-    let last_ending_at_cursor = EntryReconcileSketch {
-        scope,
-        fingerprint: at_cursor_fp,
+        fingerprint: shrunk_fp,
         payload: ReconcilePayload::Fallback(FallbackPage::Last(
-            NonEmptyAscItems::try_from_vec(vec![synthetic_item(1), synthetic_item(2)])
-                .expect("non-empty"),
+            NonEmptyAscItems::try_from_vec(vec![synthetic_item(1)]).expect("non-empty"),
         )),
     };
-    assert!(matches!(
-        precheck_sketch(
-            &sessions,
-            &key,
-            &last_ending_at_cursor,
-            (None, None),
-            now_ms
-        )?,
-        SketchPrecheck::NeedsLocalItems {
-            fallback_pages_remaining: Some(63)
-        }
-    ));
+    for delayed in [&delayed_old_more, &delayed_old_last] {
+        assert!(matches!(
+            precheck_sketch(&sessions, &key, delayed, (None, None), now_ms)?,
+            SketchPrecheck::Settled {
+                session: SessionEffect::Unchanged,
+                reply: None
+            }
+        ));
+    }
 
     // 3. Strictly advancing 1-item `More` pages terminate at `MAX_RECONCILE_FALLBACK_PAGES`.
     let mut accepted_pages = 1_u32;

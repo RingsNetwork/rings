@@ -33,7 +33,7 @@ mod sync;
 /// Cleanup law: only [`StorageSyncPurpose::OwnershipHandoff`] reports can prove
 /// source-side deletion. [`StorageSyncPurpose::AdditiveRepair`] is copy-only and
 /// must never create a delete-capable ack.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub enum StorageSyncPurpose {
     /// Ownership changed and the sender may delete after a durable matching ack.
     OwnershipHandoff,
@@ -60,7 +60,7 @@ impl StorageSyncPurpose {
 /// Safety: a physical-owner receiver still validates each placement before
 /// acking, so a stale sender cannot trigger local cleanup for a key the receiver
 /// does not own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub enum StorageSyncDestination {
     /// Route to a physical node DID, then let the receiver validate entry ownership.
     PhysicalOwner(Did),
@@ -129,7 +129,7 @@ pub(crate) struct StorageSyncDelivery {
 }
 
 /// Stable identity used to continue bounded storage repair across changing plans.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct StorageSyncDeliveryCursor {
     /// Sync transition kind of the delivery.
     purpose: StorageSyncPurpose,

@@ -165,6 +165,7 @@ impl Stabilizer {
 
         let total = deliveries.len();
         if total == 0 {
+            self.transport.clear_storage_repair_cooldown_scan()?;
             return Ok((Vec::new(), false));
         }
         let mut keyed = deliveries
@@ -198,9 +199,17 @@ impl Stabilizer {
         }
         let has_unexamined = match (first_examined, last_examined) {
             (Some(first), Some(last)) if examined < total => {
+                let plan_digest = {
+                    use std::hash::Hash;
+                    use std::hash::Hasher;
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    ordered.hash(&mut hasher);
+                    hasher.finish()
+                };
                 let next_idx = (start + examined) % total;
                 match ordered.get(next_idx) {
                     Some(next_cursor) => self.transport.advance_storage_repair_cooldown_scan(
+                        plan_digest,
                         first,
                         last,
                         next_cursor,

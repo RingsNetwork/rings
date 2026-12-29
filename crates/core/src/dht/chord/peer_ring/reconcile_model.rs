@@ -516,7 +516,6 @@ fn next_continuation(symbols_ingested: u32) -> ReconcileContinuation {
 fn precheck_fallback(
     sessions: &ReconcileSessions,
     session_key: &(Did, ReconcileScope),
-    remote_fingerprint: SetFingerprint,
     page: &FallbackPage,
 ) -> SketchPrecheck {
     let Some(active) = sessions.get_active(session_key) else {
@@ -540,16 +539,12 @@ fn precheck_fallback(
                 };
             }
             let first_key = page.items().first().map(|item| item.key);
-            let last_key = page.items().last().map(|item| item.key);
-            // Allow wraparound on an initial resumed page or a genuinely shrunk changed snapshot
-            // (`last_key < cursor` for `More`, `last_key <= cursor` for `Last`).
-            let is_valid_changed_wrap = active.remote_fingerprint != remote_fingerprint
-                && matches!((*expected_after, last_key, page), (Some(c), Some(k), FallbackPage::More(_)) if k < c)
-                || (active.remote_fingerprint != remote_fingerprint
-                    && matches!((*expected_after, last_key, page), (Some(c), Some(k), FallbackPage::Last(_)) if k <= c));
-            let allow_wraparound =
-                *pages_remaining == MAX_RECONCILE_FALLBACK_PAGES || is_valid_changed_wrap;
-            if !allow_wraparound
+            // Only an initial resumed page (`pages_remaining == MAX_RECONCILE_FALLBACK_PAGES`,
+            // established by a fresh offer/restart) may wrap to keys `<= cursor`; mid-stream
+            // backwards pages (even from another fingerprint) are deferred/rejected so delayed
+            // old-snapshot responses can never rewind pagination or delete an active session.
+            let is_initial_resumed_page = *pages_remaining == MAX_RECONCILE_FALLBACK_PAGES;
+            if !is_initial_resumed_page
                 && expected_after.is_some_and(|cursor| first_key.is_none_or(|k| k <= cursor))
             {
                 return SketchPrecheck::Settled {
@@ -639,12 +634,7 @@ pub(super) fn precheck_sketch(
         });
     }
     match &sketch.payload {
-        ReconcilePayload::Fallback(page) => Ok(precheck_fallback(
-            sessions,
-            session_key,
-            sketch.fingerprint,
-            page,
-        )),
+        ReconcilePayload::Fallback(page) => Ok(precheck_fallback(sessions, session_key, page)),
         ReconcilePayload::Symbols { start_index, .. } => {
             if *start_index == 0 {
                 return precheck_round_zero(

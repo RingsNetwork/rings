@@ -324,10 +324,12 @@ impl ReconcileCooldowns {
         }
     }
 
-    /// Refresh provisional push timestamps for `send_id` when its final frame is admitted.
+    /// Refresh provisional push and divergent-pull reservations for `send_id` when its final frame
+    /// is admitted so slow multi-frame transfers stay suppressed until delivery or cancellation.
     pub(super) fn refresh_pending_push_send(&mut self, send_id: u64, sample: CooldownSample) {
         let now_ms = self.elapsed_clock.advance(sample);
         self.peer_entry_pushes.refresh_pending_send(send_id, now_ms);
+        self.divergent_pulls.refresh_pending_send(send_id, now_ms);
     }
 
     /// Promote any provisional push or pull cooldown tagged with `send_id` to confirmed, even if
