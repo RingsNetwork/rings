@@ -516,6 +516,7 @@ fn next_continuation(symbols_ingested: u32) -> ReconcileContinuation {
 fn precheck_fallback(
     sessions: &ReconcileSessions,
     session_key: &(Did, ReconcileScope),
+    remote_fingerprint: SetFingerprint,
     page: &FallbackPage,
 ) -> SketchPrecheck {
     let Some(active) = sessions.get_active(session_key) else {
@@ -539,8 +540,12 @@ fn precheck_fallback(
                 };
             }
             let first_key = page.items().first().map(|item| item.key);
-            let is_initial_resumed_page = *pages_remaining == MAX_RECONCILE_FALLBACK_PAGES;
-            if !is_initial_resumed_page
+            // Allow wraparound to the start of the key space on an initial resumed page OR when
+            // the incoming fallback page belongs to a changed remote snapshot, while still
+            // rejecting duplicate/non-advancing pages for an unchanged snapshot.
+            let allow_wraparound = *pages_remaining == MAX_RECONCILE_FALLBACK_PAGES
+                || active.remote_fingerprint != remote_fingerprint;
+            if !allow_wraparound
                 && expected_after.is_some_and(|cursor| first_key.is_none_or(|k| k <= cursor))
             {
                 return SketchPrecheck::Settled {
@@ -630,7 +635,12 @@ pub(super) fn precheck_sketch(
         });
     }
     match &sketch.payload {
-        ReconcilePayload::Fallback(page) => Ok(precheck_fallback(sessions, session_key, page)),
+        ReconcilePayload::Fallback(page) => Ok(precheck_fallback(
+            sessions,
+            session_key,
+            sketch.fingerprint,
+            page,
+        )),
         ReconcilePayload::Symbols { start_index, .. } => {
             if *start_index == 0 {
                 return precheck_round_zero(

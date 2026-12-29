@@ -333,8 +333,9 @@ impl ReconcileCooldowns {
     /// Promote any provisional push or pull cooldown tagged with `send_id` to confirmed, even if
     /// >4 overlapping sends evicted its provisional slot, and release its pending index entries.
     ///
-    /// Push cooldowns refresh their start timestamp to terminal completion (`completed_at_ms`) so
-    /// slow multi-frame detached pushes still throttle bounce-backs when the peer receives them.
+    /// Both push and divergent-pull cooldowns refresh their start timestamp to terminal completion
+    /// (`completed_at_ms`) so slow multi-frame or credit-delayed transfers still get a full
+    /// post-delivery suppression window instead of expiring in flight.
     pub(super) fn confirm_admitted_send(&mut self, send_id: u64, sample: CooldownSample) {
         let completed_at_ms = self.elapsed_clock.advance(sample);
         let peer_epochs = &self.peer_epochs;
@@ -343,7 +344,7 @@ impl ReconcileCooldowns {
                 peer_epochs.get(&p).copied()
             });
         self.divergent_pulls
-            .confirm_send(send_id, completed_at_ms, false, |p| {
+            .confirm_send(send_id, completed_at_ms, true, |p| {
                 peer_epochs.get(&p).copied()
             });
     }

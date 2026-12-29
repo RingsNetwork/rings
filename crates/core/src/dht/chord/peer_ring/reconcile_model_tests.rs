@@ -381,6 +381,22 @@ fn law_unsolicited_or_non_advancing_fallback_pages_terminate_without_storage_io(
             }
         ));
     }
+    // A wrapped page from a CHANGED remote snapshot (shrunk below cursor 2) MUST be accepted even
+    // when `pages_remaining < MAX_RECONCILE_FALLBACK_PAGES`.
+    let shrunk_fp = SetFingerprint::of_items([synthetic_item(1)]);
+    let wrapped_changed = EntryReconcileSketch {
+        scope,
+        fingerprint: shrunk_fp,
+        payload: ReconcilePayload::Fallback(FallbackPage::More(
+            NonEmptyAscItems::try_from_vec(vec![synthetic_item(1)]).expect("non-empty"),
+        )),
+    };
+    assert!(matches!(
+        precheck_sketch(&sessions, &key, &wrapped_changed, (None, None), now_ms)?,
+        SketchPrecheck::NeedsLocalItems {
+            fallback_pages_remaining: Some(63)
+        }
+    ));
 
     // 3. Strictly advancing 1-item `More` pages terminate at `MAX_RECONCILE_FALLBACK_PAGES`.
     let mut accepted_pages = 1_u32;
