@@ -162,11 +162,14 @@ impl StorageRepairCooldowns {
         let (raw_now_ms, allow_rollback_rebase) = clock;
         let (current_route, ownership_fingerprint) = expected;
         let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
-        // Ignore stale topology snapshots without rewinding or clearing newer cooldowns.
-        let _ = self.sync_epoch(topology_epoch);
+        // Ignore stale topology snapshots without rewinding, promoting, or evicting newer stamps.
+        let is_current_epoch = self.sync_epoch(topology_epoch);
         let effective_epoch = self.topology_epoch;
         let stamp = self.sent.get_mut(cursor)?;
         if stamp.validated_epoch != effective_epoch {
+            if !is_current_epoch {
+                return None;
+            }
             let single_step_owner_ok = matches!(
                 cursor.destination(),
                 StorageSyncDestination::PhysicalOwner(_)

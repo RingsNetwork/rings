@@ -189,7 +189,7 @@ impl Stabilizer {
             .iter()
             .map(|(cursor, _)| cursor.clone())
             .collect::<Vec<_>>();
-        let start = self
+        let (start, cursor_gen) = self
             .transport
             .storage_repair_window_start(&ordered, STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP)?;
         keyed.rotate_left(start);
@@ -212,32 +212,39 @@ impl Stabilizer {
         }
         let has_unexamined = match (first_examined, last_examined) {
             (Some(first), Some(last)) if examined < total => {
-                // Bind scan progress to the ordered plan, topology epoch, local storage write
-                // revision, and peer-epoch generation so content/ownership/route changes reset
-                // the scan without hashing unexamined deliveries.
-                let plan_digest = {
-                    use std::hash::Hash;
-                    use std::hash::Hasher;
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    ordered.hash(&mut hasher);
-                    topology_epoch.hash(&mut hasher);
-                    storage_rev.hash(&mut hasher);
-                    self.dht.peer_epoch_generation()?.hash(&mut hasher);
-                    hasher.finish()
-                };
-                let (cooldown_now_ms, min_expiry_ms) =
-                    cooldown_window.unwrap_or((now_ms, i64::MAX));
-                let next_idx = (start + examined) % total;
-                match ordered.get(next_idx) {
-                    Some(next_cursor) => self.transport.advance_storage_repair_cooldown_scan(
-                        (plan_digest, cooldown_now_ms, min_expiry_ms),
-                        first,
-                        last,
-                        next_cursor,
-                    )?,
-                    None => {
-                        self.transport.advance_storage_repair_cursor(last)?;
-                        false
+                // If storage mutated while planning/reading (including `retire_unless_live`
+                // write-backs), invalidate any saved scan anchor and defer instead of completing.
+                if self.dht.storage_write_rev() != storage_rev {
+                    self.transport.advance_storage_repair_cursor(last)?;
+                    true
+                } else {
+                    // Bind scan progress to the ordered plan, topology epoch, committed storage
+                    // revision, and peer-epoch generation so content/ownership/route changes reset
+                    // the scan without hashing unexamined deliveries.
+                    let plan_digest = {
+                        use std::hash::Hash;
+                        use std::hash::Hasher;
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        ordered.hash(&mut hasher);
+                        topology_epoch.hash(&mut hasher);
+                        storage_rev.hash(&mut hasher);
+                        self.dht.peer_epoch_generation()?.hash(&mut hasher);
+                        hasher.finish()
+                    };
+                    let (cooldown_now_ms, min_expiry_ms) =
+                        cooldown_window.unwrap_or((now_ms, i64::MAX));
+                    let next_idx = (start + examined) % total;
+                    match ordered.get(next_idx) {
+                        Some(next_cursor) => self.transport.advance_storage_repair_cooldown_scan(
+                            (plan_digest, cooldown_now_ms, min_expiry_ms, cursor_gen),
+                            first,
+                            last,
+                            next_cursor,
+                        )?,
+                        None => {
+                            self.transport.advance_storage_repair_cursor(last)?;
+                            false
+                        }
                     }
                 }
             }
@@ -1627,6 +1634,32 @@ mod tests {
             swarm.dht().storage_write_rev(),
         )?;
         assert!(!sel6.is_empty());
+
+        // Case 3: a storage write committing mid-plan (`storage_rev` stale vs current) MUST
+        // invalidate scan completion and defer even if the caller passed the pre-write revision.
+        let pre_write_rev = swarm.dht().storage_write_rev();
+        clock.set(30_000);
+        for delivery in make_plan()? {
+            let cursor = delivery.cursor_key();
+            let ownership_fp = swarm.transport.cursor_ownership_fingerprint(&cursor)?;
+            let fp = crate::swarm::transport::delivery_content_fingerprint(delivery.data())?;
+            swarm.transport.record_storage_repair_sent(
+                cursor,
+                epoch,
+                30_000,
+                (route, ownership_fp, fp),
+            )?;
+        }
+        let (sel7, more7) =
+            stabilizer.select_eligible_repair_window(make_plan()?, epoch, 30_000, pre_write_rev)?;
+        assert!(sel7.is_empty() && more7);
+        swarm.dht().bump_storage_write_rev();
+        let (sel8, more8) =
+            stabilizer.select_eligible_repair_window(make_plan()?, epoch, 30_000, pre_write_rev)?;
+        assert!(
+            sel8.is_empty() && more8,
+            "mid-plan storage mutation must defer instead of reporting Complete"
+        );
         Ok(())
     }
 }

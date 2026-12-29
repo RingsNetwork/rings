@@ -2,7 +2,7 @@
   "max_prod_file_lines": 1000,
   "max_prod_fn_lines": 100,
   "files": {
-    "crates/core/src/dht/chord/carrier_store.rs": 1192,
+    "crates/core/src/dht/chord/carrier_store.rs": 1191,
     "crates/core/src/dht/chord/storage.rs": 1316,
     "crates/core/src/dht/entry/provenance.rs": 1181,
     "crates/core/src/dht/topology.rs": 1092,

@@ -559,6 +559,19 @@ impl RemovalIndexInner {
             }
         });
     }
+    /// Record a remove-side op's outcome and bump `write_rev` (including post-commit errors and
+    /// caller-cancelled recovery completions) so repair scans re-check `resolve_read` mutations.
+    fn finish_removal_op(
+        &self,
+        outcome: &Mutex<Option<rings_storage::Result<()>>>,
+        res: rings_storage::Result<()>,
+    ) {
+        self.write_rev.fetch_add(1, Ordering::Release);
+        let mut guard = outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.replace(res).is_some() {
+            self.recovered.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// The accounting of a removal store, filled by the recovery pass on first use.
@@ -1051,14 +1064,7 @@ impl CarrierStore<'_> {
                         Some(record) => removals_cloned.put(&key_owned, record).await,
                         None => removals_cloned.remove(&key_owned).await,
                     };
-                    if outcome_out
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .replace(written)
-                        .is_some()
-                    {
-                        inner.recovered.store(false, Ordering::Release);
-                    }
+                    inner.finish_removal_op(&outcome_out, written);
                 });
                 run_in_flight_removal_op(&mut writes, op_fut).await;
                 let written = outcome
@@ -1129,14 +1135,7 @@ impl CarrierStore<'_> {
                     let outcome_out = Arc::clone(&outcome);
                     let op_fut: InFlightRemovalOp = Box::pin(async move {
                         let removed = removals_cloned.remove(&key_owned).await;
-                        if outcome_out
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .replace(removed)
-                            .is_some()
-                        {
-                            inner.recovered.store(false, Ordering::Release);
-                        }
+                        inner.finish_removal_op(&outcome_out, removed);
                     });
                     run_in_flight_removal_op(&mut writes, op_fut).await;
                     let removed = outcome

@@ -279,9 +279,10 @@ pub struct SwarmTransport {
     rng: SharedRng,
 }
 
-/// `(cursor, cooldown_scan_anchor)` tracking fair storage-repair rotation and full-rotation
-/// completion bound to `(plan_digest, anchor_cursor, earliest_examined_expiry_ms)`.
+/// `(cursor_gen, cursor, cooldown_scan_anchor)` tracking fair storage-repair rotation and
+/// full-rotation completion fenced by `cursor_gen` against overlapping passes.
 type StorageRepairCursorState = (
+    u64,
     Option<StorageSyncDeliveryCursor>,
     Option<(u64, StorageSyncDeliveryCursor, i64)>,
 );
@@ -421,7 +422,7 @@ impl SwarmTransport {
             frames: Arc::default(),
             #[cfg(test)]
             inbound_tap: InboundTap::default(),
-            storage_repair_cursor: Mutex::new((None, None)),
+            storage_repair_cursor: Mutex::new((0, None, None)),
             storage_repair_cooldowns: Mutex::new(StorageRepairCooldowns::default()),
             outbound_schedulers: OutboundSchedulers::new_with_clock(measure.clone(), clock.clone()),
             admission_watcher: payload_send::AdmissionWatcher::default(),
@@ -544,25 +545,21 @@ impl SwarmTransport {
         self.storage_repair_requested.swap(false, Ordering::AcqRel)
     }
 
-    /// Select the next fair window over stable, ordered repair delivery keys.
-    ///
-    /// Invariant: the cursor is the last scheduled delivery key, not an ordinal
-    /// in a transient list. Inserting or removing another delivery therefore
-    /// cannot silently reset progress to the same surviving item. Repair plans
-    /// are recomputed, so a deferred item remains eligible after other work.
+    /// Select the next fair window over stable, ordered repair delivery keys, returning
+    /// `(start_index, cursor_gen)` so cooldown-only scan commits fence against overlapping passes.
     pub(crate) fn storage_repair_window_start(
         &self,
         ordered: &[StorageSyncDeliveryCursor],
         window: usize,
-    ) -> Result<usize> {
-        if ordered.is_empty() || window == 0 {
-            return Ok(0);
-        }
+    ) -> Result<(usize, u64)> {
         let state = self
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        let start = match state.0.as_ref() {
+        if ordered.is_empty() || window == 0 {
+            return Ok((0, state.0));
+        }
+        let start = match state.1.as_ref() {
             Some(previous) => {
                 let next = ordered.partition_point(|candidate| candidate <= previous);
                 if next == ordered.len() {
@@ -573,7 +570,7 @@ impl SwarmTransport {
             }
             None => 0,
         };
-        Ok(start)
+        Ok((start, state.0))
     }
 
     /// Advance the fair scheduling cursor after selecting a repair delivery and clear any active
@@ -586,8 +583,9 @@ impl SwarmTransport {
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        state.0 = Some(scheduled);
-        state.1 = None;
+        state.0 = state.0.wrapping_add(1);
+        state.1 = Some(scheduled);
+        state.2 = None;
         Ok(())
     }
 
@@ -597,33 +595,38 @@ impl SwarmTransport {
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        state.1 = None;
+        state.0 = state.0.wrapping_add(1);
+        state.2 = None;
         Ok(())
     }
 
     /// Advance the scheduling cursor across a cooldown-only scan slice `[first_examined .. next_cursor)`
-    /// fenced by `scan_fence = (plan_digest, cooldown_now_ms, min_examined_expiry_ms)`, resetting
-    /// the anchor if the plan/content/topology digest changed or any previously examined cooldown
-    /// expired, and returning `true` while unexamined deliveries remain.
+    /// fenced by `scan_fence = (plan_digest, cooldown_now_ms, min_examined_expiry_ms, expected_cursor_gen)`.
+    /// Defers without mutating state if an overlapping pass already advanced `cursor_gen`.
     pub(crate) fn advance_storage_repair_cooldown_scan(
         &self,
-        scan_fence: (u64, i64, i64),
+        scan_fence: (u64, i64, i64, u64),
         first_examined: StorageSyncDeliveryCursor,
         last_examined: StorageSyncDeliveryCursor,
         next_cursor: &StorageSyncDeliveryCursor,
     ) -> Result<bool> {
-        let (plan_digest, cooldown_now_ms, min_examined_expiry_ms) = scan_fence;
+        let (plan_digest, cooldown_now_ms, min_examined_expiry_ms, expected_cursor_gen) =
+            scan_fence;
         let mut state = self
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        state.0 = Some(last_examined);
-        let Some((saved_digest, anchor, saved_earliest_expiry_ms)) = state.1.as_mut() else {
-            state.1 = Some((plan_digest, first_examined, min_examined_expiry_ms));
+        if state.0 != expected_cursor_gen {
+            return Ok(true);
+        }
+        state.0 = state.0.wrapping_add(1);
+        state.1 = Some(last_examined);
+        let Some((saved_digest, anchor, saved_earliest_expiry_ms)) = state.2.as_mut() else {
+            state.2 = Some((plan_digest, first_examined, min_examined_expiry_ms));
             return Ok(true);
         };
         if *saved_digest != plan_digest || cooldown_now_ms >= *saved_earliest_expiry_ms {
-            state.1 = Some((plan_digest, first_examined, min_examined_expiry_ms));
+            state.2 = Some((plan_digest, first_examined, min_examined_expiry_ms));
             return Ok(true);
         }
         *saved_earliest_expiry_ms = (*saved_earliest_expiry_ms).min(min_examined_expiry_ms);
@@ -633,7 +636,7 @@ impl SwarmTransport {
             *anchor >= first_examined || *anchor <= *next_cursor
         };
         if completed_rotation {
-            state.1 = None;
+            state.2 = None;
             Ok(false)
         } else {
             Ok(true)
@@ -646,7 +649,7 @@ impl SwarmTransport {
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        Ok(state.0.as_ref().map(|cursor| format!("{cursor:?}")))
+        Ok(state.1.as_ref().map(|cursor| format!("{cursor:?}")))
     }
 
     /// The session key this node currently signs with.
