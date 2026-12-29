@@ -13,10 +13,11 @@
 //! reader last heard the descriptor, `heartbeat_at_ms = τ*`, is the dot of its element in the
 //! fetched carrier: it is not signed and not encoded, so a re-append or a forged dot can raise
 //! it, but never past the signed `ℓ`. A reader at `t` holds the descriptor live iff it verifies,
-//! its terms are admissible, `ℓ ≤ t + Λ + σ` and `T ≤ Λ` (`registry_lease`), and `t ≤ ℓ` and
-//! `t ≤ τ* + T + σ`. The terms are the signer's choice, so the reader bounds them: a lease longer
-//! than `Λ`, or a window longer than the lease, is never live, and a registrant that stops is
-//! listed at most `Λ + σ` after its last write against any signer, writer or syncer.
+//! its terms are admissible, `ℓ ≤ t + Λ_max + σ` (`registry_lease_max`) and `T ≤ L`
+//! (`registry_lease`, carrier retention), and `t ≤ ℓ` and `t ≤ τ* + T + σ`. The terms are the
+//! signer's choice, so the reader bounds them: a lease longer than `Λ_max`, or a window longer
+//! than carrier retention `L`, is never live, and a registrant that stops is listed at most
+//! `Λ_max + σ` after its last write against any signer, writer or syncer.
 
 use std::borrow::Borrow;
 use std::collections::btree_map::Entry;
@@ -25,6 +26,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rings_core::consts::DEFAULT_TTL_MS;
+use rings_core::consts::MAX_TTL_MS;
 use rings_core::consts::TS_OFFSET_TOLERANCE_MS;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::entry::Entry as DhtEntry;
@@ -59,11 +61,18 @@ pub trait SignedDescriptorBody: Sized {
     fn into_signed_descriptor(self, signature: MessageVerification) -> Self::Descriptor;
 }
 
-/// The registry lease `Λ`: the data default lifetime `L`, so a replayed descriptor outlives its
-/// registrant by at most `L` (removal-stability paper, Def. 7), and the bound a reader puts on
-/// every signed lease and freshness window.
+/// The default registry lease `Λ`: the data default lifetime `L` (`DEFAULT_TTL_MS`, 10 min),
+/// preserving mixed-version discovery with `1.0.1` readers while [`registry_lease_max`] stages
+/// reader admissibility up to `MAX_TTL_MS` (100 min) for #1464.
 pub const fn registry_lease() -> Duration {
     Duration::from_millis(DEFAULT_TTL_MS)
+}
+
+/// The maximum admissible registry lease `Λ_max`: the CRDT data element horizon `H` (`MAX_TTL_MS`,
+/// 100 min). Readers accept signed leases up to `Λ_max` while keeping `fresh_for_ms` bounded by
+/// carrier retention (`registry_lease()` = `DEFAULT_TTL_MS`, #1464).
+pub const fn registry_lease_max() -> Duration {
+    Duration::from_millis(MAX_TTL_MS)
 }
 
 /// Sign `body` with the node's authority.
@@ -172,15 +181,17 @@ pub trait SignedDescriptor: Sized {
     }
 
     /// Whether the signed lease terms are within the reader's bounds at `now_ms`: the lease
-    /// ends at most `Λ + σ` from now and the freshness window is at most `Λ`. A longer lease or
-    /// window is the signer's choice, not a registry's, so it is never live.
+    /// ends at most `Λ_max + σ` (`registry_lease_max`) from now and the freshness window stays
+    /// within carrier retention `L` (`registry_lease`). A longer lease or window is the signer's
+    /// choice, not a registry's, so it is never live.
     fn descriptor_terms_admissible_at(&self, now_ms: u128) -> bool {
-        let lease_ms = registry_lease().as_millis();
+        let lease_max_ms = registry_lease_max().as_millis();
+        let carrier_retention_ms = registry_lease().as_millis();
         u128::from(self.descriptor_expires_at_ms())
             <= now_ms
-                .saturating_add(lease_ms)
+                .saturating_add(lease_max_ms)
                 .saturating_add(TS_OFFSET_TOLERANCE_MS)
-            && u128::from(self.descriptor_fresh_for_ms()) <= lease_ms
+            && u128::from(self.descriptor_fresh_for_ms()) <= carrier_retention_ms
     }
 
     /// Whether a reader at `now_ms` in overlay `network_id` lists this descriptor: it verifies,

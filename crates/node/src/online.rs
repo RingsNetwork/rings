@@ -505,21 +505,22 @@ mod tests {
         Ok(())
     }
 
-    /// The reader bounds the signed terms (Law 9): a lease ending more than `Λ + σ` from now, or
-    /// a freshness window longer than `Λ`, is never live, so a one-shot write cannot list its
-    /// signer for longer than a lease; at the bounds it is live.
+    /// The reader bounds the signed terms (Law 9): a lease ending more than `Λ_max + σ` from now,
+    /// or a freshness window longer than carrier retention `L` (`registry_lease`), is never live,
+    /// so a one-shot write cannot list its signer past the reader bounds; at the bounds it is live.
     #[test]
     fn test_a_descriptor_with_terms_past_the_lease_is_never_live() -> Result<()> {
-        let lease = crate::descriptor::registry_lease().as_millis();
-        let lease_u64 = u64::try_from(lease).unwrap_or(u64::MAX);
+        let lease_max = crate::descriptor::registry_lease_max().as_millis();
+        let retention = crate::descriptor::registry_lease().as_millis();
+        let retention_u64 = u64::try_from(retention).unwrap_or(u64::MAX);
         let skew = TS_OFFSET_TOLERANCE_MS;
         let now = 1_000_000;
 
-        let at_bound = descriptor_at(now, lease_u64, now + lease + skew)?;
+        let at_bound = descriptor_at(now, retention_u64, now + lease_max + skew)?;
         assert!(at_bound.is_live_at(now, TEST_NETWORK_ID));
-        let long_lease = descriptor_at(now, 90_000, now + lease + skew + 1)?;
+        let long_lease = descriptor_at(now, 90_000, now + lease_max + skew + 1)?;
         assert!(!long_lease.is_live_at(now, TEST_NETWORK_ID));
-        let long_window = descriptor_at(now, lease_u64 + 1, now + 90_000)?;
+        let long_window = descriptor_at(now, retention_u64 + 1, now + 90_000)?;
         assert!(!long_window.is_live_at(now, TEST_NETWORK_ID));
         assert!(
             long_lease.is_live_at(now + skew + 1, TEST_NETWORK_ID),

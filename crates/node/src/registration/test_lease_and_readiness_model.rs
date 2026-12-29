@@ -142,12 +142,13 @@ impl LeaseFreshnessModel {
         reader_now_ms: u128,
         mutant: Option<LeaseMutant>,
     ) -> bool {
-        let lease_ms = registry_lease().as_millis();
+        let lease_max_ms = crate::descriptor::registry_lease_max().as_millis();
+        let carrier_retention_ms = registry_lease().as_millis();
         let terms_admissible = expires_at_ms
             <= reader_now_ms
-                .saturating_add(lease_ms)
+                .saturating_add(lease_max_ms)
                 .saturating_add(TS_OFFSET_TOLERANCE_MS)
-            && u128::from(fresh_for_ms) <= lease_ms;
+            && u128::from(fresh_for_ms) <= carrier_retention_ms;
         let heard_until = heartbeat_at_ms
             .saturating_add(u128::from(fresh_for_ms))
             .saturating_add(TS_OFFSET_TOLERANCE_MS);
@@ -843,4 +844,53 @@ fn test_signed_mail_and_dns_descriptors_refine_lease_freshness_predicates() {
         false,
     );
     assert_eq!(selected, vec![newer_lease]);
+}
+
+/// Stage 1 reader admissibility (#1464): readers accept leases up to `registry_lease_max()`
+/// (`MAX_TTL_MS`, 100 min) while continuing to bound `fresh_for_ms` by carrier retention
+/// `registry_lease()` (`DEFAULT_TTL_MS`, 10 min).
+#[test]
+fn test_registry_lease_max_admissibility_and_carrier_freshness_bound() {
+    const NET_ID: u32 = 42;
+    let account = SecretKey::random();
+    let did = Did::from(account.address());
+    let pubkey = rings_core::ecc::VerificationPublicKey::Secp256k1(account.pubkey());
+    let delegatee = DelegateeKey::new_with_seckey(&account).expect("delegatee");
+    let signer = MessageSigner::new(&delegatee, NET_ID);
+    let now_ms = rings_core::utils::get_epoch_ms();
+    let lease_max_ms = crate::descriptor::registry_lease_max().as_millis();
+    let retention_ms = registry_lease().as_millis();
+    let retention_u64 = u64::try_from(retention_ms).unwrap();
+
+    let sign_service = |fresh_for_ms: u64, expires_at_ms: u128| {
+        ServiceDescriptor::new_signed(
+            ServiceDescriptorBody {
+                did,
+                public_key: pubkey.clone(),
+                network_id: NET_ID,
+                ports: vec![ServedPort {
+                    port: 443,
+                    proxy_protocol: ProxyProtocol::Off,
+                }],
+                txt: Vec::new(),
+                fresh_for_ms,
+                expires_at_ms: u64::try_from(expires_at_ms).unwrap(),
+            },
+            signer,
+        )
+        .expect("sign service")
+        .heard_at(now_ms)
+    };
+
+    let at_max_lease = sign_service(retention_u64, now_ms + lease_max_ms);
+    assert!(at_max_lease.descriptor_is_live_at(now_ms, NET_ID));
+
+    let past_max_lease = sign_service(
+        retention_u64,
+        now_ms + lease_max_ms + TS_OFFSET_TOLERANCE_MS + 1,
+    );
+    assert!(!past_max_lease.descriptor_is_live_at(now_ms, NET_ID));
+
+    let past_carrier_retention = sign_service(retention_u64 + 1, now_ms + lease_max_ms);
+    assert!(!past_carrier_retention.descriptor_is_live_at(now_ms, NET_ID));
 }
