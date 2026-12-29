@@ -126,7 +126,9 @@ impl SwarmTransport {
         let candidate_data_keys: Vec<Did> = entries
             .iter()
             .filter(|placed| !placed.entry.kind.is_relay_inbox())
-            .map(|placed| placed.key)
+            .map(|placed| {
+                super::repair_cooldown::carrier_push_cooldown_key(placed.key, placed.entry.did)
+            })
             .collect();
         let reserved = self.dht.filter_and_reserve_peer_entry_pushes(
             sender,
@@ -137,7 +139,12 @@ impl SwarmTransport {
         )?;
         let mut eligible = Vec::with_capacity(entries.len());
         for placed in entries {
-            if !placed.entry.kind.is_relay_inbox() && !reserved.contains(&placed.key) {
+            if !placed.entry.kind.is_relay_inbox()
+                && !reserved.contains(&super::repair_cooldown::carrier_push_cooldown_key(
+                    placed.key,
+                    placed.entry.did,
+                ))
+            {
                 incomplete_dids.insert(placed.entry.did);
                 continue;
             }

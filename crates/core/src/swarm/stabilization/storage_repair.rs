@@ -106,7 +106,7 @@ impl Stabilizer {
     async fn handle_storage_repair_action(
         &self,
         act: PeerRingAction,
-        snapshot_fence: (u64, Option<u64>, u64),
+        snapshot_fence: (u64, (u64, bool), u64),
     ) -> Result<StorageRepairOutcome> {
         let (topology_epoch, storage_rev, connected_digest) = snapshot_fence;
         let now_ms = self.transport.now_ms_i64();
@@ -182,10 +182,10 @@ impl Stabilizer {
     fn plan_snapshot_mutated(
         &self,
         topology_epoch: u64,
-        storage_rev: Option<u64>,
+        storage_rev: u64,
         connected_digest: u64,
     ) -> bool {
-        storage_rev.is_some_and(|rev| self.dht.storage_write_rev() != Some(rev))
+        self.dht.storage_write_rev().0 != storage_rev
             || self.dht.topology_epoch().current() != topology_epoch
             || self.current_connected_peers_digest() != connected_digest
     }
@@ -216,13 +216,13 @@ impl Stabilizer {
             usize,
             usize,
         ),
-        fence: (u64, Option<u64>, u64, u64, u64, u64),
+        fence: (u64, (u64, bool), u64, u64, u64, u64),
         clock: (i64, Option<(i64, i64)>),
     ) -> Result<bool> {
         let (first_examined, last_examined, start, examined) = slice;
         let (
             topology_epoch,
-            storage_rev,
+            (storage_rev, backends_tracked),
             connected_digest,
             peer_epoch_gen,
             cooldown_rev,
@@ -244,15 +244,18 @@ impl Stabilizer {
                 Ok(true)
             }
             (Some(first), Some(last)) if examined < ordered.len() => {
-                match (storage_rev, ordered.get((start + examined) % ordered.len())) {
-                    (Some(rev), Some(next_cursor)) => {
+                match (
+                    backends_tracked,
+                    ordered.get((start + examined) % ordered.len()),
+                ) {
+                    (true, Some(next_cursor)) => {
                         self.transport.advance_storage_repair_cooldown_scan(
                             (
                                 Self::repair_plan_digest(
                                     ordered,
                                     (
                                         topology_epoch,
-                                        rev,
+                                        storage_rev,
                                         connected_digest,
                                         peer_epoch_gen,
                                         cooldown_rev,
@@ -267,7 +270,7 @@ impl Stabilizer {
                             next_cursor,
                         )
                     }
-                    (None, _) => {
+                    (false, _) => {
                         self.transport.advance_storage_repair_cursor(last)?;
                         Ok(true)
                     }
@@ -294,12 +297,12 @@ impl Stabilizer {
         deliveries: Vec<StorageSyncDelivery>,
         topology_epoch: u64,
         now_ms: i64,
-        plan_fence: (Option<u64>, u64),
+        plan_fence: ((u64, bool), u64),
     ) -> Result<(Vec<StorageSyncDelivery>, bool)> {
         /// Maximum candidate deliveries inspected per stabilization pass when skipping cooled entries.
         const MAX_EXAMINED_PER_STEP: usize = 8;
 
-        let (storage_rev, connected_digest) = plan_fence;
+        let ((storage_rev, backends_tracked), connected_digest) = plan_fence;
         let total = deliveries.len();
         if total == 0 {
             self.transport.clear_storage_repair_cooldown_scan()?;
@@ -323,7 +326,11 @@ impl Stabilizer {
         keyed.rotate_left(start);
         let first_examined = keyed.first().map(|(cursor, _)| cursor.clone());
         let rotated = keyed.into_iter().map(|(_, delivery)| delivery).collect();
-        let max_examined = storage_rev.map_or(total, |_| MAX_EXAMINED_PER_STEP);
+        let max_examined = if backends_tracked {
+            MAX_EXAMINED_PER_STEP
+        } else {
+            total
+        };
         let (selected, last_examined, examined, cooldown_window) = self
             .filter_cooled_down_deliveries_bounded(
                 rotated,
@@ -341,7 +348,7 @@ impl Stabilizer {
             (first_examined, last_examined, start, examined),
             (
                 topology_epoch,
-                storage_rev,
+                (storage_rev, backends_tracked),
                 connected_digest,
                 peer_epoch_gen,
                 cooldown_rev,
@@ -521,7 +528,9 @@ impl Stabilizer {
                 .data
                 .iter()
                 .filter(|placed| !placed.entry.kind.is_relay_inbox())
-                .map(|placed| placed.key)
+                .map(|placed| {
+                    crate::swarm::transport::carrier_push_cooldown_key(placed.key, placed.entry.did)
+                })
                 .collect(),
             _ => Vec::new(),
         }

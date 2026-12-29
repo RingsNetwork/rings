@@ -358,6 +358,10 @@ where V: DeserializeOwned + Serialize + Sized
     async fn count(&self) -> rings_core::storage::Result<u32> {
         <IdbStorage as KvStorageInterface<V>>::count(&self.inner).await
     }
+
+    fn mutation_count(&self) -> Option<u64> {
+        <IdbStorage as KvStorageInterface<V>>::mutation_count(&self.inner)
+    }
 }
 
 #[async_trait(?Send)]

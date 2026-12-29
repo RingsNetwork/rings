@@ -67,8 +67,13 @@
 
 mod request;
 
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use js_sys::Array;
+use request::measure_wire_bytes;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde::Serialize;
@@ -335,23 +340,12 @@ impl serde::Serialize for LegacyJsWireValue<'_> {
 
 /// Measure the canonical Rings wire byte length of a legacy `(key, JsValue)` entry.
 fn measure_legacy_wire_bytes(key: &str, data: &JsValue) -> Result<u32> {
-    let bytes = rings_codec::serialize(&(key, LegacyJsWireValue {
+    let payload = LegacyJsWireValue {
         value: data,
         depth: 0,
-    }))
-    .map_err(Error::CodecSerialize)?;
+    };
+    let bytes = rings_codec::serialize(&(key, payload)).map_err(Error::CodecSerialize)?;
     u32::try_from(bytes.len()).map_err(|_| Error::StorageCountOverflow)
-}
-
-/// Measure the canonical Rings wire byte length of a `(key, value)` entry.
-fn measure_wire_bytes<V: Serialize>(key: &str, value: &V) -> Result<u32> {
-    let bytes = rings_codec::serialize(&(key, value)).map_err(Error::CodecSerialize)?;
-    u32::try_from(bytes.len()).map_err(|_| Error::StorageCountOverflow)
-}
-
-/// Name of the clock store that accompanies the row store `name`.
-fn clock_store_name(name: &str) -> String {
-    format!("{name}{CLOCK_STORE_SUFFIX}")
 }
 
 /// One IndexedDB transaction over the row store and the clock store.
@@ -624,18 +618,17 @@ pub struct IdbStorage {
     storage_name: String,
     /// Clock store name derived from `storage_name`.
     clock_store_name: String,
+    /// Monotonic count of mutating transactions (bumped on commit or cancellation).
+    mutations: Arc<AtomicU64>,
 }
 
 impl IdbStorage {
     /// Open a named disposable database with a nonzero maximum number of rows.
-    ///
-    /// `row_capacity` counts rows, and opening an existing store restores that row bound.
     pub async fn new_with_cap_and_name(row_capacity: u32, name: &str) -> Result<Self> {
         Self::new_with_cap_name_and_authority(row_capacity, name, RecordAuthority::Disposable).await
     }
 
-    /// Open a named database of the given authority with a nonzero maximum number of rows (see
-    /// [`Self::new_with_cap_and_name`] and the module documentation).
+    /// Open a named database of `authority` with a nonzero maximum number of rows.
     pub async fn new_with_cap_name_and_authority(
         row_capacity: u32,
         name: &str,
@@ -644,8 +637,7 @@ impl IdbStorage {
         Self::open_internal(row_capacity, None, name, authority).await
     }
 
-    /// Open a named database of the given authority enforcing both a nonzero row cap and a nonzero
-    /// canonical wire byte cap (`byte_capacity`), matching `FileStorage` byte-budget semantics.
+    /// Open a named database of `authority` enforcing both row cap and canonical wire byte cap.
     pub async fn new_with_byte_cap_name_and_authority(
         row_capacity: u32,
         byte_capacity: u32,
@@ -668,7 +660,7 @@ impl IdbStorage {
         if row_capacity == 0 {
             return Err(Error::InvalidCapacity);
         }
-        let clock_store_name = clock_store_name(name);
+        let clock_store_name = request::clock_store_name(name, CLOCK_STORE_SUFFIX);
         let storage = Self {
             db: request::open(name, request::Schema {
                 version: SCHEMA_VERSION,
@@ -683,6 +675,7 @@ impl IdbStorage {
             byte_cap: byte_capacity,
             storage_name: name.to_owned(),
             clock_store_name,
+            mutations: Arc::new(AtomicU64::new(0)),
         };
         let scope = storage.scope(IdbTransactionMode::Readwrite)?;
         scope.start_clock(storage.byte_cap.is_some()).await?;
@@ -692,16 +685,15 @@ impl IdbStorage {
         Ok(storage)
     }
 
-    /// Open a transaction over both object stores; a read-write one commits with the durability
-    /// of this store's authority (the durability law of `request`).
+    /// Open a transaction over both object stores with the store's durability.
     fn scope(&self, mode: IdbTransactionMode) -> Result<Scope> {
-        let durability =
-            if matches!(mode, IdbTransactionMode::Readwrite) && self.authority.flushes() {
-                request::Durability::Strict
-            } else {
-                request::Durability::Default
-            };
-        self.scope_with_durability(mode, durability)
+        let rw = matches!(mode, IdbTransactionMode::Readwrite);
+        let dur = if rw && self.authority.flushes() {
+            request::Durability::Strict
+        } else {
+            request::Durability::Default
+        };
+        self.scope_with_durability(mode, dur, rw)
     }
 
     /// Open a transaction over both object stores using an explicit `durability` mode.
@@ -709,19 +701,21 @@ impl IdbStorage {
         &self,
         mode: IdbTransactionMode,
         durability: request::Durability,
+        track_mutations: bool,
     ) -> Result<Scope> {
+        let muts = track_mutations.then(|| Arc::clone(&self.mutations));
         let commit = request::transaction(
             &self.db,
             &[&self.storage_name, &self.clock_store_name],
             mode,
             durability,
+            muts,
         )?;
-        let rows = commit
-            .transaction()
+        let tx = commit.transaction();
+        let rows = tx
             .object_store(&self.storage_name)
             .map_err(request::js_error)?;
-        let clock = commit
-            .transaction()
+        let clock = tx
             .object_store(&self.clock_store_name)
             .map_err(request::js_error)?;
         Ok(Scope {
@@ -865,8 +859,11 @@ where V: DeserializeOwned + Serialize + Sized
         }
         // Reading is a recency touch: use `Durability::Default` so `DurableCache` reads do not
         // trigger synchronous OS fsyncs merely to advance `access_stamp`.
-        let scope = self
-            .scope_with_durability(IdbTransactionMode::Readwrite, request::Durability::Default)?;
+        let scope = self.scope_with_durability(
+            IdbTransactionMode::Readwrite,
+            request::Durability::Default,
+            false,
+        )?;
         let stored = scope.row(key).await?;
         let Some(row) = js_value::deserialize::<Option<StoredRow>>(stored)? else {
             scope.done().await?;
@@ -887,6 +884,7 @@ where V: DeserializeOwned + Serialize + Sized
             None => {
                 self.authority.report_retired(&row.key);
                 scope.delete_row(&row.key).await?;
+                self.mutations.fetch_add(1, Ordering::Release);
                 if self.byte_cap.is_some() && row_bytes > 0 {
                     let used = scope.used_bytes_record().await?.unwrap_or(0);
                     request::request(
@@ -1047,9 +1045,12 @@ where V: DeserializeOwned + Serialize + Sized
         scope.done().await
     }
 
-    /// Get the current storage usage.
     async fn count(&self) -> Result<u32> {
         self.scope(IdbTransactionMode::Readonly)?.count().await
+    }
+
+    fn mutation_count(&self) -> Option<u64> {
+        Some(self.mutations.load(Ordering::Acquire))
     }
 }
 
@@ -1274,12 +1275,11 @@ where V: DeserializeOwned {
 
 impl std::fmt::Debug for IdbStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IdbStorage")
-            .field("storage_name", &self.storage_name)
-            .field("cap", &self.cap)
-            .field("byte_cap", &self.byte_cap)
-            .field("authority", &self.authority)
-            .finish()
+        write!(
+            f,
+            "IdbStorage({:?}, {:?})",
+            self.storage_name, self.authority
+        )
     }
 }
 

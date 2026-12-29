@@ -20,6 +20,27 @@ use crate::error::Result;
 /// or its bridge invalidates the cooldown immediately.
 pub(crate) type CooldownRoute = (u64, Option<(Did, u64)>);
 
+/// Canonical push-cooldown key binding `(placement_key, entry_did)` so colliding affine-coset
+/// carriers that target the same placement key never starve each other across split wire batches.
+///
+/// Preserves `placement_key` directly when `placement_key == entry_did` (primary placement).
+pub(crate) fn carrier_push_cooldown_key(placement_key: Did, entry_did: Did) -> Did {
+    if placement_key == entry_did {
+        return placement_key;
+    }
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"rings-push-cooldown-key\0");
+    hasher.update(placement_key.as_bytes());
+    hasher.update(entry_did.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 20];
+    for (dst, src) in bytes.iter_mut().zip(digest.iter()) {
+        *dst = *src;
+    }
+    Did::from(ethereum_types::H160::from(bytes))
+}
+
 /// Compute the canonical content fingerprint for a repair delivery's placed entries so updated
 /// local carriers at the same placement key bypass any retained repair cooldown immediately.
 pub(crate) fn delivery_content_fingerprint(

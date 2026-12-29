@@ -469,22 +469,27 @@ impl PeerRing {
         self.removal_index.bump_write_rev();
     }
 
-    /// Return the monotonic committed storage write revision across data, removal, and relay
-    /// stores (`None` if any attached backend does not track mutations).
-    pub(crate) fn storage_write_rev(&self) -> Option<u64> {
-        let data = self.storage.mutation_count()?;
-        let removal = self.removal_storage.mutation_count()?;
-        let relay = match self.relay_storage.as_ref() {
-            Some(store) => store.mutation_count()?,
-            None => 0,
+    /// Return `(storage_write_rev, all_backends_tracked)` combining `removal_index.write_rev()`
+    /// with every available backend `mutation_count()`. Always preserves the local carrier-store
+    /// revision even when an attached backend is untracked (`all_backends_tracked == false`).
+    pub(crate) fn storage_write_rev(&self) -> (u64, bool) {
+        let data = self.storage.mutation_count();
+        let removal = self.removal_storage.mutation_count();
+        let (relay, relay_tracked) = match self.relay_storage.as_ref() {
+            Some(store) => {
+                let count = store.mutation_count();
+                (count.unwrap_or(0), count.is_some())
+            }
+            None => (0, true),
         };
-        Some(
-            self.removal_index
-                .write_rev()
-                .wrapping_add(data)
-                .wrapping_add(removal)
-                .wrapping_add(relay),
-        )
+        let rev = self
+            .removal_index
+            .write_rev()
+            .wrapping_add(data.unwrap_or(0))
+            .wrapping_add(removal.unwrap_or(0))
+            .wrapping_add(relay);
+        let tracked = data.is_some() && removal.is_some() && relay_tracked;
+        (rev, tracked)
     }
 
     /// Await any caller-cancelled in-flight remove-side writes so `storage_write_rev` and

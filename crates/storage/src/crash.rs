@@ -556,8 +556,11 @@ impl<V: Clone> SimCrashStorage<V> {
         completed_steps: usize,
         mut seed: u64,
     ) -> Result<CrashSummary> {
-        self.write()?
-            .crash_mid_put_with_rng(key, value, completed_steps, &mut seed)
+        let mut table = self.write()?;
+        let summary = table.crash_mid_put_with_rng(key, value, completed_steps, &mut seed)?;
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(summary)
     }
 
     /// Simulate power loss after executing at most `completed_steps` of `remove(key)` in one
@@ -568,16 +571,21 @@ impl<V: Clone> SimCrashStorage<V> {
         completed_steps: usize,
         mut seed: u64,
     ) -> Result<CrashSummary> {
-        Ok(self
-            .write()?
-            .crash_mid_remove_with_rng(key, completed_steps, &mut seed))
+        let mut table = self.write()?;
+        let summary = table.crash_mid_remove_with_rng(key, completed_steps, &mut seed);
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(summary)
     }
 
     /// Inject an out-of-band external record loss (`delete_record = true`, testing
     /// [`Error::StorageRecordMissing`] on witnessed authoritative stores) or in-place bit-rot
     /// corruption (`delete_record = false`, preserving write recency and capacity bounds).
     pub fn inject_external_fault(&self, key: &str, delete_record: bool) -> Result<()> {
-        self.write()?.apply_external_fault(key, delete_record);
+        let mut table = self.write()?;
+        table.apply_external_fault(key, delete_record);
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -598,7 +606,14 @@ impl<V> KvStorageInterface<V> for SimCrashStorage<V>
 where V: Clone + Send + Sync
 {
     async fn get(&self, key: &str) -> Result<Option<V>> {
-        self.write()?.read_key(key)
+        let mut table = self.write()?;
+        let before = table.live.len();
+        let res = table.read_key(key);
+        if table.live.len() != before {
+            self.mutations
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        res
     }
 
     async fn put(&self, key: &str, value: &V) -> Result<()> {
@@ -614,6 +629,7 @@ where V: Clone + Send + Sync
 
     async fn get_all(&self) -> Result<Vec<(String, V)>> {
         let mut table = self.write()?;
+        let before = table.live.len();
         let mut names: BTreeSet<String> = table.live.iter().map(|(k, _)| k.to_owned()).collect();
         if table.authority.witnesses() {
             for witnessed in &table.witnessed {
@@ -625,6 +641,10 @@ where V: Clone + Send + Sync
             if let Some(value) = table.read_key(&key)? {
                 results.push((key, value));
             }
+        }
+        if table.live.len() != before {
+            self.mutations
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         Ok(results)
     }

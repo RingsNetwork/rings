@@ -306,6 +306,7 @@ const CANDIDATE_DIAL_BACKOFF_MAX_MS: i64 = 300_000;
 /// Maximum number of peers retained in the candidate dial backoff map.
 const CANDIDATE_DIAL_BACKOFF_CAPACITY: usize = 64;
 
+pub(crate) use repair_cooldown::carrier_push_cooldown_key;
 pub(crate) use repair_cooldown::delivery_content_fingerprint;
 pub(crate) use repair_cooldown::CooldownRoute;
 use repair_cooldown::StorageRepairCooldowns;

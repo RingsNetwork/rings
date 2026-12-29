@@ -226,11 +226,16 @@ pub(super) struct CommitWatch {
     receiver: oneshot::Receiver<Result<JsValue>>,
     /// Whether [`Self::committed`] observed the transaction settle.
     settled: bool,
+    /// Optional mutation counter bumped on commit or cancellation of a mutating transaction.
+    mutations: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl CommitWatch {
     /// Register the handlers that settle the commit of `transaction`.
-    fn new(transaction: &IdbTransaction) -> Self {
+    fn new(
+        transaction: &IdbTransaction,
+        mutations: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Self {
         let (outcome, receiver) = outcome();
         let on_complete = handler(&outcome, || Ok(JsValue::UNDEFINED));
         let failed = {
@@ -252,6 +257,7 @@ impl CommitWatch {
             _handlers: [on_complete, on_error, on_abort],
             receiver,
             settled: false,
+            mutations,
         }
     }
 
@@ -279,6 +285,9 @@ impl Drop for CommitWatch {
         if !self.settled {
             self.transaction.abort().ok();
         }
+        if let Some(m) = &self.mutations {
+            m.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -290,8 +299,21 @@ pub(super) fn transaction(
     stores: &[&str],
     mode: IdbTransactionMode,
     durability: Durability,
+    mutations: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<CommitWatch> {
-    open_transaction(db, stores, mode, durability).map(|transaction| CommitWatch::new(&transaction))
+    open_transaction(db, stores, mode, durability)
+        .map(|transaction| CommitWatch::new(&transaction, mutations))
+}
+
+/// Measure the canonical Rings wire byte length of a `(key, value)` entry.
+pub(super) fn measure_wire_bytes<V: serde::Serialize>(key: &str, value: &V) -> Result<u32> {
+    let bytes = rings_codec::serialize(&(key, value)).map_err(Error::CodecSerialize)?;
+    u32::try_from(bytes.len()).map_err(|_| Error::StorageCountOverflow)
+}
+
+/// Name of the clock store that accompanies the row store `name`.
+pub(super) fn clock_store_name(name: &str, suffix: &str) -> String {
+    format!("{name}{suffix}")
 }
 
 /// Open the transaction of [`transaction`].
