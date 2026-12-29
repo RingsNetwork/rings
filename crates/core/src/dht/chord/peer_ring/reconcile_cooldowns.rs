@@ -2136,6 +2136,38 @@ mod tests {
             Some(&tok_ooo_c),
         ));
         // Cancel predecessor `B` BEFORE successor `C`.
+        // First, while both `B` (old_fp) and `C` (new_fp) are pending, a route-switch retry for
+        // `new_fp` on another hop must reset its budget to `64` (not inherit `old_fp`'s `63`).
+        let hop_alt = Did::from(0x98u32);
+        let hop_alt_epoch = fx_ooo_cancel.ring.peer_topology_epoch(hop_alt).unwrap();
+        let new_fp_offer = crate::dht::reconcile::EntryReconcileSketch {
+            scope: ReconcileScope::AffineStorage,
+            fingerprint: new_fp,
+            payload: fx_ooo_cancel.offer.payload.clone(),
+        };
+        let (new_fp_retry_precheck, new_fp_retry_resume, _) = fx_ooo_cancel
+            .ring
+            .precheck_reconcile_sketch(
+                &fx_ooo_cancel.key,
+                &new_fp_offer,
+                fx_ooo_cancel.origin_epoch,
+                Some((hop_alt, hop_alt_epoch)),
+                t_oc + 20,
+            )
+            .unwrap()
+            .expect("changed-fingerprint route-switch retry must proceed");
+        assert_eq!(new_fp_retry_resume, Some(cursor_a));
+        assert!(matches!(
+            new_fp_retry_precheck,
+            super::super::reconcile_model::SketchPrecheck::Settled {
+                session: super::super::reconcile_model::SessionEffect::RestoreFallback(
+                    Some(after),
+                    64,
+                    _,
+                ),
+                ..
+            } if after == cursor_a
+        ));
         fx_ooo_cancel
             .ring
             .on_detached_send_cancelled(fx_ooo_cancel.peer, uuid::Uuid::nil(), Some(&tok_ooo_b))

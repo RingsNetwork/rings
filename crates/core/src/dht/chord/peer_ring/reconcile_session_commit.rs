@@ -98,22 +98,6 @@ fn rebase_successor(
     }
 }
 
-/// Rebase the surviving head of `chain` onto `confirmed.applied_cursor` after draining a confirmed
-/// predecessor prefix so cancelling a subsequent overlapping transition restores the newly
-/// confirmed frontier rather than an older pre-confirmation cursor.
-fn rebase_next_after_confirm(
-    confirmed: &PendingCursorTransition,
-    chain: &mut [PendingCursorTransition],
-) {
-    if let Some(next) = chain.first_mut() {
-        rebase_successor(
-            confirmed.applied_cursor,
-            confirmed.applied_active_fallback,
-            next,
-        );
-    }
-}
-
 /// Drain `chain[..=pos]` as confirmed, cancelling any still-`PENDING` predecessors (`idx < pos`)
 /// so obsolete requests on old routes cannot dispatch after a replacement confirms, while leaving
 /// already-`FIRST_FRAME_CLAIMED`/`ADMITTED` transfers untouched.
@@ -136,8 +120,12 @@ fn drain_confirmed_prefix(
         }
         last_confirmed = Some(entry);
     }
-    if let Some(confirmed) = last_confirmed.as_ref() {
-        rebase_next_after_confirm(confirmed, chain);
+    if let (Some(confirmed), Some(next)) = (last_confirmed.as_ref(), chain.first_mut()) {
+        rebase_successor(
+            confirmed.applied_cursor,
+            confirmed.applied_active_fallback,
+            next,
+        );
     }
     last_confirmed
 }
@@ -851,7 +839,14 @@ impl PeerRing {
         // `precheck_sketch` so route-switch retries, changed-fingerprint fallback restarts, and
         // post-TTL retries never lose confirmed cursor progress or replenish the page budget.
         let (resume_after, resume_pages) = match cooldowns.confirmed_resume_entry(session_key) {
-            Some(entry) => entry,
+            Some((cursor, pages)) => {
+                let origin = cooldowns
+                    .pending_cursor_chains
+                    .confirmed_resume_snapshot(session_key);
+                let adjusted =
+                    pages.map(|p| confirmed_budget_for_fingerprint(origin, sketch.fingerprint, p));
+                (cursor, adjusted)
+            }
             None => match sessions.fallback_cursor(session_key) {
                 Some(cursor) => {
                     let pages = active_fallback_snapshot(&sessions, session_key, None)
