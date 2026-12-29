@@ -35,12 +35,14 @@ pub(crate) fn delivery_content_fingerprint(
     Ok(crate::algebra::SetFingerprint::of_items(items).0)
 }
 
-/// Recorded send timestamp, route identity, placement ownership bracket fingerprint, and payload
-/// content fingerprint for a bounded repair cooldown entry.
+/// Recorded send timestamp, validated topology epoch, route identity, placement ownership bracket
+/// fingerprint, and payload content fingerprint for a bounded repair cooldown entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CooldownStamp {
     /// Monotonic elapsed-projected timestamp in milliseconds when the delivery was sent.
     sent_at_ms: i64,
+    /// Most recent `topology_epoch` for which this stamp's route/ownership was validated.
+    validated_epoch: u64,
     /// Route identity captured before dispatch.
     route: CooldownRoute,
     /// Ownership-bracket fingerprint of the delivery's placement keys at send time.
@@ -111,32 +113,35 @@ impl StorageRepairCooldowns {
         self.monotonic_ms
     }
 
-    /// Advance `topology_epoch`, clearing `PlacementKey` cooldowns and evicting any
-    /// `PhysicalOwner` cooldown whose placement ownership bracket changed (or conservatively
-    /// clearing all cooldowns when multiple topology transitions elapsed unobserved between
-    /// lookups). Returns `false` without mutating state when `topology_epoch` is stale (`< current`).
-    fn sync_epoch(
-        &mut self,
-        topology_epoch: u64,
-        now_ms: i64,
-        mut ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
-    ) -> bool {
+    /// Advance `topology_epoch` in O(1) for single-step transitions so per-stamp ownership
+    /// revalidation stays bounded by the caller's examined scan window, while conservatively
+    /// clearing all stamps when multiple topology transitions elapsed unobserved. Returns `false`
+    /// without mutating state when `topology_epoch` is stale (`< current`).
+    fn sync_epoch(&mut self, topology_epoch: u64) -> bool {
         if topology_epoch < self.topology_epoch {
             return false;
         }
-        if self.topology_epoch != topology_epoch {
-            if topology_epoch == self.topology_epoch.saturating_add(1) {
-                self.sent.retain(|key, stamp| {
-                    matches!(key.destination(), StorageSyncDestination::PhysicalOwner(_))
-                        && stamp.survives_prune(now_ms)
-                        && stamp.ownership_fingerprint == ownership_of(key)
-                });
-            } else {
-                self.sent.clear();
-            }
-            self.topology_epoch = topology_epoch;
+        if topology_epoch > self.topology_epoch.saturating_add(1) {
+            self.sent.clear();
         }
+        self.topology_epoch = topology_epoch;
         true
+    }
+
+    /// Return whether `stamp` can still be valid at `topology_epoch` (before checking ownership).
+    fn epoch_still_reachable(
+        cursor: &StorageSyncDeliveryCursor,
+        stamp: CooldownStamp,
+        topology_epoch: u64,
+    ) -> bool {
+        if stamp.validated_epoch == topology_epoch {
+            true
+        } else {
+            matches!(
+                cursor.destination(),
+                StorageSyncDestination::PhysicalOwner(_)
+            ) && stamp.validated_epoch.saturating_add(1) == topology_epoch
+        }
     }
 
     /// Return whether `cursor` currently has a recorded cooldown stamp.
@@ -145,33 +150,47 @@ impl StorageRepairCooldowns {
     }
 
     /// Return `(content_fingerprint, expiry_ms, projected_now_ms)` if `cursor` has an unexpired
-    /// cooldown stamp matching `(topology_epoch, current_route, ownership_fingerprint)`, so the
-    /// caller can hash and compare the candidate payload AFTER releasing the cooldown mutex.
+    /// cooldown stamp matching `(topology_epoch, current_route, ownership_fingerprint)`, lazily
+    /// revalidating single-step `PhysicalOwner` epoch advances ONLY for this examined cursor.
     pub(super) fn active_content_fingerprint(
         &mut self,
         cursor: &StorageSyncDeliveryCursor,
         topology_epoch: u64,
         clock: (i64, bool),
         expected: (CooldownRoute, u64),
-        ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
     ) -> Option<([u8; 32], i64, i64)> {
         let (raw_now_ms, allow_rollback_rebase) = clock;
         let (current_route, ownership_fingerprint) = expected;
         let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
         // Ignore stale topology snapshots without rewinding or clearing newer cooldowns.
-        let _ = self.sync_epoch(topology_epoch, now_ms, ownership_of);
-        self.sent
-            .get(cursor)
-            .filter(|stamp| stamp.matches_metadata(now_ms, current_route, ownership_fingerprint))
-            .map(|stamp| {
-                (
-                    stamp.content_fingerprint,
-                    stamp
-                        .sent_at_ms
-                        .saturating_add(STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS),
-                    now_ms,
-                )
-            })
+        let _ = self.sync_epoch(topology_epoch);
+        let effective_epoch = self.topology_epoch;
+        let stamp = self.sent.get_mut(cursor)?;
+        if stamp.validated_epoch != effective_epoch {
+            let single_step_owner_ok = matches!(
+                cursor.destination(),
+                StorageSyncDestination::PhysicalOwner(_)
+            ) && stamp.validated_epoch.saturating_add(1)
+                == effective_epoch
+                && stamp.ownership_fingerprint == ownership_fingerprint;
+            if single_step_owner_ok {
+                stamp.validated_epoch = effective_epoch;
+            } else {
+                self.sent.remove(cursor);
+                return None;
+            }
+        }
+        let stamp = *stamp;
+        if !stamp.matches_metadata(now_ms, current_route, ownership_fingerprint) {
+            return None;
+        }
+        Some((
+            stamp.content_fingerprint,
+            stamp
+                .sent_at_ms
+                .saturating_add(STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS),
+            now_ms,
+        ))
     }
 
     /// Record a send for `cursor` at `(topology_epoch, raw_now_ms, current_route, ownership_fingerprint, content_fingerprint)`.
@@ -183,14 +202,15 @@ impl StorageRepairCooldowns {
         raw_now_ms: i64,
         allow_rollback_rebase: bool,
         expected: (CooldownRoute, u64, [u8; 32]),
-        ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
     ) -> bool {
         let (current_route, ownership_fingerprint, content_fingerprint) = expected;
         let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
-        if !self.sync_epoch(topology_epoch, now_ms, ownership_of) {
+        if !self.sync_epoch(topology_epoch) {
             return false;
         }
-        self.sent.retain(|_, stamp| stamp.survives_prune(now_ms));
+        self.sent.retain(|key, stamp| {
+            stamp.survives_prune(now_ms) && Self::epoch_still_reachable(key, *stamp, topology_epoch)
+        });
         if self.sent.len() >= STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES
             && !self.sent.contains_key(&cursor)
         {
@@ -205,6 +225,7 @@ impl StorageRepairCooldowns {
         }
         let stamp = CooldownStamp {
             sent_at_ms: now_ms,
+            validated_epoch: topology_epoch,
             route: current_route,
             ownership_fingerprint,
             content_fingerprint,
@@ -363,7 +384,6 @@ impl SwarmTransport {
         topology_epoch: u64,
         now_ms: i64,
         expected: (CooldownRoute, u64),
-        ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
         mut content_fingerprint_of: impl FnMut() -> Result<[u8; 32]>,
     ) -> Result<Option<(i64, i64)>> {
         let sample = self
@@ -379,7 +399,6 @@ impl SwarmTransport {
                 topology_epoch,
                 (fenced_ms, sample.allow_rollback_rebase),
                 expected,
-                ownership_of,
             );
         match recorded {
             Some((expected_fp, expiry_ms, projected_now_ms))
@@ -399,7 +418,6 @@ impl SwarmTransport {
         topology_epoch: u64,
         now_ms: i64,
         expected: (CooldownRoute, u64),
-        ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
         content_fingerprint_of: impl FnMut() -> Result<[u8; 32]>,
     ) -> Result<bool> {
         Ok(self
@@ -408,7 +426,6 @@ impl SwarmTransport {
                 topology_epoch,
                 now_ms,
                 expected,
-                ownership_of,
                 content_fingerprint_of,
             )?
             .is_some())
@@ -445,7 +462,6 @@ impl SwarmTransport {
             topology_epoch,
             now_ms,
             (current_route, ownership_fingerprint),
-            |key| snapshot.ownership_fingerprint(key.placement_keys()),
             || Ok(content_fingerprint),
         )
     }
@@ -510,7 +526,6 @@ impl SwarmTransport {
                 fenced_ms,
                 sample.allow_rollback_rebase,
                 (current_route, current_ownership, content_fingerprint),
-                |key| snapshot.ownership_fingerprint(key.placement_keys()),
             );
         Ok(recorded)
     }

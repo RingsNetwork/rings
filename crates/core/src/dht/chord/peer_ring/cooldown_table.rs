@@ -412,20 +412,16 @@ struct IndexedProvisionalSend {
 
 impl IndexedProvisionalSend {
     /// Exact suppression deadline used as the sort key in `pending_by_key` so `next_back` always
-    /// selects the active reservation with the furthest deadline. Non-zero `MAX_PROVISIONAL_MS`
-    /// caps suppression at `started_at_ms + MAX_PROVISIONAL_MS` even after final-frame refresh.
+    /// selects the active reservation with the furthest deadline. After final-frame admission,
+    /// suppression is strictly capped at `started_at_ms + MAX_PROVISIONAL_MS` independent of
+    /// traffic on other lanes, while `pending_index` is retained until terminal settlement.
     const fn suppress_until_ms<const COOLDOWN_MS: u128, const MAX_PROVISIONAL_MS: u128>(
         &self,
     ) -> u128 {
-        if self.final_frame_in_flight && MAX_PROVISIONAL_MS == 0 {
-            return u128::MAX;
-        }
-        let end = self.sent_at_ms.saturating_add(COOLDOWN_MS);
-        let cap = self.started_at_ms.saturating_add(MAX_PROVISIONAL_MS);
-        if MAX_PROVISIONAL_MS > 0 && cap < end {
-            cap
+        if self.final_frame_in_flight {
+            self.started_at_ms.saturating_add(MAX_PROVISIONAL_MS)
         } else {
-            end
+            self.sent_at_ms.saturating_add(COOLDOWN_MS)
         }
     }
 }
@@ -733,13 +729,8 @@ impl<
                 return;
             }
             let list: Vec<CooldownKey> = keys.iter().map(|&k| (peer, k, hop)).collect();
-            let init_bound = if MAX_PROVISIONAL_MS > 0 && MAX_PROVISIONAL_MS < COOLDOWN_MS {
-                MAX_PROVISIONAL_MS
-            } else {
-                COOLDOWN_MS
-            };
             let effective_sort_ts = self.pending_index.get(&id).map_or(
-                now_ms.saturating_add(init_bound),
+                now_ms.saturating_add(COOLDOWN_MS),
                 IndexedProvisionalSend::suppress_until_ms::<COOLDOWN_MS, MAX_PROVISIONAL_MS>,
             );
             for &key in &list {

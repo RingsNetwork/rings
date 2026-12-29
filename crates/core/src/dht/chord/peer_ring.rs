@@ -172,9 +172,6 @@ pub struct PeerRing {
     pub(super) storage_transition: FuturesMutex<()>,
     /// Monotonic allocator of non-zero local custody incarnation tokens (#1207).
     pub(super) next_storage_custody_incarnation: AtomicU64,
-    /// Monotonic counter bumped on local storage writes/removals so bounded repair scans detect
-    /// content changes in O(1) without hashing unexamined deliveries.
-    storage_write_rev: AtomicU64,
     /// Round-robin cursor for periodic `TopoInfo` bridge-hint synchronization across connected
     /// non-head topology peers (#1256).
     bridge_sync_cursor: std::sync::atomic::AtomicUsize,
@@ -282,7 +279,6 @@ impl PeerRing {
             finger_jitter_entropy: OnceLock::new(),
             storage_transition: FuturesMutex::new(()),
             next_storage_custody_incarnation: AtomicU64::new(1),
-            storage_write_rev: AtomicU64::new(0),
             bridge_sync_cursor: std::sync::atomic::AtomicUsize::new(0),
             storage_custody_incarnations: Mutex::new(BTreeMap::new()),
             cache_transition: FuturesMutex::new(()),
@@ -460,19 +456,19 @@ impl PeerRing {
 
     /// The store a write of a carrier of `kind` goes to (the custody law of #1021).
     pub(crate) fn carrier_store_for_write(&self, kind: EntryKind) -> Result<CarrierStore<'_>> {
-        self.bump_storage_write_rev();
         self.carrier_storage(kind)
             .ok_or(Error::RelayStorageUnavailable)
     }
 
-    /// Record a local storage mutation for O(1) change detection in bounded repair scans.
+    /// Record a committed local storage mutation in tests.
+    #[cfg(test)]
     pub(crate) fn bump_storage_write_rev(&self) {
-        self.storage_write_rev.fetch_add(1, Ordering::Release);
+        self.removal_index.bump_write_rev();
     }
 
-    /// Return the monotonic local storage write revision.
+    /// Return the monotonic committed data-storage write revision.
     pub(crate) fn storage_write_rev(&self) -> u64 {
-        self.storage_write_rev.load(Ordering::Acquire)
+        self.removal_index.write_rev()
     }
 }
 

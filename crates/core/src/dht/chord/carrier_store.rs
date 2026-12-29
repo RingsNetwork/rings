@@ -489,33 +489,31 @@ impl ItemChanges {
     }
 }
 
-/// An in-flight removal-store operation stored inside [`RemovalIndex::writes`] so a subsequent
-/// recovery or write can await its completion if the original caller was cancelled mid-await.
+/// In-flight removal-store op held inside [`RemovalIndex::writes`] across caller cancellation.
 type InFlightRemovalOp = Pin<Box<rings_runtime::maybe_send!(dyn Future<Output = ()> + 'static)>>;
 
-/// Tracks keys whose remove side may be newer than their element side because a two-stage write
-/// touched `removals` and its matching `elements` write has not yet finished.
+/// Tracks keys whose remove side may be newer than their element side during a two-stage write.
 #[derive(Debug, Default)]
 struct DirtyElements {
-    /// Keys whose stored element side is not known to match the stored remove side's generation.
+    /// Keys whose stored element side may lag behind the stored remove side.
     dirty: BTreeSet<String>,
     /// Active `CarrierStore::put` or `CarrierStore::remove` calls per key.
     in_flight: BTreeMap<String, usize>,
 }
 
-/// Shared state of [`RemovalIndex`], cloned into in-flight removal-store futures so a cancelled
-/// caller leaves the operation inside `writes` for the next operation or recovery pass to finish.
+/// Shared state of [`RemovalIndex`], cloned into in-flight removal-store futures.
 #[derive(Debug)]
 struct RemovalIndexInner {
     /// Whether the recovery pass has run: read without the lock once set.
     recovered: AtomicBool,
     /// The logical items, under edge accounting with [`REMOVAL_SHARES`].
     accounting: TableAccounting,
-    /// Packed [`PROOF_BUNDLE_DIGEST`] chunks, under edge accounting with
-    /// [`REMOVAL_PROOF_CHUNK_SHARES`] (#1429).
+    /// Packed [`PROOF_BUNDLE_DIGEST`] chunks under [`REMOVAL_PROOF_CHUNK_SHARES`] (#1429).
     proof_accounting: TableAccounting,
     /// Keys with an in-flight or incomplete cross-store (`R` then `E`) write.
     dirty_elements: Mutex<DirtyElements>,
+    /// Monotonic revision bumped after committed storage mutations under `storage_transition`.
+    write_rev: std::sync::atomic::AtomicU64,
 }
 
 impl RemovalIndexInner {
@@ -563,13 +561,11 @@ impl RemovalIndexInner {
     }
 }
 
-/// The accounting of a removal store, filled by the recovery pass on first use (the lock law of
-/// the module documentation).
+/// The accounting of a removal store, filled by the recovery pass on first use.
 pub(crate) struct RemovalIndex {
-    /// Shared recovery flag, accounting table, and dirty-key state.
+    /// Shared recovery flag, accounting table, dirty-key state, and write revision.
     inner: Arc<RemovalIndexInner>,
-    /// The write lock: taken by the recovery pass and by a write that changes a remove side,
-    /// holding any in-flight removal-store future across caller cancellation.
+    /// Write lock serializing recovery and remove-side writes across caller cancellation.
     writes: FuturesMutex<Option<InFlightRemovalOp>>,
 }
 
@@ -593,6 +589,16 @@ impl RemovalIndex {
         self.inner.accounting.lock().held(principal)
     }
 
+    /// Monotonic revision bumped after each committed carrier mutation.
+    pub(crate) fn write_rev(&self) -> u64 {
+        self.inner.write_rev.load(Ordering::Acquire)
+    }
+
+    /// Record a committed carrier mutation.
+    pub(crate) fn bump_write_rev(&self) {
+        self.inner.write_rev.fetch_add(1, Ordering::Release);
+    }
+
     /// An index not yet recovered, accounting in `accounting`.
     pub(crate) fn new(accounting: TableAccounting) -> Self {
         Self {
@@ -601,6 +607,7 @@ impl RemovalIndex {
                 accounting,
                 proof_accounting: TableAccounting::new(REMOVAL_PROOF_CHUNK_SHARES),
                 dirty_elements: Mutex::new(DirtyElements::default()),
+                write_rev: std::sync::atomic::AtomicU64::new(0),
             }),
             writes: FuturesMutex::new(None),
         }
@@ -638,9 +645,7 @@ impl RemovalIndex {
     }
 }
 
-/// Tracks a `CarrierStore::put` or `CarrierStore::remove` across its remove-side and element-side
-/// writes so a failure or cancellation after `removals` changes leaves `key` marked dirty until
-/// normalized.
+/// Tracks a `CarrierStore` mutation across remove-side and element-side writes.
 struct ElementSyncGuard<'a> {
     /// The index tracking dirty keys.
     index: &'a RemovalIndex,
@@ -648,8 +653,7 @@ struct ElementSyncGuard<'a> {
     key: String,
     /// Whether `key` was already dirty before this operation began.
     was_dirty: bool,
-    /// Shared flag indicating whether `key` must remain dirty if this guard drops before
-    /// [`Self::complete`].
+    /// Whether `key` must remain dirty if this guard drops before [`Self::complete`].
     dirty_on_drop: Arc<AtomicBool>,
     /// Whether the element-side write completed.
     completed: bool,
@@ -676,23 +680,18 @@ impl<'a> ElementSyncGuard<'a> {
         self.dirty_on_drop.store(true, Ordering::Release);
     }
 
-    /// Mark the element-side write complete and clear `dirty` when no other operation on `key` is
-    /// active.
+    /// Mark the element-side write complete, clear `dirty` if idle, and advance `write_rev`.
     fn complete(mut self) {
         self.completed = true;
+        self.index.bump_write_rev();
         let mut state = self.index.dirty_guard();
-        let still_in_flight = match state.in_flight.get_mut(&self.key) {
-            Some(count) if *count > 1 => {
-                *count -= 1;
-                true
-            }
-            Some(_) => {
+        if let Some(count) = state.in_flight.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
                 state.in_flight.remove(&self.key);
-                false
+                state.dirty.remove(&self.key);
             }
-            None => false,
-        };
-        if !still_in_flight {
+        } else {
             state.dirty.remove(&self.key);
         }
     }
@@ -930,6 +929,7 @@ impl CarrierStore<'_> {
             let repaired = element_side(&held.join_trusted_local_removals(record.as_entry())?);
             if repaired != held {
                 elements.put(&key, &repaired).await?;
+                index.bump_write_rev();
             }
             index.clear_dirty_if_idle(&key);
         }

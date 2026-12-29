@@ -46,6 +46,11 @@ const MAX_PROVISIONAL_DIVERGENT_PULL_MS: u128 = AFFINE_DIVERGENT_PULL_COOLDOWN_M
 /// the 90 s descriptor freshness window while still breaking concurrent-write ping-pong loops.
 pub(super) const PEER_ENTRY_PUSH_COOLDOWN_MS: u128 = 30_000;
 
+/// Absolute retry bound (60 s) for unconfirmed provisional push reservations even after
+/// final-frame admission, preventing stalled frames from suppressing reverse repairs beyond the
+/// 90 s registry freshness window while unrelated lanes keep peer progress alive.
+const MAX_PROVISIONAL_PEER_ENTRY_PUSH_MS: u128 = PEER_ENTRY_PUSH_COOLDOWN_MS * 2;
+
 /// Maximum number of `(peer, placement_key)` divergent-pull cooldowns tracked simultaneously.
 ///
 /// Holds up to 4 full [`MAX_RECONCILE_WANTED_KEYS`] fallback pages (2,048 keys), and uses
@@ -106,7 +111,7 @@ pub(super) struct ReconcileCooldowns {
         MAX_PEER_ENTRY_PUSH_COOLDOWNS,
         MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS,
         PEER_ENTRY_PUSH_COOLDOWN_MS,
-        0,
+        MAX_PROVISIONAL_PEER_ENTRY_PUSH_MS,
     >,
     /// Provisional reverse-repair dominance witnesses keyed by `(peer, placement_key)`.
     provisional_dominated: BTreeMap<(Did, Did), ProvisionalDominated>,
@@ -2988,20 +2993,29 @@ mod tests {
         assert!(
             cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, slow_key, None, after_45s)
         );
-        cooldowns_primary_free.confirm_admitted_send(slow_tok.id(), after_45s);
-        let after_65s = CooldownSample {
-            now_ms: after_45s.now_ms + PEER_ENTRY_PUSH_COOLDOWN_MS - 10_000,
+        // Past the 60 s absolute provisional cap, a stalled push must stop suppressing retries
+        // while retaining `pending_index` so late terminal confirmation still promotes cleanly.
+        let at_60s = CooldownSample {
+            now_ms: t0.now_ms + MAX_PROVISIONAL_PEER_ENTRY_PUSH_MS,
             allow_rollback_rebase: false,
         };
         assert!(
-            cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, slow_key, None, after_65s)
+            !cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, slow_key, None, at_60s)
         );
-        let after_75s = CooldownSample {
-            now_ms: after_45s.now_ms + PEER_ENTRY_PUSH_COOLDOWN_MS,
+        cooldowns_primary_free.confirm_admitted_send(slow_tok.id(), at_60s);
+        let after_80s = CooldownSample {
+            now_ms: at_60s.now_ms + PEER_ENTRY_PUSH_COOLDOWN_MS - 10_000,
             allow_rollback_rebase: false,
         };
         assert!(
-            !cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, slow_key, None, after_75s)
+            cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, slow_key, None, after_80s)
+        );
+        let after_90s = CooldownSample {
+            now_ms: at_60s.now_ms + PEER_ENTRY_PUSH_COOLDOWN_MS,
+            allow_rollback_rebase: false,
+        };
+        assert!(
+            !cooldowns_primary_free.is_peer_entry_push_cooled_down(peer, slow_key, None, after_90s)
         );
 
         // After saturating primary (2,048), confirming a full 512-key fallback page must retain

@@ -100,10 +100,12 @@ impl StorageRepairDeferReason {
 const CHAIN_PROBE_PERIOD_MS: u64 = CHAIN_NEIGHBOUR_LIVENESS_PERIOD_MS.unsigned_abs();
 
 impl Stabilizer {
-    /// Plan, throttle, and dispatch storage-repair deliveries produced by DHT stabilization.
+    /// Plan, throttle, and dispatch storage-repair deliveries produced by DHT stabilization,
+    /// binding bounded scan progress to `storage_rev` captured before reading storage.
     async fn handle_storage_repair_action(
         &self,
         act: PeerRingAction,
+        storage_rev: u64,
     ) -> Result<StorageRepairOutcome> {
         let topology_epoch = self.dht.topology_epoch().current();
         let now_ms = self.transport.now_ms_i64();
@@ -111,6 +113,7 @@ impl Stabilizer {
             act.coalesced_storage_sync_deliveries()?,
             topology_epoch,
             now_ms,
+            storage_rev,
         )?;
         if deliveries.is_empty() {
             tracing::debug!(
@@ -167,6 +170,7 @@ impl Stabilizer {
         deliveries: Vec<StorageSyncDelivery>,
         topology_epoch: u64,
         now_ms: i64,
+        storage_rev: u64,
     ) -> Result<(Vec<StorageSyncDelivery>, bool)> {
         /// Maximum candidate deliveries inspected per stabilization pass when skipping cooled entries.
         const MAX_EXAMINED_PER_STEP: usize = 8;
@@ -217,7 +221,7 @@ impl Stabilizer {
                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
                     ordered.hash(&mut hasher);
                     topology_epoch.hash(&mut hasher);
-                    self.dht.storage_write_rev().hash(&mut hasher);
+                    storage_rev.hash(&mut hasher);
                     self.dht.peer_epoch_generation()?.hash(&mut hasher);
                     hasher.finish()
                 };
@@ -323,7 +327,6 @@ impl Stabilizer {
                         snap_epoch.max(topology_epoch),
                         now_ms,
                         (current_route, ownership_fingerprint),
-                        |key| snap.ownership_fingerprint(key.placement_keys()),
                         || crate::swarm::transport::delivery_content_fingerprint(delivery.data()),
                     )?
                 }
@@ -830,6 +833,9 @@ impl Stabilizer {
             redundancy = self.transport.storage_redundancy(),
             "STABILIZATION repair_storage start"
         );
+        // Capture committed storage revision BEFORE reading storage for handoff/republish so any
+        // mutation committing during or after this snapshot invalidates bounded cooldown scans.
+        let storage_rev = self.dht.storage_write_rev();
         let handoff = match self.dht.with_topology_state(topology::successor_head)? {
             Some(head) => self.dht.sync_entries_with_successor(head).await?,
             None => PeerRingAction::None,
@@ -844,7 +850,9 @@ impl Stabilizer {
             )
             .await?;
         let action = PeerRingAction::MultiActions(vec![handoff, republish]);
-        let action_outcome = self.handle_storage_repair_action(action).await?;
+        let action_outcome = self
+            .handle_storage_repair_action(action, storage_rev)
+            .await?;
         let sketch_outcome = send_reconcile_sketches(
             &self.transport,
             ReconcileScope::AffineStorage,
@@ -901,8 +909,12 @@ mod tests {
     fn selected_destination(stabilizer: &Stabilizer, values: &[u32]) -> Result<Did> {
         let epoch = stabilizer.dht.topology_epoch().current();
         let now_ms = stabilizer.transport.now_ms_i64();
-        let (mut selected, _) =
-            stabilizer.select_eligible_repair_window(repair_deliveries(values)?, epoch, now_ms)?;
+        let (mut selected, _) = stabilizer.select_eligible_repair_window(
+            repair_deliveries(values)?,
+            epoch,
+            now_ms,
+            stabilizer.dht.storage_write_rev(),
+        )?;
         let Some(planned) = selected.pop() else {
             return Err(crate::error::Error::InvalidMessage(
                 "repair window selected no delivery".to_string(),
@@ -972,12 +984,14 @@ mod tests {
             repair_deliveries(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?,
             epoch,
             now_ms,
+            swarm.dht().storage_write_rev(),
         )?;
         assert!(sel1.is_empty() && more1);
         let (sel2, more2) = swarm.stabilizer().select_eligible_repair_window(
             repair_deliveries(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?,
             epoch,
             now_ms,
+            swarm.dht().storage_write_rev(),
         )?;
         assert!(sel2.is_empty() && !more2);
         Ok(())
@@ -1473,7 +1487,9 @@ mod tests {
             )],
         );
         // No transport connection exists to `peer`, so delivery is Deferred.
-        let outcome = stabilizer.handle_storage_repair_action(delivery).await?;
+        let outcome = stabilizer
+            .handle_storage_repair_action(delivery, swarm.dht().storage_write_rev())
+            .await?;
         assert_eq!(outcome, StorageRepairOutcome::Deferred);
         assert_eq!(swarm.transport.storage_repair_cooldown_len_for_test()?, 0);
         Ok(())
@@ -1552,19 +1568,31 @@ mod tests {
 
         // Case 1: local storage write between pass 1 and pass 2 invalidates scan completion.
         clock.set(30_000);
-        let (sel1, more1) =
-            stabilizer.select_eligible_repair_window(make_plan()?, epoch, 30_000)?;
+        let (sel1, more1) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            swarm.dht().storage_write_rev(),
+        )?;
         assert!(sel1.is_empty() && more1);
         swarm.dht().bump_storage_write_rev();
-        let (sel2, more2) =
-            stabilizer.select_eligible_repair_window(make_plan()?, epoch, 30_000)?;
+        let (sel2, more2) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            swarm.dht().storage_write_rev(),
+        )?;
         assert!(
             sel2.is_empty() && more2,
             "storage write between passes must reset cooldown scan instead of reporting Complete"
         );
         // Next unchanged pass completes the full rotation over the stable plan.
-        let (sel3, more3) =
-            stabilizer.select_eligible_repair_window(make_plan()?, epoch, 30_000)?;
+        let (sel3, more3) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            swarm.dht().storage_write_rev(),
+        )?;
         assert!(sel3.is_empty() && !more3);
 
         // Case 2: cooldown expiry of first half between pass 1 and pass 2 invalidates scan completion.
@@ -1573,19 +1601,31 @@ mod tests {
         let after_first_expiry =
             10_000 + crate::swarm::transport::STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS + 1_000;
         clock.set(before_first_expiry as u128);
-        let (sel4, more4) =
-            stabilizer.select_eligible_repair_window(make_plan()?, epoch, before_first_expiry)?;
+        let (sel4, more4) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            before_first_expiry,
+            swarm.dht().storage_write_rev(),
+        )?;
         assert!(sel4.is_empty() && more4);
         clock.set(after_first_expiry as u128);
-        let (sel5, more5) =
-            stabilizer.select_eligible_repair_window(make_plan()?, epoch, after_first_expiry)?;
+        let (sel5, more5) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            after_first_expiry,
+            swarm.dht().storage_write_rev(),
+        )?;
         assert!(
             sel5.is_empty() && more5,
             "expiry of previously examined cooldowns must defer instead of reporting Complete"
         );
         // Pass 3 now revisits the expired first half and selects eligible deliveries!
-        let (sel6, _) =
-            stabilizer.select_eligible_repair_window(make_plan()?, epoch, after_first_expiry)?;
+        let (sel6, _) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            after_first_expiry,
+            swarm.dht().storage_write_rev(),
+        )?;
         assert!(!sel6.is_empty());
         Ok(())
     }
