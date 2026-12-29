@@ -33,6 +33,11 @@ ignore = [
     { id = "RUSTSEC-2026-0580", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
     { id = "RUSTSEC-2026-0581", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
     { id = "RUSTSEC-2026-0582", reason = "transitive via smoltcp 0.14.0; tracked in #1445" },
+    # tiny_http 0.12.0 HTTP header injection / request smuggling advisories (RUSTSEC-2026-0729,
+    # RUSTSEC-2026-0730): pulled strictly as a dev-dependency via stateright 0.31.0 for model
+    # checking tests and never compiled into production binaries.
+    { id = "RUSTSEC-2026-0729", reason = "dev-dependency only via stateright 0.31.0; not in production binaries" },
+    { id = "RUSTSEC-2026-0730", reason = "dev-dependency only via stateright 0.31.0; not in production binaries" },
 ]
 
 [licenses]
