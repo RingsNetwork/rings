@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+pub(super) use super::cooldown_table::ActiveFallbackSnapshot;
 use super::cooldown_table::CancelPendingOutcome;
 use super::cooldown_table::CooldownSample;
 pub(crate) use super::cooldown_table::DeferredReconcileSession;
 pub(crate) use super::cooldown_table::PeerTransitionGuard;
+pub(super) use super::cooldown_table::PendingCursorTransition;
 use super::cooldown_table::SendAdmissionToken;
 use super::reconcile_cooldowns::ReconcileCooldowns;
 use super::reconcile_model;
@@ -146,13 +148,19 @@ impl PendingCursorChains {
         self.send_keys.retain(|_, (p, _)| *p != peer);
     }
 
-    /// Invalidate any pending transition chain for `key` after a confirmed superseding effect.
-    pub(super) fn invalidate_key(&mut self, key: (Did, ReconcileScope)) {
+    /// Invalidate any pending transition chain for `key` after a confirmed superseding effect,
+    /// cancelling still-`PENDING` predecessors and returning their `send_id`s for cooldown cleanup.
+    pub(super) fn invalidate_key(&mut self, key: (Did, ReconcileScope)) -> Vec<u64> {
+        let mut cancelled_ids = Vec::new();
         if let Some(chain) = self.chains.remove(&key) {
             for t in chain {
                 self.send_keys.remove(&t.send_id);
+                if matches!(t.token.cancel_if_pending(), CancelPendingOutcome::Cancelled) {
+                    cancelled_ids.push(t.send_id);
+                }
             }
         }
+        cancelled_ids
     }
 
     /// Return whether `key` currently has an unconfirmed pending cursor transition in flight.
@@ -360,49 +368,6 @@ impl PendingCursorChains {
     }
 }
 
-/// Snapshot of a confirmed active fallback session captured before a pending transition so
-/// rollback can restore it even when `fallback_cursors` refuses unreferenced writes under
-/// saturation (including after a terminal `SessionEffect::Remove`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct ActiveFallbackSnapshot {
-    /// Remote set fingerprint pinned to the active fallback session.
-    pub(super) remote_fingerprint: SetFingerprint,
-    /// Confirmed exclusive lower-bound cursor `expected_after` (`None` for an initial fallback page).
-    pub(super) expected_after: Option<Did>,
-    /// Remaining fallback page budget before the pending transition ran.
-    pub(super) pages_remaining: u16,
-    /// Last-updated monotonic read-epoch timestamp (ms).
-    pub(super) updated_at_ms: u128,
-}
-
-/// One ordered pending fallback-cursor transition for `(peer, scope)`.
-///
-/// Maintained as an explicit per-session chain (oldest -> newest) so overlapping pending sends,
-/// cursor removals (`Some(prev) -> None`), and wraparounds (`prev > applied`) confirm and roll
-/// back in exact causal order without relying on DID ordering.
-#[derive(Clone, Debug)]
-pub(super) struct PendingCursorTransition {
-    /// Detached send identity that produced this transition.
-    pub(super) send_id: u64,
-    /// Send admission token fenced on expiration so stalled pre-admission requests cannot dispatch
-    /// after their cursor transition has been rolled back.
-    pub(super) token: Arc<SendAdmissionToken>,
-    /// Priority tier for `put_fallback_cursor`.
-    pub(super) pinned: bool,
-    /// Fallback cursor present immediately before this transition was applied.
-    pub(super) previous_cursor: Option<Did>,
-    /// Confirmed active fallback session present immediately before this transition, if any.
-    pub(super) previous_active_fallback: Option<ActiveFallbackSnapshot>,
-    /// Fallback cursor after this transition was applied (`None` when removed).
-    pub(super) applied_cursor: Option<Did>,
-    /// Active fallback session stored by this transition, allowing late confirmation to populate
-    /// a missing rollback snapshot on a subsequent transition or restore under saturation.
-    pub(super) applied_active_fallback: Option<ActiveFallbackSnapshot>,
-    /// Monotonic elapsed-clock timestamp (ms) when this pending transition was recorded, bounding
-    /// how long a stalled multi-frame transfer can defer round-0 restarts.
-    pub(super) recorded_at_ms: u128,
-}
-
 /// Return whether `effect` supersedes saved fallback pagination state for its session key.
 ///
 /// Mirrors `ReconcileSessions::apply`: both `SessionPhase::Peeling` restarts and initial
@@ -515,9 +480,20 @@ fn active_fallback_snapshot(
 }
 
 impl ReconcileCooldowns {
-    /// Invalidate any pending fallback-cursor transition chain for `key`.
-    pub(super) fn invalidate_pending_cursor_rollbacks(&mut self, key: (Did, ReconcileScope)) {
-        self.pending_cursor_chains.invalidate_key(key);
+    /// Invalidate any pending fallback-cursor transition chain for `key`, cancelling still-`PENDING`
+    /// predecessors and revoking their provisional pull cooldowns at `sample`.
+    pub(super) fn invalidate_pending_cursor_rollbacks(
+        &mut self,
+        key: (Did, ReconcileScope),
+        sample: CooldownSample,
+    ) {
+        let cancelled_ids = self.pending_cursor_chains.invalidate_key(key);
+        if !cancelled_ids.is_empty() {
+            let now_ms = self.elapsed_clock.advance(sample);
+            for send_id in cancelled_ids {
+                self.divergent_pulls.revoke_send(send_id, now_ms);
+            }
+        }
     }
 
     /// Return whether `key` currently has an unconfirmed pending cursor transition in flight.
@@ -588,11 +564,15 @@ impl ReconcileCooldowns {
         chain_emptied: bool,
         sessions: &mut ReconcileSessions,
     ) {
+        let active_fp = sessions.entries.get(&key).map(|s| s.remote_fingerprint);
         let confirmed_entry = confirmed.applied_cursor.map(|after| {
-            let pages = confirmed
+            let base = confirmed
                 .applied_active_fallback
                 .filter(|s| s.expected_after == Some(after))
                 .map_or(MAX_RECONCILE_FALLBACK_PAGES, |s| s.pages_remaining);
+            let pages = active_fp.map_or(base, |fp| {
+                confirmed_budget_for_fingerprint(confirmed.applied_active_fallback, fp, base)
+            });
             (after, pages)
         });
         if let std::collections::btree_map::Entry::Occupied(mut entry) =
@@ -615,11 +595,7 @@ impl ReconcileCooldowns {
                         {
                             if *expected_after != Some(after) {
                                 *expected_after = Some(after);
-                                *pages_remaining = confirmed_budget_for_fingerprint(
-                                    confirmed.applied_active_fallback,
-                                    session.remote_fingerprint,
-                                    pages,
-                                );
+                                *pages_remaining = pages;
                             }
                             self.peeling_resume_cursors.remove(&key);
                             reconciled_active = true;
@@ -918,8 +894,7 @@ impl PeerRing {
             return Ok(true);
         };
         let (divergent_keys, pull_now_ms) = divergent_pulls;
-        let clock_sample = (!divergent_keys.is_empty() || token.is_some())
-            .then(|| self.cooldown_clock_reading(pull_now_ms));
+        let clock_sample = self.cooldown_clock_reading(pull_now_ms);
         let mut cooldowns = self
             .reconcile_cooldowns
             .lock()
@@ -962,7 +937,7 @@ impl PeerRing {
         }
         let pending_token = token.filter(|t| !t.is_admitted());
         if pending_token.is_none() && supersedes {
-            cooldowns.invalidate_pending_cursor_rollbacks(deferred.session_key);
+            cooldowns.invalidate_pending_cursor_rollbacks(deferred.session_key, clock_sample);
         }
         sessions.apply(deferred.session_key, deferred.pinned, deferred.effect);
         if !is_unchanged {
@@ -984,7 +959,7 @@ impl PeerRing {
                     (deferred.session_key, deferred.pinned),
                     (prev_effective_cursor, prev_active_fallback),
                     tok,
-                    clock_sample,
+                    Some(clock_sample),
                 );
             }
         }
@@ -993,15 +968,13 @@ impl PeerRing {
         // as the session commit so no concurrent sketch can observe the new revision without the
         // cooldown active; pre-queue drop or send cancellation revokes both together.
         if !divergent_keys.is_empty() {
-            if let Some(sample) = clock_sample {
-                cooldowns.record_divergent_pulls(
-                    deferred.session_key.0,
-                    divergent_keys,
-                    sample,
-                    deferred.origin_epoch,
-                    token.map(Arc::as_ref),
-                );
-            }
+            cooldowns.record_divergent_pulls(
+                deferred.session_key.0,
+                divergent_keys,
+                clock_sample,
+                deferred.origin_epoch,
+                token.map(Arc::as_ref),
+            );
         }
         Ok(true)
     }

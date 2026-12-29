@@ -914,3 +914,46 @@ pub(crate) struct DeferredReconcileSession {
     /// Pure session transition to apply once dispatch succeeds.
     pub(super) effect: super::reconcile_model::SessionEffect,
 }
+
+/// Snapshot of a confirmed active fallback session captured before a pending transition so
+/// rollback can restore it even when `fallback_cursors` refuses unreferenced writes under
+/// saturation (including after a terminal `SessionEffect::Remove`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ActiveFallbackSnapshot {
+    /// Remote set fingerprint pinned to the active fallback session.
+    pub(super) remote_fingerprint: crate::algebra::SetFingerprint,
+    /// Confirmed exclusive lower-bound cursor `expected_after` (`None` for an initial fallback page).
+    pub(super) expected_after: Option<Did>,
+    /// Remaining fallback page budget before the pending transition ran.
+    pub(super) pages_remaining: u16,
+    /// Last-updated monotonic read-epoch timestamp (ms).
+    pub(super) updated_at_ms: u128,
+}
+
+/// One ordered pending fallback-cursor transition for `(peer, scope)`.
+///
+/// Maintained as an explicit per-session chain (oldest -> newest) so overlapping pending sends,
+/// cursor removals (`Some(prev) -> None`), and wraparounds (`prev > applied`) confirm and roll
+/// back in exact causal order without relying on DID ordering.
+#[derive(Clone, Debug)]
+pub(super) struct PendingCursorTransition {
+    /// Detached send identity that produced this transition.
+    pub(super) send_id: u64,
+    /// Send admission token fenced on expiration so stalled pre-admission requests cannot dispatch
+    /// after their cursor transition has been rolled back.
+    pub(super) token: std::sync::Arc<SendAdmissionToken>,
+    /// Priority tier for `put_fallback_cursor`.
+    pub(super) pinned: bool,
+    /// Fallback cursor present immediately before this transition was applied.
+    pub(super) previous_cursor: Option<Did>,
+    /// Confirmed active fallback session present immediately before this transition, if any.
+    pub(super) previous_active_fallback: Option<ActiveFallbackSnapshot>,
+    /// Fallback cursor after this transition was applied (`None` when removed).
+    pub(super) applied_cursor: Option<Did>,
+    /// Active fallback session stored by this transition, allowing late confirmation to populate
+    /// a missing rollback snapshot on a subsequent transition or restore under saturation.
+    pub(super) applied_active_fallback: Option<ActiveFallbackSnapshot>,
+    /// Monotonic elapsed-clock timestamp (ms) when this pending transition was recorded, bounding
+    /// how long a stalled multi-frame transfer can defer round-0 restarts.
+    pub(super) recorded_at_ms: u128,
+}

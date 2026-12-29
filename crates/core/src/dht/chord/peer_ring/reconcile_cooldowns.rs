@@ -2012,6 +2012,87 @@ mod tests {
             .ring
             .is_divergent_reconcile_pull_cooled_down(fx_supersede.peer, pulled_key, None, 680_100)
             .unwrap());
+
+        // Synchronous convergence (`Remove` with `token: None`) must ALSO cancel any still-PENDING
+        // predecessor and revoke its provisional pull cooldown.
+        let fx_sync_conv = SaturatedFallbackFixture::new(690_000);
+        fx_sync_conv.seed_fallback(Some(cursor_a), 63, 690_000);
+        let tok_sync_pred = Arc::new(SendAdmissionToken::new());
+        assert!(fx_sync_conv
+            .ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: fx_sync_conv.key,
+                        pinned: false,
+                        origin_epoch: fx_sync_conv.origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: fx_sync_conv.revision(),
+                        effect: fx_sync_conv.fallback_effect(Some(cursor_b), 62, 690_000),
+                    }
+                ),
+                (&[pulled_key], 690_000),
+                Some(&tok_sync_pred),
+            )
+            .unwrap());
+        assert!(fx_sync_conv.commit(
+            fx_sync_conv.revision(),
+            super::super::reconcile_model::SessionEffect::Remove,
+            690_100,
+            None,
+        ));
+        assert!(tok_sync_pred.is_cancelled());
+        assert!(!fx_sync_conv
+            .ring
+            .is_divergent_reconcile_pull_cooled_down(fx_sync_conv.peer, pulled_key, None, 690_100)
+            .unwrap());
+
+        // Late confirmation of old-fp `A -> B` (62) while a newer-fp `Peeling` session is active
+        // under saturation must rebase the peeling resume budget to `64` so cancelling a terminal
+        // `Remove` from that peeling session restores `(B, 64)`.
+        let fx_late_peel = SaturatedFallbackFixture::new(695_000);
+        fx_late_peel.seed_fallback(Some(cursor_a), 63, 695_000);
+        let tok_late_b = Arc::new(SendAdmissionToken::new());
+        assert!(fx_late_peel.commit(
+            fx_late_peel.revision(),
+            fx_late_peel.fallback_effect(Some(cursor_b), 62, 695_000),
+            695_000,
+            Some(&tok_late_b),
+        ));
+        assert_eq!(tok_late_b.try_claim_first_frame(), Some(true));
+        let t_lp = 695_000 + RECONCILE_SESSION_IDLE_TTL_MS;
+        fx_late_peel.clock.set(t_lp);
+        assert!(fx_late_peel.commit(
+            fx_late_peel.revision(),
+            super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: new_fp,
+                phase: SessionPhase::Peeling(Box::new(
+                    crate::algebra::RibltDecoder::from_local_items(std::iter::empty()),
+                )),
+                updated_at_ms: t_lp,
+            },
+            t_lp,
+            None,
+        ));
+        fx_late_peel
+            .ring
+            .on_detached_send_admitted(Some(&tok_late_b))
+            .unwrap();
+        let tok_lp_rm = Arc::new(SendAdmissionToken::new());
+        assert!(fx_late_peel.commit(
+            fx_late_peel.revision(),
+            super::super::reconcile_model::SessionEffect::Remove,
+            t_lp + 50,
+            Some(&tok_lp_rm),
+        ));
+        fx_late_peel
+            .ring
+            .on_detached_send_cancelled(fx_late_peel.peer, uuid::Uuid::nil(), Some(&tok_lp_rm))
+            .unwrap();
+        assert_eq!(
+            fx_late_peel.active_fallback_state(),
+            Some((Some(cursor_b), 64))
+        );
     }
 
     /// Superseding fallback continuations commit across predecessor confirmation; late-confirmed
