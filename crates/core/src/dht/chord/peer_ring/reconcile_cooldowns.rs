@@ -1843,6 +1843,102 @@ mod tests {
             fx_rebase.active_fallback_state(),
             Some((Some(cursor_b), 62))
         );
+
+        // Changed-fingerprint rebase under saturation: old-fp `A -> B` (62) confirms while new-fp
+        // retry `(A, 64)` already queued `A -> C` (63); cancelling `C` must restore `(B, 64)` so
+        // shrunk-snapshot wraparound remains eligible, AND a standalone changed-fingerprint restart
+        // `(A, 64)` over a stale `(A, 63)` override must restore `(A, 64)` on cancel.
+        let new_fp = fx_rebase.followup_changed.fingerprint;
+        let fx_fp_rebase = SaturatedFallbackFixture::new(650_000);
+        fx_fp_rebase.seed_fallback(Some(cursor_a), 63, 650_000);
+        let tok_old_b = Arc::new(SendAdmissionToken::new());
+        assert!(fx_fp_rebase.commit(
+            fx_fp_rebase.revision(),
+            fx_fp_rebase.fallback_effect(Some(cursor_b), 62, 650_000),
+            650_000,
+            Some(&tok_old_b),
+        ));
+        let t_new = 650_000 + RECONCILE_SESSION_IDLE_TTL_MS;
+        fx_fp_rebase.clock.set(t_new);
+        assert!(fx_fp_rebase.commit(
+            fx_fp_rebase.revision(),
+            super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: new_fp,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(cursor_a),
+                    pages_remaining: 64,
+                },
+                updated_at_ms: t_new,
+            },
+            t_new,
+            None,
+        ));
+        let tok_new_c = Arc::new(SendAdmissionToken::new());
+        assert!(fx_fp_rebase.commit(
+            fx_fp_rebase.revision(),
+            super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: new_fp,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(cursor_c),
+                    pages_remaining: 63,
+                },
+                updated_at_ms: t_new + 10,
+            },
+            t_new + 10,
+            Some(&tok_new_c),
+        ));
+        fx_fp_rebase
+            .ring
+            .on_detached_send_admitted(Some(&tok_old_b))
+            .unwrap();
+        fx_fp_rebase
+            .ring
+            .on_detached_send_cancelled(fx_fp_rebase.peer, uuid::Uuid::nil(), Some(&tok_new_c))
+            .unwrap();
+        assert_eq!(
+            fx_fp_rebase.active_fallback_state(),
+            Some((Some(cursor_b), 64))
+        );
+
+        // Saturated changed-fingerprint restart `(A, 64)` over `(A, 63)` override: cancelling next
+        // page `A -> C` must preserve budget `64` (not downgrade to `63`).
+        let fx_sat_wrap = SaturatedFallbackFixture::new(660_000);
+        fx_sat_wrap.seed_fallback(Some(cursor_a), 63, 660_000);
+        assert!(fx_sat_wrap.commit(
+            fx_sat_wrap.revision(),
+            super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: new_fp,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(cursor_a),
+                    pages_remaining: 64,
+                },
+                updated_at_ms: 660_100,
+            },
+            660_100,
+            None,
+        ));
+        let tok_wrap_c = Arc::new(SendAdmissionToken::new());
+        assert!(fx_sat_wrap.commit(
+            fx_sat_wrap.revision(),
+            super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: new_fp,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(cursor_c),
+                    pages_remaining: 63,
+                },
+                updated_at_ms: 660_200,
+            },
+            660_200,
+            Some(&tok_wrap_c),
+        ));
+        fx_sat_wrap
+            .ring
+            .on_detached_send_cancelled(fx_sat_wrap.peer, uuid::Uuid::nil(), Some(&tok_wrap_c))
+            .unwrap();
+        assert_eq!(
+            fx_sat_wrap.active_fallback_state(),
+            Some((Some(cursor_a), 64))
+        );
     }
 
     /// Superseding fallback continuations commit across predecessor confirmation; late-confirmed

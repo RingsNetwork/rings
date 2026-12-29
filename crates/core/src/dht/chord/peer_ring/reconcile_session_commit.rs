@@ -50,14 +50,11 @@ impl Drop for PeerTransitionGuardInner {
     }
 }
 
-/// Cloneable RAII guard tracking whether a specific `peer` underwent a topology transition while
-/// an operation or detached transfer was in flight, and pinning `peer`'s epoch against unrelated
-/// FIFO eviction until the last clone drops.
-///
-/// Uses `rings_runtime::shared` so wasm32 builds avoid `clippy::arc_with_non_send_sync`.
+/// Cloneable RAII guard tracking whether `peer` underwent a topology transition while an
+/// operation or detached transfer was in flight, pinning `peer`'s epoch against FIFO eviction.
 #[derive(Clone)]
 pub(crate) struct PeerTransitionGuard {
-    /// Shared inner registration dropped once every holder (handler + detached permit) finishes.
+    /// Shared inner registration dropped once every holder finishes.
     inner: Arc<PeerTransitionGuardInner>,
 }
 
@@ -95,6 +92,20 @@ pub(super) struct ExpireCursorOutcome {
     pub(super) cancelled_send_ids: Vec<u64>,
 }
 
+/// Preserve `fallback_pages` when `confirmed` shares `target_fingerprint`; otherwise reset to
+/// [`MAX_RECONCILE_FALLBACK_PAGES`] so shrunk-snapshot wraparound stays eligible.
+fn confirmed_budget_for_fingerprint(
+    confirmed: Option<ActiveFallbackSnapshot>,
+    target_fingerprint: SetFingerprint,
+    fallback_pages: u16,
+) -> u16 {
+    if confirmed.is_some_and(|s| s.remote_fingerprint == target_fingerprint) {
+        fallback_pages
+    } else {
+        MAX_RECONCILE_FALLBACK_PAGES
+    }
+}
+
 /// Rebase the surviving head of `chain` onto `confirmed.applied_cursor` after draining a confirmed
 /// predecessor prefix so cancelling a subsequent overlapping transition restores the newly
 /// confirmed frontier rather than an older pre-confirmation cursor.
@@ -112,7 +123,11 @@ fn rebase_next_after_confirm(
             .map_or(MAX_RECONCILE_FALLBACK_PAGES, |s| s.pages_remaining);
         if let Some(ref mut snapshot) = next.previous_active_fallback {
             snapshot.expected_after = Some(applied);
-            snapshot.pages_remaining = confirmed_pages;
+            snapshot.pages_remaining = confirmed_budget_for_fingerprint(
+                confirmed.applied_active_fallback,
+                snapshot.remote_fingerprint,
+                confirmed_pages,
+            );
         } else {
             next.previous_active_fallback = confirmed.applied_active_fallback;
         }
@@ -488,11 +503,23 @@ fn active_fallback_snapshot(
 ) -> Option<ActiveFallbackSnapshot> {
     let session = sessions.entries.get(key)?;
     if let Some(override_entry) = peeling_resume {
-        return override_entry.map(|(expected_after, pages_remaining)| ActiveFallbackSnapshot {
-            remote_fingerprint: session.remote_fingerprint,
-            expected_after: Some(expected_after),
-            pages_remaining,
-            updated_at_ms: session.updated_at_ms,
+        return override_entry.map(|(expected_after, override_pages)| {
+            // Preserve the active fallback session's own budget when its cursor already matches
+            // `expected_after` (e.g. a changed-fingerprint restart installed `(A, 64)` over an
+            // older snapshot's `(A, 63)` override) so shrunk-snapshot wraparound stays eligible.
+            let pages_remaining = match session.phase {
+                SessionPhase::Fallback {
+                    expected_after: Some(active_after),
+                    pages_remaining,
+                } if active_after == expected_after => pages_remaining,
+                _ => override_pages,
+            };
+            ActiveFallbackSnapshot {
+                remote_fingerprint: session.remote_fingerprint,
+                expected_after: Some(expected_after),
+                pages_remaining,
+                updated_at_ms: session.updated_at_ms,
+            }
         });
     }
     match session.phase {
@@ -601,36 +628,25 @@ impl ReconcileCooldowns {
                     if sessions.fallback_cursor(&key) != Some(after) {
                         sessions.put_fallback_cursor(key, after, confirmed.pinned);
                     }
-                    // Always reconcile an active Fallback session (even when `fallback_cursors` is
-                    // unsaturated and already holds `after`): preserve the exact budget for the
-                    // same snapshot fingerprint, or reinitialize `MAX_RECONCILE_FALLBACK_PAGES` for
-                    // a different fingerprint so shrunk-snapshot wraparound stays eligible.
-                    let reconciled_active = if let Some(session) = sessions.entries.get_mut(&key) {
+                    let mut reconciled_active = false;
+                    if let Some(session) = sessions.entries.get_mut(&key) {
                         if let SessionPhase::Fallback {
                             expected_after,
                             pages_remaining,
                         } = &mut session.phase
                         {
                             if *expected_after != Some(after) {
-                                let same_snapshot =
-                                    confirmed.applied_active_fallback.is_some_and(|snap| {
-                                        snap.remote_fingerprint == session.remote_fingerprint
-                                    });
                                 *expected_after = Some(after);
-                                *pages_remaining = if same_snapshot {
-                                    pages
-                                } else {
-                                    MAX_RECONCILE_FALLBACK_PAGES
-                                };
+                                *pages_remaining = confirmed_budget_for_fingerprint(
+                                    confirmed.applied_active_fallback,
+                                    session.remote_fingerprint,
+                                    pages,
+                                );
                             }
                             self.peeling_resume_cursors.remove(&key);
-                            true
-                        } else {
-                            false
+                            reconciled_active = true;
                         }
-                    } else {
-                        false
-                    };
+                    }
                     if !reconciled_active && sessions.fallback_cursor(&key) != Some(after) {
                         if sessions.entries.contains_key(&key) {
                             self.peeling_resume_cursors
