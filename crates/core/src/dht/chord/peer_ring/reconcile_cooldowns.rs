@@ -1995,6 +1995,238 @@ mod tests {
         assert_eq!(resume_after_ooo_remove, None);
     }
 
+    /// On an unsaturated table:
+    /// 1. Late confirmation of `A -> B` after a route-switch retry reverted the active session to
+    ///    `A` must reconcile the active session to `(Some(B), 62)` so cancelling a subsequent
+    ///    `B -> C` restores `(Some(B), 62)` instead of `A`.
+    /// 2. Cancelling a first-page `None -> B` advance from an initial `Fallback { None, 64 }`
+    ///    session must restore `(None, 64)` (and a route-switch retry before cancellation must
+    ///    preserve budget `64`, not inherit speculative `63`).
+    #[test]
+    fn test_unsaturated_late_confirm_and_initial_first_page_cancel_preserve_active_session() {
+        use super::super::reconcile_model::MAX_RECONCILE_FALLBACK_PAGES;
+        let clock = Arc::new(crate::utils::ManualClock::new(1_000));
+        let ring = PeerRing::new_with_storage(
+            Did::from(0x01u32),
+            3,
+            Box::new(crate::storage::MemStorage::new()),
+        )
+        .with_clock(clock.clone());
+        let peer = Did::from(0x46u32);
+        let key = (peer, ReconcileScope::AffineStorage);
+        let origin_epoch = ring.peer_topology_epoch(peer).unwrap();
+        let cursor_a = Did::from(0x31u32);
+        let cursor_b = Did::from(0x32u32);
+        let cursor_c = Did::from(0x33u32);
+        let offer = crate::dht::reconcile::EntryReconcileSketch {
+            scope: ReconcileScope::AffineStorage,
+            fingerprint: crate::algebra::SetFingerprint::of_items([
+                crate::algebra::ReconcileItem::new(
+                    Did::from(0x77u32),
+                    Did::from(0x77u32),
+                    [7u8; 32],
+                ),
+            ]),
+            payload: crate::dht::reconcile::ReconcilePayload::Symbols {
+                start_index: 0,
+                symbols: crate::dht::reconcile::SymbolWindow::try_from_vec(vec![
+                    crate::algebra::CodedSymbol::default(),
+                ])
+                .unwrap(),
+            },
+        };
+        let active_state = || {
+            let sessions = ring.reconcile_sessions.lock().unwrap();
+            match sessions.entries.get(&key).map(|s| &s.phase) {
+                Some(SessionPhase::Fallback {
+                    expected_after,
+                    pages_remaining,
+                }) => Some((*expected_after, *pages_remaining)),
+                _ => None,
+            }
+        };
+
+        // 1. Unsaturated `A -> B` pending, route-switch retry reverts active session to `(A, 63)`,
+        //    then `A -> B` confirms -> active session must reconcile to `(B, 62)`.
+        {
+            let mut sessions = ring.reconcile_sessions.lock().unwrap();
+            sessions.apply(
+                key,
+                true,
+                super::super::reconcile_model::SessionEffect::Store {
+                    remote_fingerprint: offer.fingerprint,
+                    phase: SessionPhase::Fallback {
+                        expected_after: Some(cursor_a),
+                        pages_remaining: 63,
+                    },
+                    updated_at_ms: 1_000,
+                },
+            );
+        }
+        let tok_ab = Arc::new(SendAdmissionToken::new());
+        let rev0 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: true,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev0,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_b),
+                                pages_remaining: 62,
+                            },
+                            updated_at_ms: 1_000,
+                        },
+                    }
+                ),
+                (&[], 1_000),
+                Some(&tok_ab),
+            )
+            .unwrap());
+        let rev1 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: true,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev1,
+                        effect: super::super::reconcile_model::SessionEffect::RestoreFallback(
+                            Some(cursor_a),
+                            63,
+                            1_100,
+                        ),
+                    }
+                ),
+                (&[], 1_100),
+                None,
+            )
+            .unwrap());
+        assert_eq!(active_state(), Some((Some(cursor_a), 63)));
+        ring.on_detached_send_admitted(Some(&tok_ab)).unwrap();
+        assert_eq!(active_state(), Some((Some(cursor_b), 62)));
+        let rev2 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let tok_bc = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: true,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev2,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_c),
+                                pages_remaining: 61,
+                            },
+                            updated_at_ms: 1_200,
+                        },
+                    }
+                ),
+                (&[], 1_200),
+                Some(&tok_bc),
+            )
+            .unwrap());
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&tok_bc))
+            .unwrap();
+        assert_eq!(active_state(), Some((Some(cursor_b), 62)));
+
+        // 2. Initial `Fallback { None, 64 }` -> pending `None -> B` (`63`): route-switch retry
+        //    must restore `(None, 64)` and cancellation must restore `(None, 64)`.
+        {
+            let mut sessions = ring.reconcile_sessions.lock().unwrap();
+            sessions.remove(&key);
+            sessions.remove_fallback_cursor(&key);
+            sessions.apply(
+                key,
+                true,
+                super::super::reconcile_model::SessionEffect::Store {
+                    remote_fingerprint: offer.fingerprint,
+                    phase: SessionPhase::Fallback {
+                        expected_after: None,
+                        pages_remaining: MAX_RECONCILE_FALLBACK_PAGES,
+                    },
+                    updated_at_ms: 2_000,
+                },
+            );
+        }
+        clock.set(2_000);
+        let rev_init = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let tok_first = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: true,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_init,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_b),
+                                pages_remaining: MAX_RECONCILE_FALLBACK_PAGES - 1,
+                            },
+                            updated_at_ms: 2_000,
+                        },
+                    }
+                ),
+                (&[], 2_000),
+                Some(&tok_first),
+            )
+            .unwrap());
+        // Route-switch retry (different hop) must restore `(None, 64)`, NOT inherit `63`.
+        let hop2 = Did::from(0x99u32);
+        let hop2_epoch = ring.peer_topology_epoch(hop2).unwrap();
+        let (retry_precheck, retry_resume, _) = ring
+            .precheck_reconcile_sketch(&key, &offer, origin_epoch, Some((hop2, hop2_epoch)), 2_100)
+            .unwrap()
+            .expect("route-switch retry on alternate hop must proceed");
+        assert_eq!(retry_resume, None);
+        assert!(matches!(
+            retry_precheck,
+            super::super::reconcile_model::SketchPrecheck::Settled {
+                session: super::super::reconcile_model::SessionEffect::RestoreFallback(
+                    None,
+                    MAX_RECONCILE_FALLBACK_PAGES,
+                    2_100,
+                ),
+                ..
+            }
+        ));
+        // Cancelling `tok_first` restores `(None, 64)` directly in `sessions.entries`.
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&tok_first))
+            .unwrap();
+        assert_eq!(active_state(), Some((None, MAX_RECONCILE_FALLBACK_PAGES)));
+    }
+
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
     /// provisional detached reservation must stay in `pending_index`/`pending_by_key` without
     /// evicting confirmed overflow entries, so cancelling it preserves all confirmed throttles.
