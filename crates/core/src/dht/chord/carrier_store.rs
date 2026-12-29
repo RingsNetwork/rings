@@ -46,6 +46,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -489,33 +490,31 @@ impl ItemChanges {
     }
 }
 
-/// An in-flight removal-store operation stored inside [`RemovalIndex::writes`] so a subsequent
-/// recovery or write can await its completion if the original caller was cancelled mid-await.
-type InFlightRemovalOp = Pin<Box<rings_runtime::maybe_send!(dyn Future<Output = ()> + 'static)>>;
+/// In-flight remove-side op held inside [`RemovalIndex::writes`] across caller cancellation.
+type InFlightStorageOp = Pin<Box<rings_runtime::maybe_send!(dyn Future<Output = ()> + 'static)>>;
 
-/// Tracks keys whose remove side may be newer than their element side because a two-stage write
-/// touched `removals` and its matching `elements` write has not yet finished.
+/// Tracks keys whose remove side may be newer than their element side during a two-stage write.
 #[derive(Debug, Default)]
 struct DirtyElements {
-    /// Keys whose stored element side is not known to match the stored remove side's generation.
+    /// Keys whose stored element side may lag behind the stored remove side.
     dirty: BTreeSet<String>,
     /// Active `CarrierStore::put` or `CarrierStore::remove` calls per key.
     in_flight: BTreeMap<String, usize>,
 }
 
-/// Shared state of [`RemovalIndex`], cloned into in-flight removal-store futures so a cancelled
-/// caller leaves the operation inside `writes` for the next operation or recovery pass to finish.
+/// Shared state of [`RemovalIndex`], cloned into in-flight removal-store futures.
 #[derive(Debug)]
 struct RemovalIndexInner {
     /// Whether the recovery pass has run: read without the lock once set.
     recovered: AtomicBool,
     /// The logical items, under edge accounting with [`REMOVAL_SHARES`].
     accounting: TableAccounting,
-    /// Packed [`PROOF_BUNDLE_DIGEST`] chunks, under edge accounting with
-    /// [`REMOVAL_PROOF_CHUNK_SHARES`] (#1429).
+    /// Packed [`PROOF_BUNDLE_DIGEST`] chunks under [`REMOVAL_PROOF_CHUNK_SHARES`] (#1429).
     proof_accounting: TableAccounting,
     /// Keys with an in-flight or incomplete cross-store (`R` then `E`) write.
     dirty_elements: Mutex<DirtyElements>,
+    /// Monotonic revision bumped after committed storage mutations under `storage_transition`.
+    write_rev: AtomicU64,
 }
 
 impl RemovalIndexInner {
@@ -530,54 +529,57 @@ impl RemovalIndexInner {
         f(&mut accounting, &mut proof_accounting)
     }
 
+    /// Apply `record`'s logical and proof-chunk items to both accounting tables.
+    fn apply_record_pair(
+        (accounting, proof): (&mut SlotAccounting, &mut SlotAccounting),
+        record: &RemovalRecord,
+        op: fn(&mut SlotAccounting, Principal, u128),
+    ) {
+        record.items().for_each(|(p, at)| op(accounting, p, at));
+        record.proof_items().for_each(|(p, at)| op(proof, p, at));
+    }
+
     /// Discharge every logical item and packed proof chunk of `record` from both accounting tables.
     fn discharge_record(&self, record: &RemovalRecord) {
-        self.with_accounting_pair(|accounting, proof_accounting| {
-            for (principal, at) in record.items() {
-                accounting.discharge(principal, at);
-            }
-            for (principal, at) in record.proof_items() {
-                proof_accounting.discharge(principal, at);
-            }
+        self.with_accounting_pair(|a, p| {
+            Self::apply_record_pair((a, p), record, SlotAccounting::discharge)
         });
     }
 
-    /// Replace `previous` with `actual` in both accounting tables after an uncertain delete.
+    /// Replace `previous` with `actual` in both accounting tables atomically after an uncertain delete.
     fn reconcile_deleted(&self, previous: &RemovalRecord, actual: Option<&RemovalRecord>) {
-        self.with_accounting_pair(|accounting, proof_accounting| {
-            for (principal, at) in previous.items() {
-                accounting.discharge(principal, at);
-            }
-            for (principal, at) in previous.proof_items() {
-                proof_accounting.discharge(principal, at);
-            }
+        self.with_accounting_pair(|a, p| {
+            Self::apply_record_pair((a, p), previous, SlotAccounting::discharge);
             if let Some(actual) = actual {
-                for (principal, at) in actual.items() {
-                    accounting.charge(principal, at);
-                }
-                for (principal, at) in actual.proof_items() {
-                    proof_accounting.charge(principal, at);
-                }
+                Self::apply_record_pair((a, p), actual, SlotAccounting::charge);
             }
         });
+    }
+    /// Record a remove-side op's outcome and bump `write_rev`.
+    fn finish_removal_op(
+        &self,
+        out: &Mutex<Option<rings_storage::Result<()>>>,
+        r: rings_storage::Result<()>,
+    ) {
+        self.write_rev.fetch_add(1, Ordering::Release);
+        let mut guard = out.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.replace(r).is_some() {
+            self.recovered.store(false, Ordering::Release);
+        }
     }
 }
 
-/// The accounting of a removal store, filled by the recovery pass on first use (the lock law of
-/// the module documentation).
+/// The accounting of a removal store, filled by the recovery pass on first use.
 pub(crate) struct RemovalIndex {
-    /// Shared recovery flag, accounting table, and dirty-key state.
+    /// Shared recovery flag, accounting table, dirty-key state, and write revision.
     inner: Arc<RemovalIndexInner>,
-    /// The write lock: taken by the recovery pass and by a write that changes a remove side,
-    /// holding any in-flight removal-store future across caller cancellation.
-    writes: FuturesMutex<Option<InFlightRemovalOp>>,
+    /// Write lock serializing recovery and remove-side writes across caller cancellation.
+    writes: FuturesMutex<Option<InFlightStorageOp>>,
 }
 
 impl fmt::Debug for RemovalIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemovalIndex")
-            .field("inner", &self.inner)
-            .finish_non_exhaustive()
+        f.debug_struct("RemovalIndex").finish_non_exhaustive()
     }
 }
 
@@ -593,6 +595,22 @@ impl RemovalIndex {
         self.inner.accounting.lock().held(principal)
     }
 
+    /// Monotonic revision bumped after each committed carrier mutation.
+    pub(crate) fn write_rev(&self) -> u64 {
+        self.inner.write_rev.load(Ordering::Acquire)
+    }
+
+    /// Record a committed carrier mutation.
+    pub(crate) fn bump_write_rev(&self) {
+        self.inner.write_rev.fetch_add(1, Ordering::Release);
+    }
+
+    /// Await any caller-cancelled remove-side write in place so `write_rev` and reads settle.
+    pub(crate) async fn settle_in_flight_writes(&self) {
+        let mut writes = self.writes.lock().await;
+        poll_in_flight_slot(&mut writes).await;
+    }
+
     /// An index not yet recovered, accounting in `accounting`.
     pub(crate) fn new(accounting: TableAccounting) -> Self {
         Self {
@@ -601,6 +619,7 @@ impl RemovalIndex {
                 accounting,
                 proof_accounting: TableAccounting::new(REMOVAL_PROOF_CHUNK_SHARES),
                 dirty_elements: Mutex::new(DirtyElements::default()),
+                write_rev: AtomicU64::new(0),
             }),
             writes: FuturesMutex::new(None),
         }
@@ -638,9 +657,7 @@ impl RemovalIndex {
     }
 }
 
-/// Tracks a `CarrierStore::put` or `CarrierStore::remove` across its remove-side and element-side
-/// writes so a failure or cancellation after `removals` changes leaves `key` marked dirty until
-/// normalized.
+/// Tracks a `CarrierStore` mutation across remove-side and element-side writes.
 struct ElementSyncGuard<'a> {
     /// The index tracking dirty keys.
     index: &'a RemovalIndex,
@@ -648,16 +665,17 @@ struct ElementSyncGuard<'a> {
     key: String,
     /// Whether `key` was already dirty before this operation began.
     was_dirty: bool,
-    /// Shared flag indicating whether `key` must remain dirty if this guard drops before
-    /// [`Self::complete`].
+    /// Whether `key` must remain dirty if this guard drops before [`Self::complete`].
     dirty_on_drop: Arc<AtomicBool>,
+    /// Whether a backend mutation (remove-side or element-side) has been dispatched.
+    mutated: bool,
     /// Whether the element-side write completed.
     completed: bool,
 }
 
 impl<'a> ElementSyncGuard<'a> {
     /// Register an in-flight `put` or `remove` on `key`.
-    fn new(index: &'a RemovalIndex, key: &str) -> Self {
+    fn new(index: &'a RemovalIndex, key: &str, mutated: bool) -> Self {
         let mut state = index.dirty_guard();
         let was_dirty = state.dirty.contains(key);
         *state.in_flight.entry(key.to_owned()).or_default() += 1;
@@ -666,33 +684,31 @@ impl<'a> ElementSyncGuard<'a> {
             key: key.to_owned(),
             was_dirty,
             dirty_on_drop: Arc::new(AtomicBool::new(was_dirty)),
+            mutated,
             completed: false,
         }
     }
 
-    /// Mark `key` dirty immediately before mutating `removals`.
-    fn mark_removal_write(&mut self) {
-        self.index.dirty_guard().dirty.insert(self.key.clone());
-        self.dirty_on_drop.store(true, Ordering::Release);
-    }
-
-    /// Mark the element-side write complete and clear `dirty` when no other operation on `key` is
-    /// active.
+    /// Mark the element-side write complete, bump `write_rev`, and clear `dirty` if idle.
     fn complete(mut self) {
         self.completed = true;
+        self.index.bump_write_rev();
+        self.finish_in_flight(false);
+    }
+
+    /// Decrement `in_flight` for `self.key` and update `dirty` when no other op is active.
+    fn finish_in_flight(&self, keep_dirty: bool) {
         let mut state = self.index.dirty_guard();
-        let still_in_flight = match state.in_flight.get_mut(&self.key) {
-            Some(count) if *count > 1 => {
-                *count -= 1;
-                true
-            }
-            Some(_) => {
-                state.in_flight.remove(&self.key);
-                false
-            }
-            None => false,
-        };
-        if !still_in_flight {
+        let still = state.in_flight.get_mut(&self.key).is_some_and(|c| {
+            *c -= 1;
+            *c > 0
+        });
+        if !still {
+            state.in_flight.remove(&self.key);
+        }
+        if keep_dirty {
+            state.dirty.insert(self.key.clone());
+        } else if !still {
             state.dirty.remove(&self.key);
         }
     }
@@ -700,25 +716,9 @@ impl<'a> ElementSyncGuard<'a> {
 
 impl Drop for ElementSyncGuard<'_> {
     fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
-        let mut state = self.index.dirty_guard();
-        let still_in_flight = match state.in_flight.get_mut(&self.key) {
-            Some(count) if *count > 1 => {
-                *count -= 1;
-                true
-            }
-            Some(_) => {
-                state.in_flight.remove(&self.key);
-                false
-            }
-            None => false,
-        };
-        if self.dirty_on_drop.load(Ordering::Acquire) {
-            state.dirty.insert(self.key.clone());
-        } else if !still_in_flight {
-            state.dirty.remove(&self.key);
+        if !self.completed {
+            let _ = self.mutated.then(|| self.index.bump_write_rev());
+            self.finish_in_flight(self.dirty_on_drop.load(Ordering::Acquire));
         }
     }
 }
@@ -840,39 +840,40 @@ impl Drop for UnfinishedRemovalDelete<'_> {
     }
 }
 
-/// Poll `op_fut` inside `writes` so that if the caller is cancelled while `op_fut` is pending,
-/// `op_fut` remains stored in `writes` for the next lock holder to await to completion before
-/// scanning or mutating `removals`.
-async fn run_in_flight_removal_op(
-    writes: &mut Option<InFlightRemovalOp>,
-    op_fut: InFlightRemovalOp,
-) {
-    *writes = Some(op_fut);
-    poll_fn(|cx| match writes.as_mut() {
-        Some(fut) => {
-            let poll = fut.as_mut().poll(cx);
-            if poll.is_ready() {
-                *writes = None;
-            }
-            poll
+/// Poll an in-flight op in place so repeated cancellations never drop the underlying future.
+async fn poll_in_flight_slot(writes: &mut Option<InFlightStorageOp>) {
+    poll_fn(|cx| {
+        let Some(fut) = writes.as_mut() else {
+            return Poll::Ready(());
+        };
+        let poll = fut.as_mut().poll(cx);
+        if poll.is_ready() {
+            *writes = None;
         }
-        None => Poll::Ready(()),
+        poll
     })
     .await;
 }
 
-/// The store of one carrier kind: a whole store (relay inboxes, the fetch cache), or the data
-/// store factored into element and remove sides.
+/// RAII guard bumping `write_rev` on completion, error, or cancellation of a `Whole` write.
+struct WholeWriteGuard<'a>(Option<&'a RemovalIndex>);
+impl Drop for WholeWriteGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.map(RemovalIndex::bump_write_rev);
+    }
+}
+
+/// The store of one carrier kind: whole (relay/cache) or factored (element + remove sides).
 pub(crate) enum CarrierStore<'a> {
-    /// A store of whole carriers.
-    Whole(&'a EntryStorage),
-    /// The factored data store.
+    /// Whole carriers, optionally bumping a revision index on write/remove (relay storage).
+    Whole(&'a EntryStorage, Option<&'a RemovalIndex>),
+    /// Factored data store (`elements`, `removals`, `index`).
     Factored {
-        /// The element sides.
+        /// Element sides.
         elements: &'a EntryStorage,
-        /// The remove sides.
+        /// Remove sides.
         removals: &'a Arc<RemovalStorage>,
-        /// The charge index of `removals`.
+        /// Charge index of `removals`.
         index: &'a RemovalIndex,
     },
 }
@@ -895,9 +896,7 @@ impl CarrierStore<'_> {
             return Ok(());
         }
         let mut writes = index.writes.lock().await;
-        if let Some(in_flight) = writes.take() {
-            in_flight.await;
-        }
+        poll_in_flight_slot(&mut writes).await;
         Self::recover_locked(elements, removals, index).await
     }
 
@@ -930,6 +929,7 @@ impl CarrierStore<'_> {
             let repaired = element_side(&held.join_trusted_local_removals(record.as_entry())?);
             if repaired != held {
                 elements.put(&key, &repaired).await?;
+                index.bump_write_rev();
             }
             index.clear_dirty_if_idle(&key);
         }
@@ -976,7 +976,7 @@ impl CarrierStore<'_> {
     /// The carrier stored at `key`. Takes no lock once recovered.
     pub(crate) async fn get(&self, key: &str) -> Result<Option<Entry>> {
         match self {
-            Self::Whole(store) => Ok(store.get(key).await?),
+            Self::Whole(store, _) => Ok(store.get(key).await?),
             Self::Factored {
                 elements,
                 removals,
@@ -1008,7 +1008,10 @@ impl CarrierStore<'_> {
         now_ms: u128,
     ) -> Result<()> {
         let (elements, removals, index) = match self {
-            Self::Whole(store) => return Ok(store.put(key, value).await?),
+            Self::Whole(store, rev) => {
+                let _g = WholeWriteGuard(*rev);
+                return Ok(store.put(key, value).await?);
+            }
             Self::Factored {
                 elements,
                 removals,
@@ -1018,11 +1021,11 @@ impl CarrierStore<'_> {
         Self::ensure_recovered(elements, removals, index).await?;
         let mut previous = removals.get(key).await?;
         let mut next = RemovalRecord::of(value, previous.as_ref(), introducer);
-        let mut element_sync = ElementSyncGuard::new(index, key);
+        let mut element_sync = ElementSyncGuard::new(index, key, false);
         if next != previous {
             let mut writes = index.writes.lock().await;
-            if let Some(in_flight) = writes.take() {
-                in_flight.await;
+            if writes.is_some() {
+                poll_in_flight_slot(&mut writes).await;
                 previous = removals.get(key).await?;
                 next = RemovalRecord::of(value, previous.as_ref(), introducer);
             }
@@ -1039,28 +1042,24 @@ impl CarrierStore<'_> {
                         changes.apply_both(accounting, proof_accounting, now_ms)
                     })?;
                 let write_guard = UnfinishedRemovalWrite::new(&index.inner, &changes);
-                element_sync.mark_removal_write();
+                element_sync.mutated = true;
+                index.dirty_guard().dirty.insert(key.to_owned());
+                element_sync.dirty_on_drop.store(true, Ordering::Release);
                 let removals_cloned = Arc::clone(removals);
                 let inner = Arc::clone(&index.inner);
                 let key_owned = key.to_owned();
                 let next_owned = next.clone();
                 let outcome = Arc::new(Mutex::new(None::<rings_storage::Result<()>>));
                 let outcome_out = Arc::clone(&outcome);
-                let op_fut: InFlightRemovalOp = Box::pin(async move {
+                let op_fut: InFlightStorageOp = Box::pin(async move {
                     let written = match &next_owned {
                         Some(record) => removals_cloned.put(&key_owned, record).await,
                         None => removals_cloned.remove(&key_owned).await,
                     };
-                    if outcome_out
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .replace(written)
-                        .is_some()
-                    {
-                        inner.recovered.store(false, Ordering::Release);
-                    }
+                    inner.finish_removal_op(&outcome_out, written);
                 });
-                run_in_flight_removal_op(&mut writes, op_fut).await;
+                *writes = Some(op_fut);
+                poll_in_flight_slot(&mut writes).await;
                 let written = outcome
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1085,6 +1084,7 @@ impl CarrierStore<'_> {
                 write_guard.complete();
             }
         }
+        element_sync.mutated = true;
         elements.put(key, &element_side(value)).await?;
         element_sync.complete();
         Ok(())
@@ -1095,20 +1095,23 @@ impl CarrierStore<'_> {
     /// Pre: the caller holds the storage transition.
     pub(crate) async fn remove(&self, key: &str) -> Result<()> {
         match self {
-            Self::Whole(store) => Ok(store.remove(key).await?),
+            Self::Whole(store, rev) => {
+                let _g = WholeWriteGuard(*rev);
+                Ok(store.remove(key).await?)
+            }
             Self::Factored {
                 elements,
                 removals,
                 index,
             } => {
                 Self::ensure_recovered(elements, removals, index).await?;
-                let element_sync = ElementSyncGuard::new(index, key);
+                let element_sync = ElementSyncGuard::new(index, key, true);
                 elements.remove(key).await?;
                 element_sync.complete();
                 if let Some(mut record) = removals.get(key).await? {
                     let mut writes = index.writes.lock().await;
-                    if let Some(in_flight) = writes.take() {
-                        in_flight.await;
+                    if writes.is_some() {
+                        poll_in_flight_slot(&mut writes).await;
                         let Some(refreshed) = removals.get(key).await? else {
                             return Ok(());
                         };
@@ -1127,18 +1130,12 @@ impl CarrierStore<'_> {
                     let key_owned = key.to_owned();
                     let outcome = Arc::new(Mutex::new(None::<rings_storage::Result<()>>));
                     let outcome_out = Arc::clone(&outcome);
-                    let op_fut: InFlightRemovalOp = Box::pin(async move {
+                    let op_fut: InFlightStorageOp = Box::pin(async move {
                         let removed = removals_cloned.remove(&key_owned).await;
-                        if outcome_out
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .replace(removed)
-                            .is_some()
-                        {
-                            inner.recovered.store(false, Ordering::Release);
-                        }
+                        inner.finish_removal_op(&outcome_out, removed);
                     });
-                    run_in_flight_removal_op(&mut writes, op_fut).await;
+                    *writes = Some(op_fut);
+                    poll_in_flight_slot(&mut writes).await;
                     let removed = outcome
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -1161,7 +1158,7 @@ impl CarrierStore<'_> {
     /// every remove side whose element side was evicted on its own.
     pub(crate) async fn get_all(&self) -> Result<Vec<(String, Entry)>> {
         let (elements, removals, index) = match self {
-            Self::Whole(store) => return Ok(store.get_all().await?),
+            Self::Whole(store, _) => return Ok(store.get_all().await?),
             Self::Factored {
                 elements,
                 removals,

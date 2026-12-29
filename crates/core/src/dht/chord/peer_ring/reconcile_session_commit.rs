@@ -1,0 +1,1006 @@
+#![deny(missing_docs)]
+
+//! Deferred reconciliation session commit, per-session revision fencing, and fallback-cursor
+//! rollback bookkeeping shared between [`super::relay_repair`] and [`super::reconcile_cooldowns`].
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+pub(super) use super::cooldown_table::ActiveFallbackSnapshot;
+use super::cooldown_table::CancelPendingOutcome;
+pub(super) use super::cooldown_table::ConfirmCursorOutcome;
+use super::cooldown_table::CooldownSample;
+pub(crate) use super::cooldown_table::DeferredReconcileSession;
+pub(super) use super::cooldown_table::ExpireCursorOutcome;
+pub(crate) use super::cooldown_table::PeerTransitionGuard;
+pub(super) use super::cooldown_table::PendingCursorTransition;
+use super::cooldown_table::SendAdmissionToken;
+use super::reconcile_cooldowns::ReconcileCooldowns;
+use super::reconcile_model;
+use super::reconcile_model::ReconcileSessions;
+use super::reconcile_model::SessionEffect;
+use super::reconcile_model::SessionPhase;
+use super::reconcile_model::SketchPrecheck;
+use super::reconcile_model::MAX_RECONCILE_FALLBACK_PAGES;
+use super::reconcile_model::RECONCILE_SESSION_IDLE_TTL_MS;
+use super::PeerRing;
+use crate::algebra::SetFingerprint;
+use crate::dht::reconcile::EntryReconcileSketch;
+use crate::dht::reconcile::ReconcilePayload;
+use crate::dht::reconcile::ReconcileScope;
+use crate::dht::Did;
+use crate::error::Error;
+use crate::error::Result;
+
+/// Confirmed fallback resume frontier `(cursor, remaining_pages)`.
+pub(super) type ResumeFrontier = (Option<Did>, Option<u16>);
+
+/// Preserve `fallback_pages` when `confirmed` shares `target_fingerprint`; otherwise reset to
+/// [`MAX_RECONCILE_FALLBACK_PAGES`] so shrunk-snapshot wraparound stays eligible.
+fn confirmed_budget_for_fingerprint(
+    confirmed: Option<ActiveFallbackSnapshot>,
+    target_fingerprint: SetFingerprint,
+    fallback_pages: u16,
+) -> u16 {
+    if confirmed.is_some_and(|s| s.remote_fingerprint == target_fingerprint) {
+        fallback_pages
+    } else {
+        MAX_RECONCILE_FALLBACK_PAGES
+    }
+}
+
+/// Rebase a surviving successor transition `next` onto `(base_cursor, base_snapshot)` after a
+/// predecessor confirms or cancels, preserving `next`'s fingerprint and resetting its budget to 64
+/// when the fingerprints differ so shrunk-snapshot wraparound stays eligible.
+fn rebase_successor(
+    base_cursor: Option<Did>,
+    base_snapshot: Option<ActiveFallbackSnapshot>,
+    next: &mut PendingCursorTransition,
+) {
+    next.previous_cursor = base_cursor;
+    if let Some(cursor) = base_cursor {
+        let base_pages = base_snapshot
+            .filter(|s| s.expected_after == Some(cursor))
+            .map_or(MAX_RECONCILE_FALLBACK_PAGES, |s| s.pages_remaining);
+        if let Some(ref mut snapshot) = next.previous_active_fallback {
+            snapshot.expected_after = Some(cursor);
+            snapshot.pages_remaining = confirmed_budget_for_fingerprint(
+                base_snapshot,
+                snapshot.remote_fingerprint,
+                base_pages,
+            );
+        } else {
+            next.previous_active_fallback = base_snapshot;
+        }
+    } else if let Some(ref mut snapshot) = next.previous_active_fallback {
+        snapshot.expected_after = None;
+        snapshot.pages_remaining = MAX_RECONCILE_FALLBACK_PAGES;
+    } else {
+        next.previous_active_fallback = base_snapshot;
+    }
+}
+
+/// Drain `chain[..=pos]` as confirmed, cancelling any still-`PENDING` predecessors (`idx < pos`)
+/// so obsolete requests on old routes cannot dispatch after a replacement confirms, while leaving
+/// already-`FIRST_FRAME_CLAIMED`/`ADMITTED` transfers untouched.
+fn drain_confirmed_prefix(
+    send_keys: &mut BTreeMap<u64, (Did, ReconcileScope)>,
+    chain: &mut Vec<PendingCursorTransition>,
+    pos: usize,
+    cancelled_send_ids: &mut Vec<u64>,
+) -> Option<PendingCursorTransition> {
+    let mut last_confirmed = None;
+    for (idx, entry) in chain.drain(..=pos).enumerate() {
+        send_keys.remove(&entry.send_id);
+        if idx < pos
+            && matches!(
+                entry.token.cancel_if_pending(),
+                CancelPendingOutcome::Cancelled
+            )
+        {
+            cancelled_send_ids.push(entry.send_id);
+        }
+        last_confirmed = Some(entry);
+    }
+    if let (Some(confirmed), Some(next)) = (last_confirmed.as_ref(), chain.first_mut()) {
+        rebase_successor(
+            confirmed.applied_cursor,
+            confirmed.applied_active_fallback,
+            next,
+        );
+    }
+    last_confirmed
+}
+
+/// Ordered per-session chains of pending fallback-cursor transitions paired with a reverse
+/// `send_id -> (peer, scope)` lookup index.
+#[derive(Debug, Default)]
+pub(super) struct PendingCursorChains {
+    /// Ordered pending fallback-cursor transitions per `(peer, scope)` (oldest -> newest).
+    chains: BTreeMap<(Did, ReconcileScope), Vec<PendingCursorTransition>>,
+    /// Reverse index from detached `send_id` to its `(peer, scope)` key for O(log N) confirm/cancel.
+    send_keys: BTreeMap<u64, (Did, ReconcileScope)>,
+}
+
+impl PendingCursorChains {
+    /// Drop all pending chains belonging to any peer in `peers`.
+    pub(super) fn clear_peers(&mut self, peers: &BTreeSet<Did>) {
+        self.chains.retain(|&(p, _), _| !peers.contains(&p));
+        self.send_keys.retain(|_, (p, _)| !peers.contains(p));
+    }
+
+    /// Drop all pending chains belonging to `peer`.
+    pub(super) fn clear_peer(&mut self, peer: Did) {
+        self.chains.retain(|&(p, _), _| p != peer);
+        self.send_keys.retain(|_, (p, _)| *p != peer);
+    }
+
+    /// Invalidate any pending transition chain for `key` after a confirmed superseding effect,
+    /// cancelling still-`PENDING` predecessors and returning their `send_id`s for cooldown cleanup.
+    pub(super) fn invalidate_key(&mut self, key: (Did, ReconcileScope)) -> Vec<u64> {
+        let mut cancelled_ids = Vec::new();
+        if let Some(chain) = self.chains.remove(&key) {
+            for t in chain {
+                self.send_keys.remove(&t.send_id);
+                if matches!(t.token.cancel_if_pending(), CancelPendingOutcome::Cancelled) {
+                    cancelled_ids.push(t.send_id);
+                }
+            }
+        }
+        cancelled_ids
+    }
+
+    /// Return whether `key` currently has an unconfirmed pending cursor transition in flight.
+    pub(super) fn has_pending(&self, key: &(Did, ReconcileScope)) -> bool {
+        self.chains.get(key).is_some_and(|chain| !chain.is_empty())
+    }
+
+    /// Return whether `peer` has any unconfirmed pending cursor transition across any scope.
+    pub(super) fn has_pending_for_peer(&self, peer: Did) -> bool {
+        self.chains.keys().any(|&(p, _)| p == peer)
+    }
+
+    /// Return whether `key` has any non-expired (`age < ttl_ms`) pending cursor transition whose
+    /// forwarding hop (if relayed) is still at its captured epoch.
+    pub(super) fn has_unexpired_pending(
+        &self,
+        key: &(Did, ReconcileScope),
+        now_ms: u128,
+        ttl_ms: u128,
+        is_hop_invalidated: impl Fn(Option<(Did, u64)>) -> bool,
+    ) -> bool {
+        self.chains.get(key).is_some_and(|chain| {
+            chain.iter().any(|t| {
+                now_ms.saturating_sub(t.recorded_at_ms) < ttl_ms
+                    && !is_hop_invalidated(
+                        t.token
+                            .expected_peer_epoch()
+                            .and_then(|fence| fence.secondary),
+                    )
+            })
+        })
+    }
+
+    /// Return the last confirmed fallback `(cursor, pages_remaining)` before any currently pending
+    /// transition for `key`, or `None` if no pending transition exists for `key`.
+    ///
+    /// Preserves an initial `expected_after: None` fallback session's budget (`Some((None, Some(64)))`)
+    /// distinctly from the absence of an active fallback session (`Some((None, None))`).
+    pub(super) fn confirmed_resume_entry(
+        &self,
+        key: &(Did, ReconcileScope),
+    ) -> Option<(Option<Did>, Option<u16>)> {
+        self.chains.get(key).and_then(|chain| {
+            chain.first().map(|t| {
+                let pages = t
+                    .previous_active_fallback
+                    .filter(|s| s.expected_after == t.previous_cursor)
+                    .map(|s| s.pages_remaining)
+                    .or_else(|| t.previous_cursor.map(|_| MAX_RECONCILE_FALLBACK_PAGES));
+                (t.previous_cursor, pages)
+            })
+        })
+    }
+
+    /// Return the originating active fallback snapshot for the head pending transition, if any.
+    pub(super) fn confirmed_resume_snapshot(
+        &self,
+        key: &(Did, ReconcileScope),
+    ) -> Option<ActiveFallbackSnapshot> {
+        self.chains
+            .get(key)
+            .and_then(|chain| chain.first().and_then(|t| t.previous_active_fallback))
+    }
+
+    /// Append a pending transition to `key`'s ordered chain.
+    pub(super) fn record(&mut self, key: (Did, ReconcileScope), t: PendingCursorTransition) {
+        self.send_keys.insert(t.send_id, key);
+        self.chains.entry(key).or_default().push(t);
+    }
+
+    /// Confirm `send_id` and drain every older pending transition in the same chain, cancelling
+    /// still-`PENDING` predecessors.
+    pub(super) fn confirm(&mut self, send_id: u64) -> Option<ConfirmCursorOutcome> {
+        let key = self.send_keys.remove(&send_id)?;
+        let mut last_confirmed: Option<PendingCursorTransition> = None;
+        let mut cancelled_send_ids = Vec::new();
+        let mut remove_key = false;
+        if let Some(chain) = self.chains.get_mut(&key) {
+            if let Some(pos) = chain.iter().position(|t| t.send_id == send_id) {
+                last_confirmed = drain_confirmed_prefix(
+                    &mut self.send_keys,
+                    chain,
+                    pos,
+                    &mut cancelled_send_ids,
+                );
+            }
+            remove_key = chain.is_empty();
+        }
+        if remove_key {
+            self.chains.remove(&key);
+        }
+        last_confirmed.map(|confirmed| ConfirmCursorOutcome {
+            key,
+            confirmed,
+            chain_emptied: remove_key,
+            cancelled_send_ids,
+        })
+    }
+
+    /// Cancel `send_id`: splice `previous_cursor` into its successor if a newer pending transition
+    /// follows, or return `(key, removed)` if it is the tail transition.
+    pub(super) fn cancel(
+        &mut self,
+        send_id: u64,
+    ) -> Option<((Did, ReconcileScope), PendingCursorTransition)> {
+        let key = self.send_keys.remove(&send_id)?;
+        let mut result = None;
+        let mut remove_key = false;
+        if let Some(chain) = self.chains.get_mut(&key) {
+            if let Some(pos) = chain.iter().position(|t| t.send_id == send_id) {
+                let removed = chain.remove(pos);
+                if let Some(next) = chain.get_mut(pos) {
+                    rebase_successor(
+                        removed.previous_cursor,
+                        removed.previous_active_fallback,
+                        next,
+                    );
+                } else {
+                    result = Some((key, removed));
+                }
+            }
+            remove_key = chain.is_empty();
+        }
+        if remove_key {
+            self.chains.remove(&key);
+        }
+        result
+    }
+
+    /// Expire pending transitions for `key` whose age `>= ttl_ms` OR whose forwarding report route
+    /// is invalidated (`is_route_invalidated`).
+    ///
+    /// Cancels each expired/stale-route send's admission token while still `PENDING` so a request
+    /// stalled before first-frame admission cannot dispatch after rollback, confirms already
+    /// `ADMITTED` sends (returning the newest confirmed `applied_cursor`), and retains already
+    /// `FIRST_FRAME_CLAIMED` sends for terminal settlement.
+    pub(super) fn expire_for_key(
+        &mut self,
+        key: (Did, ReconcileScope),
+        now_ms: u128,
+        ttl_ms: u128,
+        is_route_invalidated: impl Fn(Option<(Did, u64)>) -> bool,
+    ) -> ExpireCursorOutcome {
+        let mut expired_tail = None;
+        let mut last_confirmed: Option<PendingCursorTransition> = None;
+        let mut cancelled_send_ids = Vec::new();
+        let mut remove_key = false;
+        if let Some(chain) = self.chains.get_mut(&key) {
+            // Any transition whose token is already `ADMITTED` has succeeded on the wire (even if
+            // `on_detached_send_admitted` has not yet acquired `reconcile_cooldowns`): treat it
+            // and all older entries as confirmed rather than rolling them back.
+            if let Some(admitted_pos) = chain.iter().rposition(|t| t.token.is_admitted()) {
+                last_confirmed = drain_confirmed_prefix(
+                    &mut self.send_keys,
+                    chain,
+                    admitted_pos,
+                    &mut cancelled_send_ids,
+                );
+            }
+            let mut i = 0;
+            while let Some(entry) = chain.get(i) {
+                let stale = now_ms.saturating_sub(entry.recorded_at_ms) >= ttl_ms
+                    || is_route_invalidated(
+                        entry
+                            .token
+                            .expected_peer_epoch()
+                            .and_then(|fence| fence.secondary),
+                    );
+                if stale {
+                    match entry.token.cancel_if_pending() {
+                        CancelPendingOutcome::Admitted => {
+                            last_confirmed = drain_confirmed_prefix(
+                                &mut self.send_keys,
+                                chain,
+                                i,
+                                &mut cancelled_send_ids,
+                            );
+                            i = 0;
+                            continue;
+                        }
+                        CancelPendingOutcome::FirstFrameClaimed => {
+                            // Irrevocable on the wire: retain in `chain`/`send_keys` until
+                            // terminal settlement rather than discarding its cursor progress.
+                            i += 1;
+                            continue;
+                        }
+                        CancelPendingOutcome::Cancelled => {
+                            let removed = chain.remove(i);
+                            self.send_keys.remove(&removed.send_id);
+                            cancelled_send_ids.push(removed.send_id);
+                            if let Some(next) = chain.get_mut(i) {
+                                rebase_successor(
+                                    removed.previous_cursor,
+                                    removed.previous_active_fallback,
+                                    next,
+                                );
+                            } else {
+                                expired_tail = Some(removed);
+                            }
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            remove_key = chain.is_empty();
+        }
+        if remove_key {
+            self.chains.remove(&key);
+        }
+        ExpireCursorOutcome {
+            expired_tail,
+            last_confirmed: last_confirmed.map(|confirmed| (confirmed, remove_key)),
+            cancelled_send_ids,
+        }
+    }
+}
+
+/// Return whether `effect` supersedes saved fallback pagination state for its session key.
+///
+/// Mirrors `ReconcileSessions::apply`: both `SessionPhase::Peeling` restarts and initial
+/// `SessionPhase::Fallback` restarts with `pages_remaining == MAX_RECONCILE_FALLBACK_PAGES` leave
+/// `fallback_cursors` untouched, so any pending rollback from an earlier in-flight fallback request
+/// stays armed until that request settles.
+pub(super) const fn effect_supersedes_fallback_cursor(effect: &SessionEffect) -> bool {
+    match effect {
+        SessionEffect::Remove | SessionEffect::ExhaustedFallback { .. } => true,
+        SessionEffect::Store {
+            phase:
+                SessionPhase::Fallback {
+                    expected_after: Some(_),
+                    pages_remaining,
+                },
+            ..
+        } => *pages_remaining < MAX_RECONCILE_FALLBACK_PAGES,
+        _ => false,
+    }
+}
+
+/// Restore the pre-send fallback cursor for a cancelled tail transition (the latest pending
+/// transition on `key`), returning `true` if `sessions` was mutated so the caller advances
+/// `session_revision` atomically under the same locks.
+pub(super) fn restore_tail_cursor_transition(
+    sessions: &mut ReconcileSessions,
+    key: (Did, ReconcileScope),
+    transition: PendingCursorTransition,
+) -> bool {
+    let mut mutated = false;
+    if sessions.fallback_cursor(&key) != transition.previous_cursor {
+        match transition.previous_cursor {
+            Some(prev) => sessions.put_fallback_cursor(key, prev, transition.pinned),
+            None => sessions.remove_fallback_cursor(&key),
+        }
+        mutated = true;
+    }
+    if let Some(applied) = transition.applied_cursor {
+        if matches!(
+            sessions.entries.get(&key).map(|s| &s.phase),
+            Some(SessionPhase::Fallback {
+                expected_after: Some(after),
+                ..
+            }) if *after == applied
+        ) {
+            sessions.remove(&key);
+            mutated = true;
+        }
+    }
+    // Whenever no active session remains (either removed above or deleted by a terminal
+    // `Remove`/`ExhaustedFallback`), restore the previous active fallback session so both
+    // confirmed pagination progress AND its remaining page budget survive send cancellation
+    // (whether or not `fallback_cursors` accepted `prev`).
+    if !sessions.entries.contains_key(&key) {
+        if let Some(snapshot) = transition.previous_active_fallback {
+            sessions.apply(key, transition.pinned, SessionEffect::Store {
+                remote_fingerprint: snapshot.remote_fingerprint,
+                phase: SessionPhase::Fallback {
+                    expected_after: snapshot.expected_after,
+                    pages_remaining: snapshot.pages_remaining,
+                },
+                updated_at_ms: snapshot.updated_at_ms,
+            });
+            mutated = true;
+        }
+    }
+    mutated
+}
+
+/// Return a snapshot of the active fallback frontier for `key` (including initial `expected_after:
+/// None` fallback sessions), honoring any explicit saturation-only `peeling_resume` override.
+fn active_fallback_snapshot(
+    sessions: &ReconcileSessions,
+    key: &(Did, ReconcileScope),
+    peeling_resume: Option<Option<(Did, u16)>>,
+) -> Option<ActiveFallbackSnapshot> {
+    let session = sessions.entries.get(key)?;
+    let (expected_after, pages_remaining) = match peeling_resume {
+        Some(Some((after, override_pages))) => {
+            let pages = match session.phase {
+                SessionPhase::Fallback {
+                    expected_after: Some(active_after),
+                    pages_remaining,
+                } if active_after == after => pages_remaining,
+                _ => override_pages,
+            };
+            (Some(after), pages)
+        }
+        Some(None) => match session.phase {
+            // Preserve an active initial `Fallback { None, pages }` when the override is empty.
+            SessionPhase::Fallback {
+                expected_after: None,
+                pages_remaining,
+            } => (None, pages_remaining),
+            _ => return None,
+        },
+        None => match session.phase {
+            SessionPhase::Fallback {
+                expected_after,
+                pages_remaining,
+            } => (expected_after, pages_remaining),
+            _ => return None,
+        },
+    };
+    Some(ActiveFallbackSnapshot {
+        remote_fingerprint: session.remote_fingerprint,
+        expected_after,
+        pages_remaining,
+        updated_at_ms: session.updated_at_ms,
+    })
+}
+
+impl ReconcileCooldowns {
+    /// Invalidate any pending fallback-cursor transition chain for `key`, cancelling still-`PENDING`
+    /// predecessors and revoking their provisional pull cooldowns at `sample`.
+    pub(super) fn invalidate_pending_cursor_rollbacks(
+        &mut self,
+        key: (Did, ReconcileScope),
+        sample: CooldownSample,
+    ) {
+        let cancelled_ids = self.pending_cursor_chains.invalidate_key(key);
+        if !cancelled_ids.is_empty() {
+            let now_ms = self.elapsed_clock.advance(sample);
+            for send_id in cancelled_ids {
+                self.divergent_pulls.revoke_send(send_id, now_ms);
+            }
+        }
+        self.trim_overflow_peer_epochs();
+    }
+
+    /// Return whether `key` has an unconfirmed pending cursor transition in flight.
+    pub(super) fn has_pending_cursor_transition(&self, key: &(Did, ReconcileScope)) -> bool {
+        self.pending_cursor_chains.has_pending(key)
+    }
+
+    /// Return whether `key` has a non-expired pending cursor transition on `current_report_hop`.
+    pub(super) fn has_unexpired_pending_cursor_transition(
+        &mut self,
+        key: &(Did, ReconcileScope),
+        current_report_hop: Option<Did>,
+        sample: CooldownSample,
+    ) -> bool {
+        let now_ms = self.elapsed_clock.advance(sample);
+        let peer_epochs = &self.peer_epochs;
+        self.pending_cursor_chains.has_unexpired_pending(
+            key,
+            now_ms,
+            RECONCILE_SESSION_IDLE_TTL_MS,
+            |hop_epoch| {
+                hop_epoch.map(|(hop, _)| hop) != current_report_hop
+                    || hop_epoch
+                        .is_some_and(|(hop, epoch)| peer_epochs.get(&hop).copied() != Some(epoch))
+            },
+        )
+    }
+
+    /// Return the last confirmed fallback cursor before any pending transition for `key`.
+    #[cfg(test)]
+    pub(super) fn confirmed_resume_cursor(
+        &self,
+        key: &(Did, ReconcileScope),
+    ) -> Option<Option<Did>> {
+        self.pending_cursor_chains
+            .confirmed_resume_entry(key)
+            .map(|(cursor, _)| cursor)
+    }
+
+    /// Append a pending fallback-cursor transition to `key`'s ordered chain.
+    pub(super) fn record_pending_cursor_transition(
+        &mut self,
+        key: (Did, ReconcileScope),
+        transition: PendingCursorTransition,
+    ) {
+        self.pending_cursor_chains.record(key, transition);
+    }
+
+    /// Propagate a confirmed transition into `sessions` and `peeling_resume_cursors`.
+    ///
+    /// When `chain_emptied` is `true` (including after a later retry was cancelled before this
+    /// predecessor confirmed), reconciles `sessions` directly so a confirmed terminal `Remove`
+    /// never resurrects a rolled-back cursor and a confirmed advance `B` is never lost.
+    fn apply_confirmed_cursor_transition(
+        &mut self,
+        key: (Did, ReconcileScope),
+        confirmed: PendingCursorTransition,
+        chain_emptied: bool,
+        sessions: &mut ReconcileSessions,
+    ) {
+        let active_fp = sessions.entries.get(&key).map(|s| s.remote_fingerprint);
+        let confirmed_entry = confirmed.applied_cursor.map(|after| {
+            let base = confirmed
+                .applied_active_fallback
+                .filter(|s| s.expected_after == Some(after))
+                .map_or(MAX_RECONCILE_FALLBACK_PAGES, |s| s.pages_remaining);
+            let pages = active_fp.map_or(base, |fp| {
+                confirmed_budget_for_fingerprint(confirmed.applied_active_fallback, fp, base)
+            });
+            (after, pages)
+        });
+        if let std::collections::btree_map::Entry::Occupied(mut entry) =
+            self.peeling_resume_cursors.entry(key)
+        {
+            entry.insert(confirmed_entry);
+        }
+        let mut session_mutated = false;
+        if chain_emptied {
+            match confirmed_entry {
+                Some((after, pages)) => {
+                    if sessions.fallback_cursor(&key) != Some(after) {
+                        sessions.put_fallback_cursor(key, after, confirmed.pinned);
+                    }
+                    let mut reconciled_active = false;
+                    if let Some(session) = sessions.entries.get_mut(&key) {
+                        if let SessionPhase::Fallback {
+                            expected_after,
+                            pages_remaining,
+                        } = &mut session.phase
+                        {
+                            if *expected_after != Some(after) {
+                                *expected_after = Some(after);
+                                *pages_remaining = pages;
+                                session_mutated = true;
+                            }
+                            self.peeling_resume_cursors.remove(&key);
+                            reconciled_active = true;
+                        }
+                    }
+                    if !reconciled_active && sessions.fallback_cursor(&key) != Some(after) {
+                        if sessions.entries.contains_key(&key) {
+                            self.peeling_resume_cursors
+                                .insert(key, Some((after, pages)));
+                        } else if let Some(snapshot) = confirmed.applied_active_fallback {
+                            sessions.apply(key, confirmed.pinned, SessionEffect::Store {
+                                remote_fingerprint: snapshot.remote_fingerprint,
+                                phase: SessionPhase::Fallback {
+                                    expected_after: snapshot.expected_after,
+                                    pages_remaining: snapshot.pages_remaining,
+                                },
+                                updated_at_ms: snapshot.updated_at_ms,
+                            });
+                            session_mutated = true;
+                        }
+                    }
+                }
+                None => {
+                    sessions.remove_fallback_cursor(&key);
+                    if sessions.entries.contains_key(&key) {
+                        self.peeling_resume_cursors.insert(key, None);
+                        session_mutated = true;
+                    } else {
+                        self.peeling_resume_cursors.remove(&key);
+                    }
+                }
+            }
+        }
+        if session_mutated {
+            self.bump_session_revision(key);
+        }
+        self.bump_confirm_revision(key);
+    }
+
+    /// Confirm `send_id`, drain older pending transitions, and propagate the confirmed frontier.
+    pub(super) fn confirm_pending_cursor_rollback(
+        &mut self,
+        send_id: u64,
+        sample: CooldownSample,
+        sessions: &mut ReconcileSessions,
+    ) {
+        if let Some(outcome) = self.pending_cursor_chains.confirm(send_id) {
+            if !outcome.cancelled_send_ids.is_empty() {
+                let now_ms = self.elapsed_clock.advance(sample);
+                for cancelled_id in outcome.cancelled_send_ids {
+                    self.divergent_pulls.revoke_send(cancelled_id, now_ms);
+                }
+            }
+            self.apply_confirmed_cursor_transition(
+                outcome.key,
+                outcome.confirmed,
+                outcome.chain_emptied,
+                sessions,
+            );
+            if outcome.chain_emptied {
+                self.trim_overflow_peer_epochs();
+            }
+        }
+    }
+
+    /// Advance and return the monotonic elapsed clock reading (ms) for `sample`.
+    pub(super) fn advance_elapsed_clock(&mut self, sample: CooldownSample) -> u128 {
+        self.elapsed_clock.advance(sample)
+    }
+
+    /// Expire pending cursor transitions older than [`RECONCILE_SESSION_IDLE_TTL_MS`] or on a
+    /// transitioned report hop, rolling back any expired tail in `sessions`.
+    pub(super) fn expire_pending_cursor_transitions(
+        &mut self,
+        key: (Did, ReconcileScope),
+        sessions: &mut ReconcileSessions,
+        sample: CooldownSample,
+    ) -> bool {
+        let now_ms = self.elapsed_clock.advance(sample);
+        let peer_epochs = &self.peer_epochs;
+        let outcome = self.pending_cursor_chains.expire_for_key(
+            key,
+            now_ms,
+            RECONCILE_SESSION_IDLE_TTL_MS,
+            |hop_epoch| {
+                hop_epoch.is_some_and(|(hop, epoch)| peer_epochs.get(&hop).copied() != Some(epoch))
+            },
+        );
+        for send_id in outcome.cancelled_send_ids {
+            self.divergent_pulls.revoke_send(send_id, now_ms);
+        }
+        if let Some((confirmed, chain_emptied)) = outcome.last_confirmed {
+            self.apply_confirmed_cursor_transition(key, confirmed, chain_emptied, sessions);
+        }
+        let Some(expired_tail) = outcome.expired_tail else {
+            self.trim_overflow_peer_epochs();
+            return false;
+        };
+        let restored = restore_tail_cursor_transition(sessions, key, expired_tail);
+        self.trim_overflow_peer_epochs();
+        restored
+    }
+
+    /// Preserve the confirmed fallback frontier and remaining budget across non-superseding retry
+    /// stores (resetting budget to 64 on fingerprint changes), and clear it on superseding transitions.
+    fn sync_peeling_resume_cursor(
+        &mut self,
+        key: (Did, ReconcileScope),
+        is_non_superseding_store: bool,
+        prev_active_fallback: Option<ActiveFallbackSnapshot>,
+        sessions: &ReconcileSessions,
+    ) {
+        if is_non_superseding_store {
+            let origin_snapshot = self
+                .pending_cursor_chains
+                .confirmed_resume_snapshot(&key)
+                .or(prev_active_fallback);
+            let new_fp = sessions.entries.get(&key).map(|s| s.remote_fingerprint);
+            let raw_entry = self
+                .pending_cursor_chains
+                .confirmed_resume_entry(&key)
+                .map(|(c, p)| c.map(|did| (did, p.unwrap_or(MAX_RECONCILE_FALLBACK_PAGES))))
+                .unwrap_or_else(|| {
+                    prev_active_fallback
+                        .and_then(|s| s.expected_after.map(|c| (c, s.pages_remaining)))
+                });
+            let confirmed_entry = raw_entry.map(|(c, base)| {
+                (
+                    c,
+                    new_fp.map_or(base, |fp| {
+                        confirmed_budget_for_fingerprint(origin_snapshot, fp, base)
+                    }),
+                )
+            });
+            if confirmed_entry.is_some() || self.has_pending_cursor_transition(&key) {
+                self.peeling_resume_cursors
+                    .retain(|k, _| sessions.entries.contains_key(k));
+                self.peeling_resume_cursors.insert(key, confirmed_entry);
+            } else if self.peeling_resume_cursors.remove(&key).is_some() {
+                self.trim_overflow_peer_epochs();
+            }
+        } else if self.peeling_resume_cursors.remove(&key).is_some() {
+            self.trim_overflow_peer_epochs();
+        }
+    }
+
+    /// Record a pending cursor rollback entry after `sessions.apply` when a superseding effect
+    /// advances/changes the effective frontier or extends an existing pending chain.
+    fn record_pending_transition_after_apply(
+        &mut self,
+        sessions: &ReconcileSessions,
+        target: ((Did, ReconcileScope), bool),
+        previous: (Option<Did>, Option<ActiveFallbackSnapshot>),
+        tok: &Arc<SendAdmissionToken>,
+        clock_sample: Option<CooldownSample>,
+    ) {
+        let (key, pinned) = target;
+        let (prev_effective_cursor, prev_active_fallback) = previous;
+        let applied_active_fallback = active_fallback_snapshot(sessions, &key, None);
+        let applied_cursor = sessions
+            .fallback_cursor(&key)
+            .or_else(|| applied_active_fallback.and_then(|s| s.expected_after));
+        let removed_active_fallback =
+            prev_active_fallback.is_some() && applied_active_fallback.is_none();
+        if applied_cursor != prev_effective_cursor
+            || removed_active_fallback
+            || self.has_pending_cursor_transition(&key)
+        {
+            let recorded_at_ms = clock_sample
+                .map(|sample| self.advance_elapsed_clock(sample))
+                .unwrap_or(0);
+            self.record_pending_cursor_transition(key, PendingCursorTransition {
+                send_id: tok.id(),
+                token: Arc::clone(tok),
+                pinned,
+                previous_cursor: prev_effective_cursor,
+                previous_active_fallback: prev_active_fallback,
+                applied_cursor,
+                applied_active_fallback,
+                recorded_at_ms,
+            });
+        }
+    }
+
+    /// Cancel `send_id` in its session chain, returning `(key, transition)` if it is the tail.
+    pub(super) fn cancel_pending_cursor_transition(
+        &mut self,
+        send_id: u64,
+    ) -> Option<((Did, ReconcileScope), PendingCursorTransition)> {
+        let cancelled = self.pending_cursor_chains.cancel(send_id);
+        self.trim_overflow_peer_epochs();
+        cancelled
+    }
+    /// Resolve the confirmed resume frontier and remaining page budget for `session_key` against
+    /// `sketch_fp` so retries preserve confirmed progress without replenishing the budget.
+    fn resolve_resume_frontier(
+        &self,
+        sessions: &ReconcileSessions,
+        session_key: &(Did, ReconcileScope),
+        sketch_fp: SetFingerprint,
+    ) -> ResumeFrontier {
+        if let Some((cursor, pages)) = self
+            .pending_cursor_chains
+            .confirmed_resume_entry(session_key)
+        {
+            let origin = self
+                .pending_cursor_chains
+                .confirmed_resume_snapshot(session_key);
+            let adjusted = pages.map(|p| confirmed_budget_for_fingerprint(origin, sketch_fp, p));
+            return (cursor, adjusted);
+        }
+        let same_fp = sessions
+            .entries
+            .get(session_key)
+            .is_some_and(|s| s.remote_fingerprint == sketch_fp);
+        if let Some(cursor) = sessions.fallback_cursor(session_key) {
+            let pages = same_fp
+                .then(|| {
+                    active_fallback_snapshot(sessions, session_key, None)
+                        .filter(|s| s.expected_after == Some(cursor))
+                        .map(|s| s.pages_remaining)
+                        .or_else(|| {
+                            self.peeling_resume_cursors
+                                .get(session_key)
+                                .copied()
+                                .flatten()
+                                .filter(|&(c, _)| c == cursor)
+                                .map(|(_, p)| p)
+                        })
+                })
+                .flatten();
+            return (Some(cursor), pages);
+        }
+        if let Some(override_entry) = sessions
+            .entries
+            .contains_key(session_key)
+            .then(|| self.peeling_resume_cursors.get(session_key).copied())
+            .flatten()
+        {
+            return match override_entry {
+                Some((cursor, pages)) => (Some(cursor), same_fp.then_some(pages)),
+                None => (None, None),
+            };
+        }
+        match active_fallback_snapshot(sessions, session_key, None) {
+            Some(snap) => (snap.expected_after, same_fp.then_some(snap.pages_remaining)),
+            None => (None, None),
+        }
+    }
+}
+
+impl PeerRing {
+    /// Evaluate the pure session precheck, confirmed fallback resume cursor, and per-session
+    /// revision atomically under `reconcile_cooldowns -> reconcile_sessions`, validating
+    /// `origin_epoch` and `report_hop_epoch` before expiring any stale pending transitions.
+    pub(super) fn precheck_reconcile_sketch(
+        &self,
+        session_key: &(Did, ReconcileScope),
+        sketch: &EntryReconcileSketch,
+        origin_epoch: u64,
+        report_hop_epoch: Option<(Did, u64)>,
+        now_ms: u128,
+    ) -> Result<Option<(SketchPrecheck, ResumeFrontier, u64)>> {
+        let sample = self.cooldown_clock_reading(now_ms);
+        let mut cooldowns = self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        // Validate the sketch's captured origin and forwarding-hop epochs BEFORE expiring or
+        // rolling back any pending transitions so a stale paused handler can never cancel a
+        // replacement route established after reconnect.
+        if cooldowns.active_peer_epoch(session_key.0) != Some(origin_epoch)
+            || report_hop_epoch
+                .is_some_and(|(hop, epoch)| cooldowns.active_peer_epoch(hop) != Some(epoch))
+        {
+            return Ok(None);
+        }
+        let current_report_hop = report_hop_epoch.map(|(hop, _)| hop);
+        let mut sessions = self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        if cooldowns.expire_pending_cursor_transitions(*session_key, &mut sessions, sample) {
+            cooldowns.bump_session_revision(*session_key);
+        }
+        let (resume_after, resume_pages) =
+            cooldowns.resolve_resume_frontier(&sessions, session_key, sketch.fingerprint);
+        let precheck = reconcile_model::precheck_sketch(
+            &sessions,
+            session_key,
+            sketch,
+            (resume_after, resume_pages),
+            now_ms,
+        )?;
+        let is_round_zero_offer = matches!(sketch.payload, ReconcilePayload::Symbols {
+            start_index: 0,
+            ..
+        });
+        // While a non-expired cursor-changing request is pending admission/delivery on the same
+        // route, defer ANY round-0 restart (same or changed fingerprint) and any settled retry
+        // until that pending request settles, while still allowing `Fallback(_)` and `start_index > 0`.
+        if cooldowns.has_unexpired_pending_cursor_transition(
+            session_key,
+            current_report_hop,
+            sample,
+        ) && (is_round_zero_offer
+            || matches!(precheck, SketchPrecheck::Settled { reply: Some(_), .. }))
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            precheck,
+            (resume_after, resume_pages),
+            cooldowns.session_revision(session_key),
+        )))
+    }
+
+    /// Commit a deferred [`DeferredReconcileSession`] and (optionally) arm divergent pull
+    /// cooldowns atomically under `reconcile_cooldowns -> reconcile_sessions`, validating
+    /// `origin_epoch`, `report_hop_epoch`, `expected_session_revision`, and `token`.
+    pub(crate) fn commit_ingested_reconcile_session(
+        &self,
+        deferred: Option<DeferredReconcileSession>,
+        divergent_pulls: (&[Did], u128),
+        token: Option<&Arc<SendAdmissionToken>>,
+    ) -> Result<bool> {
+        let Some(deferred) = deferred else {
+            return Ok(true);
+        };
+        let (divergent_keys, pull_now_ms) = divergent_pulls;
+        let clock_sample = self.cooldown_clock_reading(pull_now_ms);
+        let mut cooldowns = self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        // Check `token.is_cancelled()` AFTER locking `reconcile_cooldowns` to order with cancellation.
+        let supersedes = effect_supersedes_fallback_cursor(&deferred.effect);
+        let current_rev = cooldowns.session_revision(&deferred.session_key);
+        // Superseding continuations tolerate predecessor confirmation (low 32 bits); retries fence both.
+        let revision_mismatch = if supersedes {
+            (current_rev >> 32) != (deferred.expected_session_revision >> 32)
+        } else {
+            current_rev != deferred.expected_session_revision
+        };
+        if token.is_some_and(|t| t.is_cancelled())
+            || cooldowns.active_peer_epoch(deferred.session_key.0) != Some(deferred.origin_epoch)
+            || deferred
+                .report_hop_epoch
+                .is_some_and(|(hop, epoch)| cooldowns.active_peer_epoch(hop) != Some(epoch))
+            || revision_mismatch
+        {
+            return Ok(false);
+        }
+        let mut sessions = self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        let is_unchanged = matches!(deferred.effect, SessionEffect::Unchanged);
+        let is_non_superseding_store =
+            !supersedes && !matches!(deferred.effect, SessionEffect::Unchanged);
+        let prev_cursor = sessions.fallback_cursor(&deferred.session_key);
+        let prev_peeling_resume = cooldowns
+            .peeling_resume_cursors
+            .get(&deferred.session_key)
+            .copied();
+        let prev_active_fallback =
+            active_fallback_snapshot(&sessions, &deferred.session_key, prev_peeling_resume);
+        let prev_effective_cursor =
+            prev_cursor.or_else(|| prev_active_fallback.and_then(|s| s.expected_after));
+        if !is_unchanged {
+            cooldowns.bump_session_revision(deferred.session_key);
+        }
+        let pending_token = token.filter(|t| !t.is_admitted());
+        if pending_token.is_none() && supersedes {
+            cooldowns.invalidate_pending_cursor_rollbacks(deferred.session_key, clock_sample);
+        }
+        sessions.apply(deferred.session_key, deferred.pinned, deferred.effect);
+        if !is_unchanged {
+            cooldowns.sync_peeling_resume_cursor(
+                deferred.session_key,
+                is_non_superseding_store,
+                prev_active_fallback,
+                &sessions,
+            );
+        }
+        // Do NOT re-filter `!t.is_cancelled()` here: if `on_detached_send_cancelled` set
+        // `CANCELLED` after our locked check above, it is currently waiting on `reconcile_cooldowns`
+        // and MUST find this transition as soon as we drop the lock.
+        if supersedes {
+            if let Some(tok) = pending_token {
+                cooldowns.record_pending_transition_after_apply(
+                    &sessions,
+                    (deferred.session_key, deferred.pinned),
+                    (prev_effective_cursor, prev_active_fallback),
+                    tok,
+                    Some(clock_sample),
+                );
+            }
+        }
+        drop(sessions);
+        // Reserve provisional divergent-pull cooldowns under the SAME `reconcile_cooldowns` lock
+        // as the session commit so no concurrent sketch can observe the new revision without the
+        // cooldown active; pre-queue drop or send cancellation revokes both together.
+        if !divergent_keys.is_empty() {
+            cooldowns.record_divergent_pulls(
+                deferred.session_key.0,
+                divergent_keys,
+                clock_sample,
+                deferred.origin_epoch,
+                token.map(Arc::as_ref),
+            );
+        }
+        Ok(true)
+    }
+}

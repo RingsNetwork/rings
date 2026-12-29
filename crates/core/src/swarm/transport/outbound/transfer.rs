@@ -137,6 +137,8 @@ pub(in crate::swarm::transport) struct OutboundTransfer {
     pub(super) stop: TransferStop,
     /// Optional detached first-frame admission coordinator.
     pub(super) detached_admission: Option<DetachedAdmission>,
+    /// Optional terminal cooldown lifecycle guard settled only after all chunks succeed or fail.
+    terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
 }
 
 /// Completion policy and optional result sender for an [`OutboundTransfer`].
@@ -328,6 +330,7 @@ impl OutboundTransfer {
                 first_frame_admitted: false,
                 stop: TransferStop::new(stop),
                 detached_admission,
+                terminal_cooldown: None,
             },
             receiver,
         )
@@ -348,9 +351,32 @@ impl OutboundTransfer {
         !matches!(self.source, FrameSource::Control(_))
     }
 
-    /// Produce the next outbound frame and its logging context label.
+    /// Build the [`FrameTarget`] for admitting the next frame of this transfer.
+    pub(super) const fn frame_target(
+        &self,
+        class: TransferClass,
+        enforce_epoch_fence: bool,
+        context: &'static str,
+    ) -> super::super::delivery::FrameTarget {
+        super::super::delivery::FrameTarget::new(
+            self.did,
+            class.channel_lane(),
+            enforce_epoch_fence,
+            context,
+        )
+    }
+
+    /// Produce the next outbound frame and its logging context label, refreshing any provisional
+    /// push cooldown stamp when the final frame is admitted so slow multi-frame pushes (>30 s)
+    /// stay suppressed while the final frame is in flight to the receiver.
     pub(super) fn next_frame(&mut self) -> Option<(OutboundFrame, &'static str)> {
-        self.source.next_frame()
+        let frame = self.source.next_frame()?;
+        if self.source.remainder() == FrameRemainder::Final {
+            if let Some(guard) = self.terminal_cooldown.as_ref() {
+                guard.refresh_final_frame_admitted();
+            }
+        }
+        Some(frame)
     }
 
     /// Whether frames remain after those this transfer already emitted.
@@ -388,11 +414,35 @@ impl OutboundTransfer {
         None
     }
 
+    /// Attach a terminal cooldown guard settled when the entire transfer (all chunks) finishes.
+    pub(in crate::swarm::transport) fn set_terminal_cooldown(
+        &mut self,
+        guard: Option<crate::dht::DetachedSendWatchGuard>,
+    ) {
+        self.terminal_cooldown = guard;
+    }
+
+    /// Settle the terminal cooldown guard as admitted as soon as the final frame is delivered,
+    /// without waiting for another credit-gated scheduling turn to reach [`Self::take_final`].
+    pub(super) fn on_frame_delivered(&mut self) {
+        if self.source.remainder() == FrameRemainder::Final {
+            if let Some(mut guard) = self.terminal_cooldown.take() {
+                guard.finish_admitted();
+            }
+        }
+    }
+
     /// Take the final completion result for this transfer, if not already published.
     pub(super) fn take_final(
         &mut self,
         result: Result<SendCompletionOutcome>,
     ) -> Option<FinalTransferResult> {
+        if let Some(mut guard) = self.terminal_cooldown.take() {
+            match &result {
+                Ok(SendCompletionOutcome::Succeeded) => guard.finish_admitted(),
+                Ok(SendCompletionOutcome::Cancelled) | Err(_) => guard.finish_cancelled(),
+            }
+        }
         self.completion.take_final(result)
     }
 }

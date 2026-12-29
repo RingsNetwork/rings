@@ -281,7 +281,23 @@ pub(crate) enum SendCompletionOutcome {
 pub(super) enum ChunkSendPermit {
     /// Unconditionally permitted for ordinary non-storage-sync messages.
     Always,
-    /// Permitted only while the DHT still authorizes forwarding a storage sync to `next_hop`.
+    /// Permitted only while every peer in `fence` remains at its captured epoch and any bound
+    /// send admission token has not been cancelled/expired before first-frame admission.
+    PeerEpoch {
+        /// Shared DHT handle queried to verify each fenced peer's active topology epoch.
+        dht: Arc<PeerRing>,
+        /// Captured non-zero peer topology epoch fence required for admission.
+        fence: crate::dht::PeerEpochFence,
+        /// Optional per-send admission token checked against expiration/cancellation pre-admission.
+        token: Option<Arc<crate::dht::SendAdmissionToken>>,
+        /// Keeps fenced peers' epochs pinned against FIFO eviction until this transfer finishes.
+        _pins: (
+            crate::dht::PeerTransitionGuard,
+            Option<crate::dht::PeerTransitionGuard>,
+        ),
+    },
+    /// Permitted only while the DHT still authorizes forwarding a storage sync to `next_hop`
+    /// and any bound [`crate::dht::PeerEpochFence`] has not been invalidated by a peer transition.
     StorageSyncRoute {
         /// Shared DHT handle queried to verify the storage-sync route.
         dht: Arc<PeerRing>,
@@ -289,30 +305,137 @@ pub(super) enum ChunkSendPermit {
         destination: StorageSyncDestination,
         /// Next-hop peer DID authorized at send preparation time.
         next_hop: Did,
+        /// Optional peer-epoch fence (e.g., owner + bridge hop) enforced through admission.
+        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        /// Keeps fenced peers' epochs pinned against FIFO eviction until this transfer finishes.
+        _pins: Option<(
+            crate::dht::PeerTransitionGuard,
+            Option<crate::dht::PeerTransitionGuard>,
+        )>,
     },
 }
 
 impl ChunkSendPermit {
-    /// Construct the route permit appropriate for sending `message` via `next_hop`.
-    pub(super) fn for_message(dht: Arc<PeerRing>, next_hop: Did, message: &Message) -> Self {
-        match message.storage_sync_destination() {
-            Some(destination) => Self::StorageSyncRoute {
-                dht,
-                destination,
-                next_hop,
-            },
-            None => Self::Always,
+    /// Return the optional per-send admission token bound to this permit (if any).
+    fn admission_token(&self) -> Option<&Arc<crate::dht::SendAdmissionToken>> {
+        match self {
+            Self::PeerEpoch { token, .. } => token.as_ref(),
+            Self::Always | Self::StorageSyncRoute { .. } => None,
         }
     }
 
-    /// Verify that this permit still allows sending a frame, returning a cancel reason otherwise.
-    fn check(&self) -> std::result::Result<(), ChunkSendCancelReason> {
+    /// Pin all peers in `fence` against unrelated FIFO epoch eviction.
+    fn pin_fence(
+        dht: &Arc<PeerRing>,
+        fence: crate::dht::PeerEpochFence,
+    ) -> Result<(
+        crate::dht::PeerTransitionGuard,
+        Option<crate::dht::PeerTransitionGuard>,
+    )> {
+        let primary = dht.watch_peer_transitions(fence.primary.0)?;
+        let secondary = fence
+            .secondary
+            .map(|(peer, _)| dht.watch_peer_transitions(peer))
+            .transpose()?;
+        Ok((primary, secondary))
+    }
+
+    /// Construct an epoch-only permit when `expected_peer_epoch` is set, or [`Self::Always`].
+    pub(super) fn for_peer_epoch(
+        dht: Arc<PeerRing>,
+        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        token: Option<Arc<crate::dht::SendAdmissionToken>>,
+    ) -> Result<Self> {
+        match expected_peer_epoch {
+            Some(fence) => {
+                let pins = Self::pin_fence(&dht, fence)?;
+                Ok(Self::PeerEpoch {
+                    dht,
+                    fence,
+                    token,
+                    _pins: pins,
+                })
+            }
+            None => Ok(Self::Always),
+        }
+    }
+
+    /// Construct the route permit appropriate for sending `message` via `next_hop`.
+    pub(super) fn for_message(
+        dht: Arc<PeerRing>,
+        next_hop: Did,
+        message: &Message,
+        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        token: Option<Arc<crate::dht::SendAdmissionToken>>,
+    ) -> Result<Self> {
+        match message.storage_sync_destination() {
+            Some(destination) => {
+                let pins = expected_peer_epoch
+                    .map(|fence| Self::pin_fence(&dht, fence))
+                    .transpose()?;
+                Ok(Self::StorageSyncRoute {
+                    dht,
+                    destination,
+                    next_hop,
+                    expected_peer_epoch,
+                    _pins: pins,
+                })
+            }
+            None => Self::for_peer_epoch(dht, expected_peer_epoch, token),
+        }
+    }
+
+    /// Verify that this permit still allows admitting a frame (enforcing both epoch fences and
+    /// storage-sync route authorization).
+    fn check_before_admission(&self) -> std::result::Result<(), ChunkSendCancelReason> {
         match self {
             Self::Always => Ok(()),
+            Self::PeerEpoch {
+                dht, fence, token, ..
+            } => {
+                if token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    return Err(ChunkSendCancelReason::RouteNoLongerPermitted);
+                }
+                match dht.peer_epoch_matches(Some(*fence)) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(ChunkSendCancelReason::RouteNoLongerPermitted),
+                    Err(error) => Err(ChunkSendCancelReason::RouteCheckFailed(error)),
+                }
+            }
             Self::StorageSyncRoute {
                 dht,
                 destination,
                 next_hop,
+                expected_peer_epoch,
+                ..
+            } => {
+                match dht.peer_epoch_matches(*expected_peer_epoch) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(ChunkSendCancelReason::RouteNoLongerPermitted),
+                    Err(error) => return Err(ChunkSendCancelReason::RouteCheckFailed(error)),
+                }
+                match dht.storage_sync_route_still_permits(*destination, *next_hop) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(ChunkSendCancelReason::RouteNoLongerPermitted),
+                    Err(error) => Err(ChunkSendCancelReason::RouteCheckFailed(error)),
+                }
+            }
+        }
+    }
+
+    /// Verify that an already-accepted frame delivery may continue without closing the connection.
+    ///
+    /// Epoch-only changes (such as promoting a connected peer from unreferenced to referenced)
+    /// must NEVER tear down an already-accepted delivery or close a healthy connection; only a
+    /// revoked storage-sync route cancels an accepted delivery.
+    fn check_accepted_delivery(&self) -> std::result::Result<(), ChunkSendCancelReason> {
+        match self {
+            Self::Always | Self::PeerEpoch { .. } => Ok(()),
+            Self::StorageSyncRoute {
+                dht,
+                destination,
+                next_hop,
+                ..
             } => match dht.storage_sync_route_still_permits(*destination, *next_hop) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(ChunkSendCancelReason::RouteNoLongerPermitted),
@@ -322,15 +445,43 @@ impl ChunkSendPermit {
     }
 
     /// Evaluate `final_condition` while holding any required route authorization invariant.
-    fn admits(&self, final_condition: impl FnOnce() -> bool) -> bool {
+    ///
+    /// Enforces peer-epoch fences only when `enforce_epoch_fence` is `true` (initial frame
+    /// admission); continuation chunks of an already-started transfer retain connection-generation
+    /// and storage-sync route checks without aborting mid-message on epoch-only promotions.
+    fn admits(&self, enforce_epoch_fence: bool, final_condition: impl FnOnce() -> bool) -> bool {
         match self {
             Self::Always => final_condition(),
+            Self::PeerEpoch {
+                dht, fence, token, ..
+            } => {
+                if !enforce_epoch_fence {
+                    return final_condition();
+                }
+                if token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    return false;
+                }
+                matches!(
+                    dht.with_topology_state(|_| {
+                        !token.as_ref().is_some_and(|t| t.is_cancelled())
+                            && matches!(dht.peer_epoch_matches(Some(*fence)), Ok(true))
+                            && final_condition()
+                    }),
+                    Ok(true)
+                )
+            }
             Self::StorageSyncRoute {
                 dht,
                 destination,
                 next_hop,
+                expected_peer_epoch,
+                ..
             } => matches!(
-                dht.with_permitted_storage_sync_route(*destination, *next_hop, final_condition),
+                dht.with_permitted_storage_sync_route(*destination, *next_hop, || {
+                    (!enforce_epoch_fence
+                        || matches!(dht.peer_epoch_matches(*expected_peer_epoch), Ok(true)))
+                        && final_condition()
+                }),
                 Ok(Some(true))
             ),
         }
@@ -338,15 +489,34 @@ impl ChunkSendPermit {
 }
 
 /// Where one frame goes and how it is reported: the peer, the connection lane it is pinned to,
-/// and the context its log and error lines name.
+/// whether peer-epoch fences apply (initial frame only), and the context its log and error lines name.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrameTarget {
     /// The peer the frame is sent to.
     pub(super) did: Did,
     /// The lane of the connection the frame travels on.
     pub(super) lane: ChannelLane,
+    /// True on the transfer's first frame; false for continuation chunks of an already-started transfer.
+    pub(super) enforce_epoch_fence: bool,
     /// The context named in logs and errors.
     pub(super) context: &'static str,
+}
+
+impl FrameTarget {
+    /// Construct a [`FrameTarget`] for one frame admission attempt.
+    pub(super) const fn new(
+        did: Did,
+        lane: ChannelLane,
+        enforce_epoch_fence: bool,
+        context: &'static str,
+    ) -> Self {
+        Self {
+            did,
+            lane,
+            enforce_epoch_fence,
+            context,
+        }
+    }
 }
 
 /// Send one frame under `credit`, its lane's transport credit, timing only the transport's
@@ -364,7 +534,12 @@ pub(super) async fn send_data_with_timeout(
     detached_admission: Option<&DetachedAdmission>,
     target: FrameTarget,
 ) -> ChunkSendProgress<Result<DeliveryFuture>> {
-    let FrameTarget { did, lane, context } = target;
+    let FrameTarget {
+        did,
+        lane,
+        enforce_epoch_fence,
+        context,
+    } = target;
     let data = match admitted.link_keys() {
         Some(keys) => match keys.seal_frame(data.as_ref(), Some(lane)) {
             Ok(sealed) => sealed,
@@ -378,7 +553,13 @@ pub(super) async fn send_data_with_timeout(
         None => data,
     };
     let bytes = data.len();
-    let send_permit = build_transport_send_permit(admitted, permit, stop, detached_admission);
+    let send_permit = build_transport_send_permit(
+        admitted,
+        permit,
+        stop,
+        detached_admission,
+        enforce_epoch_fence,
+    );
     let send_permit = match credit {
         Some(credit) => send_permit.with_credit(credit),
         None => send_permit,
@@ -396,7 +577,8 @@ pub(super) async fn send_data_with_timeout(
         if acceptance.is_irrevocable() {
             return await_irrevocable_send(send, timeout, admitted, did, bytes, context).await;
         }
-        if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop) {
+        if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop, enforce_epoch_fence)
+        {
             if acceptance.try_cancel() {
                 log_chunk_send_cancel(did, context, &reason);
                 return ChunkSendProgress::Cancelled(reason);
@@ -408,7 +590,12 @@ pub(super) async fn send_data_with_timeout(
         select! {
             result = send => {
                 if result.is_err() && !acceptance.is_irrevocable() {
-                    if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop) {
+                    if let Some(reason) = chunk_send_cancel_reason(
+                        admitted,
+                        permit,
+                        stop,
+                        enforce_epoch_fence,
+                    ) {
                         log_chunk_send_cancel(did, context, &reason);
                         return ChunkSendProgress::Cancelled(reason);
                     }
@@ -441,17 +628,19 @@ fn build_transport_send_permit(
     permit: &ChunkSendPermit,
     stop: &TransferStop,
     detached_admission: Option<&DetachedAdmission>,
+    enforce_epoch_fence: bool,
 ) -> SendPermit {
     struct FrameSendContext {
         admission: AdmittedConnection,
         route: ChunkSendPermit,
         stop: TransferStop,
+        enforce_epoch_fence: bool,
     }
     impl FrameSendContext {
         fn admits_with(&self, f: impl FnOnce() -> bool) -> bool {
             self.admission
                 .with_current_connection(|connection| {
-                    self.route.admits(|| {
+                    self.route.admits(self.enforce_epoch_fence, || {
                         if self.stop.should_stop() || !connection.readiness().can_make_progress() {
                             return false;
                         }
@@ -468,13 +657,23 @@ fn build_transport_send_permit(
         admission: admitted.clone(),
         route: permit.clone(),
         stop: stop.clone(),
+        enforce_epoch_fence,
     });
     let guard_ctx = Arc::clone(&ctx);
     let final_detached_admission = detached_admission.cloned();
     SendPermit::new(move || ctx.admits_with(|| true)).with_irrevocable_guard(move |claim| {
         let mut claimed = false;
+        let mut newly_claimed_token = false;
         let mut newly_detached = false;
         let _permitted = guard_ctx.admits_with(|| {
+            if guard_ctx.enforce_epoch_fence {
+                if let Some(token) = guard_ctx.route.admission_token() {
+                    let Some(newly) = token.try_claim_first_frame() else {
+                        return false;
+                    };
+                    newly_claimed_token = newly;
+                }
+            }
             if let Some(admission) = &final_detached_admission {
                 let Some(detached_claim) = admission.try_mark_irrevocable() else {
                     return false;
@@ -484,9 +683,16 @@ fn build_transport_send_permit(
             claimed = claim.try_claim();
             claimed
         });
-        if !claimed && newly_detached {
-            if let Some(admission) = &final_detached_admission {
-                admission.rollback_irrevocable_send();
+        if !claimed {
+            if newly_claimed_token {
+                if let Some(token) = guard_ctx.route.admission_token() {
+                    token.rollback_first_frame_claim();
+                }
+            }
+            if newly_detached {
+                if let Some(admission) = &final_detached_admission {
+                    admission.rollback_irrevocable_send();
+                }
             }
         }
     })
@@ -552,10 +758,14 @@ pub(super) async fn record_measurement(
 }
 
 /// Check stop token, admission liveness, transport readiness, and route permit for cancellation.
+///
+/// `enforce_epoch_fence` is `true` before irrevocable frame admission and `false` while awaiting
+/// an already-accepted delivery so epoch-only transitions never close healthy connections.
 fn chunk_send_cancel_reason(
     admitted: &AdmittedConnection,
     permit: &ChunkSendPermit,
     stop: &TransferStop,
+    enforce_epoch_fence: bool,
 ) -> Option<ChunkSendCancelReason> {
     if stop.should_stop() {
         return Some(ChunkSendCancelReason::TransferStopped);
@@ -574,7 +784,11 @@ fn chunk_send_cancel_reason(
         return Some(ChunkSendCancelReason::TransportNotReady(readiness));
     }
 
-    permit.check().err()
+    if enforce_epoch_fence {
+        permit.check_before_admission().err()
+    } else {
+        permit.check_accepted_delivery().err()
+    }
 }
 
 /// Emit a structured debug or warning log describing a cancelled chunk send.
@@ -631,7 +845,7 @@ pub(super) async fn await_delivery_or_cancel(
     let stall_deadline = frame_deadline(CHANNEL_DELIVERY_TIMEOUT);
 
     loop {
-        if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop) {
+        if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop, false) {
             return cancel_accepted_delivery(admitted, did, phase, reason).await;
         }
         if delivery_stalled(
@@ -655,7 +869,7 @@ pub(super) async fn await_delivery_or_cancel(
         select! {
             result = delivery => {
                 if result.is_err() {
-                    if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop) {
+                    if let Some(reason) = chunk_send_cancel_reason(admitted, permit, stop, false) {
                         return cancel_accepted_delivery(admitted, did, phase, reason).await;
                     }
                 } else {

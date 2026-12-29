@@ -53,6 +53,7 @@ use super::SwarmTransport;
 use crate::delegation::DelegateeKey;
 use crate::dht::Did;
 use crate::dht::PeerRing;
+use crate::dht::SendAdmissionToken;
 use crate::error::Error;
 use crate::error::Result;
 use crate::message::MessageCategory;
@@ -130,6 +131,8 @@ pub(crate) struct Egress<'transport, D> {
     /// Optional snapped session key pinned across a multi-frame send so concurrent session renewal
     /// cannot desynchronize inner E2E sender keys from outer transaction signatures.
     pinned_delegatee: Option<&'transport DelegateeKey>,
+    /// Optional per-send admission lifecycle token for detached cooldown-tracked sends.
+    admission_token: Option<&'transport Arc<SendAdmissionToken>>,
     /// Zero-sized marker selecting the queue-admission discipline.
     discipline: PhantomData<D>,
 }
@@ -141,6 +144,7 @@ impl<'transport, D: Discipline> Egress<'transport, D> {
         Self {
             transport,
             pinned_delegatee: None,
+            admission_token: None,
             discipline: PhantomData,
         }
     }
@@ -149,6 +153,32 @@ impl<'transport, D: Discipline> Egress<'transport, D> {
     fn with_delegatee(mut self, delegatee: &'transport DelegateeKey) -> Self {
         self.pinned_delegatee = Some(delegatee);
         self
+    }
+
+    /// Bind a per-send admission lifecycle token so detached cooldown-tracked sends observe their
+    /// own admission/cancellation without adding lock or scan overhead to unrelated protocol traffic.
+    pub(crate) fn with_admission_token<'a>(
+        &'a self,
+        token: &'a Arc<SendAdmissionToken>,
+    ) -> Egress<'a, D> {
+        Egress {
+            transport: self.transport,
+            pinned_delegatee: self.pinned_delegatee,
+            admission_token: Some(token),
+            discipline: PhantomData,
+        }
+    }
+
+    /// Return the optional peer-epoch fence bound to this egress's admission token.
+    pub(crate) fn expected_peer_epoch(&self) -> Option<crate::dht::PeerEpochFence> {
+        self.admission_token
+            .and_then(|token| token.expected_peer_epoch())
+    }
+
+    /// Return whether this egress's admission token has already been cancelled.
+    pub(crate) fn admission_token_cancelled(&self) -> bool {
+        self.admission_token
+            .is_some_and(|token| token.is_cancelled())
     }
 }
 
@@ -237,7 +267,13 @@ impl<D: Discipline> Egress<'_, D> {
             QueueAdmission::Waiting => self.transport.send_payload_admitted(payload).await,
             admission => self
                 .transport
-                .send_payload_enqueued(next_hop, payload, admission, None)
+                .send_payload_enqueued(
+                    next_hop,
+                    payload,
+                    admission,
+                    None,
+                    self.admission_token.cloned(),
+                )
                 .await
                 .map(|()| SendCompletionOutcome::Succeeded),
         }

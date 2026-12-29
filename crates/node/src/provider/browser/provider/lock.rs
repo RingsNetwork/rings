@@ -358,6 +358,12 @@ where V: DeserializeOwned + Serialize + Sized
     async fn count(&self) -> rings_core::storage::Result<u32> {
         <IdbStorage as KvStorageInterface<V>>::count(&self.inner).await
     }
+
+    fn mutation_count(&self) -> Option<u64> {
+        // The exclusive Web Lock guarantees this `LockedBrowserStorage` is the sole writer to
+        // its IndexedDB database in the origin, so the handle's counter is database-wide.
+        Some(self.inner.local_mutation_count())
+    }
 }
 
 #[async_trait(?Send)]

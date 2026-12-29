@@ -185,6 +185,8 @@ struct FileStore {
     authority: RecordAuthority,
     /// Synchronized in-memory index of known files and witnessed names.
     index: RwLock<FileIndex>,
+    /// Monotonic count of committed file mutations (including post-rename errors and cancelled ops).
+    mutations: std::sync::atomic::AtomicU64,
     /// The exclusive lock of `root`, held while the store lives (the ownership law, `lock`).
     lock: lock::DirectoryLock,
     /// Dropped after `lock`, as the last field: the release (the release law, `release`).
@@ -328,6 +330,7 @@ impl FileStore {
             capacity: u64::from(byte_capacity),
             authority,
             index: RwLock::new(FileIndex::default()),
+            mutations: std::sync::atomic::AtomicU64::new(0),
             lock,
             _released: released,
         };
@@ -476,6 +479,8 @@ impl FileStore {
         presence::remove(&self.root.join(name), self.authority.flushes())
             .map_err(Error::ServiceIOError)?;
         index.forget(name);
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -504,6 +509,8 @@ impl FileStore {
         match renamed {
             Ok(()) => {
                 index.record(name, required);
+                self.mutations
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
                 Ok(())
             }
             Err(error) => {
@@ -837,6 +844,14 @@ where V: Serialize + DeserializeOwned + Send + Sync
             .on_store(|store| Ok(store.read_index()?.files.len()))
             .await?;
         u32::try_from(count).map_err(|_| Error::StorageCountOverflow)
+    }
+
+    fn mutation_count(&self) -> Option<u64> {
+        Some(
+            self.store
+                .mutations
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 }
 

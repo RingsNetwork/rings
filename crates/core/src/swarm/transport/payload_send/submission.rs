@@ -29,6 +29,92 @@ use crate::swarm::transport::outbound::OutboundCompletion;
 use crate::swarm::transport::timeouts::OUTBOUND_PAYLOAD_CLEANUP_GRACE;
 use crate::swarm::transport::AdmittedConnection;
 
+/// Optional detached-admission, peer-epoch fence, and terminal cooldown context passed into
+/// `SwarmTransport::prepare_outbound_transfer`.
+pub(super) struct TransferAdmission {
+    /// Optional detached first-frame admission coordinator.
+    pub(super) detached: Option<crate::swarm::transport::outbound::DetachedAdmission>,
+    /// Optional peer-epoch fence enforced through async send preparation and frame admission.
+    pub(super) expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+    /// Optional terminal cooldown guard settled once all chunks succeed or fail.
+    pub(super) terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
+}
+
+impl TransferAdmission {
+    /// Construct a tracked-send admission context with an optional peer-epoch fence and
+    /// terminal cooldown guard settled on final-frame delivery.
+    pub(super) fn tracked(
+        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
+    ) -> Self {
+        Self {
+            detached: None,
+            expected_peer_epoch,
+            terminal_cooldown,
+        }
+    }
+
+    /// Construct a detached-send admission context with optional epoch fence and cooldown guard.
+    pub(super) fn detached(
+        detached: crate::swarm::transport::outbound::DetachedAdmission,
+        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
+    ) -> Self {
+        Self {
+            detached: Some(detached),
+            expected_peer_epoch,
+            terminal_cooldown,
+        }
+    }
+
+    /// Return the optional per-send admission token tracked by `terminal_cooldown`.
+    pub(super) fn admission_token(&self) -> Option<std::sync::Arc<crate::dht::SendAdmissionToken>> {
+        self.terminal_cooldown
+            .as_ref()
+            .and_then(crate::dht::DetachedSendWatchGuard::admission_token)
+    }
+
+    /// Return whether the tracked admission token has been cancelled or expired before admission.
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.admission_token().is_some_and(|t| t.is_cancelled())
+    }
+
+    /// Build the [`crate::swarm::transport::delivery::ChunkSendPermit`] for this transfer.
+    pub(super) fn build_send_permit(
+        &self,
+        dht: &std::sync::Arc<crate::dht::PeerRing>,
+        did: Did,
+        payload: &crate::message::MessagePayload,
+        requires_storage_route: bool,
+    ) -> Result<crate::swarm::transport::delivery::ChunkSendPermit> {
+        let (epoch, token) = (self.expected_peer_epoch, self.admission_token());
+        if requires_storage_route {
+            let msg = payload.transaction.data::<crate::message::Message>()?;
+            crate::swarm::transport::delivery::ChunkSendPermit::for_message(
+                dht.clone(),
+                did,
+                &msg,
+                epoch,
+                token,
+            )
+        } else {
+            crate::swarm::transport::delivery::ChunkSendPermit::for_peer_epoch(
+                dht.clone(),
+                epoch,
+                token,
+            )
+        }
+    }
+
+    /// Construct a detached-only admission context with no epoch fence or cooldown guard.
+    #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
+    pub(super) fn detached_only(
+        detached: crate::swarm::transport::outbound::DetachedAdmission,
+    ) -> Self {
+        Self::detached(detached, None, None)
+    }
+}
+
 /// What a submitted transfer's completion is: published later by the worker, or settled at
 /// submission because the worker was gone.
 pub(super) enum TransferReceipt {
@@ -192,5 +278,37 @@ impl EnqueuedDetached {
         };
         cancel_on_drop.disarm();
         settled
+    }
+}
+
+impl super::SwarmTransport {
+    /// Send a maintenance payload and return only after all of its frames stop.
+    ///
+    /// This is a network-only cancellation boundary. Dropping the send future
+    /// requests transfer stop without cancelling storage work, and the deadline
+    /// bounds a delivery future that never observes buffered-amount recovery.
+    pub(crate) async fn send_payload_tracked(
+        &self,
+        payload: crate::message::MessagePayload,
+    ) -> Result<SendCompletionOutcome> {
+        self.send_payload_tracked_fenced(payload, None, None).await
+    }
+
+    /// Send a maintenance payload fenced to `expected_peer_epoch`, settling `terminal_cooldown`
+    /// as soon as the final frame is delivered (or revoked on cancellation/failure).
+    pub(crate) async fn send_payload_tracked_fenced(
+        &self,
+        payload: crate::message::MessagePayload,
+        expected_peer_epoch: Option<crate::dht::PeerEpochFence>,
+        terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
+    ) -> Result<SendCompletionOutcome> {
+        self.send_payload_tracked_with_timeouts(
+            payload,
+            super::TRACKED_PAYLOAD_TIMEOUT,
+            OUTBOUND_PAYLOAD_CLEANUP_GRACE,
+            super::TRACKED_PAYLOAD_COMPLETION_BOUND,
+            TransferAdmission::tracked(expected_peer_epoch, terminal_cooldown),
+        )
+        .await
     }
 }

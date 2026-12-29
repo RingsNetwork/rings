@@ -943,6 +943,18 @@ pub trait PayloadSender {
             .reply_via
             .filter(|_| msg.returns_through_reply_via());
         let hop = self.next_hop_toward(origin, RouteStage::replying_via(reply_via))?;
+        self.send_report_message_via(payload, msg, hop).await
+    }
+
+    /// Send a report message back to `payload`'s origin through a pre-resolved `hop`, so callers
+    /// that fence the forwarding hop's epoch use the exact same route decision for dispatch.
+    async fn send_report_message_via(
+        &self,
+        payload: &MessagePayload,
+        msg: Message,
+        hop: NextHop,
+    ) -> Result<()> {
+        let origin = payload.transaction.origin();
         let relay = payload.relay.report(self.dht().did, origin, hop)?;
         self.send_reply(payload, relay, payload.transaction.tx_id, msg)
             .await

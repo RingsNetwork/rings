@@ -754,7 +754,10 @@ async fn test_open_upgrades_an_older_schema_to_the_current_one() {
     let stores = instance.db.object_store_names();
     assert_eq!(stores.length(), 2);
     assert!(stores.contains(&name));
-    assert!(stores.contains(&super::clock_store_name(&name)));
+    assert!(stores.contains(&super::request::clock_store_name(
+        &name,
+        super::CLOCK_STORE_SUFFIX,
+    )));
     let scope = instance.scope(IdbTransactionMode::Readonly).unwrap();
     let indexes = scope.rows.index_names();
     assert_eq!(indexes.length(), 1);

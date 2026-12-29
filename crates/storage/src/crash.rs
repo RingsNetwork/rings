@@ -484,12 +484,15 @@ impl<V: Clone> CrashTable<V> {
 pub struct SimCrashStorage<V> {
     /// Shared lock-protected crash table.
     inner: Arc<RwLock<CrashTable<V>>>,
+    /// Shared monotonic count of committed mutations across all clones.
+    mutations: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<V> Clone for SimCrashStorage<V> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            mutations: Arc::clone(&self.mutations),
         }
     }
 }
@@ -499,6 +502,7 @@ impl<V: Clone> SimCrashStorage<V> {
     pub fn new(authority: RecordAuthority) -> Self {
         Self {
             inner: Arc::new(RwLock::new(CrashTable::new(authority, None))),
+            mutations: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -506,6 +510,7 @@ impl<V: Clone> SimCrashStorage<V> {
     pub fn bounded(authority: RecordAuthority, key_capacity: NonZeroU32) -> Self {
         Self {
             inner: Arc::new(RwLock::new(CrashTable::new(authority, Some(key_capacity)))),
+            mutations: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -522,7 +527,13 @@ impl<V: Clone> SimCrashStorage<V> {
 
     /// Simulate a sudden power-loss crash in-place driven deterministically by `seed`.
     pub fn crash_from_seed(&self, mut seed: u64) -> Result<CrashSummary> {
-        Ok(self.write()?.crash_with_rng(&mut seed))
+        // Hold the write guard through the revision bump so no concurrent reader can observe the
+        // reopened post-crash table with the pre-crash `mutation_count`.
+        let mut guard = self.write()?;
+        let summary = guard.crash_with_rng(&mut seed);
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(summary)
     }
 
     /// Fork an isolated post-crash disk image driven by `seed` before killing a running process,
@@ -533,6 +544,7 @@ impl<V: Clone> SimCrashStorage<V> {
         Ok((
             Self {
                 inner: Arc::new(RwLock::new(forked)),
+                mutations: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             },
             summary,
         ))
@@ -547,8 +559,11 @@ impl<V: Clone> SimCrashStorage<V> {
         completed_steps: usize,
         mut seed: u64,
     ) -> Result<CrashSummary> {
-        self.write()?
-            .crash_mid_put_with_rng(key, value, completed_steps, &mut seed)
+        let mut table = self.write()?;
+        let summary = table.crash_mid_put_with_rng(key, value, completed_steps, &mut seed)?;
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(summary)
     }
 
     /// Simulate power loss after executing at most `completed_steps` of `remove(key)` in one
@@ -559,16 +574,21 @@ impl<V: Clone> SimCrashStorage<V> {
         completed_steps: usize,
         mut seed: u64,
     ) -> Result<CrashSummary> {
-        Ok(self
-            .write()?
-            .crash_mid_remove_with_rng(key, completed_steps, &mut seed))
+        let mut table = self.write()?;
+        let summary = table.crash_mid_remove_with_rng(key, completed_steps, &mut seed);
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(summary)
     }
 
     /// Inject an out-of-band external record loss (`delete_record = true`, testing
     /// [`Error::StorageRecordMissing`] on witnessed authoritative stores) or in-place bit-rot
     /// corruption (`delete_record = false`, preserving write recency and capacity bounds).
     pub fn inject_external_fault(&self, key: &str, delete_record: bool) -> Result<()> {
-        self.write()?.apply_external_fault(key, delete_record);
+        let mut table = self.write()?;
+        table.apply_external_fault(key, delete_record);
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -589,7 +609,14 @@ impl<V> KvStorageInterface<V> for SimCrashStorage<V>
 where V: Clone + Send + Sync
 {
     async fn get(&self, key: &str) -> Result<Option<V>> {
-        self.write()?.read_key(key)
+        let mut table = self.write()?;
+        let before = table.live.len();
+        let res = table.read_key(key);
+        if table.live.len() != before {
+            self.mutations
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        res
     }
 
     async fn put(&self, key: &str, value: &V) -> Result<()> {
@@ -598,11 +625,14 @@ where V: Clone + Send + Sync
         let mut table = self.write()?;
         table.ensure_room_for_batch(&incoming)?;
         table.apply_put_internal(key.to_owned(), value.clone());
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
     async fn get_all(&self) -> Result<Vec<(String, V)>> {
         let mut table = self.write()?;
+        let before = table.live.len();
         let mut names: BTreeSet<String> = table.live.iter().map(|(k, _)| k.to_owned()).collect();
         if table.authority.witnesses() {
             for witnessed in &table.witnessed {
@@ -615,11 +645,18 @@ where V: Clone + Send + Sync
                 results.push((key, value));
             }
         }
+        if table.live.len() != before {
+            self.mutations
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         Ok(results)
     }
 
     async fn remove(&self, key: &str) -> Result<()> {
-        self.write()?.apply_remove_internal(key);
+        let mut table = self.write()?;
+        table.apply_remove_internal(key);
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -636,12 +673,18 @@ where V: Clone + Send + Sync
         if table.authority.witnesses() {
             table.witnessed.clear();
         }
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
     async fn count(&self) -> Result<u32> {
         let len = self.read()?.live.len();
         u32::try_from(len).map_err(|_| Error::StorageCountOverflow)
+    }
+
+    fn mutation_count(&self) -> Option<u64> {
+        Some(self.mutations.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 
@@ -692,6 +735,10 @@ where V: Clone + Send + Sync
         while let Some((key, value)) = deduplicated.pop_oldest() {
             table.apply_put_internal(key, value);
         }
+        if !records.is_empty() {
+            self.mutations
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         Ok(())
     }
 
@@ -699,6 +746,10 @@ where V: Clone + Send + Sync
         let mut table = self.write()?;
         for key in keys {
             table.apply_remove_internal(key);
+        }
+        if !keys.is_empty() {
+            self.mutations
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }

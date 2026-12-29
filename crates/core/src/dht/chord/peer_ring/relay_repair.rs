@@ -9,10 +9,12 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use super::reconcile_cooldowns::PeerTransitionGuard;
 use super::reconcile_model;
 use super::reconcile_model::ReconcileRoundPlan;
 use super::reconcile_model::SessionEffect;
 use super::reconcile_model::SketchPrecheck;
+pub(crate) use super::reconcile_session_commit::DeferredReconcileSession;
 use super::PeerRing;
 use crate::algebra::ReconcileItem;
 use crate::algebra::RibltDecoder;
@@ -51,15 +53,69 @@ pub(crate) const fn is_skippable_local_republish_error(err: &Error) -> bool {
     )
 }
 
+/// Result of ingesting an inbound [`EntryReconcileSketch`]: the outbound request to emit,
+/// any already-held divergent `AffineStorage` keys whose pull cooldowns must be armed once the
+/// request is queued, and the fenced read-clock timestamp used for expiry comparison.
+pub(crate) struct IngestedReconcileSketch {
+    /// Outbound reconciliation request to send back to the sketch origin.
+    pub(crate) request: EntryReconcileRequest,
+    /// Already-held `AffineStorage` placement keys requested due to digest divergence.
+    pub(crate) divergent_affine_keys: Vec<Did>,
+    /// Fenced read-epoch timestamp (`read_epoch_ms_for`) matching the cooldown expiry clock.
+    pub(crate) fenced_now_ms: u128,
+    /// Origin peer topology epoch captured after `classify_sketch_peer` admitted the sketch.
+    pub(crate) origin_epoch: u64,
+    /// Distinct forwarding hop `(hop_did, hop_epoch)` committed after admission (`None` if direct).
+    pub(crate) report_hop_epoch: Option<(Did, u64)>,
+    /// Deferred session/cursor transition committed after outbound request dispatch succeeds.
+    pub(crate) deferred_session: Option<DeferredReconcileSession>,
+}
+
+impl IngestedReconcileSketch {
+    /// Wrap a continuation-only request that carries no newly requested divergent `AffineStorage` keys.
+    const fn settled(
+        request: EntryReconcileRequest,
+        fenced_now_ms: u128,
+        origin_epoch: u64,
+        report_hop_epoch: Option<(Did, u64)>,
+        deferred_session: Option<DeferredReconcileSession>,
+    ) -> Self {
+        Self {
+            request,
+            divergent_affine_keys: Vec::new(),
+            fenced_now_ms,
+            origin_epoch,
+            report_hop_epoch,
+            deferred_session,
+        }
+    }
+}
+
+/// Admitted sketch metadata committed synchronously after `classify_sketch_peer` succeeds.
+struct AdmittedSketch {
+    /// Captured topology snapshot when `scope == ReconcileScope::AffineStorage`.
+    snapshot: Option<StorageTargetSnapshot>,
+    /// Whether `(sender, scope)` occupies the pinned topology tier in `ReconcileSessions`.
+    pinned: bool,
+    /// Committed origin peer topology epoch.
+    origin_epoch: u64,
+    /// Committed distinct forwarding hop `(hop_did, hop_epoch)` when relayed.
+    report_hop_epoch: Option<(Did, u64)>,
+}
+
 /// Per-frame topology and clock context shared across inbound sketch shell steps.
 #[derive(Clone, Copy)]
 struct InboundReconcileContext<'a> {
     /// Authenticated message origin.
     sender: Did,
+    /// Origin peer topology epoch captured after admission classification.
+    origin_epoch: u64,
     /// Protocol mode `storage_redundancy`.
     redundancy: u16,
     /// Whether `sender` currently holds a live direct transport connection with this node.
     peer_connected: bool,
+    /// Distinct forwarding hop `(hop_did, hop_epoch)` committed after admission (`None` if direct).
+    report_hop_epoch: Option<(Did, u64)>,
     /// Whether `(sender, scope)` occupies the pinned topology tier in `ReconcileSessions`.
     pinned: bool,
     /// Captured topology snapshot when `scope == ReconcileScope::AffineStorage`.
@@ -69,49 +125,6 @@ struct InboundReconcileContext<'a> {
 }
 
 impl PeerRing {
-    /// Drop all active RIBLT reconciliation sessions and dominance witnesses for `peer`.
-    pub(super) fn clear_reconcile_sessions_for_peer(&self, peer: Did) -> Result<()> {
-        self.reconcile_sessions
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .remove_peer(peer);
-        Ok(())
-    }
-
-    /// Record that `local_digest` absorbed `remote_digest` from `peer` at `key` via `Entry::join`
-    /// so subsequent sketches from `peer` offering the same stale `remote_digest` settle silently.
-    pub(crate) fn record_dominated_reconcile_digest(
-        &self,
-        peer: Did,
-        key: Did,
-        remote_digest: [u8; 32],
-        local_digest: [u8; 32],
-    ) -> Result<()> {
-        if peer == self.did || remote_digest == local_digest {
-            return Ok(());
-        }
-        self.reconcile_sessions
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .record_dominated_digest(peer, key, remote_digest, local_digest);
-        Ok(())
-    }
-
-    /// Return whether `(peer, key, remote_digest)` was already proven dominated by `local_digest`.
-    fn is_dominated_reconcile_digest(
-        &self,
-        peer: Did,
-        key: Did,
-        remote_digest: [u8; 32],
-        local_digest: [u8; 32],
-    ) -> Result<bool> {
-        Ok(self
-            .reconcile_sessions
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .is_dominated_digest(peer, key, remote_digest, local_digest))
-    }
-
     /// Build a one-shot additive-repair action pushing `joined` back to connected `peer`'s
     /// placements when `joined` strictly dominates the copy `peer` just delivered (#1381, R2-02).
     pub(crate) fn reverse_repair_action_for_peer(
@@ -166,21 +179,63 @@ impl PeerRing {
         }
     }
 
-    /// Apply a pure [`SessionEffect`] to [`Self::reconcile_sessions`].
-    fn commit_session_effect(
+    /// Atomically capture `(snapshot, pinned, origin_epoch)` for an inbound sketch.
+    ///
+    /// Uses `pre_connection_guard` (registered before `get_connection` when supplied by the
+    /// handler) without allocating before `classify_sketch_peer`, so rejected sketches from unseen
+    /// peers never evict another peer's epoch/cooldowns, unrelated peer churn never discards a
+    /// first sketch, and a disconnect of `sender` itself is rejected cleanly.
+    /// Classify an inbound sketch peer and commit `sender`'s (and any distinct forwarding hop's)
+    /// topology epoch after admission so rejected sketches never allocate or evict peer epochs.
+    fn admit_sketch_with_epoch(
         &self,
-        key: (Did, ReconcileScope),
-        pinned: bool,
-        effect: SessionEffect,
-    ) -> Result<()> {
-        if matches!(effect, SessionEffect::Unchanged) {
-            return Ok(());
-        }
-        self.reconcile_sessions
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .apply(key, pinned, effect);
-        Ok(())
+        sender: Did,
+        scope: ReconcileScope,
+        redundancy: u16,
+        peer_connected: bool,
+        guards: (
+            Option<&PeerTransitionGuard>,
+            Option<(Did, &PeerTransitionGuard)>,
+        ),
+    ) -> Result<Option<AdmittedSketch>> {
+        let (pre_connection_guard, report_hop_guard) = guards;
+        let snapshot = matches!(scope, ReconcileScope::AffineStorage)
+            .then(|| self.storage_target_snapshot())
+            .transpose()?;
+        let Some(pinned) = self.classify_sketch_peer(
+            sender,
+            scope,
+            redundancy,
+            peer_connected,
+            snapshot.as_ref(),
+        )?
+        else {
+            return Ok(None);
+        };
+        let origin_epoch = match pre_connection_guard {
+            Some(guard) => {
+                let Some(epoch) = self.commit_watched_peer_epoch(sender, guard)? else {
+                    return Ok(None);
+                };
+                epoch
+            }
+            None => self.peer_topology_epoch(sender)?,
+        };
+        let report_hop_epoch = match report_hop_guard {
+            Some((hop, guard)) => {
+                let Some(epoch) = self.commit_watched_peer_epoch(hop, guard)? else {
+                    return Ok(None);
+                };
+                Some((hop, epoch))
+            }
+            None => None,
+        };
+        Ok(Some(AdmittedSketch {
+            snapshot,
+            pinned,
+            origin_epoch,
+            report_hop_epoch,
+        }))
     }
 
     /// Classify whether `sender` may initiate or continue an inbound [`EntryReconcileSketch`],
@@ -417,14 +472,20 @@ impl PeerRing {
         }
     }
 
-    /// Filter pure candidate items against live storage slots to find keys missing or divergent.
+    /// Filter pure candidate items against live storage slots to find keys missing or divergent,
+    /// returning both the wanted keys and the subset that were already-held divergent
+    /// `AffineStorage` keys (whose cooldowns are armed only after request admission).
     async fn filter_wanted_remote_items(
         &self,
         ctx: InboundReconcileContext<'_>,
         scope: ReconcileScope,
         candidates: &[ReconcileItem],
-    ) -> Result<WantedKeys> {
+    ) -> Result<(WantedKeys, Vec<Did>)> {
         let mut wanted = BTreeSet::new();
+        let mut divergent_affine_keys = Vec::new();
+        // Resolve the current forwarding hop once per filtering pass (borrowed under `topology`,
+        // zero `TopologyState` clone) rather than per divergent key.
+        let expected_hop = self.current_forwarding_hop_for_owner(ctx.sender)?;
         for candidate in candidates {
             if wanted.len() >= MAX_RECONCILE_WANTED_KEYS {
                 break;
@@ -435,53 +496,128 @@ impl PeerRing {
             let held = self
                 .live_storage_entry(StorageKey::new(kind, candidate.key), ctx.now_ms)
                 .await?;
-            let should_pull = match held {
-                None => true,
+            let (should_pull, is_divergent_affine) = match held {
+                None => (true, false),
                 Some(entry) => {
                     // Skip slots occupied by a distinct coset-colliding `Entry::did`, slots gated
                     // by unmigrated pre-cutover removals, or stale remote digests already proven
                     // dominated by the current local copy (`local_entry >= remote_entry`, R2-02).
                     if entry.did != candidate.entry_did || entry.has_unproven_data_removals() {
-                        false
+                        (false, false)
                     } else {
                         let local_item = ReconcileItem::of_entry(candidate.key, &entry)?;
-                        local_item != *candidate
+                        let diverges = local_item != *candidate
                             && !self.is_dominated_reconcile_digest(
                                 ctx.sender,
                                 candidate.key,
                                 candidate.digest,
                                 local_item.digest,
-                            )?
+                                expected_hop,
+                                ctx.now_ms,
+                            )?;
+                        let throttled_affine = scope == ReconcileScope::AffineStorage
+                            && self.is_divergent_reconcile_pull_cooled_down(
+                                ctx.sender,
+                                candidate.key,
+                                ctx.report_hop_epoch.map(|(hop, _)| hop),
+                                ctx.now_ms,
+                            )?;
+                        if !diverges || throttled_affine {
+                            // Skip converged/dominated keys and throttle already-held divergent
+                            // hot keys per `(peer, key)` while keeping missing-key pulls immediate.
+                            (false, false)
+                        } else {
+                            (true, scope == ReconcileScope::AffineStorage)
+                        }
                     }
                 }
             };
             if should_pull {
+                if is_divergent_affine {
+                    divergent_affine_keys.push(candidate.key);
+                }
                 wanted.insert(candidate.key);
             }
         }
-        WantedKeys::try_from_vec(wanted.into_iter().collect())
+        Ok((
+            WantedKeys::try_from_vec(wanted.into_iter().collect())?,
+            divergent_affine_keys,
+        ))
+    }
+
+    /// Return whether both `origin_epoch` and any committed `report_hop_epoch` are still active.
+    fn sketch_epochs_still_active(&self, ctx: InboundReconcileContext<'_>) -> Result<bool> {
+        if self.active_peer_topology_epoch(ctx.sender)? != Some(ctx.origin_epoch) {
+            return Ok(false);
+        }
+        if let Some((hop, hop_epoch)) = ctx.report_hop_epoch {
+            if self.active_peer_topology_epoch(hop)? != Some(hop_epoch) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Commit a [`ReconcileRoundPlan`]'s session effect and materialize the outbound request.
+    ///
+    /// When an outbound request is produced, defers applying `plan.session` into
+    /// [`IngestedReconcileSketch::deferred_session`] so failed or cancelled dispatches never
+    /// advance fallback pagination cursors.
     async fn commit_round_plan(
         &self,
         ctx: InboundReconcileContext<'_>,
         sketch: &EntryReconcileSketch,
         plan: ReconcileRoundPlan,
-    ) -> Result<Option<EntryReconcileRequest>> {
-        self.commit_session_effect((ctx.sender, sketch.scope), ctx.pinned, plan.session)?;
-        let wanted_keys = if plan.candidates.is_empty() {
-            WantedKeys::try_from_vec(Vec::new())?
+        expected_session_revision: u64,
+    ) -> Result<Option<IngestedReconcileSketch>> {
+        let (wanted_keys, divergent_affine_keys) = if plan.candidates.is_empty() {
+            (WantedKeys::try_from_vec(Vec::new())?, Vec::new())
         } else {
             self.filter_wanted_remote_items(ctx, sketch.scope, &plan.candidates)
                 .await?
         };
-        Ok(reconcile_model::build_request_if_needed(
+        // Revalidate both origin and forwarding-hop epochs after async storage reads BEFORE
+        // committing session/cursor progress so an invalidated route never skips fallback pages.
+        if !self.sketch_epochs_still_active(ctx)? {
+            return Ok(None);
+        }
+        let Some(request) = reconcile_model::build_request_if_needed(
             sketch.scope,
             sketch.fingerprint,
             wanted_keys,
             plan.continuation,
-        ))
+        ) else {
+            // No outbound request needed (converged); commit session state synchronously now
+            // only if no concurrent round already superseded this session revision.
+            let _ = self.commit_ingested_reconcile_session(
+                Some(DeferredReconcileSession {
+                    session_key: (ctx.sender, sketch.scope),
+                    pinned: ctx.pinned,
+                    origin_epoch: ctx.origin_epoch,
+                    report_hop_epoch: ctx.report_hop_epoch,
+                    expected_session_revision,
+                    effect: plan.session,
+                }),
+                (&[], 0),
+                None,
+            )?;
+            return Ok(None);
+        };
+        Ok(Some(IngestedReconcileSketch {
+            request,
+            divergent_affine_keys,
+            fenced_now_ms: ctx.now_ms,
+            origin_epoch: ctx.origin_epoch,
+            report_hop_epoch: ctx.report_hop_epoch,
+            deferred_session: Some(DeferredReconcileSession {
+                session_key: (ctx.sender, sketch.scope),
+                pinned: ctx.pinned,
+                origin_epoch: ctx.origin_epoch,
+                report_hop_epoch: ctx.report_hop_epoch,
+                expected_session_revision,
+                effect: plan.session,
+            }),
+        }))
     }
 
     /// Process an inbound [`EntryReconcileSketch`] from `sender` (topology-only admission).
@@ -493,60 +629,77 @@ impl PeerRing {
         redundancy: u16,
         now_ms: u128,
     ) -> Result<Option<EntryReconcileRequest>> {
-        self.ingest_reconcile_sketch_with_connection(sender, sketch, redundancy, false, now_ms)
-            .await
+        let Some(ingested) = self
+            .ingest_reconcile_sketch_with_connection(
+                sender,
+                sketch,
+                redundancy,
+                false,
+                (None, None),
+                now_ms,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let _ =
+            self.commit_ingested_reconcile_session(ingested.deferred_session, (&[], 0), None)?;
+        Ok(Some(ingested.request))
     }
 
-    /// Process an inbound [`EntryReconcileSketch`] from `sender` with explicit link-liveness witness.
+    /// Process an inbound [`EntryReconcileSketch`] from `sender` with explicit link-liveness
+    /// witness and optional `(origin_guard, report_hop_guard)` transition guards.
     pub(crate) async fn ingest_reconcile_sketch_with_connection(
         &self,
         sender: Did,
         sketch: &EntryReconcileSketch,
         redundancy: u16,
         peer_connected: bool,
+        guards: (
+            Option<&PeerTransitionGuard>,
+            Option<(Did, &PeerTransitionGuard)>,
+        ),
         now_ms: u128,
-    ) -> Result<Option<EntryReconcileRequest>> {
+    ) -> Result<Option<IngestedReconcileSketch>> {
         let now_ms = self.read_epoch_ms_for(now_ms);
-        let snapshot = matches!(sketch.scope, ReconcileScope::AffineStorage)
-            .then(|| self.storage_target_snapshot())
-            .transpose()?;
-        let Some(pinned) = self.classify_sketch_peer(
-            sender,
-            sketch.scope,
-            redundancy,
-            peer_connected,
-            snapshot.as_ref(),
-        )?
+        let Some(admitted) =
+            self.admit_sketch_with_epoch(sender, sketch.scope, redundancy, peer_connected, guards)?
         else {
             return Ok(None);
         };
         let session_key = (sender, sketch.scope);
         let ctx = InboundReconcileContext {
             sender,
+            origin_epoch: admitted.origin_epoch,
             redundancy,
             peer_connected,
-            pinned,
-            snapshot: snapshot.as_ref(),
+            report_hop_epoch: admitted.report_hop_epoch,
+            pinned: admitted.pinned,
+            snapshot: admitted.snapshot.as_ref(),
             now_ms,
         };
 
-        // 1. Pure precheck against session state before performing any storage reads.
-        let (precheck, resume_after) = {
-            let sessions = self
-                .reconcile_sessions
-                .lock()
-                .map_err(|_| Error::LockPoisoned)?;
-            (
-                reconcile_model::precheck_sketch(&sessions, &session_key, sketch, now_ms)?,
-                sessions.fallback_cursor(&session_key),
-            )
+        let Some((precheck, resume, session_revision)) = self.precheck_reconcile_sketch(
+            &session_key,
+            sketch,
+            admitted.origin_epoch,
+            admitted.report_hop_epoch,
+            now_ms,
+        )?
+        else {
+            return Ok(None);
         };
 
         // 2. Read storage (only when `NeedsLocalItems`) and evaluate pure round transition.
         let plan = match precheck {
             SketchPrecheck::Settled { session, reply } => {
-                self.commit_session_effect(session_key, pinned, session)?;
-                return Ok(reply);
+                return self.handle_settled_precheck(
+                    ctx,
+                    session_key,
+                    session_revision,
+                    session,
+                    reply,
+                );
             }
             SketchPrecheck::ResumeCachedSymbols {
                 decoder,
@@ -558,7 +711,7 @@ impl PeerRing {
                         start_index,
                         symbols,
                         sketch.fingerprint,
-                        resume_after,
+                        resume,
                         now_ms,
                     )
                 }
@@ -567,52 +720,130 @@ impl PeerRing {
             SketchPrecheck::NeedsLocalItems {
                 fallback_pages_remaining,
             } => {
-                let local_items = self.read_local_reconcile_items(ctx, sketch.scope).await?;
-                match &sketch.payload {
-                    ReconcilePayload::Fallback(page) => {
-                        let pages_remaining = fallback_pages_remaining.unwrap_or(0);
-                        match reconcile_model::evaluate_fallback_page(
-                            local_items,
-                            sketch.fingerprint,
-                            page,
-                            pages_remaining,
-                            now_ms,
-                        ) {
-                            Some(plan) => plan,
-                            None => {
-                                self.commit_session_effect(
-                                    session_key,
-                                    pinned,
-                                    SessionEffect::Remove,
-                                )?;
-                                return Ok(None);
-                            }
-                        }
-                    }
-                    ReconcilePayload::Symbols {
-                        start_index,
-                        symbols,
-                    } => {
-                        let decoder = Box::new(RibltDecoder::from_local_items(local_items));
-                        if decoder.local_fingerprint() == sketch.fingerprint {
-                            self.commit_session_effect(session_key, pinned, SessionEffect::Remove)?;
-                            return Ok(None);
-                        }
-                        reconcile_model::evaluate_symbol_round(
-                            decoder,
-                            *start_index,
-                            symbols,
-                            sketch.fingerprint,
-                            resume_after,
-                            now_ms,
-                        )
-                    }
-                }
+                let Some(plan) = self
+                    .evaluate_local_items_round(
+                        ctx,
+                        sketch,
+                        fallback_pages_remaining,
+                        resume,
+                        session_revision,
+                    )
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                plan
             }
         };
 
         // 3. Commit session effect and materialize wanted keys.
-        self.commit_round_plan(ctx, sketch, plan).await
+        self.commit_round_plan(ctx, sketch, plan, session_revision)
+            .await
+    }
+
+    /// Complete a [`SketchPrecheck::Settled`] result, committing immediately when no reply is
+    /// needed or deferring the session effect until the settled reply is dispatched.
+    fn handle_settled_precheck(
+        &self,
+        ctx: InboundReconcileContext<'_>,
+        session_key: (Did, ReconcileScope),
+        expected_session_revision: u64,
+        effect: SessionEffect,
+        reply: Option<EntryReconcileRequest>,
+    ) -> Result<Option<IngestedReconcileSketch>> {
+        if !self.sketch_epochs_still_active(ctx)? {
+            return Ok(None);
+        }
+        let deferred = DeferredReconcileSession {
+            session_key,
+            pinned: ctx.pinned,
+            origin_epoch: ctx.origin_epoch,
+            report_hop_epoch: ctx.report_hop_epoch,
+            expected_session_revision,
+            effect,
+        };
+        let Some(reply) = reply else {
+            let _ = self.commit_ingested_reconcile_session(Some(deferred), (&[], 0), None)?;
+            return Ok(None);
+        };
+        Ok(Some(IngestedReconcileSketch::settled(
+            reply,
+            ctx.now_ms,
+            ctx.origin_epoch,
+            ctx.report_hop_epoch,
+            Some(deferred),
+        )))
+    }
+
+    /// Read live local storage items and evaluate one symbol or fallback reconciliation round.
+    async fn evaluate_local_items_round(
+        &self,
+        ctx: InboundReconcileContext<'_>,
+        sketch: &EntryReconcileSketch,
+        fallback_pages_remaining: Option<u16>,
+        resume: (Option<Did>, Option<u16>),
+        expected_session_revision: u64,
+    ) -> Result<Option<ReconcileRoundPlan>> {
+        let session_key = (ctx.sender, sketch.scope);
+        let local_items = self.read_local_reconcile_items(ctx, sketch.scope).await?;
+        match &sketch.payload {
+            ReconcilePayload::Fallback(page) => {
+                let pages_remaining = fallback_pages_remaining.unwrap_or(0);
+                match reconcile_model::evaluate_fallback_page(
+                    local_items,
+                    sketch.fingerprint,
+                    page,
+                    pages_remaining,
+                    ctx.now_ms,
+                ) {
+                    Some(plan) => Ok(Some(plan)),
+                    None => {
+                        let _ = self.commit_ingested_reconcile_session(
+                            Some(DeferredReconcileSession {
+                                session_key,
+                                pinned: ctx.pinned,
+                                origin_epoch: ctx.origin_epoch,
+                                report_hop_epoch: ctx.report_hop_epoch,
+                                expected_session_revision,
+                                effect: SessionEffect::Remove,
+                            }),
+                            (&[], 0),
+                            None,
+                        )?;
+                        Ok(None)
+                    }
+                }
+            }
+            ReconcilePayload::Symbols {
+                start_index,
+                symbols,
+            } => {
+                let decoder = Box::new(RibltDecoder::from_local_items(local_items));
+                if decoder.local_fingerprint() == sketch.fingerprint {
+                    let _ = self.commit_ingested_reconcile_session(
+                        Some(DeferredReconcileSession {
+                            session_key,
+                            pinned: ctx.pinned,
+                            origin_epoch: ctx.origin_epoch,
+                            report_hop_epoch: ctx.report_hop_epoch,
+                            expected_session_revision,
+                            effect: SessionEffect::Remove,
+                        }),
+                        (&[], 0),
+                        None,
+                    )?;
+                    return Ok(None);
+                }
+                Ok(Some(reconcile_model::evaluate_symbol_round(
+                    decoder,
+                    *start_index,
+                    symbols,
+                    sketch.fingerprint,
+                    resume,
+                    ctx.now_ms,
+                )))
+            }
+        }
     }
 
     /// Answer an inbound [`EntryReconcileRequest`] from `requester` (topology-only admission).
@@ -624,19 +855,27 @@ impl PeerRing {
         redundancy: u16,
         now_ms: u128,
     ) -> Result<(Vec<PlacedEntry>, Option<EntryReconcileSketch>)> {
-        self.answer_reconcile_request_with_connection(requester, request, redundancy, false, now_ms)
-            .await
+        let (copies, next_sketch, _) = self
+            .answer_reconcile_request_with_connection(
+                requester, request, redundancy, false, None, now_ms,
+            )
+            .await?;
+        Ok((copies, next_sketch))
     }
 
-    /// Answer an inbound [`EntryReconcileRequest`] from `requester` without mutating local storage.
+    /// Answer an inbound [`EntryReconcileRequest`] from `requester` without mutating local storage,
+    /// returning `(copies, next_sketch, admitted_owner_epoch)` where `admitted_owner_epoch` is
+    /// established synchronously after admission (before async storage reads) so unrelated peer
+    /// churn during the storage scan cannot invalidate or discard the answer.
     pub(crate) async fn answer_reconcile_request_with_connection(
         &self,
         requester: Did,
         request: &EntryReconcileRequest,
         redundancy: u16,
         peer_connected: bool,
+        pre_connection_guard: Option<&PeerTransitionGuard>,
         now_ms: u128,
-    ) -> Result<(Vec<PlacedEntry>, Option<EntryReconcileSketch>)> {
+    ) -> Result<(Vec<PlacedEntry>, Option<EntryReconcileSketch>, Option<u64>)> {
         let now_ms = self.read_epoch_ms_for(now_ms);
         let snapshot = matches!(request.scope, ReconcileScope::AffineStorage)
             .then(|| self.storage_target_snapshot())
@@ -647,13 +886,31 @@ impl PeerRing {
             redundancy,
             peer_connected,
             snapshot.as_ref(),
-        )? {
-            return Ok((Vec::new(), None));
+        )? || pre_connection_guard.is_some_and(PeerTransitionGuard::is_invalidated)
+        {
+            return Ok((Vec::new(), None, None));
         }
         let need_items = !matches!(
             request.continuation,
             crate::dht::reconcile::ReconcileContinuation::Complete
         );
+        // Commit `requester`'s epoch whenever we will either emit answer batches (any scope) or
+        // dispatch a continuation sketch, so every outbound reply stays fenced through async
+        // sequence reservation, queue preparation, and frame admission.
+        let need_owner_epoch = !request.wanted_keys.is_empty() || need_items;
+        let owner_epoch = if need_owner_epoch {
+            match pre_connection_guard {
+                Some(guard) => {
+                    let Some(epoch) = self.commit_watched_peer_epoch(requester, guard)? else {
+                        return Ok((Vec::new(), None, None));
+                    };
+                    Some(epoch)
+                }
+                None => Some(self.peer_topology_epoch(requester)?),
+            }
+        } else {
+            None
+        };
         let (copies, items) = match request.scope {
             ReconcileScope::RelayChain => {
                 let mut copies = Vec::new();
@@ -695,12 +952,16 @@ impl PeerRing {
                 _ => (Vec::new(), Vec::new()),
             },
         };
+        // Discard invalidated answers if `requester` transitioned during the async storage scan.
+        if pre_connection_guard.is_some_and(PeerTransitionGuard::is_invalidated) {
+            return Ok((Vec::new(), None, None));
+        }
         let next_sketch = reconcile_model::build_continuation_sketch(
             request.scope,
             request.target_fingerprint,
             request.continuation,
             items,
         );
-        Ok((copies, next_sketch))
+        Ok((copies, next_sketch, owner_epoch))
     }
 }

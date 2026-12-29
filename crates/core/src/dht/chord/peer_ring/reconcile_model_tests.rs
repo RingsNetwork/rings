@@ -1,6 +1,7 @@
 //! Pure state-machine and fault-schedule law tests for [`super`] (`#1381`, Round-2 hardening).
 
 use super::*;
+use crate::dht::reconcile::NonEmptyAscItems;
 
 fn synthetic_item(idx: u32) -> ReconcileItem {
     let mut h = [0_u8; 20];
@@ -28,7 +29,7 @@ fn pure_receiver_step_with_pin(
 ) -> Result<Option<EntryReconcileRequest>> {
     let key = (peer, sketch.scope);
     let resume_after = sessions.fallback_cursor(&key);
-    let plan = match precheck_sketch(sessions, &key, sketch, now_ms)? {
+    let plan = match precheck_sketch(sessions, &key, sketch, (resume_after, None), now_ms)? {
         SketchPrecheck::Settled { session, reply } => {
             sessions.apply(key, pinned, session);
             return Ok(reply);
@@ -45,7 +46,7 @@ fn pure_receiver_step_with_pin(
                 start_index,
                 symbols,
                 sketch.fingerprint,
-                resume_after,
+                (resume_after, None),
                 now_ms,
             )
         }
@@ -80,7 +81,7 @@ fn pure_receiver_step_with_pin(
                     *start_index,
                     symbols,
                     sketch.fingerprint,
-                    resume_after,
+                    (resume_after, None),
                     now_ms,
                 )
             }
@@ -152,7 +153,7 @@ fn law_active_session_never_stutters_silently_on_round_zero_offer() -> Result<()
         };
         visited_frontiers.push(next_index);
         for dt in [0_u128, 1_000, 30_000, RECONCILE_SESSION_IDLE_TTL_MS - 1] {
-            match precheck_sketch(&sessions, &key, &sketch_0, t0 + dt)? {
+            match precheck_sketch(&sessions, &key, &sketch_0, (None, None), t0 + dt)? {
                 SketchPrecheck::Settled {
                     session: SessionEffect::Unchanged,
                     reply: Some(retry_req),
@@ -175,7 +176,7 @@ fn law_active_session_never_stutters_silently_on_round_zero_offer() -> Result<()
             RECONCILE_SESSION_IDLE_TTL_MS + 5_000,
         ] {
             assert!(matches!(
-                precheck_sketch(&sessions, &key, &sketch_0, t0 + dt)?,
+                precheck_sketch(&sessions, &key, &sketch_0, (None, None), t0 + dt)?,
                 SketchPrecheck::NeedsLocalItems {
                     fallback_pages_remaining: None
                 }
@@ -350,7 +351,7 @@ fn law_unsolicited_or_non_advancing_fallback_pages_terminate_without_storage_io(
     // 1. Unsolicited Fallback with no session -> Settled(None), zero DB reads.
     let mut sessions = ReconcileSessions::default();
     assert!(matches!(
-        precheck_sketch(&sessions, &key, &one_item_more(2), now_ms)?,
+        precheck_sketch(&sessions, &key, &one_item_more(2), (None, None), now_ms)?,
         SketchPrecheck::Settled {
             session: SessionEffect::Unchanged,
             reply: None
@@ -367,7 +368,40 @@ fn law_unsolicited_or_non_advancing_fallback_pages_terminate_without_storage_io(
     // Repeating `one_item_more(2)` or regressing `one_item_more(1)` settles with `None` before DB read!
     for stale_idx in [1_u32, 2_u32] {
         assert!(matches!(
-            precheck_sketch(&sessions, &key, &one_item_more(stale_idx), now_ms)?,
+            precheck_sketch(
+                &sessions,
+                &key,
+                &one_item_more(stale_idx),
+                (None, None),
+                now_ms
+            )?,
+            SketchPrecheck::Settled {
+                session: SessionEffect::Unchanged,
+                reply: None
+            }
+        ));
+    }
+    // Delayed backwards pages from ANOTHER snapshot (`first_key <= 2`) must ALSO be rejected while
+    // `pages_remaining < MAX_RECONCILE_FALLBACK_PAGES` so reordered old-snapshot responses cannot
+    // rewind pagination or delete the active session.
+    let shrunk_fp = SetFingerprint::of_items([synthetic_item(1)]);
+    let delayed_old_more = EntryReconcileSketch {
+        scope,
+        fingerprint: shrunk_fp,
+        payload: ReconcilePayload::Fallback(FallbackPage::More(
+            NonEmptyAscItems::try_from_vec(vec![synthetic_item(1)]).expect("non-empty"),
+        )),
+    };
+    let delayed_old_last = EntryReconcileSketch {
+        scope,
+        fingerprint: shrunk_fp,
+        payload: ReconcilePayload::Fallback(FallbackPage::Last(
+            NonEmptyAscItems::try_from_vec(vec![synthetic_item(1)]).expect("non-empty"),
+        )),
+    };
+    for delayed in [&delayed_old_more, &delayed_old_last] {
+        assert!(matches!(
+            precheck_sketch(&sessions, &key, delayed, (None, None), now_ms)?,
             SketchPrecheck::Settled {
                 session: SessionEffect::Unchanged,
                 reply: None
@@ -631,5 +665,40 @@ fn law_fallback_pagination_preserves_cursor_across_bounded_sessions_until_tail_c
     }
     assert_eq!(repaired_prefix.len(), 300);
     assert_eq!(sessions.fallback_cursor(&(peer, scope)), None);
+    Ok(())
+}
+
+#[test]
+fn test_nonzero_symbol_retry_preserves_confirmed_fallback_budget() -> Result<()> {
+    let sessions = ReconcileSessions::default();
+    let peer = Did::from(0x91u32);
+    let scope = ReconcileScope::AffineStorage;
+    let key = (peer, scope);
+    let cursor = Did::from(0x55u32);
+    let items = vec![synthetic_item(1)];
+    let target_fp = SetFingerprint::of_items(items.iter().copied());
+    let sketch = build_continuation_sketch(
+        scope,
+        target_fp,
+        ReconcileContinuation::MoreSymbols {
+            next_index: 16,
+            count: WindowCount::new(16).expect("valid window count"),
+        },
+        items,
+    )
+    .expect("nonzero continuation sketch");
+    let precheck = precheck_sketch(&sessions, &key, &sketch, (Some(cursor), Some(17)), 5_000)?;
+    match precheck {
+        SketchPrecheck::Settled {
+            session: SessionEffect::RestoreFallback(fp, after, budget, ts),
+            reply: Some(_),
+        } => {
+            assert_eq!(fp, sketch.fingerprint);
+            assert_eq!(after, Some(cursor));
+            assert_eq!(budget, 17);
+            assert_eq!(ts, 5_000);
+        }
+        _ => panic!("expected RestoreFallback preserving budget 17"),
+    }
     Ok(())
 }

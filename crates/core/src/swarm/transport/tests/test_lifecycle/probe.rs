@@ -54,6 +54,7 @@ async fn test_a_probe_rides_only_its_own_generation() -> Result<()> {
             payload,
             QueueAdmission::Bounded(SenderBound::Probe { generation: stale }),
             None,
+            None,
         )
         .await;
     assert!(

@@ -50,14 +50,17 @@ pub(super) struct StorageSyncAckCapability {
 }
 
 /// How a storage sync payload meets its next hop.
-#[derive(Clone, Copy)]
 enum StorageSyncSend<'s, 't, D> {
     /// Through an egress, under its discipline (see `swarm::transport::egress`), which the
     /// sender's context fixes: a handler holds only the protocol egress.
     Egress(&'s Egress<'t, D>),
     /// Return once every frame has completed or been cancelled: storage maintenance, inside its
-    /// own step deadline.
-    Tracked,
+    /// own step deadline, optionally fenced to a captured [`super::CooldownRoute`] and carrying a
+    /// pre-armed push cooldown guard settled on final-frame delivery.
+    Tracked(
+        Option<super::CooldownRoute>,
+        Option<crate::dht::DetachedSendWatchGuard>,
+    ),
 }
 
 /// Outcome of one storage-sync send, enqueued, detached or tracked: local persistence,
@@ -164,6 +167,25 @@ pub(crate) enum StorageSyncBatchStep {
     Complete(Vec<SyncedEntryAck>),
 }
 
+/// Joined entry strictly newer than the sender's pushed copy, paired with the witnessed digest
+/// pair so semilattice dominance is recorded only once the reverse repair is actually delivered
+/// (or proven unnecessary), preserving asymmetric-edge convergence when cooldown skips a push.
+pub(crate) struct ReverseReconcileCandidate {
+    /// Local placement key where the inbound entry was joined.
+    pub(crate) key: Did,
+    /// Digest of the sender's pushed entry before local join.
+    pub(crate) remote_digest: [u8; 32],
+    /// Digest of the locally joined entry.
+    pub(crate) stored_digest: [u8; 32],
+    /// Sender peer topology epoch captured before processing the inbound batch.
+    pub(crate) owner_epoch: u64,
+    /// Shared RAII guard keeping `sender`'s epoch pinned against unrelated FIFO eviction until
+    /// `send_reverse_reconcile_repairs` finishes.
+    _sender_guard: Option<crate::dht::PeerTransitionGuard>,
+    /// Locally joined entry to push back to the sender if not cooled down.
+    pub(crate) entry: Entry,
+}
+
 /// Incremental two-phase validator and persister for an inbound [`EntrySyncPush`] batch.
 pub(crate) struct StorageSyncBatch<'data> {
     /// Admission time shared by validation and persistence, so a value admitted in the
@@ -172,6 +194,14 @@ pub(crate) struct StorageSyncBatch<'data> {
     /// The authenticated sender of the batch (its transaction signer), for the relocation law of
     /// relay inboxes.
     sender: Did,
+    /// Ephemeral RAII sender-specific transition guard set by `bump_peer_epochs` if `sender`
+    /// leaves or changes membership during validation/persistence (zero retained epoch allocation,
+    /// auto-removed on drop).
+    sender_guard: Option<crate::dht::PeerTransitionGuard>,
+    /// Lazily committed sender epoch allocated only once a persisted entry needs dominance/repair.
+    committed_sender_epoch: Option<u64>,
+    /// True once `sender_invalidated` was observed tripped during this batch.
+    sender_epoch_invalidated: bool,
     /// The principal that delivered the batch, charged with the removes it raises (#907).
     introducer: Principal,
     /// Purpose carried by the inbound sync message.
@@ -188,7 +218,7 @@ pub(crate) struct StorageSyncBatch<'data> {
     persist_index: usize,
     /// Joined entries strictly newer than the sender's copy (`stored != remote`) queued for
     /// one-shot reverse additive repair when `sender` is directly connected (#1381, R2-02).
-    reverse_repairs: Vec<Entry>,
+    reverse_repairs: Vec<ReverseReconcileCandidate>,
     /// Active phase of the batch state machine.
     phase: StorageSyncBatchPhase,
 }
@@ -204,6 +234,9 @@ impl<'data> StorageSyncBatch<'data> {
         Self {
             now_ms,
             sender,
+            sender_guard: None,
+            committed_sender_epoch: None,
+            sender_epoch_invalidated: false,
             introducer,
             purpose: msg.purpose,
             destination: msg.destination,
@@ -216,11 +249,45 @@ impl<'data> StorageSyncBatch<'data> {
         }
     }
 
+    /// Attach an ephemeral RAII sender-specific transition guard before validation/persistence.
+    fn with_sender_guard(mut self, sender_guard: crate::dht::PeerTransitionGuard) -> Self {
+        self.sender_guard = Some(sender_guard);
+        self
+    }
+
+    /// Lazily commit `sender`'s topology epoch only once a persisted entry actually needs
+    /// dominance or reverse-repair bookkeeping; immune to unrelated peer churn and allocates zero
+    /// epochs for rejected or identical/no-op batches.
+    fn resolve_sender_epoch(&mut self, transport: &SwarmTransport) -> Result<Option<u64>> {
+        if self.sender_epoch_invalidated {
+            return Ok(None);
+        }
+        if let Some(epoch) = self.committed_sender_epoch {
+            return Ok(Some(epoch));
+        }
+        let Some(ref guard) = self.sender_guard else {
+            return Ok(None);
+        };
+        match transport
+            .dht
+            .commit_watched_peer_epoch(self.sender, guard)?
+        {
+            Some(epoch) => {
+                self.committed_sender_epoch = Some(epoch);
+                Ok(Some(epoch))
+            }
+            None => {
+                self.sender_epoch_invalidated = true;
+                Ok(None)
+            }
+        }
+    }
+
     /// Drive the batch to completion, yielding between entries when per-entry yielding is enabled.
     async fn run(
         mut self,
         transport: &SwarmTransport,
-    ) -> Result<(Vec<SyncedEntryAck>, Vec<Entry>)> {
+    ) -> Result<(Vec<SyncedEntryAck>, Vec<ReverseReconcileCandidate>)> {
         let mut persistence_steps_without_yield = 0usize;
         #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
         let mut progress_probe_epoch = None;
@@ -386,16 +453,38 @@ impl<'data> StorageSyncBatch<'data> {
                 if let Some(remote_digest) = remote_digest {
                     let stored_digest = ReconcileItem::of_entry(key, &stored)?.digest;
                     if stored_digest != remote_digest {
-                        transport.dht.record_dominated_reconcile_digest(
-                            self.sender,
-                            key,
-                            remote_digest,
-                            stored_digest,
-                        )?;
                         if !self.purpose.permits_source_cleanup()
                             && transport.get_connection(self.sender).is_some()
                         {
-                            self.reverse_repairs.push(stored);
+                            if let Some(owner_epoch) = self.resolve_sender_epoch(transport)? {
+                                // Defer dominance recording until `send_reverse_reconcile_repairs`
+                                // confirms delivery (or finds no reverse copy needed), so cooldown
+                                // suppression never permanently hides a missed update on an
+                                // asymmetric edge.
+                                self.reverse_repairs.push(ReverseReconcileCandidate {
+                                    key,
+                                    remote_digest,
+                                    stored_digest,
+                                    owner_epoch,
+                                    _sender_guard: self.sender_guard.clone(),
+                                    entry: stored,
+                                });
+                            }
+                        } else if !self.sender_epoch_invalidated {
+                            let expected_epoch = if self.sender_guard.is_some() {
+                                self.resolve_sender_epoch(transport)?
+                            } else {
+                                None
+                            };
+                            if !self.sender_epoch_invalidated {
+                                transport.dht.record_dominated_reconcile_digest(
+                                    self.sender,
+                                    key,
+                                    remote_digest,
+                                    stored_digest,
+                                    expected_epoch,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -547,44 +636,21 @@ impl SwarmTransport {
         msg: &EntrySyncPush,
         sender: Did,
         introducer: Principal,
-    ) -> Result<(Vec<SyncedEntryAck>, Vec<Entry>)> {
+    ) -> Result<(Vec<SyncedEntryAck>, Vec<ReverseReconcileCandidate>)> {
         let custody =
             msg.purpose.permits_source_cleanup() && self.dht.names_previous_owner(sender)?;
         let introducer = match custody {
             true => Principal::Custody,
             false => introducer,
         };
+        // Register an ephemeral RAII sender-specific transition guard before validation so
+        // rejected/identical batches allocate zero peer epochs, unrelated peer churn never
+        // suppresses valid reverse repairs, and the guard cleans itself up on drop.
+        let sender_guard = self.dht.watch_peer_transitions(sender)?;
         StorageSyncBatch::new(msg, sender, introducer, self.now_ms())
+            .with_sender_guard(sender_guard)
             .run(self)
             .await
-    }
-
-    /// Send one-shot reverse `AdditiveRepair` deliveries back to `sender` when local join
-    /// produced strictly newer carriers than `sender`'s pushed entries.
-    pub(crate) async fn send_reverse_reconcile_repairs(
-        &self,
-        sender: Did,
-        reverse_repairs: &[Entry],
-    ) -> Result<()> {
-        if reverse_repairs.is_empty() || self.get_connection(sender).is_none() {
-            return Ok(());
-        }
-        let redundancy = self.storage_redundancy();
-        let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
-        for joined in reverse_repairs {
-            reverse_actions.push(
-                self.dht
-                    .reverse_repair_action_for_peer(sender, joined, redundancy)?,
-            );
-        }
-        let egress = self.protocol_egress();
-        for delivery in PeerRingAction::from(reverse_actions).coalesced_storage_sync_deliveries()? {
-            let push = EntrySyncPush::from_delivery(delivery);
-            let _ = self
-                .send_storage_sync_or_defer(push, &egress, "reverse_reconcile_repair")
-                .await?;
-        }
-        Ok(())
     }
 
     /// Record the exact ack capability created by an outbound storage-sync payload.
@@ -686,6 +752,48 @@ impl SwarmTransport {
         Ok(acks)
     }
 
+    /// Resolve any expected tracked forwarding hop and peer-epoch fence for `send`.
+    fn storage_sync_epoch_fence<D: Discipline>(
+        destination: StorageSyncDestination,
+        send: &StorageSyncSend<'_, '_, D>,
+    ) -> (Option<Did>, Option<crate::dht::PeerEpochFence>) {
+        match send {
+            StorageSyncSend::Egress(egress) => {
+                let fence = egress.expected_peer_epoch();
+                // For a fenced `PhysicalOwner` push with no secondary hop, the send was planned as
+                // direct to `fence.primary.0`; defer if a closer successor now intercepts it.
+                let expected_hop = fence.and_then(|f| {
+                    f.secondary.map(|(h, _)| h).or_else(|| {
+                        matches!(destination, StorageSyncDestination::PhysicalOwner(_))
+                            .then_some(f.primary.0)
+                    })
+                });
+                (expected_hop, fence)
+            }
+            StorageSyncSend::Tracked(None, _) => (None, None),
+            StorageSyncSend::Tracked(Some((owner_epoch, hop)), _) => {
+                let expected_hop = hop.map(|(h, _)| h);
+                let fence = match destination {
+                    StorageSyncDestination::PhysicalOwner(owner) if *owner_epoch != 0 => {
+                        match hop {
+                            Some((bridge, bridge_epoch)) if *bridge != owner => {
+                                Some(crate::dht::PeerEpochFence::pair(
+                                    owner,
+                                    *owner_epoch,
+                                    *bridge,
+                                    *bridge_epoch,
+                                ))
+                            }
+                            _ => Some(crate::dht::PeerEpochFence::single(owner, *owner_epoch)),
+                        }
+                    }
+                    _ => hop.map(|(h, e)| crate::dht::PeerEpochFence::single(h, e)),
+                };
+                (expected_hop, fence)
+            }
+        }
+    }
+
     /// Interpret every storage sync send through the same storage outcome.
     /// Local ownership persists directly; successful remote work retains its transaction
     /// identity. Cancellation and deferrable failures revoke any cleanup acknowledgement
@@ -695,6 +803,11 @@ impl SwarmTransport {
         msg: EntrySyncPush,
         send: StorageSyncSend<'_, '_, D>,
     ) -> Result<StorageSyncOutcome> {
+        let (expected_tracked_hop, expected_peer_epoch) =
+            Self::storage_sync_epoch_fence(msg.destination, &send);
+        if !self.dht.peer_epoch_matches(expected_peer_epoch)? {
+            return Ok(StorageSyncOutcome::Deferred);
+        }
         let destination = msg.destination.did();
         match self
             .dht
@@ -707,6 +820,13 @@ impl SwarmTransport {
                 Ok(StorageSyncOutcome::PersistedLocally)
             }
             Some(next_hop) => {
+                // If tracked repair captured a specific forwarding hop, defer immediately if
+                // routing switched to a different hop so cooldowns bind strictly to the hop used.
+                if let Some(expected_hop) = expected_tracked_hop {
+                    if next_hop != expected_hop {
+                        return Ok(StorageSyncOutcome::Deferred);
+                    }
+                }
                 let payload = self
                     .protocol_egress()
                     .originate(
@@ -715,6 +835,11 @@ impl SwarmTransport {
                         Some(next_hop),
                     )
                     .await?;
+                // Revalidate the bound peer epoch after async sequence reservation so a peer
+                // disconnect/reconnect during `originate` never queues stale work on the replacement.
+                if !self.dht.peer_epoch_matches(expected_peer_epoch)? {
+                    return Ok(StorageSyncOutcome::Deferred);
+                }
                 let tx_id = payload.transaction.tx_id;
                 let records_cleanup_ack = msg.purpose.permits_source_cleanup();
                 if records_cleanup_ack {
@@ -727,10 +852,24 @@ impl SwarmTransport {
                     )?;
                 }
                 let send_outcome = match send {
-                    StorageSyncSend::Egress(egress) => {
-                        egress.send_payload_with_outcome(next_hop, payload).await
+                    StorageSyncSend::Egress(egress) => egress
+                        .send_payload_with_outcome(next_hop, payload)
+                        .await
+                        .map(|outcome| {
+                            if egress.admission_token_cancelled() {
+                                SendCompletionOutcome::Cancelled
+                            } else {
+                                outcome
+                            }
+                        }),
+                    StorageSyncSend::Tracked(_, terminal_cooldown) => {
+                        self.send_payload_tracked_fenced(
+                            payload,
+                            expected_peer_epoch,
+                            terminal_cooldown,
+                        )
+                        .await
                     }
-                    StorageSyncSend::Tracked => self.send_payload_tracked(payload).await,
                 };
                 match send_outcome {
                     Ok(SendCompletionOutcome::Succeeded) => Ok(StorageSyncOutcome::Sent(tx_id)),
@@ -760,8 +899,23 @@ impl SwarmTransport {
         &self,
         msg: EntrySyncPush,
     ) -> Result<StorageSyncOutcome> {
-        self.send_storage_sync_as(msg, StorageSyncSend::<Protocol>::Tracked)
+        self.send_storage_sync_tracked_on_route(msg, None, None)
             .await
+    }
+
+    /// Send storage repair fenced to `expected_route` so cooldowns bind strictly to the hop used,
+    /// settling `terminal_cooldown` as soon as the final frame is delivered.
+    pub(crate) async fn send_storage_sync_tracked_on_route(
+        &self,
+        msg: EntrySyncPush,
+        expected_route: Option<super::CooldownRoute>,
+        terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
+    ) -> Result<StorageSyncOutcome> {
+        self.send_storage_sync_as(
+            msg,
+            StorageSyncSend::<Protocol>::Tracked(expected_route, terminal_cooldown),
+        )
+        .await
     }
 
     /// Send storage sync through `egress` as a deferrable data-plane effect. A read repair a

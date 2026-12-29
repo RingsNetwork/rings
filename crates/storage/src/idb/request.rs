@@ -226,16 +226,38 @@ pub(super) struct CommitWatch {
     receiver: oneshot::Receiver<Result<JsValue>>,
     /// Whether [`Self::committed`] observed the transaction settle.
     settled: bool,
+    /// Optional mutation counter bumped on commit or cancellation of a mutating transaction.
+    /// Once-cell shared with `oncomplete`/`onerror`/`onabort` so mutations are published the
+    /// moment IndexedDB commits (even before the Rust future is polled), while `Drop` retains a
+    /// non-double-counting fallback for cancelled transactions.
+    mutation_publish:
+        std::rc::Rc<std::cell::Cell<Option<std::sync::Arc<std::sync::atomic::AtomicU64>>>>,
 }
 
 impl CommitWatch {
     /// Register the handlers that settle the commit of `transaction`.
-    fn new(transaction: &IdbTransaction) -> Self {
+    fn new(
+        transaction: &IdbTransaction,
+        mutations: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Self {
         let (outcome, receiver) = outcome();
-        let on_complete = handler(&outcome, || Ok(JsValue::UNDEFINED));
+        let mutation_publish = std::rc::Rc::new(std::cell::Cell::new(mutations));
+        let on_complete = {
+            let publish = std::rc::Rc::clone(&mutation_publish);
+            handler(&outcome, move || {
+                if let Some(m) = publish.take() {
+                    m.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                Ok(JsValue::UNDEFINED)
+            })
+        };
         let failed = {
             let transaction = transaction.clone();
+            let publish = std::rc::Rc::clone(&mutation_publish);
             move || {
+                // Aborted/errored IDB transactions roll back all writes; clear the publisher so
+                // neither the handler nor `Drop` spuriously advances the mutation counter.
+                publish.set(None);
                 Err(transaction.error().map_or_else(
                     || Error::IDBError("transaction aborted".to_owned()),
                     |exception| js_error(exception.into()),
@@ -252,12 +274,19 @@ impl CommitWatch {
             _handlers: [on_complete, on_error, on_abort],
             receiver,
             settled: false,
+            mutation_publish,
         }
     }
 
     /// The transaction this watch observes.
     pub(super) fn transaction(&self) -> &IdbTransaction {
         &self.transaction
+    }
+
+    /// Arm commit-time mutation publication on an already-open transaction (e.g., `get` retiring
+    /// an undecodable row) so `mutations` advances only when IndexedDB commits.
+    pub(super) fn arm_mutation(&self, mutations: std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        self.mutation_publish.set(Some(mutations));
     }
 
     /// Await the commit: `Ok` on `complete`, the transaction's error on `error` or `abort`.
@@ -277,7 +306,16 @@ impl Drop for CommitWatch {
         self.transaction.set_onerror(None);
         self.transaction.set_onabort(None);
         if !self.settled {
-            self.transaction.abort().ok();
+            // `abort()` returns `Ok(())` when the transaction was still active/inactive and is
+            // guaranteed to roll back all writes; it returns `Err(_)` only if the transaction
+            // already reached committing/finished, in which case we conservatively publish once.
+            if self.transaction.abort().is_err() {
+                if let Some(m) = self.mutation_publish.take() {
+                    m.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+            } else {
+                self.mutation_publish.set(None);
+            }
         }
     }
 }
@@ -290,8 +328,21 @@ pub(super) fn transaction(
     stores: &[&str],
     mode: IdbTransactionMode,
     durability: Durability,
+    mutations: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<CommitWatch> {
-    open_transaction(db, stores, mode, durability).map(|transaction| CommitWatch::new(&transaction))
+    open_transaction(db, stores, mode, durability)
+        .map(|transaction| CommitWatch::new(&transaction, mutations))
+}
+
+/// Measure the canonical Rings wire byte length of a `(key, value)` entry.
+pub(super) fn measure_wire_bytes<V: serde::Serialize>(key: &str, value: &V) -> Result<u32> {
+    let bytes = rings_codec::serialize(&(key, value)).map_err(Error::CodecSerialize)?;
+    u32::try_from(bytes.len()).map_err(|_| Error::StorageCountOverflow)
+}
+
+/// Name of the clock store that accompanies the row store `name`.
+pub(super) fn clock_store_name(name: &str, suffix: &str) -> String {
+    format!("{name}{suffix}")
 }
 
 /// Open the transaction of [`transaction`].

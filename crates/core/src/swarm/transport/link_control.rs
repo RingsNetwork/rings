@@ -104,11 +104,7 @@ async fn deliver_link_control(
         &ChunkSendPermit::Always,
         &stop,
         None,
-        FrameTarget {
-            did: peer,
-            lane,
-            context: LINK_CONTROL_SEND_CONTEXT,
-        },
+        FrameTarget::new(peer, lane, true, LINK_CONTROL_SEND_CONTEXT),
     )
     .await;
     match progress {

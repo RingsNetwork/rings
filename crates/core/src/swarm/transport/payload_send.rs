@@ -23,7 +23,6 @@ use super::outbound::OutboundTransferRoute;
 use super::outbound::SenderBound;
 use super::outbound::TransferCapacityPermit;
 use super::outbound::TransferDemand;
-use super::timeouts::OUTBOUND_PAYLOAD_CLEANUP_GRACE;
 use super::timeouts::TRACKED_PAYLOAD_COMPLETION_BOUND;
 use super::AdmittedConnection;
 use super::SwarmTransport;
@@ -38,7 +37,6 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::lifecycle::StopSource;
 use crate::lifecycle::StopToken;
-use crate::message::Message;
 use crate::message::MessageCategory;
 use crate::message::MessagePayload;
 use crate::swarm::observer::LookupCorrelation;
@@ -56,6 +54,7 @@ use first_frame::first_frame_deadline;
 pub(crate) use first_frame::hold_first_frame_deadlines_for_test;
 use submission::EnqueuedDetached;
 use submission::SubmittedTransfer;
+use submission::TransferAdmission;
 use submission::TransferReceipt;
 pub(crate) use watcher::AdmissionWatcher;
 
@@ -423,24 +422,6 @@ impl SwarmTransport {
         }
     }
 
-    /// Send a maintenance payload and return only after all of its frames stop.
-    ///
-    /// This is a network-only cancellation boundary. Dropping the send future
-    /// requests transfer stop without cancelling storage work, and the deadline
-    /// bounds a delivery future that never observes buffered-amount recovery.
-    pub(crate) async fn send_payload_tracked(
-        &self,
-        payload: MessagePayload,
-    ) -> Result<SendCompletionOutcome> {
-        self.send_payload_tracked_with_timeouts(
-            payload,
-            TRACKED_PAYLOAD_TIMEOUT,
-            OUTBOUND_PAYLOAD_CLEANUP_GRACE,
-            TRACKED_PAYLOAD_COMPLETION_BOUND,
-        )
-        .await
-    }
-
     /// Send `payload` under tracked completion semantics with explicit timeout and cleanup budgets.
     async fn send_payload_tracked_with_timeouts(
         &self,
@@ -448,6 +429,7 @@ impl SwarmTransport {
         tracked_timeout: Duration,
         cleanup_grace: Duration,
         completion_bound: Duration,
+        admission: TransferAdmission,
     ) -> Result<SendCompletionOutcome> {
         let did = payload.relay.next_hop;
         let (mut stop, stop_token) = StopOnDrop::new();
@@ -460,19 +442,14 @@ impl SwarmTransport {
                     payload,
                     QueueAdmission::Tracked,
                     stop_token,
-                    None,
+                    admission,
                 )
                 .fuse();
             pin_mut!(prepare);
             select! {
                 result = prepare => result?,
                 _ = timeout => {
-                    self.log_tracked_payload_timeout(
-                        did,
-                        tracked_timeout,
-                        cleanup_grace,
-                        completion_bound,
-                    );
+                    self.log_tracked_payload_timeout(did, tracked_timeout, cleanup_grace, completion_bound);
                     return Ok(SendCompletionOutcome::Cancelled);
                 }
             }
@@ -542,12 +519,14 @@ impl SwarmTransport {
         payload: MessagePayload,
     ) -> Result<SendCompletionOutcome> {
         let tracked_timeout = TRANSPORT_TIMEOUT_PROFILE.delivery;
-        let completion_bound = tracked_timeout.saturating_add(OUTBOUND_PAYLOAD_CLEANUP_GRACE);
+        let grace = super::timeouts::OUTBOUND_PAYLOAD_CLEANUP_GRACE;
+        let completion_bound = tracked_timeout.saturating_add(grace);
         self.send_payload_tracked_with_timeouts(
             payload,
             tracked_timeout,
-            OUTBOUND_PAYLOAD_CLEANUP_GRACE,
+            grace,
             completion_bound,
+            TransferAdmission::tracked(None, None),
         )
         .await
     }
@@ -558,11 +537,13 @@ impl SwarmTransport {
         payload: MessagePayload,
     ) -> Result<SendCompletionOutcome> {
         let tracked_timeout = Duration::from_secs(5);
+        let grace = super::timeouts::OUTBOUND_PAYLOAD_CLEANUP_GRACE;
         self.send_payload_tracked_with_timeouts(
             payload,
             tracked_timeout,
-            OUTBOUND_PAYLOAD_CLEANUP_GRACE,
-            tracked_timeout.saturating_add(OUTBOUND_PAYLOAD_CLEANUP_GRACE),
+            grace,
+            tracked_timeout.saturating_add(grace),
+            TransferAdmission::tracked(None, None),
         )
         .await
     }
@@ -638,6 +619,7 @@ impl SwarmTransport {
                 QueueAdmission::Waiting,
                 timeout_budget,
                 &mut deadline,
+                None,
             )
             .await?
         {
@@ -658,8 +640,12 @@ impl SwarmTransport {
         queue_admission: QueueAdmission,
         timeout_budget: Duration,
         mut deadline: &mut (impl FusedFuture<Output = ()> + Unpin),
+        terminal_cooldown: Option<crate::dht::DetachedSendWatchGuard>,
     ) -> Result<Option<EnqueuedDetached>> {
         let admission = DetachedAdmission::new();
+        let expected_peer_epoch = terminal_cooldown
+            .as_ref()
+            .and_then(crate::dht::DetachedSendWatchGuard::expected_peer_epoch);
         let prepared = {
             let prepare = self
                 .prepare_outbound_transfer(
@@ -667,7 +653,11 @@ impl SwarmTransport {
                     payload,
                     queue_admission,
                     admission.stop_token(),
-                    Some(admission.clone()),
+                    TransferAdmission::detached(
+                        admission.clone(),
+                        expected_peer_epoch,
+                        terminal_cooldown,
+                    ),
                 )
                 .fuse();
             pin_mut!(prepare);
@@ -712,40 +702,39 @@ impl SwarmTransport {
         payload: MessagePayload,
         admission: QueueAdmission,
         deadline: Option<Duration>,
+        cooldown_token: Option<std::sync::Arc<crate::dht::SendAdmissionToken>>,
     ) -> Result<()> {
         let tx_id = payload.transaction.tx_id;
         let timeout_budget = deadline.unwrap_or_else(first_frame_deadline);
         let mut deadline = Box::pin(sleep(timeout_budget).fuse());
+        let guard = self
+            .dht
+            .detached_send_watch_guard(did, tx_id, cooldown_token);
         let Some(enqueued) = self
-            .enqueue_detached(did, payload, admission, timeout_budget, &mut deadline)
+            .enqueue_detached(
+                did,
+                payload,
+                admission,
+                timeout_budget,
+                &mut deadline,
+                Some(guard),
+            )
             .await?
         else {
-            let _ = self.dht.clear_relay_custody_declaration(did, tx_id);
             return Ok(());
         };
         let local = self.dht.did;
-        let dht = self.dht.clone();
         #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
         rings_transport::hot_path::record(rings_transport::hot_path::HotPath::ProtocolSend, 0);
-        // The node's watcher watches the admission; an abandoned watch would leave the transfer
-        // waiting for credit with no deadline, so it runs inline when no runtime can take it.
+        // The node's watcher watches first-frame admission; `OutboundTransfer::take_final` settles
+        // `terminal_cooldown` once all chunks succeed or any later chunk fails/cancels.
         self.admission_watcher
             .watch(Box::pin(async move {
-                match enqueued.await_admission(deadline).await {
-                    Ok(SendCompletionOutcome::Succeeded) => {}
-                    Ok(SendCompletionOutcome::Cancelled) => {
-                        let _ = dht.clear_relay_custody_declaration(did, tx_id);
-                    }
-                    Err(error) => {
-                        let _ = dht.clear_relay_custody_declaration(did, tx_id);
-                        tracing::warn!(
-                            local = %local,
-                            peer = %did,
-                            error = ?error,
-                            "transport backpressure: a queued protocol payload was dropped before \
-                             its first frame was admitted"
-                        );
-                    }
+                if let Err(error) = enqueued.await_admission(deadline).await {
+                    tracing::warn!(
+                        local = %local, peer = %did, error = ?error,
+                        "transport backpressure: a queued protocol payload was dropped before its first frame was admitted"
+                    );
                 }
             }))
             .await;
@@ -880,30 +869,30 @@ impl SwarmTransport {
         payload: MessagePayload,
         queue_admission: QueueAdmission,
         stop: StopToken,
-        detached_admission: Option<DetachedAdmission>,
+        admission: TransferAdmission,
     ) -> Result<Option<PreparedOutboundTransfer>> {
         let completion = queue_admission.completion();
         let preparation = self
             .inspect_outbound_preparation(did, &payload, completion)
             .await?;
-        let message_kind = preparation.message_kind;
-        let wire_bytes = preparation.wire_bytes;
-        let useful_bytes = preparation.useful_bytes;
+        let (message_kind, wire_bytes, useful_bytes) = (
+            preparation.message_kind,
+            preparation.wire_bytes,
+            preparation.useful_bytes,
+        );
         #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
         crate::simulation::record_outbound_submission(preparation.tx_id);
+        let demand = transfer_demand(message_kind, wire_bytes);
         let capacity_permit = self
-            .reserve_outbound_capacity(
-                did,
-                transfer_demand(message_kind, wire_bytes),
-                queue_admission,
-            )
+            .reserve_outbound_capacity(did, demand, queue_admission)
             .await?;
-        let permit = if message_kind.requires_storage_route() {
-            let message = payload.transaction.data::<Message>()?;
-            ChunkSendPermit::for_message(self.dht.clone(), did, &message)
-        } else {
-            ChunkSendPermit::Always
-        };
+        let epoch = admission.expected_peer_epoch;
+        let permit = admission.build_send_permit(
+            &self.dht,
+            did,
+            &payload,
+            message_kind.requires_storage_route(),
+        )?;
         let admitted = self
             .connection_for_send(
                 did,
@@ -911,12 +900,15 @@ impl SwarmTransport {
                 preparation.records_missing_connection_failure,
             )
             .await?;
-        let Some(handle) =
-            admitted.with_current_connection(|_| self.outbound_schedulers.handle(did))?
+        if admission.is_cancelled() || !self.dht.peer_epoch_matches(epoch)? {
+            return Ok(None);
+        }
+        let Some(handle) = admitted
+            .with_current_connection(|_| self.outbound_schedulers.handle(did))?
+            .transpose()?
         else {
             return Ok(None);
         };
-        let handle = handle?;
         let max_message_size = admitted.connection().max_message_size();
         let (link_wire_bytes, reserves) = if admitted.link_keys().is_some() {
             (payload.wire_size_on_keyed_link()?, WireReserves::PRODUCTION)
@@ -933,28 +925,21 @@ impl SwarmTransport {
         };
         admitted.ensure_current()?;
         tracing::debug!(
-            local = %self.dht.did,
-            next_hop = %preparation.next_hop,
-            destination = %preparation.destination,
-            relay_destination = %preparation.relay_destination,
-            tx_id = %preparation.tx_id,
-            message_kind = message_kind.as_str(),
-            bytes = wire_bytes,
-            max_message_size,
-            framing = ?plan,
+            local = %self.dht.did, next_hop = %preparation.next_hop, destination = %preparation.destination,
+            relay_destination = %preparation.relay_destination, tx_id = %preparation.tx_id,
+            message_kind = message_kind.as_str(), bytes = wire_bytes, max_message_size, framing = ?plan,
             "send payload start"
         );
-        let framed = self.frame_outbound_transfer(
-            OutboundTransferRoute::new(message_kind.class(), did, admitted.clone(), permit),
-            payload,
-            plan,
-            OutboundTransferProperties {
-                useful_bytes,
-                completion,
-                stop,
-                detached_admission,
-            },
-        )?;
+        let route = OutboundTransferRoute::new(message_kind.class(), did, admitted.clone(), permit);
+        let props = OutboundTransferProperties {
+            useful_bytes,
+            completion,
+            stop,
+            detached_admission: admission.detached,
+        };
+        let cooldown = admission.terminal_cooldown;
+        let mut framed = self.frame_outbound_transfer(route, payload, plan, props)?;
+        framed.transfer.set_terminal_cooldown(cooldown);
         Ok(Some(PreparedOutboundTransfer {
             admitted,
             handle,
@@ -1125,7 +1110,7 @@ impl SwarmTransport {
                 payload,
                 QueueAdmission::Waiting,
                 admission.stop_token(),
-                Some(admission),
+                TransferAdmission::detached_only(admission),
             )
             .await?;
         let Some(prepared) = prepared else {
@@ -1147,7 +1132,7 @@ impl SwarmTransport {
                 payload,
                 QueueAdmission::Waiting,
                 admission.stop_token(),
-                Some(admission.clone()),
+                TransferAdmission::detached_only(admission.clone()),
             )
             .await?;
         let Some(prepared) = prepared else {

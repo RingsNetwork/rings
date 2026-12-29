@@ -8,24 +8,27 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::storage::run_storage_repair_transport_effects;
 use crate::algebra::ReconcileItem;
 use crate::dht::build_initial_reconcile_sketch;
 use crate::dht::Did;
 use crate::dht::PeerRingAction;
 use crate::dht::StorageSyncDestination;
 use crate::error::Result;
-use crate::message::effects::CoreEffect;
+use crate::message::effects::core_actor_steps;
+use crate::message::effects::yield_core_actor_step;
 use crate::message::handlers::HandlerContext;
 use crate::message::types::EntryReconcileRequest;
 use crate::message::types::EntryReconcileSketch;
 use crate::message::types::EntrySync;
+use crate::message::types::EntrySyncPush;
 use crate::message::types::EntrySyncReport;
 use crate::message::types::Message;
 use crate::message::types::ReconcileScope;
 use crate::message::MessageHandler;
 use crate::message::PayloadSender;
 use crate::swarm::stabilization::StorageRepairOutcome;
+use crate::swarm::transport::carrier_push_cooldown_key;
+use crate::swarm::transport::StorageSyncOutcome;
 use crate::swarm::transport::SwarmTransport;
 
 /// Send round-0 [`EntryReconcileSketch`] offers to each target peer in `offers`, returning
@@ -83,28 +86,81 @@ pub(super) async fn handle_reconcile_sketch(
 ) -> Result<()> {
     let ctx = context.payload();
     let origin = ctx.transaction.origin();
+    // Register an ephemeral per-peer transition guard BEFORE reading `get_connection` so a
+    // disconnect of `origin` is caught while unrelated peer churn never discards first sketches.
+    let origin_guard = handler.dht.watch_peer_transitions(origin)?;
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(origin).is_some();
-    let Some(request) = handler
+    let egress = handler.transport.protocol_egress();
+    // Resolve the relayed report hop and register ONLY an ephemeral transition watcher BEFORE
+    // ingestion so rejected sketches never allocate or evict retained peer epochs, while admitted
+    // sketches commit and fence the exact forwarding hop before any pagination state advances.
+    let watched_route = if peer_connected {
+        None
+    } else {
+        let Some(route) = watch_report_route(&handler.dht, &egress, origin)? else {
+            // No stable forwarding route for a non-direct reply: defer cleanly BEFORE ingestion
+            // so we never mutate session state or cancel an in-flight relayed request without a
+            // replacement route.
+            return Ok(());
+        };
+        Some(route)
+    };
+    let hop_guard_arg = watched_route.as_ref().and_then(|route| {
+        route
+            .distinct_hop
+            .as_ref()
+            .map(|(hop, guard)| (*hop, guard))
+    });
+    let Some(ingested) = handler
         .dht
         .ingest_reconcile_sketch_with_connection(
             origin,
             sketch,
             handler.transport.storage_redundancy(),
             peer_connected,
+            (Some(&origin_guard), hop_guard_arg),
             context.now_ms(),
         )
         .await?
     else {
         return Ok(());
     };
-    let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request));
-    let effect = if peer_connected {
-        CoreEffect::send_direct_message(reply, origin)
+    let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(ingested.request));
+    let (token, relayed_hop) = build_reconcile_reply_token(
+        origin,
+        peer_connected,
+        watched_route,
+        ingested.origin_epoch,
+        ingested.report_hop_epoch,
+    )?;
+    // Fence stale reconciliation rounds AND reserve provisional divergent-pull cooldowns
+    // atomically BEFORE dispatching any network message; keep a drop-safe watch guard until
+    // dispatch hands off to the outbound worker so pre-queue errors/drops roll back both.
+    if !handler.dht.commit_ingested_reconcile_session(
+        ingested.deferred_session,
+        (&ingested.divergent_affine_keys, ingested.fenced_now_ms),
+        Some(&token),
+    )? {
+        return Ok(());
+    }
+    let mut pre_queue_rollback =
+        handler
+            .dht
+            .detached_send_watch_guard(origin, uuid::Uuid::nil(), Some(Arc::clone(&token)));
+    if let Some(route) = relayed_hop {
+        egress
+            .with_admission_token(&token)
+            .send_report_message_via(ctx, reply, route.hop)
+            .await?;
     } else {
-        CoreEffect::send_report_message(ctx, reply)
-    };
-    handler.run_effects([effect]).await
+        let _ = egress
+            .with_admission_token(&token)
+            .send_direct_message(reply, origin)
+            .await?;
+    }
+    pre_queue_rollback.disarm();
+    Ok(())
 }
 
 /// Answer an inbound [`EntryReconcileRequest`] from the authenticated origin by copying any
@@ -116,38 +172,230 @@ pub(super) async fn handle_reconcile_request(
 ) -> Result<()> {
     let ctx = context.payload();
     let requester = ctx.transaction.origin();
+    // Register an ephemeral per-peer transition guard BEFORE reading `get_connection` and commit
+    // `requester`'s epoch synchronously on admission so unrelated peer churn never affects it.
+    let requester_guard = handler.dht.watch_peer_transitions(requester)?;
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(requester).is_some();
-    let (copies, next_sketch) = handler
+    let (copies, next_sketch, owner_epoch) = handler
         .dht
         .answer_reconcile_request_with_connection(
             requester,
             request,
             handler.transport.storage_redundancy(),
             peer_connected,
+            Some(&requester_guard),
             context.now_ms(),
         )
         .await?;
+    let egress = handler.transport.protocol_egress();
     if !copies.is_empty() {
         let copy = PeerRingAction::sync_entries_for_repair(
             StorageSyncDestination::PhysicalOwner(requester),
             copies,
         );
-        run_storage_repair_transport_effects(
-            &handler.transport,
-            &handler.transport.protocol_egress(),
-            copy,
+        for (delivery, has_next) in core_actor_steps(copy.coalesced_storage_sync_deliveries()?) {
+            if requester_guard.is_invalidated() {
+                return Ok(());
+            }
+            let push = EntrySyncPush::from_delivery(delivery);
+            let pushed_data_keys: Vec<Did> = if owner_epoch.is_some() {
+                push.data
+                    .iter()
+                    .filter(|placed| !placed.entry.kind.is_relay_inbox())
+                    .map(|placed| carrier_push_cooldown_key(placed.key, placed.entry.did))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let (token, _hop_guard) = match owner_epoch {
+                Some(epoch) => {
+                    match handler
+                        .transport
+                        .fenced_push_token(requester, epoch, push.destination)?
+                    {
+                        Some(pair) => pair,
+                        None => continue,
+                    }
+                }
+                None => (Arc::new(crate::dht::SendAdmissionToken::new()), None),
+            };
+            let mut pre_queue_guard = owner_epoch
+                .map(|epoch| {
+                    handler.transport.pre_arm_detached_push_cooldown(
+                        requester,
+                        &pushed_data_keys,
+                        epoch,
+                        &token,
+                    )
+                })
+                .transpose()?
+                .flatten();
+            let tracked_egress = egress.with_admission_token(&token);
+            let outcome = handler
+                .transport
+                .send_storage_sync_or_defer(push, &tracked_egress, "reconcile_request_answer")
+                .await?;
+            if matches!(outcome, StorageSyncOutcome::Sent(_)) {
+                if let Some(guard) = pre_queue_guard.as_mut() {
+                    guard.disarm();
+                }
+            }
+            if has_next {
+                yield_core_actor_step().await;
+            }
+        }
+    }
+    if let Some(sketch) = next_sketch {
+        if requester_guard.is_invalidated() {
+            return Ok(());
+        }
+        send_fenced_continuation_sketch(
+            handler,
+            ctx,
+            requester,
+            owner_epoch,
+            peer_connected,
+            sketch,
         )
         .await?;
     }
-    if let Some(sketch) = next_sketch {
-        let msg = Message::EntrySync(EntrySync::ReconcileSketch(sketch));
-        let effect = if peer_connected {
-            CoreEffect::send_direct_message(msg, requester)
-        } else {
-            CoreEffect::send_report_message(ctx, msg)
-        };
-        handler.run_effects([effect]).await?;
-    }
     Ok(())
+}
+
+/// Construct the fenced [`SendAdmissionToken`] and optional relayed [`WatchedReportRoute`] for
+/// an inbound sketch reply, failing explicitly if a relayed reply had no pre-ingestion route.
+fn build_reconcile_reply_token(
+    origin: Did,
+    peer_connected: bool,
+    watched_route: Option<WatchedReportRoute>,
+    origin_epoch: u64,
+    report_hop_epoch: Option<(Did, u64)>,
+) -> Result<(
+    Arc<crate::dht::SendAdmissionToken>,
+    Option<WatchedReportRoute>,
+)> {
+    if peer_connected {
+        return Ok((
+            Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+                origin,
+                origin_epoch,
+            )),
+            None,
+        ));
+    }
+    let Some(route) = watched_route else {
+        return Err(crate::error::Error::RelayDestinationUnreachable {
+            destination: origin,
+        });
+    };
+    let token = match report_hop_epoch {
+        Some((hop, hop_epoch)) => Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch_pair(
+            origin,
+            origin_epoch,
+            hop,
+            hop_epoch,
+        )),
+        None => Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+            origin,
+            origin_epoch,
+        )),
+    };
+    Ok((token, Some(route)))
+}
+
+/// Pre-resolved relayed report hop paired with an ephemeral transition watcher (no retained peer
+/// epoch allocated until sketch admission succeeds).
+struct WatchedReportRoute {
+    /// Concrete `NextHop` to pass to `send_report_message_via`.
+    hop: crate::dht::delivery::NextHop,
+    /// `(hop_did, hop_guard)` when `hop.peer` is a distinct intermediate forwarder.
+    distinct_hop: Option<(Did, crate::dht::PeerTransitionGuard)>,
+}
+
+/// Resolve the relayed report hop toward `peer` and register only an ephemeral transition watcher
+/// when the hop is a distinct intermediate forwarder.
+fn watch_report_route(
+    dht: &Arc<crate::dht::PeerRing>,
+    egress: &impl PayloadSender,
+    peer: Did,
+) -> Result<Option<WatchedReportRoute>> {
+    let hop =
+        match egress.next_hop_toward(peer, crate::dht::delivery::RouteStage::replying_via(None)) {
+            Ok(hop) => hop,
+            Err(crate::error::Error::RelayDestinationUnreachable { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+    if hop.peer == peer || hop.peer == dht.did {
+        return Ok(Some(WatchedReportRoute {
+            hop,
+            distinct_hop: None,
+        }));
+    }
+    let guard = dht.watch_peer_transitions(hop.peer)?;
+    // Re-resolve the route AFTER registering `guard` so a disconnect/reconnect or route switch
+    // in the window between the first lookup and watcher registration is caught and deferred.
+    let rechecked =
+        match egress.next_hop_toward(peer, crate::dht::delivery::RouteStage::replying_via(None)) {
+            Ok(next) => next,
+            Err(crate::error::Error::RelayDestinationUnreachable { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+    if guard.is_invalidated() || rechecked != hop {
+        return Ok(None);
+    }
+    Ok(Some(WatchedReportRoute {
+        hop,
+        distinct_hop: Some((hop.peer, guard)),
+    }))
+}
+
+/// Dispatch a continuation [`EntryReconcileSketch`] fenced to `owner_epoch` (and, for relayed
+/// replies, the pre-resolved forwarding hop's epoch).
+async fn send_fenced_continuation_sketch(
+    handler: &MessageHandler,
+    ctx: &crate::message::MessagePayload,
+    requester: Did,
+    owner_epoch: Option<u64>,
+    peer_connected: bool,
+    sketch: EntryReconcileSketch,
+) -> Result<()> {
+    let egress = handler.transport.protocol_egress();
+    let msg = Message::EntrySync(EntrySync::ReconcileSketch(sketch));
+    if peer_connected {
+        let token = match owner_epoch {
+            Some(epoch) => Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+                requester, epoch,
+            )),
+            None => Arc::new(crate::dht::SendAdmissionToken::new()),
+        };
+        let _ = egress
+            .with_admission_token(&token)
+            .send_direct_message(msg, requester)
+            .await?;
+        return Ok(());
+    }
+    let Some(route) = watch_report_route(&handler.dht, &egress, requester)? else {
+        return Err(crate::error::Error::RelayDestinationUnreachable {
+            destination: requester,
+        });
+    };
+    let token = match (owner_epoch, route.distinct_hop.as_ref()) {
+        (Some(epoch), Some((hop, guard))) => {
+            let Some(hop_epoch) = handler.dht.commit_watched_peer_epoch(*hop, guard)? else {
+                return Ok(());
+            };
+            Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch_pair(
+                requester, epoch, *hop, hop_epoch,
+            ))
+        }
+        (Some(epoch), None) => Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+            requester, epoch,
+        )),
+        (None, _) => Arc::new(crate::dht::SendAdmissionToken::new()),
+    };
+    egress
+        .with_admission_token(&token)
+        .send_report_message_via(ctx, msg, route.hop)
+        .await
 }

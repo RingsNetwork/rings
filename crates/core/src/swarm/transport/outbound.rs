@@ -38,7 +38,6 @@ use super::delivery::ChunkSendCancelReason;
 use super::delivery::ChunkSendPermit;
 use super::delivery::ChunkSendProgress;
 use super::delivery::DeliveryProgress;
-use super::delivery::FrameTarget;
 use super::delivery::SendCompletionOutcome;
 use super::delivery::TransferStop;
 use super::AdmittedConnection;
@@ -776,12 +775,13 @@ impl OutboundWorker {
 
     /// Process a completed frame delivery event, resuming or terminating its waiting transfer.
     fn handle_delivery(&mut self, event: DeliveryEvent) {
-        let Some(transfer) = self.ready.take_waiting(event.class, event.id) else {
+        let Some(mut transfer) = self.ready.take_waiting(event.class, event.id) else {
             debug_assert!(false, "delivery must identify a waiting in-flight transfer");
             return;
         };
         match event.result {
             ChunkSendProgress::Ready(Ok(())) => {
+                transfer.item_mut().scheduled.transfer.on_frame_delivered();
                 self.ready.make_runnable(transfer);
             }
             ChunkSendProgress::Ready(Err(error)) => {
@@ -960,11 +960,7 @@ impl OutboundWorker {
                     &transfer.permit,
                     &transfer.stop,
                     transfer.detached_admission.as_ref(),
-                    FrameTarget {
-                        did: transfer.did,
-                        lane: class.channel_lane(),
-                        context,
-                    },
+                    transfer.frame_target(class, before_first_frame, context),
                 )
                 .await;
                 if self.stop.is_stop_requested() {

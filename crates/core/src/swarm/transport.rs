@@ -28,7 +28,6 @@ use crate::delegation::Delegation;
 use crate::dht::Did;
 use crate::dht::PeerRing;
 use crate::dht::StorageSyncDeliveryCursor;
-use crate::dht::StorageSyncPurpose;
 use crate::dht::VirtualNodeConfig;
 use crate::error::Error;
 use crate::error::Result;
@@ -69,8 +68,10 @@ mod peer_operation;
 mod pending;
 /// Connection readiness checks and transition notifications.
 mod readiness;
+mod repair_cooldown;
 mod rerouting;
 mod retention;
+mod reverse_repair;
 /// DHT storage lookup coordination and answer clocks.
 mod storage_lookup;
 /// Periodic and repair DHT storage synchronization.
@@ -252,8 +253,8 @@ pub struct SwarmTransport {
     /// Test builds: every payload entering the logical inbound stage; see [`InboundTap`].
     #[cfg(test)]
     inbound_tap: InboundTap,
-    /// Cursor tracking progress across incremental storage repair passes.
-    storage_repair_cursor: Mutex<Option<StorageSyncDeliveryCursor>>,
+    /// Fair rotation cursor and cooldown-only scan anchor for incremental storage repair.
+    storage_repair_cursor: Mutex<StorageRepairCursorState>,
     /// Cooldowns suppressing redundant unchanged-topology additive storage repairs.
     storage_repair_cooldowns: Mutex<StorageRepairCooldowns>,
     /// Per-peer outbound frame schedulers.
@@ -278,6 +279,14 @@ pub struct SwarmTransport {
     rng: SharedRng,
 }
 
+/// `(cursor_gen, cursor, cooldown_scan_anchor)` tracking fair storage-repair rotation and
+/// full-rotation completion fenced by `cursor_gen` against overlapping passes.
+type StorageRepairCursorState = (
+    u64,
+    Option<StorageSyncDeliveryCursor>,
+    Option<(u64, StorageSyncDeliveryCursor, i64)>,
+);
+
 /// Map from peer DID to its recorded disconnect timestamp and generation.
 type MeasuredDisconnectMap = BTreeMap<Did, MeasuredDisconnect>;
 
@@ -297,20 +306,16 @@ const CANDIDATE_DIAL_BACKOFF_MAX_MS: i64 = 300_000;
 /// Maximum number of peers retained in the candidate dial backoff map.
 const CANDIDATE_DIAL_BACKOFF_CAPACITY: usize = 64;
 
+pub(crate) use repair_cooldown::carrier_push_cooldown_key;
+pub(crate) use repair_cooldown::delivery_content_fingerprint;
+pub(crate) use repair_cooldown::CooldownRoute;
+use repair_cooldown::StorageRepairCooldowns;
+
 /// Cooldown before resending the same steady-state [`StorageSyncPurpose::AdditiveRepair`]
 /// delivery when topology has not changed.
 pub(crate) const STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS: i64 = 180_000;
 /// Maximum number of repair delivery cursors tracked in [`StorageRepairCooldowns`].
 const STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES: usize = 512;
-
-/// Per-epoch cooldown state suppressing redundant unchanged-topology additive repairs.
-#[derive(Debug, Default)]
-struct StorageRepairCooldowns {
-    /// Topology epoch for which `sent` timestamps were recorded.
-    topology_epoch: u64,
-    /// Last send timestamp (ms) keyed by destination/purpose cursor.
-    sent: BTreeMap<StorageSyncDeliveryCursor, i64>,
-}
 
 /// Backoff state for one candidate peer after consecutive dial failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -418,7 +423,7 @@ impl SwarmTransport {
             frames: Arc::default(),
             #[cfg(test)]
             inbound_tap: InboundTap::default(),
-            storage_repair_cursor: Mutex::new(None),
+            storage_repair_cursor: Mutex::new((0, None, None)),
             storage_repair_cooldowns: Mutex::new(StorageRepairCooldowns::default()),
             outbound_schedulers: OutboundSchedulers::new_with_clock(measure.clone(), clock.clone()),
             admission_watcher: payload_send::AdmissionWatcher::default(),
@@ -541,25 +546,21 @@ impl SwarmTransport {
         self.storage_repair_requested.swap(false, Ordering::AcqRel)
     }
 
-    /// Select the next fair window over stable, ordered repair delivery keys.
-    ///
-    /// Invariant: the cursor is the last scheduled delivery key, not an ordinal
-    /// in a transient list. Inserting or removing another delivery therefore
-    /// cannot silently reset progress to the same surviving item. Repair plans
-    /// are recomputed, so a deferred item remains eligible after other work.
+    /// Select the next fair window over stable, ordered repair delivery keys, returning
+    /// `(start_index, cursor_gen)` so cooldown-only scan commits fence against overlapping passes.
     pub(crate) fn storage_repair_window_start(
         &self,
         ordered: &[StorageSyncDeliveryCursor],
         window: usize,
-    ) -> Result<usize> {
-        if ordered.is_empty() || window == 0 {
-            return Ok(0);
-        }
-        let cursor = self
+    ) -> Result<(usize, u64)> {
+        let state = self
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        let start = match cursor.as_ref() {
+        if ordered.is_empty() || window == 0 {
+            return Ok((0, state.0));
+        }
+        let start = match state.1.as_ref() {
             Some(previous) => {
                 let next = ordered.partition_point(|candidate| candidate <= previous);
                 if next == ordered.len() {
@@ -570,107 +571,89 @@ impl SwarmTransport {
             }
             None => 0,
         };
-        Ok(start)
+        Ok((start, state.0))
     }
 
-    /// Advance the fair scheduling cursor after selecting one repair delivery.
+    /// Advance the fair scheduling cursor after selecting a repair delivery and clear any active
+    /// cooldown-only scan anchor.
     pub(crate) fn advance_storage_repair_cursor(
         &self,
         scheduled: StorageSyncDeliveryCursor,
     ) -> Result<()> {
-        let mut cursor = self
+        let mut state = self
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        *cursor = Some(scheduled);
+        state.0 = state.0.wrapping_add(1);
+        state.1 = Some(scheduled);
+        state.2 = None;
         Ok(())
     }
 
-    /// Whether steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` is still inside
-    /// its unchanged-topology rebroadcast cooldown at `(topology_epoch, now_ms)`.
-    ///
-    /// [`StorageSyncPurpose::OwnershipHandoff`] is never throttled, and advancing
-    /// `topology_epoch` clears all cooldown entries immediately.
-    pub(crate) fn is_storage_repair_cooled_down(
+    /// Clear any active cooldown-only scan anchor (e.g., when the repair plan becomes empty).
+    pub(crate) fn clear_storage_repair_cooldown_scan(&self) -> Result<()> {
+        let mut state = self
+            .storage_repair_cursor
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        state.0 = state.0.wrapping_add(1);
+        state.2 = None;
+        Ok(())
+    }
+
+    /// Advance the scheduling cursor across a cooldown-only scan slice `[first_examined .. next_cursor)`
+    /// fenced by `scan_fence = (plan_digest, cooldown_now_ms, min_examined_expiry_ms, expected_cursor_gen)`.
+    /// Defers without mutating state if an overlapping pass already advanced `cursor_gen`.
+    pub(crate) fn advance_storage_repair_cooldown_scan(
         &self,
-        cursor: &StorageSyncDeliveryCursor,
-        topology_epoch: u64,
-        now_ms: i64,
+        scan_fence: (u64, i64, i64, u64),
+        first_examined: StorageSyncDeliveryCursor,
+        last_examined: StorageSyncDeliveryCursor,
+        next_cursor: &StorageSyncDeliveryCursor,
     ) -> Result<bool> {
-        if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
-            return Ok(false);
-        }
-        let mut cooldowns = self
-            .storage_repair_cooldowns
+        let (plan_digest, cooldown_now_ms, min_examined_expiry_ms, expected_cursor_gen) =
+            scan_fence;
+        let mut state = self
+            .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        if cooldowns.topology_epoch != topology_epoch {
-            cooldowns.sent.clear();
-            cooldowns.topology_epoch = topology_epoch;
-            return Ok(false);
+        if state.0 != expected_cursor_gen {
+            return Ok(true);
         }
-        Ok(cooldowns.sent.get(cursor).is_some_and(|&sent_at| {
-            now_ms >= sent_at
-                && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
-        }))
-    }
-
-    /// Record that steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` was sent at
-    /// `(topology_epoch, now_ms)`, pruning expired entries and bounding table size.
-    pub(crate) fn record_storage_repair_sent(
-        &self,
-        cursor: StorageSyncDeliveryCursor,
-        topology_epoch: u64,
-        now_ms: i64,
-    ) -> Result<()> {
-        if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
-            return Ok(());
-        }
-        let mut cooldowns = self
-            .storage_repair_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        if cooldowns.topology_epoch != topology_epoch {
-            cooldowns.sent.clear();
-            cooldowns.topology_epoch = topology_epoch;
-        }
-        cooldowns.sent.retain(|_, &mut sent_at| {
-            now_ms >= sent_at
-                && now_ms.saturating_sub(sent_at) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
-        });
-        if cooldowns.sent.len() >= STORAGE_REPAIR_COOLDOWN_MAX_ENTRIES
-            && !cooldowns.sent.contains_key(&cursor)
+        state.0 = state.0.wrapping_add(1);
+        state.1 = Some(last_examined);
+        let Some((saved_digest, anchor, saved_earliest_expiry_ms)) = state.2.as_mut() else {
+            state.2 = Some((plan_digest, first_examined, min_examined_expiry_ms));
+            return Ok(true);
+        };
+        if *saved_digest != plan_digest
+            || cooldown_now_ms >= *saved_earliest_expiry_ms
+            || cooldown_now_ms >= min_examined_expiry_ms
         {
-            if let Some(oldest) = cooldowns
-                .sent
-                .iter()
-                .min_by_key(|(_, &sent_at)| sent_at)
-                .map(|(key, _)| key.clone())
-            {
-                cooldowns.sent.remove(&oldest);
-            }
+            state.2 = Some((plan_digest, first_examined, min_examined_expiry_ms));
+            return Ok(true);
         }
-        cooldowns.sent.insert(cursor, now_ms);
-        Ok(())
-    }
-
-    /// Return the current entry count in the repair cooldown table for unit tests.
-    #[cfg(test)]
-    pub(crate) fn storage_repair_cooldown_len_for_test(&self) -> Result<usize> {
-        let cooldowns = self
-            .storage_repair_cooldowns
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        Ok(cooldowns.sent.len())
+        *saved_earliest_expiry_ms = (*saved_earliest_expiry_ms).min(min_examined_expiry_ms);
+        let completed_rotation = if first_examined < *next_cursor {
+            first_examined <= *anchor && *anchor <= *next_cursor
+        } else {
+            *anchor >= first_examined || *anchor <= *next_cursor
+        };
+        if completed_rotation {
+            state.2 = None;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
     }
 
     #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
     pub(crate) fn storage_repair_cursor_for_simulation(&self) -> Result<Option<String>> {
-        let cursor = self
+        let state = self
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        Ok(cursor.as_ref().map(|cursor| format!("{cursor:?}")))
+        Ok(state.1.as_ref().map(|cursor| format!("{cursor:?}")))
     }
 
     /// The session key this node currently signs with.

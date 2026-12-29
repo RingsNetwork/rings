@@ -15,6 +15,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -81,7 +82,14 @@ mod relay_custody;
 use relay_custody::KeptRelayHold;
 use relay_custody::RelayHolderHints;
 /// Pure state transitions and planners for Rateless IBLT reconciliation (#1381).
+mod cooldown_table;
+mod reconcile_cooldowns;
+pub(crate) use cooldown_table::PeerEpochFence;
+pub(crate) use cooldown_table::SendAdmissionToken;
+pub(crate) use reconcile_cooldowns::DetachedSendWatchGuard;
+pub(crate) use reconcile_cooldowns::PeerTransitionGuard;
 mod reconcile_model;
+mod reconcile_session_commit;
 pub(crate) use reconcile_model::build_initial_reconcile_sketch;
 /// Thin effect shell binding [`reconcile_model`] to [`PeerRing`] storage and locks (#1381).
 mod relay_repair;
@@ -201,6 +209,8 @@ pub struct PeerRing {
     relay_chain_losses: Epoch,
     /// Bounded FIFO cache of active multi-round RIBLT reconciliation decoders (#1381).
     reconcile_sessions: Mutex<reconcile_model::ReconcileSessions>,
+    /// Bounded per-peer reconciliation pull cooldowns and peer topology-epoch counters.
+    reconcile_cooldowns: Mutex<reconcile_cooldowns::ReconcileCooldowns>,
 }
 
 /// Construction.
@@ -285,6 +295,7 @@ impl PeerRing {
             relay_chain_repair_due: AtomicBool::new(false),
             relay_chain_losses: Epoch::default(),
             reconcile_sessions: Mutex::new(reconcile_model::ReconcileSessions::default()),
+            reconcile_cooldowns: Mutex::new(reconcile_cooldowns::ReconcileCooldowns::default()),
         }
     }
 
@@ -439,7 +450,10 @@ impl PeerRing {
                 removals: &self.removal_storage,
                 index: &self.removal_index,
             }),
-            EntryKind::RelayMessage => self.relay_storage.as_ref().map(CarrierStore::Whole),
+            EntryKind::RelayMessage => self
+                .relay_storage
+                .as_ref()
+                .map(|store| CarrierStore::Whole(store, Some(&self.removal_index))),
         }
     }
 
@@ -447,6 +461,34 @@ impl PeerRing {
     pub(crate) fn carrier_store_for_write(&self, kind: EntryKind) -> Result<CarrierStore<'_>> {
         self.carrier_storage(kind)
             .ok_or(Error::RelayStorageUnavailable)
+    }
+
+    /// Record a committed local storage mutation in tests.
+    #[cfg(test)]
+    pub(crate) fn bump_storage_write_rev(&self) {
+        self.removal_index.bump_write_rev();
+    }
+
+    /// Monotonic local storage revision combining `removal_index.write_rev()` with every
+    /// available backend `mutation_count()`. Always preserves the local carrier-store revision
+    /// even when an attached backend does not expose external mutation tracking (`None`).
+    pub(crate) fn storage_write_rev(&self) -> u64 {
+        self.removal_index
+            .write_rev()
+            .wrapping_add(self.storage.mutation_count().unwrap_or(0))
+            .wrapping_add(self.removal_storage.mutation_count().unwrap_or(0))
+            .wrapping_add(
+                self.relay_storage
+                    .as_ref()
+                    .and_then(|store| store.mutation_count())
+                    .unwrap_or(0),
+            )
+    }
+
+    /// Await any caller-cancelled in-flight remove-side writes so `storage_write_rev` and
+    /// subsequent storage reads observe a settled state.
+    pub(crate) async fn settle_in_flight_storage_writes(&self) {
+        self.removal_index.settle_in_flight_writes().await;
     }
 }
 
@@ -477,15 +519,50 @@ impl PeerRing {
         let mut topology = self.lock_topology()?;
         let (next, outcome) = transition(&topology.state, self.now_ms());
         let successors_changed = next.state.successors != topology.state.successors;
-        let referenced_changed = next.state.referenced_peers() != topology.state.referenced_peers();
+        let old_referenced = topology.state.referenced_peers();
+        let new_referenced = next.state.referenced_peers();
+        let referenced_changed = new_referenced != old_referenced;
+        let bridged_changed = topology.state.bridged != next.state.bridged;
         let routes_changed = !next.state.routes_equal(&topology.state);
         if referenced_changed {
-            let referenced: Vec<Did> = next.state.referenced_peers().into_iter().collect();
+            let referenced: Vec<Did> = new_referenced.iter().copied().collect();
             topology.successor_sync.retain_current(&referenced);
         }
+        let membership_changed: BTreeSet<Did> = if referenced_changed || bridged_changed {
+            // Detect direct referenced-set and bridged-set membership transitions independently
+            // so a bridged owner promoted to directly referenced (or demoted back to bridged)
+            // also receives a fresh per-peer topology epoch and invalidates stale cooldowns.
+            let mut changed: BTreeSet<Did> = old_referenced
+                .symmetric_difference(&new_referenced)
+                .copied()
+                .collect();
+            if bridged_changed {
+                // Include added/removed bridged owners AND retained owners whose forwarding bridge
+                // changed so per-key push cooldowns and provisional dominance reset on bridge swap.
+                for (&owner, old_bridge) in &topology.state.bridged {
+                    if next.state.bridged.get(&owner) != Some(old_bridge) {
+                        changed.insert(owner);
+                    }
+                }
+                for (&owner, new_bridge) in &next.state.bridged {
+                    if topology.state.bridged.get(&owner) != Some(new_bridge) {
+                        changed.insert(owner);
+                    }
+                }
+            }
+            changed
+        } else {
+            BTreeSet::new()
+        };
         topology.state = next.state;
         if successors_changed {
             self.forget_next_relay_holder(None)?;
+        }
+        if !membership_changed.is_empty() {
+            // Invalidate affected peers' epochs, cooldowns, and reconcile sessions atomically
+            // under `topology -> reconcile_cooldowns -> reconcile_sessions` before releasing
+            // `topology` or advancing `topology_epoch`.
+            self.bump_peer_topology_epochs(&membership_changed)?;
         }
         if routes_changed {
             self.topology_epoch.advance();
@@ -586,7 +663,7 @@ impl PeerRing {
             (self.step(state, event), removal)
         })?;
         self.forget_relay_custody(did)?;
-        self.clear_reconcile_sessions_for_peer(did)?;
+        self.bump_peer_topology_epochs(&BTreeSet::from([did]))?;
         self.cancel_connect_lookup_for_peer(did)?;
         if chain_neighbour {
             self.relay_chain_changed();

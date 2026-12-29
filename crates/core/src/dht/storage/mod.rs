@@ -33,7 +33,7 @@ mod sync;
 /// Cleanup law: only [`StorageSyncPurpose::OwnershipHandoff`] reports can prove
 /// source-side deletion. [`StorageSyncPurpose::AdditiveRepair`] is copy-only and
 /// must never create a delete-capable ack.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub enum StorageSyncPurpose {
     /// Ownership changed and the sender may delete after a durable matching ack.
     OwnershipHandoff,
@@ -60,7 +60,7 @@ impl StorageSyncPurpose {
 /// Safety: a physical-owner receiver still validates each placement before
 /// acking, so a stale sender cannot trigger local cleanup for a key the receiver
 /// does not own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub enum StorageSyncDestination {
     /// Route to a physical node DID, then let the receiver validate entry ownership.
     PhysicalOwner(Did),
@@ -129,7 +129,7 @@ pub(crate) struct StorageSyncDelivery {
 }
 
 /// Stable identity used to continue bounded storage repair across changing plans.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct StorageSyncDeliveryCursor {
     /// Sync transition kind of the delivery.
     purpose: StorageSyncPurpose,
@@ -137,12 +137,25 @@ pub(crate) struct StorageSyncDeliveryCursor {
     destination: StorageSyncDestination,
     /// Sorted placement keys belonging to the delivery batch.
     placement_keys: Vec<Did>,
+    /// Sorted carrier identities `(placement_key, kind, entry_did)` distinguishing colliding
+    /// affine-coset carriers that share a placement key across separate singleton batches.
+    carrier_keys: Vec<(Did, u8, Did)>,
 }
 
 impl StorageSyncDeliveryCursor {
     /// Return the storage-sync purpose represented by this cursor key.
     pub(crate) const fn purpose(&self) -> StorageSyncPurpose {
         self.purpose
+    }
+
+    /// Return the wire destination represented by this cursor key.
+    pub(crate) const fn destination(&self) -> StorageSyncDestination {
+        self.destination
+    }
+
+    /// Return the sorted placement keys belonging to this delivery batch.
+    pub(crate) fn placement_keys(&self) -> &[Did] {
+        &self.placement_keys
     }
 }
 
@@ -178,6 +191,11 @@ impl StorageSyncDelivery {
         }
     }
 
+    /// Borrow the placed entries included in this delivery batch.
+    pub(crate) fn data(&self) -> &[PlacedEntry] {
+        &self.data
+    }
+
     /// Consume this delivery into the wire purpose, destination, and payload data.
     pub(crate) fn into_message_parts(
         self,
@@ -197,10 +215,17 @@ impl StorageSyncDelivery {
             .map(|placed| placed.key)
             .collect::<Vec<_>>();
         placement_keys.sort_unstable();
+        let mut carrier_keys = self
+            .data
+            .iter()
+            .map(|placed| (placed.key, placed.entry.kind as u8, placed.entry.did))
+            .collect::<Vec<_>>();
+        carrier_keys.sort_unstable();
         StorageSyncDeliveryCursor {
             purpose: self.purpose,
             destination: self.destination,
             placement_keys,
+            carrier_keys,
         }
     }
 }
@@ -243,6 +268,56 @@ impl StorageTargetSnapshot {
             referenced: self.referenced.clone(),
             vnodes: self.vnodes.with_extra_owner(peer),
         }
+    }
+
+    /// Compute a 64-bit fingerprint of the ring ownership bracket `(owner, predecessor_owner)`
+    /// for every placement key in `keys`, so `PhysicalOwner` repair cooldowns invalidate when any
+    /// membership change alters ownership or boundary predecessors of those placements while
+    /// surviving unrelated churn elsewhere on the ring.
+    pub(crate) fn ownership_fingerprint(&self, keys: &[Did]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_did = |h: &mut u64, did: Did| {
+            for byte in did.as_bytes() {
+                *h ^= u64::from(*byte);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let physical_ring: Option<Vec<Did>> = self
+            .vnodes
+            .owner_for_key(self.state.local)
+            .is_none()
+            .then(|| {
+                let mut peers: Vec<Did> = self
+                    .referenced
+                    .iter()
+                    .copied()
+                    .chain(self.state.bridged.keys().copied())
+                    .chain(std::iter::once(self.state.local))
+                    .collect();
+                peers.sort_unstable();
+                peers.dedup();
+                peers
+            });
+        for &key in keys {
+            mix_did(&mut hash, key);
+            if let Some((owner, pred)) = self.vnodes.owner_and_predecessor_for_key(key) {
+                mix_did(&mut hash, owner);
+                mix_did(&mut hash, pred);
+            } else if let Some(peers) = physical_ring.as_ref().filter(|p| !p.is_empty()) {
+                let idx = peers.partition_point(|peer| *peer < key);
+                let succ_idx = if idx < peers.len() { idx } else { 0 };
+                let pred_idx = if succ_idx == 0 {
+                    peers.len() - 1
+                } else {
+                    succ_idx - 1
+                };
+                if let (Some(&succ), Some(&pred)) = (peers.get(succ_idx), peers.get(pred_idx)) {
+                    mix_did(&mut hash, succ);
+                    mix_did(&mut hash, pred);
+                }
+            }
+        }
+        hash
     }
 
     /// Classify whether `placement_key` is owned locally or by a remote [`StorageSyncDestination`]
@@ -444,16 +519,26 @@ impl PeerRing {
         }
     }
 
-    /// Capture an atomic [`StorageTargetSnapshot`] of local topology and virtual-node ownership.
-    pub(crate) fn storage_target_snapshot(&self) -> Result<StorageTargetSnapshot> {
-        let state = self.topology_state()?;
+    /// Capture a consistent `(topology_epoch, StorageTargetSnapshot)` pair under a single
+    /// topology lock so repair cooldown synchronization never mixes a stale epoch with a newer
+    /// ownership snapshot.
+    pub(crate) fn storage_target_snapshot_with_epoch(
+        &self,
+    ) -> Result<(u64, StorageTargetSnapshot)> {
+        let (epoch, state) =
+            self.with_topology_state(|state| (self.topology_epoch().current(), state.clone()))?;
         let referenced = state.referenced_peers();
         let vnodes = self.storage_virtual_nodes_for_topology(&state);
-        Ok(StorageTargetSnapshot {
+        Ok((epoch, StorageTargetSnapshot {
             state,
             referenced,
             vnodes,
-        })
+        }))
+    }
+
+    /// Capture an atomic [`StorageTargetSnapshot`] of local topology and virtual-node ownership.
+    pub(crate) fn storage_target_snapshot(&self) -> Result<StorageTargetSnapshot> {
+        Ok(self.storage_target_snapshot_with_epoch()?.1)
     }
 
     /// Classify whether `placement_key` is owned locally or by a remote [`StorageSyncDestination`].
@@ -486,8 +571,16 @@ impl PeerRing {
         &self,
         destination: StorageSyncDestination,
     ) -> Result<Option<Did>> {
-        let state = self.topology_state()?;
-        Ok(self.next_hop_for_storage_sync_in(&state, destination))
+        match destination {
+            StorageSyncDestination::PhysicalOwner(_) => self
+                .with_topology_state(|state| self.next_hop_for_storage_sync_in(state, destination)),
+            StorageSyncDestination::PlacementKey(_) => {
+                // Take an owned topology snapshot before deriving/sorting virtual-node positions
+                // so `PlacementKey` lookups never hold the topology lock during vnode construction.
+                let state = self.topology_state()?;
+                Ok(self.next_hop_for_storage_sync_in(&state, destination))
+            }
+        }
     }
 
     /// Whether one topology snapshot proves this route now: the check of

@@ -49,6 +49,11 @@ where
     async fn count(&self) -> Result<u32> {
         self.as_ref().count().await
     }
+
+    /// `mutation_count` of the shared storage.
+    fn mutation_count(&self) -> Option<u64> {
+        self.as_ref().mutation_count()
+    }
 }
 
 /// A shared scannable storage scans and names exactly as the storage it shares.
