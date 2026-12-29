@@ -529,34 +529,29 @@ impl RemovalIndexInner {
         f(&mut accounting, &mut proof_accounting)
     }
 
+    /// Apply `record`'s logical and proof-chunk items to both accounting tables.
+    fn apply_record_pair(
+        (accounting, proof): (&mut SlotAccounting, &mut SlotAccounting),
+        record: &RemovalRecord,
+        op: fn(&mut SlotAccounting, Principal, u128),
+    ) {
+        record.items().for_each(|(p, at)| op(accounting, p, at));
+        record.proof_items().for_each(|(p, at)| op(proof, p, at));
+    }
+
     /// Discharge every logical item and packed proof chunk of `record` from both accounting tables.
     fn discharge_record(&self, record: &RemovalRecord) {
-        self.with_accounting_pair(|accounting, proof_accounting| {
-            for (principal, at) in record.items() {
-                accounting.discharge(principal, at);
-            }
-            for (principal, at) in record.proof_items() {
-                proof_accounting.discharge(principal, at);
-            }
+        self.with_accounting_pair(|a, p| {
+            Self::apply_record_pair((a, p), record, SlotAccounting::discharge)
         });
     }
 
-    /// Replace `previous` with `actual` in both accounting tables after an uncertain delete.
+    /// Replace `previous` with `actual` in both accounting tables atomically after an uncertain delete.
     fn reconcile_deleted(&self, previous: &RemovalRecord, actual: Option<&RemovalRecord>) {
-        self.with_accounting_pair(|accounting, proof_accounting| {
-            for (principal, at) in previous.items() {
-                accounting.discharge(principal, at);
-            }
-            for (principal, at) in previous.proof_items() {
-                proof_accounting.discharge(principal, at);
-            }
+        self.with_accounting_pair(|a, p| {
+            Self::apply_record_pair((a, p), previous, SlotAccounting::discharge);
             if let Some(actual) = actual {
-                for (principal, at) in actual.items() {
-                    accounting.charge(principal, at);
-                }
-                for (principal, at) in actual.proof_items() {
-                    proof_accounting.charge(principal, at);
-                }
+                Self::apply_record_pair((a, p), actual, SlotAccounting::charge);
             }
         });
     }
@@ -585,9 +580,7 @@ pub(crate) struct RemovalIndex {
 
 impl fmt::Debug for RemovalIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemovalIndex")
-            .field("inner", &self.inner)
-            .finish_non_exhaustive()
+        f.debug_struct("RemovalIndex").finish_non_exhaustive()
     }
 }
 
@@ -728,6 +721,8 @@ impl<'a> ElementSyncGuard<'a> {
 impl Drop for ElementSyncGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
+            // Conservatively bump `write_rev` on abandoned/errored writes (incl. IndexedDB).
+            self.index.bump_write_rev();
             self.finish_in_flight(self.dirty_on_drop.load(Ordering::Acquire));
         }
     }
@@ -865,25 +860,25 @@ async fn poll_in_flight_slot(writes: &mut Option<InFlightStorageOp>) {
     .await;
 }
 
-/// Bump `rev` (if present) after a `CarrierStore::Whole` mutation and map the storage result.
-fn finish_whole_op(rev: Option<&RemovalIndex>, res: rings_storage::Result<()>) -> Result<()> {
-    if let Some(index) = rev {
-        index.bump_write_rev();
+/// RAII guard bumping `write_rev` on completion, error, or cancellation of a `Whole` write.
+struct WholeWriteGuard<'a>(Option<&'a RemovalIndex>);
+impl Drop for WholeWriteGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.map(RemovalIndex::bump_write_rev);
     }
-    Ok(res?)
 }
 
 /// The store of one carrier kind: whole (relay/cache) or factored (element + remove sides).
 pub(crate) enum CarrierStore<'a> {
     /// Whole carriers, optionally bumping a revision index on write/remove (relay storage).
     Whole(&'a EntryStorage, Option<&'a RemovalIndex>),
-    /// The factored data store.
+    /// Factored data store (`elements`, `removals`, `index`).
     Factored {
-        /// The element sides.
+        /// Element sides.
         elements: &'a EntryStorage,
-        /// The remove sides.
+        /// Remove sides.
         removals: &'a Arc<RemovalStorage>,
-        /// The charge index of `removals`.
+        /// Charge index of `removals`.
         index: &'a RemovalIndex,
     },
 }
@@ -1018,7 +1013,10 @@ impl CarrierStore<'_> {
         now_ms: u128,
     ) -> Result<()> {
         let (elements, removals, index) = match self {
-            Self::Whole(store, rev) => return finish_whole_op(*rev, store.put(key, value).await),
+            Self::Whole(store, rev) => {
+                let _g = WholeWriteGuard(*rev);
+                return Ok(store.put(key, value).await?);
+            }
             Self::Factored {
                 elements,
                 removals,
@@ -1099,7 +1097,10 @@ impl CarrierStore<'_> {
     /// Pre: the caller holds the storage transition.
     pub(crate) async fn remove(&self, key: &str) -> Result<()> {
         match self {
-            Self::Whole(store, rev) => finish_whole_op(*rev, store.remove(key).await),
+            Self::Whole(store, rev) => {
+                let _g = WholeWriteGuard(*rev);
+                Ok(store.remove(key).await?)
+            }
             Self::Factored {
                 elements,
                 removals,

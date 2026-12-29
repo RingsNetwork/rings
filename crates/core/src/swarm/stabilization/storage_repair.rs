@@ -1585,12 +1585,13 @@ mod tests {
     #[cfg_attr(not(target_family = "wasm"), tokio::test)]
     async fn test_bounded_cooldown_scan_invalidates_on_storage_write_and_expiry() -> Result<()> {
         let clock = std::sync::Arc::new(crate::utils::ManualClock::new(10_000));
+        let shared_storage = std::sync::Arc::new(MemStorage::new());
         let session = DelegateeKey::new_with_seckey(&SecretKey::random())?;
         let swarm = rings_runtime::shared(
             SwarmBuilder::new(
                 0,
                 crate::tests::test_transport("stun://stun.l.google.com:19302"),
-                Box::new(MemStorage::new()),
+                Box::new(std::sync::Arc::clone(&shared_storage)),
                 session,
             )
             .clock(clock.clone())
@@ -1748,6 +1749,55 @@ mod tests {
             sel8.is_empty() && more8,
             "mid-plan storage mutation must defer instead of reporting Complete"
         );
+
+        // Case 4: mutating an already-examined placement through a shared `Arc<MemStorage>` handle
+        // advances `storage_write_rev` via `Arc::mutation_count` and invalidates scan completion.
+        let rev_before_shared = swarm.dht().storage_write_rev();
+        let (sel9, more9) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            (rev_before_shared, conn_digest),
+        )?;
+        assert!(sel9.is_empty() && more9);
+        rings_storage::KvStorageInterface::put(
+            shared_storage.as_ref(),
+            &Did::from(1u32).to_string(),
+            &live_entry(Did::from(1u32), vec![], EntryKind::Data),
+        )
+        .await?;
+        assert!(swarm.dht().storage_write_rev() > rev_before_shared);
+        let (sel10, more10) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            (rev_before_shared, conn_digest),
+        )?;
+        assert!(
+            sel10.is_empty() && more10,
+            "mutation through shared Arc<MemStorage> handle must invalidate cooldown scan"
+        );
+
+        // Colliding carriers at the same placement key with distinct entry DIDs must produce
+        // distinct repair cooldown cursors so they never overwrite each other's suppression.
+        let shared_placement = Did::from(42u32);
+        let d_a = PeerRingAction::sync_entries_for_repair(
+            StorageSyncDestination::PhysicalOwner(peer),
+            vec![PlacedEntry::new(
+                shared_placement,
+                live_entry(Did::from(1001u32), vec![], EntryKind::Data),
+            )],
+        )
+        .coalesced_storage_sync_deliveries()?;
+        let d_b = PeerRingAction::sync_entries_for_repair(
+            StorageSyncDestination::PhysicalOwner(peer),
+            vec![PlacedEntry::new(
+                shared_placement,
+                live_entry(Did::from(1002u32), vec![], EntryKind::Data),
+            )],
+        )
+        .coalesced_storage_sync_deliveries()?;
+        assert_ne!(d_a[0].cursor_key(), d_b[0].cursor_key());
         Ok(())
     }
 }

@@ -137,6 +137,9 @@ pub(crate) struct StorageSyncDeliveryCursor {
     destination: StorageSyncDestination,
     /// Sorted placement keys belonging to the delivery batch.
     placement_keys: Vec<Did>,
+    /// Sorted carrier identities `(placement_key, kind, entry_did)` distinguishing colliding
+    /// affine-coset carriers that share a placement key across separate singleton batches.
+    carrier_keys: Vec<(Did, u8, Did)>,
 }
 
 impl StorageSyncDeliveryCursor {
@@ -212,10 +215,17 @@ impl StorageSyncDelivery {
             .map(|placed| placed.key)
             .collect::<Vec<_>>();
         placement_keys.sort_unstable();
+        let mut carrier_keys = self
+            .data
+            .iter()
+            .map(|placed| (placed.key, placed.entry.kind as u8, placed.entry.did))
+            .collect::<Vec<_>>();
+        carrier_keys.sort_unstable();
         StorageSyncDeliveryCursor {
             purpose: self.purpose,
             destination: self.destination,
             placement_keys,
+            carrier_keys,
         }
     }
 }
