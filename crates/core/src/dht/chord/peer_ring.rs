@@ -129,7 +129,7 @@ pub struct PeerRing {
     /// Persistent replicated-entry storage of the data namespace: the element sides of the
     /// overlay's replicated topics, rebuildable from their replicas, which its budget may evict
     /// (see `chord::carrier_store`).
-    pub(crate) storage: EntryStorage,
+    pub(crate) storage: Arc<EntryStorage>,
     /// The remove sides of the data namespace (#920): a `RecordAuthority::Retained` store, which
     /// refuses and never evicts, given by [`Self::with_removal_storage`]; an in-memory one until
     /// then, whose loss at a restart makes this node a fresh replica (removal-stability paper,
@@ -262,7 +262,7 @@ impl PeerRing {
             did,
             topology,
             successor_capacity: succ_max,
-            storage,
+            storage: Arc::new(storage),
             removal_storage: Arc::new(Box::new(MemStorage::new())),
             removal_index: RemovalIndex::new(TableAccounting::new(REMOVAL_SHARES)),
             edges,
@@ -469,6 +469,12 @@ impl PeerRing {
     /// Return the monotonic committed data-storage write revision.
     pub(crate) fn storage_write_rev(&self) -> u64 {
         self.removal_index.write_rev()
+    }
+
+    /// Await any caller-cancelled in-flight carrier writes so `storage_write_rev` and subsequent
+    /// storage reads observe a settled state.
+    pub(crate) async fn settle_in_flight_storage_writes(&self) {
+        self.removal_index.settle_in_flight_writes().await;
     }
 }
 

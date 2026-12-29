@@ -625,7 +625,10 @@ impl SwarmTransport {
             state.2 = Some((plan_digest, first_examined, min_examined_expiry_ms));
             return Ok(true);
         };
-        if *saved_digest != plan_digest || cooldown_now_ms >= *saved_earliest_expiry_ms {
+        if *saved_digest != plan_digest
+            || cooldown_now_ms >= *saved_earliest_expiry_ms
+            || cooldown_now_ms >= min_examined_expiry_ms
+        {
             state.2 = Some((plan_digest, first_examined, min_examined_expiry_ms));
             return Ok(true);
         }

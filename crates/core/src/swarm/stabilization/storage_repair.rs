@@ -210,41 +210,46 @@ impl Stabilizer {
                 .advance_storage_repair_cursor(last.cursor_key())?;
             return Ok((selected, false));
         }
+        // If storage or topology mutated during planning/filtering, or any stamp in the current
+        // slice already expired while fingerprinting the rest of the window, clear the saved scan
+        // anchor and defer instead of reporting `Complete` (both for partial and full plans).
+        let current_slice_expired =
+            cooldown_window.is_some_and(|(cooldown_now, min_exp)| cooldown_now >= min_exp);
+        let mutated_during_pass = self.dht.storage_write_rev() != storage_rev
+            || self.dht.topology_epoch().current() != topology_epoch
+            || current_slice_expired;
         let has_unexamined = match (first_examined, last_examined) {
+            (_, Some(last)) if mutated_during_pass => {
+                self.transport.advance_storage_repair_cursor(last)?;
+                true
+            }
             (Some(first), Some(last)) if examined < total => {
-                // If storage mutated while planning/reading (including `retire_unless_live`
-                // write-backs), invalidate any saved scan anchor and defer instead of completing.
-                if self.dht.storage_write_rev() != storage_rev {
-                    self.transport.advance_storage_repair_cursor(last)?;
-                    true
-                } else {
-                    // Bind scan progress to the ordered plan, topology epoch, committed storage
-                    // revision, and peer-epoch generation so content/ownership/route changes reset
-                    // the scan without hashing unexamined deliveries.
-                    let plan_digest = {
-                        use std::hash::Hash;
-                        use std::hash::Hasher;
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        ordered.hash(&mut hasher);
-                        topology_epoch.hash(&mut hasher);
-                        storage_rev.hash(&mut hasher);
-                        self.dht.peer_epoch_generation()?.hash(&mut hasher);
-                        hasher.finish()
-                    };
-                    let (cooldown_now_ms, min_expiry_ms) =
-                        cooldown_window.unwrap_or((now_ms, i64::MAX));
-                    let next_idx = (start + examined) % total;
-                    match ordered.get(next_idx) {
-                        Some(next_cursor) => self.transport.advance_storage_repair_cooldown_scan(
-                            (plan_digest, cooldown_now_ms, min_expiry_ms, cursor_gen),
-                            first,
-                            last,
-                            next_cursor,
-                        )?,
-                        None => {
-                            self.transport.advance_storage_repair_cursor(last)?;
-                            false
-                        }
+                // Bind scan progress to the ordered plan, topology epoch, committed storage
+                // revision, and peer-epoch generation so content/ownership/route changes reset
+                // the scan without hashing unexamined deliveries.
+                let plan_digest = {
+                    use std::hash::Hash;
+                    use std::hash::Hasher;
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    ordered.hash(&mut hasher);
+                    topology_epoch.hash(&mut hasher);
+                    storage_rev.hash(&mut hasher);
+                    self.dht.peer_epoch_generation()?.hash(&mut hasher);
+                    hasher.finish()
+                };
+                let (cooldown_now_ms, min_expiry_ms) =
+                    cooldown_window.unwrap_or((now_ms, i64::MAX));
+                let next_idx = (start + examined) % total;
+                match ordered.get(next_idx) {
+                    Some(next_cursor) => self.transport.advance_storage_repair_cooldown_scan(
+                        (plan_digest, cooldown_now_ms, min_expiry_ms, cursor_gen),
+                        first,
+                        last,
+                        next_cursor,
+                    )?,
+                    None => {
+                        self.transport.advance_storage_repair_cursor(last)?;
+                        false
                     }
                 }
             }
@@ -840,8 +845,10 @@ impl Stabilizer {
             redundancy = self.transport.storage_redundancy(),
             "STABILIZATION repair_storage start"
         );
-        // Capture committed storage revision BEFORE reading storage for handoff/republish so any
-        // mutation committing during or after this snapshot invalidates bounded cooldown scans.
+        // Settle any caller-cancelled in-flight carrier writes, then capture committed storage
+        // revision BEFORE reading storage for handoff/republish so any mutation committing during
+        // or after this snapshot invalidates bounded cooldown scans.
+        self.dht.settle_in_flight_storage_writes().await;
         let storage_rev = self.dht.storage_write_rev();
         let handoff = match self.dht.with_topology_state(topology::successor_head)? {
             Some(head) => self.dht.sync_entries_with_successor(head).await?,
