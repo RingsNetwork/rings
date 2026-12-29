@@ -302,11 +302,15 @@ impl Drop for CommitWatch {
         self.transaction.set_onerror(None);
         self.transaction.set_onabort(None);
         if !self.settled {
-            self.transaction.abort().ok();
-            // Conservative fallback if the transaction raced commit before `abort()` took effect;
-            // `take()` guarantees a transaction whose `oncomplete` already fired is never counted twice.
-            if let Some(m) = self.mutation_publish.as_ref().and_then(|cell| cell.take()) {
-                m.fetch_add(1, std::sync::atomic::Ordering::Release);
+            // `abort()` returns `Ok(())` when the transaction was still active/inactive and is
+            // guaranteed to roll back all writes; it returns `Err(_)` only if the transaction
+            // already reached committing/finished, in which case we conservatively publish once.
+            if self.transaction.abort().is_err() {
+                if let Some(m) = self.mutation_publish.as_ref().and_then(|cell| cell.take()) {
+                    m.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+            } else if let Some(cell) = &self.mutation_publish {
+                cell.set(None);
             }
         }
     }

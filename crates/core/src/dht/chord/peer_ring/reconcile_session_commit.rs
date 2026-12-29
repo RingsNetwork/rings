@@ -727,11 +727,11 @@ impl ReconcileCooldowns {
                 self.peeling_resume_cursors
                     .retain(|k, _| sessions.entries.contains_key(k));
                 self.peeling_resume_cursors.insert(key, confirmed_entry);
-            } else {
-                self.peeling_resume_cursors.remove(&key);
+            } else if self.peeling_resume_cursors.remove(&key).is_some() {
+                self.trim_overflow_peer_epochs();
             }
-        } else {
-            self.peeling_resume_cursors.remove(&key);
+        } else if self.peeling_resume_cursors.remove(&key).is_some() {
+            self.trim_overflow_peer_epochs();
         }
     }
 

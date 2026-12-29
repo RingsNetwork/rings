@@ -148,17 +148,21 @@ pub(super) struct ReconcileCooldowns {
 }
 
 impl ReconcileCooldowns {
-    /// Evict oldest `peer_epochs` entries down to `max_len`, skipping peers currently pinned by
-    /// an active [`PeerTransitionGuard`] or an unsettled pending cursor transition so unrelated
-    /// peer churn never evicts an in-flight epoch or drops a needed cursor rollback.
+    /// Evict oldest idle `peer_epochs` entries down to `max_len`, keeping peers pinned by
+    /// in-flight watchers, unsettled pending cursor chains, or active `peeling_resume_cursors`.
     pub(super) fn evict_idle_peer_epochs(&mut self, max_len: usize) {
         let mut deferred = Vec::new();
         while self.peer_epochs.len() > max_len {
             let Some(oldest) = self.peer_epoch_order.pop_front() else {
                 break;
             };
+            let has_resume = self
+                .peeling_resume_cursors
+                .keys()
+                .any(|&(p, _)| p == oldest);
             if self.in_flight_watchers.contains_key(&oldest)
                 || self.pending_cursor_chains.has_pending_for_peer(oldest)
+                || has_resume
             {
                 deferred.push(oldest);
                 continue;
@@ -173,13 +177,12 @@ impl ReconcileCooldowns {
         }
     }
 
-    /// Trim any temporary `peer_epochs` overflow down to [`MAX_PEER_TOPOLOGY_EPOCHS`].
+    /// Trim temporary `peer_epochs` overflow down to [`MAX_PEER_TOPOLOGY_EPOCHS`].
     pub(super) fn trim_overflow_peer_epochs(&mut self) {
         self.evict_idle_peer_epochs(MAX_PEER_TOPOLOGY_EPOCHS);
     }
 
-    /// Allocate a fresh globally unique non-zero epoch for `peer`, evicting the oldest idle peer
-    /// if at cap.
+    /// Allocate a fresh globally unique non-zero epoch for `peer`, evicting idle peers at cap.
     fn insert_fresh_peer_epoch(&mut self, peer: Did) -> u64 {
         self.next_peer_epoch = self.next_peer_epoch.saturating_add(1);
         let next = self.next_peer_epoch;
@@ -193,16 +196,15 @@ impl ReconcileCooldowns {
         next
     }
 
-    /// Return the current non-zero topology epoch for `peer`, allocating a fresh unique epoch if
-    /// `peer` has not been observed (or was evicted), so evicted epochs can never be reused.
+    /// Return `peer`'s current non-zero topology epoch, allocating a fresh unique one if absent.
     pub(super) fn peer_topology_epoch(&mut self, peer: Did) -> u64 {
-        if let Some(&epoch) = self.peer_epochs.get(&peer) {
-            return epoch;
-        }
-        self.insert_fresh_peer_epoch(peer)
+        self.peer_epochs
+            .get(&peer)
+            .copied()
+            .unwrap_or_else(|| self.insert_fresh_peer_epoch(peer))
     }
 
-    /// Return `peer`'s currently active epoch if present, without allocating on eviction.
+    /// Return `peer`'s active epoch if present, without allocating on eviction.
     pub(super) fn active_peer_epoch(&self, peer: Did) -> Option<u64> {
         self.peer_epochs.get(&peer).copied()
     }
@@ -210,8 +212,7 @@ impl ReconcileCooldowns {
     /// Register an ephemeral per-peer transition flag without allocating a retained epoch slot.
     fn register_peer_watcher(&mut self, peer: Did) -> (u64, Arc<AtomicBool>) {
         self.next_watcher_id = self.next_watcher_id.saturating_add(1);
-        let id = self.next_watcher_id;
-        let flag = Arc::new(AtomicBool::new(false));
+        let (id, flag) = (self.next_watcher_id, Arc::new(AtomicBool::new(false)));
         self.in_flight_watchers
             .entry(peer)
             .or_default()
@@ -219,15 +220,12 @@ impl ReconcileCooldowns {
         (id, flag)
     }
 
-    /// Remove an expired watcher registration, drop the peer bucket once empty, and trim any
-    /// temporary epoch-table overflow now that the peer is idle.
+    /// Remove an expired watcher, drop the bucket once empty, and trim any epoch-table overflow.
     pub(super) fn unwatch_peer_transitions(&mut self, peer: Did, id: u64) {
-        let remove_bucket = if let Some(watchers) = self.in_flight_watchers.get_mut(&peer) {
-            watchers.retain(|(wid, _)| *wid != id);
-            watchers.is_empty()
-        } else {
-            false
-        };
+        let remove_bucket = self.in_flight_watchers.get_mut(&peer).is_some_and(|w| {
+            w.retain(|(wid, _)| *wid != id);
+            w.is_empty()
+        });
         if remove_bucket {
             self.in_flight_watchers.remove(&peer);
             if self.peer_epochs.len() > MAX_PEER_TOPOLOGY_EPOCHS {
