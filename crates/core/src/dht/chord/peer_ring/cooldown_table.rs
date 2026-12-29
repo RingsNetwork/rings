@@ -328,6 +328,8 @@ struct CooldownEntry {
     hop_epoch: Option<(Did, u64)>,
     /// Latest confirmed (non-revocable) send timestamp (ms).
     confirmed_at_ms: u128,
+    /// Monotonic LRU generation for entries in `overflow` (ignored for `primary` entries).
+    overflow_gen: u64,
 }
 
 impl CooldownEntry {
@@ -337,6 +339,7 @@ impl CooldownEntry {
             owner_epoch,
             hop_epoch,
             confirmed_at_ms,
+            overflow_gen: 0,
         }
     }
 
@@ -438,8 +441,11 @@ pub(super) struct TwoTierCooldownTable<
     overflow: BTreeMap<CooldownKey, CooldownEntry>,
     /// Lower bound on the earliest `now_ms` at which any `overflow` entry can expire (`None` = unknown).
     overflow_next_expiry_ms: Option<u128>,
-    /// Insertion-order queue bounding `overflow` in O(1).
-    overflow_order: VecDeque<CooldownKey>,
+    /// Generational LRU queue bounding `overflow` in amortized O(1) while moving refreshed hot
+    /// keys to the back so a 512-key batch never evicts its own newly confirmed cooldowns.
+    overflow_order: VecDeque<(u64, CooldownKey)>,
+    /// Monotonic generation counter stamped on overflow inserts and refreshes.
+    overflow_gen: u64,
     /// Index from pending detached `send_id` to its recorded cooldown keys and timestamp.
     ///
     /// Preserved until terminal settlement (`confirm_send`, `revoke_send`, or `clear_peers`),
@@ -461,6 +467,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             overflow: BTreeMap::new(),
             overflow_next_expiry_ms: None,
             overflow_order: VecDeque::new(),
+            overflow_gen: 0,
             pending_index: BTreeMap::new(),
             pending_by_key: BTreeMap::new(),
         }
@@ -521,8 +528,9 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 !peers.contains(&p) && hop.is_none_or(|h| !peers.contains(&h))
             });
             if self.overflow.len() != before {
-                self.overflow_order
-                    .retain(|key| self.overflow.contains_key(key));
+                self.overflow_order.retain(|&(gen, k)| {
+                    self.overflow.get(&k).is_some_and(|e| e.overflow_gen == gen)
+                });
             }
             if self.overflow.is_empty() {
                 self.overflow_next_expiry_ms = None;
@@ -571,19 +579,33 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             });
             self.overflow_next_expiry_ms = earliest;
             if self.overflow.len() != before {
-                self.overflow_order
-                    .retain(|k| self.overflow.contains_key(k));
+                self.overflow_order.retain(|&(gen, k)| {
+                    self.overflow.get(&k).is_some_and(|e| e.overflow_gen == gen)
+                });
             }
         }
         while self.overflow.len() >= OVERFLOW_CAP {
-            let Some(oldest) = self.overflow_order.pop_front() else {
+            let Some((gen, oldest)) = self.overflow_order.pop_front() else {
                 break;
             };
-            self.overflow.remove(&oldest);
+            if self
+                .overflow
+                .get(&oldest)
+                .is_some_and(|existing| existing.overflow_gen == gen)
+            {
+                self.overflow.remove(&oldest);
+            }
         }
+        self.overflow_gen = self.overflow_gen.wrapping_add(1);
+        let mut entry = entry;
+        entry.overflow_gen = self.overflow_gen;
         self.note_overflow_expiry(&entry);
-        self.overflow_order.push_back(key);
+        self.overflow_order.push_back((entry.overflow_gen, key));
         self.overflow.insert(key, entry);
+        if self.overflow_order.len() > OVERFLOW_CAP.saturating_mul(4) {
+            self.overflow_order
+                .retain(|&(gen, k)| self.overflow.get(&k).is_some_and(|e| e.overflow_gen == gen));
+        }
     }
 
     /// Return whether `(peer, key, expected_hop)` has an active cooldown at `now_ms` for `current_epoch`.
@@ -650,8 +672,16 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
             self.primary_next_expiry_ms = self.primary_next_expiry_ms.map(|p| p.min(exp));
         } else if let Some(existing) = self.overflow.get_mut(&key) {
             existing.record_confirmed(stamp_ms, owner_epoch, hop_epoch);
+            self.overflow_gen = self.overflow_gen.wrapping_add(1);
+            existing.overflow_gen = self.overflow_gen;
             let exp = existing.expiry_ms(COOLDOWN_MS);
             self.overflow_next_expiry_ms = self.overflow_next_expiry_ms.map(|p| p.min(exp));
+            self.overflow_order.push_back((self.overflow_gen, key));
+            if self.overflow_order.len() > OVERFLOW_CAP.saturating_mul(4) {
+                self.overflow_order.retain(|&(gen, k)| {
+                    self.overflow.get(&k).is_some_and(|e| e.overflow_gen == gen)
+                });
+            }
         } else {
             self.maybe_prune_primary(now_ms);
             let entry = CooldownEntry::new(stamp_ms, owner_epoch, hop_epoch);

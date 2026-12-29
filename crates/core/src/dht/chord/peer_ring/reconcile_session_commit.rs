@@ -553,14 +553,14 @@ impl ReconcileCooldowns {
     }
 
     /// Expire any pending fallback-cursor transitions for `key` older than
-    /// [`RECONCILE_SESSION_IDLE_TTL_MS`] or whose forwarding report route differs from
-    /// `current_report_hop` / has transitioned, revoking their provisional pull cooldowns and
-    /// rolling back the stalled/stale tail transition in `sessions`.
+    /// [`RECONCILE_SESSION_IDLE_TTL_MS`] or whose forwarding report hop has transitioned, revoking
+    /// their provisional pull cooldowns and rolling back the stalled/stale tail transition in
+    /// `sessions`. Does NOT cancel a still-live send on an alternate hop (route switches unblock
+    /// via `has_unexpired_pending_cursor_transition` without mutating live sibling sends).
     pub(super) fn expire_pending_cursor_transitions(
         &mut self,
         key: (Did, ReconcileScope),
         sessions: &mut ReconcileSessions,
-        current_report_hop: Option<Did>,
         sample: CooldownSample,
     ) -> bool {
         let now_ms = self.elapsed_clock.advance(sample);
@@ -570,9 +570,7 @@ impl ReconcileCooldowns {
             now_ms,
             RECONCILE_SESSION_IDLE_TTL_MS,
             |hop_epoch| {
-                hop_epoch.map(|(hop, _)| hop) != current_report_hop
-                    || hop_epoch
-                        .is_some_and(|(hop, epoch)| peer_epochs.get(&hop).copied() != Some(epoch))
+                hop_epoch.is_some_and(|(hop, epoch)| peer_epochs.get(&hop).copied() != Some(epoch))
             },
         );
         for send_id in outcome.cancelled_send_ids {
@@ -587,24 +585,25 @@ impl ReconcileCooldowns {
         restore_tail_cursor_transition(sessions, key, expired_tail)
     }
 
-    /// Return the preserved fallback resume cursor for an active `Peeling` session under
-    /// cursor-table saturation, if any.
+    /// Return the preserved fallback resume cursor for an active retry session (`Peeling` or
+    /// initial `Fallback` retry) under cursor-table saturation, if any.
     pub(super) fn peeling_resume_cursor(&self, key: &(Did, ReconcileScope)) -> Option<Did> {
         self.peeling_resume_cursors.get(key).copied().flatten()
     }
 
-    /// Preserve a saturation-only confirmed fallback frontier across a `Peeling` restart (tracking
-    /// `None` as well when a first-page `None -> B` advance is still pending so late confirmation
-    /// can populate `B`), and clear it once the active session leaves `Peeling`.
+    /// Preserve a saturation-only confirmed fallback frontier across any non-superseding retry
+    /// `Store` (`Peeling` or initial `Fallback` retry, including `None` when a first-page
+    /// `None -> B` advance is still pending so late confirmation populates `B`), and clear it on
+    /// confirmed superseding transitions.
     fn sync_peeling_resume_cursor(
         &mut self,
         key: (Did, ReconcileScope),
-        is_peeling_store: bool,
+        is_non_superseding_store: bool,
         prev_cursor: Option<Did>,
         prev_active_fallback: Option<ActiveFallbackSnapshot>,
         sessions: &ReconcileSessions,
     ) {
-        if is_peeling_store {
+        if is_non_superseding_store {
             if prev_cursor.is_none() {
                 let confirmed_after = self
                     .confirmed_resume_cursor(&key)
@@ -617,10 +616,7 @@ impl ReconcileCooldowns {
                     self.peeling_resume_cursors.remove(&key);
                 }
             }
-        } else if !matches!(
-            sessions.entries.get(&key).map(|s| &s.phase),
-            Some(SessionPhase::Peeling(_))
-        ) {
+        } else {
             self.peeling_resume_cursors.remove(&key);
         }
     }
@@ -696,23 +692,18 @@ impl PeerRing {
             .reconcile_sessions
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
-        if cooldowns.expire_pending_cursor_transitions(
-            *session_key,
-            &mut sessions,
-            current_report_hop,
-            sample,
-        ) {
+        if cooldowns.expire_pending_cursor_transitions(*session_key, &mut sessions, sample) {
             cooldowns.bump_session_revision(*session_key);
         }
         // Resolve the confirmed resume frontier BEFORE `precheck_sketch` so both nonzero
-        // changed-fingerprint fallback restarts and post-TTL peeling restarts after saturation
-        // rollback use the confirmed cursor (never a speculative pending cursor or `None`).
+        // changed-fingerprint fallback restarts and post-TTL peeling/fallback retries after
+        // saturation rollback use the confirmed cursor (with late-confirmed `peeling_resume_cursor`
+        // taking precedence over an older initial-retry `active_fallback_after`).
         let resume_after = cooldowns
             .confirmed_resume_cursor(session_key)
             .unwrap_or_else(|| {
                 sessions
                     .fallback_cursor(session_key)
-                    .or_else(|| active_fallback_after(&sessions, session_key))
                     .or_else(|| {
                         sessions
                             .entries
@@ -720,6 +711,7 @@ impl PeerRing {
                             .then(|| cooldowns.peeling_resume_cursor(session_key))
                             .flatten()
                     })
+                    .or_else(|| active_fallback_after(&sessions, session_key))
             });
         let precheck =
             reconcile_model::precheck_sketch(&sessions, session_key, sketch, resume_after, now_ms)?;
@@ -783,10 +775,9 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         let is_unchanged = matches!(deferred.effect, SessionEffect::Unchanged);
-        let is_peeling_store = matches!(deferred.effect, SessionEffect::Store {
-            phase: SessionPhase::Peeling(_),
-            ..
-        });
+        let supersedes = effect_supersedes_fallback_cursor(&deferred.effect);
+        let is_non_superseding_store =
+            matches!(deferred.effect, SessionEffect::Store { .. }) && !supersedes;
         let prev_cursor = sessions.fallback_cursor(&deferred.session_key);
         let prev_peeling_resume = cooldowns.peeling_resume_cursor(&deferred.session_key);
         let prev_active_fallback =
@@ -797,14 +788,13 @@ impl PeerRing {
             cooldowns.bump_session_revision(deferred.session_key);
         }
         let pending_token = token.filter(|t| !t.is_admitted());
-        let supersedes = effect_supersedes_fallback_cursor(&deferred.effect);
         if pending_token.is_none() && supersedes {
             cooldowns.invalidate_pending_cursor_rollbacks(deferred.session_key);
         }
         sessions.apply(deferred.session_key, deferred.pinned, deferred.effect);
         cooldowns.sync_peeling_resume_cursor(
             deferred.session_key,
-            is_peeling_store,
+            is_non_superseding_store,
             prev_cursor,
             prev_active_fallback,
             &sessions,

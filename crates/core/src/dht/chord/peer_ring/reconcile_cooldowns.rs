@@ -1231,7 +1231,7 @@ mod tests {
             now_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS - 1,
             allow_rollback_rebase: false,
         };
-        assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, None, before_ttl));
+        assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, before_ttl));
         assert!(cooldowns.has_pending_cursor_transition(&key));
         assert!(!stalled_send.is_cancelled());
         assert_eq!(sessions.fallback_cursor(&key), Some(stalled_cursor));
@@ -1243,7 +1243,7 @@ mod tests {
             now_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS,
             allow_rollback_rebase: false,
         };
-        assert!(cooldowns.expire_pending_cursor_transitions(key, &mut sessions, None, at_ttl));
+        assert!(cooldowns.expire_pending_cursor_transitions(key, &mut sessions, at_ttl));
         assert!(!cooldowns.has_pending_cursor_transition(&key));
         assert!(stalled_send.is_cancelled());
         assert_eq!(sessions.fallback_cursor(&key), Some(prev_cursor));
@@ -1834,6 +1834,93 @@ mod tests {
             )
             .unwrap()
             .is_none());
+
+        // Fallback-retry case: when a claimed `cursor_a -> cursor_b` advance outlives TTL and a
+        // retry installs an initial `Fallback` session at `cursor_a`, late confirmation of
+        // `cursor_b` MUST still propagate `cursor_b` so the next precheck resumes at `cursor_b`.
+        {
+            let mut sessions = ring.reconcile_sessions.lock().unwrap();
+            sessions.apply(
+                key,
+                false,
+                super::super::reconcile_model::SessionEffect::Store {
+                    remote_fingerprint: post_ttl_offer.fingerprint,
+                    phase: SessionPhase::Fallback {
+                        expected_after: Some(cursor_a),
+                        pages_remaining: 63,
+                    },
+                    updated_at_ms: 500_000,
+                },
+            );
+        }
+        let rev_fb_retry = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let fb_retry_tok = Arc::new(SendAdmissionToken::new());
+        let fb_adv_deferred = super::super::reconcile_session_commit::DeferredReconcileSession {
+            session_key: key,
+            pinned: false,
+            origin_epoch,
+            report_hop_epoch: None,
+            expected_session_revision: rev_fb_retry,
+            effect: super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: post_ttl_offer.fingerprint,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(cursor_b),
+                    pages_remaining: 62,
+                },
+                updated_at_ms: 500_000,
+            },
+        };
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(fb_adv_deferred),
+                (&[], 500_000),
+                Some(&fb_retry_tok),
+            )
+            .unwrap());
+        assert_eq!(fb_retry_tok.try_claim_first_frame(), Some(true));
+        let rev_init_fb = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let init_fb_retry = super::super::reconcile_session_commit::DeferredReconcileSession {
+            session_key: key,
+            pinned: false,
+            origin_epoch,
+            report_hop_epoch: None,
+            expected_session_revision: rev_init_fb,
+            effect: super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: post_ttl_offer.fingerprint,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(cursor_a),
+                    pages_remaining: 64,
+                },
+                updated_at_ms: 500_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+            },
+        };
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(init_fb_retry),
+                (&[], 500_000 + RECONCILE_SESSION_IDLE_TTL_MS),
+                None,
+            )
+            .unwrap());
+        ring.on_detached_send_admitted(Some(&fb_retry_tok)).unwrap();
+        let (_, resume_after_fb_confirm, _) = ring
+            .precheck_reconcile_sketch(
+                &key,
+                &followup_changed,
+                origin_epoch,
+                None,
+                500_000 + RECONCILE_SESSION_IDLE_TTL_MS + 100,
+            )
+            .unwrap()
+            .expect("fallback after late confirmation over initial fallback retry must proceed");
+        assert_eq!(resume_after_fb_confirm, Some(cursor_b));
     }
 
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
@@ -2053,6 +2140,35 @@ mod tests {
         for &k in &full_page {
             assert!(cooldowns_full_page.is_peer_entry_push_cooled_down(peer, k, None, t0));
         }
+
+        // Refreshing the oldest overflow key in a subsequent confirmed batch that also inserts a
+        // new overflow key must move the refreshed key to the back of LRU so it is NOT evicted.
+        let oldest_page_key = full_page[0];
+        let extra_new_key = Did::from(0xE000_0001u32);
+        let t_refresh = CooldownSample {
+            now_ms: t0.now_ms + 1_000,
+            allow_rollback_rebase: false,
+        };
+        cooldowns_full_page.record_peer_entry_pushes_sent(
+            peer,
+            &[oldest_page_key, extra_new_key],
+            t_refresh,
+            ep_fp,
+            None,
+            None,
+        );
+        assert!(cooldowns_full_page.is_peer_entry_push_cooled_down(
+            peer,
+            oldest_page_key,
+            None,
+            t_refresh
+        ));
+        assert!(cooldowns_full_page.is_peer_entry_push_cooled_down(
+            peer,
+            extra_new_key,
+            None,
+            t_refresh
+        ));
     }
 
     /// At the TTL boundary, a token already marked `ADMITTED` (before `on_detached_send_admitted`
@@ -2092,7 +2208,7 @@ mod tests {
             now_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS,
             allow_rollback_rebase: false,
         };
-        assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, None, at_ttl));
+        assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, at_ttl));
         assert!(!cooldowns.has_pending_cursor_transition(&key));
         assert_eq!(sessions.fallback_cursor(&key), Some(delivered_cursor));
 
@@ -2135,7 +2251,7 @@ mod tests {
             now_ms: at_ttl.now_ms + RECONCILE_SESSION_IDLE_TTL_MS,
             allow_rollback_rebase: false,
         };
-        assert!(!cooldowns.expire_pending_cursor_transitions(key2, &mut sessions, None, at_ttl2));
+        assert!(!cooldowns.expire_pending_cursor_transitions(key2, &mut sessions, at_ttl2));
         assert!(cooldowns.has_pending_cursor_transition(&key2));
         assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key2, None, at_ttl2));
         assert_eq!(sessions.fallback_cursor(&key2), Some(delivered_cursor));
@@ -2305,18 +2421,16 @@ mod tests {
         assert!(cooldowns.is_divergent_pull_cooled_down(origin, pulled_key, Some(hop), at_ttl2));
         assert!(cooldowns.has_unexpired_pending_cursor_transition(&key3, Some(hop), at_ttl2));
         // Switching to a replacement route (`hop2` or direct `None`) while `hop`'s epoch is still
-        // valid immediately unblocks the replacement route without waiting for TTL!
+        // valid immediately unblocks the replacement route without cancelling the live send on `hop`.
         let hop2 = Did::from(0x4Au32);
         assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key3, Some(hop2), at_ttl2));
         assert!(!cooldowns.has_unexpired_pending_cursor_transition(&key3, None, at_ttl2));
-        // Expiring due to route switch cancels the pending transition AND revokes its provisional
-        // divergent-pull cooldown under the same lock so switching back does not suppress pulls.
-        assert!(cooldowns.expire_pending_cursor_transitions(
-            key3,
-            &mut sessions,
-            Some(hop2),
-            at_ttl2
-        ));
+        assert!(!cooldowns.expire_pending_cursor_transitions(key3, &mut sessions, at_ttl2));
+        assert!(!relayed_tok.is_cancelled());
+        // Departing `hop` invalidates `hop_ep` -> `expire_pending_cursor_transitions` immediately
+        // cancels the pending transition AND revokes its provisional divergent-pull cooldown.
+        cooldowns.bump_peer_epochs(&BTreeSet::from([hop]));
+        assert!(cooldowns.expire_pending_cursor_transitions(key3, &mut sessions, at_ttl2));
         assert!(relayed_tok.is_cancelled());
         assert!(!cooldowns.has_pending_cursor_transition(&key3));
         assert_eq!(sessions.fallback_cursor(&key3), Some(prev_cursor));
