@@ -108,18 +108,16 @@ impl Stabilizer {
     async fn handle_storage_repair_action(
         &self,
         act: PeerRingAction,
-        snapshot_fence: (u64, (u64, bool), u64),
+        snapshot_fence: (u64, u64, u64),
     ) -> Result<StorageRepairOutcome> {
         let (topology_epoch, storage_rev, connected_digest) = snapshot_fence;
         let now_ms = self.transport.now_ms_i64();
-        let (deliveries, has_unexamined) = self
-            .select_eligible_repair_window(
-                act.coalesced_storage_sync_deliveries()?,
-                topology_epoch,
-                now_ms,
-                (storage_rev, connected_digest),
-            )
-            .await?;
+        let (deliveries, has_unexamined) = self.select_eligible_repair_window(
+            act.coalesced_storage_sync_deliveries()?,
+            topology_epoch,
+            now_ms,
+            (storage_rev, connected_digest),
+        )?;
         if deliveries.is_empty() {
             tracing::debug!(
                 target: "rings_core::dht::stabilization",
@@ -189,39 +187,20 @@ impl Stabilizer {
         storage_rev: u64,
         connected_digest: u64,
     ) -> bool {
-        self.dht.storage_write_rev().0 != storage_rev
+        self.dht.storage_write_rev() != storage_rev
             || self.dht.topology_epoch().current() != topology_epoch
             || self.current_connected_peers_digest() != connected_digest
     }
 
-    /// Digest binding cooldown-only scan progress to the ordered plan, revisions, and optional
-    /// content digest (for untracked storage backends whose `mutation_count()` returns `None`).
+    /// Digest binding cooldown-only scan progress to the ordered plan and revision fence.
     fn repair_plan_digest(
         ordered: &[crate::dht::StorageSyncDeliveryCursor],
         revisions: (u64, u64, u64, u64, u64),
-        content_digest: Option<u64>,
     ) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         ordered.hash(&mut hasher);
         revisions.hash(&mut hasher);
-        content_digest.hash(&mut hasher);
         hasher.finish()
-    }
-
-    /// Content-bound plan digest computed in cooperatively yielding chunks for untracked backends.
-    async fn untracked_plan_content_digest(
-        ordered_deliveries: &[StorageSyncDelivery],
-        chunk_size: usize,
-    ) -> Result<u64> {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for (idx, delivery) in ordered_deliveries.iter().enumerate() {
-            if idx > 0 && idx % chunk_size == 0 {
-                crate::message::yield_core_actor_step().await;
-            }
-            crate::swarm::transport::delivery_content_fingerprint(delivery.data())?
-                .hash(&mut hasher);
-        }
-        Ok(hasher.finish())
     }
 
     /// Commit a cooldown-only scan slice after filtering found zero eligible deliveries, returning
@@ -235,14 +214,13 @@ impl Stabilizer {
             usize,
             usize,
         ),
-        fence: (u64, u64, Option<u64>, u64, u64, u64, u64),
+        fence: (u64, u64, u64, u64, u64, u64),
         clock: (i64, Option<(i64, i64)>),
     ) -> Result<bool> {
         let (first_examined, last_examined, start, examined) = slice;
         let (
             topology_epoch,
             storage_rev,
-            content_digest,
             connected_digest,
             peer_epoch_gen,
             cooldown_rev,
@@ -276,7 +254,6 @@ impl Stabilizer {
                                     peer_epoch_gen,
                                     cooldown_rev,
                                 ),
-                                content_digest,
                             ),
                             post_filter_now_ms,
                             min_expiry_ms,
@@ -302,17 +279,17 @@ impl Stabilizer {
 
     /// Select up to [`STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP`] eligible deliveries in fair
     /// rotating cursor order, bounding examined candidates per step. Returns `(selected, has_unexamined)`.
-    async fn select_eligible_repair_window(
+    fn select_eligible_repair_window(
         &self,
         deliveries: Vec<StorageSyncDelivery>,
         topology_epoch: u64,
         now_ms: i64,
-        plan_fence: ((u64, bool), u64),
+        plan_fence: (u64, u64),
     ) -> Result<(Vec<StorageSyncDelivery>, bool)> {
         /// Maximum candidate deliveries inspected per stabilization pass when skipping cooled entries.
         const MAX_EXAMINED_PER_STEP: usize = 8;
 
-        let ((storage_rev, backends_tracked), connected_digest) = plan_fence;
+        let (storage_rev, connected_digest) = plan_fence;
         let total = deliveries.len();
         if total == 0 {
             self.transport.clear_storage_repair_cooldown_scan()?;
@@ -335,7 +312,7 @@ impl Stabilizer {
         let cooldown_rev = self.transport.storage_repair_cooldown_rev()?;
         keyed.rotate_left(start);
         let first_examined = keyed.first().map(|(cursor, _)| cursor.clone());
-        let mut rotated: Vec<StorageSyncDelivery> =
+        let rotated: Vec<StorageSyncDelivery> =
             keyed.into_iter().map(|(_, delivery)| delivery).collect();
         let (selected_indices, last_examined, examined, cooldown_window) = self
             .filter_cooled_down_deliveries_bounded(
@@ -359,19 +336,12 @@ impl Stabilizer {
             }
             return Ok((selected, false));
         }
-        let content_digest = if !backends_tracked && examined < ordered.len() {
-            rotated.rotate_right(start);
-            Some(Self::untracked_plan_content_digest(&rotated, MAX_EXAMINED_PER_STEP).await?)
-        } else {
-            None
-        };
         let has_unexamined = self.commit_cooldown_only_scan(
             &ordered,
             (first_examined, last_examined, start, examined),
             (
                 topology_epoch,
                 storage_rev,
-                content_digest,
                 connected_digest,
                 peer_epoch_gen,
                 cooldown_rev,
@@ -1056,16 +1026,15 @@ mod tests {
             .get_connection_ids()
             .into_iter()
             .collect();
-        let (mut selected, _) =
-            futures::executor::block_on(stabilizer.select_eligible_repair_window(
-                repair_deliveries(values)?,
-                epoch,
-                now_ms,
-                (
-                    stabilizer.dht.storage_write_rev(),
-                    Stabilizer::connected_peers_digest(&connected),
-                ),
-            ))?;
+        let (mut selected, _) = stabilizer.select_eligible_repair_window(
+            repair_deliveries(values)?,
+            epoch,
+            now_ms,
+            (
+                stabilizer.dht.storage_write_rev(),
+                Stabilizer::connected_peers_digest(&connected),
+            ),
+        )?;
         let Some(planned) = selected.pop() else {
             return Err(crate::error::Error::InvalidMessage(
                 "repair window selected no delivery".to_string(),
@@ -1134,21 +1103,19 @@ mod tests {
         let conn_digest = Stabilizer::connected_peers_digest(
             &swarm.transport.get_connection_ids().into_iter().collect(),
         );
-        let (sel1, more1) =
-            futures::executor::block_on(swarm.stabilizer().select_eligible_repair_window(
-                repair_deliveries(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?,
-                epoch,
-                now_ms,
-                (swarm.dht().storage_write_rev(), conn_digest),
-            ))?;
+        let (sel1, more1) = swarm.stabilizer().select_eligible_repair_window(
+            repair_deliveries(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?,
+            epoch,
+            now_ms,
+            (swarm.dht().storage_write_rev(), conn_digest),
+        )?;
         assert!(sel1.is_empty() && more1);
-        let (sel2, more2) =
-            futures::executor::block_on(swarm.stabilizer().select_eligible_repair_window(
-                repair_deliveries(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?,
-                epoch,
-                now_ms,
-                (swarm.dht().storage_write_rev(), conn_digest),
-            ))?;
+        let (sel2, more2) = swarm.stabilizer().select_eligible_repair_window(
+            repair_deliveries(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?,
+            epoch,
+            now_ms,
+            (swarm.dht().storage_write_rev(), conn_digest),
+        )?;
         assert!(sel2.is_empty() && !more2);
         Ok(())
     }
@@ -1738,37 +1705,31 @@ mod tests {
             &swarm.transport.get_connection_ids().into_iter().collect(),
         );
         clock.set(30_000);
-        let (sel1, more1) = stabilizer
-            .select_eligible_repair_window(
-                make_plan()?,
-                epoch,
-                30_000,
-                (swarm.dht().storage_write_rev(), conn_digest),
-            )
-            .await?;
+        let (sel1, more1) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            (swarm.dht().storage_write_rev(), conn_digest),
+        )?;
         assert!(sel1.is_empty() && more1);
         swarm.dht().bump_storage_write_rev();
-        let (sel2, more2) = stabilizer
-            .select_eligible_repair_window(
-                make_plan()?,
-                epoch,
-                30_000,
-                (swarm.dht().storage_write_rev(), conn_digest),
-            )
-            .await?;
+        let (sel2, more2) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            (swarm.dht().storage_write_rev(), conn_digest),
+        )?;
         assert!(
             sel2.is_empty() && more2,
             "storage write between passes must reset cooldown scan instead of reporting Complete"
         );
         // Next unchanged pass completes the full rotation over the stable plan.
-        let (sel3, more3) = stabilizer
-            .select_eligible_repair_window(
-                make_plan()?,
-                epoch,
-                30_000,
-                (swarm.dht().storage_write_rev(), conn_digest),
-            )
-            .await?;
+        let (sel3, more3) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            (swarm.dht().storage_write_rev(), conn_digest),
+        )?;
         assert!(sel3.is_empty() && !more3);
 
         // Case 2: cooldown expiry of first half between pass 1 and pass 2 invalidates scan completion.
@@ -1777,37 +1738,31 @@ mod tests {
         let after_first_expiry =
             10_000 + crate::swarm::transport::STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS + 1_000;
         clock.set(before_first_expiry as u128);
-        let (sel4, more4) = stabilizer
-            .select_eligible_repair_window(
-                make_plan()?,
-                epoch,
-                before_first_expiry,
-                (swarm.dht().storage_write_rev(), conn_digest),
-            )
-            .await?;
+        let (sel4, more4) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            before_first_expiry,
+            (swarm.dht().storage_write_rev(), conn_digest),
+        )?;
         assert!(sel4.is_empty() && more4);
         clock.set(after_first_expiry as u128);
-        let (sel5, more5) = stabilizer
-            .select_eligible_repair_window(
-                make_plan()?,
-                epoch,
-                after_first_expiry,
-                (swarm.dht().storage_write_rev(), conn_digest),
-            )
-            .await?;
+        let (sel5, more5) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            after_first_expiry,
+            (swarm.dht().storage_write_rev(), conn_digest),
+        )?;
         assert!(
             sel5.is_empty() && more5,
             "expiry of previously examined cooldowns must defer instead of reporting Complete"
         );
         // Pass 3 now revisits the expired first half and selects eligible deliveries!
-        let (sel6, _) = stabilizer
-            .select_eligible_repair_window(
-                make_plan()?,
-                epoch,
-                after_first_expiry,
-                (swarm.dht().storage_write_rev(), conn_digest),
-            )
-            .await?;
+        let (sel6, _) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            after_first_expiry,
+            (swarm.dht().storage_write_rev(), conn_digest),
+        )?;
         assert!(!sel6.is_empty());
 
         // Case 3: a storage write committing mid-plan (`storage_rev` stale vs current) MUST
@@ -1825,24 +1780,20 @@ mod tests {
                 (route, ownership_fp, fp),
             )?;
         }
-        let (sel7, more7) = stabilizer
-            .select_eligible_repair_window(
-                make_plan()?,
-                epoch,
-                30_000,
-                (pre_write_rev, conn_digest),
-            )
-            .await?;
+        let (sel7, more7) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            (pre_write_rev, conn_digest),
+        )?;
         assert!(sel7.is_empty() && more7);
         swarm.dht().bump_storage_write_rev();
-        let (sel8, more8) = stabilizer
-            .select_eligible_repair_window(
-                make_plan()?,
-                epoch,
-                30_000,
-                (pre_write_rev, conn_digest),
-            )
-            .await?;
+        let (sel8, more8) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            (pre_write_rev, conn_digest),
+        )?;
         assert!(
             sel8.is_empty() && more8,
             "mid-plan storage mutation must defer instead of reporting Complete"
@@ -1851,14 +1802,12 @@ mod tests {
         // Case 4: mutating an already-examined placement through a shared `Arc<MemStorage>` handle
         // advances `storage_write_rev` via `Arc::mutation_count` and invalidates scan completion.
         let rev_before_shared = swarm.dht().storage_write_rev();
-        let (sel9, more9) = stabilizer
-            .select_eligible_repair_window(
-                make_plan()?,
-                epoch,
-                30_000,
-                (rev_before_shared, conn_digest),
-            )
-            .await?;
+        let (sel9, more9) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            (rev_before_shared, conn_digest),
+        )?;
         assert!(sel9.is_empty() && more9);
         rings_storage::KvStorageInterface::put(
             shared_storage.as_ref(),
@@ -1867,14 +1816,12 @@ mod tests {
         )
         .await?;
         assert!(swarm.dht().storage_write_rev() > rev_before_shared);
-        let (sel10, more10) = stabilizer
-            .select_eligible_repair_window(
-                make_plan()?,
-                epoch,
-                30_000,
-                (rev_before_shared, conn_digest),
-            )
-            .await?;
+        let (sel10, more10) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            (rev_before_shared, conn_digest),
+        )?;
         assert!(
             sel10.is_empty() && more10,
             "mutation through shared Arc<MemStorage> handle must invalidate cooldown scan"

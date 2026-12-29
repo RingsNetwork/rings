@@ -388,19 +388,20 @@ impl ReconcileCooldowns {
     ) {
         let (remote_digest, local_digest) = digests;
         let recorded_at_ms = self.elapsed_clock.advance(sample);
-        let hop_epochs: Vec<(Did, u64)> = tokens
-            .iter()
-            .filter_map(|token| token.expected_peer_epoch().and_then(|f| f.secondary))
-            .collect();
+        let first_hop = tokens
+            .first()
+            .and_then(|t| t.expected_peer_epoch())
+            .and_then(|f| f.secondary);
         if tokens.is_empty()
-            || tokens.iter().any(|token| token.is_cancelled())
+            || tokens.iter().any(|t| {
+                t.is_cancelled() || t.expected_peer_epoch().and_then(|f| f.secondary) != first_hop
+            })
             || self.active_peer_epoch(peer) != Some(expected_owner_epoch)
-            || hop_epochs
-                .iter()
-                .any(|&(hop, epoch)| self.active_peer_epoch(hop) != Some(epoch))
+            || first_hop.is_some_and(|(hop, epoch)| self.active_peer_epoch(hop) != Some(epoch))
         {
             return;
         }
+        let hop_epochs: Vec<(Did, u64)> = first_hop.into_iter().collect();
         let send_ids: Vec<u64> = tokens.iter().map(|token| token.id()).collect();
         let map_key = (peer, key);
         if self.provisional_dominated.remove(&map_key).is_some() {

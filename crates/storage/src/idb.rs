@@ -887,8 +887,8 @@ where V: DeserializeOwned + Serialize + Sized
             Some(value) => value,
             None => {
                 self.authority.report_retired(&row.key);
+                scope.commit.arm_mutation(Arc::clone(&self.mutations));
                 scope.delete_row(&row.key).await?;
-                self.mutations.fetch_add(1, Ordering::Release);
                 if self.byte_cap.is_some() && row_bytes > 0 {
                     let used = scope.used_bytes_record().await?.unwrap_or(0);
                     request::request(

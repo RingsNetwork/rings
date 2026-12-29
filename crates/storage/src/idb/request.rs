@@ -231,7 +231,7 @@ pub(super) struct CommitWatch {
     /// moment IndexedDB commits (even before the Rust future is polled), while `Drop` retains a
     /// non-double-counting fallback for cancelled transactions.
     mutation_publish:
-        Option<std::rc::Rc<std::cell::Cell<Option<std::sync::Arc<std::sync::atomic::AtomicU64>>>>>,
+        std::rc::Rc<std::cell::Cell<Option<std::sync::Arc<std::sync::atomic::AtomicU64>>>>,
 }
 
 impl CommitWatch {
@@ -241,11 +241,11 @@ impl CommitWatch {
         mutations: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> Self {
         let (outcome, receiver) = outcome();
-        let mutation_publish = mutations.map(|m| std::rc::Rc::new(std::cell::Cell::new(Some(m))));
+        let mutation_publish = std::rc::Rc::new(std::cell::Cell::new(mutations));
         let on_complete = {
-            let publish = mutation_publish.clone();
+            let publish = std::rc::Rc::clone(&mutation_publish);
             handler(&outcome, move || {
-                if let Some(m) = publish.as_ref().and_then(|cell| cell.take()) {
+                if let Some(m) = publish.take() {
                     m.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
                 Ok(JsValue::UNDEFINED)
@@ -253,13 +253,11 @@ impl CommitWatch {
         };
         let failed = {
             let transaction = transaction.clone();
-            let publish = mutation_publish.clone();
+            let publish = std::rc::Rc::clone(&mutation_publish);
             move || {
                 // Aborted/errored IDB transactions roll back all writes; clear the publisher so
                 // neither the handler nor `Drop` spuriously advances the mutation counter.
-                if let Some(cell) = &publish {
-                    cell.set(None);
-                }
+                publish.set(None);
                 Err(transaction.error().map_or_else(
                     || Error::IDBError("transaction aborted".to_owned()),
                     |exception| js_error(exception.into()),
@@ -285,6 +283,12 @@ impl CommitWatch {
         &self.transaction
     }
 
+    /// Arm commit-time mutation publication on an already-open transaction (e.g., `get` retiring
+    /// an undecodable row) so `mutations` advances only when IndexedDB commits.
+    pub(super) fn arm_mutation(&self, mutations: std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        self.mutation_publish.set(Some(mutations));
+    }
+
     /// Await the commit: `Ok` on `complete`, the transaction's error on `error` or `abort`.
     /// Under [`Durability::Strict`], `complete` is the flushed commit.
     pub(super) async fn committed(mut self) -> Result<()> {
@@ -306,11 +310,11 @@ impl Drop for CommitWatch {
             // guaranteed to roll back all writes; it returns `Err(_)` only if the transaction
             // already reached committing/finished, in which case we conservatively publish once.
             if self.transaction.abort().is_err() {
-                if let Some(m) = self.mutation_publish.as_ref().and_then(|cell| cell.take()) {
+                if let Some(m) = self.mutation_publish.take() {
                     m.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
-            } else if let Some(cell) = &self.mutation_publish {
-                cell.set(None);
+            } else {
+                self.mutation_publish.set(None);
             }
         }
     }
