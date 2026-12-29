@@ -610,7 +610,11 @@ fn precheck_round_zero(
             let eff = if *expected_after == resume_after {
                 SessionEffect::Unchanged
             } else {
-                let pages = resume_pages.unwrap_or(*pages_remaining);
+                // Restoring the initial `None` frontier (including after `Peeling -> Fallback`)
+                // keeps the full 64-page budget; non-empty cursors keep their remaining budget.
+                let pages = resume_pages.unwrap_or_else(|| {
+                    resume_after.map_or(MAX_RECONCILE_FALLBACK_PAGES, |_| *pages_remaining)
+                });
                 SessionEffect::RestoreFallback(resume_after, pages, now_ms)
             };
             Some((eff, ReconcileContinuation::FallbackItems {

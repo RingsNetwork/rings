@@ -2422,6 +2422,72 @@ mod tests {
             active_state(),
             Some((Some(cursor_b), MAX_RECONCILE_FALLBACK_PAGES))
         );
+
+        // 5. Direct `Peeling -> first FallbackPage::More` (`None -> B`, budget `63`, no prior
+        //    fallback snapshot): a route-switch retry on another hop must restore `(None, 64)`
+        //    rather than inheriting the speculative `63`-page budget.
+        {
+            let mut sessions = ring.reconcile_sessions.lock().unwrap();
+            sessions.remove(&key);
+            sessions.remove_fallback_cursor(&key);
+            sessions.apply(
+                key,
+                true,
+                super::super::reconcile_model::SessionEffect::Store {
+                    remote_fingerprint: offer.fingerprint,
+                    phase: SessionPhase::Peeling(Box::new(
+                        crate::algebra::RibltDecoder::from_local_items(std::iter::empty()),
+                    )),
+                    updated_at_ms: 4_000,
+                },
+            );
+        }
+        clock.set(4_000);
+        let rev_peel_fb = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let tok_peel_fb = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: true,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_peel_fb,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_b),
+                                pages_remaining: MAX_RECONCILE_FALLBACK_PAGES - 1,
+                            },
+                            updated_at_ms: 4_000,
+                        },
+                    }
+                ),
+                (&[], 4_000),
+                Some(&tok_peel_fb),
+            )
+            .unwrap());
+        let (peel_retry_precheck, peel_retry_resume, _) = ring
+            .precheck_reconcile_sketch(&key, &offer, origin_epoch, Some((hop2, hop2_epoch)), 4_100)
+            .unwrap()
+            .expect("peeling-to-fallback route-switch retry must proceed");
+        assert_eq!(peel_retry_resume, None);
+        assert!(matches!(
+            peel_retry_precheck,
+            super::super::reconcile_model::SketchPrecheck::Settled {
+                session: super::super::reconcile_model::SessionEffect::RestoreFallback(
+                    None,
+                    MAX_RECONCILE_FALLBACK_PAGES,
+                    4_100,
+                ),
+                ..
+            }
+        ));
     }
 
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
