@@ -107,9 +107,12 @@ fn rebase_next_after_confirm(
     };
     next.previous_cursor = confirmed.applied_cursor;
     if let Some(applied) = confirmed.applied_cursor {
+        let confirmed_pages = confirmed
+            .applied_active_fallback
+            .map_or(MAX_RECONCILE_FALLBACK_PAGES, |s| s.pages_remaining);
         if let Some(ref mut snapshot) = next.previous_active_fallback {
             snapshot.expected_after = applied;
-            snapshot.pages_remaining = MAX_RECONCILE_FALLBACK_PAGES;
+            snapshot.pages_remaining = confirmed_pages;
         } else {
             next.previous_active_fallback = confirmed.applied_active_fallback;
         }
@@ -176,15 +179,23 @@ impl PendingCursorChains {
         })
     }
 
-    /// Return the last confirmed fallback cursor before any currently pending transition for `key`,
-    /// or `None` if no pending transition exists for `key`.
-    pub(super) fn confirmed_resume_cursor(
+    /// Return the last confirmed fallback `(cursor, pages_remaining)` before any currently pending
+    /// transition for `key`, or `None` if no pending transition exists for `key`.
+    pub(super) fn confirmed_resume_entry(
         &self,
         key: &(Did, ReconcileScope),
-    ) -> Option<Option<Did>> {
-        self.chains
-            .get(key)
-            .and_then(|chain| chain.first().map(|t| t.previous_cursor))
+    ) -> Option<Option<(Did, u16)>> {
+        self.chains.get(key).and_then(|chain| {
+            chain.first().map(|t| {
+                t.previous_cursor.map(|cursor| {
+                    let pages = t
+                        .previous_active_fallback
+                        .filter(|s| s.expected_after == cursor)
+                        .map_or(MAX_RECONCILE_FALLBACK_PAGES, |s| s.pages_remaining);
+                    (cursor, pages)
+                })
+            })
+        })
     }
 
     /// Append a pending transition to `key`'s ordered chain.
@@ -469,18 +480,19 @@ pub(super) fn restore_tail_cursor_transition(
 }
 
 /// Return a snapshot of the active fallback frontier for `key`, honoring any explicit
-/// saturation-only `peeling_resume` override (`Some(Some(B))` or explicit empty `Some(None)`).
+/// saturation-only `peeling_resume` override (`Some(Some((B, pages)))` or explicit empty
+/// `Some(None)`).
 fn active_fallback_snapshot(
     sessions: &ReconcileSessions,
     key: &(Did, ReconcileScope),
-    peeling_resume: Option<Option<Did>>,
+    peeling_resume: Option<Option<(Did, u16)>>,
 ) -> Option<ActiveFallbackSnapshot> {
     let session = sessions.entries.get(key)?;
-    if let Some(override_cursor) = peeling_resume {
-        return override_cursor.map(|expected_after| ActiveFallbackSnapshot {
+    if let Some(override_entry) = peeling_resume {
+        return override_entry.map(|(expected_after, pages_remaining)| ActiveFallbackSnapshot {
             remote_fingerprint: session.remote_fingerprint,
             expected_after,
-            pages_remaining: MAX_RECONCILE_FALLBACK_PAGES,
+            pages_remaining,
             updated_at_ms: session.updated_at_ms,
         });
     }
@@ -544,7 +556,15 @@ impl ReconcileCooldowns {
         &self,
         key: &(Did, ReconcileScope),
     ) -> Option<Option<Did>> {
-        self.pending_cursor_chains.confirmed_resume_cursor(key)
+        self.pending_cursor_chains
+            .confirmed_resume_entry(key)
+            .map(|opt| opt.map(|(cursor, _)| cursor))
+    }
+
+    /// Return the last confirmed fallback `(cursor, pages_remaining)` before any pending
+    /// transition for `key`.
+    fn confirmed_resume_entry(&self, key: &(Did, ReconcileScope)) -> Option<Option<(Did, u16)>> {
+        self.pending_cursor_chains.confirmed_resume_entry(key)
     }
 
     /// Append a pending fallback-cursor transition to `key`'s ordered chain.
@@ -568,20 +588,39 @@ impl ReconcileCooldowns {
         chain_emptied: bool,
         sessions: &mut ReconcileSessions,
     ) {
+        let confirmed_entry = confirmed.applied_cursor.map(|after| {
+            let pages = confirmed
+                .applied_active_fallback
+                .filter(|s| s.expected_after == after)
+                .map_or(MAX_RECONCILE_FALLBACK_PAGES, |s| s.pages_remaining);
+            (after, pages)
+        });
         if let std::collections::btree_map::Entry::Occupied(mut entry) =
             self.peeling_resume_cursors.entry(key)
         {
-            entry.insert(confirmed.applied_cursor);
+            entry.insert(confirmed_entry);
         }
         if chain_emptied {
-            match confirmed.applied_cursor {
-                Some(after) => {
+            match confirmed_entry {
+                Some((after, pages)) => {
                     if sessions.fallback_cursor(&key) != Some(after) {
                         sessions.put_fallback_cursor(key, after, confirmed.pinned);
                     }
                     if sessions.fallback_cursor(&key) != Some(after) {
-                        if sessions.entries.contains_key(&key) {
-                            self.peeling_resume_cursors.insert(key, Some(after));
+                        let active_already_at_after = matches!(
+                            sessions.entries.get(&key).map(|s| &s.phase),
+                            Some(SessionPhase::Fallback {
+                                expected_after: Some(active_after),
+                                ..
+                            }) if *active_after == after
+                        );
+                        if active_already_at_after {
+                            // Active session already holds `after` with its exact `pages_remaining`;
+                            // drop any stale override so subsequent snapshots keep that budget.
+                            self.peeling_resume_cursors.remove(&key);
+                        } else if sessions.entries.contains_key(&key) {
+                            self.peeling_resume_cursors
+                                .insert(key, Some((after, pages)));
                         } else if let Some(snapshot) = confirmed.applied_active_fallback {
                             sessions.apply(key, confirmed.pinned, SessionEffect::Store {
                                 remote_fingerprint: snapshot.remote_fingerprint,
@@ -660,6 +699,13 @@ impl ReconcileCooldowns {
     /// Return the preserved fallback resume cursor override for an active retry session under
     /// cursor-table saturation (`Some(None)` = explicit confirmed empty frontier).
     pub(super) fn peeling_resume_cursor(&self, key: &(Did, ReconcileScope)) -> Option<Option<Did>> {
+        self.peeling_resume_cursors
+            .get(key)
+            .map(|opt| opt.map(|(cursor, _)| cursor))
+    }
+
+    /// Return the preserved `(cursor, pages_remaining)` override for an active retry session.
+    fn peeling_resume_entry(&self, key: &(Did, ReconcileScope)) -> Option<Option<(Did, u16)>> {
         self.peeling_resume_cursors.get(key).copied()
     }
 
@@ -677,13 +723,13 @@ impl ReconcileCooldowns {
     ) {
         if is_non_superseding_store {
             if prev_cursor.is_none() {
-                let confirmed_after = self
-                    .confirmed_resume_cursor(&key)
-                    .unwrap_or_else(|| prev_active_fallback.map(|s| s.expected_after));
-                if confirmed_after.is_some() || self.has_pending_cursor_transition(&key) {
+                let confirmed_entry = self.confirmed_resume_entry(&key).unwrap_or_else(|| {
+                    prev_active_fallback.map(|s| (s.expected_after, s.pages_remaining))
+                });
+                if confirmed_entry.is_some() || self.has_pending_cursor_transition(&key) {
                     self.peeling_resume_cursors
                         .retain(|k, _| sessions.entries.contains_key(k));
-                    self.peeling_resume_cursors.insert(key, confirmed_after);
+                    self.peeling_resume_cursors.insert(key, confirmed_entry);
                 } else {
                     self.peeling_resume_cursors.remove(&key);
                 }
@@ -859,7 +905,7 @@ impl PeerRing {
         let is_non_superseding_store =
             matches!(deferred.effect, SessionEffect::Store { .. }) && !supersedes;
         let prev_cursor = sessions.fallback_cursor(&deferred.session_key);
-        let prev_peeling_resume = cooldowns.peeling_resume_cursor(&deferred.session_key);
+        let prev_peeling_resume = cooldowns.peeling_resume_entry(&deferred.session_key);
         let prev_active_fallback =
             active_fallback_snapshot(&sessions, &deferred.session_key, prev_peeling_resume);
         let prev_effective_cursor =

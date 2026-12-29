@@ -20,8 +20,23 @@ use crate::error::Result;
 /// or its bridge invalidates the cooldown immediately.
 pub(crate) type CooldownRoute = (u64, Option<(Did, u64)>);
 
-/// Recorded send timestamp, route identity, and placement ownership bracket fingerprint for a
-/// bounded repair cooldown entry.
+/// Compute the canonical content fingerprint for a repair delivery's placed entries so updated
+/// local carriers at the same placement key bypass any retained repair cooldown immediately.
+pub(crate) fn delivery_content_fingerprint(
+    entries: &[crate::dht::entry::PlacedEntry],
+) -> Result<[u8; 32]> {
+    let mut items = Vec::with_capacity(entries.len());
+    for placed in entries {
+        items.push(crate::algebra::ReconcileItem::of_entry(
+            placed.key,
+            &placed.entry,
+        )?);
+    }
+    Ok(crate::algebra::SetFingerprint::of_items(items).0)
+}
+
+/// Recorded send timestamp, route identity, placement ownership bracket fingerprint, and payload
+/// content fingerprint for a bounded repair cooldown entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CooldownStamp {
     /// Monotonic elapsed-projected timestamp in milliseconds when the delivery was sent.
@@ -30,19 +45,23 @@ struct CooldownStamp {
     route: CooldownRoute,
     /// Ownership-bracket fingerprint of the delivery's placement keys at send time.
     ownership_fingerprint: u64,
+    /// Canonical content fingerprint of the delivered entries at send time.
+    content_fingerprint: [u8; 32],
 }
 
 impl CooldownStamp {
-    /// Return whether this stamp is still active at projected `now_ms` for `current_route` and
-    /// `ownership_fingerprint`.
+    /// Return whether this stamp is still active at projected `now_ms` for `current_route`,
+    /// `ownership_fingerprint`, and `content_fingerprint`.
     fn is_active(
         self,
         now_ms: i64,
         current_route: CooldownRoute,
         ownership_fingerprint: u64,
+        content_fingerprint: [u8; 32],
     ) -> bool {
         self.route == current_route
             && self.ownership_fingerprint == ownership_fingerprint
+            && self.content_fingerprint == content_fingerprint
             && now_ms >= self.sent_at_ms
             && now_ms.saturating_sub(self.sent_at_ms) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
     }
@@ -123,35 +142,40 @@ impl StorageRepairCooldowns {
         self.sent.contains_key(cursor)
     }
 
-    /// Return whether `cursor` is cooled down for `(topology_epoch, raw_now_ms, current_route, ownership_fingerprint)`.
+    /// Return whether `cursor` is cooled down for `(topology_epoch, raw_now_ms, current_route, ownership_fingerprint, content_fingerprint)`.
     pub(super) fn is_cooled_down(
         &mut self,
         cursor: &StorageSyncDeliveryCursor,
         topology_epoch: u64,
         raw_now_ms: i64,
         allow_rollback_rebase: bool,
-        expected: (CooldownRoute, u64),
+        expected: (CooldownRoute, u64, [u8; 32]),
         ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
     ) -> bool {
-        let (current_route, ownership_fingerprint) = expected;
+        let (current_route, ownership_fingerprint, content_fingerprint) = expected;
         let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
         self.sync_epoch(topology_epoch, now_ms, ownership_of);
-        self.sent
-            .get(cursor)
-            .is_some_and(|stamp| stamp.is_active(now_ms, current_route, ownership_fingerprint))
+        self.sent.get(cursor).is_some_and(|stamp| {
+            stamp.is_active(
+                now_ms,
+                current_route,
+                ownership_fingerprint,
+                content_fingerprint,
+            )
+        })
     }
 
-    /// Record a send for `cursor` at `(topology_epoch, raw_now_ms, current_route, ownership_fingerprint)`.
+    /// Record a send for `cursor` at `(topology_epoch, raw_now_ms, current_route, ownership_fingerprint, content_fingerprint)`.
     pub(super) fn record_sent(
         &mut self,
         cursor: StorageSyncDeliveryCursor,
         topology_epoch: u64,
         raw_now_ms: i64,
         allow_rollback_rebase: bool,
-        expected: (CooldownRoute, u64),
+        expected: (CooldownRoute, u64, [u8; 32]),
         ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
     ) {
-        let (current_route, ownership_fingerprint) = expected;
+        let (current_route, ownership_fingerprint, content_fingerprint) = expected;
         let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
         self.sync_epoch(topology_epoch, now_ms, ownership_of);
         self.sent.retain(|_, stamp| stamp.survives_prune(now_ms));
@@ -171,12 +195,14 @@ impl StorageRepairCooldowns {
             sent_at_ms: now_ms,
             route: current_route,
             ownership_fingerprint,
+            content_fingerprint,
         };
         self.sent
             .entry(cursor)
             .and_modify(|existing| {
                 if existing.route != current_route
                     || existing.ownership_fingerprint != ownership_fingerprint
+                    || existing.content_fingerprint != content_fingerprint
                     || now_ms > existing.sent_at_ms
                 {
                     *existing = stamp;
@@ -315,16 +341,15 @@ impl SwarmTransport {
         )))
     }
 
-    /// Evaluate whether `cursor` is cooled down against a pre-resolved `current_route` and
-    /// `ownership_fingerprint`, using `ownership_of` to permanently evict any retained
-    /// `PhysicalOwner` stamps whose ownership bracket changed when `topology_epoch` advances.
+    /// Evaluate whether `cursor` is cooled down against a pre-resolved `(current_route,
+    /// ownership_fingerprint, content_fingerprint)`, using `ownership_of` to permanently evict any
+    /// retained `PhysicalOwner` stamps whose ownership bracket changed when `topology_epoch` advances.
     pub(crate) fn is_storage_repair_cooled_down_for_route(
         &self,
         cursor: &StorageSyncDeliveryCursor,
         topology_epoch: u64,
         now_ms: i64,
-        current_route: CooldownRoute,
-        ownership_fingerprint: u64,
+        expected: (CooldownRoute, u64, [u8; 32]),
         ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
     ) -> Result<bool> {
         let sample = self
@@ -340,7 +365,7 @@ impl SwarmTransport {
                 topology_epoch,
                 fenced_ms,
                 sample.allow_rollback_rebase,
-                (current_route, ownership_fingerprint),
+                expected,
                 ownership_of,
             ))
     }
@@ -353,6 +378,7 @@ impl SwarmTransport {
         cursor: &StorageSyncDeliveryCursor,
         topology_epoch: u64,
         now_ms: i64,
+        content_fingerprint: [u8; 32],
     ) -> Result<bool> {
         if !self.has_storage_repair_cooldown(cursor)? {
             return Ok(false);
@@ -374,24 +400,23 @@ impl SwarmTransport {
             cursor,
             topology_epoch,
             now_ms,
-            current_route,
-            ownership_fingerprint,
+            (current_route, ownership_fingerprint, content_fingerprint),
             |key| snapshot.ownership_fingerprint(key.placement_keys()),
         )
     }
 
     /// Record that steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` was sent at
-    /// `(topology_epoch, now_ms)` for `(expected_route, expected_ownership)`, returning `Ok(true)`
-    /// if recorded or `Ok(false)` if skipped because the purpose was not `AdditiveRepair`, the
-    /// owner/bridge route transitioned, or placement ownership changed while the send was in flight.
+    /// `(topology_epoch, now_ms)` for `(expected_route, expected_ownership, content_fingerprint)`,
+    /// returning `Ok(true)` if recorded or `Ok(false)` if skipped because the purpose was not
+    /// `AdditiveRepair`, the owner/bridge route transitioned, or placement ownership changed.
     pub(crate) fn record_storage_repair_sent(
         &self,
         cursor: StorageSyncDeliveryCursor,
         topology_epoch: u64,
         now_ms: i64,
-        expected_route: CooldownRoute,
-        expected_ownership: u64,
+        expected: (CooldownRoute, u64, [u8; 32]),
     ) -> Result<bool> {
+        let (expected_route, expected_ownership, content_fingerprint) = expected;
         if cursor.purpose() != StorageSyncPurpose::AdditiveRepair {
             return Ok(false);
         }
@@ -438,7 +463,7 @@ impl SwarmTransport {
                 snap_epoch,
                 fenced_ms,
                 sample.allow_rollback_rebase,
-                (current_route, current_ownership),
+                (current_route, current_ownership, content_fingerprint),
                 |key| snapshot.ownership_fingerprint(key.placement_keys()),
             );
         Ok(true)

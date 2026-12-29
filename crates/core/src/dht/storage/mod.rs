@@ -188,6 +188,11 @@ impl StorageSyncDelivery {
         }
     }
 
+    /// Borrow the placed entries included in this delivery batch.
+    pub(crate) fn data(&self) -> &[PlacedEntry] {
+        &self.data
+    }
+
     /// Consume this delivery into the wire purpose, destination, and payload data.
     pub(crate) fn into_message_parts(
         self,

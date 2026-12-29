@@ -193,12 +193,13 @@ impl Stabilizer {
                     } else {
                         0
                     };
+                    let content_fingerprint =
+                        crate::swarm::transport::delivery_content_fingerprint(delivery.data())?;
                     self.transport.is_storage_repair_cooled_down_for_route(
                         &cursor,
                         snap_epoch.max(topology_epoch),
                         now_ms,
-                        current_route,
-                        ownership_fingerprint,
+                        (current_route, ownership_fingerprint, content_fingerprint),
                         |key| snap.ownership_fingerprint(key.placement_keys()),
                     )?
                 }
@@ -261,16 +262,14 @@ impl Stabilizer {
         cursor: crate::dht::StorageSyncDeliveryCursor,
         topology_epoch: u64,
         now_ms: i64,
-        expected: (crate::swarm::transport::CooldownRoute, u64),
+        expected: (crate::swarm::transport::CooldownRoute, u64, [u8; 32]),
     ) -> Result<()> {
-        let (expected_route, expected_ownership) = expected;
         let completed_at_ms = self.transport.now_ms_i64().max(now_ms);
         let _ = self.transport.record_storage_repair_sent(
             cursor,
             topology_epoch,
             completed_at_ms,
-            expected_route,
-            expected_ownership,
+            expected,
         )?;
         Ok(())
     }
@@ -314,6 +313,11 @@ impl Stabilizer {
             self.pin_and_capture_repair_route(purpose, destination, &cursor, next_hop)?;
         let expected_route = _pinned_route.as_ref().map(|(route, _, _)| *route);
         let expected_ownership = _pinned_route.as_ref().map_or(0, |(_, fp, _)| *fp);
+        let content_fingerprint = if expected_route.is_some() {
+            crate::swarm::transport::delivery_content_fingerprint(&msg.data)?
+        } else {
+            [0u8; 32]
+        };
         let push_guard =
             self.arm_tracked_push_cooldown(destination, expected_route, &pushed_data_keys)?;
         tracing::debug!(
@@ -336,7 +340,7 @@ impl Stabilizer {
                         cursor,
                         topology_epoch,
                         now_ms,
-                        (expected_route, expected_ownership),
+                        (expected_route, expected_ownership, content_fingerprint),
                     )?;
                 }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
@@ -934,13 +938,14 @@ mod tests {
         let epoch0 = swarm.dht().topology_epoch().current();
         let now_ms = swarm.transport.now_ms_i64();
 
+        let delivery0_fp =
+            crate::swarm::transport::delivery_content_fingerprint(deliveries[0].data())?;
         // Recording only delivery[0] cools delivery[0] while leaving delivery[1] eligible.
         swarm.transport.record_storage_repair_sent(
             deliveries[0].cursor_key(),
             epoch0,
             now_ms,
-            (0, None),
-            0,
+            ((0, None), 0, delivery0_fp),
         )?;
         let filtered = stabilizer.filter_cooled_down_deliveries(
             repair_action.clone().coalesced_storage_sync_deliveries()?,
@@ -977,8 +982,7 @@ mod tests {
             deliveries[0].cursor_key(),
             epoch0,
             at_expiry,
-            (0, None),
-            0,
+            ((0, None), 0, delivery0_fp),
         )?;
         let peer: Did = SecretKey::random().address().into();
         let _ = swarm.dht().admit_connected(peer, None)?;
@@ -994,12 +998,12 @@ mod tests {
         // OwnershipHandoff deliveries are never throttled by cooldown.
         let handoff = handoff_deliveries(&[3, 4])?;
         for item in &handoff {
+            let item_fp = crate::swarm::transport::delivery_content_fingerprint(item.data())?;
             swarm.transport.record_storage_repair_sent(
                 item.cursor_key(),
                 epoch1,
                 at_expiry,
-                (0, None),
-                0,
+                ((0, None), 0, item_fp),
             )?;
         }
         assert_eq!(
@@ -1037,12 +1041,13 @@ mod tests {
             .coalesced_storage_sync_deliveries()?
             .pop()
             .ok_or_else(|| crate::error::Error::InvalidMessage("expected delivery".to_string()))?;
+            let delivery_fp =
+                crate::swarm::transport::delivery_content_fingerprint(delivery.data())?;
             swarm.transport.record_storage_repair_sent(
                 delivery.cursor_key(),
                 epoch,
                 10_000 + i64::from(i),
-                (0, None),
-                0,
+                ((0, None), 0, delivery_fp),
             )?;
         }
         assert_eq!(swarm.transport.storage_repair_cooldown_len_for_test()?, 512);
@@ -1107,12 +1112,13 @@ mod tests {
                 .transport
                 .destination_cooldown_route(cursor.destination())?;
             let expected_ownership = swarm.transport.cursor_ownership_fingerprint(&cursor)?;
+            let content_fp =
+                crate::swarm::transport::delivery_content_fingerprint(delivery.data())?;
             swarm.transport.record_storage_repair_sent(
                 cursor,
                 epoch0,
                 now_ms,
-                expected_route,
-                expected_ownership,
+                (expected_route, expected_ownership, content_fp),
             )?;
         }
 
@@ -1133,6 +1139,30 @@ mod tests {
             StorageSyncDestination::PlacementKey(Did::from(10u32))
         );
 
+        // Updating entry content at the same PhysicalOwner placement key MUST bypass the retained
+        // cooldown even though the destination, route, and ownership key set are unchanged.
+        let updated_owner_action = PeerRingAction::sync_entries_for_repair(
+            StorageSyncDestination::PhysicalOwner(owner_peer),
+            vec![PlacedEntry::new(
+                owner_peer,
+                live_entry(
+                    Did::from(111u32),
+                    vec![bytes::Bytes::from_static(b"updated-payload")],
+                    EntryKind::Data,
+                ),
+            )],
+        );
+        let filtered_updated = stabilizer.filter_cooled_down_deliveries(
+            updated_owner_action.coalesced_storage_sync_deliveries()?,
+            epoch1,
+            now_ms,
+        )?;
+        assert_eq!(
+            filtered_updated.len(),
+            1,
+            "updated entry content at the same PhysicalOwner placement must not be throttled"
+        );
+
         // Once the cooldown window elapses, PhysicalOwner becomes eligible again.
         clock.set(2_000_000 + u128::try_from(STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS).unwrap_or(0));
         let after_expiry = swarm.transport.now_ms_i64();
@@ -1146,11 +1176,15 @@ mod tests {
         // Re-record the actual PhysicalOwner(owner_peer) cursor and confirm it is cooled before
         // `owner_peer` rejoins; then have `owner_peer` join and verify its cooldown clears
         // immediately while repeated admission of an already-live peer preserves cooldowns.
-        let owner_cursor = deliveries
+        let owner_delivery = deliveries
             .iter()
-            .map(StorageSyncDelivery::cursor_key)
-            .find(|c| c.destination() == StorageSyncDestination::PhysicalOwner(owner_peer))
-            .ok_or_else(|| crate::error::Error::InvalidMessage("missing owner cursor".into()))?;
+            .find(|d| {
+                d.cursor_key().destination() == StorageSyncDestination::PhysicalOwner(owner_peer)
+            })
+            .ok_or_else(|| crate::error::Error::InvalidMessage("missing owner delivery".into()))?;
+        let owner_cursor = owner_delivery.cursor_key();
+        let owner_content_fp =
+            crate::swarm::transport::delivery_content_fingerprint(owner_delivery.data())?;
         let owner_route_before = swarm
             .transport
             .destination_cooldown_route(owner_cursor.destination())?;
@@ -1163,13 +1197,13 @@ mod tests {
             owner_cursor.clone(),
             epoch1,
             after_expiry,
-            owner_route_before,
-            owner_ownership_before,
+            (owner_route_before, owner_ownership_before, owner_content_fp),
         )?;
         assert!(swarm.transport.is_storage_repair_cooled_down(
             &owner_cursor,
             epoch1,
             after_expiry,
+            owner_content_fp,
         )?);
         swarm.transport.record_peer_entry_push_sent(
             unrelated_peer,
@@ -1200,6 +1234,7 @@ mod tests {
             &owner_cursor,
             epoch2,
             after_expiry,
+            owner_content_fp,
         )?);
         assert!(!swarm.transport.is_peer_entry_push_cooled_down(
             owner_peer,
@@ -1218,8 +1253,7 @@ mod tests {
             owner_cursor.clone(),
             epoch2,
             after_expiry,
-            owner_route_live,
-            owner_ownership_live,
+            (owner_route_live, owner_ownership_live, owner_content_fp),
         )?;
         let _ = swarm.dht().admit_connected(owner_peer, None)?;
         let epoch3 = swarm.dht().topology_epoch().current();
@@ -1227,6 +1261,7 @@ mod tests {
             &owner_cursor,
             epoch3,
             after_expiry,
+            owner_content_fp,
         )?);
 
         // A wall-clock rollback exceeding 180 s (even after admitting an HLC-bearing entry that
