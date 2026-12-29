@@ -62,6 +62,8 @@ impl<V> MemTable<V> {
 pub struct MemStorage<V> {
     /// Synchronized in-memory key-value table.
     table: RwLock<MemTable<V>>,
+    /// Monotonic count of completed in-memory mutations.
+    mutations: std::sync::atomic::AtomicU64,
 }
 
 impl<V> Default for MemStorage<V> {
@@ -75,6 +77,7 @@ impl<V> MemStorage<V> {
     pub fn new() -> Self {
         Self {
             table: RwLock::new(MemTable::new(None)),
+            mutations: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -82,6 +85,7 @@ impl<V> MemStorage<V> {
     pub fn bounded(key_capacity: NonZeroU32) -> Self {
         Self {
             table: RwLock::new(MemTable::new(Some(key_capacity))),
+            mutations: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -107,6 +111,8 @@ where V: Clone + Send + Sync
 
     async fn put(&self, key: &str, value: &V) -> Result<()> {
         self.write()?.put(key.to_owned(), value.clone());
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -121,17 +127,25 @@ where V: Clone + Send + Sync
 
     async fn remove(&self, key: &str) -> Result<()> {
         self.write()?.slots.remove(key);
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
     async fn clear(&self) -> Result<()> {
         self.write()?.slots.clear();
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
     async fn count(&self) -> Result<u32> {
         let count = self.read()?.slots.len();
         u32::try_from(count).map_err(|_| Error::StorageCountOverflow)
+    }
+
+    fn mutation_count(&self) -> u64 {
+        self.mutations.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

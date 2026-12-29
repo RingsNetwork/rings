@@ -3,7 +3,6 @@
 /// Chord routing actions and topology metadata.
 mod action;
 mod carrier_store;
-mod carrier_store_ops;
 mod peer_ring;
 /// Chord storage placement, routing, and key namespace definitions.
 mod storage;

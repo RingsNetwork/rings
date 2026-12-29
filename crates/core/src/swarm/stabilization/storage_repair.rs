@@ -196,7 +196,9 @@ impl Stabilizer {
         let total = deliveries.len();
         if total == 0 {
             self.transport.clear_storage_repair_cooldown_scan()?;
-            return Ok((Vec::new(), false));
+            let mutated = self.dht.storage_write_rev() != storage_rev
+                || self.dht.topology_epoch().current() != topology_epoch;
+            return Ok((Vec::new(), mutated));
         }
         let mut keyed = deliveries
             .into_iter()
@@ -236,11 +238,10 @@ impl Stabilizer {
             .projected_repair_cooldown_now_ms(now_ms)?
             .max(cooldown_window.map_or(i64::MIN, |(observed_now, _)| observed_now));
         let min_expiry_ms = cooldown_window.map_or(i64::MAX, |(_, min_exp)| min_exp);
-        // If storage, topology, or peer-epoch retention mutated during planning/filtering, any
-        // detached element write is still running, or any stamp in the current slice already
-        // expired, clear the saved scan anchor and defer instead of reporting `Complete`.
+        // If storage, topology, or peer-epoch retention mutated during planning/filtering, or any
+        // stamp in the current slice already expired, clear the saved scan anchor and defer instead
+        // of reporting `Complete`.
         let mutated_during_pass = self.dht.storage_write_rev() != storage_rev
-            || self.dht.has_pending_element_writes()
             || self.dht.topology_epoch().current() != topology_epoch
             || self.dht.peer_epoch_generation()? != peer_epoch_gen
             || post_filter_now_ms >= min_expiry_ms;
