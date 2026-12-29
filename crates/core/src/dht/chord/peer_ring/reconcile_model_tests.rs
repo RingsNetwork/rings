@@ -381,8 +381,8 @@ fn law_unsolicited_or_non_advancing_fallback_pages_terminate_without_storage_io(
             }
         ));
     }
-    // A wrapped page from a CHANGED remote snapshot (shrunk below cursor 2) MUST be accepted even
-    // when `pages_remaining < MAX_RECONCILE_FALLBACK_PAGES`.
+    // A wrapped page from a CHANGED remote snapshot (shrunk below cursor 2: `last_key <= 2`)
+    // MUST be accepted even when `pages_remaining < MAX_RECONCILE_FALLBACK_PAGES`.
     let shrunk_fp = SetFingerprint::of_items([synthetic_item(1)]);
     let wrapped_changed = EntryReconcileSketch {
         scope,
@@ -395,6 +395,24 @@ fn law_unsolicited_or_non_advancing_fallback_pages_terminate_without_storage_io(
         precheck_sketch(&sessions, &key, &wrapped_changed, (None, None), now_ms)?,
         SketchPrecheck::NeedsLocalItems {
             fallback_pages_remaining: Some(63)
+        }
+    ));
+    // An overlapping reordered page from a changed snapshot (`first_key = 1 <= 2 < last_key = 3`)
+    // CANNOT be a legitimate wraparound and MUST be rejected.
+    let overlap_fp = SetFingerprint::of_items([synthetic_item(1), synthetic_item(3)]);
+    let overlapping_changed = EntryReconcileSketch {
+        scope,
+        fingerprint: overlap_fp,
+        payload: ReconcilePayload::Fallback(FallbackPage::More(
+            NonEmptyAscItems::try_from_vec(vec![synthetic_item(1), synthetic_item(3)])
+                .expect("non-empty"),
+        )),
+    };
+    assert!(matches!(
+        precheck_sketch(&sessions, &key, &overlapping_changed, (None, None), now_ms)?,
+        SketchPrecheck::Settled {
+            session: SessionEffect::Unchanged,
+            reply: None
         }
     ));
 

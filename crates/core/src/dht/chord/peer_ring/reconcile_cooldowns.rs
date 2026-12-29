@@ -2556,25 +2556,78 @@ mod tests {
         // Route-switch retry (different hop) must restore `(None, 64)`, NOT inherit `63`.
         let hop2 = Did::from(0x99u32);
         let hop2_epoch = ring.peer_topology_epoch(hop2).unwrap();
-        let (retry_precheck, (retry_resume, _), _) = ring
+        let (retry_precheck, (retry_resume, _), rev_retry) = ring
             .precheck_reconcile_sketch(&key, &offer, origin_epoch, Some((hop2, hop2_epoch)), 2_100)
             .unwrap()
             .expect("route-switch retry on alternate hop must proceed");
         assert_eq!(retry_resume, None);
+        let super::super::reconcile_model::SketchPrecheck::Settled {
+            session: retry_effect,
+            ..
+        } = retry_precheck
+        else {
+            panic!("expected Settled RestoreFallback");
+        };
         assert!(matches!(
-            retry_precheck,
-            super::super::reconcile_model::SketchPrecheck::Settled {
-                session: super::super::reconcile_model::SessionEffect::RestoreFallback(
-                    _,
-                    None,
-                    MAX_RECONCILE_FALLBACK_PAGES,
-                    2_100,
-                ),
-                ..
-            }
+            retry_effect,
+            super::super::reconcile_model::SessionEffect::RestoreFallback(
+                _,
+                None,
+                MAX_RECONCILE_FALLBACK_PAGES,
+                2_100,
+            )
         ));
-        // Cancelling `tok_first` restores `(None, 64)` directly in `sessions.entries`.
+        // Commit the route-switch retry, cancel the original first-page send, then commit and
+        // cancel a subsequent first-page advance: `(None, 64)` MUST still be restored!
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: true,
+                        origin_epoch,
+                        report_hop_epoch: Some((hop2, hop2_epoch)),
+                        expected_session_revision: rev_retry,
+                        effect: retry_effect,
+                    }
+                ),
+                (&[], 2_100),
+                None,
+            )
+            .unwrap());
         ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&tok_first))
+            .unwrap();
+        assert_eq!(active_state(), Some((None, MAX_RECONCILE_FALLBACK_PAGES)));
+        let rev_after_first_cancel = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let tok_first_retry = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: true,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_after_first_cancel,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_b),
+                                pages_remaining: MAX_RECONCILE_FALLBACK_PAGES - 1,
+                            },
+                            updated_at_ms: 2_150,
+                        },
+                    }
+                ),
+                (&[], 2_150),
+                Some(&tok_first_retry),
+            )
+            .unwrap());
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&tok_first_retry))
             .unwrap();
         assert_eq!(active_state(), Some((None, MAX_RECONCILE_FALLBACK_PAGES)));
 

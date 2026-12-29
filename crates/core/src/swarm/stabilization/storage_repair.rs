@@ -99,7 +99,7 @@ impl Stabilizer {
     ) -> Result<StorageRepairOutcome> {
         let topology_epoch = self.dht.topology_epoch().current();
         let now_ms = self.transport.now_ms_i64();
-        let deliveries = self.select_eligible_repair_window(
+        let (deliveries, has_unexamined) = self.select_eligible_repair_window(
             act.coalesced_storage_sync_deliveries()?,
             topology_epoch,
             now_ms,
@@ -108,9 +108,14 @@ impl Stabilizer {
             tracing::debug!(
                 target: "rings_core::dht::stabilization",
                 local = %self.dht.did,
-                "STABILIZATION storage repair has no deliveries"
+                has_unexamined,
+                "STABILIZATION storage repair has no eligible deliveries in examined window"
             );
-            return Ok(StorageRepairOutcome::Complete);
+            return Ok(if has_unexamined {
+                StorageRepairOutcome::Deferred
+            } else {
+                StorageRepairOutcome::Complete
+            });
         }
 
         tracing::debug!(
@@ -148,17 +153,19 @@ impl Stabilizer {
     /// Select up to [`STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP`] eligible (non-cooled-down)
     /// deliveries in fair rotating cursor order, bounding both selected deliveries AND total
     /// examined candidates per step so all-cooled batches never hash the entire cache on one pass.
+    /// Returns `(selected, has_unexamined)` so callers defer when more unexamined candidates remain.
     fn select_eligible_repair_window(
         &self,
         deliveries: Vec<StorageSyncDelivery>,
         topology_epoch: u64,
         now_ms: i64,
-    ) -> Result<Vec<StorageSyncDelivery>> {
+    ) -> Result<(Vec<StorageSyncDelivery>, bool)> {
         /// Maximum candidate deliveries inspected per stabilization pass when skipping cooled entries.
         const MAX_EXAMINED_PER_STEP: usize = 8;
 
-        if deliveries.is_empty() {
-            return Ok(Vec::new());
+        let total = deliveries.len();
+        if total == 0 {
+            return Ok((Vec::new(), false));
         }
         let mut keyed = deliveries
             .into_iter()
@@ -174,7 +181,7 @@ impl Stabilizer {
             .storage_repair_window_start(&ordered, STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP)?;
         keyed.rotate_left(start);
         let rotated = keyed.into_iter().map(|(_, delivery)| delivery).collect();
-        let (selected, last_examined) = self.filter_cooled_down_deliveries_bounded(
+        let (selected, last_examined, examined) = self.filter_cooled_down_deliveries_bounded(
             rotated,
             topology_epoch,
             now_ms,
@@ -190,7 +197,8 @@ impl Stabilizer {
         {
             self.transport.advance_storage_repair_cursor(cursor)?;
         }
-        Ok(selected)
+        let has_unexamined = selected.is_empty() && examined < total;
+        Ok((selected, has_unexamined))
     }
 
     /// Filter out repair deliveries still inside their unchanged-topology rebroadcast cooldown.
@@ -208,7 +216,7 @@ impl Stabilizer {
 
     /// Filter out cooled-down repair deliveries, stopping early once either `max_eligible` eligible
     /// deliveries are selected or `max_examined` candidates have been checked, and returning
-    /// `(eligible, last_examined_cursor)` so the scheduler advances fairly across cooled batches.
+    /// `(eligible, last_examined_cursor, examined_count)` so the scheduler advances fairly.
     fn filter_cooled_down_deliveries_bounded(
         &self,
         deliveries: Vec<StorageSyncDelivery>,
@@ -218,6 +226,7 @@ impl Stabilizer {
     ) -> Result<(
         Vec<StorageSyncDelivery>,
         Option<crate::dht::StorageSyncDeliveryCursor>,
+        usize,
     )> {
         let cap = bounds.map_or(deliveries.len(), |(max_el, _)| max_el.min(deliveries.len()));
         let mut eligible = Vec::with_capacity(cap);
@@ -281,7 +290,7 @@ impl Stabilizer {
                 eligible.push(delivery);
             }
         }
-        Ok((eligible, last_examined))
+        Ok((eligible, last_examined, examined))
     }
 
     /// Record repair and per-key push cooldowns for a completed tracked `AdditiveRepair` send.
@@ -841,7 +850,7 @@ mod tests {
     fn selected_destination(stabilizer: &Stabilizer, values: &[u32]) -> Result<Did> {
         let epoch = stabilizer.dht.topology_epoch().current();
         let now_ms = stabilizer.transport.now_ms_i64();
-        let mut selected =
+        let (mut selected, _) =
             stabilizer.select_eligible_repair_window(repair_deliveries(values)?, epoch, now_ms)?;
         let Some(planned) = selected.pop() else {
             return Err(crate::error::Error::InvalidMessage(

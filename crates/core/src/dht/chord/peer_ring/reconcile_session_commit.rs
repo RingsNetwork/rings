@@ -439,38 +439,39 @@ fn active_fallback_snapshot(
     peeling_resume: Option<Option<(Did, u16)>>,
 ) -> Option<ActiveFallbackSnapshot> {
     let session = sessions.entries.get(key)?;
-    if let Some(override_entry) = peeling_resume {
-        return override_entry.map(|(expected_after, override_pages)| {
-            // Preserve the active fallback session's own budget when its cursor already matches
-            // `expected_after` (e.g. a changed-fingerprint restart installed `(A, 64)` over an
-            // older snapshot's `(A, 63)` override) so shrunk-snapshot wraparound stays eligible.
-            let pages_remaining = match session.phase {
+    let (expected_after, pages_remaining) = match peeling_resume {
+        Some(Some((after, override_pages))) => {
+            let pages = match session.phase {
                 SessionPhase::Fallback {
                     expected_after: Some(active_after),
                     pages_remaining,
-                } if active_after == expected_after => pages_remaining,
+                } if active_after == after => pages_remaining,
                 _ => override_pages,
             };
-            ActiveFallbackSnapshot {
-                remote_fingerprint: session.remote_fingerprint,
-                expected_after: Some(expected_after),
+            (Some(after), pages)
+        }
+        Some(None) => match session.phase {
+            // Preserve an active initial `Fallback { None, pages }` when the override is empty.
+            SessionPhase::Fallback {
+                expected_after: None,
                 pages_remaining,
-                updated_at_ms: session.updated_at_ms,
-            }
-        });
-    }
-    match session.phase {
-        SessionPhase::Fallback {
-            expected_after,
-            pages_remaining,
-        } => Some(ActiveFallbackSnapshot {
-            remote_fingerprint: session.remote_fingerprint,
-            expected_after,
-            pages_remaining,
-            updated_at_ms: session.updated_at_ms,
-        }),
-        _ => None,
-    }
+            } => (None, pages_remaining),
+            _ => return None,
+        },
+        None => match session.phase {
+            SessionPhase::Fallback {
+                expected_after,
+                pages_remaining,
+            } => (expected_after, pages_remaining),
+            _ => return None,
+        },
+    };
+    Some(ActiveFallbackSnapshot {
+        remote_fingerprint: session.remote_fingerprint,
+        expected_after,
+        pages_remaining,
+        updated_at_ms: session.updated_at_ms,
+    })
 }
 
 impl ReconcileCooldowns {

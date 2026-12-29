@@ -540,11 +540,14 @@ fn precheck_fallback(
                 };
             }
             let first_key = page.items().first().map(|item| item.key);
-            // Allow wraparound to the start of the key space on an initial resumed page OR when
-            // the incoming fallback page belongs to a changed remote snapshot, while still
-            // rejecting duplicate/non-advancing pages for an unchanged snapshot.
-            let allow_wraparound = *pages_remaining == MAX_RECONCILE_FALLBACK_PAGES
-                || active.remote_fingerprint != remote_fingerprint;
+            let last_key = page.items().last().map(|item| item.key);
+            // Allow wraparound to the start of the key space on an initial resumed page OR when a
+            // changed snapshot genuinely shrank at/below `expected_after` (`last_key <= cursor`),
+            // rejecting overlapping reordered pages (`first_key <= cursor < last_key`).
+            let is_valid_changed_wrap = active.remote_fingerprint != remote_fingerprint
+                && expected_after.is_some_and(|cursor| last_key.is_some_and(|k| k <= cursor));
+            let allow_wraparound =
+                *pages_remaining == MAX_RECONCILE_FALLBACK_PAGES || is_valid_changed_wrap;
             if !allow_wraparound
                 && expected_after.is_some_and(|cursor| first_key.is_none_or(|k| k <= cursor))
             {
