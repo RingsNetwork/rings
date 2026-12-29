@@ -106,7 +106,7 @@ impl Stabilizer {
     async fn handle_storage_repair_action(
         &self,
         act: PeerRingAction,
-        snapshot_fence: (u64, u64, u64),
+        snapshot_fence: (u64, Option<u64>, u64),
     ) -> Result<StorageRepairOutcome> {
         let (topology_epoch, storage_rev, connected_digest) = snapshot_fence;
         let now_ms = self.transport.now_ms_i64();
@@ -182,10 +182,10 @@ impl Stabilizer {
     fn plan_snapshot_mutated(
         &self,
         topology_epoch: u64,
-        storage_rev: u64,
+        storage_rev: Option<u64>,
         connected_digest: u64,
     ) -> bool {
-        self.dht.storage_write_rev() != storage_rev
+        storage_rev.is_some_and(|rev| self.dht.storage_write_rev() != Some(rev))
             || self.dht.topology_epoch().current() != topology_epoch
             || self.current_connected_peers_digest() != connected_digest
     }
@@ -205,6 +205,86 @@ impl Stabilizer {
         hasher.finish()
     }
 
+    /// Commit a cooldown-only scan slice after filtering found zero eligible deliveries, returning
+    /// `Ok(true)` to defer when state mutated, expiry elapsed, or unexamined candidates remain.
+    fn commit_cooldown_only_scan(
+        &self,
+        ordered: &[crate::dht::StorageSyncDeliveryCursor],
+        slice: (
+            Option<crate::dht::StorageSyncDeliveryCursor>,
+            Option<crate::dht::StorageSyncDeliveryCursor>,
+            usize,
+            usize,
+        ),
+        fence: (u64, Option<u64>, u64, u64, u64, u64),
+        clock: (i64, Option<(i64, i64)>),
+    ) -> Result<bool> {
+        let (first_examined, last_examined, start, examined) = slice;
+        let (
+            topology_epoch,
+            storage_rev,
+            connected_digest,
+            peer_epoch_gen,
+            cooldown_rev,
+            cursor_gen,
+        ) = fence;
+        let (now_ms, cooldown_window) = clock;
+        let post_filter_now_ms = self
+            .transport
+            .projected_repair_cooldown_now_ms(now_ms)?
+            .max(cooldown_window.map_or(i64::MIN, |(observed_now, _)| observed_now));
+        let min_expiry_ms = cooldown_window.map_or(i64::MAX, |(_, min_exp)| min_exp);
+        let mutated = self.plan_snapshot_mutated(topology_epoch, storage_rev, connected_digest)
+            || self.dht.peer_epoch_generation()? != peer_epoch_gen
+            || self.transport.storage_repair_cooldown_rev()? != cooldown_rev
+            || post_filter_now_ms >= min_expiry_ms;
+        match (first_examined, last_examined) {
+            (_, Some(last)) if mutated => {
+                self.transport.advance_storage_repair_cursor(last)?;
+                Ok(true)
+            }
+            (Some(first), Some(last)) if examined < ordered.len() => {
+                match (storage_rev, ordered.get((start + examined) % ordered.len())) {
+                    (Some(rev), Some(next_cursor)) => {
+                        self.transport.advance_storage_repair_cooldown_scan(
+                            (
+                                Self::repair_plan_digest(
+                                    ordered,
+                                    (
+                                        topology_epoch,
+                                        rev,
+                                        connected_digest,
+                                        peer_epoch_gen,
+                                        cooldown_rev,
+                                    ),
+                                ),
+                                post_filter_now_ms,
+                                min_expiry_ms,
+                                cursor_gen,
+                            ),
+                            first,
+                            last,
+                            next_cursor,
+                        )
+                    }
+                    (None, _) => {
+                        self.transport.advance_storage_repair_cursor(last)?;
+                        Ok(true)
+                    }
+                    (_, None) => {
+                        self.transport.advance_storage_repair_cursor(last)?;
+                        Ok(false)
+                    }
+                }
+            }
+            (_, Some(last)) => {
+                self.transport.advance_storage_repair_cursor(last)?;
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Select up to [`STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP`] eligible (non-cooled-down)
     /// deliveries in fair rotating cursor order, bounding both selected deliveries AND total
     /// examined candidates per step so all-cooled batches never hash the entire cache on one pass.
@@ -214,7 +294,7 @@ impl Stabilizer {
         deliveries: Vec<StorageSyncDelivery>,
         topology_epoch: u64,
         now_ms: i64,
-        plan_fence: (u64, u64),
+        plan_fence: (Option<u64>, u64),
     ) -> Result<(Vec<StorageSyncDelivery>, bool)> {
         /// Maximum candidate deliveries inspected per stabilization pass when skipping cooled entries.
         const MAX_EXAMINED_PER_STEP: usize = 8;
@@ -243,69 +323,32 @@ impl Stabilizer {
         keyed.rotate_left(start);
         let first_examined = keyed.first().map(|(cursor, _)| cursor.clone());
         let rotated = keyed.into_iter().map(|(_, delivery)| delivery).collect();
+        let max_examined = storage_rev.map_or(total, |_| MAX_EXAMINED_PER_STEP);
         let (selected, last_examined, examined, cooldown_window) = self
             .filter_cooled_down_deliveries_bounded(
                 rotated,
                 topology_epoch,
                 now_ms,
-                Some((
-                    STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP,
-                    MAX_EXAMINED_PER_STEP,
-                )),
+                Some((STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP, max_examined)),
             )?;
         if let Some(last) = selected.last() {
             self.transport
                 .advance_storage_repair_cursor(last.cursor_key())?;
             return Ok((selected, false));
         }
-        // Re-sample the projected cooldown clock AFTER hashing the final candidate so stamps that
-        // expired during fingerprinting are caught before claiming completion.
-        let post_filter_now_ms = self
-            .transport
-            .projected_repair_cooldown_now_ms(now_ms)?
-            .max(cooldown_window.map_or(i64::MIN, |(observed_now, _)| observed_now));
-        let min_expiry_ms = cooldown_window.map_or(i64::MAX, |(_, min_exp)| min_exp);
-        let mutated_during_pass =
-            self.plan_snapshot_mutated(topology_epoch, storage_rev, connected_digest)
-                || self.dht.peer_epoch_generation()? != peer_epoch_gen
-                || self.transport.storage_repair_cooldown_rev()? != cooldown_rev
-                || post_filter_now_ms >= min_expiry_ms;
-        let has_unexamined = match (first_examined, last_examined) {
-            (_, Some(last)) if mutated_during_pass => {
-                self.transport.advance_storage_repair_cursor(last)?;
-                true
-            }
-            (Some(first), Some(last)) if examined < total => {
-                let plan_digest = Self::repair_plan_digest(
-                    &ordered,
-                    (
-                        topology_epoch,
-                        storage_rev,
-                        connected_digest,
-                        peer_epoch_gen,
-                        cooldown_rev,
-                    ),
-                );
-                let next_idx = (start + examined) % total;
-                match ordered.get(next_idx) {
-                    Some(next_cursor) => self.transport.advance_storage_repair_cooldown_scan(
-                        (plan_digest, post_filter_now_ms, min_expiry_ms, cursor_gen),
-                        first,
-                        last,
-                        next_cursor,
-                    )?,
-                    None => {
-                        self.transport.advance_storage_repair_cursor(last)?;
-                        false
-                    }
-                }
-            }
-            (_, Some(last)) => {
-                self.transport.advance_storage_repair_cursor(last)?;
-                false
-            }
-            _ => false,
-        };
+        let has_unexamined = self.commit_cooldown_only_scan(
+            &ordered,
+            (first_examined, last_examined, start, examined),
+            (
+                topology_epoch,
+                storage_rev,
+                connected_digest,
+                peer_epoch_gen,
+                cooldown_rev,
+                cursor_gen,
+            ),
+            (now_ms, cooldown_window),
+        )?;
         Ok((selected, has_unexamined))
     }
 

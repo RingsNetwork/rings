@@ -51,7 +51,7 @@ where
     }
 
     /// `mutation_count` of the shared storage.
-    fn mutation_count(&self) -> u64 {
+    fn mutation_count(&self) -> Option<u64> {
         self.as_ref().mutation_count()
     }
 }

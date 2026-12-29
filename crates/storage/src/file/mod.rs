@@ -846,10 +846,12 @@ where V: Serialize + DeserializeOwned + Send + Sync
         u32::try_from(count).map_err(|_| Error::StorageCountOverflow)
     }
 
-    fn mutation_count(&self) -> u64 {
-        self.store
-            .mutations
-            .load(std::sync::atomic::Ordering::Acquire)
+    fn mutation_count(&self) -> Option<u64> {
+        Some(
+            self.store
+                .mutations
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 }
 

@@ -555,16 +555,15 @@ impl RemovalIndexInner {
             }
         });
     }
-    /// Record a remove-side op's outcome and bump `write_rev` (including post-commit errors and
-    /// caller-cancelled recovery completions) so repair scans re-check `resolve_read` mutations.
+    /// Record a remove-side op's outcome and bump `write_rev`.
     fn finish_removal_op(
         &self,
-        outcome: &Mutex<Option<rings_storage::Result<()>>>,
-        res: rings_storage::Result<()>,
+        out: &Mutex<Option<rings_storage::Result<()>>>,
+        r: rings_storage::Result<()>,
     ) {
         self.write_rev.fetch_add(1, Ordering::Release);
-        let mut guard = outcome.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.replace(res).is_some() {
+        let mut guard = out.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.replace(r).is_some() {
             self.recovered.store(false, Ordering::Release);
         }
     }
@@ -668,13 +667,15 @@ struct ElementSyncGuard<'a> {
     was_dirty: bool,
     /// Whether `key` must remain dirty if this guard drops before [`Self::complete`].
     dirty_on_drop: Arc<AtomicBool>,
+    /// Whether a backend mutation (remove-side or element-side) has been dispatched.
+    mutated: bool,
     /// Whether the element-side write completed.
     completed: bool,
 }
 
 impl<'a> ElementSyncGuard<'a> {
     /// Register an in-flight `put` or `remove` on `key`.
-    fn new(index: &'a RemovalIndex, key: &str) -> Self {
+    fn new(index: &'a RemovalIndex, key: &str, mutated: bool) -> Self {
         let mut state = index.dirty_guard();
         let was_dirty = state.dirty.contains(key);
         *state.in_flight.entry(key.to_owned()).or_default() += 1;
@@ -683,14 +684,9 @@ impl<'a> ElementSyncGuard<'a> {
             key: key.to_owned(),
             was_dirty,
             dirty_on_drop: Arc::new(AtomicBool::new(was_dirty)),
+            mutated,
             completed: false,
         }
-    }
-
-    /// Mark `key` dirty immediately before mutating `removals`.
-    fn mark_removal_write(&mut self) {
-        self.index.dirty_guard().dirty.insert(self.key.clone());
-        self.dirty_on_drop.store(true, Ordering::Release);
     }
 
     /// Mark the element-side write complete, bump `write_rev`, and clear `dirty` if idle.
@@ -721,8 +717,7 @@ impl<'a> ElementSyncGuard<'a> {
 impl Drop for ElementSyncGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            // Conservatively bump `write_rev` on abandoned/errored writes (incl. IndexedDB).
-            self.index.bump_write_rev();
+            let _ = self.mutated.then(|| self.index.bump_write_rev());
             self.finish_in_flight(self.dirty_on_drop.load(Ordering::Acquire));
         }
     }
@@ -1026,7 +1021,7 @@ impl CarrierStore<'_> {
         Self::ensure_recovered(elements, removals, index).await?;
         let mut previous = removals.get(key).await?;
         let mut next = RemovalRecord::of(value, previous.as_ref(), introducer);
-        let mut element_sync = ElementSyncGuard::new(index, key);
+        let mut element_sync = ElementSyncGuard::new(index, key, false);
         if next != previous {
             let mut writes = index.writes.lock().await;
             if writes.is_some() {
@@ -1047,7 +1042,9 @@ impl CarrierStore<'_> {
                         changes.apply_both(accounting, proof_accounting, now_ms)
                     })?;
                 let write_guard = UnfinishedRemovalWrite::new(&index.inner, &changes);
-                element_sync.mark_removal_write();
+                element_sync.mutated = true;
+                index.dirty_guard().dirty.insert(key.to_owned());
+                element_sync.dirty_on_drop.store(true, Ordering::Release);
                 let removals_cloned = Arc::clone(removals);
                 let inner = Arc::clone(&index.inner);
                 let key_owned = key.to_owned();
@@ -1087,6 +1084,7 @@ impl CarrierStore<'_> {
                 write_guard.complete();
             }
         }
+        element_sync.mutated = true;
         elements.put(key, &element_side(value)).await?;
         element_sync.complete();
         Ok(())
@@ -1107,7 +1105,7 @@ impl CarrierStore<'_> {
                 index,
             } => {
                 Self::ensure_recovered(elements, removals, index).await?;
-                let element_sync = ElementSyncGuard::new(index, key);
+                let element_sync = ElementSyncGuard::new(index, key, true);
                 elements.remove(key).await?;
                 element_sync.complete();
                 if let Some(mut record) = removals.get(key).await? {

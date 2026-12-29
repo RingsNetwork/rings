@@ -470,17 +470,21 @@ impl PeerRing {
     }
 
     /// Return the monotonic committed storage write revision across data, removal, and relay
-    /// stores (including cancelled `FileStorage::blocking` commits).
-    pub(crate) fn storage_write_rev(&self) -> u64 {
-        self.removal_index
-            .write_rev()
-            .wrapping_add(self.storage.mutation_count())
-            .wrapping_add(self.removal_storage.mutation_count())
-            .wrapping_add(
-                self.relay_storage
-                    .as_ref()
-                    .map_or(0, |store| store.mutation_count()),
-            )
+    /// stores (`None` if any attached backend does not track mutations).
+    pub(crate) fn storage_write_rev(&self) -> Option<u64> {
+        let data = self.storage.mutation_count()?;
+        let removal = self.removal_storage.mutation_count()?;
+        let relay = match self.relay_storage.as_ref() {
+            Some(store) => store.mutation_count()?,
+            None => 0,
+        };
+        Some(
+            self.removal_index
+                .write_rev()
+                .wrapping_add(data)
+                .wrapping_add(removal)
+                .wrapping_add(relay),
+        )
     }
 
     /// Await any caller-cancelled in-flight remove-side writes so `storage_write_rev` and

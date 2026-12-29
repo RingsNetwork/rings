@@ -358,10 +358,11 @@ pub trait KvStorageInterface<V> {
     /// Get the current storage usage.
     async fn count(&self) -> Result<u32>;
 
-    /// Monotonic count of completed backend mutations (`put` / `remove` / `clear`), including
-    /// writes committed on a background pool after caller cancellation (`0` if untracked).
-    fn mutation_count(&self) -> u64 {
-        0
+    /// Monotonic count of completed backend mutations (`put` / `remove` / `clear` / batches),
+    /// including writes committed on a background pool after caller cancellation. Returns `None`
+    /// when the backend does not track mutations, distinguishing untracked stores from unchanged ones.
+    fn mutation_count(&self) -> Option<u64> {
+        None
     }
 }
 
