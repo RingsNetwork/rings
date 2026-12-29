@@ -971,7 +971,7 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         cooldowns.confirm_admitted_send(token.id(), sample);
-        cooldowns.confirm_pending_cursor_rollback(token.id(), &mut sessions);
+        cooldowns.confirm_pending_cursor_rollback(token.id(), sample, &mut sessions);
         Ok(())
     }
 
@@ -1939,6 +1939,79 @@ mod tests {
             fx_sat_wrap.active_fallback_state(),
             Some((Some(cursor_a), 64))
         );
+
+        // Saturated changed-fingerprint `Peeling` restart over `(A, 63)` must reset the stored
+        // peeling resume budget to `64` so cancelling a terminal `Remove` from that peeling
+        // session restores `(A, 64)` (preserving wraparound eligibility for a shrunk snapshot).
+        let fx_peel_fp = SaturatedFallbackFixture::new(670_000);
+        fx_peel_fp.seed_fallback(Some(cursor_a), 63, 670_000);
+        assert!(fx_peel_fp.commit(
+            fx_peel_fp.revision(),
+            super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: new_fp,
+                phase: SessionPhase::Peeling(Box::new(
+                    crate::algebra::RibltDecoder::from_local_items(std::iter::empty()),
+                )),
+                updated_at_ms: 670_100,
+            },
+            670_100,
+            None,
+        ));
+        let tok_peel_rm = Arc::new(SendAdmissionToken::new());
+        assert!(fx_peel_fp.commit(
+            fx_peel_fp.revision(),
+            super::super::reconcile_model::SessionEffect::Remove,
+            670_200,
+            Some(&tok_peel_rm),
+        ));
+        fx_peel_fp
+            .ring
+            .on_detached_send_cancelled(fx_peel_fp.peer, uuid::Uuid::nil(), Some(&tok_peel_rm))
+            .unwrap();
+        assert_eq!(
+            fx_peel_fp.active_fallback_state(),
+            Some((Some(cursor_a), 64))
+        );
+
+        // When a newer transition confirms while an older predecessor is still `PENDING`, the
+        // predecessor's token MUST be cancelled and its provisional pull cooldown revoked.
+        let fx_supersede = SaturatedFallbackFixture::new(680_000);
+        fx_supersede.seed_fallback(Some(cursor_a), 63, 680_000);
+        let tok_stale_pred = Arc::new(SendAdmissionToken::new());
+        let pulled_key = Did::from(0x55u32);
+        assert!(fx_supersede
+            .ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: fx_supersede.key,
+                        pinned: false,
+                        origin_epoch: fx_supersede.origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: fx_supersede.revision(),
+                        effect: fx_supersede.fallback_effect(Some(cursor_b), 62, 680_000),
+                    }
+                ),
+                (&[pulled_key], 680_000),
+                Some(&tok_stale_pred),
+            )
+            .unwrap());
+        let tok_replacement = Arc::new(SendAdmissionToken::new());
+        assert!(fx_supersede.commit(
+            fx_supersede.revision(),
+            fx_supersede.fallback_effect(Some(cursor_c), 61, 680_100),
+            680_100,
+            Some(&tok_replacement),
+        ));
+        fx_supersede
+            .ring
+            .on_detached_send_admitted(Some(&tok_replacement))
+            .unwrap();
+        assert!(tok_stale_pred.is_cancelled());
+        assert!(!fx_supersede
+            .ring
+            .is_divergent_reconcile_pull_cooled_down(fx_supersede.peer, pulled_key, None, 680_100)
+            .unwrap());
     }
 
     /// Superseding fallback continuations commit across predecessor confirmation; late-confirmed
@@ -2954,7 +3027,7 @@ mod tests {
             }
         ));
         // Terminal confirmation still finds and clears the retained transition cleanly.
-        cooldowns.confirm_pending_cursor_rollback(claimed_send.id(), &mut sessions);
+        cooldowns.confirm_pending_cursor_rollback(claimed_send.id(), at_ttl2, &mut sessions);
         assert!(!cooldowns.has_pending_cursor_transition(&key2));
         assert_eq!(sessions.fallback_cursor(&key2), Some(delivered_cursor));
 

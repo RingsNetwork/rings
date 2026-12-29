@@ -5,12 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::cooldown_table::CancelPendingOutcome;
 use super::cooldown_table::CooldownSample;
+pub(crate) use super::cooldown_table::DeferredReconcileSession;
+pub(crate) use super::cooldown_table::PeerTransitionGuard;
 use super::cooldown_table::SendAdmissionToken;
 use super::reconcile_cooldowns::ReconcileCooldowns;
 use super::reconcile_model;
@@ -29,57 +29,16 @@ use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
 
-/// Inner state for [`PeerTransitionGuard`], unregistered from `ReconcileCooldowns` when the last
-/// clone drops.
-struct PeerTransitionGuardInner {
-    /// Owning ring whose `reconcile_cooldowns` holds this watcher registration.
-    ring: Arc<PeerRing>,
-    /// Observed peer identity.
-    peer: Did,
-    /// Unique watcher registration ID for O(1)-per-peer removal on drop.
-    id: u64,
-    /// Set to `true` atomically under `reconcile_cooldowns` if `peer` transitions.
-    invalidated: Arc<AtomicBool>,
-}
-
-impl Drop for PeerTransitionGuardInner {
-    fn drop(&mut self) {
-        if let Ok(mut cooldowns) = self.ring.reconcile_cooldowns.lock() {
-            cooldowns.unwatch_peer_transitions(self.peer, self.id);
-        }
-    }
-}
-
-/// Cloneable RAII guard tracking whether `peer` underwent a topology transition while an
-/// operation or detached transfer was in flight, pinning `peer`'s epoch against FIFO eviction.
-#[derive(Clone)]
-pub(crate) struct PeerTransitionGuard {
-    /// Shared inner registration dropped once every holder finishes.
-    inner: Arc<PeerTransitionGuardInner>,
-}
-
-impl PeerTransitionGuard {
-    /// Construct a new cloneable [`PeerTransitionGuard`] backed by `rings_runtime::shared`.
-    pub(super) fn new(
-        ring: Arc<PeerRing>,
-        peer: Did,
-        id: u64,
-        invalidated: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            inner: rings_runtime::shared(PeerTransitionGuardInner {
-                ring,
-                peer,
-                id,
-                invalidated,
-            }),
-        }
-    }
-
-    /// Return whether `peer` transitioned since this guard was created.
-    pub(crate) fn is_invalidated(&self) -> bool {
-        self.inner.invalidated.load(Ordering::Acquire)
-    }
+/// Outcome of confirming one pending cursor transition and draining any superseded predecessors.
+pub(super) struct ConfirmCursorOutcome {
+    /// Session key `(peer, scope)` of the confirmed transition.
+    pub(super) key: (Did, ReconcileScope),
+    /// Confirmed transition drained from the chain.
+    pub(super) confirmed: PendingCursorTransition,
+    /// Whether draining emptied `key`'s pending chain.
+    pub(super) chain_emptied: bool,
+    /// Still-`PENDING` predecessor `send_id`s cancelled during prefix drain.
+    pub(super) cancelled_send_ids: Vec<u64>,
 }
 
 /// Outcome of expiring stale/invalidated pending cursor transitions for one session key.
@@ -134,6 +93,34 @@ fn rebase_next_after_confirm(
     } else {
         next.previous_active_fallback = None;
     }
+}
+
+/// Drain `chain[..=pos]` as confirmed, cancelling any still-`PENDING` predecessors (`idx < pos`)
+/// so obsolete requests on old routes cannot dispatch after a replacement confirms, while leaving
+/// already-`FIRST_FRAME_CLAIMED`/`ADMITTED` transfers untouched.
+fn drain_confirmed_prefix(
+    send_keys: &mut BTreeMap<u64, (Did, ReconcileScope)>,
+    chain: &mut Vec<PendingCursorTransition>,
+    pos: usize,
+    cancelled_send_ids: &mut Vec<u64>,
+) -> Option<PendingCursorTransition> {
+    let mut last_confirmed = None;
+    for (idx, entry) in chain.drain(..=pos).enumerate() {
+        send_keys.remove(&entry.send_id);
+        if idx < pos
+            && matches!(
+                entry.token.cancel_if_pending(),
+                CancelPendingOutcome::Cancelled
+            )
+        {
+            cancelled_send_ids.push(entry.send_id);
+        }
+        last_confirmed = Some(entry);
+    }
+    if let Some(confirmed) = last_confirmed.as_ref() {
+        rebase_next_after_confirm(confirmed, chain);
+    }
+    last_confirmed
 }
 
 /// Ordered per-session chains of pending fallback-cursor transitions paired with a reverse
@@ -215,38 +202,49 @@ impl PendingCursorChains {
         })
     }
 
+    /// Return the originating active fallback snapshot for the head pending transition, if any.
+    pub(super) fn confirmed_resume_snapshot(
+        &self,
+        key: &(Did, ReconcileScope),
+    ) -> Option<ActiveFallbackSnapshot> {
+        self.chains
+            .get(key)
+            .and_then(|chain| chain.first().and_then(|t| t.previous_active_fallback))
+    }
+
     /// Append a pending transition to `key`'s ordered chain.
     pub(super) fn record(&mut self, key: (Did, ReconcileScope), t: PendingCursorTransition) {
         self.send_keys.insert(t.send_id, key);
         self.chains.entry(key).or_default().push(t);
     }
 
-    /// Confirm `send_id` and invalidate every older pending transition in the same chain,
-    /// returning `(key, confirmed_transition, chain_emptied)` so the caller can propagate the
-    /// confirmed frontier into `sessions` and `peeling_resume_cursors`.
-    pub(super) fn confirm(
-        &mut self,
-        send_id: u64,
-    ) -> Option<((Did, ReconcileScope), PendingCursorTransition, bool)> {
+    /// Confirm `send_id` and drain every older pending transition in the same chain, cancelling
+    /// still-`PENDING` predecessors.
+    pub(super) fn confirm(&mut self, send_id: u64) -> Option<ConfirmCursorOutcome> {
         let key = self.send_keys.remove(&send_id)?;
         let mut last_confirmed: Option<PendingCursorTransition> = None;
+        let mut cancelled_send_ids = Vec::new();
         let mut remove_key = false;
         if let Some(chain) = self.chains.get_mut(&key) {
             if let Some(pos) = chain.iter().position(|t| t.send_id == send_id) {
-                for older in chain.drain(..=pos) {
-                    self.send_keys.remove(&older.send_id);
-                    last_confirmed = Some(older);
-                }
-                if let Some(confirmed) = last_confirmed.as_ref() {
-                    rebase_next_after_confirm(confirmed, chain);
-                }
+                last_confirmed = drain_confirmed_prefix(
+                    &mut self.send_keys,
+                    chain,
+                    pos,
+                    &mut cancelled_send_ids,
+                );
             }
             remove_key = chain.is_empty();
         }
         if remove_key {
             self.chains.remove(&key);
         }
-        last_confirmed.map(|confirmed| (key, confirmed, remove_key))
+        last_confirmed.map(|confirmed| ConfirmCursorOutcome {
+            key,
+            confirmed,
+            chain_emptied: remove_key,
+            cancelled_send_ids,
+        })
     }
 
     /// Cancel `send_id`: splice `previous_cursor` into its successor if a newer pending transition
@@ -299,13 +297,12 @@ impl PendingCursorChains {
             // `on_detached_send_admitted` has not yet acquired `reconcile_cooldowns`): treat it
             // and all older entries as confirmed rather than rolling them back.
             if let Some(admitted_pos) = chain.iter().rposition(|t| t.token.is_admitted()) {
-                for confirmed in chain.drain(..=admitted_pos) {
-                    self.send_keys.remove(&confirmed.send_id);
-                    last_confirmed = Some(confirmed);
-                }
-                if let Some(confirmed) = last_confirmed.as_ref() {
-                    rebase_next_after_confirm(confirmed, chain);
-                }
+                last_confirmed = drain_confirmed_prefix(
+                    &mut self.send_keys,
+                    chain,
+                    admitted_pos,
+                    &mut cancelled_send_ids,
+                );
             }
             let mut i = 0;
             while let Some(entry) = chain.get(i) {
@@ -319,13 +316,12 @@ impl PendingCursorChains {
                 if stale {
                     match entry.token.cancel_if_pending() {
                         CancelPendingOutcome::Admitted => {
-                            for confirmed in chain.drain(..=i) {
-                                self.send_keys.remove(&confirmed.send_id);
-                                last_confirmed = Some(confirmed);
-                            }
-                            if let Some(confirmed) = last_confirmed.as_ref() {
-                                rebase_next_after_confirm(confirmed, chain);
-                            }
+                            last_confirmed = drain_confirmed_prefix(
+                                &mut self.send_keys,
+                                chain,
+                                i,
+                                &mut cancelled_send_ids,
+                            );
                             i = 0;
                             continue;
                         }
@@ -405,24 +401,6 @@ pub(super) struct PendingCursorTransition {
     /// Monotonic elapsed-clock timestamp (ms) when this pending transition was recorded, bounding
     /// how long a stalled multi-frame transfer can defer round-0 restarts.
     pub(super) recorded_at_ms: u128,
-}
-
-/// Deferred `ReconcileSessions` update produced by [`PeerRing::ingest_reconcile_sketch_with_connection`]
-/// and committed only after the outbound `ReconcileRequest` is successfully dispatched, so a
-/// cancelled or unreachable report send never advances fallback pagination cursors.
-pub(crate) struct DeferredReconcileSession {
-    /// Session key `(origin, scope)`.
-    pub(super) session_key: (Did, ReconcileScope),
-    /// Priority tier in `ReconcileSessions`.
-    pub(super) pinned: bool,
-    /// Committed origin peer topology epoch.
-    pub(super) origin_epoch: u64,
-    /// Committed forwarding hop `(hop_did, hop_epoch)` when relayed.
-    pub(super) report_hop_epoch: Option<(Did, u64)>,
-    /// Per-session mutation revision observed during precheck; rejects stale overlapping rounds.
-    pub(super) expected_session_revision: u64,
-    /// Pure session transition to apply once dispatch succeeds.
-    pub(super) effect: SessionEffect,
 }
 
 /// Return whether `effect` supersedes saved fallback pagination state for its session key.
@@ -676,15 +654,28 @@ impl ReconcileCooldowns {
         self.bump_confirm_revision(key);
     }
 
-    /// Confirm `send_id` and invalidate every older pending transition in the same session chain,
+    /// Confirm `send_id` and drain every older pending transition in the same session chain,
+    /// revoking provisional pull reservations for any cancelled still-`PENDING` predecessors and
     /// propagating the confirmed frontier into `sessions` and `peeling_resume_cursors`.
     pub(super) fn confirm_pending_cursor_rollback(
         &mut self,
         send_id: u64,
+        sample: CooldownSample,
         sessions: &mut ReconcileSessions,
     ) {
-        if let Some((key, confirmed, chain_emptied)) = self.pending_cursor_chains.confirm(send_id) {
-            self.apply_confirmed_cursor_transition(key, confirmed, chain_emptied, sessions);
+        if let Some(outcome) = self.pending_cursor_chains.confirm(send_id) {
+            if !outcome.cancelled_send_ids.is_empty() {
+                let now_ms = self.elapsed_clock.advance(sample);
+                for cancelled_id in outcome.cancelled_send_ids {
+                    self.divergent_pulls.revoke_send(cancelled_id, now_ms);
+                }
+            }
+            self.apply_confirmed_cursor_transition(
+                outcome.key,
+                outcome.confirmed,
+                outcome.chain_emptied,
+                sessions,
+            );
         }
     }
 
@@ -731,10 +722,8 @@ impl ReconcileCooldowns {
         self.peeling_resume_cursors.get(key).copied()
     }
 
-    /// Preserve a saturation-only confirmed fallback frontier across any non-superseding retry
-    /// `Store` (`Peeling` or initial `Fallback` retry, including `None` when a first-page
-    /// `None -> B` advance is still pending so late confirmation populates `B`), and clear it on
-    /// confirmed superseding transitions.
+    /// Preserve a saturation-only confirmed fallback frontier across non-superseding retry stores
+    /// (resetting budget to 64 on fingerprint changes), and clear it on superseding transitions.
     fn sync_peeling_resume_cursor(
         &mut self,
         key: (Did, ReconcileScope),
@@ -745,15 +734,26 @@ impl ReconcileCooldowns {
     ) {
         if is_non_superseding_store {
             if prev_cursor.is_none() {
-                let confirmed_entry = self
+                let origin_snapshot = self
+                    .pending_cursor_chains
+                    .confirmed_resume_snapshot(&key)
+                    .or(prev_active_fallback);
+                let new_fp = sessions.entries.get(&key).map(|s| s.remote_fingerprint);
+                let raw_entry = self
                     .confirmed_resume_entry(&key)
-                    .map(|(cursor, pages)| {
-                        cursor.map(|c| (c, pages.unwrap_or(MAX_RECONCILE_FALLBACK_PAGES)))
-                    })
+                    .map(|(c, p)| c.map(|did| (did, p.unwrap_or(MAX_RECONCILE_FALLBACK_PAGES))))
                     .unwrap_or_else(|| {
                         prev_active_fallback
                             .and_then(|s| s.expected_after.map(|c| (c, s.pages_remaining)))
                     });
+                let confirmed_entry = raw_entry.map(|(c, base)| {
+                    (
+                        c,
+                        new_fp.map_or(base, |fp| {
+                            confirmed_budget_for_fingerprint(origin_snapshot, fp, base)
+                        }),
+                    )
+                });
                 if confirmed_entry.is_some() || self.has_pending_cursor_transition(&key) {
                     self.peeling_resume_cursors
                         .retain(|k, _| sessions.entries.contains_key(k));

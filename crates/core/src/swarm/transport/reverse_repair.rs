@@ -79,7 +79,9 @@ impl SwarmTransport {
             if eligible.is_empty() {
                 continue;
             }
-            let batch_dids: Vec<Did> = eligible.iter().map(|placed| placed.entry.did).collect();
+            let mut batch_dids: Vec<Did> = eligible.iter().map(|placed| placed.entry.did).collect();
+            batch_dids.sort_unstable();
+            batch_dids.dedup();
             push.data = eligible;
             if let Some(guard) = hop_guard {
                 _hop_guards.push(guard);

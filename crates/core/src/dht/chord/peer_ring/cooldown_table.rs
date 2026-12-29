@@ -843,3 +843,74 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         }
     }
 }
+
+/// Inner state for [`PeerTransitionGuard`], unregistered from `ReconcileCooldowns` when the last
+/// clone drops.
+struct PeerTransitionGuardInner {
+    /// Owning ring whose `reconcile_cooldowns` holds this watcher registration.
+    ring: std::sync::Arc<super::PeerRing>,
+    /// Observed peer identity.
+    peer: Did,
+    /// Unique watcher registration ID for O(1)-per-peer removal on drop.
+    id: u64,
+    /// Set to `true` atomically under `reconcile_cooldowns` if `peer` transitions.
+    invalidated: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for PeerTransitionGuardInner {
+    fn drop(&mut self) {
+        if let Ok(mut cooldowns) = self.ring.reconcile_cooldowns.lock() {
+            cooldowns.unwatch_peer_transitions(self.peer, self.id);
+        }
+    }
+}
+
+/// Cloneable RAII guard tracking whether `peer` underwent a topology transition while an
+/// operation or detached transfer was in flight, pinning `peer`'s epoch against FIFO eviction.
+#[derive(Clone)]
+pub(crate) struct PeerTransitionGuard {
+    /// Shared inner registration dropped once every holder finishes.
+    inner: std::sync::Arc<PeerTransitionGuardInner>,
+}
+
+impl PeerTransitionGuard {
+    /// Construct a new cloneable [`PeerTransitionGuard`] backed by `rings_runtime::shared`.
+    pub(super) fn new(
+        ring: std::sync::Arc<super::PeerRing>,
+        peer: Did,
+        id: u64,
+        invalidated: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            inner: rings_runtime::shared(PeerTransitionGuardInner {
+                ring,
+                peer,
+                id,
+                invalidated,
+            }),
+        }
+    }
+
+    /// Return whether `peer` transitioned since this guard was created.
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.inner.invalidated.load(Ordering::Acquire)
+    }
+}
+
+/// Deferred `ReconcileSessions` update produced by `PeerRing::ingest_reconcile_sketch_with_connection`
+/// and committed only after the outbound `ReconcileRequest` is successfully dispatched, so a
+/// cancelled or unreachable report send never advances fallback pagination cursors.
+pub(crate) struct DeferredReconcileSession {
+    /// Session key `(origin, scope)`.
+    pub(super) session_key: (Did, crate::dht::reconcile::ReconcileScope),
+    /// Priority tier in `ReconcileSessions`.
+    pub(super) pinned: bool,
+    /// Committed origin peer topology epoch.
+    pub(super) origin_epoch: u64,
+    /// Committed forwarding hop `(hop_did, hop_epoch)` when relayed.
+    pub(super) report_hop_epoch: Option<(Did, u64)>,
+    /// Per-session mutation revision observed during precheck; rejects stale overlapping rounds.
+    pub(super) expected_session_revision: u64,
+    /// Pure session transition to apply once dispatch succeeds.
+    pub(super) effect: super::reconcile_model::SessionEffect,
+}
