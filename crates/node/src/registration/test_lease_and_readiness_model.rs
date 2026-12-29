@@ -43,16 +43,16 @@ use crate::mail::gateway::MailGatewayError;
 // Scaled model milliseconds aligned with production `registry_lease()` (`MAX_TTL_MS = 6_000_000`),
 // `registry_carrier_retention()` (`DEFAULT_TTL_MS = 600_000`), and `TS_OFFSET_TOLERANCE_MS`
 // (`3_000`):
-// - `Λ = registry_lease() = 6_000_000 ms` (10 ticks of 10 min)
-// - `T = fresh_for_ms = 600_000 ms` (1 tick; at the carrier retention bound `L`)
-// - `I = heartbeat_interval = 240_000 ms` (`< L / 2 = 300_000 ms` and `2I = 480_000 < Λ`)
+// - `Λ = registry_lease() = 6_000_000 ms` (12 ticks of 500 s)
+// - `T = fresh_for_ms = 600_000 ms` (at the carrier retention bound `L`; survives 1 tick, expires on 2)
+// - `I = heartbeat_interval = 290_000 ms` (`< L / 2 = 300_000 ms`; `2I = 580_000 > TICK_MS` so tick 11 triggers pre-expiry renewal)
 // - `σ = TS_OFFSET_TOLERANCE_MS = 3_000 ms`
-const TICK_MS: u128 = 600_000;
-const HEARTBEAT_MS: u128 = 240_000;
+const TICK_MS: u128 = 500_000;
+const HEARTBEAT_MS: u128 = 290_000;
 const FRESH_FOR_MS: u64 = 600_000;
 const ORIGIN_MS: u128 = 1_000_000;
 
-const _: () = assert!(TS_OFFSET_TOLERANCE_MS == 3_000 && TICK_MS * 10 == 6_000_000);
+const _: () = assert!(TS_OFFSET_TOLERANCE_MS == 3_000 && TICK_MS * 12 == 6_000_000);
 
 // ===========================================================================
 // Part 1: Lease freshness, renewal, first-edge republish, clock skew & Mail 250/451
@@ -237,7 +237,7 @@ impl Model for LeaseFreshnessModel {
     }
 
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-        if state.now_ticks >= 12 || state.last_mail_smtp_code.is_some() {
+        if state.now_ticks >= 14 || state.last_mail_smtp_code.is_some() {
             return;
         }
         if state.stopped_at_tick.is_none() {

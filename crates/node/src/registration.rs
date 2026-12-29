@@ -35,7 +35,6 @@ use futures::lock::Mutex as AsyncMutex;
 use rings_core::delegation::DelegateeKey;
 use rings_core::dht::Did;
 use rings_core::dht::RelayCustody;
-use rings_core::ecc::PublicKey;
 use rings_core::ecc::VerificationPublicKey;
 use rings_core::lifecycle::StopToken;
 use rings_core::message::ChordStorageInterface;
@@ -418,15 +417,16 @@ where D: SignedDescriptor + RegistryElement + Clone
     }
 }
 
-/// The lease a publisher holds: its terms, the delegatee public key that signed it, the signed
+/// The lease a publisher holds: its terms, the signing delegation that signed it, the signed
 /// bodies it was issued over, its descriptors, and the elements every heartbeat of the lease
 /// re-appends.
 #[derive(Clone, Debug)]
 struct HeldLease<S> {
     /// Lease freshness window and expiry timestamp for the held descriptors.
     terms: LeaseTerms,
-    /// Delegatee public key that signed the held descriptors.
-    delegatee_public_key: PublicKey<33>,
+    /// Signing delegation that signed the held descriptors; comparing the full delegation ensures
+    /// same-key delegation renewals invalidate the cached signature immediately (#1464).
+    delegation: rings_core::delegation::Delegation,
     /// Canonical unsigned descriptor body bytes used to detect field changes.
     bodies: Vec<Vec<u8>>,
     /// Signed descriptor values published under this lease.
@@ -498,10 +498,10 @@ impl<S: LeaseDescriptors> DhtRegistrationPublisher<S> {
             )
             .await;
             context.ensure_running()?;
-            let delegatee_public_key = context.delegatee_key().delegatee_public_key();
+            let delegation = context.delegatee_key().delegation().clone();
             let kept = match held.as_ref() {
                 Some(lease)
-                    if lease.delegatee_public_key == delegatee_public_key
+                    if lease.delegation == delegation
                         && now_ms.saturating_add(self.renewal_margin_ms)
                             < u128::from(lease.terms.expires_at_ms) =>
                 {
@@ -528,7 +528,7 @@ impl<S: LeaseDescriptors> DhtRegistrationPublisher<S> {
                     let descriptors = descriptors_for(terms)?;
                     let lease = HeldLease {
                         terms,
-                        delegatee_public_key,
+                        delegation,
                         bodies: signing_data(descriptors.as_slice())?,
                         elements: descriptors
                             .as_slice()
