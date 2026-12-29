@@ -667,3 +667,38 @@ fn law_fallback_pagination_preserves_cursor_across_bounded_sessions_until_tail_c
     assert_eq!(sessions.fallback_cursor(&(peer, scope)), None);
     Ok(())
 }
+
+#[test]
+fn test_nonzero_symbol_retry_preserves_confirmed_fallback_budget() -> Result<()> {
+    let sessions = ReconcileSessions::default();
+    let peer = Did::from(0x91u32);
+    let scope = ReconcileScope::AffineStorage;
+    let key = (peer, scope);
+    let cursor = Did::from(0x55u32);
+    let items = vec![synthetic_item(1)];
+    let target_fp = SetFingerprint::of_items(items.iter().copied());
+    let sketch = build_continuation_sketch(
+        scope,
+        target_fp,
+        ReconcileContinuation::MoreSymbols {
+            next_index: 16,
+            count: WindowCount::new(16).expect("valid window count"),
+        },
+        items,
+    )
+    .expect("nonzero continuation sketch");
+    let precheck = precheck_sketch(&sessions, &key, &sketch, (Some(cursor), Some(17)), 5_000)?;
+    match precheck {
+        SketchPrecheck::Settled {
+            session: SessionEffect::RestoreFallback(fp, after, budget, ts),
+            reply: Some(_),
+        } => {
+            assert_eq!(fp, sketch.fingerprint);
+            assert_eq!(after, Some(cursor));
+            assert_eq!(budget, 17);
+            assert_eq!(ts, 5_000);
+        }
+        _ => panic!("expected RestoreFallback preserving budget 17"),
+    }
+    Ok(())
+}

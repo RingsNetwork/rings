@@ -396,10 +396,11 @@ type CooldownKey = (Did, Did, Option<Did>);
 /// timestamp even if >4 overlapping sends evicted its provisional slot.
 #[derive(Clone, Debug)]
 struct IndexedProvisionalSend {
+    /// Immutable monotonic elapsed-clock timestamp (ms) when this send was first recorded.
+    started_at_ms: u128,
     /// Monotonic elapsed-clock timestamp (ms) when the send was recorded or refreshed.
     sent_at_ms: u128,
-    /// True once the final frame of a multi-frame transfer is in flight (`refresh_pending_send`),
-    /// keeping suppression active until terminal delivery or failure even past `COOLDOWN_MS`.
+    /// True once the final frame of a multi-frame transfer is in flight (`refresh_pending_send`).
     final_frame_in_flight: bool,
     /// Globally unique peer topology epoch captured before dispatch.
     owner_epoch: u64,
@@ -410,28 +411,36 @@ struct IndexedProvisionalSend {
 }
 
 impl IndexedProvisionalSend {
-    /// Sort key used in `pending_by_key` so final-frame-in-flight sends always dominate `next_back`.
-    const fn sort_ts(&self) -> u128 {
-        if self.final_frame_in_flight {
-            u128::MAX
+    /// Exact suppression deadline used as the sort key in `pending_by_key` so `next_back` always
+    /// selects the active reservation with the furthest deadline. Non-zero `MAX_PROVISIONAL_MS`
+    /// caps suppression at `started_at_ms + MAX_PROVISIONAL_MS` even after final-frame refresh.
+    const fn suppress_until_ms<const COOLDOWN_MS: u128, const MAX_PROVISIONAL_MS: u128>(
+        &self,
+    ) -> u128 {
+        if self.final_frame_in_flight && MAX_PROVISIONAL_MS == 0 {
+            return u128::MAX;
+        }
+        let end = self.sent_at_ms.saturating_add(COOLDOWN_MS);
+        let cap = self.started_at_ms.saturating_add(MAX_PROVISIONAL_MS);
+        if MAX_PROVISIONAL_MS > 0 && cap < end {
+            cap
         } else {
-            self.sent_at_ms
+            end
         }
     }
 }
 
 /// Two-tier bounded cooldown table keyed by `(peer, placement_key, forwarding_hop)`.
 ///
-/// - Primary tier (`PRIMARY_CAP`): scan-resistant (prunes expired entries lazily only when an
-///   absent key needs space; never evicts active entries so multi-page scans cannot thrash-evict).
-/// - Overflow tier (`OVERFLOW_CAP`): key-specific FIFO fallback reclaiming expired entries at most
-///   once per batch before evicting active entries, ensuring newly introduced overflow keys are
-///   still throttled without ever suppressing unrelated unsent keys.
+/// Primary tier is scan-resistant; overflow tier is generational-LRU FIFO; non-zero
+/// `MAX_PROVISIONAL_MS` caps provisional suppression while retaining `pending_index` until
+/// terminal settlement.
 #[derive(Debug)]
 pub(super) struct TwoTierCooldownTable<
     const PRIMARY_CAP: usize,
     const OVERFLOW_CAP: usize,
     const COOLDOWN_MS: u128,
+    const MAX_PROVISIONAL_MS: u128,
 > {
     /// Scan-resistant primary cooldown map.
     primary: BTreeMap<CooldownKey, CooldownEntry>,
@@ -457,8 +466,12 @@ pub(super) struct TwoTierCooldownTable<
     pending_by_key: BTreeMap<CooldownKey, BTreeSet<(u128, u64)>>,
 }
 
-impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128> Default
-    for TwoTierCooldownTable<PRIMARY_CAP, OVERFLOW_CAP, COOLDOWN_MS>
+impl<
+        const PRIMARY_CAP: usize,
+        const OVERFLOW_CAP: usize,
+        const COOLDOWN_MS: u128,
+        const MAX_PROVISIONAL_MS: u128,
+    > Default for TwoTierCooldownTable<PRIMARY_CAP, OVERFLOW_CAP, COOLDOWN_MS, MAX_PROVISIONAL_MS>
 {
     fn default() -> Self {
         Self {
@@ -474,8 +487,12 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
     }
 }
 
-impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u128>
-    TwoTierCooldownTable<PRIMARY_CAP, OVERFLOW_CAP, COOLDOWN_MS>
+impl<
+        const PRIMARY_CAP: usize,
+        const OVERFLOW_CAP: usize,
+        const COOLDOWN_MS: u128,
+        const MAX_PROVISIONAL_MS: u128,
+    > TwoTierCooldownTable<PRIMARY_CAP, OVERFLOW_CAP, COOLDOWN_MS, MAX_PROVISIONAL_MS>
 {
     /// Tighten the cached lower bound on the earliest `primary` expiry after an insert or mutation.
     fn note_primary_expiry(&mut self, entry: &CooldownEntry) {
@@ -644,13 +661,15 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         self.pending_by_key.get(&map_key).is_some_and(|entries| {
             entries.iter().next_back().is_some_and(|&(_, id)| {
                 self.pending_index.get(&id).is_some_and(|indexed| {
+                    let suppress_until =
+                        indexed.suppress_until_ms::<COOLDOWN_MS, MAX_PROVISIONAL_MS>();
                     indexed.owner_epoch == current_epoch
                         && indexed.hop_epoch.map(|(h, _)| h) == expected_hop
                         && indexed
                             .hop_epoch
                             .is_none_or(|(h, ep)| active_epoch(h) == Some(ep))
-                        && (indexed.final_frame_in_flight
-                            || is_within_cooldown(indexed.sent_at_ms, now_ms, COOLDOWN_MS))
+                        && now_ms >= indexed.started_at_ms
+                        && now_ms < suppress_until
                 })
             })
         })
@@ -714,10 +733,15 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 return;
             }
             let list: Vec<CooldownKey> = keys.iter().map(|&k| (peer, k, hop)).collect();
-            let effective_sort_ts = self
-                .pending_index
-                .get(&id)
-                .map_or(now_ms, IndexedProvisionalSend::sort_ts);
+            let init_bound = if MAX_PROVISIONAL_MS > 0 && MAX_PROVISIONAL_MS < COOLDOWN_MS {
+                MAX_PROVISIONAL_MS
+            } else {
+                COOLDOWN_MS
+            };
+            let effective_sort_ts = self.pending_index.get(&id).map_or(
+                now_ms.saturating_add(init_bound),
+                IndexedProvisionalSend::suppress_until_ms::<COOLDOWN_MS, MAX_PROVISIONAL_MS>,
+            );
             for &key in &list {
                 self.pending_by_key
                     .entry(key)
@@ -728,6 +752,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
                 .entry(id)
                 .and_modify(|existing| existing.keys.extend(list.iter().copied()))
                 .or_insert_with(|| IndexedProvisionalSend {
+                    started_at_ms: now_ms,
                     sent_at_ms: now_ms,
                     final_frame_in_flight: false,
                     owner_epoch,
@@ -770,23 +795,22 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         let Some(indexed) = self.pending_index.remove(&send_id) else {
             return;
         };
-        let sort_ts = indexed.sort_ts();
+        let sort_ts = indexed.suppress_until_ms::<COOLDOWN_MS, MAX_PROVISIONAL_MS>();
         for key in indexed.keys {
             Self::detach_pending_key(&mut self.pending_by_key, key, sort_ts, send_id);
         }
     }
 
     /// Mark pending `send_id` as final-frame-in-flight and refresh its timestamp to `now_ms`,
-    /// keeping suppression active until terminal delivery or failure even if unrelated peer
-    /// traffic keeps the connection alive past `COOLDOWN_MS`.
+    /// extending suppression up to `MAX_PROVISIONAL_MS` (or indefinitely when `MAX_PROVISIONAL_MS == 0`).
     pub(super) fn refresh_pending_send(&mut self, send_id: u64, now_ms: u128) {
         let Some(indexed) = self.pending_index.get_mut(&send_id) else {
             return;
         };
-        let old_sort_ts = indexed.sort_ts();
+        let old_sort_ts = indexed.suppress_until_ms::<COOLDOWN_MS, MAX_PROVISIONAL_MS>();
         indexed.sent_at_ms = indexed.sent_at_ms.max(now_ms);
         indexed.final_frame_in_flight = true;
-        let new_sort_ts = indexed.sort_ts();
+        let new_sort_ts = indexed.suppress_until_ms::<COOLDOWN_MS, MAX_PROVISIONAL_MS>();
         if new_sort_ts != old_sort_ts {
             for &key in &indexed.keys {
                 if let Some(entries) = self.pending_by_key.get_mut(&key) {
@@ -811,7 +835,7 @@ impl<const PRIMARY_CAP: usize, const OVERFLOW_CAP: usize, const COOLDOWN_MS: u12
         let Some(indexed) = self.pending_index.remove(&send_id) else {
             return;
         };
-        let sort_ts = indexed.sort_ts();
+        let sort_ts = indexed.suppress_until_ms::<COOLDOWN_MS, MAX_PROVISIONAL_MS>();
         for &key in &indexed.keys {
             Self::detach_pending_key(&mut self.pending_by_key, key, sort_ts, send_id);
         }
@@ -931,16 +955,11 @@ pub(super) struct ActiveFallbackSnapshot {
 }
 
 /// One ordered pending fallback-cursor transition for `(peer, scope)`.
-///
-/// Maintained as an explicit per-session chain (oldest -> newest) so overlapping pending sends,
-/// cursor removals (`Some(prev) -> None`), and wraparounds (`prev > applied`) confirm and roll
-/// back in exact causal order without relying on DID ordering.
 #[derive(Clone, Debug)]
 pub(super) struct PendingCursorTransition {
     /// Detached send identity that produced this transition.
     pub(super) send_id: u64,
-    /// Send admission token fenced on expiration so stalled pre-admission requests cannot dispatch
-    /// after their cursor transition has been rolled back.
+    /// Send admission token fenced on expiration.
     pub(super) token: std::sync::Arc<SendAdmissionToken>,
     /// Priority tier for `put_fallback_cursor`.
     pub(super) pinned: bool,
@@ -950,11 +969,9 @@ pub(super) struct PendingCursorTransition {
     pub(super) previous_active_fallback: Option<ActiveFallbackSnapshot>,
     /// Fallback cursor after this transition was applied (`None` when removed).
     pub(super) applied_cursor: Option<Did>,
-    /// Active fallback session stored by this transition, allowing late confirmation to populate
-    /// a missing rollback snapshot on a subsequent transition or restore under saturation.
+    /// Active fallback session stored by this transition for late confirmation or rollback.
     pub(super) applied_active_fallback: Option<ActiveFallbackSnapshot>,
-    /// Monotonic elapsed-clock timestamp (ms) when this pending transition was recorded, bounding
-    /// how long a stalled multi-frame transfer can defer round-0 restarts.
+    /// Monotonic elapsed-clock timestamp (ms) when this pending transition was recorded.
     pub(super) recorded_at_ms: u128,
 }
 

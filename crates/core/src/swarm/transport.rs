@@ -280,10 +280,10 @@ pub struct SwarmTransport {
 }
 
 /// `(cursor, cooldown_scan_anchor)` tracking fair storage-repair rotation and full-rotation
-/// completion bound to the ordered delivery plan's digest.
+/// completion bound to `(plan_digest, anchor_cursor, earliest_examined_expiry_ms)`.
 type StorageRepairCursorState = (
     Option<StorageSyncDeliveryCursor>,
-    Option<(u64, StorageSyncDeliveryCursor)>,
+    Option<(u64, StorageSyncDeliveryCursor, i64)>,
 );
 
 /// Map from peer DID to its recorded disconnect timestamp and generation.
@@ -602,33 +602,35 @@ impl SwarmTransport {
     }
 
     /// Advance the scheduling cursor across a cooldown-only scan slice `[first_examined .. next_cursor)`
-    /// for ordered candidate-set digest `plan_digest` (with `last_examined` as the final inspected
-    /// cursor), resetting the anchor if `plan_digest` changed and returning `true` if unexamined
-    /// deliveries still remain or `false` once a full rotation over the unchanged plan completes.
+    /// fenced by `scan_fence = (plan_digest, cooldown_now_ms, min_examined_expiry_ms)`, resetting
+    /// the anchor if the plan/content/topology digest changed or any previously examined cooldown
+    /// expired, and returning `true` while unexamined deliveries remain.
     pub(crate) fn advance_storage_repair_cooldown_scan(
         &self,
-        plan_digest: u64,
+        scan_fence: (u64, i64, i64),
         first_examined: StorageSyncDeliveryCursor,
         last_examined: StorageSyncDeliveryCursor,
         next_cursor: &StorageSyncDeliveryCursor,
     ) -> Result<bool> {
+        let (plan_digest, cooldown_now_ms, min_examined_expiry_ms) = scan_fence;
         let mut state = self
             .storage_repair_cursor
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
         state.0 = Some(last_examined);
-        let Some((saved_digest, anchor)) = state.1.as_ref() else {
-            state.1 = Some((plan_digest, first_examined));
+        let Some((saved_digest, anchor, saved_earliest_expiry_ms)) = state.1.as_mut() else {
+            state.1 = Some((plan_digest, first_examined, min_examined_expiry_ms));
             return Ok(true);
         };
-        if *saved_digest != plan_digest {
-            state.1 = Some((plan_digest, first_examined));
+        if *saved_digest != plan_digest || cooldown_now_ms >= *saved_earliest_expiry_ms {
+            state.1 = Some((plan_digest, first_examined, min_examined_expiry_ms));
             return Ok(true);
         }
-        let completed_rotation = if &first_examined < next_cursor {
-            &first_examined <= anchor && anchor <= next_cursor
+        *saved_earliest_expiry_ms = (*saved_earliest_expiry_ms).min(min_examined_expiry_ms);
+        let completed_rotation = if first_examined < *next_cursor {
+            first_examined <= *anchor && *anchor <= *next_cursor
         } else {
-            anchor >= &first_examined || anchor <= next_cursor
+            *anchor >= first_examined || *anchor <= *next_cursor
         };
         if completed_rotation {
             state.1 = None;

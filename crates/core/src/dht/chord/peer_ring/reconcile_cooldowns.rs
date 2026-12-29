@@ -35,6 +35,11 @@ use crate::error::Result;
 /// registrants while still capping per-key anti-entropy pulls during hot-key churn.
 pub(super) const AFFINE_DIVERGENT_PULL_COOLDOWN_MS: u128 = 30_000;
 
+/// Absolute retry bound (60 s) for unconfirmed provisional divergent-pull reservations even after
+/// final-frame admission, keeping retries strictly within the 90 s registry freshness window if a
+/// storage frame stalls while unrelated peer lanes continue making delivery progress.
+const MAX_PROVISIONAL_DIVERGENT_PULL_MS: u128 = AFFINE_DIVERGENT_PULL_COOLDOWN_MS * 2;
+
 /// Cooldown (30 s) before resending an additive data-entry push to the same `(peer, placement_key)`
 /// and retry bound for unconfirmed provisional reverse-repair dominance witnesses. Matches the
 /// 30 s default registry heartbeat cadence so asymmetric-edge reverse repairs stay strictly within
@@ -94,12 +99,14 @@ pub(super) struct ReconcileCooldowns {
         MAX_DIVERGENT_PULL_COOLDOWNS,
         MAX_OVERFLOW_DIVERGENT_PULL_COOLDOWNS,
         AFFINE_DIVERGENT_PULL_COOLDOWN_MS,
+        MAX_PROVISIONAL_DIVERGENT_PULL_MS,
     >,
     /// Active additive data-entry push cooldowns (primary + key-specific overflow).
     peer_entry_pushes: TwoTierCooldownTable<
         MAX_PEER_ENTRY_PUSH_COOLDOWNS,
         MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS,
         PEER_ENTRY_PUSH_COOLDOWN_MS,
+        0,
     >,
     /// Provisional reverse-repair dominance witnesses keyed by `(peer, placement_key)`.
     provisional_dominated: BTreeMap<(Did, Did), ProvisionalDominated>,
@@ -635,6 +642,15 @@ impl PeerRing {
             .lock()
             .map_err(|_| Error::LockPoisoned)?
             .peer_topology_epoch(peer))
+    }
+
+    /// Return the monotonic global peer-epoch counter bumped on every peer membership transition.
+    pub(crate) fn peer_epoch_generation(&self) -> Result<u64> {
+        Ok(self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .next_peer_epoch)
     }
 
     /// Observe `peer`'s existing topology epoch without allocating or evicting any peer.
@@ -3319,5 +3335,52 @@ mod tests {
         assert!(!cooldowns.has_pending_cursor_transition(&key3));
         assert_eq!(sessions.fallback_cursor(&key3), Some(prev_cursor));
         assert!(!cooldowns.is_divergent_pull_cooled_down(origin, pulled_key, Some(hop), at_ttl2));
+    }
+
+    #[test]
+    fn test_provisional_divergent_pull_bounded_after_final_frame_refresh() {
+        let mut cooldowns = ReconcileCooldowns::default();
+        let peer = Did::from(0x61u32);
+        let key = Did::from(0x62u32);
+        let epoch = cooldowns.peer_topology_epoch(peer);
+        let tok1 = SendAdmissionToken::for_peer_epoch(peer, epoch);
+        let t0 = CooldownSample {
+            now_ms: 1_000,
+            allow_rollback_rebase: true,
+        };
+        cooldowns.record_divergent_pulls(peer, &[key], t0, epoch, Some(&tok1));
+        assert!(cooldowns.is_divergent_pull_cooled_down(peer, key, None, t0));
+
+        // Final-frame refresh at +40 s extends suppression up to the 60 s absolute cap (strictly
+        // within the 90 s registry freshness window) instead of suppressing indefinitely.
+        let t40 = CooldownSample {
+            now_ms: 41_000,
+            allow_rollback_rebase: true,
+        };
+        cooldowns.refresh_pending_push_send(tok1.id(), t40);
+        let t59 = CooldownSample {
+            now_ms: 60_999,
+            allow_rollback_rebase: true,
+        };
+        assert!(cooldowns.is_divergent_pull_cooled_down(peer, key, None, t59));
+        let t60 = CooldownSample {
+            now_ms: 61_000,
+            allow_rollback_rebase: true,
+        };
+        assert!(!cooldowns.is_divergent_pull_cooled_down(peer, key, None, t60));
+
+        // A retry dispatched after the 60 s cap must not be shadowed by expired `tok1`, and late
+        // terminal confirmation of `tok1` still promotes its cooldown bookkeeping cleanly.
+        let tok2 = SendAdmissionToken::for_peer_epoch(peer, epoch);
+        cooldowns.record_divergent_pulls(peer, &[key], t60, epoch, Some(&tok2));
+        let t70 = CooldownSample {
+            now_ms: 71_000,
+            allow_rollback_rebase: true,
+        };
+        assert!(cooldowns.is_divergent_pull_cooled_down(peer, key, None, t70));
+        cooldowns.revoke_cancelled_send(tok2.id(), t70);
+        assert!(!cooldowns.is_divergent_pull_cooled_down(peer, key, None, t70));
+        cooldowns.confirm_admitted_send(tok1.id(), t70);
+        assert!(cooldowns.is_divergent_pull_cooled_down(peer, key, None, t70));
     }
 }

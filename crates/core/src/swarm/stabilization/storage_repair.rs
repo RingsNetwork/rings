@@ -58,6 +58,14 @@ enum StorageRepairDeferReason {
     NextHopTransportNotReady(TransportReadiness),
 }
 
+/// Result of bounded cooldown filtering: `(eligible, last_examined, examined_count, cooldown_window)`.
+type BoundedCooldownFilterOutcome = (
+    Vec<StorageSyncDelivery>,
+    Option<crate::dht::StorageSyncDeliveryCursor>,
+    usize,
+    Option<(i64, i64)>,
+);
+
 /// Outcome of attempting to dispatch a single storage-repair delivery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RepairDeliveryResult {
@@ -183,15 +191,16 @@ impl Stabilizer {
         keyed.rotate_left(start);
         let first_examined = keyed.first().map(|(cursor, _)| cursor.clone());
         let rotated = keyed.into_iter().map(|(_, delivery)| delivery).collect();
-        let (selected, last_examined, examined) = self.filter_cooled_down_deliveries_bounded(
-            rotated,
-            topology_epoch,
-            now_ms,
-            Some((
-                STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP,
-                MAX_EXAMINED_PER_STEP,
-            )),
-        )?;
+        let (selected, last_examined, examined, cooldown_window) = self
+            .filter_cooled_down_deliveries_bounded(
+                rotated,
+                topology_epoch,
+                now_ms,
+                Some((
+                    STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP,
+                    MAX_EXAMINED_PER_STEP,
+                )),
+            )?;
         if let Some(last) = selected.last() {
             self.transport
                 .advance_storage_repair_cursor(last.cursor_key())?;
@@ -199,17 +208,25 @@ impl Stabilizer {
         }
         let has_unexamined = match (first_examined, last_examined) {
             (Some(first), Some(last)) if examined < total => {
+                // Bind scan progress to the ordered plan, topology epoch, local storage write
+                // revision, and peer-epoch generation so content/ownership/route changes reset
+                // the scan without hashing unexamined deliveries.
                 let plan_digest = {
                     use std::hash::Hash;
                     use std::hash::Hasher;
                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
                     ordered.hash(&mut hasher);
+                    topology_epoch.hash(&mut hasher);
+                    self.dht.storage_write_rev().hash(&mut hasher);
+                    self.dht.peer_epoch_generation()?.hash(&mut hasher);
                     hasher.finish()
                 };
+                let (cooldown_now_ms, min_expiry_ms) =
+                    cooldown_window.unwrap_or((now_ms, i64::MAX));
                 let next_idx = (start + examined) % total;
                 match ordered.get(next_idx) {
                     Some(next_cursor) => self.transport.advance_storage_repair_cooldown_scan(
-                        plan_digest,
+                        (plan_digest, cooldown_now_ms, min_expiry_ms),
                         first,
                         last,
                         next_cursor,
@@ -244,22 +261,20 @@ impl Stabilizer {
 
     /// Filter out cooled-down repair deliveries, stopping early once either `max_eligible` eligible
     /// deliveries are selected or `max_examined` candidates have been checked, and returning
-    /// `(eligible, last_examined_cursor, examined_count)` so the scheduler advances fairly.
+    /// `(eligible, last_examined_cursor, examined_count, cooldown_window)` where `cooldown_window`
+    /// is `Some((projected_now_ms, min_expiry_ms))` across skipped cooled candidates.
     fn filter_cooled_down_deliveries_bounded(
         &self,
         deliveries: Vec<StorageSyncDelivery>,
         topology_epoch: u64,
         now_ms: i64,
         bounds: Option<(usize, usize)>,
-    ) -> Result<(
-        Vec<StorageSyncDelivery>,
-        Option<crate::dht::StorageSyncDeliveryCursor>,
-        usize,
-    )> {
+    ) -> Result<BoundedCooldownFilterOutcome> {
         let cap = bounds.map_or(deliveries.len(), |(max_el, _)| max_el.min(deliveries.len()));
         let mut eligible = Vec::with_capacity(cap);
         let mut last_examined = None;
         let mut examined = 0usize;
+        let mut cooldown_window: Option<(i64, i64)> = None;
         let mut routes = std::collections::BTreeMap::new();
         let mut ownership_snapshot = None;
         for delivery in deliveries {
@@ -285,7 +300,7 @@ impl Stabilizer {
                     resolved
                 }
             };
-            let cooled_down = match route {
+            let cooldown_expiry = match route {
                 Some(current_route) => {
                     let (snap_epoch, snap) = match ownership_snapshot {
                         Some((epoch, ref cached)) => (epoch, cached),
@@ -303,7 +318,7 @@ impl Stabilizer {
                     } else {
                         0
                     };
-                    self.transport.is_storage_repair_cooled_down_for_route(
+                    self.transport.storage_repair_cooldown_expiry_for_route(
                         &cursor,
                         snap_epoch.max(topology_epoch),
                         now_ms,
@@ -312,13 +327,21 @@ impl Stabilizer {
                         || crate::swarm::transport::delivery_content_fingerprint(delivery.data()),
                     )?
                 }
-                None => false,
+                None => None,
             };
-            if !cooled_down {
-                eligible.push(delivery);
+            match cooldown_expiry {
+                Some((expiry_ms, projected_now_ms)) => {
+                    cooldown_window = Some(match cooldown_window {
+                        Some((prev_now, prev_min_exp)) => {
+                            (prev_now.max(projected_now_ms), prev_min_exp.min(expiry_ms))
+                        }
+                        None => (projected_now_ms, expiry_ms),
+                    });
+                }
+                None => eligible.push(delivery),
             }
         }
-        Ok((eligible, last_examined, examined))
+        Ok((eligible, last_examined, examined, cooldown_window))
     }
 
     /// Record repair and per-key push cooldowns for a completed tracked `AdditiveRepair` send.
@@ -1453,6 +1476,117 @@ mod tests {
         let outcome = stabilizer.handle_storage_repair_action(delivery).await?;
         assert_eq!(outcome, StorageRepairOutcome::Deferred);
         assert_eq!(swarm.transport.storage_repair_cooldown_len_for_test()?, 0);
+        Ok(())
+    }
+
+    /// Verify that a bounded multi-pass cooldown scan resets instead of reporting `Complete` when
+    /// local storage mutates or a previously examined cooldown expires between passes.
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_family = "wasm"), tokio::test)]
+    async fn test_bounded_cooldown_scan_invalidates_on_storage_write_and_expiry() -> Result<()> {
+        let clock = std::sync::Arc::new(crate::utils::ManualClock::new(10_000));
+        let session = DelegateeKey::new_with_seckey(&SecretKey::random())?;
+        let swarm = rings_runtime::shared(
+            SwarmBuilder::new(
+                0,
+                crate::tests::test_transport("stun://stun.l.google.com:19302"),
+                Box::new(MemStorage::new()),
+                session,
+            )
+            .clock(clock.clone())
+            .replay_storage(crate::tests::volatile_replay_storage())
+            .build(),
+        );
+        let stabilizer = swarm.stabilizer();
+        let peer: Did = SecretKey::random().address().into();
+        let _ = swarm.dht().admit_connected(peer, None)?;
+        let epoch = swarm.dht().topology_epoch().current();
+        let route = swarm
+            .transport
+            .destination_cooldown_route(StorageSyncDestination::PhysicalOwner(peer))?;
+
+        let make_plan = || -> Result<Vec<crate::dht::StorageSyncDelivery>> {
+            let mut out = Vec::new();
+            for i in 1u32..=16 {
+                let key = Did::from(i);
+                let act = PeerRingAction::sync_entries_for_repair(
+                    StorageSyncDestination::PhysicalOwner(peer),
+                    vec![PlacedEntry::new(
+                        key,
+                        live_entry(key, vec![], EntryKind::Data),
+                    )],
+                );
+                out.extend(act.coalesced_storage_sync_deliveries()?);
+            }
+            Ok(out)
+        };
+        let initial_plan = make_plan()?;
+        // Record last 8 at t=10_000 (expire first) and first 8 at t=20_000 (expire 10 s later),
+        // since Case 1 finishes with the cursor at index 7 so Case 2 starts scanning indices 8..15.
+        for delivery in initial_plan.iter().skip(8) {
+            let sent_ms = 10_000i64;
+            clock.set(sent_ms as u128);
+            let cursor = delivery.cursor_key();
+            let ownership_fp = swarm.transport.cursor_ownership_fingerprint(&cursor)?;
+            let fp = crate::swarm::transport::delivery_content_fingerprint(delivery.data())?;
+            swarm.transport.record_storage_repair_sent(
+                cursor,
+                epoch,
+                sent_ms,
+                (route, ownership_fp, fp),
+            )?;
+        }
+        for delivery in initial_plan.iter().take(8) {
+            let sent_ms = 20_000i64;
+            clock.set(sent_ms as u128);
+            let cursor = delivery.cursor_key();
+            let ownership_fp = swarm.transport.cursor_ownership_fingerprint(&cursor)?;
+            let fp = crate::swarm::transport::delivery_content_fingerprint(delivery.data())?;
+            swarm.transport.record_storage_repair_sent(
+                cursor,
+                epoch,
+                sent_ms,
+                (route, ownership_fp, fp),
+            )?;
+        }
+
+        // Case 1: local storage write between pass 1 and pass 2 invalidates scan completion.
+        clock.set(30_000);
+        let (sel1, more1) =
+            stabilizer.select_eligible_repair_window(make_plan()?, epoch, 30_000)?;
+        assert!(sel1.is_empty() && more1);
+        swarm.dht().bump_storage_write_rev();
+        let (sel2, more2) =
+            stabilizer.select_eligible_repair_window(make_plan()?, epoch, 30_000)?;
+        assert!(
+            sel2.is_empty() && more2,
+            "storage write between passes must reset cooldown scan instead of reporting Complete"
+        );
+        // Next unchanged pass completes the full rotation over the stable plan.
+        let (sel3, more3) =
+            stabilizer.select_eligible_repair_window(make_plan()?, epoch, 30_000)?;
+        assert!(sel3.is_empty() && !more3);
+
+        // Case 2: cooldown expiry of first half between pass 1 and pass 2 invalidates scan completion.
+        let before_first_expiry =
+            10_000 + crate::swarm::transport::STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS - 1_000;
+        let after_first_expiry =
+            10_000 + crate::swarm::transport::STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS + 1_000;
+        clock.set(before_first_expiry as u128);
+        let (sel4, more4) =
+            stabilizer.select_eligible_repair_window(make_plan()?, epoch, before_first_expiry)?;
+        assert!(sel4.is_empty() && more4);
+        clock.set(after_first_expiry as u128);
+        let (sel5, more5) =
+            stabilizer.select_eligible_repair_window(make_plan()?, epoch, after_first_expiry)?;
+        assert!(
+            sel5.is_empty() && more5,
+            "expiry of previously examined cooldowns must defer instead of reporting Complete"
+        );
+        // Pass 3 now revisits the expired first half and selects eligible deliveries!
+        let (sel6, _) =
+            stabilizer.select_eligible_repair_window(make_plan()?, epoch, after_first_expiry)?;
+        assert!(!sel6.is_empty());
         Ok(())
     }
 }

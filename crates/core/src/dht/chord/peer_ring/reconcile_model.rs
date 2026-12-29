@@ -644,7 +644,7 @@ pub(super) fn precheck_sketch(
                     now_ms,
                 );
             }
-            let resume_after = resume.0;
+            let (resume_after, resume_pages) = resume;
             let Some(active) = sessions
                 .get_active(session_key)
                 .filter(|active| active.remote_fingerprint == sketch.fingerprint)
@@ -653,7 +653,7 @@ pub(super) fn precheck_sketch(
                     session: SessionEffect::RestoreFallback(
                         sketch.fingerprint,
                         resume_after,
-                        MAX_RECONCILE_FALLBACK_PAGES,
+                        resume_pages.unwrap_or(MAX_RECONCILE_FALLBACK_PAGES),
                         now_ms,
                     ),
                     reply: Some(fallback_from_cursor_request(
