@@ -67,6 +67,37 @@ fn confirmed_budget_for_fingerprint(
     }
 }
 
+/// Rebase a surviving successor transition `next` onto `(base_cursor, base_snapshot)` after a
+/// predecessor confirms or cancels, preserving `next`'s fingerprint and resetting its budget to 64
+/// when the fingerprints differ so shrunk-snapshot wraparound stays eligible.
+fn rebase_successor(
+    base_cursor: Option<Did>,
+    base_snapshot: Option<ActiveFallbackSnapshot>,
+    next: &mut PendingCursorTransition,
+) {
+    next.previous_cursor = base_cursor;
+    if let Some(cursor) = base_cursor {
+        let base_pages = base_snapshot
+            .filter(|s| s.expected_after == Some(cursor))
+            .map_or(MAX_RECONCILE_FALLBACK_PAGES, |s| s.pages_remaining);
+        if let Some(ref mut snapshot) = next.previous_active_fallback {
+            snapshot.expected_after = Some(cursor);
+            snapshot.pages_remaining = confirmed_budget_for_fingerprint(
+                base_snapshot,
+                snapshot.remote_fingerprint,
+                base_pages,
+            );
+        } else {
+            next.previous_active_fallback = base_snapshot;
+        }
+    } else if let Some(ref mut snapshot) = next.previous_active_fallback {
+        snapshot.expected_after = None;
+        snapshot.pages_remaining = MAX_RECONCILE_FALLBACK_PAGES;
+    } else {
+        next.previous_active_fallback = base_snapshot;
+    }
+}
+
 /// Rebase the surviving head of `chain` onto `confirmed.applied_cursor` after draining a confirmed
 /// predecessor prefix so cancelling a subsequent overlapping transition restores the newly
 /// confirmed frontier rather than an older pre-confirmation cursor.
@@ -74,26 +105,12 @@ fn rebase_next_after_confirm(
     confirmed: &PendingCursorTransition,
     chain: &mut [PendingCursorTransition],
 ) {
-    let Some(next) = chain.first_mut() else {
-        return;
-    };
-    next.previous_cursor = confirmed.applied_cursor;
-    if let Some(applied) = confirmed.applied_cursor {
-        let confirmed_pages = confirmed
-            .applied_active_fallback
-            .map_or(MAX_RECONCILE_FALLBACK_PAGES, |s| s.pages_remaining);
-        if let Some(ref mut snapshot) = next.previous_active_fallback {
-            snapshot.expected_after = Some(applied);
-            snapshot.pages_remaining = confirmed_budget_for_fingerprint(
-                confirmed.applied_active_fallback,
-                snapshot.remote_fingerprint,
-                confirmed_pages,
-            );
-        } else {
-            next.previous_active_fallback = confirmed.applied_active_fallback;
-        }
-    } else {
-        next.previous_active_fallback = None;
+    if let Some(next) = chain.first_mut() {
+        rebase_successor(
+            confirmed.applied_cursor,
+            confirmed.applied_active_fallback,
+            next,
+        );
     }
 }
 
@@ -268,8 +285,11 @@ impl PendingCursorChains {
             if let Some(pos) = chain.iter().position(|t| t.send_id == send_id) {
                 let removed = chain.remove(pos);
                 if let Some(next) = chain.get_mut(pos) {
-                    next.previous_cursor = removed.previous_cursor;
-                    next.previous_active_fallback = removed.previous_active_fallback;
+                    rebase_successor(
+                        removed.previous_cursor,
+                        removed.previous_active_fallback,
+                        next,
+                    );
                 } else {
                     result = Some((key, removed));
                 }
@@ -344,8 +364,11 @@ impl PendingCursorChains {
                             self.send_keys.remove(&removed.send_id);
                             cancelled_send_ids.push(removed.send_id);
                             if let Some(next) = chain.get_mut(i) {
-                                next.previous_cursor = removed.previous_cursor;
-                                next.previous_active_fallback = removed.previous_active_fallback;
+                                rebase_successor(
+                                    removed.previous_cursor,
+                                    removed.previous_active_fallback,
+                                    next,
+                                );
                             } else {
                                 expired_tail = Some(removed);
                             }

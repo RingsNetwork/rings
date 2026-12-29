@@ -2093,6 +2093,72 @@ mod tests {
             fx_late_peel.active_fallback_state(),
             Some((Some(cursor_b), 64))
         );
+
+        // Out-of-order cancel splice: confirmed `(A, 63)` (old_fp), pending `A -> B`, then new-fp
+        // retry installs `(A, 64)` and queues `A -> C` (63). Cancelling `B` FIRST then `C` must
+        // preserve `new_fp` and restore `(A, 64)` (not old_fp's `63`).
+        let fx_ooo_cancel = SaturatedFallbackFixture::new(698_000);
+        fx_ooo_cancel.seed_fallback(Some(cursor_a), 63, 698_000);
+        let tok_ooo_b = Arc::new(SendAdmissionToken::new());
+        assert!(fx_ooo_cancel.commit(
+            fx_ooo_cancel.revision(),
+            fx_ooo_cancel.fallback_effect(Some(cursor_b), 62, 698_000),
+            698_000,
+            Some(&tok_ooo_b),
+        ));
+        let t_oc = 698_000 + RECONCILE_SESSION_IDLE_TTL_MS;
+        fx_ooo_cancel.clock.set(t_oc);
+        assert!(fx_ooo_cancel.commit(
+            fx_ooo_cancel.revision(),
+            super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: new_fp,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(cursor_a),
+                    pages_remaining: 64,
+                },
+                updated_at_ms: t_oc,
+            },
+            t_oc,
+            None,
+        ));
+        let tok_ooo_c = Arc::new(SendAdmissionToken::new());
+        assert!(fx_ooo_cancel.commit(
+            fx_ooo_cancel.revision(),
+            super::super::reconcile_model::SessionEffect::Store {
+                remote_fingerprint: new_fp,
+                phase: SessionPhase::Fallback {
+                    expected_after: Some(cursor_c),
+                    pages_remaining: 63,
+                },
+                updated_at_ms: t_oc + 10,
+            },
+            t_oc + 10,
+            Some(&tok_ooo_c),
+        ));
+        // Cancel predecessor `B` BEFORE successor `C`.
+        fx_ooo_cancel
+            .ring
+            .on_detached_send_cancelled(fx_ooo_cancel.peer, uuid::Uuid::nil(), Some(&tok_ooo_b))
+            .unwrap();
+        fx_ooo_cancel
+            .ring
+            .on_detached_send_cancelled(fx_ooo_cancel.peer, uuid::Uuid::nil(), Some(&tok_ooo_c))
+            .unwrap();
+        assert_eq!(
+            fx_ooo_cancel.active_fallback_state(),
+            Some((Some(cursor_a), 64))
+        );
+        assert_eq!(
+            fx_ooo_cancel
+                .ring
+                .reconcile_sessions
+                .lock()
+                .unwrap()
+                .entries
+                .get(&fx_ooo_cancel.key)
+                .map(|s| s.remote_fingerprint),
+            Some(new_fp)
+        );
     }
 
     /// Superseding fallback continuations commit across predecessor confirmation; late-confirmed
