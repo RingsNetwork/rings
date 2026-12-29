@@ -965,8 +965,12 @@ impl PeerRing {
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?;
+        let mut sessions = self
+            .reconcile_sessions
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
         cooldowns.confirm_admitted_send(token.id(), sample);
-        cooldowns.confirm_pending_cursor_rollback(token.id());
+        cooldowns.confirm_pending_cursor_rollback(token.id(), &mut sessions);
         Ok(())
     }
 
@@ -1163,6 +1167,7 @@ mod tests {
             previous_cursor: Some(prev_cursor),
             previous_active_fallback: None,
             applied_cursor: Some(advanced_cursor),
+            applied_active_fallback: None,
             recorded_at_ms: 1_000,
         });
 
@@ -1235,6 +1240,7 @@ mod tests {
             previous_cursor: Some(prev_cursor),
             previous_active_fallback: None,
             applied_cursor: Some(stalled_cursor),
+            applied_active_fallback: None,
             recorded_at_ms,
         });
 
@@ -1331,11 +1337,13 @@ mod tests {
     /// unreferenced inserts under saturation).
     #[test]
     fn test_cancelled_fallback_advance_preserves_confirmed_active_frontier() {
+        let clock = Arc::new(crate::utils::ManualClock::new(1_000));
         let ring = PeerRing::new_with_storage(
             Did::from(0x01u32),
             3,
             Box::new(crate::storage::MemStorage::new()),
-        );
+        )
+        .with_clock(clock.clone());
         let peer = Did::from(0x45u32);
         let key = (peer, ReconcileScope::AffineStorage);
         let cursor_a = Did::from(0x31u32);
@@ -1468,6 +1476,9 @@ mod tests {
                 .unwrap(),
             },
         };
+        // Drive the post-TTL retry through `ManualClock` + `precheck_reconcile_sketch` (not
+        // bypassing precheck) so the test exercises the real production cooldown clock!
+        clock.set(1_000 + RECONCILE_SESSION_IDLE_TTL_MS);
         let (precheck, resume_after, _) = ring
             .precheck_reconcile_sketch(
                 &key,
@@ -2289,6 +2300,184 @@ mod tests {
             .unwrap()
             .expect("precheck after late-confirmed terminal removal must proceed");
         assert_eq!(resume_after_term_confirm, None);
+
+        // 4. First-page rebase (`None -> cursor_b`, restart at `None`, pending `None -> cursor_c`
+        //    with `previous_active_fallback = None`): confirming `cursor_b` first populates the
+        //    missing rollback snapshot from `applied_active_fallback`, so cancelling `cursor_c`
+        //    under pinned saturation restores `cursor_b`!
+        clock.set(900_000);
+        {
+            ring.reconcile_cooldowns
+                .lock()
+                .unwrap()
+                .peeling_resume_cursors
+                .remove(&key);
+            let mut sessions = ring.reconcile_sessions.lock().unwrap();
+            sessions.remove(&key);
+            sessions.remove_fallback_cursor(&key);
+        }
+        let rev_fp0 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let tok_fp_b = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: false,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_fp0,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: post_ttl_offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_b),
+                                pages_remaining: 63,
+                            },
+                            updated_at_ms: 900_000,
+                        },
+                    }
+                ),
+                (&[], 900_000),
+                Some(&tok_fp_b),
+            )
+            .unwrap());
+        assert_eq!(tok_fp_b.try_claim_first_frame(), Some(true));
+        // Advance actual cooldown clock past TTL and drive the retry through precheck!
+        clock.set(900_000 + RECONCILE_SESSION_IDLE_TTL_MS);
+        let (_, retry_resume, rev_fp1) = ring
+            .precheck_reconcile_sketch(
+                &key,
+                &post_ttl_offer,
+                origin_epoch,
+                None,
+                900_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+            )
+            .unwrap()
+            .expect("claimed first-page retry past TTL must pass precheck");
+        assert_eq!(retry_resume, None);
+        let tok_fp_c = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: false,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_fp1,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: post_ttl_offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_c),
+                                pages_remaining: 63,
+                            },
+                            updated_at_ms: 900_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+                        },
+                    }
+                ),
+                (&[], 900_000 + RECONCILE_SESSION_IDLE_TTL_MS),
+                Some(&tok_fp_c),
+            )
+            .unwrap());
+        // `tok_fp_b` confirms first -> rebases `tok_fp_c`'s missing snapshot to `cursor_b`!
+        ring.on_detached_send_admitted(Some(&tok_fp_b)).unwrap();
+        // `tok_fp_c` cancels -> restores `cursor_b` directly into `sessions.entries`!
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&tok_fp_c))
+            .unwrap();
+        {
+            let sessions = ring.reconcile_sessions.lock().unwrap();
+            assert!(matches!(
+                sessions.entries.get(&key).map(|s| &s.phase),
+                Some(SessionPhase::Fallback {
+                    expected_after: Some(after),
+                    ..
+                }) if after == &cursor_b
+            ));
+        }
+
+        // 5. Out-of-order settlement: pending terminal `Remove` from `cursor_b`, retry advances
+        //    `cursor_b -> cursor_c`, `cursor_c` cancels (restoring `cursor_b`), THEN `Remove`
+        //    confirms -> MUST clear `cursor_b` so the next precheck resolves `None`!
+        clock.set(1_000_000);
+        let rev_ooo0 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let tok_ooo_remove = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: false,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_ooo0,
+                        effect: super::super::reconcile_model::SessionEffect::Remove,
+                    }
+                ),
+                (&[], 1_000_000),
+                Some(&tok_ooo_remove),
+            )
+            .unwrap());
+        assert_eq!(tok_ooo_remove.try_claim_first_frame(), Some(true));
+        clock.set(1_000_000 + RECONCILE_SESSION_IDLE_TTL_MS);
+        let (_, ooo_retry_resume, rev_ooo1) = ring
+            .precheck_reconcile_sketch(
+                &key,
+                &post_ttl_offer,
+                origin_epoch,
+                None,
+                1_000_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+            )
+            .unwrap()
+            .expect("retry past TTL must pass precheck");
+        assert_eq!(ooo_retry_resume, Some(cursor_b));
+        let tok_ooo_c = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: false,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_ooo1,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: post_ttl_offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_c),
+                                pages_remaining: 63,
+                            },
+                            updated_at_ms: 1_000_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+                        },
+                    }
+                ),
+                (&[], 1_000_000 + RECONCILE_SESSION_IDLE_TTL_MS),
+                Some(&tok_ooo_c),
+            )
+            .unwrap());
+        // Retry `cursor_c` cancels FIRST (restoring `cursor_b`), THEN original `Remove` confirms.
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&tok_ooo_c))
+            .unwrap();
+        ring.on_detached_send_admitted(Some(&tok_ooo_remove))
+            .unwrap();
+        let (_, resume_after_ooo_remove, _) = ring
+            .precheck_reconcile_sketch(
+                &key,
+                &followup_changed,
+                origin_epoch,
+                None,
+                1_000_000 + RECONCILE_SESSION_IDLE_TTL_MS + 100,
+            )
+            .unwrap()
+            .expect("precheck after out-of-order terminal removal must proceed");
+        assert_eq!(resume_after_ooo_remove, None);
     }
 
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
@@ -2566,6 +2755,7 @@ mod tests {
             previous_cursor: Some(prev_cursor),
             previous_active_fallback: None,
             applied_cursor: Some(delivered_cursor),
+            applied_active_fallback: None,
             recorded_at_ms,
         });
 
@@ -2615,6 +2805,7 @@ mod tests {
             previous_cursor: Some(prev_cursor),
             previous_active_fallback: None,
             applied_cursor: Some(delivered_cursor),
+            applied_active_fallback: None,
             recorded_at_ms: rec2,
         });
         let at_ttl2 = CooldownSample {
@@ -2753,7 +2944,7 @@ mod tests {
             }
         ));
         // Terminal confirmation still finds and clears the retained transition cleanly.
-        cooldowns.confirm_pending_cursor_rollback(claimed_send.id());
+        cooldowns.confirm_pending_cursor_rollback(claimed_send.id(), &mut sessions);
         assert!(!cooldowns.has_pending_cursor_transition(&key2));
         assert_eq!(sessions.fallback_cursor(&key2), Some(delivered_cursor));
 
@@ -2778,6 +2969,7 @@ mod tests {
             previous_cursor: Some(prev_cursor),
             previous_active_fallback: None,
             applied_cursor: Some(delivered_cursor),
+            applied_active_fallback: None,
             recorded_at_ms: rec3,
         });
         let pulled_key = Did::from(0x50u32);
