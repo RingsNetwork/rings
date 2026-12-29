@@ -193,14 +193,13 @@ impl Stabilizer {
                     } else {
                         0
                     };
-                    let content_fingerprint =
-                        crate::swarm::transport::delivery_content_fingerprint(delivery.data())?;
                     self.transport.is_storage_repair_cooled_down_for_route(
                         &cursor,
                         snap_epoch.max(topology_epoch),
                         now_ms,
-                        (current_route, ownership_fingerprint, content_fingerprint),
+                        (current_route, ownership_fingerprint),
                         |key| snap.ownership_fingerprint(key.placement_keys()),
+                        || crate::swarm::transport::delivery_content_fingerprint(delivery.data()),
                     )?
                 }
                 None => false,

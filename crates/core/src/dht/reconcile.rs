@@ -399,3 +399,78 @@ pub struct EntryReconcileRequest {
     /// Next step of the rateless sketch or fallback stream.
     pub continuation: ReconcileContinuation,
 }
+
+/// Purely build one strictly key-ascending [`FallbackPage`] after `after` from key-unique `distinct`
+/// items (wrapping once to `None` when `after = Some(cursor)` lies at or past the last live item).
+pub(crate) fn build_fallback_page_sketch(
+    scope: ReconcileScope,
+    after: Option<Did>,
+    distinct: Vec<ReconcileItem>,
+) -> Option<EntryReconcileSketch> {
+    let fingerprint = SetFingerprint::of_items(distinct.iter().copied());
+    let mut page: Vec<ReconcileItem> = distinct
+        .iter()
+        .copied()
+        .filter(|item| after.is_none_or(|cursor| item.key > cursor))
+        .take(MAX_RECONCILE_FALLBACK_ITEMS + 1)
+        .collect();
+    if page.is_empty() && after.is_some() {
+        page = distinct
+            .into_iter()
+            .take(MAX_RECONCILE_FALLBACK_ITEMS + 1)
+            .collect();
+    }
+    let has_more = page.len() > MAX_RECONCILE_FALLBACK_ITEMS;
+    page.truncate(MAX_RECONCILE_FALLBACK_ITEMS);
+    let asc = NonEmptyAscItems::try_from_vec(page)?;
+    let fallback = if has_more {
+        FallbackPage::More(asc)
+    } else {
+        FallbackPage::Last(asc)
+    };
+    Some(EntryReconcileSketch {
+        scope,
+        fingerprint,
+        payload: ReconcilePayload::Fallback(fallback),
+    })
+}
+
+/// Purely build the next [`EntryReconcileSketch`] answering `continuation` from key-unique items.
+pub(crate) fn build_continuation_sketch_from_distinct(
+    scope: ReconcileScope,
+    target_fingerprint: SetFingerprint,
+    continuation: ReconcileContinuation,
+    distinct: Vec<ReconcileItem>,
+) -> Option<EntryReconcileSketch> {
+    if distinct.is_empty() {
+        return None;
+    }
+    match continuation {
+        ReconcileContinuation::Complete => None,
+        ReconcileContinuation::FallbackItems { after } => {
+            build_fallback_page_sketch(scope, after, distinct)
+        }
+        ReconcileContinuation::MoreSymbols { next_index, count } => {
+            let mut encoder = crate::algebra::RibltEncoder::from_items(distinct.iter().copied());
+            let fingerprint = encoder.fingerprint();
+            if fingerprint != target_fingerprint {
+                // Concurrent local mutation invalidated the rateless snapshot; switch monotonically
+                // to cursor-paged `FallbackItems` instead of restarting `(0, 4)`.
+                return build_fallback_page_sketch(scope, None, distinct);
+            }
+            let remaining = MAX_RIBLT_TOTAL_SYMBOLS.saturating_sub(usize::from(next_index));
+            let win_len = count.get().min(remaining);
+            let symbols =
+                SymbolWindow::try_from_vec(encoder.produce_window(u32::from(next_index), win_len))
+                    .ok()?;
+            Some(EntryReconcileSketch {
+                scope,
+                fingerprint,
+                payload: ReconcilePayload::Symbols {
+                    start_index: next_index,
+                    symbols,
+                },
+            })
+        }
+    }
+}

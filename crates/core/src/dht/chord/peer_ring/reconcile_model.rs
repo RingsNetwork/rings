@@ -24,7 +24,6 @@ use crate::dht::entry::PlacedEntry;
 use crate::dht::reconcile::EntryReconcileRequest;
 use crate::dht::reconcile::EntryReconcileSketch;
 use crate::dht::reconcile::FallbackPage;
-use crate::dht::reconcile::NonEmptyAscItems;
 use crate::dht::reconcile::ReconcileContinuation;
 use crate::dht::reconcile::ReconcilePayload;
 use crate::dht::reconcile::ReconcileScope;
@@ -32,7 +31,6 @@ use crate::dht::reconcile::SymbolWindow;
 use crate::dht::reconcile::WantedKeys;
 use crate::dht::reconcile::WindowCount;
 use crate::dht::reconcile::INITIAL_RECONCILE_SYMBOLS;
-use crate::dht::reconcile::MAX_RECONCILE_FALLBACK_ITEMS;
 use crate::dht::reconcile::MAX_RECONCILE_WINDOW_SYMBOLS;
 use crate::dht::storage::StorageSyncTarget;
 use crate::dht::storage::StorageTargetSnapshot;
@@ -271,6 +269,15 @@ impl ReconcileSessions {
                 self.remove(&key);
                 self.put_fallback_cursor(key, next_after, pinned);
             }
+            SessionEffect::RestoreFallback(expected_after, pages_remaining, updated_at_ms) => {
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.phase = SessionPhase::Fallback {
+                        expected_after,
+                        pages_remaining,
+                    };
+                    entry.updated_at_ms = updated_at_ms;
+                }
+            }
             SessionEffect::Store {
                 remote_fingerprint,
                 phase,
@@ -333,6 +340,8 @@ pub(super) enum SessionEffect {
         /// Last key inspected in the 64th `FallbackPage::More` page.
         next_after: Did,
     },
+    /// Re-anchor an active fallback session on retry without overwriting saved cursor progress.
+    RestoreFallback(Option<Did>, u16, u128),
     /// Save or replace the cached session phase for `(peer, scope)`.
     Store {
         /// Remote snapshot fingerprint bound to `phase`.
@@ -573,18 +582,68 @@ fn precheck_fallback(
     }
 }
 
+/// Handle a round-0 (`start_index == 0`) symbol offer against an unexpired matching active session.
+fn precheck_round_zero(
+    active: Option<&ActiveSession>,
+    sketch: &EntryReconcileSketch,
+    resume: (Option<Did>, Option<u16>),
+    now_ms: u128,
+) -> Result<SketchPrecheck> {
+    let (resume_after, resume_pages) = resume;
+    let Some(active) = active.filter(|a| {
+        now_ms.saturating_sub(a.updated_at_ms) < RECONCILE_SESSION_IDLE_TTL_MS
+            && a.remote_fingerprint == sketch.fingerprint
+    }) else {
+        return Ok(SketchPrecheck::NeedsLocalItems {
+            fallback_pages_remaining: None,
+        });
+    };
+    let pending = match &active.phase {
+        SessionPhase::Peeling(dec) if dec.symbols_ingested() > 0 => Some((
+            SessionEffect::Unchanged,
+            next_continuation(dec.symbols_ingested()),
+        )),
+        SessionPhase::Fallback {
+            expected_after,
+            pages_remaining,
+        } if *pages_remaining > 0 => {
+            let eff = if *expected_after == resume_after {
+                SessionEffect::Unchanged
+            } else {
+                let pages = resume_pages.unwrap_or(*pages_remaining);
+                SessionEffect::RestoreFallback(resume_after, pages, now_ms)
+            };
+            Some((eff, ReconcileContinuation::FallbackItems {
+                after: resume_after,
+            }))
+        }
+        _ => None,
+    };
+    if let Some((session, continuation)) = pending {
+        let reply = build_request_if_needed(
+            sketch.scope,
+            sketch.fingerprint,
+            WantedKeys::try_from_vec(Vec::new())?,
+            continuation,
+        );
+        return Ok(SketchPrecheck::Settled { session, reply });
+    }
+    Ok(SketchPrecheck::NeedsLocalItems {
+        fallback_pages_remaining: None,
+    })
+}
+
 /// Purely classify an inbound sketch against `sessions` before performing any storage reads.
 ///
 /// Law (No Non-Terminal Absorbing Stutter): when `start_index == 0` repeats for an unexpired
 /// active session (`now_ms - updated_at_ms < RECONCILE_SESSION_IDLE_TTL_MS`), `precheck_sketch`
 /// preserves the cached frontier (`SessionEffect::Unchanged`) **and** re-emits the pending
-/// continuation request (`MoreSymbols` or `FallbackItems`), ensuring both in-flight continuation
-/// safety (`0, 4, 0, 20`) and single-loss recovery under periodic offers.
+/// continuation request (`MoreSymbols` or `FallbackItems`).
 pub(super) fn precheck_sketch(
     sessions: &ReconcileSessions,
     session_key: &(Did, ReconcileScope),
     sketch: &EntryReconcileSketch,
-    resume_after: Option<Did>,
+    resume: (Option<Did>, Option<u16>),
     now_ms: u128,
 ) -> Result<SketchPrecheck> {
     if sketch.fingerprint.is_empty_set() {
@@ -597,47 +656,14 @@ pub(super) fn precheck_sketch(
         ReconcilePayload::Fallback(page) => Ok(precheck_fallback(sessions, session_key, page)),
         ReconcilePayload::Symbols { start_index, .. } => {
             if *start_index == 0 {
-                if let Some(active) = sessions.get_active(session_key) {
-                    let is_fresh =
-                        now_ms.saturating_sub(active.updated_at_ms) < RECONCILE_SESSION_IDLE_TTL_MS;
-                    if is_fresh && active.remote_fingerprint == sketch.fingerprint {
-                        let pending = match &active.phase {
-                            SessionPhase::Peeling(decoder) if decoder.symbols_ingested() > 0 => {
-                                Some((
-                                    SessionEffect::Unchanged,
-                                    next_continuation(decoder.symbols_ingested()),
-                                ))
-                            }
-                            SessionPhase::Fallback {
-                                expected_after,
-                                pages_remaining,
-                            } if *pages_remaining > 0 => {
-                                let eff = if *expected_after == resume_after {
-                                    SessionEffect::Unchanged
-                                } else {
-                                    store_initial_fallback(sketch.fingerprint, resume_after, now_ms)
-                                };
-                                Some((eff, ReconcileContinuation::FallbackItems {
-                                    after: resume_after,
-                                }))
-                            }
-                            _ => None,
-                        };
-                        if let Some((session, continuation)) = pending {
-                            let reply = build_request_if_needed(
-                                sketch.scope,
-                                sketch.fingerprint,
-                                WantedKeys::try_from_vec(Vec::new())?,
-                                continuation,
-                            );
-                            return Ok(SketchPrecheck::Settled { session, reply });
-                        }
-                    }
-                }
-                return Ok(SketchPrecheck::NeedsLocalItems {
-                    fallback_pages_remaining: None,
-                });
+                return precheck_round_zero(
+                    sessions.get_active(session_key),
+                    sketch,
+                    resume,
+                    now_ms,
+                );
             }
+            let resume_after = resume.0;
             let Some(active) = sessions
                 .get_active(session_key)
                 .filter(|active| active.remote_fingerprint == sketch.fingerprint)
@@ -952,42 +978,6 @@ pub(super) fn compute_affine_answer(
     ))
 }
 
-/// Purely build one strictly key-ascending [`FallbackPage`] after `after` (wrapping once to `None`
-/// when `after = Some(cursor)` lies at or past the last live item after set shrinkage).
-fn build_fallback_page_sketch(
-    scope: ReconcileScope,
-    after: Option<Did>,
-    items: Vec<ReconcileItem>,
-) -> Option<EntryReconcileSketch> {
-    let distinct = unique_items_by_key(items);
-    let fingerprint = SetFingerprint::of_items(distinct.iter().copied());
-    let mut page: Vec<ReconcileItem> = distinct
-        .iter()
-        .copied()
-        .filter(|item| after.is_none_or(|cursor| item.key > cursor))
-        .take(MAX_RECONCILE_FALLBACK_ITEMS + 1)
-        .collect();
-    if page.is_empty() && after.is_some() {
-        page = distinct
-            .into_iter()
-            .take(MAX_RECONCILE_FALLBACK_ITEMS + 1)
-            .collect();
-    }
-    let has_more = page.len() > MAX_RECONCILE_FALLBACK_ITEMS;
-    page.truncate(MAX_RECONCILE_FALLBACK_ITEMS);
-    let asc = NonEmptyAscItems::try_from_vec(page)?;
-    let fallback = if has_more {
-        FallbackPage::More(asc)
-    } else {
-        FallbackPage::Last(asc)
-    };
-    Some(EntryReconcileSketch {
-        scope,
-        fingerprint,
-        payload: ReconcilePayload::Fallback(fallback),
-    })
-}
-
 /// Purely build the next [`EntryReconcileSketch`] answering `continuation`.
 pub(super) fn build_continuation_sketch(
     scope: ReconcileScope,
@@ -995,39 +985,12 @@ pub(super) fn build_continuation_sketch(
     continuation: ReconcileContinuation,
     items: Vec<ReconcileItem>,
 ) -> Option<EntryReconcileSketch> {
-    if items.is_empty() {
-        return None;
-    }
-    match continuation {
-        ReconcileContinuation::Complete => None,
-        ReconcileContinuation::FallbackItems { after } => {
-            build_fallback_page_sketch(scope, after, items)
-        }
-        ReconcileContinuation::MoreSymbols { next_index, count } => {
-            let distinct = unique_items_by_key(items);
-            let mut encoder = RibltEncoder::from_items(distinct.iter().copied());
-            let fingerprint = encoder.fingerprint();
-            if fingerprint != target_fingerprint {
-                // Concurrent local mutation invalidated the rateless snapshot; switch monotonically
-                // to cursor-paged `FallbackItems` instead of restarting `(0, 4)` so two mutating
-                // peers can never ping-pong.
-                return build_fallback_page_sketch(scope, None, distinct);
-            }
-            let remaining = MAX_RIBLT_TOTAL_SYMBOLS.saturating_sub(usize::from(next_index));
-            let win_len = count.get().min(remaining);
-            let symbols =
-                SymbolWindow::try_from_vec(encoder.produce_window(u32::from(next_index), win_len))
-                    .ok()?;
-            Some(EntryReconcileSketch {
-                scope,
-                fingerprint,
-                payload: ReconcilePayload::Symbols {
-                    start_index: next_index,
-                    symbols,
-                },
-            })
-        }
-    }
+    crate::dht::reconcile::build_continuation_sketch_from_distinct(
+        scope,
+        target_fingerprint,
+        continuation,
+        unique_items_by_key(items),
+    )
 }
 
 #[cfg(test)]

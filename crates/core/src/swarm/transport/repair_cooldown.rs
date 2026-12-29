@@ -50,18 +50,16 @@ struct CooldownStamp {
 }
 
 impl CooldownStamp {
-    /// Return whether this stamp is still active at projected `now_ms` for `current_route`,
-    /// `ownership_fingerprint`, and `content_fingerprint`.
-    fn is_active(
+    /// Return whether this stamp's metadata (time window, route, and ownership bracket) is still
+    /// active at projected `now_ms`, before hashing the candidate payload's content fingerprint.
+    fn matches_metadata(
         self,
         now_ms: i64,
         current_route: CooldownRoute,
         ownership_fingerprint: u64,
-        content_fingerprint: [u8; 32],
     ) -> bool {
         self.route == current_route
             && self.ownership_fingerprint == ownership_fingerprint
-            && self.content_fingerprint == content_fingerprint
             && now_ms >= self.sent_at_ms
             && now_ms.saturating_sub(self.sent_at_ms) < STORAGE_REPAIR_REBROADCAST_COOLDOWN_MS
     }
@@ -142,27 +140,29 @@ impl StorageRepairCooldowns {
         self.sent.contains_key(cursor)
     }
 
-    /// Return whether `cursor` is cooled down for `(topology_epoch, raw_now_ms, current_route, ownership_fingerprint, content_fingerprint)`.
+    /// Return whether `cursor` is cooled down for `(topology_epoch, raw_now_ms, current_route,
+    /// ownership_fingerprint)`, invoking `content_fingerprint_of` lazily ONLY when an unexpired
+    /// stamp matches both route and ownership bracket.
     pub(super) fn is_cooled_down(
         &mut self,
         cursor: &StorageSyncDeliveryCursor,
         topology_epoch: u64,
-        raw_now_ms: i64,
-        allow_rollback_rebase: bool,
-        expected: (CooldownRoute, u64, [u8; 32]),
+        clock: (i64, bool),
+        expected: (CooldownRoute, u64),
         ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
-    ) -> bool {
-        let (current_route, ownership_fingerprint, content_fingerprint) = expected;
+        mut content_fingerprint_of: impl FnMut() -> Result<[u8; 32]>,
+    ) -> Result<bool> {
+        let (raw_now_ms, allow_rollback_rebase) = clock;
+        let (current_route, ownership_fingerprint) = expected;
         let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
         self.sync_epoch(topology_epoch, now_ms, ownership_of);
-        self.sent.get(cursor).is_some_and(|stamp| {
-            stamp.is_active(
-                now_ms,
-                current_route,
-                ownership_fingerprint,
-                content_fingerprint,
-            )
-        })
+        let Some(stamp) = self.sent.get(cursor) else {
+            return Ok(false);
+        };
+        if !stamp.matches_metadata(now_ms, current_route, ownership_fingerprint) {
+            return Ok(false);
+        }
+        Ok(stamp.content_fingerprint == content_fingerprint_of()?)
     }
 
     /// Record a send for `cursor` at `(topology_epoch, raw_now_ms, current_route, ownership_fingerprint, content_fingerprint)`.
@@ -342,32 +342,34 @@ impl SwarmTransport {
     }
 
     /// Evaluate whether `cursor` is cooled down against a pre-resolved `(current_route,
-    /// ownership_fingerprint, content_fingerprint)`, using `ownership_of` to permanently evict any
-    /// retained `PhysicalOwner` stamps whose ownership bracket changed when `topology_epoch` advances.
+    /// ownership_fingerprint)`, using `ownership_of` to permanently evict any retained
+    /// `PhysicalOwner` stamps whose ownership bracket changed when `topology_epoch` advances, and
+    /// invoking `content_fingerprint_of` lazily ONLY for stamps that pass timestamp/route/ownership
+    /// eligibility.
     pub(crate) fn is_storage_repair_cooled_down_for_route(
         &self,
         cursor: &StorageSyncDeliveryCursor,
         topology_epoch: u64,
         now_ms: i64,
-        expected: (CooldownRoute, u64, [u8; 32]),
+        expected: (CooldownRoute, u64),
         ownership_of: impl FnMut(&StorageSyncDeliveryCursor) -> u64,
+        content_fingerprint_of: impl FnMut() -> Result<[u8; 32]>,
     ) -> Result<bool> {
         let sample = self
             .dht
             .cooldown_clock_reading(u128::try_from(now_ms.max(0)).unwrap_or(0));
         let fenced_ms = i64::try_from(sample.now_ms).unwrap_or(i64::MAX);
-        Ok(self
-            .storage_repair_cooldowns
+        self.storage_repair_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
             .is_cooled_down(
                 cursor,
                 topology_epoch,
-                fenced_ms,
-                sample.allow_rollback_rebase,
+                (fenced_ms, sample.allow_rollback_rebase),
                 expected,
                 ownership_of,
-            ))
+                content_fingerprint_of,
+            )
     }
 
     /// Whether steady-state [`StorageSyncPurpose::AdditiveRepair`] for `cursor` is still inside
@@ -400,8 +402,9 @@ impl SwarmTransport {
             cursor,
             topology_epoch,
             now_ms,
-            (current_route, ownership_fingerprint, content_fingerprint),
+            (current_route, ownership_fingerprint),
             |key| snapshot.ownership_fingerprint(key.placement_keys()),
+            || Ok(content_fingerprint),
         )
     }
 

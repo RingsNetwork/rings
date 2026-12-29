@@ -2356,7 +2356,7 @@ mod tests {
             &sessions,
             &key2,
             &nonzero_changed,
-            confirmed_resume,
+            (confirmed_resume, Some(63)),
             at_ttl2.now_ms,
         )
         .unwrap();
@@ -2408,7 +2408,7 @@ mod tests {
             &sessions,
             &key2,
             &same_fp_round0,
-            confirmed_resume,
+            (confirmed_resume, Some(63)),
             at_ttl2.now_ms,
         )
         .unwrap();
@@ -2450,12 +2450,12 @@ mod tests {
                 &sessions,
                 &key2,
                 &page_in_gap,
-                confirmed_resume,
+                (confirmed_resume, Some(63)),
                 at_ttl2.now_ms,
             )
             .unwrap(),
             super::super::reconcile_model::SketchPrecheck::NeedsLocalItems {
-                fallback_pages_remaining: Some(_),
+                fallback_pages_remaining: Some(63),
             }
         ));
         // Terminal confirmation still finds and clears the retained transition cleanly.
