@@ -99,12 +99,11 @@ impl Stabilizer {
     ) -> Result<StorageRepairOutcome> {
         let topology_epoch = self.dht.topology_epoch().current();
         let now_ms = self.transport.now_ms_i64();
-        let eligible = self.filter_cooled_down_deliveries(
+        let deliveries = self.select_eligible_repair_window(
             act.coalesced_storage_sync_deliveries()?,
             topology_epoch,
             now_ms,
         )?;
-        let deliveries = self.storage_repair_window(eligible)?;
         if deliveries.is_empty() {
             tracing::debug!(
                 target: "rings_core::dht::stabilization",
@@ -146,19 +145,73 @@ impl Stabilizer {
         Ok(StorageRepairOutcome::Complete)
     }
 
-    /// Filter out repair deliveries still inside their unchanged-topology rebroadcast cooldown,
-    /// caching non-allocating route resolution by destination so multi-batch plans for the same
-    /// owner clone topology at most once and never duplicate key-set cursors.
+    /// Select up to [`STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP`] eligible (non-cooled-down)
+    /// deliveries in fair rotating cursor order, stopping immediately once the window is full so
+    /// remaining cooled batches are never hashed.
+    fn select_eligible_repair_window(
+        &self,
+        deliveries: Vec<StorageSyncDelivery>,
+        topology_epoch: u64,
+        now_ms: i64,
+    ) -> Result<Vec<StorageSyncDelivery>> {
+        if deliveries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut keyed = deliveries
+            .into_iter()
+            .map(|delivery| (delivery.cursor_key(), delivery))
+            .collect::<Vec<_>>();
+        keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let ordered = keyed
+            .iter()
+            .map(|(cursor, _)| cursor.clone())
+            .collect::<Vec<_>>();
+        let start = self
+            .transport
+            .storage_repair_window_start(&ordered, STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP)?;
+        keyed.rotate_left(start);
+        let rotated = keyed.into_iter().map(|(_, delivery)| delivery).collect();
+        let selected = self.filter_cooled_down_deliveries_bounded(
+            rotated,
+            topology_epoch,
+            now_ms,
+            Some(STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP),
+        )?;
+        if let Some(last) = selected.last() {
+            self.transport
+                .advance_storage_repair_cursor(last.cursor_key())?;
+        }
+        Ok(selected)
+    }
+
+    /// Filter out repair deliveries still inside their unchanged-topology rebroadcast cooldown.
+    #[cfg(test)]
     fn filter_cooled_down_deliveries(
         &self,
         deliveries: Vec<StorageSyncDelivery>,
         topology_epoch: u64,
         now_ms: i64,
     ) -> Result<Vec<StorageSyncDelivery>> {
-        let mut eligible = Vec::with_capacity(deliveries.len());
+        self.filter_cooled_down_deliveries_bounded(deliveries, topology_epoch, now_ms, None)
+    }
+
+    /// Filter out cooled-down repair deliveries, stopping early once `limit` eligible deliveries
+    /// are found so unexamined cooled batches never incur payload hashing.
+    fn filter_cooled_down_deliveries_bounded(
+        &self,
+        deliveries: Vec<StorageSyncDelivery>,
+        topology_epoch: u64,
+        now_ms: i64,
+        limit: Option<usize>,
+    ) -> Result<Vec<StorageSyncDelivery>> {
+        let mut eligible =
+            Vec::with_capacity(limit.unwrap_or(deliveries.len()).min(deliveries.len()));
         let mut routes = std::collections::BTreeMap::new();
         let mut ownership_snapshot = None;
         for delivery in deliveries {
+            if limit.is_some_and(|max| eligible.len() >= max) {
+                break;
+            }
             let cursor = delivery.cursor_key();
             if !self.transport.has_storage_repair_cooldown(&cursor)? {
                 eligible.push(delivery);
@@ -451,6 +504,7 @@ impl Stabilizer {
     }
 
     /// Select a bounded, cursor-rotating window of storage-repair deliveries for this step.
+    #[cfg(test)]
     fn storage_repair_window(
         &self,
         deliveries: Vec<StorageSyncDelivery>,
@@ -1256,6 +1310,19 @@ mod tests {
         )?;
         let _ = swarm.dht().admit_connected(owner_peer, None)?;
         let epoch3 = swarm.dht().topology_epoch().current();
+        assert!(swarm.transport.is_storage_repair_cooled_down(
+            &owner_cursor,
+            epoch3,
+            after_expiry,
+            owner_content_fp,
+        )?);
+        // A stale topology snapshot (epoch0 < epoch3) MUST NOT rewind or clear newer cooldowns.
+        assert!(swarm.transport.is_storage_repair_cooled_down(
+            &owner_cursor,
+            epoch0,
+            after_expiry,
+            owner_content_fp,
+        )?);
         assert!(swarm.transport.is_storage_repair_cooled_down(
             &owner_cursor,
             epoch3,

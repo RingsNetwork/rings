@@ -400,6 +400,29 @@ pub struct EntryReconcileRequest {
     pub continuation: ReconcileContinuation,
 }
 
+/// Purely build the initial round-0 [`EntryReconcileSketch`] for `scope` from key-unique `distinct`
+/// items (`None` when empty).
+pub(crate) fn build_initial_reconcile_sketch_from_distinct(
+    scope: ReconcileScope,
+    distinct: Vec<ReconcileItem>,
+) -> Option<EntryReconcileSketch> {
+    let mut encoder = crate::algebra::RibltEncoder::from_items(distinct);
+    if encoder.is_empty() {
+        return None;
+    }
+    let fingerprint = encoder.fingerprint();
+    let symbols =
+        SymbolWindow::try_from_vec(encoder.produce_window(0, INITIAL_RECONCILE_SYMBOLS)).ok()?;
+    Some(EntryReconcileSketch {
+        scope,
+        fingerprint,
+        payload: ReconcilePayload::Symbols {
+            start_index: 0,
+            symbols,
+        },
+    })
+}
+
 /// Purely build one strictly key-ascending [`FallbackPage`] after `after` from key-unique `distinct`
 /// items (wrapping once to `None` when `after = Some(cursor)` lies at or past the last live item).
 pub(crate) fn build_fallback_page_sketch(

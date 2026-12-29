@@ -46,7 +46,7 @@ fn pure_receiver_step_with_pin(
                 start_index,
                 symbols,
                 sketch.fingerprint,
-                resume_after,
+                (resume_after, None),
                 now_ms,
             )
         }
@@ -81,7 +81,7 @@ fn pure_receiver_step_with_pin(
                     *start_index,
                     symbols,
                     sketch.fingerprint,
-                    resume_after,
+                    (resume_after, None),
                     now_ms,
                 )
             }

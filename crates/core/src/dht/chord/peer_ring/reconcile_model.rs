@@ -17,7 +17,6 @@ use crate::algebra::CodedSymbol;
 use crate::algebra::DecodeOutcome;
 use crate::algebra::ReconcileItem;
 use crate::algebra::RibltDecoder;
-use crate::algebra::RibltEncoder;
 use crate::algebra::SetFingerprint;
 use crate::dht::entry::Entry;
 use crate::dht::entry::PlacedEntry;
@@ -27,10 +26,8 @@ use crate::dht::reconcile::FallbackPage;
 use crate::dht::reconcile::ReconcileContinuation;
 use crate::dht::reconcile::ReconcilePayload;
 use crate::dht::reconcile::ReconcileScope;
-use crate::dht::reconcile::SymbolWindow;
 use crate::dht::reconcile::WantedKeys;
 use crate::dht::reconcile::WindowCount;
-use crate::dht::reconcile::INITIAL_RECONCILE_SYMBOLS;
 use crate::dht::reconcile::MAX_RECONCILE_WINDOW_SYMBOLS;
 use crate::dht::storage::StorageSyncTarget;
 use crate::dht::storage::StorageTargetSnapshot;
@@ -400,17 +397,19 @@ pub(super) struct AffineRepublishPlan {
     pub(super) sketches: BTreeMap<Did, Vec<ReconcileItem>>,
 }
 
-/// Construct a [`SessionEffect::Store`] initializing cursor-paged `Fallback` from `expected_after`.
-const fn store_initial_fallback(
+/// Construct a [`SessionEffect::Store`] entering cursor-paged `Fallback` from `expected_after`
+/// with `pages_remaining` budget.
+const fn store_fallback_with_budget(
     remote_fingerprint: SetFingerprint,
     expected_after: Option<Did>,
+    pages_remaining: u16,
     updated_at_ms: u128,
 ) -> SessionEffect {
     SessionEffect::Store {
         remote_fingerprint,
         phase: SessionPhase::Fallback {
             expected_after,
-            pages_remaining: MAX_RECONCILE_FALLBACK_PAGES,
+            pages_remaining,
         },
         updated_at_ms,
     }
@@ -463,21 +462,10 @@ pub(crate) fn build_initial_reconcile_sketch(
     scope: ReconcileScope,
     items: impl IntoIterator<Item = ReconcileItem>,
 ) -> Option<EntryReconcileSketch> {
-    let mut encoder = RibltEncoder::from_items(unique_items_by_key(items));
-    if encoder.is_empty() {
-        return None;
-    }
-    let fingerprint = encoder.fingerprint();
-    let symbols =
-        SymbolWindow::try_from_vec(encoder.produce_window(0, INITIAL_RECONCILE_SYMBOLS)).ok()?;
-    Some(EntryReconcileSketch {
+    crate::dht::reconcile::build_initial_reconcile_sketch_from_distinct(
         scope,
-        fingerprint,
-        payload: ReconcilePayload::Symbols {
-            start_index: 0,
-            symbols,
-        },
-    })
+        unique_items_by_key(items),
+    )
 }
 
 /// Build an [`EntryReconcileRequest`] switching monotonically to `FallbackItems` at `after` (pure).
@@ -673,7 +661,12 @@ pub(super) fn precheck_sketch(
                 .filter(|active| active.remote_fingerprint == sketch.fingerprint)
             else {
                 return Ok(SketchPrecheck::Settled {
-                    session: store_initial_fallback(sketch.fingerprint, resume_after, now_ms),
+                    session: store_fallback_with_budget(
+                        sketch.fingerprint,
+                        resume_after,
+                        MAX_RECONCILE_FALLBACK_PAGES,
+                        now_ms,
+                    ),
                     reply: Some(fallback_from_cursor_request(
                         sketch.scope,
                         sketch.fingerprint,
@@ -720,9 +713,11 @@ pub(super) fn evaluate_symbol_round(
     start_index: u8,
     symbols: &[CodedSymbol],
     remote_fingerprint: SetFingerprint,
-    resume_after: Option<Did>,
+    resume: (Option<Did>, Option<u16>),
     now_ms: u128,
 ) -> ReconcileRoundPlan {
+    let (resume_after, resume_pages) = resume;
+    let fallback_budget = resume_pages.unwrap_or(MAX_RECONCILE_FALLBACK_PAGES);
     match decoder.ingest_window(u32::from(start_index), symbols, remote_fingerprint) {
         Ok(DecodeOutcome::Converged) => ReconcileRoundPlan {
             session: SessionEffect::Remove,
@@ -745,7 +740,7 @@ pub(super) fn evaluate_symbol_round(
                     updated_at_ms: now_ms,
                 },
                 ReconcileContinuation::FallbackItems { after } => {
-                    store_initial_fallback(remote_fingerprint, after, now_ms)
+                    store_fallback_with_budget(remote_fingerprint, after, fallback_budget, now_ms)
                 }
                 ReconcileContinuation::Complete => SessionEffect::Remove,
             };
@@ -755,10 +750,14 @@ pub(super) fn evaluate_symbol_round(
                 continuation,
             }
         }
-        // Corrupted stream or 64-bit checksum false-peel collision: switch monotonically to paged
-        // `FallbackItems` so reconciliation terminates accurately.
+        // Corrupted stream or 64-bit checksum collision: switch monotonically to paged fallback.
         Err(_) => ReconcileRoundPlan {
-            session: store_initial_fallback(remote_fingerprint, resume_after, now_ms),
+            session: store_fallback_with_budget(
+                remote_fingerprint,
+                resume_after,
+                fallback_budget,
+                now_ms,
+            ),
             candidates: Vec::new(),
             continuation: ReconcileContinuation::FallbackItems {
                 after: resume_after,

@@ -679,7 +679,7 @@ impl PeerRing {
             now_ms,
         };
 
-        let Some((precheck, resume_after, session_revision)) = self.precheck_reconcile_sketch(
+        let Some((precheck, resume, session_revision)) = self.precheck_reconcile_sketch(
             &session_key,
             sketch,
             admitted.origin_epoch,
@@ -711,7 +711,7 @@ impl PeerRing {
                         start_index,
                         symbols,
                         sketch.fingerprint,
-                        resume_after,
+                        resume,
                         now_ms,
                     )
                 }
@@ -725,7 +725,7 @@ impl PeerRing {
                         ctx,
                         sketch,
                         fallback_pages_remaining,
-                        resume_after,
+                        resume,
                         session_revision,
                     )
                     .await?
@@ -781,7 +781,7 @@ impl PeerRing {
         ctx: InboundReconcileContext<'_>,
         sketch: &EntryReconcileSketch,
         fallback_pages_remaining: Option<u16>,
-        resume_after: Option<Did>,
+        resume: (Option<Did>, Option<u16>),
         expected_session_revision: u64,
     ) -> Result<Option<ReconcileRoundPlan>> {
         let session_key = (ctx.sender, sketch.scope);
@@ -839,7 +839,7 @@ impl PeerRing {
                     *start_index,
                     symbols,
                     sketch.fingerprint,
-                    resume_after,
+                    resume,
                     ctx.now_ms,
                 )))
             }

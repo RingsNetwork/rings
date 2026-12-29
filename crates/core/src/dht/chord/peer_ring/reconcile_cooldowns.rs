@@ -1545,7 +1545,7 @@ mod tests {
         // Drive a post-TTL round-0 offer through `ManualClock` + `precheck_reconcile_sketch`.
         let post_ttl_ms = 1_000 + RECONCILE_SESSION_IDLE_TTL_MS;
         fx.clock.set(post_ttl_ms);
-        let (precheck, resume_after, _) = fx
+        let (precheck, (resume_after, _), _) = fx
             .ring
             .precheck_reconcile_sketch(&fx.key, &fx.offer, fx.origin_epoch, None, post_ttl_ms)
             .unwrap()
@@ -1582,7 +1582,7 @@ mod tests {
         ));
 
         // Nonzero symbol window triggering fallback from Peeling must resume from `Some(cursor_a)`.
-        let (fallback_precheck, fallback_resume, _) = fx
+        let (fallback_precheck, (fallback_resume, _), _) = fx
             .ring
             .precheck_reconcile_sketch(
                 &fx.key,
@@ -1639,7 +1639,7 @@ mod tests {
         fx.ring
             .on_detached_send_cancelled(fx.peer, uuid::Uuid::nil(), Some(&claimed_advance))
             .unwrap();
-        let (_, resume_after_fail, _) = fx
+        let (_, (resume_after_fail, _), _) = fx
             .ring
             .precheck_reconcile_sketch(
                 &fx.key,
@@ -1677,7 +1677,7 @@ mod tests {
         fx.ring
             .on_detached_send_admitted(Some(&late_confirm_tok))
             .unwrap();
-        let (_, resume_after_confirm, _) = fx
+        let (_, (resume_after_confirm, _), _) = fx
             .ring
             .precheck_reconcile_sketch(
                 &fx.key,
@@ -1712,7 +1712,7 @@ mod tests {
             .ring
             .on_detached_send_admitted(Some(&first_page_tok))
             .unwrap();
-        let (_, resume_after_first_confirm, _) = fx_first
+        let (_, (resume_after_first_confirm, _), _) = fx_first
             .ring
             .precheck_reconcile_sketch(
                 &fx_first.key,
@@ -1779,7 +1779,7 @@ mod tests {
             t_retry + 50,
             None,
         ));
-        let (_, resume_after_fb_confirm, rev_after_fb_confirm) = fx
+        let (_, (resume_after_fb_confirm, _), rev_after_fb_confirm) = fx
             .ring
             .precheck_reconcile_sketch(
                 &fx.key,
@@ -2145,7 +2145,7 @@ mod tests {
             fingerprint: new_fp,
             payload: fx_ooo_cancel.offer.payload.clone(),
         };
-        let (new_fp_retry_precheck, new_fp_retry_resume, _) = fx_ooo_cancel
+        let (new_fp_retry_precheck, (new_fp_retry_resume, _), _) = fx_ooo_cancel
             .ring
             .precheck_reconcile_sketch(
                 &fx_ooo_cancel.key,
@@ -2245,7 +2245,7 @@ mod tests {
             .ring
             .on_detached_send_admitted(Some(&term_tok))
             .unwrap();
-        let (_, resume_after_term, _) = fx_cont
+        let (_, (resume_after_term, _), _) = fx_cont
             .ring
             .precheck_reconcile_sketch(
                 &fx_cont.key,
@@ -2271,7 +2271,7 @@ mod tests {
         assert_eq!(tok_fp_b.try_claim_first_frame(), Some(true));
         let t_fp = 900_000 + RECONCILE_SESSION_IDLE_TTL_MS;
         fx_fp.clock.set(t_fp);
-        let (_, retry_resume, rev_fp1) = fx_fp
+        let (_, (retry_resume, _), rev_fp1) = fx_fp
             .ring
             .precheck_reconcile_sketch(&fx_fp.key, &fx_fp.offer, fx_fp.origin_epoch, None, t_fp)
             .unwrap()
@@ -2308,7 +2308,7 @@ mod tests {
         assert_eq!(tok_ooo_remove.try_claim_first_frame(), Some(true));
         let t_ooo = 1_000_000 + RECONCILE_SESSION_IDLE_TTL_MS;
         fx_ooo.clock.set(t_ooo);
-        let (_, ooo_retry_resume, rev_ooo1) = fx_ooo
+        let (_, (ooo_retry_resume, _), rev_ooo1) = fx_ooo
             .ring
             .precheck_reconcile_sketch(&fx_ooo.key, &fx_ooo.offer, fx_ooo.origin_epoch, None, t_ooo)
             .unwrap()
@@ -2329,7 +2329,7 @@ mod tests {
             .ring
             .on_detached_send_admitted(Some(&tok_ooo_remove))
             .unwrap();
-        let (_, resume_after_ooo_remove, _) = fx_ooo
+        let (_, (resume_after_ooo_remove, _), _) = fx_ooo
             .ring
             .precheck_reconcile_sketch(
                 &fx_ooo.key,
@@ -2553,7 +2553,7 @@ mod tests {
         // Route-switch retry (different hop) must restore `(None, 64)`, NOT inherit `63`.
         let hop2 = Did::from(0x99u32);
         let hop2_epoch = ring.peer_topology_epoch(hop2).unwrap();
-        let (retry_precheck, retry_resume, _) = ring
+        let (retry_precheck, (retry_resume, _), _) = ring
             .precheck_reconcile_sketch(&key, &offer, origin_epoch, Some((hop2, hop2_epoch)), 2_100)
             .unwrap()
             .expect("route-switch retry on alternate hop must proceed");
@@ -2724,7 +2724,7 @@ mod tests {
                 Some(&tok_peel_fb),
             )
             .unwrap());
-        let (peel_retry_precheck, peel_retry_resume, _) = ring
+        let (peel_retry_precheck, (peel_retry_resume, _), _) = ring
             .precheck_reconcile_sketch(&key, &offer, origin_epoch, Some((hop2, hop2_epoch)), 4_100)
             .unwrap()
             .expect("peeling-to-fallback route-switch retry must proceed");

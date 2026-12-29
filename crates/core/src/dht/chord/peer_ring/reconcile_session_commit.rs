@@ -31,6 +31,9 @@ use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
 
+/// Confirmed fallback resume frontier `(cursor, remaining_pages)`.
+pub(super) type ResumeFrontier = (Option<Did>, Option<u16>);
+
 /// Outcome of confirming one pending cursor transition and draining any superseded predecessors.
 pub(super) struct ConfirmCursorOutcome {
     /// Session key `(peer, scope)` of the confirmed transition.
@@ -812,7 +815,7 @@ impl PeerRing {
         origin_epoch: u64,
         report_hop_epoch: Option<(Did, u64)>,
         now_ms: u128,
-    ) -> Result<Option<(SketchPrecheck, Option<Did>, u64)>> {
+    ) -> Result<Option<(SketchPrecheck, ResumeFrontier, u64)>> {
         let sample = self.cooldown_clock_reading(now_ms);
         let mut cooldowns = self
             .reconcile_cooldowns
@@ -894,7 +897,7 @@ impl PeerRing {
         }
         Ok(Some((
             precheck,
-            resume_after,
+            (resume_after, resume_pages),
             cooldowns.session_revision(session_key),
         )))
     }
