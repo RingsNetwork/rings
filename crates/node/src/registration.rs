@@ -47,6 +47,7 @@ use rings_core::utils::SystemClock;
 use rings_runtime::MaybeSendSync;
 
 use crate::descriptor::heard_descriptors;
+use crate::descriptor::registry_carrier_retention;
 use crate::descriptor::registry_lease;
 use crate::descriptor::RegistryElement;
 use crate::descriptor::SignedDescriptor;
@@ -97,16 +98,16 @@ pub(crate) const fn default_advertise_presence() -> bool {
     true
 }
 
-/// The heartbeat interval `I` below which a registry stays fresh: half the lease, `Λ / 2`.
+/// The heartbeat interval `I` below which a registry stays fresh: half the carrier retention
+/// bound, `L / 2` (`DEFAULT_TTL_MS / 2`, 300 s).
 ///
-/// Below it a lease spans more than two heartbeats, so the publisher renews it at most once per
-/// `Λ − 2I` and a registrant leaves a bounded number of descriptors (the boundedness law). Each
-/// append requests the data default lifetime `L = Λ` for the carrier, stamped on the publisher's
-/// clock, which an owner whose clock runs up to `σ = TS_OFFSET_TOLERANCE_MS` ahead retires at
-/// `L − σ`; `Λ / 2 < L − σ`, so the carrier also outlives every gap between heartbeats, a failed
-/// one included (`2I < Λ`).
+/// Each append requests the data default lifetime `L` (`registry_carrier_retention`) for the
+/// carrier, stamped on the publisher's clock, which an owner whose clock runs up to
+/// `σ = TS_OFFSET_TOLERANCE_MS` ahead retires at `L − σ`; `L / 2 < L − σ`, so the carrier
+/// outlives every gap between heartbeats, a failed one included (`2I < L ≤ Λ`), while a
+/// 100-minute lease (`Λ = MAX_TTL_MS`) renews only once per CRDT element horizon (#1464).
 pub fn registry_refresh_bound() -> Duration {
-    registry_lease() / 2
+    registry_carrier_retention() / 2
 }
 
 /// Whether the publish after one that began with `edges_at_start` admitted edges may come
@@ -198,10 +199,10 @@ pub fn validate_schedule(
              ({ttl:?}){condition}"
         )));
     }
-    let lease = registry_lease();
-    if ttl > lease {
+    let retention = registry_carrier_retention();
+    if ttl > retention {
         return Err(Error::InvalidConfig(format!(
-            "{ttl_key} ({ttl:?}) must be at most {lease:?}, the registry lease"
+            "{ttl_key} ({ttl:?}) must be at most {retention:?}, the registry carrier retention"
         )));
     }
     let bound = registry_refresh_bound();
