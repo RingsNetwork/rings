@@ -227,7 +227,11 @@ pub(super) struct CommitWatch {
     /// Whether [`Self::committed`] observed the transaction settle.
     settled: bool,
     /// Optional mutation counter bumped on commit or cancellation of a mutating transaction.
-    mutations: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Once-cell shared with `oncomplete`/`onerror`/`onabort` so mutations are published the
+    /// moment IndexedDB commits (even before the Rust future is polled), while `Drop` retains a
+    /// non-double-counting fallback for cancelled transactions.
+    mutation_publish:
+        Option<std::rc::Rc<std::cell::Cell<Option<std::sync::Arc<std::sync::atomic::AtomicU64>>>>>,
 }
 
 impl CommitWatch {
@@ -237,10 +241,25 @@ impl CommitWatch {
         mutations: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> Self {
         let (outcome, receiver) = outcome();
-        let on_complete = handler(&outcome, || Ok(JsValue::UNDEFINED));
+        let mutation_publish = mutations.map(|m| std::rc::Rc::new(std::cell::Cell::new(Some(m))));
+        let on_complete = {
+            let publish = mutation_publish.clone();
+            handler(&outcome, move || {
+                if let Some(m) = publish.as_ref().and_then(|cell| cell.take()) {
+                    m.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                Ok(JsValue::UNDEFINED)
+            })
+        };
         let failed = {
             let transaction = transaction.clone();
+            let publish = mutation_publish.clone();
             move || {
+                // Aborted/errored IDB transactions roll back all writes; clear the publisher so
+                // neither the handler nor `Drop` spuriously advances the mutation counter.
+                if let Some(cell) = &publish {
+                    cell.set(None);
+                }
                 Err(transaction.error().map_or_else(
                     || Error::IDBError("transaction aborted".to_owned()),
                     |exception| js_error(exception.into()),
@@ -257,7 +276,7 @@ impl CommitWatch {
             _handlers: [on_complete, on_error, on_abort],
             receiver,
             settled: false,
-            mutations,
+            mutation_publish,
         }
     }
 
@@ -284,9 +303,11 @@ impl Drop for CommitWatch {
         self.transaction.set_onabort(None);
         if !self.settled {
             self.transaction.abort().ok();
-        }
-        if let Some(m) = &self.mutations {
-            m.fetch_add(1, std::sync::atomic::Ordering::Release);
+            // Conservative fallback if the transaction raced commit before `abort()` took effect;
+            // `take()` guarantees a transaction whose `oncomplete` already fired is never counted twice.
+            if let Some(m) = self.mutation_publish.as_ref().and_then(|cell| cell.take()) {
+                m.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 }

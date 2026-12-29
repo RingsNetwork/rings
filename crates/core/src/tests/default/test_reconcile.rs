@@ -1161,30 +1161,32 @@ async fn test_reverse_reconcile_repair_terminates_under_concurrent_writes() -> R
     let b_slots = seed_shared_entries(&node_a, &node_b, redundancy, "pingpong", 0, 1, true).await?;
     let now_ms = node_a.swarm.transport.now_ms();
 
-    // Simulate `node_a` having just pushed all shared placements of this entry to `node_b`
-    // (as `handle_reconcile_request` or `send_planned_storage_repair` records).
+    // Capture `node_b`'s older copy, simulate `node_a` having just pushed all shared placements
+    // of this entry to `node_b` (as `handle_reconcile_request` or `send_planned_storage_repair`
+    // records), then advance `node_a`'s copy strictly past `live_entry`'s 1-hour retention (to
+    // +2h) so the real inbound join genuinely produces a reverse repair.
     let b_epoch = node_a.dht().peer_topology_epoch(node_b.did())?;
-    for &slot in &b_slots {
-        node_a.swarm.transport.record_peer_entry_push_sent(
-            node_b.did(),
-            slot,
-            now_ms,
-            b_epoch,
-            None,
-        )?;
-    }
-
-    // Capture `node_b`'s older copy, then advance `node_a`'s copy strictly past `live_entry`'s
-    // 1-hour retention (to +2h) so the real inbound join genuinely produces a reverse repair.
     let mut b_older_placed = Vec::new();
+    let mut entry_did = None;
     for (slot_key, mut entry_a) in node_a.dht().storage.get_all().await? {
         let placement_did = <StorageKey as std::str::FromStr>::from_str(&slot_key)?.placement();
+        entry_did = Some(entry_a.did);
         b_older_placed.push(crate::dht::entry::PlacedEntry::new(
             placement_did,
             entry_a.clone(),
         ));
         entry_a.expires_at_ms = Some(now_ms + 7_200_000);
         node_a.dht().storage.put(&slot_key, &entry_a).await?;
+    }
+    let entry_did = entry_did.expect("seeded entry on node_a");
+    for &slot in &b_slots {
+        node_a.swarm.transport.record_peer_entry_push_sent(
+            node_b.did(),
+            crate::swarm::transport::carrier_push_cooldown_key(slot, entry_did),
+            now_ms,
+            b_epoch,
+            None,
+        )?;
     }
     while node_b.try_listen_once().await.is_some() {}
 

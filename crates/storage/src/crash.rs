@@ -527,7 +527,10 @@ impl<V: Clone> SimCrashStorage<V> {
 
     /// Simulate a sudden power-loss crash in-place driven deterministically by `seed`.
     pub fn crash_from_seed(&self, mut seed: u64) -> Result<CrashSummary> {
-        let summary = self.write()?.crash_with_rng(&mut seed);
+        // Hold the write guard through the revision bump so no concurrent reader can observe the
+        // reopened post-crash table with the pre-crash `mutation_count`.
+        let mut guard = self.write()?;
+        let summary = guard.crash_with_rng(&mut seed);
         self.mutations
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(summary)

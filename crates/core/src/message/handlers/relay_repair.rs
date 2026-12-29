@@ -27,6 +27,7 @@ use crate::message::types::ReconcileScope;
 use crate::message::MessageHandler;
 use crate::message::PayloadSender;
 use crate::swarm::stabilization::StorageRepairOutcome;
+use crate::swarm::transport::carrier_push_cooldown_key;
 use crate::swarm::transport::StorageSyncOutcome;
 use crate::swarm::transport::SwarmTransport;
 
@@ -202,7 +203,7 @@ pub(super) async fn handle_reconcile_request(
                 push.data
                     .iter()
                     .filter(|placed| !placed.entry.kind.is_relay_inbox())
-                    .map(|placed| placed.key)
+                    .map(|placed| carrier_push_cooldown_key(placed.key, placed.entry.did))
                     .collect()
             } else {
                 Vec::new()
