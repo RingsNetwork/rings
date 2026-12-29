@@ -293,7 +293,11 @@ impl Stabilizer {
         let total = deliveries.len();
         if total == 0 {
             self.transport.clear_storage_repair_cooldown_scan()?;
-            let mutated = self.plan_snapshot_mutated(topology_epoch, storage_rev, connected_digest);
+            // Do not treat `storage_rev` growth as a deferral when no deliveries remain:
+            // `plan_storage_republish` itself writes missing locally-owned affine placements,
+            // which completes repair with `total == 0`.
+            let mutated = self.dht.topology_epoch().current() != topology_epoch
+                || self.current_connected_peers_digest() != connected_digest;
             return Ok((Vec::new(), mutated));
         }
         let mut keyed = deliveries
