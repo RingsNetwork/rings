@@ -2225,6 +2225,107 @@ mod tests {
         ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&tok_first))
             .unwrap();
         assert_eq!(active_state(), Some((None, MAX_RECONCILE_FALLBACK_PAGES)));
+
+        // 3. Terminal `Remove` on an initial `Fallback { None, 64 }` (e.g. `FallbackPage::Last`
+        //    with wanted keys) must register rollback so cancelling it restores `(None, 64)`.
+        let rev_last = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let tok_last = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: true,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_last,
+                        effect: super::super::reconcile_model::SessionEffect::Remove,
+                    }
+                ),
+                (&[], 2_200),
+                Some(&tok_last),
+            )
+            .unwrap());
+        assert_eq!(active_state(), None);
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&tok_last))
+            .unwrap();
+        assert_eq!(active_state(), Some((None, MAX_RECONCILE_FALLBACK_PAGES)));
+
+        // 4. Late confirmation of `A -> B` (old fingerprint) over a changed-fingerprint retry
+        //    must carry `B` with `MAX_RECONCILE_FALLBACK_PAGES` so shrunk-snapshot wraparound
+        //    remains eligible in `precheck_fallback`.
+        let new_fp =
+            crate::algebra::SetFingerprint::of_items([crate::algebra::ReconcileItem::new(
+                Did::from(0x88u32),
+                Did::from(0x88u32),
+                [8u8; 32],
+            )]);
+        let rev_wrap0 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let tok_old_b = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: true,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_wrap0,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_b),
+                                pages_remaining: 62,
+                            },
+                            updated_at_ms: 3_000,
+                        },
+                    }
+                ),
+                (&[], 3_000),
+                Some(&tok_old_b),
+            )
+            .unwrap());
+        let rev_wrap1 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: true,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_wrap1,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: new_fp,
+                            phase: SessionPhase::Fallback {
+                                expected_after: None,
+                                pages_remaining: MAX_RECONCILE_FALLBACK_PAGES,
+                            },
+                            updated_at_ms: 3_100,
+                        },
+                    }
+                ),
+                (&[], 3_100),
+                None,
+            )
+            .unwrap());
+        ring.on_detached_send_admitted(Some(&tok_old_b)).unwrap();
+        assert_eq!(
+            active_state(),
+            Some((Some(cursor_b), MAX_RECONCILE_FALLBACK_PAGES))
+        );
     }
 
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a

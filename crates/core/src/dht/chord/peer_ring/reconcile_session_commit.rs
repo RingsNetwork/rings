@@ -602,19 +602,36 @@ impl ReconcileCooldowns {
                         sessions.put_fallback_cursor(key, after, confirmed.pinned);
                     }
                     // Always reconcile an active Fallback session (even when `fallback_cursors` is
-                    // unsaturated and already holds `after`) so a route-switch retry that reverted
-                    // `sessions.entries` to `A` cannot later overwrite confirmed `B` on rollback.
-                    if let Some(SessionPhase::Fallback {
-                        expected_after,
-                        pages_remaining,
-                    }) = sessions.entries.get_mut(&key).map(|s| &mut s.phase)
-                    {
-                        if *expected_after != Some(after) {
-                            *expected_after = Some(after);
-                            *pages_remaining = pages;
+                    // unsaturated and already holds `after`): preserve the exact budget for the
+                    // same snapshot fingerprint, or reinitialize `MAX_RECONCILE_FALLBACK_PAGES` for
+                    // a different fingerprint so shrunk-snapshot wraparound stays eligible.
+                    let reconciled_active = if let Some(session) = sessions.entries.get_mut(&key) {
+                        if let SessionPhase::Fallback {
+                            expected_after,
+                            pages_remaining,
+                        } = &mut session.phase
+                        {
+                            if *expected_after != Some(after) {
+                                let same_snapshot =
+                                    confirmed.applied_active_fallback.is_some_and(|snap| {
+                                        snap.remote_fingerprint == session.remote_fingerprint
+                                    });
+                                *expected_after = Some(after);
+                                *pages_remaining = if same_snapshot {
+                                    pages
+                                } else {
+                                    MAX_RECONCILE_FALLBACK_PAGES
+                                };
+                            }
+                            self.peeling_resume_cursors.remove(&key);
+                            true
+                        } else {
+                            false
                         }
-                        self.peeling_resume_cursors.remove(&key);
-                    } else if sessions.fallback_cursor(&key) != Some(after) {
+                    } else {
+                        false
+                    };
+                    if !reconciled_active && sessions.fallback_cursor(&key) != Some(after) {
                         if sessions.entries.contains_key(&key) {
                             self.peeling_resume_cursors
                                 .insert(key, Some((after, pages)));
@@ -750,7 +767,12 @@ impl ReconcileCooldowns {
         let applied_cursor = sessions
             .fallback_cursor(&key)
             .or_else(|| applied_active_fallback.and_then(|s| s.expected_after));
-        if applied_cursor != prev_effective_cursor || self.has_pending_cursor_transition(&key) {
+        let removed_active_fallback =
+            prev_active_fallback.is_some() && applied_active_fallback.is_none();
+        if applied_cursor != prev_effective_cursor
+            || removed_active_fallback
+            || self.has_pending_cursor_transition(&key)
+        {
             let recorded_at_ms = clock_sample
                 .map(|sample| self.advance_elapsed_clock(sample))
                 .unwrap_or(0);
