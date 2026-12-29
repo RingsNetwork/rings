@@ -226,6 +226,8 @@ impl FileStore {
             presence::rename(&record.tmp_path, &record.path, self.authority.flushes())
                 .map_err(Error::ServiceIOError)?;
             index.record(record.name.clone(), record.required);
+            self.mutations
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         for record in staged {
             index.record(record.name.clone(), record.required);

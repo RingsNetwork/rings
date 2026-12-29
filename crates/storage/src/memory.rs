@@ -191,6 +191,10 @@ where V: Clone + Send + Sync
         while let Some((key, value)) = deduplicated.pop_oldest() {
             table.put(key, value);
         }
+        if !records.is_empty() {
+            self.mutations
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         Ok(())
     }
 
@@ -199,6 +203,10 @@ where V: Clone + Send + Sync
         let mut table = self.write()?;
         for key in keys {
             table.slots.remove(key);
+        }
+        if !keys.is_empty() {
+            self.mutations
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }

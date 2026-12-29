@@ -101,19 +101,20 @@ const CHAIN_PROBE_PERIOD_MS: u64 = CHAIN_NEIGHBOUR_LIVENESS_PERIOD_MS.unsigned_a
 
 impl Stabilizer {
     /// Plan, throttle, and dispatch storage-repair deliveries produced by DHT stabilization,
-    /// binding bounded scan progress to `(topology_epoch, storage_rev)` captured before planning.
+    /// binding bounded scan progress to `(topology_epoch, storage_rev, connected_digest)`
+    /// captured before planning.
     async fn handle_storage_repair_action(
         &self,
         act: PeerRingAction,
-        topology_epoch: u64,
-        storage_rev: u64,
+        snapshot_fence: (u64, u64, u64),
     ) -> Result<StorageRepairOutcome> {
+        let (topology_epoch, storage_rev, connected_digest) = snapshot_fence;
         let now_ms = self.transport.now_ms_i64();
         let (deliveries, has_unexamined) = self.select_eligible_repair_window(
             act.coalesced_storage_sync_deliveries()?,
             topology_epoch,
             now_ms,
-            storage_rev,
+            (storage_rev, connected_digest),
         )?;
         if deliveries.is_empty() {
             tracing::debug!(
@@ -161,24 +162,46 @@ impl Stabilizer {
         Ok(StorageRepairOutcome::Complete)
     }
 
-    /// Compute a collision-resistant digest binding cooldown-only scan progress to the ordered
-    /// candidate plan, topology epoch, committed storage revision, peer-epoch table revision, and
-    /// repair-cooldown table revision.
-    fn repair_plan_digest(
-        ordered: &[crate::dht::StorageSyncDeliveryCursor],
+    /// Compute a canonical digest over the currently connected/ready peer set so readiness shifts
+    /// that switch a placement between sketch advertisement and additive repair reset bounded scans.
+    fn connected_peers_digest(connected: &BTreeSet<Did>) -> u64 {
+        use std::hash::Hash;
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        connected.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Snapshot the current connected-peer set digest from `self.transport`.
+    fn current_connected_peers_digest(&self) -> u64 {
+        let current: BTreeSet<Did> = self.transport.get_connection_ids().into_iter().collect();
+        Self::connected_peers_digest(&current)
+    }
+
+    /// Return whether storage, topology, or peer readiness mutated relative to the planning fence.
+    fn plan_snapshot_mutated(
+        &self,
         topology_epoch: u64,
         storage_rev: u64,
-        peer_epoch_gen: u64,
-        cooldown_rev: u64,
+        connected_digest: u64,
+    ) -> bool {
+        self.dht.storage_write_rev() != storage_rev
+            || self.dht.topology_epoch().current() != topology_epoch
+            || self.current_connected_peers_digest() != connected_digest
+    }
+
+    /// Compute a collision-resistant digest binding cooldown-only scan progress to the ordered
+    /// candidate plan, topology epoch, committed storage revision, connected-peer readiness,
+    /// peer-epoch table revision, and repair-cooldown table revision.
+    fn repair_plan_digest(
+        ordered: &[crate::dht::StorageSyncDeliveryCursor],
+        revisions: (u64, u64, u64, u64, u64),
     ) -> u64 {
         use std::hash::Hash;
         use std::hash::Hasher;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         ordered.hash(&mut hasher);
-        topology_epoch.hash(&mut hasher);
-        storage_rev.hash(&mut hasher);
-        peer_epoch_gen.hash(&mut hasher);
-        cooldown_rev.hash(&mut hasher);
+        revisions.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -191,16 +214,16 @@ impl Stabilizer {
         deliveries: Vec<StorageSyncDelivery>,
         topology_epoch: u64,
         now_ms: i64,
-        storage_rev: u64,
+        plan_fence: (u64, u64),
     ) -> Result<(Vec<StorageSyncDelivery>, bool)> {
         /// Maximum candidate deliveries inspected per stabilization pass when skipping cooled entries.
         const MAX_EXAMINED_PER_STEP: usize = 8;
 
+        let (storage_rev, connected_digest) = plan_fence;
         let total = deliveries.len();
         if total == 0 {
             self.transport.clear_storage_repair_cooldown_scan()?;
-            let mutated = self.dht.storage_write_rev() != storage_rev
-                || self.dht.topology_epoch().current() != topology_epoch;
+            let mutated = self.plan_snapshot_mutated(topology_epoch, storage_rev, connected_digest);
             return Ok((Vec::new(), mutated));
         }
         let mut keyed = deliveries
@@ -242,14 +265,11 @@ impl Stabilizer {
             .projected_repair_cooldown_now_ms(now_ms)?
             .max(cooldown_window.map_or(i64::MIN, |(observed_now, _)| observed_now));
         let min_expiry_ms = cooldown_window.map_or(i64::MAX, |(_, min_exp)| min_exp);
-        // If storage, topology, peer-epoch retention, or cooldown-table suppression mutated during
-        // planning/filtering, or any stamp in the current slice already expired, clear the saved
-        // scan anchor and defer instead of reporting `Complete`.
-        let mutated_during_pass = self.dht.storage_write_rev() != storage_rev
-            || self.dht.topology_epoch().current() != topology_epoch
-            || self.dht.peer_epoch_generation()? != peer_epoch_gen
-            || self.transport.storage_repair_cooldown_rev()? != cooldown_rev
-            || post_filter_now_ms >= min_expiry_ms;
+        let mutated_during_pass =
+            self.plan_snapshot_mutated(topology_epoch, storage_rev, connected_digest)
+                || self.dht.peer_epoch_generation()? != peer_epoch_gen
+                || self.transport.storage_repair_cooldown_rev()? != cooldown_rev
+                || post_filter_now_ms >= min_expiry_ms;
         let has_unexamined = match (first_examined, last_examined) {
             (_, Some(last)) if mutated_during_pass => {
                 self.transport.advance_storage_repair_cursor(last)?;
@@ -258,10 +278,13 @@ impl Stabilizer {
             (Some(first), Some(last)) if examined < total => {
                 let plan_digest = Self::repair_plan_digest(
                     &ordered,
-                    topology_epoch,
-                    storage_rev,
-                    peer_epoch_gen,
-                    cooldown_rev,
+                    (
+                        topology_epoch,
+                        storage_rev,
+                        connected_digest,
+                        peer_epoch_gen,
+                        cooldown_rev,
+                    ),
                 );
                 let next_idx = (start + examined) % total;
                 match ordered.get(next_idx) {
@@ -869,9 +892,9 @@ impl Stabilizer {
             redundancy = self.transport.storage_redundancy(),
             "STABILIZATION repair_storage start"
         );
-        // Settle any caller-cancelled in-flight carrier writes, then capture both topology epoch
-        // and committed storage revision BEFORE reading storage for handoff/republish so any
-        // mutation or ownership change during planning invalidates bounded cooldown scans.
+        // Settle any caller-cancelled in-flight carrier writes, then capture topology epoch,
+        // committed storage revision, and peer connectivity BEFORE reading storage for
+        // handoff/republish so any mutation, ownership, or readiness change invalidates scans.
         self.dht.settle_in_flight_storage_writes().await;
         let topology_epoch = self.dht.topology_epoch().current();
         let storage_rev = self.dht.storage_write_rev();
@@ -880,6 +903,7 @@ impl Stabilizer {
             None => PeerRingAction::None,
         };
         let connected: BTreeSet<Did> = self.transport.get_connection_ids().into_iter().collect();
+        let connected_digest = Self::connected_peers_digest(&connected);
         let (republish, affine_sketches) = self
             .dht
             .plan_storage_republish(
@@ -890,7 +914,7 @@ impl Stabilizer {
             .await?;
         let action = PeerRingAction::MultiActions(vec![handoff, republish]);
         let action_outcome = self
-            .handle_storage_repair_action(action, topology_epoch, storage_rev)
+            .handle_storage_repair_action(action, (topology_epoch, storage_rev, connected_digest))
             .await?;
         let sketch_outcome = send_reconcile_sketches(
             &self.transport,
@@ -948,11 +972,19 @@ mod tests {
     fn selected_destination(stabilizer: &Stabilizer, values: &[u32]) -> Result<Did> {
         let epoch = stabilizer.dht.topology_epoch().current();
         let now_ms = stabilizer.transport.now_ms_i64();
+        let connected: BTreeSet<Did> = stabilizer
+            .transport
+            .get_connection_ids()
+            .into_iter()
+            .collect();
         let (mut selected, _) = stabilizer.select_eligible_repair_window(
             repair_deliveries(values)?,
             epoch,
             now_ms,
-            stabilizer.dht.storage_write_rev(),
+            (
+                stabilizer.dht.storage_write_rev(),
+                Stabilizer::connected_peers_digest(&connected),
+            ),
         )?;
         let Some(planned) = selected.pop() else {
             return Err(crate::error::Error::InvalidMessage(
@@ -1019,18 +1051,21 @@ mod tests {
                 ((0, None), 0, fp),
             )?;
         }
+        let conn_digest = Stabilizer::connected_peers_digest(
+            &swarm.transport.get_connection_ids().into_iter().collect(),
+        );
         let (sel1, more1) = swarm.stabilizer().select_eligible_repair_window(
             repair_deliveries(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?,
             epoch,
             now_ms,
-            swarm.dht().storage_write_rev(),
+            (swarm.dht().storage_write_rev(), conn_digest),
         )?;
         assert!(sel1.is_empty() && more1);
         let (sel2, more2) = swarm.stabilizer().select_eligible_repair_window(
             repair_deliveries(&[1, 2, 3, 4, 5, 6, 7, 8, 9])?,
             epoch,
             now_ms,
-            swarm.dht().storage_write_rev(),
+            (swarm.dht().storage_write_rev(), conn_digest),
         )?;
         assert!(sel2.is_empty() && !more2);
         Ok(())
@@ -1526,11 +1561,17 @@ mod tests {
             )],
         );
         // No transport connection exists to `peer`, so delivery is Deferred.
+        let conn_digest = Stabilizer::connected_peers_digest(
+            &swarm.transport.get_connection_ids().into_iter().collect(),
+        );
         let outcome = stabilizer
             .handle_storage_repair_action(
                 delivery,
-                swarm.dht().topology_epoch().current(),
-                swarm.dht().storage_write_rev(),
+                (
+                    swarm.dht().topology_epoch().current(),
+                    swarm.dht().storage_write_rev(),
+                    conn_digest,
+                ),
             )
             .await?;
         assert_eq!(outcome, StorageRepairOutcome::Deferred);
@@ -1610,12 +1651,15 @@ mod tests {
         }
 
         // Case 1: local storage write between pass 1 and pass 2 invalidates scan completion.
+        let conn_digest = Stabilizer::connected_peers_digest(
+            &swarm.transport.get_connection_ids().into_iter().collect(),
+        );
         clock.set(30_000);
         let (sel1, more1) = stabilizer.select_eligible_repair_window(
             make_plan()?,
             epoch,
             30_000,
-            swarm.dht().storage_write_rev(),
+            (swarm.dht().storage_write_rev(), conn_digest),
         )?;
         assert!(sel1.is_empty() && more1);
         swarm.dht().bump_storage_write_rev();
@@ -1623,7 +1667,7 @@ mod tests {
             make_plan()?,
             epoch,
             30_000,
-            swarm.dht().storage_write_rev(),
+            (swarm.dht().storage_write_rev(), conn_digest),
         )?;
         assert!(
             sel2.is_empty() && more2,
@@ -1634,7 +1678,7 @@ mod tests {
             make_plan()?,
             epoch,
             30_000,
-            swarm.dht().storage_write_rev(),
+            (swarm.dht().storage_write_rev(), conn_digest),
         )?;
         assert!(sel3.is_empty() && !more3);
 
@@ -1648,7 +1692,7 @@ mod tests {
             make_plan()?,
             epoch,
             before_first_expiry,
-            swarm.dht().storage_write_rev(),
+            (swarm.dht().storage_write_rev(), conn_digest),
         )?;
         assert!(sel4.is_empty() && more4);
         clock.set(after_first_expiry as u128);
@@ -1656,7 +1700,7 @@ mod tests {
             make_plan()?,
             epoch,
             after_first_expiry,
-            swarm.dht().storage_write_rev(),
+            (swarm.dht().storage_write_rev(), conn_digest),
         )?;
         assert!(
             sel5.is_empty() && more5,
@@ -1667,7 +1711,7 @@ mod tests {
             make_plan()?,
             epoch,
             after_first_expiry,
-            swarm.dht().storage_write_rev(),
+            (swarm.dht().storage_write_rev(), conn_digest),
         )?;
         assert!(!sel6.is_empty());
 
@@ -1686,12 +1730,20 @@ mod tests {
                 (route, ownership_fp, fp),
             )?;
         }
-        let (sel7, more7) =
-            stabilizer.select_eligible_repair_window(make_plan()?, epoch, 30_000, pre_write_rev)?;
+        let (sel7, more7) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            (pre_write_rev, conn_digest),
+        )?;
         assert!(sel7.is_empty() && more7);
         swarm.dht().bump_storage_write_rev();
-        let (sel8, more8) =
-            stabilizer.select_eligible_repair_window(make_plan()?, epoch, 30_000, pre_write_rev)?;
+        let (sel8, more8) = stabilizer.select_eligible_repair_window(
+            make_plan()?,
+            epoch,
+            30_000,
+            (pre_write_rev, conn_digest),
+        )?;
         assert!(
             sel8.is_empty() && more8,
             "mid-plan storage mutation must defer instead of reporting Complete"
