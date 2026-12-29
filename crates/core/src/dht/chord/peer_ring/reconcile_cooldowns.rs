@@ -111,10 +111,12 @@ pub(super) struct ReconcileCooldowns {
     /// saturation-only active fallback session whose saved cursor was refused (`len <= 64`).
     /// `None` tracks a pending first-page (`None -> B`) advance so late confirmation populates `B`.
     pub(super) peeling_resume_cursors: BTreeMap<(Did, ReconcileScope), Option<Did>>,
-    /// Globally monotonic revision counter fencing deferred session commits against concurrent rounds.
-    next_session_revision: u64,
-    /// Per-`(peer, scope)` revision incremented on every non-`Unchanged` `SessionEffect` apply.
-    session_revisions: BTreeMap<(Did, ReconcileScope), u64>,
+    /// Globally monotonic revision counter fencing deferred session commits against session mutations.
+    next_mutation_rev: u32,
+    /// Globally monotonic revision counter fencing cursor-dependent retries against confirmations.
+    next_confirm_rev: u32,
+    /// Per-`(peer, scope)` `(mutation_rev, confirm_rev)` pair packed into `u64` by `session_revision`.
+    session_revisions: BTreeMap<(Did, ReconcileScope), (u32, u32)>,
     /// Globally monotonic allocator for non-zero peer topology epochs (never reused after eviction).
     next_peer_epoch: u64,
     /// Current non-zero topology epoch per peer, allocated on first observation and bumped on
@@ -266,17 +268,27 @@ impl ReconcileCooldowns {
             .retain(|&(p, _), _| !peers.contains(&p));
     }
 
-    /// Return the current mutation revision for `key` (`0` if never mutated since last clear).
+    /// Return the packed `(mutation_rev << 32) | confirm_rev` for `key` (`0` if never mutated).
     pub(super) fn session_revision(&self, key: &(Did, ReconcileScope)) -> u64 {
-        self.session_revisions.get(key).copied().unwrap_or(0)
+        let (mut_rev, conf_rev) = self.session_revisions.get(key).copied().unwrap_or((0, 0));
+        (u64::from(mut_rev) << 32) | u64::from(conf_rev)
     }
 
-    /// Advance `key`'s mutation revision so any stale concurrent deferred commit is rejected.
+    /// Advance `key`'s mutation revision (high 32 bits) so any stale concurrent commit is rejected.
     pub(super) fn bump_session_revision(&mut self, key: (Did, ReconcileScope)) -> u64 {
-        self.next_session_revision = self.next_session_revision.wrapping_add(1).max(1);
-        self.session_revisions
-            .insert(key, self.next_session_revision);
-        self.next_session_revision
+        self.next_mutation_rev = self.next_mutation_rev.wrapping_add(1).max(1);
+        let entry = self.session_revisions.entry(key).or_insert((0, 0));
+        entry.0 = self.next_mutation_rev;
+        self.session_revision(&key)
+    }
+
+    /// Advance `key`'s confirmation revision (low 32 bits) so cursor-dependent retries are fenced
+    /// against concurrent confirmation while valid fallback continuations still commit.
+    pub(super) fn bump_confirm_revision(&mut self, key: (Did, ReconcileScope)) -> u64 {
+        self.next_confirm_rev = self.next_confirm_rev.wrapping_add(1).max(1);
+        let entry = self.session_revisions.entry(key).or_insert((0, 0));
+        entry.1 = self.next_confirm_rev;
+        self.session_revision(&key)
     }
 
     /// Invalidate any pending fallback-cursor chain and advance session revisions for `peer`
@@ -2015,6 +2027,268 @@ mod tests {
                 ..
             }) if after == &cursor_b
         ));
+        drop(sessions);
+
+        // Rebase on late confirmation + valid continuation across confirmation + explicit empty
+        // frontier on late-confirmed terminal removal:
+        // 1. Pending `cursor_a -> cursor_b`, retry reinstalls `cursor_a`, pending `cursor_a -> cursor_c`,
+        //    then `cursor_b` confirms -> rebases `cursor_c`'s rollback from `cursor_a` to `cursor_b`,
+        //    so cancelling `cursor_c` restores `cursor_b` (not `cursor_a`).
+        {
+            ring.reconcile_cooldowns
+                .lock()
+                .unwrap()
+                .peeling_resume_cursors
+                .remove(&key);
+            let mut sessions = ring.reconcile_sessions.lock().unwrap();
+            sessions.apply(
+                key,
+                false,
+                super::super::reconcile_model::SessionEffect::Store {
+                    remote_fingerprint: post_ttl_offer.fingerprint,
+                    phase: SessionPhase::Fallback {
+                        expected_after: Some(cursor_a),
+                        pages_remaining: 63,
+                    },
+                    updated_at_ms: 600_000,
+                },
+            );
+        }
+        let rev_rebase_0 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let tok_b = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: false,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_rebase_0,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: post_ttl_offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_b),
+                                pages_remaining: 62,
+                            },
+                            updated_at_ms: 600_000,
+                        },
+                    }
+                ),
+                (&[], 600_000),
+                Some(&tok_b),
+            )
+            .unwrap());
+        let rev_rebase_1 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: false,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_rebase_1,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: post_ttl_offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_a),
+                                pages_remaining: 64,
+                            },
+                            updated_at_ms: 600_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+                        },
+                    }
+                ),
+                (&[], 600_000 + RECONCILE_SESSION_IDLE_TTL_MS),
+                None,
+            )
+            .unwrap());
+        let rev_rebase_2 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let tok_c = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: false,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_rebase_2,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: post_ttl_offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_c),
+                                pages_remaining: 63,
+                            },
+                            updated_at_ms: 600_000 + RECONCILE_SESSION_IDLE_TTL_MS + 10,
+                        },
+                    }
+                ),
+                (&[], 600_000 + RECONCILE_SESSION_IDLE_TTL_MS + 10),
+                Some(&tok_c),
+            )
+            .unwrap());
+        // Capture revision before `tok_b` confirms: a superseding continuation (`cursor_d`) MUST
+        // STILL commit after `tok_b` confirms!
+        let rev_before_b_confirm = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        ring.on_detached_send_admitted(Some(&tok_b)).unwrap();
+        // Cancelling `tok_c` must restore rebased `cursor_b`, NOT `cursor_a`.
+        ring.on_detached_send_cancelled(peer, uuid::Uuid::nil(), Some(&tok_c))
+            .unwrap();
+        {
+            let sessions = ring.reconcile_sessions.lock().unwrap();
+            assert!(matches!(
+                sessions.entries.get(&key).map(|s| &s.phase),
+                Some(SessionPhase::Fallback {
+                    expected_after: Some(after),
+                    ..
+                }) if after == &cursor_b
+            ));
+        }
+
+        // 2. Valid superseding continuation commits even if predecessor confirms during async reads.
+        let rev_cont_0 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let pred_tok = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: false,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_cont_0,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: post_ttl_offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_c),
+                                pages_remaining: 62,
+                            },
+                            updated_at_ms: 700_000,
+                        },
+                    }
+                ),
+                (&[], 700_000),
+                Some(&pred_tok),
+            )
+            .unwrap());
+        let rev_during_read = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        assert_ne!(rev_during_read, rev_before_b_confirm);
+        ring.on_detached_send_admitted(Some(&pred_tok)).unwrap();
+        let cursor_d = Did::from(0x34u32);
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: false,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_during_read,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: post_ttl_offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_d),
+                                pages_remaining: 61,
+                            },
+                            updated_at_ms: 700_100,
+                        },
+                    }
+                ),
+                (&[], 700_100),
+                None,
+            )
+            .unwrap());
+
+        // 3. Explicit confirmed empty frontier: pending terminal `Remove` from `cursor_d` while an
+        //    initial `Fallback` retry sits at `cursor_d`; when `Remove` confirms, next precheck
+        //    MUST resolve `resume_after == None` (not resurrect `cursor_d`).
+        let rev_term_0 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        let term_tok = Arc::new(SendAdmissionToken::new());
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: false,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_term_0,
+                        effect: super::super::reconcile_model::SessionEffect::Remove,
+                    }
+                ),
+                (&[], 800_000),
+                Some(&term_tok),
+            )
+            .unwrap());
+        let rev_term_1 = ring
+            .reconcile_cooldowns
+            .lock()
+            .unwrap()
+            .session_revision(&key);
+        assert!(ring
+            .commit_ingested_reconcile_session(
+                Some(
+                    super::super::reconcile_session_commit::DeferredReconcileSession {
+                        session_key: key,
+                        pinned: false,
+                        origin_epoch,
+                        report_hop_epoch: None,
+                        expected_session_revision: rev_term_1,
+                        effect: super::super::reconcile_model::SessionEffect::Store {
+                            remote_fingerprint: post_ttl_offer.fingerprint,
+                            phase: SessionPhase::Fallback {
+                                expected_after: Some(cursor_d),
+                                pages_remaining: 64,
+                            },
+                            updated_at_ms: 800_000 + RECONCILE_SESSION_IDLE_TTL_MS,
+                        },
+                    }
+                ),
+                (&[], 800_000 + RECONCILE_SESSION_IDLE_TTL_MS),
+                None,
+            )
+            .unwrap());
+        ring.on_detached_send_admitted(Some(&term_tok)).unwrap();
+        let (_, resume_after_term_confirm, _) = ring
+            .precheck_reconcile_sketch(
+                &key,
+                &followup_changed,
+                origin_epoch,
+                None,
+                800_000 + RECONCILE_SESSION_IDLE_TTL_MS + 100,
+            )
+            .unwrap()
+            .expect("precheck after late-confirmed terminal removal must proceed");
+        assert_eq!(resume_after_term_confirm, None);
     }
 
     /// When both primary and overflow cooldown tiers are saturated with confirmed entries, a
@@ -2302,8 +2576,9 @@ mod tests {
             now_ms: 1_000 + RECONCILE_SESSION_IDLE_TTL_MS,
             allow_rollback_rebase: false,
         };
-        // Returns `true` so `precheck_reconcile_sketch` bumps `session_revision` on confirmation.
-        assert!(cooldowns.expire_pending_cursor_transitions(key, &mut sessions, at_ttl));
+        // Returns `false` because `sessions` itself was not rolled back (only `confirm_revision`
+        // bumped inside `expire_pending_cursor_transitions`).
+        assert!(!cooldowns.expire_pending_cursor_transitions(key, &mut sessions, at_ttl));
         assert!(!cooldowns.has_pending_cursor_transition(&key));
         assert_eq!(sessions.fallback_cursor(&key), Some(delivered_cursor));
 
