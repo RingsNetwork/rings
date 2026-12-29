@@ -441,21 +441,26 @@ fn active_fallback_snapshot(
     let session = sessions.entries.get(key)?;
     match session.phase {
         SessionPhase::Fallback {
-            expected_after: Some(expected_after),
-            pages_remaining,
-        } => Some(ActiveFallbackSnapshot {
-            remote_fingerprint: session.remote_fingerprint,
             expected_after,
             pages_remaining,
-            updated_at_ms: session.updated_at_ms,
-        }),
+        } => peeling_resume
+            .or(expected_after)
+            .map(|after| ActiveFallbackSnapshot {
+                remote_fingerprint: session.remote_fingerprint,
+                expected_after: after,
+                pages_remaining: if peeling_resume.is_some() {
+                    MAX_RECONCILE_FALLBACK_PAGES
+                } else {
+                    pages_remaining
+                },
+                updated_at_ms: session.updated_at_ms,
+            }),
         SessionPhase::Peeling(_) => peeling_resume.map(|expected_after| ActiveFallbackSnapshot {
             remote_fingerprint: session.remote_fingerprint,
             expected_after,
             pages_remaining: MAX_RECONCILE_FALLBACK_PAGES,
             updated_at_ms: session.updated_at_ms,
         }),
-        _ => None,
     }
 }
 
@@ -540,10 +545,12 @@ impl ReconcileCooldowns {
     }
 
     /// Confirm `send_id` and invalidate every older pending transition in the same session chain,
-    /// updating any preserved `peeling_resume_cursors` entry with the newly confirmed frontier.
+    /// updating any preserved `peeling_resume_cursors` entry and bumping `session_revision` so any
+    /// concurrent retry prechecked against the pre-confirmation frontier is fenced out at commit.
     pub(super) fn confirm_pending_cursor_rollback(&mut self, send_id: u64) {
         if let Some((key, applied_cursor)) = self.pending_cursor_chains.confirm(send_id) {
             self.propagate_confirmed_cursor_to_peeling(key, applied_cursor);
+            self.bump_session_revision(key);
         }
     }
 
@@ -576,13 +583,15 @@ impl ReconcileCooldowns {
         for send_id in outcome.cancelled_send_ids {
             self.divergent_pulls.revoke_send(send_id, now_ms);
         }
+        let mut mutated = false;
         if let Some(applied_cursor) = outcome.last_confirmed_applied {
             self.propagate_confirmed_cursor_to_peeling(key, applied_cursor);
+            mutated = true;
         }
-        let Some(expired_tail) = outcome.expired_tail else {
-            return false;
-        };
-        restore_tail_cursor_transition(sessions, key, expired_tail)
+        if let Some(expired_tail) = outcome.expired_tail {
+            mutated |= restore_tail_cursor_transition(sessions, key, expired_tail);
+        }
+        mutated
     }
 
     /// Return the preserved fallback resume cursor for an active retry session (`Peeling` or
@@ -792,13 +801,15 @@ impl PeerRing {
             cooldowns.invalidate_pending_cursor_rollbacks(deferred.session_key);
         }
         sessions.apply(deferred.session_key, deferred.pinned, deferred.effect);
-        cooldowns.sync_peeling_resume_cursor(
-            deferred.session_key,
-            is_non_superseding_store,
-            prev_cursor,
-            prev_active_fallback,
-            &sessions,
-        );
+        if !is_unchanged {
+            cooldowns.sync_peeling_resume_cursor(
+                deferred.session_key,
+                is_non_superseding_store,
+                prev_cursor,
+                prev_active_fallback,
+                &sessions,
+            );
+        }
         // Do NOT re-filter `!t.is_cancelled()` here: if `on_detached_send_cancelled` set
         // `CANCELLED` after our locked check above, it is currently waiting on `reconcile_cooldowns`
         // and MUST find this transition as soon as we drop the lock.
