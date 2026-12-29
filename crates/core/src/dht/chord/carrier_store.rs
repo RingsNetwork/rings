@@ -45,6 +45,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -56,6 +57,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::carrier_store_ops::drain_in_flight_op;
+use super::carrier_store_ops::poll_in_flight_slot;
 use super::carrier_store_ops::run_element_storage_op;
 use super::carrier_store_ops::run_in_flight_storage_op;
 use super::carrier_store_ops::InFlightStorageOp;
@@ -512,6 +514,8 @@ struct RemovalIndexInner {
     dirty_elements: Mutex<DirtyElements>,
     /// Monotonic revision bumped after committed storage mutations under `storage_transition`.
     write_rev: Arc<AtomicU64>,
+    /// Number of detached element-side ops currently in flight in the background.
+    pending_element_ops: Arc<AtomicUsize>,
 }
 
 impl RemovalIndexInner {
@@ -578,8 +582,6 @@ pub(crate) struct RemovalIndex {
     inner: Arc<RemovalIndexInner>,
     /// Write lock serializing recovery and remove-side writes across caller cancellation.
     writes: FuturesMutex<Option<InFlightStorageOp>>,
-    /// Write lock serializing element-side writes across caller cancellation.
-    element_writes: FuturesMutex<Option<InFlightStorageOp>>,
 }
 
 impl fmt::Debug for RemovalIndex {
@@ -612,10 +614,14 @@ impl RemovalIndex {
         self.inner.write_rev.fetch_add(1, Ordering::Release);
     }
 
-    /// Await any caller-cancelled remove-side or element-side write so `write_rev` and reads settle.
+    /// Return whether any detached element-side storage op is still in flight.
+    pub(crate) fn has_pending_element_ops(&self) -> bool {
+        self.inner.pending_element_ops.load(Ordering::Acquire) > 0
+    }
+
+    /// Await any caller-cancelled remove-side write in place so `write_rev` and reads settle.
     pub(crate) async fn settle_in_flight_writes(&self) {
         drain_in_flight_op(&self.writes).await;
-        drain_in_flight_op(&self.element_writes).await;
     }
 
     /// An index not yet recovered, accounting in `accounting`.
@@ -627,9 +633,9 @@ impl RemovalIndex {
                 proof_accounting: TableAccounting::new(REMOVAL_PROOF_CHUNK_SHARES),
                 dirty_elements: Mutex::new(DirtyElements::default()),
                 write_rev: Arc::new(AtomicU64::new(0)),
+                pending_element_ops: Arc::new(AtomicUsize::new(0)),
             }),
             writes: FuturesMutex::new(None),
-            element_writes: FuturesMutex::new(None),
         }
     }
 
@@ -709,20 +715,16 @@ impl<'a> ElementSyncGuard<'a> {
     /// Decrement `in_flight` for `self.key` and update `dirty` when no other op is active.
     fn finish_in_flight(&self, keep_dirty: bool) {
         let mut state = self.index.dirty_guard();
-        let still_in_flight = if let Some(count) = state.in_flight.get_mut(&self.key) {
-            *count -= 1;
-            if *count == 0 {
-                state.in_flight.remove(&self.key);
-                false
-            } else {
-                true
-            }
-        } else {
-            false
-        };
+        let still = state.in_flight.get_mut(&self.key).is_some_and(|c| {
+            *c -= 1;
+            *c > 0
+        });
+        if !still {
+            state.in_flight.remove(&self.key);
+        }
         if keep_dirty {
             state.dirty.insert(self.key.clone());
-        } else if !still_in_flight {
+        } else if !still {
             state.dirty.remove(&self.key);
         }
     }
@@ -887,9 +889,7 @@ impl CarrierStore<'_> {
             return Ok(());
         }
         let mut writes = index.writes.lock().await;
-        if let Some(in_flight) = writes.take() {
-            in_flight.await;
-        }
+        poll_in_flight_slot(&mut writes).await;
         Self::recover_locked(elements, removals, index).await
     }
 
@@ -1014,8 +1014,8 @@ impl CarrierStore<'_> {
         let mut element_sync = ElementSyncGuard::new(index, key);
         if next != previous {
             let mut writes = index.writes.lock().await;
-            if let Some(in_flight) = writes.take() {
-                in_flight.await;
+            if writes.is_some() {
+                poll_in_flight_slot(&mut writes).await;
                 previous = removals.get(key).await?;
                 next = RemovalRecord::of(value, previous.as_ref(), introducer);
             }
@@ -1072,8 +1072,8 @@ impl CarrierStore<'_> {
             }
         }
         run_element_storage_op(
-            &index.element_writes,
             &index.inner.write_rev,
+            &index.inner.pending_element_ops,
             elements,
             key,
             Some(element_side(value)),
@@ -1097,8 +1097,8 @@ impl CarrierStore<'_> {
                 Self::ensure_recovered(elements, removals, index).await?;
                 let element_sync = ElementSyncGuard::new(index, key);
                 run_element_storage_op(
-                    &index.element_writes,
                     &index.inner.write_rev,
+                    &index.inner.pending_element_ops,
                     elements,
                     key,
                     None,
@@ -1107,8 +1107,8 @@ impl CarrierStore<'_> {
                 element_sync.complete();
                 if let Some(mut record) = removals.get(key).await? {
                     let mut writes = index.writes.lock().await;
-                    if let Some(in_flight) = writes.take() {
-                        in_flight.await;
+                    if writes.is_some() {
+                        poll_in_flight_slot(&mut writes).await;
                         let Some(refreshed) = removals.get(key).await? else {
                             return Ok(());
                         };

@@ -471,6 +471,11 @@ impl PeerRing {
         self.removal_index.write_rev()
     }
 
+    /// Return whether any detached element-side storage write is still running in the background.
+    pub(crate) fn has_pending_element_writes(&self) -> bool {
+        self.removal_index.has_pending_element_ops()
+    }
+
     /// Await any caller-cancelled in-flight carrier writes so `storage_write_rev` and subsequent
     /// storage reads observe a settled state.
     pub(crate) async fn settle_in_flight_storage_writes(&self) {

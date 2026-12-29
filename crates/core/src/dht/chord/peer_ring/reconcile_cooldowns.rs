@@ -132,6 +132,8 @@ pub(super) struct ReconcileCooldowns {
     session_revisions: BTreeMap<(Did, ReconcileScope), (u32, u32)>,
     /// Globally monotonic allocator for non-zero peer topology epochs (never reused after eviction).
     next_peer_epoch: u64,
+    /// Monotonic revision bumped on every `peer_epochs` insert, removal, or idle eviction.
+    peer_epoch_table_rev: u64,
     /// Current non-zero topology epoch per peer, allocated on first observation and bumped on
     /// real membership transitions (join/remove/acted leave).
     pub(super) peer_epochs: BTreeMap<Did, u64>,
@@ -158,7 +160,9 @@ impl ReconcileCooldowns {
                 deferred.push(oldest);
                 continue;
             }
-            self.peer_epochs.remove(&oldest);
+            if self.peer_epochs.remove(&oldest).is_some() {
+                self.peer_epoch_table_rev = self.peer_epoch_table_rev.wrapping_add(1);
+            }
             self.clear_peers_state(&BTreeSet::from([oldest]));
         }
         for peer in deferred.into_iter().rev() {
@@ -177,6 +181,7 @@ impl ReconcileCooldowns {
         self.evict_idle_peer_epochs(MAX_PEER_TOPOLOGY_EPOCHS.saturating_sub(1));
         self.peer_epoch_order.push_back(peer);
         self.peer_epochs.insert(peer, next);
+        self.peer_epoch_table_rev = self.peer_epoch_table_rev.wrapping_add(1);
         next
     }
 
@@ -249,6 +254,7 @@ impl ReconcileCooldowns {
                 }
             }
             if self.peer_epochs.remove(&peer).is_some() {
+                self.peer_epoch_table_rev = self.peer_epoch_table_rev.wrapping_add(1);
                 had_retained.insert(peer);
             }
         }
@@ -649,13 +655,13 @@ impl PeerRing {
             .peer_topology_epoch(peer))
     }
 
-    /// Return the monotonic global peer-epoch counter bumped on every peer membership transition.
+    /// Return the monotonic peer-epoch table revision bumped on every insert, removal, or eviction.
     pub(crate) fn peer_epoch_generation(&self) -> Result<u64> {
         Ok(self
             .reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .next_peer_epoch)
+            .peer_epoch_table_rev)
     }
 
     /// Observe `peer`'s existing topology epoch without allocating or evicting any peer.

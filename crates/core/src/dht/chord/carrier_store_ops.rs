@@ -3,17 +3,18 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::PoisonError;
 use std::task::Poll;
 
+use futures::channel::oneshot;
 use futures::future::poll_fn;
 use futures::lock::Mutex as FuturesMutex;
 
 use super::EntryStorage;
 use crate::dht::entry::Entry;
+use crate::error::Error;
 use crate::error::Result;
 
 /// In-flight storage op held inside a lock slot across caller cancellation.
@@ -27,6 +28,12 @@ pub(super) async fn run_in_flight_storage_op(
     op_fut: InFlightStorageOp,
 ) {
     *writes = Some(op_fut);
+    poll_in_flight_slot(writes).await;
+}
+
+/// Poll an already-stored in-flight op in place, clearing `writes` only once it completes so
+/// repeated cancellations never drop the underlying future.
+pub(super) async fn poll_in_flight_slot(writes: &mut Option<InFlightStorageOp>) {
     poll_fn(|cx| match writes.as_mut() {
         Some(fut) => {
             let poll = fut.as_mut().poll(cx);
@@ -40,47 +47,69 @@ pub(super) async fn run_in_flight_storage_op(
     .await;
 }
 
-/// Drain any caller-cancelled op sitting in `slot` to completion.
+/// Drain any caller-cancelled op sitting in `slot` in place (preserving it across re-cancellation).
 pub(super) async fn drain_in_flight_op(slot: &FuturesMutex<Option<InFlightStorageOp>>) {
-    if let Some(in_flight) = slot.lock().await.take() {
-        in_flight.await;
+    let mut writes = slot.lock().await;
+    poll_in_flight_slot(&mut writes).await;
+}
+
+/// Drop guard that records completion of a detached element-side write (`write_rev` +1,
+/// `pending_ops` -1) even if the op errors or finishes after caller cancellation.
+struct ElementOpFinishGuard {
+    /// Monotonic storage write revision shared with `RemovalIndexInner`.
+    write_rev: Arc<AtomicU64>,
+    /// Count of detached element-side ops currently running in the background.
+    pending_ops: Arc<AtomicUsize>,
+}
+
+impl Drop for ElementOpFinishGuard {
+    fn drop(&mut self) {
+        self.write_rev.fetch_add(1, Ordering::Release);
+        self.pending_ops.fetch_sub(1, Ordering::Release);
     }
 }
 
-/// Run one element-side put or remove inside `slot`, advancing `write_rev` on completion even
-/// after post-rename errors or caller cancellation.
+/// Run one element-side put or remove detached from caller cancellation (when an executor is
+/// current) so `write_rev` advances on completion without blocking subsequent writes on a parked
+/// cancelled operation.
 pub(super) async fn run_element_storage_op(
-    slot: &FuturesMutex<Option<InFlightStorageOp>>,
     write_rev: &Arc<AtomicU64>,
+    pending_ops: &Arc<AtomicUsize>,
     elements: &Arc<EntryStorage>,
     key: &str,
     value: Option<Entry>,
 ) -> Result<()> {
-    let mut writes = slot.lock().await;
-    if let Some(in_flight) = writes.take() {
-        in_flight.await;
-    }
     let elements_cloned = Arc::clone(elements);
-    let rev = Arc::clone(write_rev);
     let key_owned = key.to_owned();
-    let outcome = Arc::new(Mutex::new(None::<rings_storage::Result<()>>));
-    let outcome_out = Arc::clone(&outcome);
-    let op_fut: InFlightStorageOp = Box::pin(async move {
+    pending_ops.fetch_add(1, Ordering::AcqRel);
+    let guard = ElementOpFinishGuard {
+        write_rev: Arc::clone(write_rev),
+        pending_ops: Arc::clone(pending_ops),
+    };
+    let (tx, rx) = oneshot::channel();
+    let op_fut = async move {
+        let _guard = guard;
         let res = match value {
             Some(entry) => elements_cloned.put(&key_owned, &entry).await,
             None => elements_cloned.remove(&key_owned).await,
         };
-        rev.fetch_add(1, Ordering::Release);
-        let _ = outcome_out
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(res);
-    });
-    run_in_flight_storage_op(&mut writes, op_fut).await;
-    let res = outcome
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-        .unwrap_or(Ok(()));
-    Ok(res?)
+        let _ = tx.send(res);
+    };
+    match rings_runtime::spawn_detached(op_fut) {
+        Ok(()) => match rx.await {
+            Ok(res) => Ok(res?),
+            Err(_) => Err(Error::InvalidMessage(
+                "detached element storage task terminated before reporting outcome".to_string(),
+            )),
+        },
+        Err(unscheduled) => {
+            unscheduled.into_inner().await;
+            match rx.await {
+                Ok(res) => Ok(res?),
+                Err(_) => Err(Error::InvalidMessage(
+                    "inline element storage task did not report outcome".to_string(),
+                )),
+            }
+        }
+    }
 }

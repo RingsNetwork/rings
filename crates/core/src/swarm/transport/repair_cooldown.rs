@@ -378,6 +378,20 @@ impl SwarmTransport {
         )))
     }
 
+    /// Sample the current projected monotonic cooldown clock (ms) AFTER filtering/hashing so
+    /// expiry checks never rely on a stale pre-hash timestamp.
+    pub(crate) fn projected_repair_cooldown_now_ms(&self, raw_now_ms: i64) -> Result<i64> {
+        let sample = self
+            .dht
+            .cooldown_clock_reading(u128::try_from(raw_now_ms.max(0)).unwrap_or(0));
+        let fenced_ms = i64::try_from(sample.now_ms).unwrap_or(i64::MAX);
+        Ok(self
+            .storage_repair_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .fence_now_ms(fenced_ms, sample.allow_rollback_rebase))
+    }
+
     /// Evaluate whether `cursor` is cooled down against a pre-resolved `(current_route,
     /// ownership_fingerprint)`, returning `Ok(Some((expiry_ms, projected_now_ms)))` when suppressed
     /// so bounded scan tracking can invalidate when any previously examined stamp expires.

@@ -161,6 +161,24 @@ impl Stabilizer {
         Ok(StorageRepairOutcome::Complete)
     }
 
+    /// Compute a collision-resistant digest binding cooldown-only scan progress to the ordered
+    /// candidate plan, topology epoch, committed storage revision, and peer-epoch table revision.
+    fn repair_plan_digest(
+        ordered: &[crate::dht::StorageSyncDeliveryCursor],
+        topology_epoch: u64,
+        storage_rev: u64,
+        peer_epoch_gen: u64,
+    ) -> u64 {
+        use std::hash::Hash;
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ordered.hash(&mut hasher);
+        topology_epoch.hash(&mut hasher);
+        storage_rev.hash(&mut hasher);
+        peer_epoch_gen.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Select up to [`STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP`] eligible (non-cooled-down)
     /// deliveries in fair rotating cursor order, bounding both selected deliveries AND total
     /// examined candidates per step so all-cooled batches never hash the entire cache on one pass.
@@ -192,6 +210,7 @@ impl Stabilizer {
         let (start, cursor_gen) = self
             .transport
             .storage_repair_window_start(&ordered, STORAGE_REPAIR_MAX_DELIVERIES_PER_STEP)?;
+        let peer_epoch_gen = self.dht.peer_epoch_generation()?;
         keyed.rotate_left(start);
         let first_examined = keyed.first().map(|(cursor, _)| cursor.clone());
         let rotated = keyed.into_iter().map(|(_, delivery)| delivery).collect();
@@ -210,39 +229,33 @@ impl Stabilizer {
                 .advance_storage_repair_cursor(last.cursor_key())?;
             return Ok((selected, false));
         }
-        // If storage or topology mutated during planning/filtering, or any stamp in the current
-        // slice already expired while fingerprinting the rest of the window, clear the saved scan
-        // anchor and defer instead of reporting `Complete` (both for partial and full plans).
-        let current_slice_expired =
-            cooldown_window.is_some_and(|(cooldown_now, min_exp)| cooldown_now >= min_exp);
+        // Re-sample the projected cooldown clock AFTER hashing the final candidate so stamps that
+        // expired during fingerprinting are caught before claiming completion.
+        let post_filter_now_ms = self
+            .transport
+            .projected_repair_cooldown_now_ms(now_ms)?
+            .max(cooldown_window.map_or(i64::MIN, |(observed_now, _)| observed_now));
+        let min_expiry_ms = cooldown_window.map_or(i64::MAX, |(_, min_exp)| min_exp);
+        // If storage, topology, or peer-epoch retention mutated during planning/filtering, any
+        // detached element write is still running, or any stamp in the current slice already
+        // expired, clear the saved scan anchor and defer instead of reporting `Complete`.
         let mutated_during_pass = self.dht.storage_write_rev() != storage_rev
+            || self.dht.has_pending_element_writes()
             || self.dht.topology_epoch().current() != topology_epoch
-            || current_slice_expired;
+            || self.dht.peer_epoch_generation()? != peer_epoch_gen
+            || post_filter_now_ms >= min_expiry_ms;
         let has_unexamined = match (first_examined, last_examined) {
             (_, Some(last)) if mutated_during_pass => {
                 self.transport.advance_storage_repair_cursor(last)?;
                 true
             }
             (Some(first), Some(last)) if examined < total => {
-                // Bind scan progress to the ordered plan, topology epoch, committed storage
-                // revision, and peer-epoch generation so content/ownership/route changes reset
-                // the scan without hashing unexamined deliveries.
-                let plan_digest = {
-                    use std::hash::Hash;
-                    use std::hash::Hasher;
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    ordered.hash(&mut hasher);
-                    topology_epoch.hash(&mut hasher);
-                    storage_rev.hash(&mut hasher);
-                    self.dht.peer_epoch_generation()?.hash(&mut hasher);
-                    hasher.finish()
-                };
-                let (cooldown_now_ms, min_expiry_ms) =
-                    cooldown_window.unwrap_or((now_ms, i64::MAX));
+                let plan_digest =
+                    Self::repair_plan_digest(&ordered, topology_epoch, storage_rev, peer_epoch_gen);
                 let next_idx = (start + examined) % total;
                 match ordered.get(next_idx) {
                     Some(next_cursor) => self.transport.advance_storage_repair_cooldown_scan(
-                        (plan_digest, cooldown_now_ms, min_expiry_ms, cursor_gen),
+                        (plan_digest, post_filter_now_ms, min_expiry_ms, cursor_gen),
                         first,
                         last,
                         next_cursor,
