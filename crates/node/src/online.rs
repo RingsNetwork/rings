@@ -510,8 +510,8 @@ mod tests {
     /// so a one-shot write cannot list its signer past the reader bounds; at the bounds it is live.
     #[test]
     fn test_a_descriptor_with_terms_past_the_lease_is_never_live() -> Result<()> {
-        let lease_max = crate::descriptor::registry_lease_max().as_millis();
-        let retention = crate::descriptor::registry_lease().as_millis();
+        let lease_max = u128::from(rings_core::consts::MAX_TTL_MS);
+        let retention = u128::from(rings_core::consts::DEFAULT_TTL_MS);
         let retention_u64 = u64::try_from(retention).unwrap_or(u64::MAX);
         let skew = TS_OFFSET_TOLERANCE_MS;
         let now = 1_000_000;

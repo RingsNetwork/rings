@@ -142,8 +142,8 @@ impl LeaseFreshnessModel {
         reader_now_ms: u128,
         mutant: Option<LeaseMutant>,
     ) -> bool {
-        let lease_max_ms = crate::descriptor::registry_lease_max().as_millis();
-        let carrier_retention_ms = registry_lease().as_millis();
+        let lease_max_ms = u128::from(rings_core::consts::MAX_TTL_MS);
+        let carrier_retention_ms = u128::from(rings_core::consts::DEFAULT_TTL_MS);
         let terms_admissible = expires_at_ms
             <= reader_now_ms
                 .saturating_add(lease_max_ms)
@@ -732,15 +732,23 @@ fn test_signed_mail_and_dns_descriptors_refine_lease_freshness_predicates() {
         .expect("verification pubkey");
     let signer = MessageSigner::new(&delegatee, NET_ID);
 
-    let lease_ms = registry_lease().as_millis();
+    let lease_ms = u128::from(rings_core::consts::DEFAULT_TTL_MS);
+    let lease_max_ms = u128::from(rings_core::consts::MAX_TTL_MS);
     for &(expires_at_ms, fresh_for_ms, heartbeat_at_ms) in &[
         (base_ms + lease_ms, FRESH_FOR_MS, base_ms),
+        (base_ms + lease_max_ms, FRESH_FOR_MS, base_ms),
         (base_ms + 2 * TICK_MS, FRESH_FOR_MS, base_ms),
-        // Inadmissible freshness window (`T > Lambda`).
+        // Inadmissible freshness window (`T > L`).
         (base_ms + lease_ms, (lease_ms as u64) + 1, base_ms),
-        // Inadmissible lease end (`l > reader + Lambda + sigma` at `base_ms`).
+        // Admissible lease end above `DEFAULT_TTL_MS` but within `MAX_TTL_MS`.
         (
             base_ms + lease_ms + TS_OFFSET_TOLERANCE_MS + 1,
+            FRESH_FOR_MS,
+            base_ms,
+        ),
+        // Inadmissible lease end (`l > reader + Lambda_max + sigma` at `base_ms`).
+        (
+            base_ms + lease_max_ms + TS_OFFSET_TOLERANCE_MS + 1,
             FRESH_FOR_MS,
             base_ms,
         ),
@@ -858,8 +866,13 @@ fn test_registry_lease_max_admissibility_and_carrier_freshness_bound() {
     let delegatee = DelegateeKey::new_with_seckey(&account).expect("delegatee");
     let signer = MessageSigner::new(&delegatee, NET_ID);
     let now_ms = rings_core::utils::get_epoch_ms();
-    let lease_max_ms = crate::descriptor::registry_lease_max().as_millis();
-    let retention_ms = registry_lease().as_millis();
+    let lease_max_ms = u128::from(rings_core::consts::MAX_TTL_MS);
+    let retention_ms = u128::from(rings_core::consts::DEFAULT_TTL_MS);
+    assert_eq!(
+        crate::descriptor::registry_lease_max().as_millis(),
+        lease_max_ms
+    );
+    assert_eq!(registry_lease().as_millis(), retention_ms);
     let retention_u64 = u64::try_from(retention_ms).unwrap();
 
     let sign_service = |fresh_for_ms: u64, expires_at_ms: u128| {
