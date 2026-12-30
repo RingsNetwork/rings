@@ -342,7 +342,16 @@ async fn handle_reconcile_request_inner(
         .await?;
     }
     if peer_connected && !reverse_summaries.is_empty() && !requester_guard.is_invalidated() {
-        send_delta_reverse_offer(handler, requester, owner_epoch, reverse_summaries).await?;
+        let fallback_targets: Vec<(Did, Did, u64)> = reverse_summaries
+            .iter()
+            .map(|(carrier_did, rev)| (*carrier_did, rev.key, rev.request_id))
+            .collect();
+        handler
+            .dht
+            .record_reverse_fallback_targets(requester, owner_epoch, &fallback_targets)?;
+        let summaries: Vec<EntryDeltaSummary> =
+            reverse_summaries.into_iter().map(|(_, rev)| rev).collect();
+        send_delta_reverse_offer(handler, requester, owner_epoch, summaries).await?;
     }
     if let Some(sketch) = next_sketch {
         if requester_guard.is_invalidated() {
@@ -376,7 +385,7 @@ async fn extract_reconcile_deltas_yielding(
 ) -> Result<(
     Vec<PlacedEntry>,
     Vec<(PlacedEntry, [u8; 32], u64)>,
-    Vec<EntryDeltaSummary>,
+    Vec<(Did, EntryDeltaSummary)>,
 )> {
     let mut full_copies = Vec::new();
     let mut delta_copies = Vec::new();
@@ -403,7 +412,7 @@ async fn extract_reconcile_deltas_yielding(
                             ));
                         }
                         if let Some(rev) = reverse_summary {
-                            reverse_summaries.push(rev);
+                            reverse_summaries.push((placed.entry.did, rev));
                         }
                     }
                 }
@@ -470,12 +479,16 @@ pub(super) async fn handle_delta_reverse_offer(
         return Ok(());
     }
     let redundancy = handler.transport.storage_redundancy();
-    let requested_keys: Vec<Did> = summaries.as_slice().iter().map(|s| s.key).collect();
-    let Some((by_placement, effective_snapshot, owner_epoch)) = handler
+    let requested: Vec<(Did, u64, bool)> = summaries
+        .as_slice()
+        .iter()
+        .map(|s| (s.key, s.request_id, s.element_slots.is_empty()))
+        .collect();
+    let Some((by_placement, effective_snapshot, owner_epoch, authorized_fallbacks)) = handler
         .dht
         .snapshot_for_delta_reverse_offer(
             origin,
-            &requested_keys,
+            &requested,
             redundancy,
             &origin_guard,
             context.now_ms(),
@@ -493,11 +506,33 @@ pub(super) async fn handle_delta_reverse_offer(
         &origin_guard,
     )
     .await?;
+    let fallback_carriers: std::collections::BTreeSet<Did> = authorized_fallbacks
+        .iter()
+        .filter_map(|k| by_placement.get(k).map(|e| e.did))
+        .collect();
+    let (one_shot_full, normal_full): (Vec<PlacedEntry>, Vec<PlacedEntry>) = full_copies
+        .into_iter()
+        .partition(|p| fallback_carriers.contains(&p.entry.did));
+    if !one_shot_full.is_empty() && !origin_guard.is_invalidated() {
+        dispatch_reverse_delta_copies(
+            handler,
+            origin,
+            owner_epoch,
+            &origin_guard,
+            PeerRingAction::sync_entries_for_repair(
+                StorageSyncDestination::PhysicalOwner(origin),
+                one_shot_full,
+            ),
+            context.now_ms(),
+            true,
+        )
+        .await?;
+    }
     let mut actions = Vec::new();
-    if !full_copies.is_empty() {
+    if !normal_full.is_empty() {
         actions.push(PeerRingAction::sync_entries_for_repair(
             StorageSyncDestination::PhysicalOwner(origin),
-            full_copies,
+            normal_full,
         ));
     }
     for (placed, baseline_digest) in delta_copies {
@@ -518,6 +553,7 @@ pub(super) async fn handle_delta_reverse_offer(
         &origin_guard,
         PeerRingAction::from(actions),
         context.now_ms(),
+        false,
     )
     .await
 }
@@ -619,6 +655,7 @@ async fn dispatch_reverse_delta_copies(
     origin_guard: &crate::dht::PeerTransitionGuard,
     copy: PeerRingAction,
     now_ms: u128,
+    bypass_push_cooldown: bool,
 ) -> Result<()> {
     let egress = handler.transport.protocol_egress();
     for (delivery, has_next) in core_actor_steps(copy.coalesced_storage_sync_deliveries()?) {
@@ -638,25 +675,27 @@ async fn dispatch_reverse_delta_copies(
             uuid::Uuid::nil(),
             Some(Arc::clone(&token)),
         );
-        let candidate_keys: Vec<Did> = push
-            .data
-            .iter()
-            .filter(|placed| !placed.entry.kind.is_relay_inbox())
-            .map(|placed| carrier_push_cooldown_key(placed.key, placed.entry.did))
-            .collect();
-        let reserved = handler.dht.filter_and_reserve_peer_entry_pushes(
-            origin,
-            &candidate_keys,
-            now_ms,
-            owner_epoch,
-            &token,
-        )?;
-        push.data.retain(|placed| {
-            placed.entry.kind.is_relay_inbox()
-                || reserved.contains(&carrier_push_cooldown_key(placed.key, placed.entry.did))
-        });
-        if push.data.is_empty() {
-            continue;
+        if !bypass_push_cooldown {
+            let candidate_keys: Vec<Did> = push
+                .data
+                .iter()
+                .filter(|placed| !placed.entry.kind.is_relay_inbox())
+                .map(|placed| carrier_push_cooldown_key(placed.key, placed.entry.did))
+                .collect();
+            let reserved = handler.dht.filter_and_reserve_peer_entry_pushes(
+                origin,
+                &candidate_keys,
+                now_ms,
+                owner_epoch,
+                &token,
+            )?;
+            push.data.retain(|placed| {
+                placed.entry.kind.is_relay_inbox()
+                    || reserved.contains(&carrier_push_cooldown_key(placed.key, placed.entry.did))
+            });
+            if push.data.is_empty() {
+                continue;
+            }
         }
         let tracked_egress = egress.with_admission_token(&token);
         if tracked_egress

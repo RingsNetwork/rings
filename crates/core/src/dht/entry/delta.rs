@@ -175,6 +175,20 @@ pub struct EntryDeltaSummary {
     pub expires_at_ms: u128,
 }
 
+impl EntryDeltaSummary {
+    /// Build a one-shot empty-slot fallback summary requesting a full carrier for `(key, request_id)`.
+    pub const fn empty_fallback(key: Did, request_id: u64) -> Self {
+        Self {
+            key,
+            baseline_digest: [0_u8; 32],
+            request_id,
+            element_slots: SlotDigestList(Vec::new()),
+            meta_digest: [0_u8; 32],
+            expires_at_ms: 0,
+        }
+    }
+}
+
 /// Outcome of comparing a local `EntryKind::Data` carrier against a peer's [`EntryDeltaSummary`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeltaComparison {
@@ -544,7 +558,7 @@ impl Entry {
             SlotDigestList::try_from_sorted(local_slots).map(|element_slots| EntryDeltaSummary {
                 key: summary.key,
                 baseline_digest,
-                request_id: 0,
+                request_id: summary.request_id,
                 element_slots,
                 meta_digest: local_meta_digest,
                 expires_at_ms: local_expires,

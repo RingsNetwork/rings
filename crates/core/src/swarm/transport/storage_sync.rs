@@ -461,17 +461,24 @@ impl<'data> StorageSyncBatch<'data> {
                 .dht
                 .join_admitted_storage_entry(self.now_ms, key, admitted, self.introducer)
                 .await
-                .map(Some)
+                .map(|entry| crate::dht::DeltaJoinOutcome::Persisted(Box::new(entry)))
         };
 
         match persist_res {
-            Ok(None) => {
-                // Baseline carrier expired or was evicted before this `DeltaRepair` arrived:
-                // drop the partial delta without persisting so the next sketch pulls the full
-                // carrier immediately as a missing key (#1467).
+            Ok(crate::dht::DeltaJoinOutcome::Rejected) => {
+                // Baseline carrier expired, drifted, or was evicted before this `DeltaRepair`
+                // arrived: drop the partial delta without persisting (#1467).
                 self.accepted.remove(self.persist_index);
             }
-            Ok(Some(stored)) => {
+            Ok(crate::dht::DeltaJoinOutcome::RejectedReverseFallback(target)) => {
+                // Reverse delta missed its baseline (possibly because the last local copy
+                // vanished): drop the partial delta and send a one-shot empty-slot reverse offer
+                // so the connected peer replies with a full `AdditiveRepair` immediately (#1467).
+                self.accepted.remove(self.persist_index);
+                self.send_reverse_delta_fallback(transport, target).await;
+            }
+            Ok(crate::dht::DeltaJoinOutcome::Persisted(stored)) => {
+                let stored = *stored;
                 if !self.purpose.is_delta()
                     && stored.kind == crate::dht::entry::EntryKind::Data
                     && self.sender != transport.dht.did
@@ -557,6 +564,40 @@ impl<'data> StorageSyncBatch<'data> {
             }
         }
         Ok(())
+    }
+
+    /// Send a one-shot empty-slot `DeltaReverseOffer` after a reverse `DeltaRepair` missed its
+    /// baseline so the connected peer replies with a full `AdditiveRepair` (#1467).
+    async fn send_reverse_delta_fallback(
+        &self,
+        transport: &SwarmTransport,
+        target: crate::dht::ReverseFallbackTarget,
+    ) {
+        if transport.get_connection(self.sender).is_none() {
+            return;
+        }
+        let summary = crate::dht::entry::EntryDeltaSummary::empty_fallback(
+            target.peer_key,
+            target.request_id,
+        );
+        let Some(summaries) = crate::dht::reconcile::DeltaSummaries::try_from_sorted(vec![summary])
+        else {
+            return;
+        };
+        let msg = Message::EntrySync(EntrySync::DeltaReverseOffer(summaries));
+        let egress = transport.protocol_egress();
+        if let Some(e) = target.owner_epoch {
+            let tok = std::sync::Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+                self.sender,
+                e,
+            ));
+            let _ = egress
+                .with_admission_token(&tok)
+                .send_direct_message(msg, self.sender)
+                .await;
+        } else {
+            let _ = egress.send_direct_message(msg, self.sender).await;
+        }
     }
 
     /// Consume the accepted entries and produce the final completion step with their acks.
