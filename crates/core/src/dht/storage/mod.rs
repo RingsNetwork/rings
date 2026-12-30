@@ -39,6 +39,8 @@ pub enum StorageSyncPurpose {
     OwnershipHandoff,
     /// Additive read-repair or anti-entropy copy.
     AdditiveRepair,
+    /// Element-level additive delta repair (#1467): copy-only, never triggers full-carrier reverse repair.
+    DeltaRepair,
 }
 
 impl StorageSyncPurpose {
@@ -46,6 +48,11 @@ impl StorageSyncPurpose {
     /// that move ownership.
     pub const fn permits_source_cleanup(self) -> bool {
         matches!(self, Self::OwnershipHandoff)
+    }
+
+    /// Returns whether this sync kind carries an element-level delta rather than a full carrier.
+    pub const fn is_delta(self) -> bool {
+        matches!(self, Self::DeltaRepair)
     }
 }
 
@@ -385,6 +392,14 @@ impl PeerRingAction {
         data: Vec<PlacedEntry>,
     ) -> Self {
         Self::sync_entries(StorageSyncPurpose::AdditiveRepair, destination, data)
+    }
+
+    /// Build a remote element-level delta-repair sync action for `data` toward `destination` (#1467).
+    pub(crate) fn sync_entries_for_delta_repair(
+        destination: StorageSyncDestination,
+        data: Vec<PlacedEntry>,
+    ) -> Self {
+        Self::sync_entries(StorageSyncPurpose::DeltaRepair, destination, data)
     }
 
     /// Build a remote `SyncEntriesWithSuccessor` action with the given `purpose`, `destination`, and `data`.

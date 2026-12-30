@@ -17,6 +17,7 @@ use crate::error::Result;
 use crate::message::effects::core_actor_steps;
 use crate::message::effects::yield_core_actor_step;
 use crate::message::handlers::HandlerContext;
+use crate::message::types::EntryReconcileDeltaRequest;
 use crate::message::types::EntryReconcileRequest;
 use crate::message::types::EntryReconcileSketch;
 use crate::message::types::EntrySync;
@@ -170,6 +171,26 @@ pub(super) async fn handle_reconcile_request(
     context: &HandlerContext<'_>,
     request: &EntryReconcileRequest,
 ) -> Result<()> {
+    handle_reconcile_request_inner(handler, context, request, None).await
+}
+
+/// Answer an inbound [`EntryReconcileDeltaRequest`] from the authenticated origin by sending
+/// element-level deltas for summarized `AffineStorage` keys and full copies for remaining keys (#1467).
+pub(super) async fn handle_reconcile_delta_request(
+    handler: &MessageHandler,
+    context: &HandlerContext<'_>,
+    request: &EntryReconcileDeltaRequest,
+) -> Result<()> {
+    handle_reconcile_request_inner(handler, context, &request.base, Some(request)).await
+}
+
+/// Shared implementation for [`handle_reconcile_request`] and [`handle_reconcile_delta_request`].
+async fn handle_reconcile_request_inner(
+    handler: &MessageHandler,
+    context: &HandlerContext<'_>,
+    request: &EntryReconcileRequest,
+    delta_request: Option<&EntryReconcileDeltaRequest>,
+) -> Result<()> {
     let ctx = context.payload();
     let requester = ctx.transaction.origin();
     // Register an ephemeral per-peer transition guard BEFORE reading `get_connection` and commit
@@ -177,74 +198,57 @@ pub(super) async fn handle_reconcile_request(
     let requester_guard = handler.dht.watch_peer_transitions(requester)?;
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(requester).is_some();
-    let (copies, next_sketch, owner_epoch) = handler
-        .dht
-        .answer_reconcile_request_with_connection(
+    let (full_copies, delta_copies, next_sketch, owner_epoch) = match delta_request {
+        Some(delta_req) => {
+            handler
+                .dht
+                .answer_reconcile_delta_request_with_connection(
+                    requester,
+                    delta_req,
+                    handler.transport.storage_redundancy(),
+                    peer_connected,
+                    Some(&requester_guard),
+                    context.now_ms(),
+                )
+                .await?
+        }
+        None => {
+            let (copies, next_sketch, owner_epoch) = handler
+                .dht
+                .answer_reconcile_request_with_connection(
+                    requester,
+                    request,
+                    handler.transport.storage_redundancy(),
+                    peer_connected,
+                    Some(&requester_guard),
+                    context.now_ms(),
+                )
+                .await?;
+            (copies, Vec::new(), next_sketch, owner_epoch)
+        }
+    };
+    let mut actions = Vec::new();
+    if !full_copies.is_empty() {
+        actions.push(PeerRingAction::sync_entries_for_repair(
+            StorageSyncDestination::PhysicalOwner(requester),
+            full_copies,
+        ));
+    }
+    if !delta_copies.is_empty() {
+        actions.push(PeerRingAction::sync_entries_for_delta_repair(
+            StorageSyncDestination::PhysicalOwner(requester),
+            delta_copies,
+        ));
+    }
+    if !actions.is_empty() {
+        dispatch_reconcile_answer_copies(
+            handler,
             requester,
-            request,
-            handler.transport.storage_redundancy(),
-            peer_connected,
-            Some(&requester_guard),
-            context.now_ms(),
+            owner_epoch,
+            &requester_guard,
+            PeerRingAction::from(actions),
         )
         .await?;
-    let egress = handler.transport.protocol_egress();
-    if !copies.is_empty() {
-        let copy = PeerRingAction::sync_entries_for_repair(
-            StorageSyncDestination::PhysicalOwner(requester),
-            copies,
-        );
-        for (delivery, has_next) in core_actor_steps(copy.coalesced_storage_sync_deliveries()?) {
-            if requester_guard.is_invalidated() {
-                return Ok(());
-            }
-            let push = EntrySyncPush::from_delivery(delivery);
-            let pushed_data_keys: Vec<Did> = if owner_epoch.is_some() {
-                push.data
-                    .iter()
-                    .filter(|placed| !placed.entry.kind.is_relay_inbox())
-                    .map(|placed| carrier_push_cooldown_key(placed.key, placed.entry.did))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let (token, _hop_guard) = match owner_epoch {
-                Some(epoch) => {
-                    match handler
-                        .transport
-                        .fenced_push_token(requester, epoch, push.destination)?
-                    {
-                        Some(pair) => pair,
-                        None => continue,
-                    }
-                }
-                None => (Arc::new(crate::dht::SendAdmissionToken::new()), None),
-            };
-            let mut pre_queue_guard = owner_epoch
-                .map(|epoch| {
-                    handler.transport.pre_arm_detached_push_cooldown(
-                        requester,
-                        &pushed_data_keys,
-                        epoch,
-                        &token,
-                    )
-                })
-                .transpose()?
-                .flatten();
-            let tracked_egress = egress.with_admission_token(&token);
-            let outcome = handler
-                .transport
-                .send_storage_sync_or_defer(push, &tracked_egress, "reconcile_request_answer")
-                .await?;
-            if matches!(outcome, StorageSyncOutcome::Sent(_)) {
-                if let Some(guard) = pre_queue_guard.as_mut() {
-                    guard.disarm();
-                }
-            }
-            if has_next {
-                yield_core_actor_step().await;
-            }
-        }
     }
     if let Some(sketch) = next_sketch {
         if requester_guard.is_invalidated() {
@@ -259,6 +263,69 @@ pub(super) async fn handle_reconcile_request(
             sketch,
         )
         .await?;
+    }
+    Ok(())
+}
+
+/// Dispatch coalesced `AdditiveRepair` / `DeltaRepair` answer copies fenced to `owner_epoch`.
+async fn dispatch_reconcile_answer_copies(
+    handler: &MessageHandler,
+    requester: Did,
+    owner_epoch: Option<u64>,
+    requester_guard: &crate::dht::PeerTransitionGuard,
+    copy: PeerRingAction,
+) -> Result<()> {
+    let egress = handler.transport.protocol_egress();
+    for (delivery, has_next) in core_actor_steps(copy.coalesced_storage_sync_deliveries()?) {
+        if requester_guard.is_invalidated() {
+            return Ok(());
+        }
+        let push = EntrySyncPush::from_delivery(delivery);
+        let pushed_data_keys: Vec<Did> = if owner_epoch.is_some() {
+            push.data
+                .iter()
+                .filter(|placed| !placed.entry.kind.is_relay_inbox())
+                .map(|placed| carrier_push_cooldown_key(placed.key, placed.entry.did))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (token, _hop_guard) = match owner_epoch {
+            Some(epoch) => {
+                match handler
+                    .transport
+                    .fenced_push_token(requester, epoch, push.destination)?
+                {
+                    Some(pair) => pair,
+                    None => continue,
+                }
+            }
+            None => (Arc::new(crate::dht::SendAdmissionToken::new()), None),
+        };
+        let mut pre_queue_guard = owner_epoch
+            .map(|epoch| {
+                handler.transport.pre_arm_detached_push_cooldown(
+                    requester,
+                    &pushed_data_keys,
+                    epoch,
+                    &token,
+                )
+            })
+            .transpose()?
+            .flatten();
+        let tracked_egress = egress.with_admission_token(&token);
+        let outcome = handler
+            .transport
+            .send_storage_sync_or_defer(push, &tracked_egress, "reconcile_request_answer")
+            .await?;
+        if matches!(outcome, StorageSyncOutcome::Sent(_)) {
+            if let Some(guard) = pre_queue_guard.as_mut() {
+                guard.disarm();
+            }
+        }
+        if has_next {
+            yield_core_actor_step().await;
+        }
     }
     Ok(())
 }

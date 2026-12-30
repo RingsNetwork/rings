@@ -24,6 +24,7 @@ use crate::algebra::riblt::MAX_RIBLT_TOTAL_SYMBOLS;
 use crate::algebra::CodedSymbol;
 use crate::algebra::ReconcileItem;
 use crate::algebra::SetFingerprint;
+use crate::dht::entry::EntryDeltaSummary;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
@@ -43,6 +44,12 @@ pub const MAX_RECONCILE_FALLBACK_ITEMS: usize = 512;
 
 /// Maximum missing/divergent [`Did`] keys requested inside one [`EntryReconcileRequest`].
 pub const MAX_RECONCILE_WANTED_KEYS: usize = 512;
+
+/// Maximum per-key [`EntryDeltaSummary`] entries carried by one [`EntryReconcileDeltaRequest`].
+///
+/// Caps wire request size even under mass divergence; any wanted key beyond this cap omits its
+/// summary and falls back cleanly to a full-entry transfer.
+pub const MAX_DELTA_SUMMARIES_PER_REQUEST: usize = 32;
 
 /// Domain over which two peers reconcile `(key, state_digest)` sets.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -398,6 +405,121 @@ pub struct EntryReconcileRequest {
     pub wanted_keys: WantedKeys,
     /// Next step of the rateless sketch or fallback stream.
     pub continuation: ReconcileContinuation,
+}
+
+/// Strictly key-ascending list of `0..=MAX_DELTA_SUMMARIES_PER_REQUEST` per-key delta summaries.
+///
+/// Eliminates duplicate summaries for the same placement key by construction (`|Rep| == |Spec|`)
+/// and validates cardinality and ordering streamingly during deserialization.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DeltaSummaries(Vec<EntryDeltaSummary>);
+
+impl DeltaSummaries {
+    /// Construct a [`DeltaSummaries`] iff `items` has at most [`MAX_DELTA_SUMMARIES_PER_REQUEST`]
+    /// entries in strictly ascending `key` order.
+    pub fn try_from_sorted(items: Vec<EntryDeltaSummary>) -> Option<Self> {
+        if items.len() > MAX_DELTA_SUMMARIES_PER_REQUEST {
+            return None;
+        }
+        if items
+            .windows(2)
+            .any(|pair| matches!(pair, [left, right] if left.key >= right.key))
+        {
+            return None;
+        }
+        Some(Self(items))
+    }
+
+    /// Look up the delta summary for `key` (`O(log N)`).
+    pub fn get(&self, key: Did) -> Option<&EntryDeltaSummary> {
+        self.0
+            .binary_search_by_key(&key, |summary| summary.key)
+            .ok()
+            .and_then(|idx| self.0.get(idx))
+    }
+
+    /// Borrow the underlying strictly key-ascending slice.
+    pub fn as_slice(&self) -> &[EntryDeltaSummary] {
+        &self.0
+    }
+}
+
+impl Deref for DeltaSummaries {
+    type Target = [EntryDeltaSummary];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for DeltaSummaries {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+/// Streaming visitor enforcing `0..=MAX_DELTA_SUMMARIES_PER_REQUEST` and strict ascending `key`.
+struct DeltaSummariesVisitor;
+
+impl<'de> Visitor<'de> for DeltaSummariesVisitor {
+    type Value = DeltaSummaries;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "at most {MAX_DELTA_SUMMARIES_PER_REQUEST} strictly key-ascending EntryDeltaSummary items"
+        )
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        if let Some(hint) = seq.size_hint() {
+            if hint > MAX_DELTA_SUMMARIES_PER_REQUEST {
+                return Err(serde::de::Error::custom(format!(
+                    "delta summary count {hint} exceeds max {MAX_DELTA_SUMMARIES_PER_REQUEST}"
+                )));
+            }
+        }
+        let mut out = Vec::with_capacity(
+            seq.size_hint()
+                .unwrap_or(0)
+                .min(MAX_DELTA_SUMMARIES_PER_REQUEST),
+        );
+        let mut prev_key: Option<Did> = None;
+        while let Some(item) = seq.next_element::<EntryDeltaSummary>()? {
+            if out.len() >= MAX_DELTA_SUMMARIES_PER_REQUEST {
+                return Err(serde::de::Error::custom(format!(
+                    "delta summary count exceeds max {MAX_DELTA_SUMMARIES_PER_REQUEST}"
+                )));
+            }
+            if prev_key.is_some_and(|prev| prev >= item.key) {
+                return Err(serde::de::Error::custom(
+                    "delta summaries must be strictly ascending by key",
+                ));
+            }
+            prev_key = Some(item.key);
+            out.push(item);
+        }
+        Ok(DeltaSummaries(out))
+    }
+}
+
+impl<'de> Deserialize<'de> for DeltaSummaries {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_seq(DeltaSummariesVisitor)
+    }
+}
+
+/// Element-level delta reconciliation request extending [`EntryReconcileRequest`] with per-key
+/// local element summaries so the responder sends only missing/updated elements (#1467).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EntryReconcileDeltaRequest {
+    /// Base reconcile request (scope, target_fingerprint, wanted_keys, continuation).
+    pub base: EntryReconcileRequest,
+    /// Optional per-key local element summaries for divergent `AffineStorage` keys.
+    pub summaries: DeltaSummaries,
 }
 
 /// Purely build the initial round-0 [`EntryReconcileSketch`] for `scope` from key-unique `distinct`

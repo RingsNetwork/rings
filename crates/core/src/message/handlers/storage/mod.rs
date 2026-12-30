@@ -33,6 +33,7 @@ use crate::message::handlers::relay_holder::handle_fetch_relay_inbox;
 use crate::message::handlers::relay_holder::handle_relay_custody_mutate_report;
 use crate::message::handlers::relay_holder::handle_relay_inbox_report;
 use crate::message::handlers::relay_holder::handle_replicate_relay_hold;
+use crate::message::handlers::relay_repair::handle_reconcile_delta_request;
 use crate::message::handlers::relay_repair::handle_reconcile_request;
 use crate::message::handlers::relay_repair::handle_reconcile_sketch;
 use crate::message::handlers::relay_replica::replicate_taken_hold;
@@ -869,6 +870,9 @@ impl HandleMsg<EntrySyncReport> for MessageHandler {
             }
             EntrySyncReport::ReconcileRequest(request) => {
                 handle_reconcile_request(self, context, request).await
+            }
+            EntrySyncReport::ReconcileDeltaRequest(request) => {
+                handle_reconcile_delta_request(self, context, request).await
             }
         }
     }

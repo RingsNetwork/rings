@@ -15,6 +15,7 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::reconcile::EntryReconcileDeltaRequest;
 use super::reconcile::EntryReconcileRequest;
 use super::reconcile::EntryReconcileSketch;
 use crate::dht::entry::Entry;
@@ -248,6 +249,8 @@ pub enum EntrySyncReport {
     Persisted(EntrySyncAck),
     /// Request decoded missing/divergent keys and/or continue a RIBLT stream (`#777`, `#1381`).
     ReconcileRequest(EntryReconcileRequest),
+    /// Request missing/divergent keys with per-key element delta summaries (`#1467`).
+    ReconcileDeltaRequest(EntryReconcileDeltaRequest),
 }
 
 /// Relay custody routing and membership control across storage-less runs (`#777`, `#1045`, `#1182`).

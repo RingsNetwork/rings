@@ -438,7 +438,7 @@ impl<'data> StorageSyncBatch<'data> {
             return Ok(self.complete());
         };
         let (key, admitted) = (*key, admitted.clone());
-        let remote_digest = if self.sender != transport.dht.did {
+        let remote_digest = if self.sender != transport.dht.did && !self.purpose.is_delta() {
             Some(ReconcileItem::of_entry(key, admitted.as_entry())?.digest)
         } else {
             None

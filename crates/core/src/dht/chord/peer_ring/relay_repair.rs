@@ -964,4 +964,35 @@ impl PeerRing {
         );
         Ok((copies, next_sketch, owner_epoch))
     }
+
+    /// Answer an inbound [`EntryReconcileDeltaRequest`](crate::dht::reconcile::EntryReconcileDeltaRequest),
+    /// partitioning copies into `(full_copies, delta_copies)` using the requester's summaries (#1467).
+    pub(crate) async fn answer_reconcile_delta_request_with_connection(
+        &self,
+        requester: Did,
+        request: &crate::dht::reconcile::EntryReconcileDeltaRequest,
+        redundancy: u16,
+        peer_connected: bool,
+        pre_connection_guard: Option<&PeerTransitionGuard>,
+        now_ms: u128,
+    ) -> Result<(
+        Vec<PlacedEntry>,
+        Vec<PlacedEntry>,
+        Option<EntryReconcileSketch>,
+        Option<u64>,
+    )> {
+        let (copies, next_sketch, owner_epoch) = self
+            .answer_reconcile_request_with_connection(
+                requester,
+                &request.base,
+                redundancy,
+                peer_connected,
+                pre_connection_guard,
+                now_ms,
+            )
+            .await?;
+        let (full_copies, delta_copies) =
+            crate::dht::entry::partition_delta_copies(copies, Some(&request.summaries))?;
+        Ok((full_copies, delta_copies, next_sketch, owner_epoch))
+    }
 }
