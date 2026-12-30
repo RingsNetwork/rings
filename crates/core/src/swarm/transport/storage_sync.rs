@@ -447,7 +447,7 @@ impl<'data> StorageSyncBatch<'data> {
         let persist_res = if self.purpose.is_delta() {
             transport
                 .dht
-                .join_admitted_delta_entry(self.now_ms, key, admitted, self.introducer)
+                .join_admitted_delta_entry(self.now_ms, self.sender, key, admitted, self.introducer)
                 .await
         } else {
             transport
