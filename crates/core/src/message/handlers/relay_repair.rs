@@ -132,8 +132,9 @@ pub(super) async fn handle_reconcile_sketch(
     else {
         return Ok(());
     };
-    let (reply, summarized_baselines) = build_reconcile_reply_message(
+    let (reply, summarized_keys) = build_reconcile_reply_message(
         handler,
+        origin,
         ingested.request,
         &ingested.divergent_affine_keys,
         context.now_ms(),
@@ -172,10 +173,10 @@ pub(super) async fn handle_reconcile_sketch(
             .await?;
     }
     pre_queue_rollback.disarm();
-    if !summarized_baselines.is_empty() {
+    if !summarized_keys.is_empty() {
         handler.dht.authorize_delta_reverse_keys(
             origin,
-            summarized_baselines,
+            &summarized_keys,
             ingested.origin_epoch,
             &token,
             context.now_ms(),
@@ -184,33 +185,22 @@ pub(super) async fn handle_reconcile_sketch(
     Ok(())
 }
 
-/// One per-actor attribution `(ElementDigest, actor, EntryDot)` carried in delta baselines.
-type BaselineAttr = (
-    crate::dht::entry::ElementDigest,
-    Did,
-    crate::dht::entry::EntryDot,
-);
-
-/// Summarized placement key paired with its carrier DID and baseline attributions.
-type SummarizedBaseline = (Did, Did, Vec<BaselineAttr>);
-
-/// Responder-side reverse delta offer paired with its carrier DID and baseline attributions.
-type ReverseDeltaOffer = (EntryDeltaSummary, Did, Vec<BaselineAttr>);
-
 /// Build the outbound reconcile reply, attaching per-key [`DeltaSummaries`] for locally held
 /// divergent `AffineStorage` keys when available so the responder sends element-level deltas (#1467).
 async fn build_reconcile_reply_message(
     handler: &MessageHandler,
+    peer: Did,
     request: EntryReconcileRequest,
     divergent_affine_keys: &[Did],
     now_ms: u128,
-) -> Result<(Message, Vec<SummarizedBaseline>)> {
+) -> Result<(Message, Vec<Did>)> {
     if request.scope == ReconcileScope::AffineStorage && !divergent_affine_keys.is_empty() {
-        let (summaries, baselines) = handler
+        let summaries = handler
             .dht
-            .delta_summaries_for_keys(divergent_affine_keys, now_ms)
+            .delta_summaries_for_keys(peer, divergent_affine_keys, now_ms)
             .await?;
         if !summaries.is_empty() {
+            let keys: Vec<Did> = summaries.as_slice().iter().map(|s| s.key).collect();
             return Ok((
                 Message::EntrySyncReport(EntrySyncReport::ReconcileDeltaRequest(
                     EntryReconcileDeltaRequest {
@@ -218,7 +208,7 @@ async fn build_reconcile_reply_message(
                         summaries,
                     },
                 )),
-                baselines,
+                keys,
             ));
         }
     }
@@ -273,7 +263,7 @@ async fn handle_reconcile_request_inner(
             context.now_ms(),
         )
         .await?;
-    let (full_copies, delta_copies, reverse_offers) = match delta_request {
+    let (full_copies, delta_copies, reverse_summaries) = match delta_request {
         Some(delta_req) => {
             extract_reconcile_deltas_yielding(copies, &delta_req.summaries, &requester_guard)
                 .await?
@@ -287,10 +277,11 @@ async fn handle_reconcile_request_inner(
             full_copies,
         ));
     }
-    if !delta_copies.is_empty() {
+    for (placed, baseline_digest) in delta_copies {
         actions.push(PeerRingAction::sync_entries_for_delta_repair(
             StorageSyncDestination::PhysicalOwner(requester),
-            delta_copies,
+            baseline_digest,
+            vec![placed],
         ));
     }
     if !actions.is_empty() {
@@ -303,15 +294,8 @@ async fn handle_reconcile_request_inner(
         )
         .await?;
     }
-    if peer_connected && !reverse_offers.is_empty() && !requester_guard.is_invalidated() {
-        send_delta_reverse_offer(
-            handler,
-            requester,
-            owner_epoch,
-            reverse_offers,
-            context.now_ms(),
-        )
-        .await?;
+    if peer_connected && !reverse_summaries.is_empty() && !requester_guard.is_invalidated() {
+        send_delta_reverse_offer(handler, requester, owner_epoch, reverse_summaries).await?;
     }
     if let Some(sketch) = next_sketch {
         if requester_guard.is_invalidated() {
@@ -330,16 +314,20 @@ async fn handle_reconcile_request_inner(
     Ok(())
 }
 
-/// Partition `copies` into `(full_copies, delta_copies, reverse_offers)`, yielding between
+/// Partition `copies` into `(full_copies, delta_copies, reverse_summaries)`, yielding between
 /// summarized placements so responder-side delta extraction stays bounded per executor poll (#1467).
 async fn extract_reconcile_deltas_yielding(
     copies: Vec<PlacedEntry>,
     summaries: &DeltaSummaries,
     requester_guard: &crate::dht::PeerTransitionGuard,
-) -> Result<(Vec<PlacedEntry>, Vec<PlacedEntry>, Vec<ReverseDeltaOffer>)> {
+) -> Result<(
+    Vec<PlacedEntry>,
+    Vec<(PlacedEntry, [u8; 32])>,
+    Vec<EntryDeltaSummary>,
+)> {
     let mut full_copies = Vec::new();
     let mut delta_copies = Vec::new();
-    let mut reverse_offers = Vec::new();
+    let mut reverse_summaries = Vec::new();
     for placed in copies {
         if requester_guard.is_invalidated() {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
@@ -353,11 +341,13 @@ async fn extract_reconcile_deltas_yielding(
                         reverse_summary,
                     } => {
                         if let Some(delta_entry) = delta {
-                            delta_copies.push(PlacedEntry::new(placed.key, *delta_entry));
+                            delta_copies.push((
+                                PlacedEntry::new(placed.key, *delta_entry),
+                                summary.baseline_digest,
+                            ));
                         }
                         if let Some(rev) = reverse_summary {
-                            let attributions = placed.entry.baseline_attributions()?;
-                            reverse_offers.push((rev, placed.entry.did, attributions));
+                            reverse_summaries.push(rev);
                         }
                     }
                 }
@@ -367,27 +357,20 @@ async fn extract_reconcile_deltas_yielding(
         }
         full_copies.push(placed);
     }
-    Ok((full_copies, delta_copies, reverse_offers))
+    Ok((full_copies, delta_copies, reverse_summaries))
 }
 
-/// Send a bounded [`EntrySync::DeltaReverseOffer`] back to connected `requester` and record
-/// responder-side baseline attributions so inbound reverse `DeltaRepair` pushes verify dominance (#1467).
+/// Send a bounded [`EntrySync::DeltaReverseOffer`] back to connected `requester` so asymmetric
+/// replica edges still converge via minimal `DeltaRepair` pushes (#1467).
 async fn send_delta_reverse_offer(
     handler: &MessageHandler,
     requester: Did,
     owner_epoch: Option<u64>,
-    mut reverse_offers: Vec<ReverseDeltaOffer>,
-    now_ms: u128,
+    mut reverse_summaries: Vec<EntryDeltaSummary>,
 ) -> Result<()> {
-    reverse_offers.sort_by_key(|(s, _, _)| s.key);
-    reverse_offers.dedup_by_key(|(s, _, _)| s.key);
-    reverse_offers.truncate(crate::dht::reconcile::MAX_DELTA_SUMMARIES_PER_REQUEST);
-    let mut reverse_summaries = Vec::with_capacity(reverse_offers.len());
-    let mut baselines = Vec::with_capacity(reverse_offers.len());
-    for (summary, carrier_did, attrs) in reverse_offers {
-        baselines.push((summary.key, carrier_did, attrs));
-        reverse_summaries.push(summary);
-    }
+    reverse_summaries.sort_by_key(|s| s.key);
+    reverse_summaries.dedup_by_key(|s| s.key);
+    reverse_summaries.truncate(crate::dht::reconcile::MAX_DELTA_SUMMARIES_PER_REQUEST);
     let Some(summaries) = DeltaSummaries::try_from_sorted(reverse_summaries) else {
         return Ok(());
     };
@@ -401,20 +384,10 @@ async fn send_delta_reverse_offer(
             let token = Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
                 requester, epoch,
             ));
-            if egress
+            let _ = egress
                 .with_admission_token(&token)
                 .send_direct_message(msg, requester)
-                .await
-                .is_ok()
-            {
-                handler.dht.record_reverse_offer_baselines(
-                    requester,
-                    baselines,
-                    Some(epoch),
-                    &token,
-                    now_ms,
-                )?;
-            }
+                .await;
         }
         None => {
             let _ = egress.send_direct_message(msg, requester).await;
@@ -471,10 +444,11 @@ pub(super) async fn handle_delta_reverse_offer(
             full_copies,
         ));
     }
-    if !delta_copies.is_empty() {
+    for (placed, baseline_digest) in delta_copies {
         actions.push(PeerRingAction::sync_entries_for_delta_repair(
             StorageSyncDestination::PhysicalOwner(origin),
-            delta_copies,
+            baseline_digest,
+            vec![placed],
         ));
     }
     if actions.is_empty() || origin_guard.is_invalidated() {
@@ -500,7 +474,7 @@ async fn build_merged_reverse_delta_copies(
     by_placement: &BTreeMap<Did, crate::dht::entry::Entry>,
     effective_snapshot: &crate::dht::StorageTargetSnapshot,
     origin_guard: &crate::dht::PeerTransitionGuard,
-) -> Result<(Vec<PlacedEntry>, Vec<PlacedEntry>)> {
+) -> Result<(Vec<PlacedEntry>, Vec<(PlacedEntry, [u8; 32])>)> {
     let peer_target =
         crate::dht::StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(origin));
     let mut coalesced_by_did: BTreeMap<Did, crate::dht::entry::Entry> = BTreeMap::new();
@@ -515,9 +489,10 @@ async fn build_merged_reverse_delta_copies(
             }
         }
     }
-    // Merge payloads once per carrier DID (`carrier_did -> (is_full, payload)`), preserving
-    // full-copy precedence before expanding to remote placements.
-    let mut merged_by_did: BTreeMap<Did, (bool, crate::dht::entry::Entry)> = BTreeMap::new();
+    // Merge payloads once per carrier DID (`carrier_did -> (Option<baseline_digest>, payload)`):
+    // `None` means full `AdditiveRepair` (fallback or conflicting baseline digests across slots).
+    let mut merged_by_did: BTreeMap<Did, (Option<[u8; 32]>, crate::dht::entry::Entry)> =
+        BTreeMap::new();
     for summary in summaries.as_slice() {
         if origin_guard.is_invalidated() {
             return Ok((Vec::new(), Vec::new()));
@@ -528,17 +503,15 @@ async fn build_merged_reverse_delta_copies(
         let Some(local_entry) = coalesced_by_did.get(&local_at_slot.did) else {
             continue;
         };
-        let (is_full, payload) = if summary.element_slots.is_empty() {
-            // Reverse recipient advertised no element baseline (e.g. removal-only carrier after
-            // element eviction); send full `AdditiveRepair` so it restores missing elements (#1467).
-            (true, local_entry.clone())
+        let (baseline_opt, payload) = if summary.element_slots.is_empty() {
+            (None, local_entry.clone())
         } else {
             match local_entry.delta_against(summary)? {
-                DeltaComparison::FallbackFull => (true, local_entry.clone()),
+                DeltaComparison::FallbackFull => (None, local_entry.clone()),
                 DeltaComparison::Delta {
                     delta: Some(delta_entry),
                     ..
-                } => (false, *delta_entry),
+                } => (Some(summary.baseline_digest), *delta_entry),
                 DeltaComparison::Delta { delta: None, .. } => {
                     yield_core_actor_step().await;
                     continue;
@@ -547,15 +520,18 @@ async fn build_merged_reverse_delta_copies(
         };
         match merged_by_did.entry(local_entry.did) {
             std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert((is_full, payload));
+                v.insert((baseline_opt, payload));
             }
             std::collections::btree_map::Entry::Occupied(mut occ) => {
-                let (existing_full, existing_entry) = occ.get_mut();
-                if *existing_full || is_full {
-                    *existing_full = true;
-                    *existing_entry = local_entry.clone();
-                } else {
-                    *existing_entry = existing_entry.join(payload)?;
+                let (existing_base, existing_entry) = occ.get_mut();
+                match (*existing_base, baseline_opt) {
+                    (Some(a), Some(b)) if a == b => {
+                        *existing_entry = existing_entry.join(payload)?;
+                    }
+                    _ => {
+                        *existing_base = None;
+                        *existing_entry = local_entry.clone();
+                    }
                 }
             }
         }
@@ -563,14 +539,13 @@ async fn build_merged_reverse_delta_copies(
     }
     let mut full_copies = Vec::new();
     let mut delta_copies = Vec::new();
-    for (carrier_did, (is_full, payload)) in merged_by_did {
+    for (carrier_did, (baseline_opt, payload)) in merged_by_did {
         for key in carrier_did.rotate_affine(redundancy)? {
             if effective_snapshot.target_for(key) == peer_target {
                 let placed = PlacedEntry::new(key, payload.clone());
-                if is_full {
-                    full_copies.push(placed);
-                } else {
-                    delta_copies.push(placed);
+                match baseline_opt {
+                    Some(digest) => delta_copies.push((placed, digest)),
+                    None => full_copies.push(placed),
                 }
             }
         }

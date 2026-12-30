@@ -39,8 +39,9 @@ pub enum StorageSyncPurpose {
     OwnershipHandoff,
     /// Additive read-repair or anti-entropy copy.
     AdditiveRepair,
-    /// Element-level additive delta repair (#1467): copy-only, never triggers full-carrier reverse repair.
-    DeltaRepair,
+    /// Element-level additive delta repair carrying the exact 32-byte `ReconcileItem::of_entry`
+    /// digest of the summarized receiver baseline (#1467).
+    DeltaRepair([u8; 32]),
 }
 
 impl StorageSyncPurpose {
@@ -50,9 +51,17 @@ impl StorageSyncPurpose {
         matches!(self, Self::OwnershipHandoff)
     }
 
+    /// Returns the summarized baseline digest if this sync kind carries an element-level delta.
+    pub const fn delta_baseline_digest(self) -> Option<[u8; 32]> {
+        match self {
+            Self::DeltaRepair(digest) => Some(digest),
+            Self::OwnershipHandoff | Self::AdditiveRepair => None,
+        }
+    }
+
     /// Returns whether this sync kind carries an element-level delta rather than a full carrier.
     pub const fn is_delta(self) -> bool {
-        matches!(self, Self::DeltaRepair)
+        matches!(self, Self::DeltaRepair(_))
     }
 }
 
@@ -394,12 +403,17 @@ impl PeerRingAction {
         Self::sync_entries(StorageSyncPurpose::AdditiveRepair, destination, data)
     }
 
-    /// Build a remote element-level delta-repair sync action for `data` toward `destination` (#1467).
+    /// Build a remote element-level delta-repair sync action bound to `baseline_digest` (#1467).
     pub(crate) fn sync_entries_for_delta_repair(
         destination: StorageSyncDestination,
+        baseline_digest: [u8; 32],
         data: Vec<PlacedEntry>,
     ) -> Self {
-        Self::sync_entries(StorageSyncPurpose::DeltaRepair, destination, data)
+        Self::sync_entries(
+            StorageSyncPurpose::DeltaRepair(baseline_digest),
+            destination,
+            data,
+        )
     }
 
     /// Build a remote `SyncEntriesWithSuccessor` action with the given `purpose`, `destination`, and `data`.

@@ -444,10 +444,17 @@ impl<'data> StorageSyncBatch<'data> {
             None
         };
 
-        let persist_res = if self.purpose.is_delta() {
+        let persist_res = if let Some(baseline_digest) = self.purpose.delta_baseline_digest() {
             transport
                 .dht
-                .join_admitted_delta_entry(self.now_ms, self.sender, key, admitted, self.introducer)
+                .join_admitted_delta_entry(
+                    self.now_ms,
+                    self.sender,
+                    key,
+                    baseline_digest,
+                    admitted,
+                    self.introducer,
+                )
                 .await
         } else {
             transport
@@ -466,42 +473,7 @@ impl<'data> StorageSyncBatch<'data> {
             }
             Ok(Some(stored)) => {
                 if let Some(remote_digest) = remote_digest {
-                    let stored_digest = ReconcileItem::of_entry(key, &stored)?.digest;
-                    if stored_digest != remote_digest {
-                        if !self.purpose.permits_source_cleanup()
-                            && transport.get_connection(self.sender).is_some()
-                        {
-                            if let Some(owner_epoch) = self.resolve_sender_epoch(transport)? {
-                                // Defer dominance recording until `send_reverse_reconcile_repairs`
-                                // confirms delivery (or finds no reverse copy needed), so cooldown
-                                // suppression never permanently hides a missed update on an
-                                // asymmetric edge.
-                                self.reverse_repairs.push(ReverseReconcileCandidate {
-                                    key,
-                                    remote_digest,
-                                    stored_digest,
-                                    owner_epoch,
-                                    _sender_guard: self.sender_guard.clone(),
-                                    entry: stored,
-                                });
-                            }
-                        } else if !self.sender_epoch_invalidated {
-                            let expected_epoch = if self.sender_guard.is_some() {
-                                self.resolve_sender_epoch(transport)?
-                            } else {
-                                None
-                            };
-                            if !self.sender_epoch_invalidated {
-                                transport.dht.record_dominated_reconcile_digest(
-                                    self.sender,
-                                    key,
-                                    remote_digest,
-                                    stored_digest,
-                                    expected_epoch,
-                                )?;
-                            }
-                        }
-                    }
+                    self.record_post_persist_dominance(transport, key, remote_digest, stored)?;
                 }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
                 crate::simulation::record_storage_persisted(transport.dht.did);
@@ -534,6 +506,51 @@ impl<'data> StorageSyncBatch<'data> {
         } else {
             Ok(StorageSyncBatchStep::Pending)
         }
+    }
+
+    /// Queue a reverse repair or record cooldown dominance when the joined entry still differs
+    /// from the sender's full digest.
+    fn record_post_persist_dominance(
+        &mut self,
+        transport: &SwarmTransport,
+        key: Did,
+        remote_digest: [u8; 32],
+        stored: Entry,
+    ) -> Result<()> {
+        let stored_digest = ReconcileItem::of_entry(key, &stored)?.digest;
+        if stored_digest == remote_digest {
+            return Ok(());
+        }
+        if !self.purpose.permits_source_cleanup() && transport.get_connection(self.sender).is_some()
+        {
+            if let Some(owner_epoch) = self.resolve_sender_epoch(transport)? {
+                self.reverse_repairs.push(ReverseReconcileCandidate {
+                    key,
+                    remote_digest,
+                    stored_digest,
+                    owner_epoch,
+                    _sender_guard: self.sender_guard.clone(),
+                    entry: stored,
+                });
+            }
+        } else if !self.sender_epoch_invalidated {
+            let expected_epoch = self
+                .sender_guard
+                .is_some()
+                .then(|| self.resolve_sender_epoch(transport))
+                .transpose()?
+                .flatten();
+            if !self.sender_epoch_invalidated {
+                transport.dht.record_dominated_reconcile_digest(
+                    self.sender,
+                    key,
+                    remote_digest,
+                    stored_digest,
+                    expected_epoch,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Consume the accepted entries and produce the final completion step with their acks.

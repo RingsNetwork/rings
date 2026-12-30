@@ -158,6 +158,10 @@ impl<'de> Deserialize<'de> for SlotDigestList {
 pub struct EntryDeltaSummary {
     /// Placement key (`Did`) this summary describes.
     pub key: Did,
+    /// Exact 32-byte `ReconcileItem::of_entry` digest of the summarized carrier baseline, echoed
+    /// back in `StorageSyncPurpose::DeltaRepair(baseline_digest)` so the receiver verifies exact
+    /// baseline preservation under one `storage_transition` lock before applying the delta (#1467).
+    pub baseline_digest: [u8; 32],
     /// Strictly ascending 32-byte per-element slot digests (`0..=256`).
     pub element_slots: SlotDigestList,
     /// 32-byte Keccak-256 digest of canonical `(register, co_registers, removes, co_removes)`
@@ -412,8 +416,10 @@ impl Entry {
         let Some(element_slots) = SlotDigestList::try_from_sorted(slots) else {
             return Ok(None);
         };
+        let baseline_digest = crate::algebra::ReconcileItem::of_entry(placement_key, self)?.digest;
         Ok(Some(EntryDeltaSummary {
             key: placement_key,
+            baseline_digest,
             element_slots,
             meta_digest: buffer_meta_digest(&buffer)?,
             expires_at_ms: self.expires_at_ms.unwrap_or(0),
@@ -457,22 +463,8 @@ impl Entry {
         local_slots.sort_unstable();
         local_slots.dedup();
 
-        let requester_has_unseen = summary
-            .element_slots
-            .iter()
-            .any(|slot| local_slots.binary_search(slot).is_err())
-            || !meta_matches
-            || summary.expires_at_ms > local_expires;
-        let reverse_summary = if requester_has_unseen {
-            SlotDigestList::try_from_sorted(local_slots).map(|element_slots| EntryDeltaSummary {
-                key: summary.key,
-                element_slots,
-                meta_digest: local_meta_digest,
-                expires_at_ms: local_expires,
-            })
-        } else {
-            None
-        };
+        let reverse_summary =
+            self.build_reverse_summary(summary, local_slots, local_meta_digest, local_expires)?;
 
         let (register, co_registers, removes, co_removes) = if meta_matches {
             (None, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
@@ -524,55 +516,34 @@ impl Entry {
         })
     }
 
-    /// Extract the per-actor `(ElementDigest, actor, EntryDot)` attribution baseline of this
-    /// carrier so a receiver can verify semantic dominance before applying an inbound `DeltaRepair` (#1467).
-    pub(crate) fn baseline_attributions(&self) -> Result<Vec<(ElementDigest, Did, EntryDot)>> {
-        if self.kind != EntryKind::Data {
-            return Ok(Vec::new());
-        }
-        let buffer = self.topic_buffer()?;
-        let mut out = Vec::new();
-        for (value, actors) in &buffer.co_values {
-            let digest = ElementDigest::of(value);
-            for (&actor, &dot) in actors {
-                out.push((digest, actor, dot));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Return whether this carrier semantically dominates every `(ElementDigest, actor, base_dot)`
-    /// attribution from a summarized baseline: each attribution must still be live at `>= base_dot`,
-    /// covered by an actor tombstone `>= base_dot`, or superseded by an actor reset floor `>= base_dot.version`.
-    pub(crate) fn dominates_baseline(
+    /// Build a reverse [`EntryDeltaSummary`] when the requester holds slots, metadata, or a
+    /// retention bound that this local carrier does not yet have.
+    fn build_reverse_summary(
         &self,
-        expected: &[(ElementDigest, Did, EntryDot)],
-    ) -> Result<bool> {
-        if expected.is_empty() {
-            return Ok(true);
+        summary: &EntryDeltaSummary,
+        local_slots: Vec<[u8; 32]>,
+        local_meta_digest: [u8; 32],
+        local_expires: u128,
+    ) -> Result<Option<EntryDeltaSummary>> {
+        let requester_has_unseen = summary
+            .element_slots
+            .iter()
+            .any(|slot| local_slots.binary_search(slot).is_err())
+            || local_meta_digest != summary.meta_digest
+            || summary.expires_at_ms > local_expires;
+        if !requester_has_unseen {
+            return Ok(None);
         }
-        let buffer = self.topic_buffer()?;
-        let mut live_by_actor = BTreeMap::<(ElementDigest, Did), EntryDot>::new();
-        for (value, actors) in &buffer.co_values {
-            let digest = ElementDigest::of(value);
-            for (&actor, &dot) in actors {
-                live_by_actor.insert((digest, actor), dot);
-            }
-        }
-        Ok(expected.iter().all(|&(digest, actor, base_dot)| {
-            live_by_actor
-                .get(&(digest, actor))
-                .is_some_and(|&dot| dot >= base_dot)
-                || buffer
-                    .co_removes
-                    .get(&digest)
-                    .and_then(|actors| actors.get(&actor))
-                    .is_some_and(|&rem| rem >= base_dot)
-                || buffer
-                    .co_registers
-                    .get(&actor)
-                    .is_some_and(|&floor| floor >= base_dot.version)
-        }))
+        let baseline_digest = crate::algebra::ReconcileItem::of_entry(summary.key, self)?.digest;
+        Ok(
+            SlotDigestList::try_from_sorted(local_slots).map(|element_slots| EntryDeltaSummary {
+                key: summary.key,
+                baseline_digest,
+                element_slots,
+                meta_digest: local_meta_digest,
+                expires_at_ms: local_expires,
+            }),
+        )
     }
 }
 
@@ -911,6 +882,7 @@ mod tests {
         let too_many: Vec<EntryDeltaSummary> = (1..=(MAX_DELTA_SUMMARIES_PER_REQUEST + 1))
             .map(|i| EntryDeltaSummary {
                 key: Did::from(i as u32),
+                baseline_digest: [0_u8; 32],
                 element_slots: SlotDigestList::default(),
                 meta_digest: [0_u8; 32],
                 expires_at_ms: 0,
@@ -928,10 +900,9 @@ mod tests {
             rings_codec::serialize(&StorageSyncPurpose::AdditiveRepair).expect("serialize"),
             vec![1]
         );
-        assert_eq!(
-            rings_codec::serialize(&StorageSyncPurpose::DeltaRepair).expect("serialize"),
-            vec![2]
-        );
+        let delta_tag_wire = rings_codec::serialize(&StorageSyncPurpose::DeltaRepair([7_u8; 32]))
+            .expect("serialize");
+        assert_eq!(delta_tag_wire.first().copied(), Some(2));
 
         let rev_offer_wire =
             rings_codec::serialize(&EntrySync::DeltaReverseOffer(DeltaSummaries::default()))

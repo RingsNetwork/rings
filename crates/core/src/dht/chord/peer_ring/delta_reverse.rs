@@ -1,21 +1,22 @@
 #![deny(missing_docs)]
 
-//! Bounded, epoch-correlated delta-request authorization and snapshot helpers for
-//! `AffineStorage` element-level delta sync (#1467).
+//! Bounded, epoch-correlated delta-request authorization, exact baseline-digest delta join,
+//! and forced full-retry tracking for `AffineStorage` element-level delta sync (#1467).
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use super::cooldown_table::TwoTierCooldownTable;
 use super::PeerRing;
 use super::PeerTransitionGuard;
 use super::SendAdmissionToken;
+use crate::algebra::ReconcileItem;
 use crate::dht::chord::storage::StorageKey;
 use crate::dht::entry::AdmittedEntry;
-use crate::dht::entry::ElementDigest;
 use crate::dht::entry::Entry;
 use crate::dht::entry::EntryDeltaSummary;
-use crate::dht::entry::EntryDot;
 use crate::dht::entry::EntryKind;
 use crate::dht::reconcile::DeltaSummaries;
 use crate::dht::reconcile::MAX_DELTA_SUMMARIES_PER_REQUEST;
@@ -26,9 +27,12 @@ use crate::error::Result;
 use crate::fair_admission::Principal;
 use crate::message::yield_core_actor_step;
 
-/// Maximum `(peer, placement_key)` delta baseline records retained simultaneously (supports 16
-/// concurrent 32-key requests without premature eviction).
+/// Maximum `(peer, placement_key)` reverse-delta authorizations retained simultaneously.
 const MAX_DELTA_REVERSE_AUTH: usize = 512;
+/// Maximum `(peer, placement_key)` forced full-retry markers retained simultaneously.
+const MAX_FORCE_FULL_KEYS: usize = 256;
+/// Lifetime (60 s) of one reverse-delta authorization after an admitted `ReconcileDeltaRequest`.
+const DELTA_REVERSE_AUTH_TTL_MS: u128 = 60_000;
 
 impl SendAdmissionToken {
     /// Allocate a token for an authorized direct reverse push to connected `peer`, fenced to
@@ -45,16 +49,30 @@ impl SendAdmissionToken {
     }
 }
 
-/// Lifetime (60 s) of one delta baseline / reverse-delta authorization entry.
-const DELTA_REVERSE_AUTH_TTL_MS: u128 = 60_000;
+impl<
+        const PRIMARY_CAP: usize,
+        const OVERFLOW_CAP: usize,
+        const COOLDOWN_MS: u128,
+        const MAX_PROVISIONAL_MS: u128,
+    > TwoTierCooldownTable<PRIMARY_CAP, OVERFLOW_CAP, COOLDOWN_MS, MAX_PROVISIONAL_MS>
+{
+    /// Remove all confirmed AND provisional cooldown entries for `(peer, key)` without disturbing
+    /// other keys in the same send (#1467).
+    pub(super) fn clear_key(&mut self, peer: Did, key: Did) {
+        self.primary.retain(|&(p, k, _), _| (p, k) != (peer, key));
+        self.overflow.retain(|&(p, k, _), _| (p, k) != (peer, key));
+        self.overflow_order
+            .retain(|&(_, (p, k, _))| (p, k) != (peer, key));
+        self.pending_by_key
+            .retain(|&(p, k, _), _| (p, k) != (peer, key));
+        self.pending_index.retain(|_, send| {
+            send.keys.retain(|&(p, k, _)| (p, k) != (peer, key));
+            !send.keys.is_empty()
+        });
+    }
+}
 
-/// One per-actor element attribution `(ElementDigest, actor, EntryDot)` from a summarized baseline.
-pub(crate) type BaselineAttribution = (ElementDigest, Did, EntryDot);
-
-/// Summarized placement key paired with its carrier DID and per-actor baseline attributions.
-pub(crate) type SummarizedBaseline = (Did, Did, Vec<BaselineAttribution>);
-
-/// Single authorized `(peer, placement_key)` delta baseline record bound to `owner_epoch` and its
+/// Single authorized `(peer, placement_key)` reverse-delta slot bound to `owner_epoch` and its
 /// outbound [`SendAdmissionToken`].
 #[derive(Clone, Debug)]
 struct DeltaReverseAuthEntry {
@@ -62,40 +80,28 @@ struct DeltaReverseAuthEntry {
     owner_epoch: u64,
     /// Monotonic clock reading (ms) when the record was created.
     recorded_at_ms: u128,
-    /// Outbound send admission token: reverse-offer authorization requires `is_admitted() && !is_cancelled()`.
+    /// Outbound send admission token: authorization requires `is_admitted() && !is_cancelled()`.
     token: Arc<SendAdmissionToken>,
 }
 
-/// Per-`(peer, carrier_did)` baseline attributions recorded when sending a delta summary.
-#[derive(Clone, Debug)]
-struct DeltaBaselineEntry {
-    /// Monotonic clock reading (ms) when the baseline was recorded.
-    recorded_at_ms: u128,
-    /// Outbound send admission token (revoked if cancelled).
-    token: Arc<SendAdmissionToken>,
-    /// Per-actor `(ElementDigest, actor, EntryDot)` attributions present when summarized.
-    attributions: Vec<BaselineAttribution>,
-}
-
-/// Bounded FIFO table correlating both:
-/// 1. Inbound [`EntrySync::DeltaReverseOffer`]s strictly with wire-admitted
-///    [`EntrySyncReport::ReconcileDeltaRequest`]s (keyed by `(peer, placement_key)`), and
-/// 2. Inbound `DeltaRepair` pushes (both forward and reverse) strictly with their summarized
-///    per-actor baseline attributions (keyed by `(peer, carrier_did)`) (#1467).
+/// Bounded FIFO table correlating inbound [`EntrySync::DeltaReverseOffer`]s strictly with
+/// wire-admitted [`EntrySyncReport::ReconcileDeltaRequest`]s and tracking per-key forced full
+/// retries after rejected deltas (#1467).
 #[derive(Debug, Default)]
 pub(super) struct DeltaReverseAuth {
     /// Active `(peer, placement_key)` reverse-offer authorizations.
     entries: BTreeMap<(Did, Did), DeltaReverseAuthEntry>,
     /// FIFO insertion order for `entries`.
     order: VecDeque<(Did, Did)>,
-    /// Active `(peer, carrier_did)` baseline attributions for forward & reverse `DeltaRepair`.
-    baselines: BTreeMap<(Did, Did), DeltaBaselineEntry>,
-    /// FIFO insertion order for `baselines`.
-    baseline_order: VecDeque<(Did, Did)>,
+    /// `(peer, placement_key)` pairs whose last `DeltaRepair` was rejected due to baseline drift
+    /// and whose next reconcile request must omit the summary to pull a guaranteed full copy.
+    force_full_next: BTreeSet<(Did, Did)>,
+    /// FIFO insertion order for `force_full_next`.
+    force_full_order: VecDeque<(Did, Did)>,
 }
 
 impl DeltaReverseAuth {
-    /// Evict expired or cancelled entries lazily at `now_ms`.
+    /// Evict expired or cancelled authorizations lazily at `now_ms`.
     fn prune_expired(&mut self, now_ms: u128) {
         self.entries.retain(|_, entry| {
             !entry.token.is_cancelled()
@@ -103,73 +109,42 @@ impl DeltaReverseAuth {
                 && now_ms.saturating_sub(entry.recorded_at_ms) < DELTA_REVERSE_AUTH_TTL_MS
         });
         self.order.retain(|k| self.entries.contains_key(k));
-        self.baselines.retain(|_, entry| {
-            !entry.token.is_cancelled()
-                && now_ms >= entry.recorded_at_ms
-                && now_ms.saturating_sub(entry.recorded_at_ms) < DELTA_REVERSE_AUTH_TTL_MS
-        });
-        self.baseline_order
-            .retain(|k| self.baselines.contains_key(k));
     }
 
-    /// Record `(peer, placement_key, carrier_did)` baselines at `owner_epoch` bound to `token`.
-    fn record(
+    /// Authorize `(peer, key)` at `owner_epoch` bound to `token`.
+    fn authorize(
         &mut self,
         peer: Did,
-        baselines: Vec<SummarizedBaseline>,
+        keys: &[Did],
         owner_epoch: u64,
         token: &Arc<SendAdmissionToken>,
-        authorizes_reverse_offer: bool,
         now_ms: u128,
     ) {
         self.prune_expired(now_ms);
         if token.is_cancelled() {
             return;
         }
-        for (placement_key, carrier_did, attributions) in baselines {
-            if authorizes_reverse_offer {
-                let slot = (peer, placement_key);
-                let existed = self
-                    .entries
-                    .insert(slot, DeltaReverseAuthEntry {
-                        owner_epoch,
-                        recorded_at_ms: now_ms,
-                        token: Arc::clone(token),
-                    })
-                    .is_some();
-                if !existed {
-                    if self.entries.len() > MAX_DELTA_REVERSE_AUTH {
-                        while let Some(oldest) = self.order.pop_front() {
-                            if self.entries.remove(&oldest).is_some()
-                                && self.entries.len() <= MAX_DELTA_REVERSE_AUTH
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    self.order.push_back(slot);
-                }
-            }
-            let base_slot = (peer, carrier_did);
+        for &key in keys {
+            let slot = (peer, key);
             let existed = self
-                .baselines
-                .insert(base_slot, DeltaBaselineEntry {
+                .entries
+                .insert(slot, DeltaReverseAuthEntry {
+                    owner_epoch,
                     recorded_at_ms: now_ms,
                     token: Arc::clone(token),
-                    attributions,
                 })
                 .is_some();
             if !existed {
-                if self.baselines.len() > MAX_DELTA_REVERSE_AUTH {
-                    while let Some(oldest) = self.baseline_order.pop_front() {
-                        if self.baselines.remove(&oldest).is_some()
-                            && self.baselines.len() <= MAX_DELTA_REVERSE_AUTH
+                if self.entries.len() > MAX_DELTA_REVERSE_AUTH {
+                    while let Some(oldest) = self.order.pop_front() {
+                        if self.entries.remove(&oldest).is_some()
+                            && self.entries.len() <= MAX_DELTA_REVERSE_AUTH
                         {
                             break;
                         }
                     }
                 }
-                self.baseline_order.push_back(base_slot);
+                self.order.push_back(slot);
             }
         }
     }
@@ -185,35 +160,45 @@ impl DeltaReverseAuth {
         })
     }
 
-    /// Look up the summarized per-actor baseline attributions for `(peer, carrier_did)` if active.
-    fn baseline_for(
-        &mut self,
-        peer: Did,
-        carrier_did: Did,
-        now_ms: u128,
-    ) -> Option<Vec<BaselineAttribution>> {
-        self.prune_expired(now_ms);
-        self.baselines
-            .get(&(peer, carrier_did))
-            .map(|entry| entry.attributions.clone())
+    /// Mark `(peer, key)` to omit its delta summary on the next reconcile request (forcing a full
+    /// `AdditiveRepair`), bounded to [`MAX_FORCE_FULL_KEYS`].
+    fn mark_force_full(&mut self, peer: Did, key: Did) {
+        let slot = (peer, key);
+        if self.force_full_next.insert(slot) {
+            if self.force_full_next.len() > MAX_FORCE_FULL_KEYS {
+                while let Some(oldest) = self.force_full_order.pop_front() {
+                    if self.force_full_next.remove(&oldest)
+                        && self.force_full_next.len() <= MAX_FORCE_FULL_KEYS
+                    {
+                        break;
+                    }
+                }
+            }
+            self.force_full_order.push_back(slot);
+        }
+    }
+
+    /// Consume and return whether `(peer, key)` must skip delta summarization on this request.
+    fn take_force_full(&mut self, peer: Did, key: Did) -> bool {
+        self.force_full_next.remove(&(peer, key))
     }
 }
 
 impl PeerRing {
-    /// Build bounded, clock-fenced [`DeltaSummaries`] and per-actor baseline attributions for at
-    /// most [`MAX_DELTA_SUMMARIES_PER_REQUEST`] candidate `EntryKind::Data` placements in `keys` (#1467).
+    /// Build bounded, clock-fenced [`DeltaSummaries`] for at most
+    /// [`MAX_DELTA_SUMMARIES_PER_REQUEST`] candidate `EntryKind::Data` placements in `keys` (#1467).
     ///
-    /// Verifies that the raw element side (`self.storage`) is live (so removal-only baselines omit
-    /// their summary and fall back to full `AdditiveRepair`), then summarizes the **complete** live
-    /// carrier (including removal-side registers, tombstones, and their proofs) so asymmetric edges
-    /// also propagate removal metadata.
+    /// Skips any key marked `force_full_next` (forcing a guaranteed full `AdditiveRepair` retry)
+    /// and any key whose raw element side (`self.storage`) is missing/expired, then summarizes
+    /// the complete live carrier (including removal-side registers, tombstones, and proofs).
     pub(crate) async fn delta_summaries_for_keys(
         &self,
+        peer: Did,
         keys: &[Did],
         now_ms: u128,
-    ) -> Result<(DeltaSummaries, Vec<SummarizedBaseline>)> {
+    ) -> Result<DeltaSummaries> {
         if keys.is_empty() {
-            return Ok((DeltaSummaries::default(), Vec::new()));
+            return Ok(DeltaSummaries::default());
         }
         let read_now_ms = self.read_epoch_ms_for(now_ms);
         let mut sorted_keys: Vec<Did> = keys.to_vec();
@@ -221,8 +206,15 @@ impl PeerRing {
         sorted_keys.dedup();
         sorted_keys.truncate(MAX_DELTA_SUMMARIES_PER_REQUEST);
         let mut out: Vec<EntryDeltaSummary> = Vec::with_capacity(sorted_keys.len());
-        let mut baselines: Vec<SummarizedBaseline> = Vec::with_capacity(sorted_keys.len());
         for key in sorted_keys {
+            let force_full = self
+                .delta_reverse_auth
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?
+                .take_force_full(peer, key);
+            if force_full {
+                continue;
+            }
             let slot = StorageKey::new(EntryKind::Data, key);
             let slot_key = slot.to_string();
             let Some(elem) = self.storage.get(&slot_key).await? else {
@@ -235,66 +227,29 @@ impl PeerRing {
             if had_elements && elem.retired_at(read_now_ms).data.is_empty() {
                 continue;
             }
-            // Summarize the complete carrier (element side + removal side) so registers and
-            // tombstones are reflected in `meta_digest`.
             let Some(complete) = self.live_storage_entry(slot, read_now_ms).await? else {
                 continue;
             };
             if let Some(summary) = complete.delta_summary(key)? {
-                let attributions = complete.baseline_attributions()?;
                 out.push(summary);
-                baselines.push((key, complete.did, attributions));
             }
             yield_core_actor_step().await;
         }
-        Ok((
-            DeltaSummaries::try_from_sorted(out).unwrap_or_default(),
-            baselines,
-        ))
+        Ok(DeltaSummaries::try_from_sorted(out).unwrap_or_default())
     }
 
-    /// Record that an outbound [`EntrySyncReport::ReconcileDeltaRequest`] carrying `baselines` was
-    /// queued under `token` for `peer` at `owner_epoch`; authorizes both matching reverse delta
-    /// offers (once `token.is_admitted()`) and baseline verification on inbound forward `DeltaRepair`.
+    /// Record that an outbound [`EntrySyncReport::ReconcileDeltaRequest`] carrying summaries for
+    /// `keys` was queued under `token` for `peer` at `owner_epoch`; reverse eligibility takes
+    /// effect only once `token.is_admitted()` holds and is revoked if `token` is cancelled.
     pub(crate) fn authorize_delta_reverse_keys(
         &self,
         peer: Did,
-        baselines: Vec<SummarizedBaseline>,
+        keys: &[Did],
         owner_epoch: u64,
         token: &Arc<SendAdmissionToken>,
         now_ms: u128,
     ) -> Result<()> {
-        self.record_delta_baselines(peer, baselines, owner_epoch, token, true, now_ms)
-    }
-
-    /// Record responder-side baseline attributions for an outbound [`EntrySync::DeltaReverseOffer`]
-    /// so inbound reverse `DeltaRepair` pushes verify semantic dominance against the exact baseline
-    /// offered (without authorizing chained reverse offers).
-    pub(crate) fn record_reverse_offer_baselines(
-        &self,
-        peer: Did,
-        baselines: Vec<SummarizedBaseline>,
-        owner_epoch: Option<u64>,
-        token: &Arc<SendAdmissionToken>,
-        now_ms: u128,
-    ) -> Result<()> {
-        let Some(epoch) = owner_epoch else {
-            return Ok(());
-        };
-        self.record_delta_baselines(peer, baselines, epoch, token, false, now_ms)
-    }
-
-    /// Shared helper recording delta baselines into [`DeltaReverseAuth`].
-    fn record_delta_baselines(
-        &self,
-        peer: Did,
-        baselines: Vec<SummarizedBaseline>,
-        owner_epoch: u64,
-        token: &Arc<SendAdmissionToken>,
-        authorizes_reverse_offer: bool,
-        now_ms: u128,
-    ) -> Result<()> {
-        if baselines.is_empty() || token.is_cancelled() {
+        if keys.is_empty() || token.is_cancelled() {
             return Ok(());
         }
         if self.active_peer_topology_epoch(peer)? != Some(owner_epoch) {
@@ -304,32 +259,24 @@ impl PeerRing {
         self.delta_reverse_auth
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record(
-                peer,
-                baselines,
-                owner_epoch,
-                token,
-                authorizes_reverse_offer,
-                mono_ms,
-            );
+            .authorize(peer, keys, owner_epoch, token, mono_ms);
         Ok(())
     }
 
-    /// Atomically verify under ONE `storage_transition` lock that:
-    /// 1. An active baseline record exists for `(sender, key)`,
-    /// 2. The raw element side (`self.storage`) is still live at `read_now_ms`, and
-    /// 3. The complete local carrier semantically dominates every summarized `(ElementDigest, actor, dot)`
-    ///    attribution.
+    /// Atomically verify under ONE `storage_transition` lock that the local complete carrier at
+    /// `key` still has an intact live element side AND matches the exact 32-byte `baseline_digest`
+    /// echoed by `StorageSyncPurpose::DeltaRepair(baseline_digest)`, then join `admitted` under
+    /// that same lock (#1467).
     ///
-    /// Joins `admitted` under that same lock (#1467).
-    ///
-    /// On failure, clears any confirmed or provisional `(sender, key)` divergent-pull cooldown so
-    /// the next sketch immediately requests a full `AdditiveRepair` without disturbing other keys.
+    /// If the baseline changed, expired, or was evicted in flight, rejects without persisting,
+    /// clears both confirmed and provisional `(sender, key)` divergent-pull cooldowns, and marks
+    /// `(sender, key)` for an immediate full `AdditiveRepair` on the next reconcile sketch.
     pub(crate) async fn join_admitted_delta_entry(
         &self,
         now_ms: u128,
         sender: Did,
         key: Did,
+        baseline_digest: [u8; 32],
         admitted: AdmittedEntry,
         introducer: Principal,
     ) -> Result<Option<Entry>> {
@@ -343,42 +290,34 @@ impl PeerRing {
         let slot = StorageKey::new(EntryKind::Data, key);
         let slot_key = slot.to_string();
         let read_now_ms = self.read_epoch_ms_for(now_ms);
-        let carrier_did = admitted.as_entry().did;
-        let expected = self
-            .delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .baseline_for(sender, carrier_did, read_now_ms);
         let _transition = crate::utils::SlowLockGuard::acquire(
             "PeerRing::storage_transition",
             self.storage_transition.lock(),
         )
         .await;
-        let baseline_ok = match (expected, self.storage.get(&slot_key).await?) {
-            (Some(attributions), Some(existing_elem))
+        let baseline_matches = match (
+            self.storage.get(&slot_key).await?,
+            store.get(&slot_key).await?,
+        ) {
+            (Some(existing_elem), Some(complete))
                 if existing_elem.is_live_at(read_now_ms)
                     && existing_elem.did == admitted.as_entry().did =>
             {
-                let had_elements = !existing_elem.data.is_empty();
-                let elem_non_empty =
-                    !had_elements || !existing_elem.retired_at(read_now_ms).data.is_empty();
-                if !elem_non_empty {
-                    false
-                } else if let Some(complete) = store.get(&slot_key).await? {
-                    let retired_complete = complete.retired_at(read_now_ms);
-                    retired_complete.dominates_baseline(&attributions)?
-                } else {
-                    false
-                }
+                let retired_complete = complete.retired_at(read_now_ms);
+                ReconcileItem::of_entry(key, &retired_complete)?.digest == baseline_digest
             }
             _ => false,
         };
-        if !baseline_ok {
+        if !baseline_matches {
             self.reconcile_cooldowns
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?
                 .divergent_pulls
                 .clear_key(sender, key);
+            self.delta_reverse_auth
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?
+                .mark_force_full(sender, key);
             return Ok(None);
         }
         let stored = super::super::storage::join_live_entry(
@@ -470,15 +409,15 @@ mod tests {
     const TEST_NET: u32 = 1;
     const BASE_MS: u128 = 1_700_000_000_000;
 
-    fn signed_data_entry_with_key(
+    fn signed_data_entry(
         topic: &str,
         payload: &[u8],
-        seckey: &SecretKey,
         now_ms: u128,
         lifetime_ms: u128,
     ) -> Result<Entry> {
+        let seckey = SecretKey::random();
         let actor: Did = seckey.address().into();
-        let delegatee = DelegateeKey::new_with_seckey_at(seckey, u64::MAX / 2, 0)?;
+        let delegatee = DelegateeKey::new_with_seckey_at(&seckey, u64::MAX / 2, 0)?;
         let mut raw = Entry::new(
             Entry::gen_did(topic)?,
             vec![Bytes::copy_from_slice(payload)],
@@ -492,15 +431,6 @@ mod tests {
             EntryOperation::Extend(entry) => Ok(entry),
             _ => unreachable!("extend stays extend"),
         }
-    }
-
-    fn signed_data_entry(
-        topic: &str,
-        payload: &[u8],
-        now_ms: u128,
-        lifetime_ms: u128,
-    ) -> Result<Entry> {
-        signed_data_entry_with_key(topic, payload, &SecretKey::random(), now_ms, lifetime_ms)
     }
 
     #[tokio::test]
@@ -531,17 +461,11 @@ mod tests {
         // 2. Unadmitted token (queued but never sent) must NOT authorize reverse offers.
         let owner_epoch = ring.peer_topology_epoch(peer_did)?;
         let token = Arc::new(SendAdmissionToken::for_peer_epoch(peer_did, owner_epoch));
-        let (summaries, baselines) = ring
-            .delta_summaries_for_keys(&[key], BASE_MS + 1_000)
+        let summaries = ring
+            .delta_summaries_for_keys(peer_did, &[key], BASE_MS + 1_000)
             .await?;
         assert_eq!(summaries.len(), 1);
-        ring.authorize_delta_reverse_keys(
-            peer_did,
-            baselines,
-            owner_epoch,
-            &token,
-            BASE_MS + 1_000,
-        )?;
+        ring.authorize_delta_reverse_keys(peer_did, &[key], owner_epoch, &token, BASE_MS + 1_000)?;
         let guard_unadmitted = ring.watch_peer_transitions(peer_did)?;
         assert!(ring
             .snapshot_for_delta_reverse_offer(
@@ -598,7 +522,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_join_admitted_delta_entry_rejects_lost_attribution_and_clears_confirmed_cooldown(
+    async fn test_join_admitted_delta_entry_enforces_exact_baseline_clears_provisional_cooldown_and_forces_full_retry(
     ) -> Result<()> {
         let sender = Did::from(0x22_u32);
         let ring = PeerRing::new_with_storage(
@@ -606,64 +530,85 @@ mod tests {
             3,
             Box::new(crate::storage::MemStorage::new()),
         );
-        let topic = "delta-lost-attr";
-        let key_a = SecretKey::random();
-        let key_b = SecretKey::random();
-        let elem_a = signed_data_entry_with_key(topic, b"shared-val", &key_a, BASE_MS, 60_000)?;
-        let elem_b =
-            signed_data_entry_with_key(topic, b"shared-val", &key_b, BASE_MS + 100, 60_000)?;
-        let both = elem_a.join(elem_b)?;
-        let key = both.did;
-        let slot_key = StorageKey::new(EntryKind::Data, key).to_string();
+        let topic = "delta-exact-baseline";
+        let base_a = signed_data_entry(topic, b"elem-a", BASE_MS, 60_000)?;
+        let key = base_a.did;
+        let other_key = Did::from(0x99_u32);
 
-        // Store multi-author `{A, B}` on `shared-val`, summarize it, and record a confirmed cooldown.
         ring.join_admitted_storage_entry(
-            BASE_MS + 200,
+            BASE_MS,
             key,
-            both.validate_admissible_at(BASE_MS + 200, TEST_NET)?,
+            base_a.validate_admissible_at(BASE_MS, TEST_NET)?,
             Principal::Local,
         )
         .await?;
+        let summaries = ring
+            .delta_summaries_for_keys(sender, &[key], BASE_MS + 500)
+            .await?;
+        let exact_digest = summaries.get(key).expect("summary present").baseline_digest;
+
+        // Arm a provisional (unsettled) divergent-pull cooldown covering both `key` and `other_key`.
         let owner_epoch = ring.peer_topology_epoch(sender)?;
-        let token = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
-        token.mark_admitted();
-        let (_, baselines) = ring.delta_summaries_for_keys(&[key], BASE_MS + 500).await?;
-        ring.authorize_delta_reverse_keys(sender, baselines, owner_epoch, &token, BASE_MS + 500)?;
+        let pending_tok = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
         let sample = ring.cooldown_clock_reading(BASE_MS + 500);
         ring.reconcile_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record_divergent_pulls(sender, &[key], sample, owner_epoch, None);
-        assert!(ring.is_divergent_reconcile_pull_cooled_down(sender, key, None, BASE_MS + 600)?);
+            .record_divergent_pulls(
+                sender,
+                &[key, other_key],
+                sample,
+                owner_epoch,
+                Some(&pending_tok),
+            );
 
-        // Evict and recreate with ONLY actor A's attribution (actor B's attribution was lost!).
-        ring.storage.remove(&slot_key).await?;
-        ring.join_admitted_storage_entry(
-            BASE_MS + 800,
-            key,
-            elem_a.validate_admissible_at(BASE_MS + 800, TEST_NET)?,
-            Principal::Local,
-        )
-        .await?;
-
+        // 1. Mismatched baseline digest must be rejected, clear provisional cooldown for `key`
+        //    (preserving `other_key`), and force the next `delta_summaries_for_keys` to omit `key`.
         let delta_c = signed_data_entry(topic, b"elem-c", BASE_MS + 1_000, 60_000)?;
         assert!(ring
             .join_admitted_delta_entry(
                 BASE_MS + 1_000,
                 sender,
                 key,
-                delta_c.validate_admissible_at(BASE_MS + 1_000, TEST_NET)?,
+                [0xAA; 32],
+                delta_c
+                    .clone()
+                    .validate_admissible_at(BASE_MS + 1_000, TEST_NET)?,
                 Principal::Local,
             )
             .await?
             .is_none());
-        // Confirmed cooldown for `(sender, key)` must be cleared immediately for full retry.
         assert!(!ring.is_divergent_reconcile_pull_cooled_down(
             sender,
             key,
             None,
             BASE_MS + 1_000
         )?);
+        assert!(ring.is_divergent_reconcile_pull_cooled_down(
+            sender,
+            other_key,
+            None,
+            BASE_MS + 1_000
+        )?);
+        // Next summary call must omit `key` (forcing full `AdditiveRepair`), then resume normally.
+        assert!(ring
+            .delta_summaries_for_keys(sender, &[key], BASE_MS + 1_100)
+            .await?
+            .is_empty());
+
+        // 2. Exact baseline digest succeeds and joins `elem-c` into `elem-a`.
+        let joined = ring
+            .join_admitted_delta_entry(
+                BASE_MS + 1_200,
+                sender,
+                key,
+                exact_digest,
+                delta_c.validate_admissible_at(BASE_MS + 1_200, TEST_NET)?,
+                Principal::Local,
+            )
+            .await?
+            .expect("exact baseline digest must persist delta");
+        assert_eq!(joined.data.len(), 2);
         Ok(())
     }
 }

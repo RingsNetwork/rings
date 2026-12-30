@@ -324,7 +324,7 @@ const fn survives_prune(sent_at_ms: u128, now_ms: u128, cooldown_ms: u128) -> bo
 /// bridge). Pending-only detached reservations live exclusively in `pending_index` /
 /// `pending_by_key` until `confirm_send` so unconfirmed sends never occupy or evict confirmed slots.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CooldownEntry {
+pub(super) struct CooldownEntry {
     /// Globally unique peer topology epoch for this confirmed cooldown.
     owner_epoch: u64,
     /// Optional forwarding hop `(hop_did, hop_epoch)` that carried this confirmed stamp.
@@ -398,7 +398,7 @@ type CooldownKey = (Did, Did, Option<Did>);
 /// Indexed metadata for one pending detached send so `confirm_send` can promote its cooldown
 /// timestamp even if >4 overlapping sends evicted its provisional slot.
 #[derive(Clone, Debug)]
-struct IndexedProvisionalSend {
+pub(super) struct IndexedProvisionalSend {
     /// Immutable monotonic elapsed-clock timestamp (ms) when this send was first recorded.
     started_at_ms: u128,
     /// Monotonic elapsed-clock timestamp (ms) when the send was recorded or refreshed.
@@ -410,7 +410,7 @@ struct IndexedProvisionalSend {
     /// Optional forwarding hop `(hop_did, hop_epoch)` captured before dispatch.
     hop_epoch: Option<(Did, u64)>,
     /// All `(peer, placement_key, hop)` entries armed by this send.
-    keys: Vec<CooldownKey>,
+    pub(super) keys: Vec<CooldownKey>,
 }
 
 impl IndexedProvisionalSend {
@@ -442,16 +442,16 @@ pub(super) struct TwoTierCooldownTable<
     const MAX_PROVISIONAL_MS: u128,
 > {
     /// Scan-resistant primary cooldown map.
-    primary: BTreeMap<CooldownKey, CooldownEntry>,
+    pub(super) primary: BTreeMap<CooldownKey, CooldownEntry>,
     /// Lower bound on the earliest `now_ms` at which any `primary` entry can expire (`None` = unknown).
     primary_next_expiry_ms: Option<u128>,
     /// Key-specific FIFO overflow cooldown map used when `primary` is saturated.
-    overflow: BTreeMap<CooldownKey, CooldownEntry>,
+    pub(super) overflow: BTreeMap<CooldownKey, CooldownEntry>,
     /// Lower bound on the earliest `now_ms` at which any `overflow` entry can expire (`None` = unknown).
     overflow_next_expiry_ms: Option<u128>,
     /// Generational LRU queue bounding `overflow` in amortized O(1) while moving refreshed hot
     /// keys to the back so a 512-key batch never evicts its own newly confirmed cooldowns.
-    overflow_order: VecDeque<(u64, CooldownKey)>,
+    pub(super) overflow_order: VecDeque<(u64, CooldownKey)>,
     /// Monotonic generation counter stamped on overflow inserts and refreshes.
     overflow_gen: u64,
     /// Index from pending detached `send_id` to its recorded cooldown keys and timestamp.
@@ -459,10 +459,10 @@ pub(super) struct TwoTierCooldownTable<
     /// Preserved until terminal settlement (`confirm_send`, `revoke_send`, or `clear_peers`),
     /// guaranteed drop-safe by `DetachedSendWatchGuard` so slow multi-frame transfers (>30 s) are
     /// never prematurely evicted before completion.
-    pending_index: BTreeMap<u64, IndexedProvisionalSend>,
+    pub(super) pending_index: BTreeMap<u64, IndexedProvisionalSend>,
     /// Per-key timestamp-ordered set of still-pending `(sent_at_ms, send_id)` tuples so
     /// `is_active` checks only the newest pending witness in O(log P) without linear scans.
-    pending_by_key: BTreeMap<CooldownKey, BTreeSet<(u128, u64)>>,
+    pub(super) pending_by_key: BTreeMap<CooldownKey, BTreeSet<(u128, u64)>>,
 }
 
 impl<
@@ -526,14 +526,6 @@ impl<
             }
         });
         self.primary_next_expiry_ms = earliest;
-    }
-
-    /// Remove all primary and overflow cooldown entries for `(peer, key)`.
-    pub(super) fn clear_key(&mut self, peer: Did, key: Did) {
-        self.primary.retain(|&(p, k, _), _| (p, k) != (peer, key));
-        self.overflow.retain(|&(p, k, _), _| (p, k) != (peer, key));
-        self.overflow_order
-            .retain(|&(_, (p, k, _))| (p, k) != (peer, key));
     }
 
     /// Remove all entries belonging to or routed via any peer in `peers` in a single pass per tier.
