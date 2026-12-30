@@ -207,9 +207,11 @@ pub enum EntrySync {
 }
 
 impl EntrySync {
-    /// Return the [`StorageSyncDestination`] of [`Self::Push`], or `None` for reconcile offers.
+    /// Return the [`StorageSyncDestination`] of [`Self::Push`] for routed storage-sync permits, or
+    /// `None` for direct epoch-fenced `DeltaRepair` pushes and reconcile offers (#1467).
     pub(crate) const fn storage_sync_destination(&self) -> Option<StorageSyncDestination> {
         match self {
+            Self::Push(push) if push.purpose.is_delta() => None,
             Self::Push(push) => Some(push.destination),
             Self::ReconcileSketch(_) | Self::DeltaReverseOffer(_) => None,
         }

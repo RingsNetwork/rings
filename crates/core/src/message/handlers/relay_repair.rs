@@ -177,6 +177,7 @@ pub(super) async fn handle_reconcile_sketch(
             origin,
             &summarized_keys,
             ingested.origin_epoch,
+            &token,
             context.now_ms(),
         )?;
     }
@@ -591,11 +592,23 @@ async fn dispatch_reverse_delta_copies(
             continue;
         }
         let tracked_egress = egress.with_admission_token(&token);
-        let outcome = handler
-            .transport
-            .send_storage_sync_or_defer(push, &tracked_egress, "delta_reverse_offer_answer")
-            .await?;
-        if matches!(outcome, StorageSyncOutcome::Sent(_)) {
+        let sent = if push.purpose.is_delta() {
+            // Direct epoch-fenced delivery for `DeltaRepair` so asymmetric edges (where `origin`
+            // is directly connected but not registered in local routing tables) still converge (#1467).
+            tracked_egress
+                .send_direct_message(Message::EntrySync(EntrySync::Push(push)), origin)
+                .await
+                .is_ok()
+        } else {
+            matches!(
+                handler
+                    .transport
+                    .send_storage_sync_or_defer(push, &tracked_egress, "delta_reverse_offer_answer")
+                    .await?,
+                StorageSyncOutcome::Sent(_)
+            )
+        };
+        if sent {
             pre_queue_guard.disarm();
         }
         if has_next {

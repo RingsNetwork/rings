@@ -444,12 +444,27 @@ impl<'data> StorageSyncBatch<'data> {
             None
         };
 
-        match transport
-            .dht
-            .join_admitted_storage_entry(self.now_ms, key, admitted, self.introducer)
-            .await
-        {
-            Ok(stored) => {
+        let persist_res = if self.purpose.is_delta() {
+            transport
+                .dht
+                .join_admitted_delta_entry(self.now_ms, key, admitted, self.introducer)
+                .await
+        } else {
+            transport
+                .dht
+                .join_admitted_storage_entry(self.now_ms, key, admitted, self.introducer)
+                .await
+                .map(Some)
+        };
+
+        match persist_res {
+            Ok(None) => {
+                // Baseline carrier expired or was evicted before this `DeltaRepair` arrived:
+                // drop the partial delta without persisting so the next sketch pulls the full
+                // carrier immediately as a missing key (#1467).
+                self.accepted.remove(self.persist_index);
+            }
+            Ok(Some(stored)) => {
                 if let Some(remote_digest) = remote_digest {
                     let stored_digest = ReconcileItem::of_entry(key, &stored)?.digest;
                     if stored_digest != remote_digest {
