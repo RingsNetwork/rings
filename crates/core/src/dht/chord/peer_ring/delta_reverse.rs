@@ -26,6 +26,21 @@ use crate::message::yield_core_actor_step;
 
 /// Maximum `(peer, placement_key)` reverse-delta authorizations retained simultaneously.
 const MAX_DELTA_REVERSE_AUTH: usize = 512;
+
+impl SendAdmissionToken {
+    /// Allocate a token for an authorized direct reverse push to connected `peer`, fenced to
+    /// `(peer, epoch)` without requiring a routed topology entry (#1467).
+    pub(crate) fn for_direct_reverse_push(peer: Did, epoch: u64) -> Self {
+        let mut token = Self::for_peer_epoch(peer, epoch);
+        token.direct_peer_epoch_only = true;
+        token
+    }
+
+    /// Return whether this token requests a direct `PeerEpoch` permit instead of `StorageSyncRoute`.
+    pub(crate) const fn is_direct_peer_epoch_only(&self) -> bool {
+        self.direct_peer_epoch_only
+    }
+}
 /// Lifetime (60 s) of one reverse-delta authorization after an admitted `ReconcileDeltaRequest`.
 const DELTA_REVERSE_AUTH_TTL_MS: u128 = 60_000;
 
@@ -170,10 +185,13 @@ impl PeerRing {
         Ok(())
     }
 
-    /// Persist an admitted `DeltaRepair` entry ONLY when a live baseline carrier still occupies
-    /// `key` at `now_ms`; if the baseline expired or was evicted while the delta was in flight,
-    /// skip persistence and return `Ok(None)` so the next sketch treats `key` as missing and pulls
-    /// the full carrier immediately without divergent-pull cooldown delay (#1467).
+    /// Atomically verify that a live element-side baseline carrier still occupies `key` at
+    /// `read_now_ms` and join `admitted` under ONE `storage_transition` lock (#1467).
+    ///
+    /// Rejects (returns `Ok(None)`) when the element side is absent, expired, replaced by a
+    /// different carrier DID, evicted leaving only a `RemovalRecord`, or has had all of its
+    /// elements retired by the element horizon, so the next sketch treats `key` as missing and
+    /// pulls the full carrier immediately without installing a partial delta.
     pub(crate) async fn join_admitted_delta_entry(
         &self,
         now_ms: u128,
@@ -187,17 +205,35 @@ impl PeerRing {
                 .await
                 .map(Some);
         }
+        let store = self.carrier_store_for_write(EntryKind::Data)?;
+        let slot = StorageKey::new(EntryKind::Data, key);
+        let slot_key = slot.to_string();
         let read_now_ms = self.read_epoch_ms_for(now_ms);
-        let has_live_baseline = self
-            .live_storage_entry(StorageKey::new(EntryKind::Data, key), read_now_ms)
-            .await?
-            .is_some();
-        if !has_live_baseline {
+        let _transition = crate::utils::SlowLockGuard::acquire(
+            "PeerRing::storage_transition",
+            self.storage_transition.lock(),
+        )
+        .await;
+        let Some(existing_elem) = self.storage.get(&slot_key).await? else {
+            return Ok(None);
+        };
+        if !existing_elem.is_live_at(read_now_ms) || existing_elem.did != admitted.as_entry().did {
             return Ok(None);
         }
-        self.join_admitted_storage_entry(now_ms, key, admitted, introducer)
-            .await
-            .map(Some)
+        if !existing_elem.data.is_empty() && existing_elem.retired_at(read_now_ms).data.is_empty() {
+            return Ok(None);
+        }
+        let stored = super::super::storage::join_live_entry(
+            &store,
+            &slot_key,
+            admitted,
+            introducer,
+            read_now_ms,
+        )
+        .await?;
+        self.observe_admitted_entry_hlc(&stored);
+        self.note_storage_custody_write(slot)?;
+        Ok(Some(stored))
     }
 
     /// Snapshot only the authorized, clock-fenced `EntryKind::Data` placements for answering an

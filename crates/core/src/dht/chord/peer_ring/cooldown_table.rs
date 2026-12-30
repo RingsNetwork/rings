@@ -66,6 +66,8 @@ pub(crate) struct SendAdmissionToken {
     expected_peer_epoch: Option<PeerEpochFence>,
     /// `0` = pending, `1` = admitted (succeeded), `2` = cancelled/failed.
     state: AtomicU8,
+    /// When set, use direct `ChunkSendPermit::PeerEpoch` instead of `StorageSyncRoute` (#1467).
+    pub(super) direct_peer_epoch_only: bool,
 }
 
 impl SendAdmissionToken {
@@ -100,6 +102,7 @@ impl SendAdmissionToken {
             id: NEXT_SEND_ADMISSION_ID.fetch_add(1, Ordering::Relaxed),
             expected_peer_epoch,
             state: AtomicU8::new(Self::PENDING),
+            direct_peer_epoch_only: false,
         }
     }
 

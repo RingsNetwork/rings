@@ -559,13 +559,13 @@ async fn dispatch_reverse_delta_copies(
             return Ok(());
         }
         let mut push = EntrySyncPush::from_delivery(delivery);
-        let Some((token, _hop_guard)) =
-            handler
-                .transport
-                .fenced_push_token(origin, owner_epoch, push.destination)?
-        else {
-            continue;
-        };
+        // Authorized reverse copies (both `DeltaRepair` and `FallbackFull` `AdditiveRepair`) are
+        // sent directly to connected `origin` under an epoch-fenced direct permit so asymmetric
+        // edges without `origin` in local routing tables still converge (#1467).
+        let token = Arc::new(crate::dht::SendAdmissionToken::for_direct_reverse_push(
+            origin,
+            owner_epoch,
+        ));
         let mut pre_queue_guard = handler.dht.detached_send_watch_guard(
             origin,
             uuid::Uuid::nil(),
@@ -592,23 +592,11 @@ async fn dispatch_reverse_delta_copies(
             continue;
         }
         let tracked_egress = egress.with_admission_token(&token);
-        let sent = if push.purpose.is_delta() {
-            // Direct epoch-fenced delivery for `DeltaRepair` so asymmetric edges (where `origin`
-            // is directly connected but not registered in local routing tables) still converge (#1467).
-            tracked_egress
-                .send_direct_message(Message::EntrySync(EntrySync::Push(push)), origin)
-                .await
-                .is_ok()
-        } else {
-            matches!(
-                handler
-                    .transport
-                    .send_storage_sync_or_defer(push, &tracked_egress, "delta_reverse_offer_answer")
-                    .await?,
-                StorageSyncOutcome::Sent(_)
-            )
-        };
-        if sent {
+        if tracked_egress
+            .send_direct_message(Message::EntrySync(EntrySync::Push(push)), origin)
+            .await
+            .is_ok()
+        {
             pre_queue_guard.disarm();
         }
         if has_next {
