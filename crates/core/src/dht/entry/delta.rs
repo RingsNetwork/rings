@@ -523,6 +523,57 @@ impl Entry {
             reverse_summary,
         })
     }
+
+    /// Extract the per-actor `(ElementDigest, actor, EntryDot)` attribution baseline of this
+    /// carrier so a receiver can verify semantic dominance before applying an inbound `DeltaRepair` (#1467).
+    pub(crate) fn baseline_attributions(&self) -> Result<Vec<(ElementDigest, Did, EntryDot)>> {
+        if self.kind != EntryKind::Data {
+            return Ok(Vec::new());
+        }
+        let buffer = self.topic_buffer()?;
+        let mut out = Vec::new();
+        for (value, actors) in &buffer.co_values {
+            let digest = ElementDigest::of(value);
+            for (&actor, &dot) in actors {
+                out.push((digest, actor, dot));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return whether this carrier semantically dominates every `(ElementDigest, actor, base_dot)`
+    /// attribution from a summarized baseline: each attribution must still be live at `>= base_dot`,
+    /// covered by an actor tombstone `>= base_dot`, or superseded by an actor reset floor `>= base_dot.version`.
+    pub(crate) fn dominates_baseline(
+        &self,
+        expected: &[(ElementDigest, Did, EntryDot)],
+    ) -> Result<bool> {
+        if expected.is_empty() {
+            return Ok(true);
+        }
+        let buffer = self.topic_buffer()?;
+        let mut live_by_actor = BTreeMap::<(ElementDigest, Did), EntryDot>::new();
+        for (value, actors) in &buffer.co_values {
+            let digest = ElementDigest::of(value);
+            for (&actor, &dot) in actors {
+                live_by_actor.insert((digest, actor), dot);
+            }
+        }
+        Ok(expected.iter().all(|&(digest, actor, base_dot)| {
+            live_by_actor
+                .get(&(digest, actor))
+                .is_some_and(|&dot| dot >= base_dot)
+                || buffer
+                    .co_removes
+                    .get(&digest)
+                    .and_then(|actors| actors.get(&actor))
+                    .is_some_and(|&rem| rem >= base_dot)
+                || buffer
+                    .co_registers
+                    .get(&actor)
+                    .is_some_and(|&floor| floor >= base_dot.version)
+        }))
+    }
 }
 
 #[cfg(test)]

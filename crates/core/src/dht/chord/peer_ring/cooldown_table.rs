@@ -528,6 +528,14 @@ impl<
         self.primary_next_expiry_ms = earliest;
     }
 
+    /// Remove all primary and overflow cooldown entries for `(peer, key)`.
+    pub(super) fn clear_key(&mut self, peer: Did, key: Did) {
+        self.primary.retain(|&(p, k, _), _| (p, k) != (peer, key));
+        self.overflow.retain(|&(p, k, _), _| (p, k) != (peer, key));
+        self.overflow_order
+            .retain(|&(_, (p, k, _))| (p, k) != (peer, key));
+    }
+
     /// Remove all entries belonging to or routed via any peer in `peers` in a single pass per tier.
     pub(super) fn clear_peers(&mut self, peers: &BTreeSet<Did>) {
         if !self.primary.is_empty() {
