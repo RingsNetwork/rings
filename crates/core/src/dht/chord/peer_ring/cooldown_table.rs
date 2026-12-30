@@ -65,7 +65,7 @@ pub(crate) struct SendAdmissionToken {
     /// Optional peer-epoch fence enforced through async send preparation and frame admission.
     expected_peer_epoch: Option<PeerEpochFence>,
     /// `0` = pending, `1` = admitted (succeeded), `2` = cancelled/failed.
-    state: AtomicU8,
+    pub(super) state: AtomicU8,
     /// When set, use direct `ChunkSendPermit::PeerEpoch` instead of `StorageSyncRoute` (#1467).
     pub(super) direct_peer_epoch_only: bool,
 }
@@ -74,11 +74,11 @@ impl SendAdmissionToken {
     /// Pending admission state.
     const PENDING: u8 = 0;
     /// Admitted (succeeded) state.
-    const ADMITTED: u8 = 1;
+    pub(super) const ADMITTED: u8 = 1;
     /// Cancelled or failed state.
     const CANCELLED: u8 = 2;
     /// First frame irrevocably claimed for wire admission (mutually exclusive with cancellation).
-    const FIRST_FRAME_CLAIMED: u8 = 3;
+    pub(super) const FIRST_FRAME_CLAIMED: u8 = 3;
 
     /// Allocate a fresh pending admission token for one outbound detached send.
     pub(crate) fn new() -> Self {

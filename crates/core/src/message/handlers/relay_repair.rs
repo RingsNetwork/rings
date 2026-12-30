@@ -584,23 +584,48 @@ async fn build_merged_reverse_delta_copies(
             }
         }
     }
-    // Merge payloads once per carrier DID (`carrier_did -> (Option<(baseline_digest, request_id)>, payload)`):
-    // `None` means full `AdditiveRepair` (explicit fallback or conflicting baselines across slots).
-    let mut merged_by_did = BTreeMap::<Did, _>::new();
+    // Group authorized summaries by `carrier_did` BEFORE running `delta_against`:
+    // - If every summary for `carrier_did` shares the same `(baseline_digest, request_id)` and
+    //   none asks for full fallback, extract the delta ONCE instead of once per replica.
+    // - If any summary asks for `is_full_fallback` or placements advertise conflicting baselines,
+    //   skip `delta_against` completely and emit the coalesced full `AdditiveRepair`.
+    let mut grouped_summaries: BTreeMap<Did, Option<&EntryDeltaSummary>> = BTreeMap::new();
     for summary in summaries.as_slice() {
-        if origin_guard.is_invalidated() {
-            return Ok((Vec::new(), Vec::new()));
-        }
         let Some(local_at_slot) = by_placement.get(&summary.key) else {
             continue;
         };
-        let Some(local_entry) = coalesced_by_did.get(&local_at_slot.did) else {
+        let carrier_did = local_at_slot.did;
+        if summary.is_full_fallback {
+            grouped_summaries.insert(carrier_did, None);
+            continue;
+        }
+        match grouped_summaries.entry(carrier_did) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(Some(summary));
+            }
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                if let Some(prev) = *occ.get() {
+                    if prev.baseline_digest != summary.baseline_digest
+                        || prev.request_id != summary.request_id
+                    {
+                        *occ.get_mut() = None;
+                    }
+                }
+            }
+        }
+    }
+    let mut full_copies = Vec::new();
+    let mut delta_copies = Vec::new();
+    for (carrier_did, summary_opt) in grouped_summaries {
+        if origin_guard.is_invalidated() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let Some(local_entry) = coalesced_by_did.get(&carrier_did) else {
             continue;
         };
-        let (baseline_opt, payload) = if summary.is_full_fallback {
-            (None, local_entry.clone())
-        } else {
-            match local_entry.delta_against(summary)? {
+        let (baseline_opt, payload) = match summary_opt {
+            None => (None, local_entry.clone()),
+            Some(summary) => match local_entry.delta_against(summary)? {
                 DeltaComparison::FallbackFull => (None, local_entry.clone()),
                 DeltaComparison::Delta {
                     delta: Some(delta_entry),
@@ -613,30 +638,8 @@ async fn build_merged_reverse_delta_copies(
                     yield_core_actor_step().await;
                     continue;
                 }
-            }
+            },
         };
-        match merged_by_did.entry(local_entry.did) {
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert((baseline_opt, payload));
-            }
-            std::collections::btree_map::Entry::Occupied(mut occ) => {
-                let (existing_base, existing_entry) = occ.get_mut();
-                match (*existing_base, baseline_opt) {
-                    (Some(a), Some(b)) if a == b => {
-                        *existing_entry = existing_entry.join(payload)?;
-                    }
-                    _ => {
-                        *existing_base = None;
-                        *existing_entry = local_entry.clone();
-                    }
-                }
-            }
-        }
-        yield_core_actor_step().await;
-    }
-    let mut full_copies = Vec::new();
-    let mut delta_copies = Vec::new();
-    for (carrier_did, (baseline_opt, payload)) in merged_by_did {
         for key in carrier_did.rotate_affine(redundancy)? {
             if effective_snapshot.target_for(key) == peer_target {
                 let placed = PlacedEntry::new(key, payload.clone());
@@ -646,6 +649,7 @@ async fn build_merged_reverse_delta_copies(
                 }
             }
         }
+        yield_core_actor_step().await;
     }
     Ok((full_copies, delta_copies))
 }

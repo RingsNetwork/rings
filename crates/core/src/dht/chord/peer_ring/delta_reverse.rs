@@ -46,6 +46,15 @@ impl SendAdmissionToken {
     pub(crate) const fn is_direct_peer_epoch_only(&self) -> bool {
         self.direct_peer_epoch_only
     }
+
+    /// Return whether at least the first frame was irrevocably transmitted (`FIRST_FRAME_CLAIMED`
+    /// or `ADMITTED`), so a remote peer may already have received and answered this request (#1467).
+    pub(super) fn is_transmitted(&self) -> bool {
+        matches!(
+            self.state.load(std::sync::atomic::Ordering::Acquire),
+            Self::ADMITTED | Self::FIRST_FRAME_CLAIMED
+        )
+    }
 }
 
 impl<
@@ -254,8 +263,7 @@ impl DeltaReverseAuth {
         if entry.token.id == request_id
             && entry.baseline_digest == baseline_digest
             && !entry.cooldown_cleared
-            && entry.token.is_admitted()
-            && !entry.token.is_cancelled()
+            && entry.token.is_transmitted()
         {
             entry.cooldown_cleared = true;
             return Some(entry.token.id);
@@ -286,8 +294,7 @@ impl DeltaReverseAuth {
         };
         if entry.owner_epoch != owner_epoch
             || entry.token.id != request_id
-            || !entry.token.is_admitted()
-            || entry.token.is_cancelled()
+            || !entry.token.is_transmitted()
         {
             return false;
         }
@@ -506,15 +513,13 @@ impl PeerRing {
         Ok(())
     }
 
-    /// Clear any pending `force_full_next` and reverse-fallback markers for `(peer, carrier_did)`
-    /// once a full repair persists.
+    /// Clear any pending `force_full_next` marker for `(peer, carrier_did)` once a full repair
+    /// persists, keeping outstanding correlated reverse-fallback targets intact.
     pub(crate) fn clear_force_full(&self, peer: Did, carrier_did: Did) -> Result<()> {
-        let mut auth = self
-            .delta_reverse_auth
+        self.delta_reverse_auth
             .lock()
-            .map_err(|_| Error::LockPoisoned)?;
-        auth.clear_force_full(peer, carrier_did);
-        auth.pending_reverse_fallbacks.remove(&(peer, carrier_did));
+            .map_err(|_| Error::LockPoisoned)?
+            .clear_force_full(peer, carrier_did);
         Ok(())
     }
 
@@ -625,10 +630,10 @@ impl PeerRing {
         .await;
         let existing_elem = self.storage.get(&slot_key).await?;
         let complete = store.get(&slot_key).await?;
-        // Resample the live ring clock inside `storage_transition` AFTER baseline reads so a
-        // baseline that expired while waiting for the lock (including under `ManualClock`) cannot
-        // be revived by a longer-retention delta.
-        let read_now_ms = self.read_epoch_ms_for(now_ms.max(u128::from(self.now_ms())));
+        // Resample the live epoch clock (`self.clock.now_ms()`) inside `storage_transition` AFTER
+        // baseline reads so a baseline that expired while waiting for the lock (including under
+        // `ManualClock`) cannot be revived by a longer-retention delta.
+        let read_now_ms = self.read_epoch_ms_for(now_ms.max(self.clock.now_ms()));
         let baseline_matches = match (existing_elem, complete) {
             (Some(elem), Some(full)) if elem.is_live_at(read_now_ms) && elem.did == carrier_did => {
                 let retired_complete = full.retired_at(read_now_ms);
@@ -878,9 +883,9 @@ mod tests {
             .await?
             .is_none());
 
-        // 3. Once wire-admitted, wrong request_id is rejected; matching request_id is snapshotted,
-        //    and one-shot empty-slot fallback succeeds at most once.
-        token.mark_admitted();
+        // 3. Once `FIRST_FRAME_CLAIMED` (even before terminal `ADMITTED`), wrong request_id is
+        //    rejected; matching request_id is snapshotted, and one-shot fallback succeeds once.
+        assert_eq!(token.try_claim_first_frame(), Some(true));
         let guard2 = ring.watch_peer_transitions(peer_did)?;
         assert!(ring
             .snapshot_for_delta_reverse_offer(
@@ -1152,9 +1157,11 @@ mod tests {
         };
         assert_eq!(joined.data.len(), 2);
 
-        // 6. ManualClock regression: if the live clock advances past baseline expiry while waiting
-        //    for `storage_transition`, `join_admitted_delta_entry` resamples the live clock and
-        //    rejects a delta even when called with a pre-expiry `now_ms`.
+        // 6. ManualClock regression: recompute the exact post-join baseline digest, then advance
+        //    `ManualClock` past `joined`'s 60 s expiry while passing a pre-expiry `now_ms`.
+        //    `join_admitted_delta_entry` must resample `self.clock.now_ms()` and reject the delta
+        //    solely due to expiry (not digest mismatch).
+        let post_join_digest = ReconcileItem::of_entry(key, &joined)?.digest;
         clock.set(BASE_MS + 70_000);
         let delta_d = signed_data_entry(topic, b"elem-d", BASE_MS + 1_300, 120_000)?;
         assert!(matches!(
@@ -1162,7 +1169,7 @@ mod tests {
                 BASE_MS + 1_300,
                 sender,
                 key,
-                (exact_digest, pending_tok.id, false),
+                (post_join_digest, pending_tok.id, false),
                 delta_d.validate_admissible_at(BASE_MS + 1_300, TEST_NET)?,
                 Principal::Local,
             )
