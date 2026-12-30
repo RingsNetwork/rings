@@ -472,6 +472,9 @@ impl<'data> StorageSyncBatch<'data> {
                 self.accepted.remove(self.persist_index);
             }
             Ok(Some(stored)) => {
+                if !self.purpose.is_delta() && self.sender != transport.dht.did {
+                    transport.dht.clear_force_full(self.sender, key)?;
+                }
                 if let Some(remote_digest) = remote_digest {
                     self.record_post_persist_dominance(transport, key, remote_digest, stored)?;
                 }

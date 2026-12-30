@@ -132,7 +132,7 @@ pub(super) async fn handle_reconcile_sketch(
     else {
         return Ok(());
     };
-    let (reply, summarized_keys) = build_reconcile_reply_message(
+    let (reply, summarized_baselines, forced_full_keys) = build_reconcile_reply_message(
         handler,
         origin,
         ingested.request,
@@ -173,14 +173,41 @@ pub(super) async fn handle_reconcile_sketch(
             .await?;
     }
     pre_queue_rollback.disarm();
-    if !summarized_keys.is_empty() {
+    record_reconcile_reply_delta_state(
+        handler,
+        origin,
+        ingested.origin_epoch,
+        &summarized_baselines,
+        &forced_full_keys,
+        &token,
+        context.now_ms(),
+    )
+}
+
+/// Bind post-dispatch delta reverse-offer authorizations and forced full-retry tokens after a
+/// reconcile reply has been queued with `token` (#1467).
+fn record_reconcile_reply_delta_state(
+    handler: &MessageHandler,
+    origin: Did,
+    origin_epoch: u64,
+    summarized_baselines: &[(Did, [u8; 32])],
+    forced_full_keys: &[Did],
+    token: &Arc<crate::dht::SendAdmissionToken>,
+    now_ms: u128,
+) -> Result<()> {
+    if !summarized_baselines.is_empty() {
         handler.dht.authorize_delta_reverse_keys(
             origin,
-            &summarized_keys,
-            ingested.origin_epoch,
-            &token,
-            context.now_ms(),
+            summarized_baselines,
+            origin_epoch,
+            token,
+            now_ms,
         )?;
+    }
+    if !forced_full_keys.is_empty() {
+        handler
+            .dht
+            .bind_force_full_token(origin, forced_full_keys, token)?;
     }
     Ok(())
 }
@@ -193,14 +220,18 @@ async fn build_reconcile_reply_message(
     request: EntryReconcileRequest,
     divergent_affine_keys: &[Did],
     now_ms: u128,
-) -> Result<(Message, Vec<Did>)> {
+) -> Result<(Message, Vec<(Did, [u8; 32])>, Vec<Did>)> {
     if request.scope == ReconcileScope::AffineStorage && !divergent_affine_keys.is_empty() {
-        let summaries = handler
+        let (summaries, forced_full_keys) = handler
             .dht
             .delta_summaries_for_keys(peer, divergent_affine_keys, now_ms)
             .await?;
         if !summaries.is_empty() {
-            let keys: Vec<Did> = summaries.as_slice().iter().map(|s| s.key).collect();
+            let baselines: Vec<(Did, [u8; 32])> = summaries
+                .as_slice()
+                .iter()
+                .map(|s| (s.key, s.baseline_digest))
+                .collect();
             return Ok((
                 Message::EntrySyncReport(EntrySyncReport::ReconcileDeltaRequest(
                     EntryReconcileDeltaRequest {
@@ -208,12 +239,19 @@ async fn build_reconcile_reply_message(
                         summaries,
                     },
                 )),
-                keys,
+                baselines,
+                forced_full_keys,
             ));
         }
+        return Ok((
+            Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request)),
+            Vec::new(),
+            forced_full_keys,
+        ));
     }
     Ok((
         Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request)),
+        Vec::new(),
         Vec::new(),
     ))
 }
@@ -265,8 +303,14 @@ async fn handle_reconcile_request_inner(
         .await?;
     let (full_copies, delta_copies, reverse_summaries) = match delta_request {
         Some(delta_req) => {
-            extract_reconcile_deltas_yielding(copies, &delta_req.summaries, &requester_guard)
-                .await?
+            extract_reconcile_deltas_yielding(
+                handler,
+                requester,
+                copies,
+                &delta_req.summaries,
+                &requester_guard,
+            )
+            .await?
         }
         None => (copies, Vec::new(), Vec::new()),
     };
@@ -316,7 +360,13 @@ async fn handle_reconcile_request_inner(
 
 /// Partition `copies` into `(full_copies, delta_copies, reverse_summaries)`, yielding between
 /// summarized placements so responder-side delta extraction stays bounded per executor poll (#1467).
+///
+/// Honors `force_full_next` for `(requester, key)` so rejected reverse deltas on asymmetric edges
+/// fall back to a full `AdditiveRepair` answer, which in turn triggers a full reverse repair from
+/// `requester` without relying on exact baseline matching.
 async fn extract_reconcile_deltas_yielding(
+    handler: &MessageHandler,
+    requester: Did,
     copies: Vec<PlacedEntry>,
     summaries: &DeltaSummaries,
     requester_guard: &crate::dht::PeerTransitionGuard,
@@ -332,7 +382,9 @@ async fn extract_reconcile_deltas_yielding(
         if requester_guard.is_invalidated() {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
-        if placed.entry.kind == EntryKind::Data {
+        if placed.entry.kind == EntryKind::Data
+            && !handler.dht.is_force_full(requester, placed.key)?
+        {
             if let Some(summary) = summaries.get(placed.key) {
                 match placed.entry.delta_against(summary)? {
                     DeltaComparison::FallbackFull => full_copies.push(placed),
@@ -662,6 +714,15 @@ async fn dispatch_reconcile_answer_copies(
             })
             .transpose()?
             .flatten();
+        let full_data_keys: Vec<Did> = if !push.purpose.is_delta() {
+            push.data
+                .iter()
+                .filter(|placed| placed.entry.kind == EntryKind::Data)
+                .map(|placed| placed.key)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let tracked_egress = egress.with_admission_token(&token);
         let outcome = handler
             .transport
@@ -670,6 +731,11 @@ async fn dispatch_reconcile_answer_copies(
         if matches!(outcome, StorageSyncOutcome::Sent(_)) {
             if let Some(guard) = pre_queue_guard.as_mut() {
                 guard.disarm();
+            }
+            if !full_data_keys.is_empty() {
+                handler
+                    .dht
+                    .bind_force_full_token(requester, &full_data_keys, &token)?;
             }
         }
         if has_next {

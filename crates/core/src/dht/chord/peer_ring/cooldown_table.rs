@@ -61,7 +61,7 @@ pub(super) enum CancelPendingOutcome {
 #[derive(Debug)]
 pub(crate) struct SendAdmissionToken {
     /// Globally unique per-send identity (non-zero, never reused).
-    id: u64,
+    pub(super) id: u64,
     /// Optional peer-epoch fence enforced through async send preparation and frame admission.
     expected_peer_epoch: Option<PeerEpochFence>,
     /// `0` = pending, `1` = admitted (succeeded), `2` = cancelled/failed.
@@ -332,17 +332,25 @@ pub(super) struct CooldownEntry {
     /// Latest confirmed (non-revocable) send timestamp (ms).
     confirmed_at_ms: u128,
     /// Monotonic LRU generation for entries in `overflow` (ignored for `primary` entries).
-    overflow_gen: u64,
+    pub(super) overflow_gen: u64,
+    /// Outbound `send_id` that promoted this confirmed stamp, if any (#1467).
+    pub(super) send_id: Option<u64>,
 }
 
 impl CooldownEntry {
     /// Create a new confirmed cooldown entry at `confirmed_at_ms`.
-    const fn new(confirmed_at_ms: u128, owner_epoch: u64, hop_epoch: Option<(Did, u64)>) -> Self {
+    const fn new(
+        confirmed_at_ms: u128,
+        owner_epoch: u64,
+        hop_epoch: Option<(Did, u64)>,
+        send_id: Option<u64>,
+    ) -> Self {
         Self {
             owner_epoch,
             hop_epoch,
             confirmed_at_ms,
             overflow_gen: 0,
+            send_id,
         }
     }
 
@@ -380,13 +388,16 @@ impl CooldownEntry {
         stamp_ms: u128,
         owner_epoch: u64,
         hop_epoch: Option<(Did, u64)>,
+        send_id: Option<u64>,
     ) {
         if self.owner_epoch != owner_epoch || self.hop_epoch != hop_epoch {
             self.owner_epoch = owner_epoch;
             self.hop_epoch = hop_epoch;
             self.confirmed_at_ms = stamp_ms;
-        } else {
-            self.confirmed_at_ms = self.confirmed_at_ms.max(stamp_ms);
+            self.send_id = send_id;
+        } else if stamp_ms >= self.confirmed_at_ms {
+            self.confirmed_at_ms = stamp_ms;
+            self.send_id = send_id;
         }
     }
 }
@@ -418,7 +429,10 @@ impl IndexedProvisionalSend {
     /// selects the active reservation with the furthest deadline. After final-frame admission,
     /// suppression is strictly capped at `started_at_ms + MAX_PROVISIONAL_MS` independent of
     /// traffic on other lanes, while `pending_index` is retained until terminal settlement.
-    const fn suppress_until_ms<const COOLDOWN_MS: u128, const MAX_PROVISIONAL_MS: u128>(
+    pub(super) const fn suppress_until_ms<
+        const COOLDOWN_MS: u128,
+        const MAX_PROVISIONAL_MS: u128,
+    >(
         &self,
     ) -> u128 {
         if self.final_frame_in_flight {
@@ -682,14 +696,15 @@ impl<
         stamp_ms: u128,
         owner_epoch: u64,
         hop_epoch: Option<(Did, u64)>,
+        send_id: Option<u64>,
         now_ms: u128,
     ) {
         if let Some(existing) = self.primary.get_mut(&key) {
-            existing.record_confirmed(stamp_ms, owner_epoch, hop_epoch);
+            existing.record_confirmed(stamp_ms, owner_epoch, hop_epoch, send_id);
             let exp = existing.expiry_ms(COOLDOWN_MS);
             self.primary_next_expiry_ms = self.primary_next_expiry_ms.map(|p| p.min(exp));
         } else if let Some(existing) = self.overflow.get_mut(&key) {
-            existing.record_confirmed(stamp_ms, owner_epoch, hop_epoch);
+            existing.record_confirmed(stamp_ms, owner_epoch, hop_epoch, send_id);
             self.overflow_gen = self.overflow_gen.wrapping_add(1);
             existing.overflow_gen = self.overflow_gen;
             let exp = existing.expiry_ms(COOLDOWN_MS);
@@ -702,7 +717,7 @@ impl<
             }
         } else {
             self.maybe_prune_primary(now_ms);
-            let entry = CooldownEntry::new(stamp_ms, owner_epoch, hop_epoch);
+            let entry = CooldownEntry::new(stamp_ms, owner_epoch, hop_epoch, send_id);
             if self.primary.len() < PRIMARY_CAP {
                 self.note_primary_expiry(&entry);
                 self.primary.insert(key, entry);
@@ -756,13 +771,8 @@ impl<
             return;
         }
         for &placement_key in keys {
-            self.record_confirmed_key(
-                (peer, placement_key, hop),
-                now_ms,
-                owner_epoch,
-                hop_epoch,
-                now_ms,
-            );
+            let k = (peer, placement_key, hop);
+            self.record_confirmed_key(k, now_ms, owner_epoch, hop_epoch, None, now_ms);
         }
     }
 
@@ -851,13 +861,8 @@ impl<
             if active_epoch(key.0) != Some(indexed.owner_epoch) {
                 continue;
             }
-            self.record_confirmed_key(
-                key,
-                stamp_ms,
-                indexed.owner_epoch,
-                indexed.hop_epoch,
-                completed_at_ms,
-            );
+            let (ep, hop) = (indexed.owner_epoch, indexed.hop_epoch);
+            self.record_confirmed_key(key, stamp_ms, ep, hop, Some(send_id), completed_at_ms);
         }
     }
 }
