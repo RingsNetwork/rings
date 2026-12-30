@@ -177,7 +177,10 @@ impl DeltaReverseAuth {
             }
             let expired = now_ms.saturating_sub(entry.recorded_at_ms) >= DELTA_REVERSE_AUTH_TTL_MS;
             if expired {
-                if !entry.answered && !entry.cooldown_cleared && entry.token.is_transmitted() {
+                // Schedule a bounded full-pull retry for any uncancelled, unanswered request
+                // (including queued requests under heavy backpressure that may still reach the
+                // peer after losing their authorization).
+                if !entry.answered && !entry.cooldown_cleared {
                     expired_unanswered.push((peer, entry.carrier_did, key));
                 }
                 return false;
@@ -246,7 +249,6 @@ impl DeltaReverseAuth {
                         if !evicted.answered
                             && !evicted.cooldown_cleared
                             && !evicted.token.is_cancelled()
-                            && evicted.token.is_transmitted()
                         {
                             self.mark_force_full(oldest.0, evicted.carrier_did, oldest.1);
                         }
@@ -294,6 +296,17 @@ impl DeltaReverseAuth {
     fn mark_request_answered(&mut self, peer: Did, key: Did, request_id: u64) {
         if let Some(entry) = self.entries.get_mut(&(peer, key, request_id)) {
             entry.answered = true;
+        }
+    }
+
+    /// Settle all outstanding delta authorizations for `(peer, key)` matching `carrier_did` after
+    /// a full `AdditiveRepair` carrier from `peer` is persisted (e.g. `FallbackFull` or full-sized
+    /// single-element delta responses), preventing a spurious later `force_full_next` retry (#1467).
+    fn mark_answered_for_carrier(&mut self, peer: Did, key: Did, carrier_did: Did) {
+        for (&(entry_peer, entry_key, _), entry) in &mut self.entries {
+            if entry_peer == peer && entry_key == key && entry.carrier_did == carrier_did {
+                entry.answered = true;
+            }
         }
     }
 
@@ -694,6 +707,43 @@ impl PeerRing {
         self.observe_admitted_entry_hlc(&stored);
         self.note_storage_custody_write(slot)?;
         Ok(Some(stored))
+    }
+
+    /// Pre-check whether an inbound `DeltaRepair` for `(sender, key, carrier_did, baseline)` has
+    /// an active transmitted authorization BEFORE cloning or verifying cryptographic proofs (#1467).
+    pub(crate) fn is_delta_reply_authorized(
+        &self,
+        sender: Did,
+        key: Did,
+        carrier_did: Did,
+        baseline: ([u8; 32], u64),
+        now_ms: u128,
+    ) -> Result<bool> {
+        let active_epoch = self.active_peer_topology_epoch(sender)?;
+        let auth_now_ms = self.delta_auth_elapsed_ms(now_ms)?;
+        self.is_delta_request_authorized(
+            sender,
+            key,
+            carrier_did,
+            baseline,
+            active_epoch,
+            auth_now_ms,
+        )
+    }
+
+    /// Settle outstanding delta requests for `(peer, key, carrier_did)` after persisting a full
+    /// `AdditiveRepair` carrier from `peer` (#1467).
+    pub(crate) fn mark_delta_requests_answered_for_carrier(
+        &self,
+        peer: Did,
+        key: Did,
+        carrier_did: Did,
+    ) -> Result<()> {
+        self.delta_reverse_auth
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .mark_answered_for_carrier(peer, key, carrier_did);
+        Ok(())
     }
 
     /// Check whether `(sender, key, baseline)` matches an active, unexpired, transmitted request.

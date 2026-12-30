@@ -397,7 +397,8 @@ impl CooldownEntry {
             self.send_id = send_id;
         } else if stamp_ms >= self.confirmed_at_ms {
             self.confirmed_at_ms = stamp_ms;
-            self.send_id = send_id;
+            // Preserve the newer `send_id` when an older overlapping send confirms later.
+            self.send_id = self.send_id.max(send_id);
         }
     }
 }

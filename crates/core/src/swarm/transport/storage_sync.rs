@@ -379,6 +379,22 @@ impl<'data> StorageSyncBatch<'data> {
         // again, and it holds back no other entry of the batch. Such an entry may be honest:
         // live on the sender's clock and not on this one, up to the skew tolerance apart, or
         // stored before the storage cutover in a shape the witness law refuses.
+        if let Some((baseline_digest, request_id, _)) = self.purpose.delta_meta() {
+            // Reject non-Data, unsolicited, or expired `DeltaRepair` entries BEFORE cloning or
+            // verifying cryptographic mutation proofs; `join_admitted_delta_entry` still
+            // revalidates under `storage_transition` to cover concurrent peer transitions (#1467).
+            if placed.entry.kind != crate::dht::entry::EntryKind::Data
+                || !transport.dht.is_delta_reply_authorized(
+                    self.sender,
+                    placed.key,
+                    placed.entry.did,
+                    (baseline_digest, request_id),
+                    self.now_ms,
+                )?
+            {
+                return Ok(Some(StorageSyncBatchStep::Pending));
+            }
+        }
         if should_persist_synced_entry(
             transport,
             self.destination,
@@ -476,6 +492,19 @@ impl<'data> StorageSyncBatch<'data> {
                 self.accepted.remove(self.persist_index);
             }
             Ok(Some(stored)) => {
+                // When a responder answered a summarized pull with a full `AdditiveRepair`
+                // (e.g. `FallbackFull` or a full-sized single-element delta), settle matching
+                // delta authorizations so expiry/eviction does not schedule a redundant retry.
+                if self.purpose.delta_meta().is_none()
+                    && stored.kind == crate::dht::entry::EntryKind::Data
+                    && self.sender != transport.dht.did
+                {
+                    transport.dht.mark_delta_requests_answered_for_carrier(
+                        self.sender,
+                        key,
+                        stored.did,
+                    )?;
+                }
                 if let Some(remote_digest) = remote_digest {
                     self.record_post_persist_dominance(transport, key, remote_digest, stored)?;
                 }
