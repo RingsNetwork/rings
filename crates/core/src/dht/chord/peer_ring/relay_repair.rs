@@ -964,34 +964,4 @@ impl PeerRing {
         );
         Ok((copies, next_sketch, owner_epoch))
     }
-
-    /// Snapshot local live `EntryKind::Data` entries and target placements for answering an
-    /// inbound [`EntrySync::DeltaReverseOffer`](crate::message::types::EntrySync::DeltaReverseOffer)
-    /// from connected `peer`, augmenting the topology view with `peer` so asymmetric edges still
-    /// converge (#1467).
-    pub(crate) async fn snapshot_for_delta_reverse_offer(
-        &self,
-        peer: Did,
-        redundancy: u16,
-        pre_connection_guard: &PeerTransitionGuard,
-        now_ms: u128,
-    ) -> Result<Option<(BTreeMap<Did, Entry>, StorageTargetSnapshot, u64)>> {
-        if peer == self.did || redundancy <= 1 || pre_connection_guard.is_invalidated() {
-            return Ok(None);
-        }
-        let Some(owner_epoch) = self.commit_watched_peer_epoch(peer, pre_connection_guard)? else {
-            return Ok(None);
-        };
-        let (by_placement, _) = self.live_data_by_placement_and_coalesced(now_ms).await?;
-        if pre_connection_guard.is_invalidated() {
-            return Ok(None);
-        }
-        let snapshot = self.storage_target_snapshot()?;
-        let effective = if !snapshot.knows_vnode_owner(peer) {
-            snapshot.with_vnode_peer(peer)
-        } else {
-            snapshot
-        };
-        Ok(Some((by_placement, effective, owner_epoch)))
-    }
 }

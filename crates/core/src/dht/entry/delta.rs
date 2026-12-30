@@ -308,41 +308,77 @@ fn buffer_meta_digest(buffer: &DataTopicBuffer) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-/// Build the smallest proven single-slot carrier from `buffer` solely to carry a strictly longer
-/// `expires_at_ms` retention bound when every element and metadata slot already matches.
+/// Build the smallest proven single-attribution carrier from `buffer` solely to carry a strictly
+/// longer `expires_at_ms` retention bound when every element and metadata slot already matches.
+///
+/// Retains at most one `(value, actor, dot)` attribution (and its single `Add` proof) rather than
+/// all co-authors of a shared value, keeping retention-only deltas bounded in size.
 fn minimal_retention_carrier(
     source: &Entry,
     buffer: DataTopicBuffer,
     expires_at_ms: Option<u128>,
 ) -> Option<Entry> {
-    let min_buffer =
-        if let Some((min_value, &min_dot)) = buffer.values.iter().min_by_key(|(v, _)| v.len()) {
-            let mut values = BTreeMap::new();
-            values.insert(min_value.clone(), min_dot);
-            let mut co_values = BTreeMap::new();
-            if let Some(actors) = buffer.co_values.get(min_value) {
-                co_values.insert(min_value.clone(), actors.clone());
-            }
-            DataTopicBuffer::normalize(
-                None,
-                BTreeMap::new(),
-                values,
-                co_values,
-                BTreeMap::new(),
-                BTreeMap::new(),
-                buffer.proofs,
-            )
-        } else {
-            DataTopicBuffer::normalize(
-                buffer.register,
-                buffer.co_registers,
-                BTreeMap::new(),
-                BTreeMap::new(),
-                buffer.removes,
-                buffer.co_removes,
-                buffer.proofs,
-            )
-        };
+    let min_buffer = if let Some((min_value, min_actor, min_dot)) = buffer
+        .co_values
+        .iter()
+        .filter_map(|(value, actors)| {
+            actors
+                .iter()
+                .next()
+                .map(|(&actor, &dot)| (value, actor, dot))
+        })
+        .min_by_key(|(v, _, _)| v.len())
+    {
+        let mut values = BTreeMap::new();
+        values.insert(min_value.clone(), min_dot);
+        let mut co_values = BTreeMap::new();
+        let mut one_actor = BTreeMap::new();
+        one_actor.insert(min_actor, min_dot);
+        co_values.insert(min_value.clone(), one_actor);
+        DataTopicBuffer::normalize(
+            None,
+            BTreeMap::new(),
+            values,
+            co_values,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            buffer.proofs,
+        )
+    } else if let Some((&actor, &floor)) = buffer.co_registers.iter().next() {
+        let mut co_registers = BTreeMap::new();
+        co_registers.insert(actor, floor);
+        DataTopicBuffer::normalize(
+            Some(floor),
+            co_registers,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            buffer.proofs,
+        )
+    } else if let Some((&digest, &actor, &dot)) = buffer
+        .co_removes
+        .iter()
+        .find_map(|(d, actors)| actors.iter().next().map(|(a, dot)| (d, a, dot)))
+    {
+        let mut removes = BTreeMap::new();
+        removes.insert(digest, dot);
+        let mut co_removes = BTreeMap::new();
+        let mut one_actor = BTreeMap::new();
+        one_actor.insert(actor, dot);
+        co_removes.insert(digest, one_actor);
+        DataTopicBuffer::normalize(
+            None,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            removes,
+            co_removes,
+            buffer.proofs,
+        )
+    } else {
+        return None;
+    };
     let carrier = source.materialize_topic_buffer(min_buffer, expires_at_ms);
     carrier.is_syncable_data_carrier().then_some(carrier)
 }
@@ -722,9 +758,15 @@ mod tests {
     #[test]
     fn test_delta_against_propagates_longer_retention_bound_on_matching_slots() -> Result<()> {
         let key_a = SecretKey::random();
+        let key_b = SecretKey::random();
         let topic = "delta-retention";
 
-        let local = signed_extend(topic, b"same-payload", &key_a, BASE_MS)?;
+        // Multi-author element: two writers attest the exact same payload bytes.
+        let elem_a = signed_extend(topic, b"same-payload", &key_a, BASE_MS)?;
+        let elem_b = signed_extend(topic, b"same-payload", &key_b, BASE_MS + 500)?;
+        let local = elem_a.join(elem_b)?;
+        assert_eq!(local.crdt.proofs.len(), 2);
+
         let mut remote = local.clone();
         remote.expires_at_ms = Some(local.expires_at_ms.unwrap_or(0) + 60_000);
 
@@ -739,6 +781,8 @@ mod tests {
             panic!("longer retention bound must emit a minimal proven carrier");
         };
         assert_eq!(delta.expires_at_ms, remote.expires_at_ms);
+        // Must retain only ONE proven attribution instead of copying all co-authors.
+        assert_eq!(delta.crdt.proofs.len(), 1);
         let admitted = (*delta).validate_admissible_at(BASE_MS + 1_000, TEST_NET)?;
         let joined = local.join(admitted.into_entry())?;
         assert_eq!(joined, local.join(remote)?);

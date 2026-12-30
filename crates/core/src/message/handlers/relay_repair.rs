@@ -357,9 +357,16 @@ pub(super) async fn handle_delta_reverse_offer(
         return Ok(());
     }
     let redundancy = handler.transport.storage_redundancy();
+    let requested_keys: Vec<Did> = summaries.as_slice().iter().map(|s| s.key).collect();
     let Some((by_placement, effective_snapshot, owner_epoch)) = handler
         .dht
-        .snapshot_for_delta_reverse_offer(origin, redundancy, &origin_guard, context.now_ms())
+        .snapshot_for_delta_reverse_offer(
+            origin,
+            &requested_keys,
+            redundancy,
+            &origin_guard,
+            context.now_ms(),
+        )
         .await?
     else {
         return Ok(());
