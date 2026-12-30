@@ -417,19 +417,26 @@ async fn extract_reconcile_deltas_yielding(
                         delta: Some(delta_entry),
                         ..
                     } => {
-                        // Echo our full carrier digest (`responder_digest`) so the requester's
-                        // post-join dominance check suppresses reverse pushes when we dominate
-                        // (e.g. newer dot/register/tombstone) and triggers reverse repair only on
-                        // genuine concurrent writes (#1467).
-                        let responder_digest =
-                            crate::algebra::ReconcileItem::of_entry(placed.key, &placed.entry)?
-                                .digest;
-                        delta_copies.push((
-                            PlacedEntry::new(placed.key, *delta_entry),
-                            summary.baseline_digest,
-                            summary.request_id,
-                            responder_digest,
-                        ));
+                        // When a delta omits no state (e.g. a single-element carrier whose sole
+                        // slot changed), keep it on the batched full `AdditiveRepair` path so
+                        // multiple small carriers still coalesce into one signed push (#1467).
+                        if *delta_entry == placed.entry {
+                            full_copies.push(placed);
+                        } else {
+                            // Echo our full carrier digest (`responder_digest`) so the requester's
+                            // post-join dominance check suppresses reverse pushes when we dominate
+                            // (e.g. newer dot/register/tombstone) and triggers reverse repair only
+                            // on genuine concurrent writes (#1467).
+                            let responder_digest =
+                                crate::algebra::ReconcileItem::of_entry(placed.key, &placed.entry)?
+                                    .digest;
+                            delta_copies.push((
+                                PlacedEntry::new(placed.key, *delta_entry),
+                                summary.baseline_digest,
+                                summary.request_id,
+                                responder_digest,
+                            ));
+                        }
                     }
                     DeltaComparison::Delta {
                         delta: None,
