@@ -69,6 +69,49 @@ pub(crate) async fn send_reconcile_sketches(
             );
         }
     }
+    if scope == ReconcileScope::AffineStorage
+        && matches!(
+            retry_pending_reverse_delta_fallbacks(transport).await?,
+            StorageRepairOutcome::Deferred
+        )
+    {
+        outcome = StorageRepairOutcome::Deferred;
+    }
+    Ok(outcome)
+}
+
+/// Retry pending rejected reverse-delta fallback offers bounded by TTL and peer epoch (#1467).
+async fn retry_pending_reverse_delta_fallbacks(
+    transport: &Arc<SwarmTransport>,
+) -> Result<StorageRepairOutcome> {
+    let now_ms = transport.now_ms();
+    let mut outcome = StorageRepairOutcome::Complete;
+    for (peer, target) in transport.dht.pending_reverse_fallbacks_to_retry(now_ms)? {
+        let Some(summaries) = (transport.get_connection(peer).is_some())
+            .then(|| target.to_fallback_summaries())
+            .flatten()
+        else {
+            continue;
+        };
+        let msg = Message::EntrySync(EntrySync::DeltaReverseOffer(summaries));
+        let tok = Arc::new(match target.owner_epoch {
+            Some(e) => crate::dht::SendAdmissionToken::for_peer_epoch(peer, e),
+            None => crate::dht::SendAdmissionToken::new(),
+        });
+        let res = transport
+            .protocol_egress()
+            .with_admission_token(&tok)
+            .send_direct_message(msg, peer)
+            .await;
+        if res.is_ok() {
+            let (did, req) = (target.carrier_did, target.request_id);
+            transport
+                .dht
+                .bind_reverse_fallback_token(peer, did, req, &tok, now_ms)?;
+        } else {
+            outcome = StorageRepairOutcome::Deferred;
+        }
+    }
     Ok(outcome)
 }
 
@@ -191,7 +234,7 @@ fn record_reconcile_reply_delta_state(
     handler: &MessageHandler,
     origin: Did,
     origin_epoch: u64,
-    summarized_baselines: &[(Did, [u8; 32])],
+    summarized_baselines: &[(Did, Did, [u8; 32])],
     forced_full_keys: &[Did],
     token: &Arc<crate::dht::SendAdmissionToken>,
     now_ms: u128,
@@ -225,18 +268,13 @@ async fn build_reconcile_reply_message(
     divergent_affine_keys: &[Did],
     request_id: u64,
     now_ms: u128,
-) -> Result<(Message, Vec<(Did, [u8; 32])>, Vec<Did>)> {
+) -> Result<(Message, Vec<(Did, Did, [u8; 32])>, Vec<Did>)> {
     if request.scope == ReconcileScope::AffineStorage && !divergent_affine_keys.is_empty() {
-        let (summaries, forced_full_carriers) = handler
+        let (summaries, baselines, forced_full_carriers) = handler
             .dht
             .delta_summaries_for_keys(peer, divergent_affine_keys, request_id, now_ms)
             .await?;
         if !summaries.is_empty() {
-            let baselines: Vec<(Did, [u8; 32])> = summaries
-                .as_slice()
-                .iter()
-                .map(|s| (s.key, s.baseline_digest))
-                .collect();
             return Ok((
                 Message::EntrySyncReport(EntrySyncReport::ReconcileDeltaRequest(
                     EntryReconcileDeltaRequest {
@@ -350,9 +388,12 @@ async fn handle_reconcile_request_inner(
             .iter()
             .map(|(carrier_did, rev)| (*carrier_did, rev.key, rev.request_id, rev.baseline_digest))
             .collect();
-        handler
-            .dht
-            .record_reverse_fallback_targets(requester, owner_epoch, &fallback_targets)?;
+        handler.dht.record_reverse_fallback_targets(
+            requester,
+            owner_epoch,
+            &fallback_targets,
+            context.now_ms(),
+        )?;
         let summaries: Vec<EntryDeltaSummary> =
             reverse_summaries.into_iter().map(|(_, rev)| rev).collect();
         send_delta_reverse_offer(handler, requester, owner_epoch, summaries).await?;
@@ -532,7 +573,7 @@ pub(super) async fn handle_delta_reverse_offer(
                 one_shot_full,
             ),
             context.now_ms(),
-            true,
+            Some(&authorized_fallbacks),
         )
         .await?;
     }
@@ -562,7 +603,7 @@ pub(super) async fn handle_delta_reverse_offer(
         &origin_guard,
         PeerRingAction::from(actions),
         context.now_ms(),
-        false,
+        None,
     )
     .await
 }
@@ -674,7 +715,7 @@ async fn dispatch_reverse_delta_copies(
     origin_guard: &crate::dht::PeerTransitionGuard,
     copy: PeerRingAction,
     now_ms: u128,
-    bypass_push_cooldown: bool,
+    fallback_auth_keys: Option<&[Did]>,
 ) -> Result<()> {
     let egress = handler.transport.protocol_egress();
     for (delivery, has_next) in core_actor_steps(copy.coalesced_storage_sync_deliveries()?) {
@@ -694,7 +735,7 @@ async fn dispatch_reverse_delta_copies(
             uuid::Uuid::nil(),
             Some(Arc::clone(&token)),
         );
-        if !bypass_push_cooldown {
+        if fallback_auth_keys.is_none() {
             let candidate_keys: Vec<Did> = push
                 .data
                 .iter()
@@ -723,6 +764,11 @@ async fn dispatch_reverse_delta_copies(
             .is_ok()
         {
             pre_queue_guard.disarm();
+            if let Some(auth_keys) = fallback_auth_keys {
+                handler
+                    .dht
+                    .bind_reverse_offer_fallback_token(origin, auth_keys, &token)?;
+            }
         }
         if has_next {
             yield_core_actor_step().await;

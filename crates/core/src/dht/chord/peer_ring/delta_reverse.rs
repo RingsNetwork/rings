@@ -3,9 +3,17 @@
 //! Bounded, epoch-correlated delta-request authorization, exact baseline-digest delta join,
 //! and forced full-retry tracking for `AffineStorage` element-level delta sync (#1467).
 
+#[path = "delta_reverse_state.rs"]
+mod state;
+
 use std::collections::BTreeMap;
-use std::collections::VecDeque;
+use std::collections::BTreeSet;
 use std::sync::Arc;
+
+pub(crate) use state::DeltaJoinOutcome;
+pub(super) use state::DeltaReverseAuth;
+pub(crate) use state::ForceFullDirection;
+pub(crate) use state::ReverseFallbackTarget;
 
 use super::cooldown_table::TwoTierCooldownTable;
 use super::PeerRing;
@@ -25,13 +33,6 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::fair_admission::Principal;
 use crate::message::yield_core_actor_step;
-
-/// Maximum `(peer, placement_key)` reverse-delta authorizations retained simultaneously.
-const MAX_DELTA_REVERSE_AUTH: usize = 512;
-/// Maximum `(peer, placement_key)` forced full-retry markers retained simultaneously.
-const MAX_FORCE_FULL_KEYS: usize = 256;
-/// Lifetime (60 s) of one reverse-delta authorization after an admitted `ReconcileDeltaRequest`.
-const DELTA_REVERSE_AUTH_TTL_MS: u128 = 60_000;
 
 impl SendAdmissionToken {
     /// Allocate a token for an authorized direct reverse push to connected `peer`, fenced to
@@ -102,407 +103,17 @@ impl<
     }
 }
 
-/// Direction of a forced full-carrier retry so outbound answers never satisfy an outstanding
-/// forward pull requirement on concurrent bidirectional edges (#1467).
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum ForceFullDirection {
-    /// Outbound `ReconcileDeltaRequest` must omit summary to pull a full `AdditiveRepair`.
-    ForwardPull,
-    /// Inbound `ReconcileDeltaRequest` answer must send a full `AdditiveRepair` to trigger a
-    /// full reverse repair back to this node.
-    ReverseAnswer,
-}
-
-/// One-shot full-recovery target for a rejected reverse `DeltaRepair` on an asymmetric edge (#1467).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReverseFallbackTarget {
-    /// Carrier DID (`entry.did`) being recovered.
-    pub(crate) carrier_did: Did,
-    /// All contributing peer placement keys for this carrier from the originating request.
-    pub(crate) peer_keys: Vec<Did>,
-    /// Peer's originating `request_id` authorizing a one-shot full-fallback `DeltaReverseOffer`.
-    pub(crate) request_id: u64,
-    /// Summarized baseline digests advertised by this offer, correlating reverse rejections.
-    pub(crate) baseline_digests: Vec<[u8; 32]>,
-    /// Peer topology epoch observed when the original reverse offer was sent, if any.
-    pub(crate) owner_epoch: Option<u64>,
-}
-
-impl ReverseFallbackTarget {
-    /// Build a one-shot full-fallback [`DeltaSummaries`] covering all contributing `peer_keys`.
-    pub(crate) fn to_fallback_summaries(&self) -> Option<DeltaSummaries> {
-        let items = self
-            .peer_keys
-            .iter()
-            .map(|&k| EntryDeltaSummary::empty_fallback(k, self.request_id))
-            .collect();
-        DeltaSummaries::try_from_sorted(items)
-    }
-}
-
-/// Outcome of attempting an exact-baseline `DeltaRepair` join (#1467).
-#[derive(Debug)]
-pub(crate) enum DeltaJoinOutcome {
-    /// Baseline matched and the delta joined cleanly into `Entry`.
-    Persisted(Box<Entry>),
-    /// Baseline did not match; delta was dropped without persisting.
-    Rejected,
-    /// Reverse delta (`request_id == 0`) missed its baseline; caller should send a one-shot
-    /// empty-slot `DeltaReverseOffer` for `ReverseFallbackTarget` to recover a full carrier even
-    /// if the last local copy disappeared.
-    RejectedReverseFallback(ReverseFallbackTarget),
-}
-
-/// Single authorized `(peer, placement_key)` reverse-delta slot bound to `owner_epoch`, its
-/// advertised `baseline_digest`, and its outbound [`SendAdmissionToken`].
-#[derive(Clone, Debug)]
-struct DeltaReverseAuthEntry {
-    /// Topology epoch of `peer` when the `ReconcileDeltaRequest` was dispatched.
-    owner_epoch: u64,
-    /// Monotonic clock reading (ms) when the record was created.
-    recorded_at_ms: u128,
-    /// Exact 32-byte baseline digest advertised in the originating `ReconcileDeltaRequest`.
-    baseline_digest: [u8; 32],
-    /// Whether this request's cooldown has already been invalidated on baseline mismatch.
-    cooldown_cleared: bool,
-    /// Whether this request's one-shot empty-slot full fallback has already been consumed.
-    fallback_consumed: bool,
-    /// Outbound send admission token: authorization requires `is_admitted() && !is_cancelled()`.
-    token: Arc<SendAdmissionToken>,
-}
-
-/// Bounded reverse-fallback entry stored by a responder after emitting a `DeltaReverseOffer`.
-#[derive(Clone, Debug)]
-struct ReverseFallbackEntry {
-    /// Monotonic insertion generation for exact bounded eviction.
-    generation: u64,
-    /// One-shot fallback coordinates echoed back on reverse-delta rejection.
-    target: ReverseFallbackTarget,
-    /// Outbound fallback-offer admission token; retained across backpressure/cancellation until
-    /// `token.is_transmitted()` holds.
-    fulfilling_token: Option<Arc<SendAdmissionToken>>,
-}
-
-/// Bounded forced full-retry marker for one `(peer, placement_key)` whose last `DeltaRepair`
-/// missed its exact baseline digest.
-///
-/// Remains active across failed or cancelled dispatches until a fulfilling outbound full request
-/// or full answer token is wire-admitted (`is_admitted() && !is_cancelled()`), or a full
-/// `AdditiveRepair` is persisted for `(peer, placement_key)`.
-#[derive(Clone, Debug)]
-struct ForceFullEntry {
-    /// Monotonic insertion generation for exact bounded eviction without stale deque entries.
-    generation: u64,
-    /// Outbound full-request or full-answer admission token fulfilling this retry, if queued.
-    fulfilling_token: Option<Arc<SendAdmissionToken>>,
-}
-
-/// Bounded FIFO table correlating inbound [`EntrySync::DeltaReverseOffer`]s strictly with
-/// wire-admitted [`EntrySyncReport::ReconcileDeltaRequest`]s and tracking per-key forced full
-/// retries after rejected deltas (#1467).
-#[derive(Debug, Default)]
-pub(super) struct DeltaReverseAuth {
-    /// Active `(peer, placement_key)` reverse-offer authorizations.
-    entries: BTreeMap<(Did, Did), DeltaReverseAuthEntry>,
-    /// FIFO insertion order for `entries`.
-    order: VecDeque<(Did, Did)>,
-    /// `(peer, carrier_did, direction)` triples whose last `DeltaRepair` was rejected due to
-    /// baseline drift and whose next reconcile exchange in `direction` must force a full copy.
-    force_full_next: BTreeMap<(Did, Did, ForceFullDirection), ForceFullEntry>,
-    /// Monotonic generation counter for `force_full_next` and `pending_reverse_fallbacks` eviction.
-    next_force_full_gen: u64,
-    /// Bounded `(peer, carrier_did, request_id)` reverse-offer coordinates enabling immediate
-    /// full recovery if a reverse `DeltaRepair` fails, preserved across overlapping requests and
-    /// dispatch backpressure until the fallback offer is transmitted.
-    pending_reverse_fallbacks: BTreeMap<(Did, Did, u64), ReverseFallbackEntry>,
-}
-
-impl DeltaReverseAuth {
-    /// Evict expired or cancelled authorizations lazily at `now_ms`.
-    ///
-    /// Entries recorded strictly after `now_ms` (for example by a concurrent handler while an
-    /// older join was awaiting storage I/O) have `now_ms.saturating_sub(recorded_at_ms) == 0`
-    /// and are always preserved.
-    fn prune_expired(&mut self, now_ms: u128) {
-        self.entries.retain(|_, entry| {
-            !entry.token.is_cancelled()
-                && now_ms.saturating_sub(entry.recorded_at_ms) < DELTA_REVERSE_AUTH_TTL_MS
-        });
-        self.order.retain(|k| self.entries.contains_key(k));
-    }
-
-    /// Authorize `(peer, key)` at `owner_epoch` bound to `baseline_digest` and `token`.
-    fn authorize(
-        &mut self,
-        peer: Did,
-        keys: &[(Did, [u8; 32])],
-        owner_epoch: u64,
-        token: &Arc<SendAdmissionToken>,
-        now_ms: u128,
-    ) {
-        self.prune_expired(now_ms);
-        if token.is_cancelled() {
-            return;
-        }
-        for &(key, baseline_digest) in keys {
-            let slot = (peer, key);
-            let existed = self
-                .entries
-                .insert(slot, DeltaReverseAuthEntry {
-                    owner_epoch,
-                    recorded_at_ms: now_ms,
-                    baseline_digest,
-                    cooldown_cleared: false,
-                    fallback_consumed: false,
-                    token: Arc::clone(token),
-                })
-                .is_some();
-            if !existed {
-                if self.entries.len() > MAX_DELTA_REVERSE_AUTH {
-                    while let Some(oldest) = self.order.pop_front() {
-                        if self.entries.remove(&oldest).is_some()
-                            && self.entries.len() <= MAX_DELTA_REVERSE_AUTH
-                        {
-                            break;
-                        }
-                    }
-                }
-                self.order.push_back(slot);
-            }
-        }
-    }
-
-    /// Return the originating `send_id` for `(peer, key)` iff the active wire-admitted request
-    /// matches both `request_id` (`token.id`) and `baseline_digest` and has not yet invalidated
-    /// its cooldown, preventing stale delayed delta responses (even with an identical baseline)
-    /// from clearing newer pull reservations.
-    fn take_matching_cooldown_send_id(
-        &mut self,
-        peer: Did,
-        key: Did,
-        request_id: u64,
-        baseline_digest: [u8; 32],
-        now_ms: u128,
-    ) -> Option<u64> {
-        if request_id == 0 {
-            return None;
-        }
-        self.prune_expired(now_ms);
-        let entry = self.entries.get_mut(&(peer, key))?;
-        if entry.token.id == request_id
-            && entry.baseline_digest == baseline_digest
-            && !entry.cooldown_cleared
-            && entry.token.is_transmitted()
-        {
-            entry.cooldown_cleared = true;
-            return Some(entry.token.id);
-        }
-        None
-    }
-
-    /// Return whether `(peer, key)` has an unexpired, wire-admitted, non-cancelled authorization
-    /// matching both `owner_epoch` and `request_id` (`token.id`) for an inbound `DeltaReverseOffer`.
-    ///
-    /// When `is_empty_fallback` is `true`, atomically consumes the one-shot full-fallback slot so
-    /// an empty-slot recovery offer can bypass push cooldown at most once per originating request.
-    fn authorize_offer(
-        &mut self,
-        peer: Did,
-        key: Did,
-        request_id: u64,
-        is_empty_fallback: bool,
-        owner_epoch: u64,
-        now_ms: u128,
-    ) -> bool {
-        if request_id == 0 {
-            return false;
-        }
-        self.prune_expired(now_ms);
-        let Some(entry) = self.entries.get_mut(&(peer, key)) else {
-            return false;
-        };
-        if entry.owner_epoch != owner_epoch
-            || entry.token.id != request_id
-            || !entry.token.is_transmitted()
-        {
-            return false;
-        }
-        if is_empty_fallback {
-            if entry.fallback_consumed {
-                return false;
-            }
-            entry.fallback_consumed = true;
-        }
-        true
-    }
-
-    /// Record a bounded reverse-fallback target for `(peer, carrier_did, target.request_id)`.
-    fn record_reverse_fallback(
-        &mut self,
-        peer: Did,
-        carrier_did: Did,
-        target: ReverseFallbackTarget,
-    ) {
-        if target.request_id == 0 {
-            return;
-        }
-        self.prune_fulfilled_reverse_fallbacks();
-        self.next_force_full_gen = self.next_force_full_gen.wrapping_add(1);
-        let generation = self.next_force_full_gen;
-        let key = (peer, carrier_did, target.request_id);
-        self.pending_reverse_fallbacks
-            .insert(key, ReverseFallbackEntry {
-                generation,
-                target,
-                fulfilling_token: None,
-            });
-        while self.pending_reverse_fallbacks.len() > MAX_FORCE_FULL_KEYS {
-            let Some(oldest) = self
-                .pending_reverse_fallbacks
-                .iter()
-                .min_by_key(|(_, e)| e.generation)
-                .map(|(&slot, _)| slot)
-            else {
-                break;
-            };
-            self.pending_reverse_fallbacks.remove(&oldest);
-        }
-    }
-
-    /// Lazily remove reverse-fallback entries whose fallback offer has already been transmitted.
-    fn prune_fulfilled_reverse_fallbacks(&mut self) {
-        self.pending_reverse_fallbacks.retain(|_, entry| {
-            !entry
-                .fulfilling_token
-                .as_ref()
-                .is_some_and(|t| t.is_transmitted())
-        });
-    }
-
-    /// Return the reverse-fallback target for `(peer, carrier_did, request_id)` iff its
-    /// `baseline_digest` matches and no fallback offer has been transmitted yet (retaining the
-    /// entry until [`Self::bind_reverse_fallback_token`] settles).
-    fn matching_reverse_fallback(
-        &mut self,
-        peer: Did,
-        carrier_did: Did,
-        request_id: u64,
-        baseline_digest: [u8; 32],
-    ) -> Option<ReverseFallbackTarget> {
-        if request_id == 0 {
-            return None;
-        }
-        self.prune_fulfilled_reverse_fallbacks();
-        let entry = self
-            .pending_reverse_fallbacks
-            .get(&(peer, carrier_did, request_id))?;
-        if entry.target.baseline_digests.contains(&baseline_digest) {
-            Some(entry.target.clone())
-        } else {
-            None
-        }
-    }
-
-    /// Bind an outbound fallback-offer `token` to `(peer, carrier_did, request_id)` so it clears
-    /// automatically once transmitted while remaining retryable on cancellation/backpressure.
-    fn bind_reverse_fallback_token(
-        &mut self,
-        peer: Did,
-        carrier_did: Did,
-        request_id: u64,
-        token: &Arc<SendAdmissionToken>,
-    ) {
-        if token.is_cancelled() {
-            return;
-        }
-        self.prune_fulfilled_reverse_fallbacks();
-        if let Some(entry) =
-            self.pending_reverse_fallbacks
-                .get_mut(&(peer, carrier_did, request_id))
-        {
-            entry.fulfilling_token = Some(Arc::clone(token));
-        }
-    }
-
-    /// Mark `(peer, carrier_did, direction)` to force a full `AdditiveRepair` on the next
-    /// reconcile exchange in `direction`, bounded strictly to [`MAX_FORCE_FULL_KEYS`].
-    fn mark_force_full(&mut self, peer: Did, carrier_did: Did, direction: ForceFullDirection) {
-        self.prune_fulfilled_force_full();
-        self.next_force_full_gen = self.next_force_full_gen.wrapping_add(1);
-        let generation = self.next_force_full_gen;
-        self.force_full_next
-            .insert((peer, carrier_did, direction), ForceFullEntry {
-                generation,
-                fulfilling_token: None,
-            });
-        while self.force_full_next.len() > MAX_FORCE_FULL_KEYS {
-            let Some(oldest) = self
-                .force_full_next
-                .iter()
-                .min_by_key(|(_, entry)| entry.generation)
-                .map(|(&slot, _)| slot)
-            else {
-                break;
-            };
-            self.force_full_next.remove(&oldest);
-        }
-    }
-
-    /// Remove any `force_full_next` entries whose fulfilling outbound full send was wire-admitted.
-    fn prune_fulfilled_force_full(&mut self) {
-        self.force_full_next.retain(|_, entry| {
-            !entry
-                .fulfilling_token
-                .as_ref()
-                .is_some_and(|t| t.is_admitted() && !t.is_cancelled())
-        });
-    }
-
-    /// Return whether `(peer, carrier_did, direction)` must force a full `AdditiveRepair`.
-    fn is_force_full(
-        &mut self,
-        peer: Did,
-        carrier_did: Did,
-        direction: ForceFullDirection,
-    ) -> bool {
-        self.prune_fulfilled_force_full();
-        self.force_full_next
-            .contains_key(&(peer, carrier_did, direction))
-    }
-
-    /// Attach a fulfilling outbound full-request/full-answer `token` to active `force_full_next`
-    /// markers for `(peer, carrier_did, direction)`.
-    fn bind_force_full_token(
-        &mut self,
-        peer: Did,
-        carriers: &[Did],
-        direction: ForceFullDirection,
-        token: &Arc<SendAdmissionToken>,
-    ) {
-        if token.is_cancelled() {
-            return;
-        }
-        self.prune_fulfilled_force_full();
-        for &carrier_did in carriers {
-            if let Some(entry) = self
-                .force_full_next
-                .get_mut(&(peer, carrier_did, direction))
-            {
-                entry.fulfilling_token = Some(Arc::clone(token));
-            }
-        }
-    }
-
-    /// Clear any pending `force_full_next` markers (both directions) for `(peer, carrier_did)`.
-    fn clear_force_full(&mut self, peer: Did, carrier_did: Did) {
-        self.force_full_next
-            .remove(&(peer, carrier_did, ForceFullDirection::ForwardPull));
-        self.force_full_next
-            .remove(&(peer, carrier_did, ForceFullDirection::ReverseAnswer));
-    }
-}
-
 impl PeerRing {
+    /// Purge all delta authorizations, retry markers, and pending reverse fallbacks for
+    /// transitioned `peers` during topology epoch bumps (#1467).
+    pub(super) fn clear_delta_reverse_peers(&self, peers: &BTreeSet<Did>) -> Result<()> {
+        self.delta_reverse_auth
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .clear_peers(peers);
+        Ok(())
+    }
+
     /// Build bounded, clock-fenced [`DeltaSummaries`] for at most
     /// [`MAX_DELTA_SUMMARIES_PER_REQUEST`] candidate `EntryKind::Data` placements in `keys` (#1467).
     ///
@@ -516,9 +127,9 @@ impl PeerRing {
         keys: &[Did],
         request_id: u64,
         now_ms: u128,
-    ) -> Result<(DeltaSummaries, Vec<Did>)> {
+    ) -> Result<(DeltaSummaries, Vec<(Did, Did, [u8; 32])>, Vec<Did>)> {
         if keys.is_empty() {
-            return Ok((DeltaSummaries::default(), Vec::new()));
+            return Ok((DeltaSummaries::default(), Vec::new(), Vec::new()));
         }
         let read_now_ms = self.read_epoch_ms_for(now_ms);
         let mut sorted_keys: Vec<Did> = keys.to_vec();
@@ -526,6 +137,7 @@ impl PeerRing {
         sorted_keys.dedup();
         sorted_keys.truncate(MAX_DELTA_SUMMARIES_PER_REQUEST);
         let mut out: Vec<EntryDeltaSummary> = Vec::with_capacity(sorted_keys.len());
+        let mut baselines: Vec<(Did, Did, [u8; 32])> = Vec::with_capacity(sorted_keys.len());
         let mut forced_full_carriers: Vec<Did> = Vec::new();
         for key in sorted_keys {
             let slot = StorageKey::new(EntryKind::Data, key);
@@ -549,16 +161,18 @@ impl PeerRing {
             };
             if let Some(mut summary) = complete.delta_summary(key)? {
                 summary.request_id = request_id;
+                baselines.push((key, complete.did, summary.baseline_digest));
                 out.push(summary);
             }
             yield_core_actor_step().await;
         }
         forced_full_carriers.sort_unstable();
         forced_full_carriers.dedup();
-        Ok((
-            DeltaSummaries::try_from_sorted(out).unwrap_or_default(),
-            forced_full_carriers,
-        ))
+        let summaries = DeltaSummaries::try_from_sorted(out).unwrap_or_default();
+        if summaries.is_empty() {
+            baselines.clear();
+        }
+        Ok((summaries, baselines, forced_full_carriers))
     }
 
     /// Return whether `(peer, carrier_did, direction)` must force a full `AdditiveRepair`.
@@ -602,12 +216,56 @@ impl PeerRing {
         carrier_did: Did,
         request_id: u64,
         token: &Arc<SendAdmissionToken>,
+        now_ms: u128,
     ) -> Result<()> {
+        let mono_ms = self.read_epoch_ms_for(now_ms);
         self.delta_reverse_auth
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .bind_reverse_fallback_token(peer, carrier_did, request_id, token);
+            .bind_reverse_fallback_token(peer, carrier_did, request_id, token, mono_ms);
         Ok(())
+    }
+
+    /// Bind an outbound full-fallback push `token` on the responder side so fallback eligibility
+    /// is consumed only once `token` settles as `ADMITTED`.
+    pub(crate) fn bind_reverse_offer_fallback_token(
+        &self,
+        peer: Did,
+        keys: &[Did],
+        token: &Arc<SendAdmissionToken>,
+    ) -> Result<()> {
+        if keys.is_empty() || token.is_cancelled() {
+            return Ok(());
+        }
+        self.delta_reverse_auth
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .bind_offer_fallback_token(peer, keys, token);
+        Ok(())
+    }
+
+    /// Return pending rejected reverse-fallback targets whose earlier send failed or was
+    /// cancelled and whose peer topology epoch is still active, for retry on stabilization.
+    pub(crate) fn pending_reverse_fallbacks_to_retry(
+        &self,
+        now_ms: u128,
+    ) -> Result<Vec<(Did, ReverseFallbackTarget)>> {
+        let mono_ms = self.read_epoch_ms_for(now_ms);
+        let candidates = self
+            .delta_reverse_auth
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .retryable_reverse_fallbacks(mono_ms);
+        let mut active = Vec::with_capacity(candidates.len());
+        for (peer, target) in candidates {
+            if target
+                .owner_epoch
+                .is_none_or(|ep| self.active_peer_topology_epoch(peer).ok().flatten() == Some(ep))
+            {
+                active.push((peer, target));
+            }
+        }
+        Ok(active)
     }
 
     /// Clear any pending `force_full_next` marker for `(peer, carrier_did)` once a full repair
@@ -628,6 +286,7 @@ impl PeerRing {
         peer: Did,
         owner_epoch: Option<u64>,
         targets: &[(Did, Did, u64, [u8; 32])],
+        now_ms: u128,
     ) -> Result<()> {
         if targets.is_empty() {
             return Ok(());
@@ -649,6 +308,7 @@ impl PeerRing {
                 }
             }
         }
+        let mono_ms = self.read_epoch_ms_for(now_ms);
         let mut auth = self
             .delta_reverse_auth
             .lock()
@@ -657,24 +317,29 @@ impl PeerRing {
             peer_keys.sort_unstable();
             peer_keys.dedup();
             peer_keys.truncate(MAX_DELTA_SUMMARIES_PER_REQUEST);
-            auth.record_reverse_fallback(peer, carrier_did, ReverseFallbackTarget {
+            auth.record_reverse_fallback(
+                peer,
                 carrier_did,
-                peer_keys,
-                request_id,
-                baseline_digests,
-                owner_epoch,
-            });
+                ReverseFallbackTarget {
+                    carrier_did,
+                    peer_keys,
+                    request_id,
+                    baseline_digests,
+                    owner_epoch,
+                },
+                mono_ms,
+            );
         }
         Ok(())
     }
 
-    /// Record that an outbound [`EntrySyncReport::ReconcileDeltaRequest`] carrying `(key, baseline_digest)`
-    /// summaries was queued under `token` for `peer` at `owner_epoch`; reverse eligibility takes
-    /// effect only once `token.is_admitted()` holds and is revoked if `token` is cancelled.
+    /// Record that an outbound [`EntrySyncReport::ReconcileDeltaRequest`] carrying
+    /// `(key, carrier_did, baseline_digest)` summaries was queued under `token` for `peer` at
+    /// `owner_epoch`; reverse eligibility takes effect once `token.is_transmitted()` holds.
     pub(crate) fn authorize_delta_reverse_keys(
         &self,
         peer: Did,
-        keys: &[(Did, [u8; 32])],
+        keys: &[(Did, Did, [u8; 32])],
         owner_epoch: u64,
         token: &Arc<SendAdmissionToken>,
         now_ms: u128,
@@ -771,6 +436,7 @@ impl PeerRing {
         read_now_ms: u128,
     ) -> Result<DeltaJoinOutcome> {
         let (baseline_digest, request_id, is_reverse) = baseline;
+        let active_epoch = self.active_peer_topology_epoch(sender)?;
         if is_reverse {
             let fallback = {
                 let mut auth = self
@@ -782,6 +448,8 @@ impl PeerRing {
                     carrier_did,
                     request_id,
                     baseline_digest,
+                    active_epoch,
+                    read_now_ms,
                 );
                 if matched.is_some() {
                     auth.mark_force_full(sender, carrier_did, ForceFullDirection::ReverseAnswer);
@@ -803,6 +471,7 @@ impl PeerRing {
                 key,
                 request_id,
                 baseline_digest,
+                active_epoch,
                 read_now_ms,
             );
             if send_id.is_some() {
@@ -820,12 +489,8 @@ impl PeerRing {
         Ok(DeltaJoinOutcome::Rejected)
     }
 
-    /// Snapshot only the authorized, clock-fenced `EntryKind::Data` placements for answering an
-    /// inbound [`EntrySync::DeltaReverseOffer`](crate::message::types::EntrySync::DeltaReverseOffer)
-    /// from connected `peer` (#1467).
-    ///
-    /// Each `requested` tuple is `(key, request_id, is_empty_fallback)`. Returns
-    /// `(by_placement, effective_snapshot, owner_epoch, authorized_fallbacks)`.
+    /// Snapshot only the authorized, clock-fenced `EntryKind::Data` placements matching their
+    /// original summarized `carrier_did` for answering an inbound `DeltaReverseOffer` (#1467).
     pub(crate) async fn snapshot_for_delta_reverse_offer(
         &self,
         peer: Did,
@@ -845,24 +510,24 @@ impl PeerRing {
             return Ok(None);
         };
         let read_now_ms = self.read_epoch_ms_for(now_ms);
-        let (authorized_keys, authorized_fallbacks): (Vec<Did>, Vec<Did>) = {
+        let (authorized_keys, authorized_fallbacks): (Vec<(Did, Did)>, Vec<Did>) = {
             let mut auth = self
                 .delta_reverse_auth
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?;
             let mut keys = Vec::new();
             let mut fallbacks = Vec::new();
-            for &(key, req_id, is_empty_fallback) in requested {
-                if auth.authorize_offer(
+            for &(key, req_id, is_full_fallback) in requested {
+                if let Some(carrier_did) = auth.authorize_offer(
                     peer,
                     key,
                     req_id,
-                    is_empty_fallback,
+                    is_full_fallback,
                     owner_epoch,
                     read_now_ms,
                 ) {
-                    keys.push(key);
-                    if is_empty_fallback {
+                    keys.push((key, carrier_did));
+                    if is_full_fallback {
                         fallbacks.push(key);
                     }
                 }
@@ -873,7 +538,7 @@ impl PeerRing {
             return Ok(None);
         }
         let mut by_placement = BTreeMap::new();
-        for key in authorized_keys {
+        for (key, expected_carrier_did) in authorized_keys {
             if pre_connection_guard.is_invalidated() {
                 return Ok(None);
             }
@@ -881,7 +546,7 @@ impl PeerRing {
                 .live_storage_entry(StorageKey::new(EntryKind::Data, key), read_now_ms)
                 .await?
             {
-                if entry.is_syncable_data_carrier() {
+                if entry.did == expected_carrier_did && entry.is_syncable_data_carrier() {
                     by_placement.insert(key, entry);
                 }
             }
@@ -975,15 +640,14 @@ mod tests {
         // 2. Unadmitted token (queued but never sent) must NOT authorize reverse offers.
         let owner_epoch = ring.peer_topology_epoch(peer_did)?;
         let token = Arc::new(SendAdmissionToken::for_peer_epoch(peer_did, owner_epoch));
-        let (summaries, forced) = ring
+        let (summaries, baselines, forced) = ring
             .delta_summaries_for_keys(peer_did, &[key], token.id, BASE_MS + 1_000)
             .await?;
         assert_eq!(summaries.len(), 1);
         assert!(forced.is_empty());
-        let baseline = summaries.get(key).expect("summary present").baseline_digest;
         ring.authorize_delta_reverse_keys(
             peer_did,
-            &[(key, baseline)],
+            &baselines,
             owner_epoch,
             &token,
             BASE_MS + 1_000,
@@ -1031,7 +695,30 @@ mod tests {
         assert!(snap.0.contains_key(&key));
         assert_eq!(snap.2, owner_epoch);
         assert_eq!(snap.3, vec![key]);
-        // Second empty-slot fallback for the same request_id is rejected (one-shot).
+        // Fallback eligibility is preserved across cancelled/failed pushes and consumed ONLY once
+        // the bound fallback push token settles as `ADMITTED`.
+        let cancelled_fb = Arc::new(SendAdmissionToken::for_direct_reverse_push(
+            peer_did,
+            owner_epoch,
+        ));
+        ring.bind_reverse_offer_fallback_token(peer_did, &snap.3, &cancelled_fb)?;
+        cancelled_fb.mark_cancelled();
+        assert!(ring
+            .snapshot_for_delta_reverse_offer(
+                peer_did,
+                &[(key, token.id, true)],
+                3,
+                &guard2,
+                BASE_MS + 2_000,
+            )
+            .await?
+            .is_some());
+        let admitted_fb = Arc::new(SendAdmissionToken::for_direct_reverse_push(
+            peer_did,
+            owner_epoch,
+        ));
+        ring.bind_reverse_offer_fallback_token(peer_did, &snap.3, &admitted_fb)?;
+        admitted_fb.mark_admitted();
         assert!(ring
             .snapshot_for_delta_reverse_offer(
                 peer_did,
@@ -1046,11 +733,13 @@ mod tests {
         // 4. Advance monotonic read floor past expiry; auth stays active, storage read returns None.
         let past_expiry = expires_at_ms + 1_000;
         let _ = ring.read_epoch_ms_for(past_expiry);
-        assert!(ring
-            .delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .authorize_offer(peer_did, key, token.id, false, owner_epoch, past_expiry));
+        assert_eq!(
+            ring.delta_reverse_auth
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?
+                .authorize_offer(peer_did, key, token.id, false, owner_epoch, past_expiry),
+            Some(key)
+        );
         let guard3 = ring.watch_peer_transitions(peer_did)?;
         assert!(ring
             .snapshot_for_delta_reverse_offer(
@@ -1065,11 +754,12 @@ mod tests {
 
         // 5. Cancelling the token immediately revokes authorization.
         token.mark_cancelled();
-        assert!(!ring
+        assert!(ring
             .delta_reverse_auth
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .authorize_offer(peer_did, key, token.id, false, owner_epoch, BASE_MS + 2_000));
+            .authorize_offer(peer_did, key, token.id, false, owner_epoch, BASE_MS + 2_000)
+            .is_none());
         Ok(())
     }
 
@@ -1097,7 +787,7 @@ mod tests {
             Principal::Local,
         )
         .await?;
-        let (summaries, forced) = ring
+        let (summaries, _baselines, forced) = ring
             .delta_summaries_for_keys(sender, &[key], 1, BASE_MS + 500)
             .await?;
         assert!(forced.is_empty());
@@ -1120,7 +810,7 @@ mod tests {
         pending_tok.mark_admitted();
         ring.authorize_delta_reverse_keys(
             sender,
-            &[(key, advertised_digest)],
+            &[(key, key, advertised_digest)],
             owner_epoch,
             &pending_tok,
             BASE_MS + 500,
@@ -1129,7 +819,7 @@ mod tests {
         newer_tok.mark_admitted();
         ring.authorize_delta_reverse_keys(
             sender,
-            &[(other_key, [0xCC; 32])],
+            &[(other_key, other_key, [0xCC; 32])],
             owner_epoch,
             &newer_tok,
             BASE_MS + 2_000,
@@ -1159,18 +849,20 @@ mod tests {
             BASE_MS + 1_000
         )?);
         assert!(!ring.is_force_full(sender, delta_c.did, ForceFullDirection::ForwardPull)?);
-        assert!(ring
-            .delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .authorize_offer(
-                sender,
-                other_key,
-                newer_tok.id,
-                false,
-                owner_epoch,
-                BASE_MS + 1_000
-            ));
+        assert_eq!(
+            ring.delta_reverse_auth
+                .lock()
+                .map_err(|_| Error::LockPoisoned)?
+                .authorize_offer(
+                    sender,
+                    other_key,
+                    newer_tok.id,
+                    false,
+                    owner_epoch,
+                    BASE_MS + 1_000
+                ),
+            Some(other_key)
+        );
 
         // 2. Matching forward mismatch clears ONLY `pending_tok`'s cooldown and marks `force_full`.
         assert!(matches!(
@@ -1202,7 +894,7 @@ mod tests {
 
         // 3. `force_full` is directional (`ReverseAnswer` cannot clear `ForwardPull`), survives
         //    cancelled dispatches, and clears only after wire admission.
-        let (empty_summaries, forced_carriers) = ring
+        let (empty_summaries, _baselines, forced_carriers) = ring
             .delta_summaries_for_keys(sender, &[key], 2, BASE_MS + 1_100)
             .await?;
         assert!(empty_summaries.is_empty());
@@ -1237,16 +929,21 @@ mod tests {
 
         // 4. Reverse mismatch preserves overlapping requests & ALL contributing placements, and
         //    retains the target across backpressure until the fallback token is transmitted.
-        ring.record_reverse_fallback_targets(sender, Some(owner_epoch), &[
-            (delta_c.did, other_key, 77, [0xDD; 32]),
-            (delta_c.did, third_key, 77, [0xDD; 32]),
-        ])?;
-        ring.record_reverse_fallback_targets(sender, Some(owner_epoch), &[(
-            delta_c.did,
-            key,
-            78,
-            [0xEE; 32],
-        )])?;
+        ring.record_reverse_fallback_targets(
+            sender,
+            Some(owner_epoch),
+            &[
+                (delta_c.did, other_key, 77, [0xDD; 32]),
+                (delta_c.did, third_key, 77, [0xDD; 32]),
+            ],
+            BASE_MS + 1_100,
+        )?;
+        ring.record_reverse_fallback_targets(
+            sender,
+            Some(owner_epoch),
+            &[(delta_c.did, key, 78, [0xEE; 32])],
+            BASE_MS + 1_100,
+        )?;
         assert!(matches!(
             ring.join_admitted_delta_entry(
                 BASE_MS + 1_150,
@@ -1280,9 +977,18 @@ mod tests {
                 ..
             }) if peer_keys == vec![other_key, third_key]
         ));
+        // Before fallback transmission, `pending_reverse_fallbacks_to_retry` surfaces request 77.
+        assert_eq!(
+            ring.pending_reverse_fallbacks_to_retry(BASE_MS + 1_150)?
+                .len(),
+            1
+        );
         let fb_tok = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
-        ring.bind_reverse_fallback_token(sender, delta_c.did, 77, &fb_tok)?;
+        ring.bind_reverse_fallback_token(sender, delta_c.did, 77, &fb_tok, BASE_MS + 1_150)?;
         assert_eq!(fb_tok.try_claim_first_frame(), Some(true));
+        assert!(ring
+            .pending_reverse_fallbacks_to_retry(BASE_MS + 1_150)?
+            .is_empty());
         assert!(matches!(
             ring.join_admitted_delta_entry(
                 BASE_MS + 1_150,

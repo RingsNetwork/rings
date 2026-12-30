@@ -415,8 +415,8 @@ impl Entry {
     /// full-entry pull).
     pub fn delta_summary(&self, placement_key: Did) -> Result<Option<EntryDeltaSummary>> {
         if self.kind != EntryKind::Data
-            || !self.is_syncable_data_carrier()
             || self.data.len() > MAX_DELTA_SUMMARY_ELEMENTS
+            || !self.is_syncable_data_carrier()
         {
             return Ok(None);
         }
@@ -457,8 +457,8 @@ impl Entry {
     /// before normalizing or hashing any payload bytes.
     pub fn delta_against(&self, summary: &EntryDeltaSummary) -> Result<DeltaComparison> {
         if self.kind != EntryKind::Data
-            || !self.is_syncable_data_carrier()
             || self.data.len() > MAX_DELTA_SUMMARY_ELEMENTS
+            || !self.is_syncable_data_carrier()
         {
             return Ok(DeltaComparison::FallbackFull);
         }

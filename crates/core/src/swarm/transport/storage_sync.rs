@@ -592,9 +592,10 @@ impl<'data> StorageSyncBatch<'data> {
             .is_ok();
         if sent {
             let (did, req) = (target.carrier_did, target.request_id);
-            let _ = transport
-                .dht
-                .bind_reverse_fallback_token(self.sender, did, req, &tok);
+            let _ =
+                transport
+                    .dht
+                    .bind_reverse_fallback_token(self.sender, did, req, &tok, self.now_ms);
         }
     }
 
