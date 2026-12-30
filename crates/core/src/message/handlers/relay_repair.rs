@@ -132,7 +132,13 @@ pub(super) async fn handle_reconcile_sketch(
     else {
         return Ok(());
     };
-    let reply = Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(ingested.request));
+    let (reply, summarized_keys) = build_reconcile_reply_message(
+        handler,
+        ingested.request,
+        &ingested.divergent_affine_keys,
+        context.now_ms(),
+    )
+    .await?;
     let (token, relayed_hop) = build_reconcile_reply_token(
         origin,
         peer_connected,
@@ -166,7 +172,47 @@ pub(super) async fn handle_reconcile_sketch(
             .await?;
     }
     pre_queue_rollback.disarm();
+    if !summarized_keys.is_empty() {
+        handler.dht.authorize_delta_reverse_keys(
+            origin,
+            &summarized_keys,
+            ingested.origin_epoch,
+            context.now_ms(),
+        )?;
+    }
     Ok(())
+}
+
+/// Build the outbound reconcile reply, attaching per-key [`DeltaSummaries`] for locally held
+/// divergent `AffineStorage` keys when available so the responder sends element-level deltas (#1467).
+async fn build_reconcile_reply_message(
+    handler: &MessageHandler,
+    request: EntryReconcileRequest,
+    divergent_affine_keys: &[Did],
+    now_ms: u128,
+) -> Result<(Message, Vec<Did>)> {
+    if request.scope == ReconcileScope::AffineStorage && !divergent_affine_keys.is_empty() {
+        let summaries = handler
+            .dht
+            .delta_summaries_for_keys(divergent_affine_keys, now_ms)
+            .await?;
+        if !summaries.is_empty() {
+            let keys: Vec<Did> = summaries.as_slice().iter().map(|s| s.key).collect();
+            return Ok((
+                Message::EntrySyncReport(EntrySyncReport::ReconcileDeltaRequest(
+                    EntryReconcileDeltaRequest {
+                        base: request,
+                        summaries,
+                    },
+                )),
+                keys,
+            ));
+        }
+    }
+    Ok((
+        Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request)),
+        Vec::new(),
+    ))
 }
 
 /// Answer an inbound [`EntryReconcileRequest`] from the authenticated origin by copying any
@@ -371,44 +417,15 @@ pub(super) async fn handle_delta_reverse_offer(
     else {
         return Ok(());
     };
-    let peer_target =
-        crate::dht::StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(origin));
-    let mut full_copies = Vec::new();
-    let mut delta_copies = Vec::new();
-    for summary in summaries.as_slice() {
-        if origin_guard.is_invalidated() {
-            return Ok(());
-        }
-        let Some(local_entry) = by_placement.get(&summary.key) else {
-            continue;
-        };
-        let target_placements: Vec<Did> = local_entry
-            .did
-            .rotate_affine(redundancy)?
-            .into_iter()
-            .filter(|&k| effective_snapshot.target_for(k) == peer_target)
-            .collect();
-        if target_placements.is_empty() {
-            continue;
-        }
-        match local_entry.delta_against(summary)? {
-            DeltaComparison::FallbackFull => {
-                for key in target_placements {
-                    full_copies.push(PlacedEntry::new(key, local_entry.clone()));
-                }
-            }
-            DeltaComparison::Delta {
-                delta: Some(delta_entry),
-                ..
-            } => {
-                for key in target_placements {
-                    delta_copies.push(PlacedEntry::new(key, (*delta_entry).clone()));
-                }
-            }
-            DeltaComparison::Delta { delta: None, .. } => {}
-        }
-        yield_core_actor_step().await;
-    }
+    let (full_copies, delta_copies) = build_merged_reverse_delta_copies(
+        origin,
+        redundancy,
+        summaries,
+        &by_placement,
+        &effective_snapshot,
+        &origin_guard,
+    )
+    .await?;
     let mut actions = Vec::new();
     if !full_copies.is_empty() {
         actions.push(PeerRingAction::sync_entries_for_repair(
@@ -434,6 +451,95 @@ pub(super) async fn handle_delta_reverse_offer(
         context.now_ms(),
     )
     .await
+}
+
+/// Coalesce local placements by carrier DID and merge overlapping full/delta reverse copies per
+/// `(remote_placement_key, carrier_did)` before splitting by purpose so push cooldowns never drop
+/// a delta shadowed by an overlapping full copy (#1467).
+async fn build_merged_reverse_delta_copies(
+    origin: Did,
+    redundancy: u16,
+    summaries: &DeltaSummaries,
+    by_placement: &BTreeMap<Did, crate::dht::entry::Entry>,
+    effective_snapshot: &crate::dht::StorageTargetSnapshot,
+    origin_guard: &crate::dht::PeerTransitionGuard,
+) -> Result<(Vec<PlacedEntry>, Vec<PlacedEntry>)> {
+    let peer_target =
+        crate::dht::StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(origin));
+    let mut coalesced_by_did: BTreeMap<Did, crate::dht::entry::Entry> = BTreeMap::new();
+    for entry in by_placement.values() {
+        match coalesced_by_did.entry(entry.did) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(entry.clone());
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let merged = slot.get().join(entry.clone())?;
+                slot.insert(merged);
+            }
+        }
+    }
+    let mut merged_outbound: BTreeMap<(Did, Did), (bool, PlacedEntry)> = BTreeMap::new();
+    for summary in summaries.as_slice() {
+        if origin_guard.is_invalidated() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let Some(local_at_slot) = by_placement.get(&summary.key) else {
+            continue;
+        };
+        let Some(local_entry) = coalesced_by_did.get(&local_at_slot.did) else {
+            continue;
+        };
+        let target_placements: Vec<Did> = local_entry
+            .did
+            .rotate_affine(redundancy)?
+            .into_iter()
+            .filter(|&k| effective_snapshot.target_for(k) == peer_target)
+            .collect();
+        if target_placements.is_empty() {
+            continue;
+        }
+        let (is_full, payload) = match local_entry.delta_against(summary)? {
+            DeltaComparison::FallbackFull => (true, local_entry.clone()),
+            DeltaComparison::Delta {
+                delta: Some(delta_entry),
+                ..
+            } => (false, *delta_entry),
+            DeltaComparison::Delta { delta: None, .. } => {
+                yield_core_actor_step().await;
+                continue;
+            }
+        };
+        for key in target_placements {
+            let slot = (key, payload.did);
+            match merged_outbound.entry(slot) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert((is_full, PlacedEntry::new(key, payload.clone())));
+                }
+                std::collections::btree_map::Entry::Occupied(mut occ) => {
+                    let (existing_full, existing_placed) = occ.get_mut();
+                    let next_full = *existing_full || is_full;
+                    let joined = if next_full {
+                        local_entry.clone()
+                    } else {
+                        existing_placed.entry.join(payload.clone())?
+                    };
+                    *existing_full = next_full;
+                    existing_placed.entry = joined;
+                }
+            }
+        }
+        yield_core_actor_step().await;
+    }
+    let mut full_copies = Vec::new();
+    let mut delta_copies = Vec::new();
+    for (_, (is_full, placed)) in merged_outbound {
+        if is_full {
+            full_copies.push(placed);
+        } else {
+            delta_copies.push(placed);
+        }
+    }
+    Ok((full_copies, delta_copies))
 }
 
 /// Dispatch reverse delta pushes filtered through `PEER_ENTRY_PUSH_COOLDOWN_MS` and fenced to

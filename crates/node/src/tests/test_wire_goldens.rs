@@ -132,7 +132,7 @@ use crate::online::ONLINE_NODES_TOPIC;
 ///
 /// Both parts are one literal so a diff shows the version and the hash moving together.
 const PINNED: (u16, &str) = (
-    8,
+    9,
     "5c4e7da1f5786f9237968964a364db3a36175fddb3cdb0844169b9ec9034c132",
 );
 
