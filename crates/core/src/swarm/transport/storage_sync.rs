@@ -438,20 +438,24 @@ impl<'data> StorageSyncBatch<'data> {
             return Ok(self.complete());
         };
         let (key, admitted) = (*key, admitted.clone());
-        let remote_digest = if self.sender != transport.dht.did && !self.purpose.is_delta() {
-            Some(ReconcileItem::of_entry(key, admitted.as_entry())?.digest)
+        let remote_digest = if self.sender != transport.dht.did {
+            match self.purpose.delta_meta() {
+                Some((_, _, responder_digest)) => Some(responder_digest),
+                None => Some(ReconcileItem::of_entry(key, admitted.as_entry())?.digest),
+            }
         } else {
             None
         };
 
-        let persist_res = if let Some(baseline) = self.purpose.delta_baseline() {
+        let persist_res = if let Some((baseline_digest, request_id, _)) = self.purpose.delta_meta()
+        {
             transport
                 .dht
                 .join_admitted_delta_entry(
                     self.now_ms,
                     self.sender,
                     key,
-                    baseline,
+                    (baseline_digest, request_id),
                     admitted,
                     self.introducer,
                 )
@@ -472,12 +476,6 @@ impl<'data> StorageSyncBatch<'data> {
                 self.accepted.remove(self.persist_index);
             }
             Ok(Some(stored)) => {
-                if !self.purpose.is_delta()
-                    && stored.kind == crate::dht::entry::EntryKind::Data
-                    && self.sender != transport.dht.did
-                {
-                    transport.dht.clear_force_full(self.sender, stored.did)?;
-                }
                 if let Some(remote_digest) = remote_digest {
                     self.record_post_persist_dominance(transport, key, remote_digest, stored)?;
                 }

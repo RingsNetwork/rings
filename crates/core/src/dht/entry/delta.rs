@@ -867,7 +867,7 @@ mod tests {
             vec![1]
         );
         let delta_tag_wire =
-            rings_codec::serialize(&StorageSyncPurpose::DeltaRepair([7_u8; 32], 1))
+            rings_codec::serialize(&StorageSyncPurpose::DeltaRepair([7_u8; 32], 1, [9_u8; 32]))
                 .expect("serialize");
         assert_eq!(delta_tag_wire.first().copied(), Some(2));
 

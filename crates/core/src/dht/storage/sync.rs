@@ -42,10 +42,11 @@ fn add_wire_cost(total: usize, next: usize) -> Result<usize> {
     total.checked_add(next).ok_or(Error::MessageSizeOverflow)
 }
 
-/// Return the fixed envelope and empty-message wire byte overhead of an `EntrySync::Push` batch.
-fn sync_entries_fixed_wire_cost() -> Result<usize> {
+/// Return the fixed envelope and empty-message wire byte overhead of an `EntrySync::Push` batch
+/// for `purpose` (accounting for `DeltaRepair`'s digests and request correlation ID, #1467).
+fn sync_entries_fixed_wire_cost(purpose: StorageSyncPurpose) -> Result<usize> {
     let empty_message = Message::EntrySync(EntrySync::Push(EntrySyncPush {
-        purpose: StorageSyncPurpose::OwnershipHandoff,
+        purpose,
         destination: StorageSyncDestination::PhysicalOwner(Did::from(0u32)),
         data: Vec::new(),
     }));
@@ -62,7 +63,15 @@ fn placed_entry_wire_cost(placed: &PlacedEntry) -> Result<usize> {
 
 #[cfg(all(test, not(all(feature = "wasm", target_family = "wasm"))))]
 pub(super) fn sync_entries_batch_wire_cost(data: &[PlacedEntry]) -> Result<usize> {
-    let mut cost = sync_entries_fixed_wire_cost()?;
+    sync_entries_batch_wire_cost_for(StorageSyncPurpose::OwnershipHandoff, data)
+}
+
+#[cfg(all(test, not(all(feature = "wasm", target_family = "wasm"))))]
+pub(super) fn sync_entries_batch_wire_cost_for(
+    purpose: StorageSyncPurpose,
+    data: &[PlacedEntry],
+) -> Result<usize> {
+    let mut cost = sync_entries_fixed_wire_cost(purpose)?;
     for placed in data {
         cost = add_wire_cost(cost, placed_entry_wire_cost(placed)?)?;
     }
@@ -71,12 +80,13 @@ pub(super) fn sync_entries_batch_wire_cost(data: &[PlacedEntry]) -> Result<usize
 
 /// Partition `data` into ordered batches whose serialized wire cost fits within `max_batch_bytes`.
 pub(super) fn sync_entries_batches(
+    purpose: StorageSyncPurpose,
     data: Vec<PlacedEntry>,
     max_batch_bytes: usize,
 ) -> Result<Vec<Vec<PlacedEntry>>> {
     let mut batches = Vec::new();
     let mut current = Vec::new();
-    let fixed_cost = sync_entries_fixed_wire_cost()?;
+    let fixed_cost = sync_entries_fixed_wire_cost(purpose)?;
     let mut current_cost = fixed_cost;
 
     // Pre: `data` is the migrating set M produced from local storage.

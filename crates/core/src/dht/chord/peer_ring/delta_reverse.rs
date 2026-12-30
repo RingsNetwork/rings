@@ -107,11 +107,21 @@ impl<
 /// `carrier_did` and `baseline_digest`, and its outbound [`SendAdmissionToken`].
 #[derive(Clone, Debug)]
 struct DeltaReverseAuthEntry {
+    /// Topology epoch of `peer` when the originating `ReconcileDeltaRequest` was dispatched.
     owner_epoch: u64,
+    /// Monotonic clock reading (ms) when this authorization was recorded or renewed.
     recorded_at_ms: u128,
+    /// Monotonic insertion/renewal generation matching the active entry in `order`.
+    generation: u64,
+    /// Original carrier DID (`entry.did`) summarized at this placement key; prevents an
+    /// affine-coset sibling occupying the slot later from matching this authorization.
     carrier_did: Did,
+    /// Exact 32-byte baseline digest advertised in the originating `ReconcileDeltaRequest`.
     baseline_digest: [u8; 32],
+    /// Whether this request's pull cooldown has already been invalidated on baseline mismatch
+    /// (distinct from reverse-offer eligibility, which remains valid until TTL/cancellation).
     cooldown_cleared: bool,
+    /// Outbound send admission token: authorization requires `is_transmitted()`.
     token: Arc<SendAdmissionToken>,
 }
 
@@ -119,7 +129,10 @@ struct DeltaReverseAuthEntry {
 /// `DeltaRepair` missed its exact baseline digest.
 #[derive(Clone, Debug)]
 struct ForceFullEntry {
+    /// Monotonic insertion generation for bounded FIFO eviction.
     generation: u64,
+    /// Outbound full-request admission token fulfilling this retry once `is_admitted() &&
+    /// !is_cancelled()`, keeping the marker active across failed or cancelled dispatches.
     fulfilling_token: Option<Arc<SendAdmissionToken>>,
 }
 
@@ -128,10 +141,16 @@ struct ForceFullEntry {
 /// and tracking per-carrier forced full-pull retries (#1467).
 #[derive(Debug, Default)]
 pub(super) struct DeltaReverseAuth {
+    /// Active `(peer, placement_key)` delta-request authorizations.
     entries: BTreeMap<(Did, Did), DeltaReverseAuthEntry>,
-    order: VecDeque<(Did, Did)>,
+    /// Generation-tagged FIFO eviction queue for `entries`; renewing a slot appends a fresh
+    /// `(generation, slot)` so renewed entries are never evicted ahead of older ones.
+    order: VecDeque<(u64, (Did, Did))>,
+    /// `(peer, carrier_did)` pairs whose next outbound reconcile request must omit delta
+    /// summaries and pull a full `AdditiveRepair`.
     force_full_next: BTreeMap<(Did, Did), ForceFullEntry>,
-    next_force_full_gen: u64,
+    /// Monotonic generation counter shared by `entries` and `force_full_next` eviction.
+    next_gen: u64,
 }
 
 impl DeltaReverseAuth {
@@ -141,7 +160,8 @@ impl DeltaReverseAuth {
             !entry.token.is_cancelled()
                 && now_ms.saturating_sub(entry.recorded_at_ms) < DELTA_REVERSE_AUTH_TTL_MS
         });
-        self.order.retain(|k| self.entries.contains_key(k));
+        self.order
+            .retain(|&(gen, k)| self.entries.get(&k).is_some_and(|e| e.generation == gen));
     }
 
     /// Purge all delta authorizations and forced full-pull markers for transitioned `peers` so
@@ -151,7 +171,7 @@ impl DeltaReverseAuth {
             return;
         }
         self.entries.retain(|&(peer, _), _| !peers.contains(&peer));
-        self.order.retain(|&(peer, _)| !peers.contains(&peer));
+        self.order.retain(|&(_, (peer, _))| !peers.contains(&peer));
         self.force_full_next
             .retain(|&(peer, _), _| !peers.contains(&peer));
     }
@@ -171,46 +191,50 @@ impl DeltaReverseAuth {
         }
         for &(key, carrier_did, baseline_digest) in keys {
             let slot = (peer, key);
-            let existed = self
-                .entries
-                .insert(slot, DeltaReverseAuthEntry {
-                    owner_epoch,
-                    recorded_at_ms: now_ms,
-                    carrier_did,
-                    baseline_digest,
-                    cooldown_cleared: false,
-                    token: Arc::clone(token),
-                })
-                .is_some();
-            if !existed {
-                if self.entries.len() > MAX_DELTA_REVERSE_AUTH {
-                    while let Some(oldest) = self.order.pop_front() {
-                        if self.entries.remove(&oldest).is_some()
-                            && self.entries.len() <= MAX_DELTA_REVERSE_AUTH
-                        {
-                            break;
-                        }
-                    }
+            self.next_gen = self.next_gen.wrapping_add(1);
+            let generation = self.next_gen;
+            self.entries.insert(slot, DeltaReverseAuthEntry {
+                owner_epoch,
+                recorded_at_ms: now_ms,
+                generation,
+                carrier_did,
+                baseline_digest,
+                cooldown_cleared: false,
+                token: Arc::clone(token),
+            });
+            self.order.push_back((generation, slot));
+            while self.entries.len() > MAX_DELTA_REVERSE_AUTH {
+                let Some((oldest_gen, oldest)) = self.order.pop_front() else {
+                    break;
+                };
+                if self
+                    .entries
+                    .get(&oldest)
+                    .is_some_and(|e| e.generation == oldest_gen)
+                {
+                    self.entries.remove(&oldest);
                 }
-                self.order.push_back(slot);
             }
+        }
+        if self.order.len() > MAX_DELTA_REVERSE_AUTH.saturating_mul(4) {
+            self.order
+                .retain(|&(gen, k)| self.entries.get(&k).is_some_and(|e| e.generation == gen));
         }
     }
 
     /// Return the originating `send_id` for `(peer, key)` iff the active transmitted request
-    /// matches `active_epoch`, `carrier_did`, `request_id` (`token.id`), and `baseline_digest`
+    /// matches `active_epoch`, `carrier_did`, and `baseline = (baseline_digest, request_id)`
     /// and has not yet invalidated its cooldown.
-    #[allow(clippy::too_many_arguments)]
     fn take_matching_cooldown_send_id(
         &mut self,
         peer: Did,
         key: Did,
         carrier_did: Did,
-        request_id: u64,
-        baseline_digest: [u8; 32],
+        baseline: ([u8; 32], u64),
         active_epoch: Option<u64>,
         now_ms: u128,
     ) -> Option<u64> {
+        let (baseline_digest, request_id) = baseline;
         let active_epoch = active_epoch?;
         if request_id == 0 {
             return None;
@@ -255,8 +279,8 @@ impl DeltaReverseAuth {
     /// request (forcing a full `AdditiveRepair` pull), bounded strictly to [`MAX_FORCE_FULL_KEYS`].
     fn mark_force_full(&mut self, peer: Did, carrier_did: Did) {
         self.prune_fulfilled_force_full();
-        self.next_force_full_gen = self.next_force_full_gen.wrapping_add(1);
-        let generation = self.next_force_full_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
         self.force_full_next
             .insert((peer, carrier_did), ForceFullEntry {
                 generation,
@@ -307,11 +331,6 @@ impl DeltaReverseAuth {
                 entry.fulfilling_token = Some(Arc::clone(token));
             }
         }
-    }
-
-    /// Clear any pending `force_full_next` marker for `(peer, carrier_did)`.
-    fn clear_force_full(&mut self, peer: Did, carrier_did: Did) {
-        self.force_full_next.remove(&(peer, carrier_did));
     }
 }
 
@@ -413,16 +432,6 @@ impl PeerRing {
         Ok(())
     }
 
-    /// Clear any pending `force_full_next` marker for `(peer, carrier_did)` once a full repair
-    /// persists.
-    pub(crate) fn clear_force_full(&self, peer: Did, carrier_did: Did) -> Result<()> {
-        self.delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .clear_force_full(peer, carrier_did);
-        Ok(())
-    }
-
     /// Record that an outbound [`EntrySyncReport::ReconcileDeltaRequest`] carrying
     /// `(key, carrier_did, baseline_digest)` summaries was queued under `token` for `peer` at
     /// `owner_epoch`; eligibility takes effect once `token.is_transmitted()` holds.
@@ -505,8 +514,7 @@ impl PeerRing {
                     sender,
                     key,
                     carrier_did,
-                    request_id,
-                    baseline_digest,
+                    (baseline_digest, request_id),
                     active_epoch,
                     read_now_ms,
                 );

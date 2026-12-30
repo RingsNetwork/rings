@@ -312,11 +312,12 @@ async fn handle_reconcile_request_inner(
             full_copies,
         ));
     }
-    for (placed, baseline_digest, request_id) in delta_copies {
+    for (placed, baseline_digest, request_id, responder_digest) in delta_copies {
         actions.push(PeerRingAction::sync_entries_for_delta_repair(
             StorageSyncDestination::PhysicalOwner(requester),
             baseline_digest,
             request_id,
+            responder_digest,
             vec![placed],
         ));
     }
@@ -358,7 +359,7 @@ async fn extract_reconcile_deltas_yielding(
     requester_guard: &crate::dht::PeerTransitionGuard,
 ) -> Result<(
     Vec<PlacedEntry>,
-    Vec<(PlacedEntry, [u8; 32], u64)>,
+    Vec<(PlacedEntry, [u8; 32], u64, [u8; 32])>,
     Vec<EntryDeltaSummary>,
 )> {
     let mut full_copies = Vec::new();
@@ -373,16 +374,29 @@ async fn extract_reconcile_deltas_yielding(
                 match placed.entry.delta_against(summary)? {
                     DeltaComparison::FallbackFull => full_copies.push(placed),
                     DeltaComparison::Delta {
-                        delta,
+                        delta: Some(delta_entry),
+                        ..
+                    } => {
+                        // Echo our full carrier digest (`responder_digest`) so the requester's
+                        // post-join dominance check suppresses reverse pushes when we dominate
+                        // (e.g. newer dot/register/tombstone) and triggers reverse repair only on
+                        // genuine concurrent writes (#1467).
+                        let responder_digest =
+                            crate::algebra::ReconcileItem::of_entry(placed.key, &placed.entry)?
+                                .digest;
+                        delta_copies.push((
+                            PlacedEntry::new(placed.key, *delta_entry),
+                            summary.baseline_digest,
+                            summary.request_id,
+                            responder_digest,
+                        ));
+                    }
+                    DeltaComparison::Delta {
+                        delta: None,
                         requester_has_unseen,
                     } => {
-                        if let Some(delta_entry) = delta {
-                            delta_copies.push((
-                                PlacedEntry::new(placed.key, *delta_entry),
-                                summary.baseline_digest,
-                                summary.request_id,
-                            ));
-                        }
+                        // Only emit `DeltaReverseOffer` when `delta` is `None` (so the requester
+                        // strictly dominates this local carrier with zero forward bytes).
                         if requester_has_unseen {
                             reverse_notices.push(EntryDeltaSummary::reverse_notice(
                                 summary.key,
