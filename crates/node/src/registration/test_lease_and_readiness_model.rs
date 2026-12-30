@@ -29,6 +29,7 @@ use super::validate_schedule;
 use super::RegistrationReadiness;
 use super::TimingKeys;
 use crate::descriptor::latest_valid_by_did;
+use crate::descriptor::registry_carrier_retention;
 use crate::descriptor::registry_lease;
 use crate::descriptor::SignedDescriptor;
 use crate::dns_relay::ServedPort;
@@ -39,18 +40,19 @@ use crate::mail::descriptor::MailDescriptorBody;
 use crate::mail::gateway::confirmed;
 use crate::mail::gateway::MailGatewayError;
 
-// Scaled model milliseconds aligned with production `registry_lease()` (`DEFAULT_TTL_MS = 600_000`)
-// and `TS_OFFSET_TOLERANCE_MS` (`3_000`):
-// - `Λ = registry_lease() = 600_000 ms` (10 ticks of 60 s)
-// - `T = fresh_for_ms = 180_000 ms` (3 ticks)
-// - `I = heartbeat_interval = 60_000 ms` (1 tick; `2I = 120_000 < Λ`)
+// Scaled model milliseconds aligned with production `registry_lease()` (`MAX_TTL_MS = 6_000_000`),
+// `registry_carrier_retention()` (`DEFAULT_TTL_MS = 600_000`), and `TS_OFFSET_TOLERANCE_MS`
+// (`3_000`):
+// - `Λ = registry_lease() = 6_000_000 ms` (12 ticks of 500 s)
+// - `T = fresh_for_ms = 600_000 ms` (at the carrier retention bound `L`; survives 1 tick, expires on 2)
+// - `I = heartbeat_interval = 290_000 ms` (`< L / 2 = 300_000 ms`; `2I = 580_000 > TICK_MS` so tick 11 triggers pre-expiry renewal)
 // - `σ = TS_OFFSET_TOLERANCE_MS = 3_000 ms`
-const TICK_MS: u128 = 60_000;
-const HEARTBEAT_MS: u128 = 60_000;
-const FRESH_FOR_MS: u64 = 180_000;
+const TICK_MS: u128 = 500_000;
+const HEARTBEAT_MS: u128 = 290_000;
+const FRESH_FOR_MS: u64 = 600_000;
 const ORIGIN_MS: u128 = 1_000_000;
 
-const _: () = assert!(TS_OFFSET_TOLERANCE_MS == 3_000 && TICK_MS * 10 == 600_000);
+const _: () = assert!(TS_OFFSET_TOLERANCE_MS == 3_000 && TICK_MS * 12 == 6_000_000);
 
 // ===========================================================================
 // Part 1: Lease freshness, renewal, first-edge republish, clock skew & Mail 250/451
@@ -235,7 +237,7 @@ impl Model for LeaseFreshnessModel {
     }
 
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-        if state.now_ticks >= 12 || state.last_mail_smtp_code.is_some() {
+        if state.now_ticks >= 14 || state.last_mail_smtp_code.is_some() {
             return;
         }
         if state.stopped_at_tick.is_none() {
@@ -671,7 +673,12 @@ fn test_service_lease_freshness_and_readiness_stateright_model() {
         Duration::from_millis(FRESH_FOR_MS),
     )
     .is_err());
-    assert!(validate_schedule(&keys, registry_refresh_bound(), registry_lease()).is_err());
+    assert!(validate_schedule(
+        &keys,
+        registry_refresh_bound(),
+        registry_carrier_retention()
+    )
+    .is_err());
 
     LeaseFreshnessModel::default()
         .checker()
@@ -868,11 +875,8 @@ fn test_registry_lease_max_admissibility_and_carrier_freshness_bound() {
     let now_ms = rings_core::utils::get_epoch_ms();
     let lease_max_ms = u128::from(rings_core::consts::MAX_TTL_MS);
     let retention_ms = u128::from(rings_core::consts::DEFAULT_TTL_MS);
-    assert_eq!(
-        crate::descriptor::registry_lease_max().as_millis(),
-        lease_max_ms
-    );
-    assert_eq!(registry_lease().as_millis(), retention_ms);
+    assert_eq!(registry_lease().as_millis(), lease_max_ms);
+    assert_eq!(registry_carrier_retention().as_millis(), retention_ms);
     let retention_u64 = u64::try_from(retention_ms).unwrap();
 
     let sign_service = |fresh_for_ms: u64, expires_at_ms: u128| {

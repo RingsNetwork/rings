@@ -6,7 +6,7 @@ use rings_core::message::OriginQuotaLaneConfig;
 
 use super::common::*;
 use super::*;
-use crate::descriptor::registry_lease;
+use crate::descriptor::registry_carrier_retention;
 use crate::processor::config::parse_udp_port_range;
 use crate::registration::registry_refresh_bound;
 use crate::tests::test_processor_builder;
@@ -160,12 +160,12 @@ fn test_registry_ttl_must_not_exceed_the_lease() {
         config.online_node_ttl = ttl;
         ProcessorBuilder::from_config(&config).and_then(ProcessorBuilder::build)
     };
-    let lease = registry_lease();
-    assert!(presence(lease).is_ok());
+    let retention = registry_carrier_retention();
+    assert!(presence(retention).is_ok());
     assert!(matches!(
-        presence(lease + Duration::from_millis(1)),
+        presence(retention + Duration::from_millis(1)),
         Err(Error::InvalidConfig(message))
-            if message.contains("online_node_ttl") && message.contains("registry lease")
+            if message.contains("online_node_ttl") && message.contains("registry carrier retention")
     ));
 }
 
