@@ -28,6 +28,7 @@ pub use chord::ChargedRemove;
 pub(crate) use chord::DeltaJoinOutcome;
 pub(crate) use chord::DetachedSendWatchGuard;
 pub use chord::EntryStorage;
+pub(crate) use chord::ForceFullDirection;
 pub(crate) use chord::LookupSettlement;
 pub(crate) use chord::OperateRoute;
 pub(crate) use chord::PeerEpochFence;

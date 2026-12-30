@@ -206,9 +206,12 @@ fn record_reconcile_reply_delta_state(
         )?;
     }
     if !forced_full_keys.is_empty() {
-        handler
-            .dht
-            .bind_force_full_token(origin, forced_full_keys, token)?;
+        handler.dht.bind_force_full_token(
+            origin,
+            forced_full_keys,
+            crate::dht::ForceFullDirection::ForwardPull,
+            token,
+        )?;
     }
     Ok(())
 }
@@ -396,7 +399,11 @@ async fn extract_reconcile_deltas_yielding(
             return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         if placed.entry.kind == EntryKind::Data
-            && !handler.dht.is_force_full(requester, placed.entry.did)?
+            && !handler.dht.is_force_full(
+                requester,
+                placed.entry.did,
+                crate::dht::ForceFullDirection::ReverseAnswer,
+            )?
         {
             if let Some(summary) = summaries.get(placed.key) {
                 match placed.entry.delta_against(summary)? {
@@ -574,6 +581,9 @@ async fn build_merged_reverse_delta_copies(
         crate::dht::StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(origin));
     let mut coalesced_by_did: BTreeMap<Did, crate::dht::entry::Entry> = BTreeMap::new();
     for entry in by_placement.values() {
+        if origin_guard.is_invalidated() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         match coalesced_by_did.entry(entry.did) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(entry.clone());
@@ -581,6 +591,7 @@ async fn build_merged_reverse_delta_copies(
             std::collections::btree_map::Entry::Occupied(mut slot) => {
                 let merged = slot.get().join(entry.clone())?;
                 slot.insert(merged);
+                yield_core_actor_step().await;
             }
         }
     }
@@ -785,9 +796,12 @@ async fn dispatch_reconcile_answer_copies(
                 guard.disarm();
             }
             if !full_data_carriers.is_empty() {
-                handler
-                    .dht
-                    .bind_force_full_token(requester, &full_data_carriers, &token)?;
+                handler.dht.bind_force_full_token(
+                    requester,
+                    &full_data_carriers,
+                    crate::dht::ForceFullDirection::ReverseAnswer,
+                    &token,
+                )?;
             }
         }
         if has_next {

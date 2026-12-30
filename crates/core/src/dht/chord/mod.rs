@@ -18,6 +18,7 @@ pub(crate) use carrier_store::REMOVAL_PROOF_CHUNK_SHARES;
 pub(crate) use carrier_store::REMOVAL_SHARES;
 pub(crate) use peer_ring::build_initial_reconcile_sketch;
 pub(crate) use peer_ring::delta_reverse::DeltaJoinOutcome;
+pub(crate) use peer_ring::delta_reverse::ForceFullDirection;
 pub(crate) use peer_ring::delta_reverse::ReverseFallbackTarget;
 pub(crate) use peer_ring::is_skippable_local_republish_error;
 pub(crate) use peer_ring::DetachedSendWatchGuard;

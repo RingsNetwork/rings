@@ -576,27 +576,25 @@ impl<'data> StorageSyncBatch<'data> {
         if transport.get_connection(self.sender).is_none() {
             return;
         }
-        let items: Vec<_> = target
-            .peer_keys
-            .into_iter()
-            .map(|k| crate::dht::entry::EntryDeltaSummary::empty_fallback(k, target.request_id))
-            .collect();
-        let Some(summaries) = crate::dht::reconcile::DeltaSummaries::try_from_sorted(items) else {
+        let Some(summaries) = target.to_fallback_summaries() else {
             return;
         };
         let msg = Message::EntrySync(EntrySync::DeltaReverseOffer(summaries));
-        let egress = transport.protocol_egress();
-        if let Some(e) = target.owner_epoch {
-            let tok = std::sync::Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
-                self.sender,
-                e,
-            ));
-            let _ = egress
-                .with_admission_token(&tok)
-                .send_direct_message(msg, self.sender)
-                .await;
-        } else {
-            let _ = egress.send_direct_message(msg, self.sender).await;
+        let tok = std::sync::Arc::new(match target.owner_epoch {
+            Some(e) => crate::dht::SendAdmissionToken::for_peer_epoch(self.sender, e),
+            None => crate::dht::SendAdmissionToken::new(),
+        });
+        let sent = transport
+            .protocol_egress()
+            .with_admission_token(&tok)
+            .send_direct_message(msg, self.sender)
+            .await
+            .is_ok();
+        if sent {
+            let (did, req) = (target.carrier_did, target.request_id);
+            let _ = transport
+                .dht
+                .bind_reverse_fallback_token(self.sender, did, req, &tok);
         }
     }
 
