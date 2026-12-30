@@ -933,11 +933,11 @@ async fn test_unsolicited_request_rejected_and_strictly_newer_receiver_converges
     assert!(leaked_copies.is_empty() && leaked_sketch.is_none());
 
     // 2. R2-02: Advance every seeded entry on `node_b` so `entry_b > entry_a` (higher lifetime).
-    let mut expected_expiry_by_key = std::collections::BTreeMap::new();
+    let mut expected_expiry_by_carrier = std::collections::BTreeMap::new();
     for (slot_key, mut entry_b) in node_b.dht().storage.get_all().await? {
         let upgraded = entry_b.expires_at_ms.unwrap_or(now_ms) + 120_000;
         entry_b.expires_at_ms = Some(upgraded);
-        expected_expiry_by_key.insert(slot_key.clone(), upgraded);
+        expected_expiry_by_carrier.insert(entry_b.did, upgraded);
         node_b.dht().storage.put(&slot_key, &entry_b).await?;
     }
     while node_a.try_listen_once().await.is_some() {}
@@ -959,16 +959,16 @@ async fn test_unsolicited_request_rejected_and_strictly_newer_receiver_converges
     while node_b.try_listen_once().await.is_some() {}
     while node_c.try_listen_once().await.is_some() {}
 
-    // Verify `node_a` actually converged to `node_b`'s higher retention bound before asserting
-    // pass-2 silence.
-    let mut verified_slots = 0usize;
-    for (slot_key, entry_a) in node_a.dht().storage.get_all().await? {
-        if let Some(&expected) = expected_expiry_by_key.get(&slot_key) {
+    // Verify every seeded carrier on `node_a` actually converged to `node_b`'s higher retention
+    // bound at every `node_a` placement before asserting pass-2 silence.
+    let mut verified_carriers = std::collections::BTreeSet::new();
+    for (_, entry_a) in node_a.dht().storage.get_all().await? {
+        if let Some(&expected) = expected_expiry_by_carrier.get(&entry_a.did) {
             assert_eq!(entry_a.expires_at_ms, Some(expected));
-            verified_slots += 1;
+            verified_carriers.insert(entry_a.did);
         }
     }
-    assert!(verified_slots > 0);
+    assert_eq!(verified_carriers.len(), expected_expiry_by_carrier.len());
 
     // Pass 2: `node_a <-> node_b` is already converged, so `node_b` must emit ZERO
     // `ReconcileRequest`/`ReconcileDeltaRequest` to `node_a` and `node_a` must emit ZERO
