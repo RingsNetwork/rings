@@ -11,7 +11,7 @@
 //!   join(local, remote.delta_against(local.delta_summary())) == join(local, remote)
 //! ```
 //! whenever `remote` and `local` are syncable `EntryKind::Data` carriers with matching carrier
-//! identity (up to retention-only differences when every element and metadata slot already matches).
+//! identity (including distinct session proofs, reset floors, tombstones, and retention bounds).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,28 +27,31 @@ use serde::Serializer;
 use tiny_keccak::Hasher;
 use tiny_keccak::Keccak;
 
+use super::provenance::DataProofKey;
+use super::provenance::SignedDataMutation;
 use super::DataTopicBuffer;
 use super::ElementDigest;
 use super::Entry;
 use super::EntryDot;
 use super::EntryKind;
 use super::EntryVersion;
-use super::PlacedEntry;
-use crate::dht::reconcile::DeltaSummaries;
 use crate::dht::Did;
+use crate::error::Error;
 use crate::error::Result;
 
 /// Maximum number of element slot digests carried by one [`EntryDeltaSummary`].
 ///
 /// Covers hot registry carriers (`online_nodes`, `onion_exits`) with ~10x headroom while bounding
-/// each wire summary to at most `256 × 32 B = 8 KiB`. Larger carriers omit their summary and fall
-/// back cleanly to full-entry reconciliation.
+/// each wire summary to at most `256 × 32 B = 8 KiB` and capping responder-side synchronous
+/// extraction work per entry. Larger carriers omit their summary and fall back cleanly to
+/// full-entry reconciliation.
 pub const MAX_DELTA_SUMMARY_ELEMENTS: usize = 256;
 
-/// Domain separation prefix for per-element slot state digests.
-const SLOT_DIGEST_PREFIX: &[u8] = b"rings-core:entry:delta:slot:v1";
-/// Domain separation prefix for carrier metadata (`register`, `co_registers`, `removes`, `co_removes`).
-const META_DIGEST_PREFIX: &[u8] = b"rings-core:entry:delta:meta:v1";
+/// Domain separation prefix for per-element slot state digests (including author proofs).
+const SLOT_DIGEST_PREFIX: &[u8] = b"rings-core:entry:delta:slot:v2";
+/// Domain separation prefix for carrier metadata (`register`, `co_registers`, `removes`, `co_removes`,
+/// and their author proofs).
+const META_DIGEST_PREFIX: &[u8] = b"rings-core:entry:delta:meta:v2";
 
 /// Strictly ascending list of `0..=MAX_DELTA_SUMMARY_ELEMENTS` 32-byte element slot digests.
 ///
@@ -157,10 +160,31 @@ pub struct EntryDeltaSummary {
     pub key: Did,
     /// Strictly ascending 32-byte per-element slot digests (`0..=256`).
     pub element_slots: SlotDigestList,
-    /// 32-byte Keccak-256 digest of canonical `(register, co_registers, removes, co_removes)`.
+    /// 32-byte Keccak-256 digest of canonical `(register, co_registers, removes, co_removes)`
+    /// and their corresponding author proofs.
     pub meta_digest: [u8; 32],
     /// Requester's local retention bound in Unix epoch milliseconds.
     pub expires_at_ms: u128,
+}
+
+/// Outcome of comparing a local `EntryKind::Data` carrier against a peer's [`EntryDeltaSummary`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeltaComparison {
+    /// Local carrier exceeds [`MAX_DELTA_SUMMARY_ELEMENTS`] or is not a syncable `Data` carrier;
+    /// caller should fall back to sending the full entry via `AdditiveRepair`.
+    FallbackFull,
+    /// Element-level delta extraction completed:
+    /// - `delta`: `Some(entry)` when the peer is missing elements, metadata, or a longer retention
+    ///   bound; `None` when the peer already dominates this carrier.
+    /// - `reverse_summary`: `Some(local_summary)` when the peer's summary indicates state this
+    ///   carrier lacks (unseen element slots, differing metadata, or longer retention bound),
+    ///   enabling bounded 1-RTT reverse delta convergence even on asymmetric edges.
+    Delta {
+        /// Minimal proven delta entry for the peer (`None` if peer already dominates local).
+        delta: Option<Box<Entry>>,
+        /// Local summary to offer back if the peer holds state local lacks.
+        reverse_summary: Option<EntryDeltaSummary>,
+    },
 }
 
 /// Feed one [`EntryVersion`] into `hasher` in canonical big-endian byte order.
@@ -177,15 +201,31 @@ fn hash_dot(hasher: &mut Keccak, dot: EntryDot) {
     hasher.update(&dot.index.to_be_bytes());
 }
 
-/// Compute the 32-byte state digest of one element slot `(value, primary_dot, actor_dots)`.
+/// Feed an optional [`SignedDataMutation`] proof into `hasher` so distinct valid delegated session
+/// proofs for the same `(slot, dot)` never collide into the same delta digest.
+fn hash_optional_proof(hasher: &mut Keccak, proof: Option<&SignedDataMutation>) -> Result<()> {
+    match proof {
+        Some(mutation) => {
+            let wire = rings_codec::serialize(mutation).map_err(Error::CodecSerialize)?;
+            hasher.update(&[1]);
+            hasher.update(&u32::try_from(wire.len()).unwrap_or(u32::MAX).to_be_bytes());
+            hasher.update(&wire);
+        }
+        None => hasher.update(&[0]),
+    }
+    Ok(())
+}
+
+/// Compute the 32-byte state digest of one element slot `(value, primary_dot, co_dots, add_proofs)`.
 ///
-/// Two replicas hold the exact same element slot iff their payload bytes, primary dot, and
-/// per-actor co-dots all match (up to Keccak-256 collision resistance).
+/// Two replicas hold the exact same element slot iff their payload bytes, primary dot, per-actor
+/// co-dots, and corresponding `DataProofKey::Add` proofs all match.
 fn element_slot_digest(
     value: &Bytes,
     primary_dot: EntryDot,
     co_dots: Option<&BTreeMap<Did, EntryDot>>,
-) -> [u8; 32] {
+    proofs: &BTreeMap<DataProofKey, SignedDataMutation>,
+) -> Result<[u8; 32]> {
     let value_digest = ElementDigest::of(value);
     let mut hasher = Keccak::v256();
     hasher.update(SLOT_DIGEST_PREFIX);
@@ -197,16 +237,20 @@ fn element_slot_digest(
         for (actor, dot) in actors {
             hasher.update(actor.as_bytes());
             hash_dot(&mut hasher, *dot);
+            hash_optional_proof(
+                &mut hasher,
+                proofs.get(&DataProofKey::Add(value_digest, *actor)),
+            )?;
         }
     }
     let mut out = [0_u8; 32];
     hasher.finalize(&mut out);
-    out
+    Ok(out)
 }
 
 /// Compute the 32-byte digest of a buffer's non-element CRDT metadata
-/// (`register`, `co_registers`, `removes`, `co_removes`).
-fn buffer_meta_digest(buffer: &DataTopicBuffer) -> [u8; 32] {
+/// (`register`, `co_registers`, `removes`, `co_removes`) and their author proofs.
+fn buffer_meta_digest(buffer: &DataTopicBuffer) -> Result<[u8; 32]> {
     let mut hasher = Keccak::v256();
     hasher.update(META_DIGEST_PREFIX);
     match buffer.register {
@@ -224,6 +268,10 @@ fn buffer_meta_digest(buffer: &DataTopicBuffer) -> [u8; 32] {
     for (actor, ver) in &buffer.co_registers {
         hasher.update(actor.as_bytes());
         hash_version(&mut hasher, *ver);
+        hash_optional_proof(
+            &mut hasher,
+            buffer.proofs.get(&DataProofKey::Register(*actor)),
+        )?;
     }
     hasher.update(
         &u32::try_from(buffer.removes.len())
@@ -249,11 +297,54 @@ fn buffer_meta_digest(buffer: &DataTopicBuffer) -> [u8; 32] {
         for (actor, dot) in actors {
             hasher.update(actor.as_bytes());
             hash_dot(&mut hasher, *dot);
+            hash_optional_proof(
+                &mut hasher,
+                buffer.proofs.get(&DataProofKey::Remove(*digest, *actor)),
+            )?;
         }
     }
     let mut out = [0_u8; 32];
     hasher.finalize(&mut out);
-    out
+    Ok(out)
+}
+
+/// Build the smallest proven single-slot carrier from `buffer` solely to carry a strictly longer
+/// `expires_at_ms` retention bound when every element and metadata slot already matches.
+fn minimal_retention_carrier(
+    source: &Entry,
+    buffer: DataTopicBuffer,
+    expires_at_ms: Option<u128>,
+) -> Option<Entry> {
+    let min_buffer =
+        if let Some((min_value, &min_dot)) = buffer.values.iter().min_by_key(|(v, _)| v.len()) {
+            let mut values = BTreeMap::new();
+            values.insert(min_value.clone(), min_dot);
+            let mut co_values = BTreeMap::new();
+            if let Some(actors) = buffer.co_values.get(min_value) {
+                co_values.insert(min_value.clone(), actors.clone());
+            }
+            DataTopicBuffer::normalize(
+                None,
+                BTreeMap::new(),
+                values,
+                co_values,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                buffer.proofs,
+            )
+        } else {
+            DataTopicBuffer::normalize(
+                buffer.register,
+                buffer.co_registers,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                buffer.removes,
+                buffer.co_removes,
+                buffer.proofs,
+            )
+        };
+    let carrier = source.materialize_topic_buffer(min_buffer, expires_at_ms);
+    carrier.is_syncable_data_carrier().then_some(carrier)
 }
 
 impl Entry {
@@ -261,18 +352,25 @@ impl Entry {
     /// this carrier is not a bounded syncable `EntryKind::Data` carrier (caller falls back to a
     /// full-entry pull).
     pub fn delta_summary(&self, placement_key: Did) -> Result<Option<EntryDeltaSummary>> {
-        if self.kind != EntryKind::Data || !self.is_syncable_data_carrier() {
+        if self.kind != EntryKind::Data
+            || !self.is_syncable_data_carrier()
+            || self.data.len() > MAX_DELTA_SUMMARY_ELEMENTS
+        {
             return Ok(None);
         }
         let buffer = self.topic_buffer()?;
         if buffer.values.len() > MAX_DELTA_SUMMARY_ELEMENTS {
             return Ok(None);
         }
-        let mut slots: Vec<[u8; 32]> = buffer
-            .values
-            .iter()
-            .map(|(value, &dot)| element_slot_digest(value, dot, buffer.co_values.get(value)))
-            .collect();
+        let mut slots = Vec::with_capacity(buffer.values.len());
+        for (value, &dot) in &buffer.values {
+            slots.push(element_slot_digest(
+                value,
+                dot,
+                buffer.co_values.get(value),
+                &buffer.proofs,
+            )?);
+        }
         slots.sort_unstable();
         slots.dedup();
         let Some(element_slots) = SlotDigestList::try_from_sorted(slots) else {
@@ -281,48 +379,73 @@ impl Entry {
         Ok(Some(EntryDeltaSummary {
             key: placement_key,
             element_slots,
-            meta_digest: buffer_meta_digest(&buffer),
+            meta_digest: buffer_meta_digest(&buffer)?,
             expires_at_ms: self.expires_at_ms.unwrap_or(0),
         }))
     }
 
-    /// Extract the minimal self-contained delta [`Entry`] containing only elements and metadata
-    /// that `summary` does not already hold.
+    /// Compare this carrier against `summary` and extract the minimal self-contained delta
+    /// [`Entry`] plus an optional reverse summary when the peer holds state this carrier lacks.
     ///
-    /// Returns:
-    /// - `Ok(None)` when the requester already holds every element, reset floor, and tombstone of
-    ///   `self` (0 bytes need to be transferred).
-    /// - `Ok(Some(delta))` with a valid, cryptographically proven `Entry` satisfying
-    ///   `join(local, delta) == join(local, self)`.
-    /// - Falls back to `Ok(Some(self.clone()))` for non-`Data` or non-syncable carriers.
-    pub fn delta_against(&self, summary: &EntryDeltaSummary) -> Result<Option<Entry>> {
-        if self.kind != EntryKind::Data || !self.is_syncable_data_carrier() {
-            return Ok(Some(self.clone()));
+    /// Guards against oversized responders in `O(1)` (`self.data.len() > MAX_DELTA_SUMMARY_ELEMENTS`)
+    /// before normalizing or hashing any payload bytes.
+    pub fn delta_against(&self, summary: &EntryDeltaSummary) -> Result<DeltaComparison> {
+        if self.kind != EntryKind::Data
+            || !self.is_syncable_data_carrier()
+            || self.data.len() > MAX_DELTA_SUMMARY_ELEMENTS
+        {
+            return Ok(DeltaComparison::FallbackFull);
         }
         let buffer = self.topic_buffer()?;
-        let meta_matches = buffer_meta_digest(&buffer) == summary.meta_digest;
+        if buffer.values.len() > MAX_DELTA_SUMMARY_ELEMENTS {
+            return Ok(DeltaComparison::FallbackFull);
+        }
+        let local_meta_digest = buffer_meta_digest(&buffer)?;
+        let meta_matches = local_meta_digest == summary.meta_digest;
+        let local_expires = self.expires_at_ms.unwrap_or(0);
 
+        let mut local_slots = Vec::with_capacity(buffer.values.len());
         let mut delta_values = BTreeMap::new();
         let mut delta_co_values = BTreeMap::new();
-        for (value, dot) in buffer.values {
-            let co_dots = buffer.co_values.get(&value);
-            let slot = element_slot_digest(&value, dot, co_dots);
+        for (value, &dot) in &buffer.values {
+            let co_dots = buffer.co_values.get(value);
+            let slot = element_slot_digest(value, dot, co_dots, &buffer.proofs)?;
+            local_slots.push(slot);
             if !summary.element_slots.contains(&slot) {
                 if let Some(actors) = co_dots {
                     delta_co_values.insert(value.clone(), actors.clone());
                 }
-                delta_values.insert(value, dot);
+                delta_values.insert(value.clone(), dot);
             }
         }
+        local_slots.sort_unstable();
+        local_slots.dedup();
+
+        let requester_has_unseen = summary
+            .element_slots
+            .iter()
+            .any(|slot| local_slots.binary_search(slot).is_err())
+            || !meta_matches
+            || summary.expires_at_ms > local_expires;
+        let reverse_summary = if requester_has_unseen {
+            SlotDigestList::try_from_sorted(local_slots).map(|element_slots| EntryDeltaSummary {
+                key: summary.key,
+                element_slots,
+                meta_digest: local_meta_digest,
+                expires_at_ms: local_expires,
+            })
+        } else {
+            None
+        };
 
         let (register, co_registers, removes, co_removes) = if meta_matches {
             (None, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
         } else {
             (
                 buffer.register,
-                buffer.co_registers,
-                buffer.removes,
-                buffer.co_removes,
+                buffer.co_registers.clone(),
+                buffer.removes.clone(),
+                buffer.co_removes.clone(),
             )
         };
 
@@ -333,7 +456,7 @@ impl Entry {
             delta_co_values,
             removes,
             co_removes,
-            buffer.proofs,
+            buffer.proofs.clone(),
         );
 
         let is_empty = delta_buffer.values.is_empty()
@@ -341,44 +464,29 @@ impl Entry {
             && delta_buffer.co_registers.is_empty()
             && delta_buffer.removes.is_empty()
             && delta_buffer.co_removes.is_empty();
-        if is_empty {
-            return Ok(None);
-        }
 
-        let delta = self.materialize_topic_buffer(delta_buffer, self.expires_at_ms);
-        if !delta.is_syncable_data_carrier() {
-            return Ok(Some(self.clone()));
-        }
-        Ok(Some(delta))
-    }
-}
-
-/// Partition `copies` into `(full_copies, delta_copies)` using optional requester `summaries`.
-///
-/// Only `EntryKind::Data` placements with a matching [`EntryDeltaSummary`] are reduced via
-/// [`Entry::delta_against`] into `delta_copies` (or omitted when the requester already dominates
-/// the responder); all other placements stay in `full_copies`.
-pub(crate) fn partition_delta_copies(
-    copies: Vec<PlacedEntry>,
-    summaries: Option<&DeltaSummaries>,
-) -> Result<(Vec<PlacedEntry>, Vec<PlacedEntry>)> {
-    let Some(summaries) = summaries else {
-        return Ok((copies, Vec::new()));
-    };
-    let mut full_copies = Vec::new();
-    let mut delta_copies = Vec::new();
-    for placed in copies {
-        if placed.entry.kind == EntryKind::Data {
-            if let Some(summary) = summaries.get(placed.key) {
-                if let Some(delta) = placed.entry.delta_against(summary)? {
-                    delta_copies.push(PlacedEntry::new(placed.key, delta));
+        let delta = if is_empty {
+            if local_expires > summary.expires_at_ms {
+                match minimal_retention_carrier(self, buffer, self.expires_at_ms) {
+                    Some(carrier) => Some(Box::new(carrier)),
+                    None => return Ok(DeltaComparison::FallbackFull),
                 }
-                continue;
+            } else {
+                None
             }
-        }
-        full_copies.push(placed);
+        } else {
+            let candidate = self.materialize_topic_buffer(delta_buffer, self.expires_at_ms);
+            if !candidate.is_syncable_data_carrier() {
+                return Ok(DeltaComparison::FallbackFull);
+            }
+            Some(Box::new(candidate))
+        };
+
+        Ok(DeltaComparison::Delta {
+            delta,
+            reverse_summary,
+        })
     }
-    Ok((full_copies, delta_copies))
 }
 
 #[cfg(test)]
@@ -386,6 +494,7 @@ mod tests {
     use super::*;
     use crate::delegation::DelegateeKey;
     use crate::dht::entry::EntryOperation;
+    use crate::dht::reconcile::DeltaSummaries;
     use crate::dht::reconcile::EntryReconcileDeltaRequest;
     use crate::dht::reconcile::EntryReconcileRequest;
     use crate::dht::reconcile::ReconcileContinuation;
@@ -394,6 +503,7 @@ mod tests {
     use crate::dht::reconcile::MAX_DELTA_SUMMARIES_PER_REQUEST;
     use crate::dht::StorageSyncPurpose;
     use crate::ecc::SecretKey;
+    use crate::message::types::EntrySync;
     use crate::message::types::EntrySyncReport;
     use crate::message::MessageSigner;
 
@@ -444,8 +554,8 @@ mod tests {
         }
     }
 
-    fn signed_tombstone(
-        topic: &str,
+    fn apply_signed_tombstone(
+        carrier: &Entry,
         payload: &[u8],
         seckey: &SecretKey,
         now_ms: u128,
@@ -453,17 +563,14 @@ mod tests {
         let actor: Did = seckey.address().into();
         let delegatee = DelegateeKey::new_with_seckey_at(seckey, u64::MAX / 2, 0)?;
         let raw = Entry::new(
-            Entry::gen_did(topic)?,
+            carrier.did,
             vec![Bytes::copy_from_slice(payload)],
             EntryKind::Data,
         );
         let op = EntryOperation::Tombstone(raw)
             .stamped(now_ms, actor)?
             .with_author_proofs(actor, MessageSigner::new(&delegatee, TEST_NET), now_ms)?;
-        match op {
-            EntryOperation::Tombstone(entry) => Ok(entry),
-            _ => unreachable!("tombstone stays tombstone"),
-        }
+        carrier.operate(now_ms, op, actor)
     }
 
     #[test]
@@ -490,26 +597,44 @@ mod tests {
             .expect("proven data entry yields summary");
         assert_eq!(summary.element_slots.len(), 3);
 
-        let delta = remote
-            .delta_against(&summary)?
-            .expect("remote has updated B and new D");
-        // Unchanged element A must be omitted from the delta.
+        let DeltaComparison::Delta {
+            delta: Some(delta),
+            reverse_summary: Some(rev_summary),
+        } = remote.delta_against(&summary)?
+        else {
+            panic!("expected both forward delta and reverse summary for concurrent writes");
+        };
+        // Unchanged element A must be omitted from the forward delta.
         assert_eq!(delta.data.len(), 2);
         assert!(!delta.data.contains(&Bytes::from_static(b"node-a-v1")));
         assert!(delta.data.contains(&Bytes::from_static(b"node-b-v1")));
         assert!(delta.data.contains(&Bytes::from_static(b"node-d-v1")));
-        // Delta must be self-contained and pass full receiver admission.
         assert!(delta.is_syncable_data_carrier());
-        let admitted = delta.validate_admissible_at(BASE_MS + 32_000, TEST_NET)?;
+        let admitted = (*delta).validate_admissible_at(BASE_MS + 32_000, TEST_NET)?;
 
         let joined_via_delta = local.join(admitted.into_entry())?;
-        let joined_via_full = local.join(remote)?;
+        let joined_via_full = local.join(remote.clone())?;
         assert_eq!(joined_via_delta, joined_via_full);
+
+        // Reverse delta from local back to remote must carry only C (and stale B1 if distinct).
+        let DeltaComparison::Delta {
+            delta: Some(rev_delta),
+            ..
+        } = joined_via_delta.delta_against(&rev_summary)?
+        else {
+            panic!("expected reverse delta carrying C");
+        };
+        assert!(rev_delta.data.contains(&Bytes::from_static(b"node-c-v1")));
+        assert!(!rev_delta.data.contains(&Bytes::from_static(b"node-a-v1")));
+        let rev_admitted = (*rev_delta).validate_admissible_at(BASE_MS + 32_000, TEST_NET)?;
+        let remote_converged = remote.join(rev_admitted.into_entry())?;
+        assert_eq!(remote_converged, joined_via_full);
         Ok(())
     }
 
     #[test]
-    fn test_delta_against_returns_none_when_requester_dominates_or_matches() -> Result<()> {
+    fn test_delta_against_asymmetric_dominance_emits_reverse_summary_with_zero_forward_bytes(
+    ) -> Result<()> {
         let key_a = SecretKey::random();
         let key_b = SecretKey::random();
         let topic = "delta-dominance";
@@ -522,15 +647,38 @@ mod tests {
             .delta_summary(local.did)?
             .expect("proven data entry yields summary");
 
-        // Identical carrier -> 0 bytes.
-        assert!(local.delta_against(&summary)?.is_none());
-        // Strictly older subset on responder -> 0 bytes.
-        assert!(elem_a.delta_against(&summary)?.is_none());
+        // Identical carrier -> neither forward delta nor reverse summary.
+        assert_eq!(local.delta_against(&summary)?, DeltaComparison::Delta {
+            delta: None,
+            reverse_summary: None,
+        });
+
+        // Strictly older subset on responder -> 0 forward bytes, but emits reverse_summary so
+        // an asymmetric edge still converges.
+        let DeltaComparison::Delta {
+            delta: None,
+            reverse_summary: Some(rev_summary),
+        } = elem_a.delta_against(&summary)?
+        else {
+            panic!(
+                "expected empty forward delta + reverse summary when requester strictly dominates"
+            );
+        };
+        let DeltaComparison::Delta {
+            delta: Some(rev_delta),
+            reverse_summary: None,
+        } = local.delta_against(&rev_summary)?
+        else {
+            panic!("expected reverse delta containing node-b");
+        };
+        assert_eq!(rev_delta.data, vec![Bytes::from_static(b"node-b")]);
+        let rev_admitted = (*rev_delta).validate_admissible_at(BASE_MS + 6_000, TEST_NET)?;
+        assert_eq!(elem_a.join(rev_admitted.into_entry())?, local);
         Ok(())
     }
 
     #[test]
-    fn test_delta_against_propagates_register_reset_and_tombstone_metadata() -> Result<()> {
+    fn test_delta_against_propagates_register_reset_and_materialized_tombstone() -> Result<()> {
         let key_a = SecretKey::random();
         let key_b = SecretKey::random();
         let topic = "delta-meta";
@@ -539,47 +687,107 @@ mod tests {
         let elem_b = signed_extend(topic, b"b-keep", &key_b, BASE_MS + 1_000)?;
         let local = elem_a.join(elem_b)?;
 
-        // Remote has an overwrite reset from A plus a tombstone of b-keep from B.
+        // Remote has an overwrite reset from A AND a materialized tombstone removing b-keep.
         let reset_a = signed_overwrite(topic, b"a-new", &key_a, BASE_MS + 10_000)?;
-        let tomb_b = signed_tombstone(topic, b"b-keep", &key_b, BASE_MS + 11_000)?;
-        let remote = local.join(reset_a)?.join(tomb_b)?;
+        let remote_after_reset = local.join(reset_a)?;
+        let remote =
+            apply_signed_tombstone(&remote_after_reset, b"b-keep", &key_b, BASE_MS + 11_000)?;
+        assert!(!remote.crdt.tombstones.is_empty());
+        assert!(!remote.data.contains(&Bytes::from_static(b"b-keep")));
 
         let summary = local
             .delta_summary(local.did)?
             .expect("proven data entry yields summary");
-        let delta = remote
-            .delta_against(&summary)?
-            .expect("meta_digest differs so reset + tombstone must be sent");
-        let admitted = delta.validate_admissible_at(BASE_MS + 12_000, TEST_NET)?;
+        let DeltaComparison::Delta {
+            delta: Some(delta), ..
+        } = remote.delta_against(&summary)?
+        else {
+            panic!("meta_digest differs so reset + tombstone must be sent");
+        };
+        assert!(!delta.crdt.tombstones.is_empty());
+        let admitted = (*delta).validate_admissible_at(BASE_MS + 12_000, TEST_NET)?;
 
         let joined_via_delta = local.join(admitted.into_entry())?;
         let joined_via_full = local.join(remote)?;
+        assert!(!joined_via_delta
+            .data
+            .contains(&Bytes::from_static(b"b-keep")));
+        assert!(joined_via_delta
+            .data
+            .contains(&Bytes::from_static(b"a-new")));
         assert_eq!(joined_via_delta, joined_via_full);
         Ok(())
     }
 
     #[test]
-    fn test_partition_delta_copies_never_treats_relay_message_as_delta() -> Result<()> {
-        let relay_key = Did::from(0x42_u32);
-        let relay_entry = Entry::new(
-            relay_key,
-            vec![Bytes::from_static(b"mail")],
-            EntryKind::RelayMessage,
-        );
-        let summary = EntryDeltaSummary {
-            key: relay_key,
-            element_slots: SlotDigestList::default(),
-            meta_digest: [0_u8; 32],
-            expires_at_ms: 0,
+    fn test_delta_against_propagates_longer_retention_bound_on_matching_slots() -> Result<()> {
+        let key_a = SecretKey::random();
+        let topic = "delta-retention";
+
+        let local = signed_extend(topic, b"same-payload", &key_a, BASE_MS)?;
+        let mut remote = local.clone();
+        remote.expires_at_ms = Some(local.expires_at_ms.unwrap_or(0) + 60_000);
+
+        let summary = local
+            .delta_summary(local.did)?
+            .expect("proven data entry yields summary");
+        let DeltaComparison::Delta {
+            delta: Some(delta),
+            reverse_summary: None,
+        } = remote.delta_against(&summary)?
+        else {
+            panic!("longer retention bound must emit a minimal proven carrier");
         };
-        let summaries = DeltaSummaries::try_from_sorted(vec![summary]).expect("valid summary");
-        let (full, delta) = partition_delta_copies(
-            vec![PlacedEntry::new(relay_key, relay_entry.clone())],
-            Some(&summaries),
-        )?;
-        assert_eq!(full.len(), 1);
-        assert!(delta.is_empty());
-        assert_eq!(full[0].entry, relay_entry);
+        assert_eq!(delta.expires_at_ms, remote.expires_at_ms);
+        let admitted = (*delta).validate_admissible_at(BASE_MS + 1_000, TEST_NET)?;
+        let joined = local.join(admitted.into_entry())?;
+        assert_eq!(joined, local.join(remote)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_delta_against_distinguishes_distinct_delegated_session_proofs_for_same_dot(
+    ) -> Result<()> {
+        let key_a = SecretKey::random();
+        let actor: Did = key_a.address().into();
+        let session_1 = DelegateeKey::new_with_seckey_at(&key_a, u64::MAX / 2, 0)?;
+        let session_2 = DelegateeKey::new_with_seckey_at(&key_a, u64::MAX / 2, 0)?;
+        let topic = "delta-distinct-proof";
+
+        let stamped = EntryOperation::Extend(Entry::new(
+            Entry::gen_did(topic)?,
+            vec![Bytes::from_static(b"same-item")],
+            EntryKind::Data,
+        ))
+        .stamped(BASE_MS, actor)?;
+
+        let EntryOperation::Extend(local) = stamped.clone().with_author_proofs(
+            actor,
+            MessageSigner::new(&session_1, TEST_NET),
+            BASE_MS,
+        )?
+        else {
+            unreachable!();
+        };
+        let EntryOperation::Extend(remote) =
+            stamped.with_author_proofs(actor, MessageSigner::new(&session_2, TEST_NET), BASE_MS)?
+        else {
+            unreachable!();
+        };
+        assert_ne!(local.crdt.proofs, remote.crdt.proofs);
+
+        let summary = local
+            .delta_summary(local.did)?
+            .expect("proven data entry yields summary");
+        let DeltaComparison::Delta {
+            delta: Some(delta),
+            reverse_summary: Some(_),
+        } = remote.delta_against(&summary)?
+        else {
+            panic!("distinct proofs for same dot must not collide in slot digest");
+        };
+        let admitted = (*delta).validate_admissible_at(BASE_MS + 1_000, TEST_NET)?;
+        assert_eq!(local.join(admitted.into_entry())?, local.join(remote)?);
         Ok(())
     }
 
@@ -629,6 +837,11 @@ mod tests {
             rings_codec::serialize(&StorageSyncPurpose::DeltaRepair).expect("serialize"),
             vec![2]
         );
+
+        let rev_offer_wire =
+            rings_codec::serialize(&EntrySync::DeltaReverseOffer(DeltaSummaries::default()))
+                .expect("serialize");
+        assert_eq!(rev_offer_wire.first().copied(), Some(2));
 
         let req = EntryReconcileRequest {
             scope: ReconcileScope::AffineStorage,

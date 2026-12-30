@@ -33,7 +33,7 @@ pub use crdt::EntryCrdt;
 pub use crdt::EntryDot;
 pub use crdt::EntryTombstone;
 pub use crdt::EntryVersion;
-pub(crate) use delta::partition_delta_copies;
+pub use delta::DeltaComparison;
 pub use delta::EntryDeltaSummary;
 pub use delta::SlotDigestList;
 pub use delta::MAX_DELTA_SUMMARY_ELEMENTS;

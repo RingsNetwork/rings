@@ -10,6 +10,10 @@ use std::sync::Arc;
 
 use crate::algebra::ReconcileItem;
 use crate::dht::build_initial_reconcile_sketch;
+use crate::dht::entry::DeltaComparison;
+use crate::dht::entry::EntryDeltaSummary;
+use crate::dht::entry::EntryKind;
+use crate::dht::entry::PlacedEntry;
 use crate::dht::Did;
 use crate::dht::PeerRingAction;
 use crate::dht::StorageSyncDestination;
@@ -17,6 +21,7 @@ use crate::error::Result;
 use crate::message::effects::core_actor_steps;
 use crate::message::effects::yield_core_actor_step;
 use crate::message::handlers::HandlerContext;
+use crate::message::types::DeltaSummaries;
 use crate::message::types::EntryReconcileDeltaRequest;
 use crate::message::types::EntryReconcileRequest;
 use crate::message::types::EntryReconcileSketch;
@@ -198,34 +203,23 @@ async fn handle_reconcile_request_inner(
     let requester_guard = handler.dht.watch_peer_transitions(requester)?;
     let peer_connected =
         ctx.forwarder.is_none() && handler.transport.get_connection(requester).is_some();
-    let (full_copies, delta_copies, next_sketch, owner_epoch) = match delta_request {
+    let (copies, next_sketch, owner_epoch) = handler
+        .dht
+        .answer_reconcile_request_with_connection(
+            requester,
+            request,
+            handler.transport.storage_redundancy(),
+            peer_connected,
+            Some(&requester_guard),
+            context.now_ms(),
+        )
+        .await?;
+    let (full_copies, delta_copies, reverse_summaries) = match delta_request {
         Some(delta_req) => {
-            handler
-                .dht
-                .answer_reconcile_delta_request_with_connection(
-                    requester,
-                    delta_req,
-                    handler.transport.storage_redundancy(),
-                    peer_connected,
-                    Some(&requester_guard),
-                    context.now_ms(),
-                )
+            extract_reconcile_deltas_yielding(copies, &delta_req.summaries, &requester_guard)
                 .await?
         }
-        None => {
-            let (copies, next_sketch, owner_epoch) = handler
-                .dht
-                .answer_reconcile_request_with_connection(
-                    requester,
-                    request,
-                    handler.transport.storage_redundancy(),
-                    peer_connected,
-                    Some(&requester_guard),
-                    context.now_ms(),
-                )
-                .await?;
-            (copies, Vec::new(), next_sketch, owner_epoch)
-        }
+        None => (copies, Vec::new(), Vec::new()),
     };
     let mut actions = Vec::new();
     if !full_copies.is_empty() {
@@ -250,6 +244,9 @@ async fn handle_reconcile_request_inner(
         )
         .await?;
     }
+    if peer_connected && !reverse_summaries.is_empty() && !requester_guard.is_invalidated() {
+        send_delta_reverse_offer(handler, requester, owner_epoch, reverse_summaries).await?;
+    }
     if let Some(sketch) = next_sketch {
         if requester_guard.is_invalidated() {
             return Ok(());
@@ -263,6 +260,234 @@ async fn handle_reconcile_request_inner(
             sketch,
         )
         .await?;
+    }
+    Ok(())
+}
+
+/// Partition `copies` into `(full_copies, delta_copies, reverse_summaries)`, yielding between
+/// summarized placements so responder-side delta extraction stays bounded per executor poll (#1467).
+async fn extract_reconcile_deltas_yielding(
+    copies: Vec<PlacedEntry>,
+    summaries: &DeltaSummaries,
+    requester_guard: &crate::dht::PeerTransitionGuard,
+) -> Result<(Vec<PlacedEntry>, Vec<PlacedEntry>, Vec<EntryDeltaSummary>)> {
+    let mut full_copies = Vec::new();
+    let mut delta_copies = Vec::new();
+    let mut reverse_summaries = Vec::new();
+    for placed in copies {
+        if requester_guard.is_invalidated() {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+        if placed.entry.kind == EntryKind::Data {
+            if let Some(summary) = summaries.get(placed.key) {
+                match placed.entry.delta_against(summary)? {
+                    DeltaComparison::FallbackFull => full_copies.push(placed),
+                    DeltaComparison::Delta {
+                        delta,
+                        reverse_summary,
+                    } => {
+                        if let Some(delta_entry) = delta {
+                            delta_copies.push(PlacedEntry::new(placed.key, *delta_entry));
+                        }
+                        if let Some(rev) = reverse_summary {
+                            reverse_summaries.push(rev);
+                        }
+                    }
+                }
+                yield_core_actor_step().await;
+                continue;
+            }
+        }
+        full_copies.push(placed);
+    }
+    Ok((full_copies, delta_copies, reverse_summaries))
+}
+
+/// Send a bounded [`EntrySync::DeltaReverseOffer`] back to connected `requester` so asymmetric
+/// replica edges still converge via minimal `DeltaRepair` pushes (#1467).
+async fn send_delta_reverse_offer(
+    handler: &MessageHandler,
+    requester: Did,
+    owner_epoch: Option<u64>,
+    mut reverse_summaries: Vec<EntryDeltaSummary>,
+) -> Result<()> {
+    reverse_summaries.sort_by_key(|s| s.key);
+    reverse_summaries.dedup_by_key(|s| s.key);
+    reverse_summaries.truncate(crate::dht::reconcile::MAX_DELTA_SUMMARIES_PER_REQUEST);
+    let Some(summaries) = DeltaSummaries::try_from_sorted(reverse_summaries) else {
+        return Ok(());
+    };
+    if summaries.is_empty() {
+        return Ok(());
+    }
+    let egress = handler.transport.protocol_egress();
+    let msg = Message::EntrySync(EntrySync::DeltaReverseOffer(summaries));
+    match owner_epoch {
+        Some(epoch) => {
+            let token = Arc::new(crate::dht::SendAdmissionToken::for_peer_epoch(
+                requester, epoch,
+            ));
+            let _ = egress
+                .with_admission_token(&token)
+                .send_direct_message(msg, requester)
+                .await;
+        }
+        None => {
+            let _ = egress.send_direct_message(msg, requester).await;
+        }
+    }
+    Ok(())
+}
+
+/// Answer an inbound [`EntrySync::DeltaReverseOffer`] from a directly connected peer by pushing
+/// only the missing/updated `DeltaRepair` entries (throttled by `PEER_ENTRY_PUSH_COOLDOWN_MS`,
+/// never chaining another reverse offer) (#1467).
+pub(super) async fn handle_delta_reverse_offer(
+    handler: &MessageHandler,
+    context: &HandlerContext<'_>,
+    summaries: &DeltaSummaries,
+) -> Result<()> {
+    let ctx = context.payload();
+    let origin = ctx.transaction.origin();
+    let origin_guard = handler.dht.watch_peer_transitions(origin)?;
+    if ctx.forwarder.is_some()
+        || handler.transport.get_connection(origin).is_none()
+        || summaries.is_empty()
+    {
+        return Ok(());
+    }
+    let redundancy = handler.transport.storage_redundancy();
+    let Some((by_placement, effective_snapshot, owner_epoch)) = handler
+        .dht
+        .snapshot_for_delta_reverse_offer(origin, redundancy, &origin_guard, context.now_ms())
+        .await?
+    else {
+        return Ok(());
+    };
+    let peer_target =
+        crate::dht::StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(origin));
+    let mut full_copies = Vec::new();
+    let mut delta_copies = Vec::new();
+    for summary in summaries.as_slice() {
+        if origin_guard.is_invalidated() {
+            return Ok(());
+        }
+        let Some(local_entry) = by_placement.get(&summary.key) else {
+            continue;
+        };
+        let target_placements: Vec<Did> = local_entry
+            .did
+            .rotate_affine(redundancy)?
+            .into_iter()
+            .filter(|&k| effective_snapshot.target_for(k) == peer_target)
+            .collect();
+        if target_placements.is_empty() {
+            continue;
+        }
+        match local_entry.delta_against(summary)? {
+            DeltaComparison::FallbackFull => {
+                for key in target_placements {
+                    full_copies.push(PlacedEntry::new(key, local_entry.clone()));
+                }
+            }
+            DeltaComparison::Delta {
+                delta: Some(delta_entry),
+                ..
+            } => {
+                for key in target_placements {
+                    delta_copies.push(PlacedEntry::new(key, (*delta_entry).clone()));
+                }
+            }
+            DeltaComparison::Delta { delta: None, .. } => {}
+        }
+        yield_core_actor_step().await;
+    }
+    let mut actions = Vec::new();
+    if !full_copies.is_empty() {
+        actions.push(PeerRingAction::sync_entries_for_repair(
+            StorageSyncDestination::PhysicalOwner(origin),
+            full_copies,
+        ));
+    }
+    if !delta_copies.is_empty() {
+        actions.push(PeerRingAction::sync_entries_for_delta_repair(
+            StorageSyncDestination::PhysicalOwner(origin),
+            delta_copies,
+        ));
+    }
+    if actions.is_empty() || origin_guard.is_invalidated() {
+        return Ok(());
+    }
+    dispatch_reverse_delta_copies(
+        handler,
+        origin,
+        owner_epoch,
+        &origin_guard,
+        PeerRingAction::from(actions),
+        context.now_ms(),
+    )
+    .await
+}
+
+/// Dispatch reverse delta pushes filtered through `PEER_ENTRY_PUSH_COOLDOWN_MS` and fenced to
+/// `owner_epoch`, preventing ping-pong loops on hot keys (#1467).
+async fn dispatch_reverse_delta_copies(
+    handler: &MessageHandler,
+    origin: Did,
+    owner_epoch: u64,
+    origin_guard: &crate::dht::PeerTransitionGuard,
+    copy: PeerRingAction,
+    now_ms: u128,
+) -> Result<()> {
+    let egress = handler.transport.protocol_egress();
+    for (delivery, has_next) in core_actor_steps(copy.coalesced_storage_sync_deliveries()?) {
+        if origin_guard.is_invalidated() {
+            return Ok(());
+        }
+        let mut push = EntrySyncPush::from_delivery(delivery);
+        let Some((token, _hop_guard)) =
+            handler
+                .transport
+                .fenced_push_token(origin, owner_epoch, push.destination)?
+        else {
+            continue;
+        };
+        let mut pre_queue_guard = handler.dht.detached_send_watch_guard(
+            origin,
+            uuid::Uuid::nil(),
+            Some(Arc::clone(&token)),
+        );
+        let candidate_keys: Vec<Did> = push
+            .data
+            .iter()
+            .filter(|placed| !placed.entry.kind.is_relay_inbox())
+            .map(|placed| carrier_push_cooldown_key(placed.key, placed.entry.did))
+            .collect();
+        let reserved = handler.dht.filter_and_reserve_peer_entry_pushes(
+            origin,
+            &candidate_keys,
+            now_ms,
+            owner_epoch,
+            &token,
+        )?;
+        push.data.retain(|placed| {
+            placed.entry.kind.is_relay_inbox()
+                || reserved.contains(&carrier_push_cooldown_key(placed.key, placed.entry.did))
+        });
+        if push.data.is_empty() {
+            continue;
+        }
+        let tracked_egress = egress.with_admission_token(&token);
+        let outcome = handler
+            .transport
+            .send_storage_sync_or_defer(push, &tracked_egress, "delta_reverse_offer_answer")
+            .await?;
+        if matches!(outcome, StorageSyncOutcome::Sent(_)) {
+            pre_queue_guard.disarm();
+        }
+        if has_next {
+            yield_core_actor_step().await;
+        }
     }
     Ok(())
 }

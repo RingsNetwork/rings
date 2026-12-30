@@ -15,6 +15,7 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::reconcile::DeltaSummaries;
 use super::reconcile::EntryReconcileDeltaRequest;
 use super::reconcile::EntryReconcileRequest;
 use super::reconcile::EntryReconcileSketch;
@@ -200,14 +201,17 @@ pub enum EntrySync {
     Push(EntrySyncPush),
     /// Offer a rateless RIBLT anti-entropy sketch or fallback page (`#777`, `#1381`).
     ReconcileSketch(EntryReconcileSketch),
+    /// Offer responder-side delta summaries so a requester with unseen state can reverse-push
+    /// minimal `DeltaRepair` entries even on asymmetric edges (`#1467`).
+    DeltaReverseOffer(DeltaSummaries),
 }
 
 impl EntrySync {
-    /// Return the [`StorageSyncDestination`] of [`Self::Push`], or `None` for reconcile sketches.
+    /// Return the [`StorageSyncDestination`] of [`Self::Push`], or `None` for reconcile offers.
     pub(crate) const fn storage_sync_destination(&self) -> Option<StorageSyncDestination> {
         match self {
             Self::Push(push) => Some(push.destination),
-            Self::ReconcileSketch(_) => None,
+            Self::ReconcileSketch(_) | Self::DeltaReverseOffer(_) => None,
         }
     }
 }

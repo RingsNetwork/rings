@@ -965,34 +965,33 @@ impl PeerRing {
         Ok((copies, next_sketch, owner_epoch))
     }
 
-    /// Answer an inbound [`EntryReconcileDeltaRequest`](crate::dht::reconcile::EntryReconcileDeltaRequest),
-    /// partitioning copies into `(full_copies, delta_copies)` using the requester's summaries (#1467).
-    pub(crate) async fn answer_reconcile_delta_request_with_connection(
+    /// Snapshot local live `EntryKind::Data` entries and target placements for answering an
+    /// inbound [`EntrySync::DeltaReverseOffer`](crate::message::types::EntrySync::DeltaReverseOffer)
+    /// from connected `peer`, augmenting the topology view with `peer` so asymmetric edges still
+    /// converge (#1467).
+    pub(crate) async fn snapshot_for_delta_reverse_offer(
         &self,
-        requester: Did,
-        request: &crate::dht::reconcile::EntryReconcileDeltaRequest,
+        peer: Did,
         redundancy: u16,
-        peer_connected: bool,
-        pre_connection_guard: Option<&PeerTransitionGuard>,
+        pre_connection_guard: &PeerTransitionGuard,
         now_ms: u128,
-    ) -> Result<(
-        Vec<PlacedEntry>,
-        Vec<PlacedEntry>,
-        Option<EntryReconcileSketch>,
-        Option<u64>,
-    )> {
-        let (copies, next_sketch, owner_epoch) = self
-            .answer_reconcile_request_with_connection(
-                requester,
-                &request.base,
-                redundancy,
-                peer_connected,
-                pre_connection_guard,
-                now_ms,
-            )
-            .await?;
-        let (full_copies, delta_copies) =
-            crate::dht::entry::partition_delta_copies(copies, Some(&request.summaries))?;
-        Ok((full_copies, delta_copies, next_sketch, owner_epoch))
+    ) -> Result<Option<(BTreeMap<Did, Entry>, StorageTargetSnapshot, u64)>> {
+        if peer == self.did || redundancy <= 1 || pre_connection_guard.is_invalidated() {
+            return Ok(None);
+        }
+        let Some(owner_epoch) = self.commit_watched_peer_epoch(peer, pre_connection_guard)? else {
+            return Ok(None);
+        };
+        let (by_placement, _) = self.live_data_by_placement_and_coalesced(now_ms).await?;
+        if pre_connection_guard.is_invalidated() {
+            return Ok(None);
+        }
+        let snapshot = self.storage_target_snapshot()?;
+        let effective = if !snapshot.knows_vnode_owner(peer) {
+            snapshot.with_vnode_peer(peer)
+        } else {
+            snapshot
+        };
+        Ok(Some((by_placement, effective, owner_epoch)))
     }
 }
