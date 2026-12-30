@@ -299,12 +299,16 @@ impl DeltaReverseAuth {
         }
     }
 
-    /// Settle all outstanding delta authorizations for `(peer, key)` matching `carrier_did` after
-    /// a full `AdditiveRepair` carrier from `peer` is persisted (e.g. `FallbackFull` or full-sized
-    /// single-element delta responses), preventing a spurious later `force_full_next` retry (#1467).
+    /// Settle transmitted delta authorizations for `(peer, key)` matching `carrier_did` after a
+    /// full `AdditiveRepair` carrier from `peer` is persisted (e.g. `FallbackFull` or full-sized
+    /// single-element delta responses), leaving untransmitted replacement requests eligible (#1467).
     fn mark_answered_for_carrier(&mut self, peer: Did, key: Did, carrier_did: Did) {
         for (&(entry_peer, entry_key, _), entry) in &mut self.entries {
-            if entry_peer == peer && entry_key == key && entry.carrier_did == carrier_did {
+            if entry_peer == peer
+                && entry_key == key
+                && entry.carrier_did == carrier_did
+                && entry.token.is_transmitted()
+            {
                 entry.answered = true;
             }
         }
@@ -458,13 +462,17 @@ impl DeltaReverseAuth {
 }
 
 impl PeerRing {
+    /// Lock the bounded delta-request authorization table.
+    fn lock_delta_auth(&self) -> Result<std::sync::MutexGuard<'_, DeltaReverseAuth>> {
+        self.delta_reverse_auth
+            .lock()
+            .map_err(|_| Error::LockPoisoned)
+    }
+
     /// Purge all delta authorizations and forced full-pull markers for transitioned `peers`
     /// during topology epoch bumps (#1467).
     pub(super) fn clear_delta_reverse_peers(&self, peers: &BTreeSet<Did>) -> Result<()> {
-        self.delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .clear_peers(peers);
+        self.lock_delta_auth()?.clear_peers(peers);
         Ok(())
     }
 
@@ -487,10 +495,7 @@ impl PeerRing {
         // Prune expired authorizations once on the elapsed clock before checking `is_force_full`
         // so unanswered slow-link requests immediately fall back to full repair on this round.
         let auth_now_ms = self.delta_auth_elapsed_ms(now_ms)?;
-        self.delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .prune_expired(auth_now_ms);
+        self.lock_delta_auth()?.prune_expired(auth_now_ms);
         let read_now_ms = self.read_epoch_ms_for(now_ms);
         let mut sorted_keys: Vec<Did> = keys.to_vec();
         sorted_keys.sort_unstable();
@@ -537,11 +542,7 @@ impl PeerRing {
 
     /// Return whether `(peer, carrier_did)` must force a full `AdditiveRepair` pull.
     pub(crate) fn is_force_full(&self, peer: Did, carrier_did: Did) -> Result<bool> {
-        Ok(self
-            .delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .is_force_full(peer, carrier_did))
+        Ok(self.lock_delta_auth()?.is_force_full(peer, carrier_did))
     }
 
     /// Bind an outbound full-request `token` to pending `force_full_next` markers for
@@ -558,16 +559,13 @@ impl PeerRing {
         if (forced_carriers.is_empty() && wanted_keys.is_empty()) || token.is_cancelled() {
             return Ok(());
         }
-        self.delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .bind_force_full_for_wanted_keys(
-                peer,
-                forced_carriers,
-                wanted_keys,
-                summarized_keys,
-                token,
-            );
+        self.lock_delta_auth()?.bind_force_full_for_wanted_keys(
+            peer,
+            forced_carriers,
+            wanted_keys,
+            summarized_keys,
+            token,
+        );
         Ok(())
     }
 
@@ -601,9 +599,7 @@ impl PeerRing {
             return Ok(());
         }
         let auth_now_ms = self.delta_auth_elapsed_ms(now_ms)?;
-        self.delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
+        self.lock_delta_auth()?
             .authorize(peer, keys, owner_epoch, token, auth_now_ms);
         Ok(())
     }
@@ -700,9 +696,7 @@ impl PeerRing {
             read_now_ms,
         )
         .await?;
-        self.delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
+        self.lock_delta_auth()?
             .mark_request_answered(sender, key, request_id);
         self.observe_admitted_entry_hlc(&stored);
         self.note_storage_custody_write(slot)?;
@@ -739,9 +733,7 @@ impl PeerRing {
         key: Did,
         carrier_did: Did,
     ) -> Result<()> {
-        self.delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
+        self.lock_delta_auth()?
             .mark_answered_for_carrier(peer, key, carrier_did);
         Ok(())
     }
@@ -756,18 +748,14 @@ impl PeerRing {
         active_epoch: Option<u64>,
         auth_now_ms: u128,
     ) -> Result<bool> {
-        Ok(self
-            .delta_reverse_auth
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?
-            .has_matching_transmitted_request(
-                sender,
-                key,
-                carrier_did,
-                baseline,
-                active_epoch,
-                auth_now_ms,
-            ))
+        Ok(self.lock_delta_auth()?.has_matching_transmitted_request(
+            sender,
+            key,
+            carrier_did,
+            baseline,
+            active_epoch,
+            auth_now_ms,
+        ))
     }
 
     /// Read and verify the local baseline carrier under the caller's `storage_transition` lock,
@@ -790,8 +778,15 @@ impl PeerRing {
         let verified = match (existing_elem, complete) {
             (Some(elem), Some(full)) if elem.is_live_at(read_now_ms) && elem.did == carrier_did => {
                 let retired_complete = full.retired_at(read_now_ms);
-                (ReconcileItem::of_entry(key, &retired_complete)?.digest == baseline_digest)
-                    .then_some(retired_complete)
+                // Check the O(1) summary element/proof budget BEFORE serializing & hashing the
+                // projected carrier under the global `storage_transition` lock: an over-budget
+                // carrier cannot match the bounded summary baseline and falls back to full pull.
+                if retired_complete.exceeds_delta_summary_budget() {
+                    None
+                } else {
+                    (ReconcileItem::of_entry(key, &retired_complete)?.digest == baseline_digest)
+                        .then_some(retired_complete)
+                }
             }
             _ => None,
         };

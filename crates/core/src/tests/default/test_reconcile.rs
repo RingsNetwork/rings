@@ -933,6 +933,15 @@ async fn test_unsolicited_request_rejected_and_strictly_newer_receiver_converges
     assert!(leaked_copies.is_empty() && leaked_sketch.is_none());
 
     // 2. R2-02: Advance every seeded entry on `node_b` so `entry_b > entry_a` (higher lifetime).
+    let expected_a_placements: std::collections::BTreeSet<(String, Did)> = node_a
+        .dht()
+        .storage
+        .get_all()
+        .await?
+        .into_iter()
+        .map(|(slot_key, entry_a)| (slot_key, entry_a.did))
+        .collect();
+    assert!(!expected_a_placements.is_empty());
     let mut expected_expiry_by_carrier = std::collections::BTreeMap::new();
     for (slot_key, mut entry_b) in node_b.dht().storage.get_all().await? {
         let upgraded = entry_b.expires_at_ms.unwrap_or(now_ms) + 120_000;
@@ -959,16 +968,16 @@ async fn test_unsolicited_request_rejected_and_strictly_newer_receiver_converges
     while node_b.try_listen_once().await.is_some() {}
     while node_c.try_listen_once().await.is_some() {}
 
-    // Verify every seeded carrier on `node_a` actually converged to `node_b`'s higher retention
-    // bound at every `node_a` placement before asserting pass-2 silence.
-    let mut verified_carriers = std::collections::BTreeSet::new();
-    for (_, entry_a) in node_a.dht().storage.get_all().await? {
+    // Verify every seeded `(placement, carrier DID)` on `node_a` actually converged to `node_b`'s
+    // higher retention bound before asserting pass-2 silence.
+    let mut verified_placements = std::collections::BTreeSet::new();
+    for (slot_key, entry_a) in node_a.dht().storage.get_all().await? {
         if let Some(&expected) = expected_expiry_by_carrier.get(&entry_a.did) {
             assert_eq!(entry_a.expires_at_ms, Some(expected));
-            verified_carriers.insert(entry_a.did);
+            verified_placements.insert((slot_key, entry_a.did));
         }
     }
-    assert_eq!(verified_carriers.len(), expected_expiry_by_carrier.len());
+    assert_eq!(verified_placements, expected_a_placements);
 
     // Pass 2: `node_a <-> node_b` is already converged, so `node_b` must emit ZERO
     // `ReconcileRequest`/`ReconcileDeltaRequest` to `node_a` and `node_a` must emit ZERO

@@ -182,6 +182,9 @@ pub(crate) struct ReverseReconcileCandidate {
     /// Shared RAII guard keeping `sender`'s epoch pinned against unrelated FIFO eviction until
     /// `send_reverse_reconcile_repairs` finishes.
     _sender_guard: Option<crate::dht::PeerTransitionGuard>,
+    /// When `false` (`DeltaRepair`), `remote_digest` is an unverified responder hint used only to
+    /// decide whether to push reverse repair, never written into the dominance cache (#1467).
+    pub(crate) cache_dominance: bool,
     /// Locally joined entry to push back to the sender if not cooled down.
     pub(crate) entry: Entry,
 }
@@ -494,8 +497,9 @@ impl<'data> StorageSyncBatch<'data> {
             Ok(Some(stored)) => {
                 // When a responder answered a summarized pull with a full `AdditiveRepair`
                 // (e.g. `FallbackFull` or a full-sized single-element delta), settle matching
-                // delta authorizations so expiry/eviction does not schedule a redundant retry.
-                if self.purpose.delta_meta().is_none()
+                // transmitted delta authorizations so expiry/eviction does not schedule a
+                // redundant full retry (excluding `OwnershipHandoff`).
+                if self.purpose == StorageSyncPurpose::AdditiveRepair
                     && stored.kind == crate::dht::entry::EntryKind::Data
                     && self.sender != transport.dht.did
                 {
@@ -554,6 +558,7 @@ impl<'data> StorageSyncBatch<'data> {
         if stored_digest == remote_digest {
             return Ok(());
         }
+        let cache_dominance = self.purpose.delta_meta().is_none();
         if !self.purpose.permits_source_cleanup() && transport.get_connection(self.sender).is_some()
         {
             if let Some(owner_epoch) = self.resolve_sender_epoch(transport)? {
@@ -563,10 +568,11 @@ impl<'data> StorageSyncBatch<'data> {
                     stored_digest,
                     owner_epoch,
                     _sender_guard: self.sender_guard.clone(),
+                    cache_dominance,
                     entry: stored,
                 });
             }
-        } else if !self.sender_epoch_invalidated {
+        } else if cache_dominance && !self.sender_epoch_invalidated {
             let expected_epoch = self
                 .sender_guard
                 .is_some()

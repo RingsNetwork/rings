@@ -841,7 +841,10 @@ impl HandleMsg<EntrySync> for MessageHandler {
                 handle_reconcile_sketch(self, context, sketch).await
             }
             EntrySync::DeltaReverseOffer(summaries) => {
-                if self.forward_if_not_terminal(ctx).await? {
+                // `DeltaReverseOffer` is strictly direct-link only; drop nonterminal offers at the
+                // first hop instead of spending relay bandwidth forwarding a message the target
+                // would reject.
+                if ctx.relay.destination != self.dht.did {
                     return Ok(());
                 }
                 handle_delta_reverse_offer(self, context, summaries).await

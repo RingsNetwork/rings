@@ -436,6 +436,12 @@ fn minimal_retention_carrier(
 }
 
 impl Entry {
+    /// Return whether this carrier exceeds the O(1) raw element/proof/metadata delta summary
+    /// budget, allowing callers to skip expensive baseline hashing under lock (#1467).
+    pub(crate) fn exceeds_delta_summary_budget(&self) -> bool {
+        exceeds_raw_delta_summary_budget(self)
+    }
+
     /// Build a compact [`EntryDeltaSummary`] for this carrier at `placement_key`, or `None` if
     /// this carrier is not a bounded syncable `EntryKind::Data` carrier (caller falls back to a
     /// full-entry pull).
