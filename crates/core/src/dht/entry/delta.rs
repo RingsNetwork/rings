@@ -173,14 +173,12 @@ pub struct EntryDeltaSummary {
     pub meta_digest: [u8; 32],
     /// Requester's local retention bound in Unix epoch milliseconds.
     pub expires_at_ms: u128,
-    /// Explicitly marks a one-shot full-carrier recovery offer, distinguishing emergency recovery
-    /// from a legitimate removal-only summary whose `element_slots` is also empty (#1467).
-    pub is_full_fallback: bool,
 }
 
 impl EntryDeltaSummary {
-    /// Build a one-shot empty-slot fallback summary requesting a full carrier for `(key, request_id)`.
-    pub const fn empty_fallback(key: Did, request_id: u64) -> Self {
+    /// Build a lightweight reverse-offer notice requesting a full `AdditiveRepair` for
+    /// `(key, request_id)` on an asymmetric edge (#1467).
+    pub const fn reverse_notice(key: Did, request_id: u64) -> Self {
         Self {
             key,
             baseline_digest: [0_u8; 32],
@@ -188,7 +186,6 @@ impl EntryDeltaSummary {
             element_slots: SlotDigestList(Vec::new()),
             meta_digest: [0_u8; 32],
             expires_at_ms: 0,
-            is_full_fallback: true,
         }
     }
 }
@@ -202,14 +199,14 @@ pub enum DeltaComparison {
     /// Element-level delta extraction completed:
     /// - `delta`: `Some(entry)` when the peer is missing elements, metadata, or a longer retention
     ///   bound; `None` when the peer already dominates this carrier.
-    /// - `reverse_summary`: `Some(local_summary)` when the peer's summary indicates state this
-    ///   carrier lacks (unseen element slots, differing metadata, or longer retention bound),
-    ///   enabling bounded 1-RTT reverse delta convergence even on asymmetric edges.
+    /// - `requester_has_unseen`: `true` when the peer's summary indicates state this carrier lacks
+    ///   (unseen element slots, differing metadata, or longer retention bound), signaling the
+    ///   responder to emit a `DeltaReverseOffer` on asymmetric edges.
     Delta {
         /// Minimal proven delta entry for the peer (`None` if peer already dominates local).
         delta: Option<Box<Entry>>,
-        /// Local summary to offer back if the peer holds state local lacks.
-        reverse_summary: Option<EntryDeltaSummary>,
+        /// Whether the requester holds state this local carrier lacks.
+        requester_has_unseen: bool,
     },
 }
 
@@ -446,7 +443,6 @@ impl Entry {
             element_slots,
             meta_digest: buffer_meta_digest(&buffer)?,
             expires_at_ms: self.expires_at_ms.unwrap_or(0),
-            is_full_fallback: false,
         }))
     }
 
@@ -487,8 +483,12 @@ impl Entry {
         local_slots.sort_unstable();
         local_slots.dedup();
 
-        let reverse_summary =
-            self.build_reverse_summary(summary, local_slots, local_meta_digest, local_expires)?;
+        let requester_has_unseen = summary
+            .element_slots
+            .iter()
+            .any(|slot| local_slots.binary_search(slot).is_err())
+            || !meta_matches
+            || summary.expires_at_ms > local_expires;
 
         let (register, co_registers, removes, co_removes) = if meta_matches {
             (None, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
@@ -536,40 +536,8 @@ impl Entry {
 
         Ok(DeltaComparison::Delta {
             delta,
-            reverse_summary,
+            requester_has_unseen,
         })
-    }
-
-    /// Build a reverse [`EntryDeltaSummary`] when the requester holds slots, metadata, or a
-    /// retention bound that this local carrier does not yet have.
-    fn build_reverse_summary(
-        &self,
-        summary: &EntryDeltaSummary,
-        local_slots: Vec<[u8; 32]>,
-        local_meta_digest: [u8; 32],
-        local_expires: u128,
-    ) -> Result<Option<EntryDeltaSummary>> {
-        let requester_has_unseen = summary
-            .element_slots
-            .iter()
-            .any(|slot| local_slots.binary_search(slot).is_err())
-            || local_meta_digest != summary.meta_digest
-            || summary.expires_at_ms > local_expires;
-        if !requester_has_unseen {
-            return Ok(None);
-        }
-        let baseline_digest = crate::algebra::ReconcileItem::of_entry(summary.key, self)?.digest;
-        Ok(
-            SlotDigestList::try_from_sorted(local_slots).map(|element_slots| EntryDeltaSummary {
-                key: summary.key,
-                baseline_digest,
-                request_id: summary.request_id,
-                element_slots,
-                meta_digest: local_meta_digest,
-                expires_at_ms: local_expires,
-                is_full_fallback: false,
-            }),
-        )
     }
 }
 
@@ -683,10 +651,10 @@ mod tests {
 
         let DeltaComparison::Delta {
             delta: Some(delta),
-            reverse_summary: Some(rev_summary),
+            requester_has_unseen: true,
         } = remote.delta_against(&summary)?
         else {
-            panic!("expected both forward delta and reverse summary for concurrent writes");
+            panic!("expected both forward delta and requester_has_unseen for concurrent writes");
         };
         // Unchanged element A must be omitted from the forward delta.
         assert_eq!(delta.data.len(), 2);
@@ -699,20 +667,6 @@ mod tests {
         let joined_via_delta = local.join(admitted.into_entry())?;
         let joined_via_full = local.join(remote.clone())?;
         assert_eq!(joined_via_delta, joined_via_full);
-
-        // Reverse delta from local back to remote must carry only C (and stale B1 if distinct).
-        let DeltaComparison::Delta {
-            delta: Some(rev_delta),
-            ..
-        } = joined_via_delta.delta_against(&rev_summary)?
-        else {
-            panic!("expected reverse delta carrying C");
-        };
-        assert!(rev_delta.data.contains(&Bytes::from_static(b"node-c-v1")));
-        assert!(!rev_delta.data.contains(&Bytes::from_static(b"node-a-v1")));
-        let rev_admitted = (*rev_delta).validate_admissible_at(BASE_MS + 32_000, TEST_NET)?;
-        let remote_converged = remote.join(rev_admitted.into_entry())?;
-        assert_eq!(remote_converged, joined_via_full);
         Ok(())
     }
 
@@ -731,33 +685,18 @@ mod tests {
             .delta_summary(local.did)?
             .expect("proven data entry yields summary");
 
-        // Identical carrier -> neither forward delta nor reverse summary.
+        // Identical carrier -> neither forward delta nor reverse notice.
         assert_eq!(local.delta_against(&summary)?, DeltaComparison::Delta {
             delta: None,
-            reverse_summary: None,
+            requester_has_unseen: false,
         });
 
-        // Strictly older subset on responder -> 0 forward bytes, but emits reverse_summary so
-        // an asymmetric edge still converges.
-        let DeltaComparison::Delta {
+        // Strictly older subset on responder -> 0 forward bytes, signals requester_has_unseen so
+        // an asymmetric edge emits a reverse notice for full reverse convergence.
+        assert_eq!(elem_a.delta_against(&summary)?, DeltaComparison::Delta {
             delta: None,
-            reverse_summary: Some(rev_summary),
-        } = elem_a.delta_against(&summary)?
-        else {
-            panic!(
-                "expected empty forward delta + reverse summary when requester strictly dominates"
-            );
-        };
-        let DeltaComparison::Delta {
-            delta: Some(rev_delta),
-            reverse_summary: None,
-        } = local.delta_against(&rev_summary)?
-        else {
-            panic!("expected reverse delta containing node-b");
-        };
-        assert_eq!(rev_delta.data, vec![Bytes::from_static(b"node-b")]);
-        let rev_admitted = (*rev_delta).validate_admissible_at(BASE_MS + 6_000, TEST_NET)?;
-        assert_eq!(elem_a.join(rev_admitted.into_entry())?, local);
+            requester_has_unseen: true,
+        });
         Ok(())
     }
 
@@ -823,7 +762,7 @@ mod tests {
             .expect("proven data entry yields summary");
         let DeltaComparison::Delta {
             delta: Some(delta),
-            reverse_summary: None,
+            requester_has_unseen: false,
         } = remote.delta_against(&summary)?
         else {
             panic!("longer retention bound must emit a minimal proven carrier");
@@ -873,7 +812,7 @@ mod tests {
             .expect("proven data entry yields summary");
         let DeltaComparison::Delta {
             delta: Some(delta),
-            reverse_summary: Some(_),
+            requester_has_unseen: true,
         } = remote.delta_against(&summary)?
         else {
             panic!("distinct proofs for same dot must not collide in slot digest");
@@ -913,7 +852,6 @@ mod tests {
                 element_slots: SlotDigestList::default(),
                 meta_digest: [0_u8; 32],
                 expires_at_ms: 0,
-                is_full_fallback: false,
             })
             .collect();
         let too_many_wire = rings_codec::serialize(&too_many).expect("serialize raw vec");
@@ -929,7 +867,7 @@ mod tests {
             vec![1]
         );
         let delta_tag_wire =
-            rings_codec::serialize(&StorageSyncPurpose::DeltaRepair([7_u8; 32], 1, false))
+            rings_codec::serialize(&StorageSyncPurpose::DeltaRepair([7_u8; 32], 1))
                 .expect("serialize");
         assert_eq!(delta_tag_wire.first().copied(), Some(2));
 

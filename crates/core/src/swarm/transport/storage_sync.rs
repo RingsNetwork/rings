@@ -461,24 +461,17 @@ impl<'data> StorageSyncBatch<'data> {
                 .dht
                 .join_admitted_storage_entry(self.now_ms, key, admitted, self.introducer)
                 .await
-                .map(|entry| crate::dht::DeltaJoinOutcome::Persisted(Box::new(entry)))
+                .map(Some)
         };
 
         match persist_res {
-            Ok(crate::dht::DeltaJoinOutcome::Rejected) => {
+            Ok(None) => {
                 // Baseline carrier expired, drifted, or was evicted before this `DeltaRepair`
-                // arrived: drop the partial delta without persisting (#1467).
+                // arrived: drop the partial delta without persisting so the next sketch pulls a
+                // full `AdditiveRepair` (#1467).
                 self.accepted.remove(self.persist_index);
             }
-            Ok(crate::dht::DeltaJoinOutcome::RejectedReverseFallback(target)) => {
-                // Reverse delta missed its baseline (possibly because the last local copy
-                // vanished): drop the partial delta and send a one-shot empty-slot reverse offer
-                // so the connected peer replies with a full `AdditiveRepair` immediately (#1467).
-                self.accepted.remove(self.persist_index);
-                self.send_reverse_delta_fallback(transport, target).await;
-            }
-            Ok(crate::dht::DeltaJoinOutcome::Persisted(stored)) => {
-                let stored = *stored;
+            Ok(Some(stored)) => {
                 if !self.purpose.is_delta()
                     && stored.kind == crate::dht::entry::EntryKind::Data
                     && self.sender != transport.dht.did
@@ -564,39 +557,6 @@ impl<'data> StorageSyncBatch<'data> {
             }
         }
         Ok(())
-    }
-
-    /// Send a one-shot empty-slot `DeltaReverseOffer` after a reverse `DeltaRepair` missed its
-    /// baseline so the connected peer replies with a full `AdditiveRepair` (#1467).
-    async fn send_reverse_delta_fallback(
-        &self,
-        transport: &SwarmTransport,
-        target: crate::dht::ReverseFallbackTarget,
-    ) {
-        if transport.get_connection(self.sender).is_none() {
-            return;
-        }
-        let Some(summaries) = target.to_fallback_summaries() else {
-            return;
-        };
-        let msg = Message::EntrySync(EntrySync::DeltaReverseOffer(summaries));
-        let tok = std::sync::Arc::new(match target.owner_epoch {
-            Some(e) => crate::dht::SendAdmissionToken::for_peer_epoch(self.sender, e),
-            None => crate::dht::SendAdmissionToken::new(),
-        });
-        let sent = transport
-            .protocol_egress()
-            .with_admission_token(&tok)
-            .send_direct_message(msg, self.sender)
-            .await
-            .is_ok();
-        if sent {
-            let (did, req) = (target.carrier_did, target.request_id);
-            let _ =
-                transport
-                    .dht
-                    .bind_reverse_fallback_token(self.sender, did, req, &tok, self.now_ms);
-        }
     }
 
     /// Consume the accepted entries and produce the final completion step with their acks.
