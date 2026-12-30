@@ -40,8 +40,8 @@ pub enum StorageSyncPurpose {
     /// Additive read-repair or anti-entropy copy.
     AdditiveRepair,
     /// Element-level additive delta repair carrying the exact 32-byte `ReconcileItem::of_entry`
-    /// digest of the summarized receiver baseline (#1467).
-    DeltaRepair([u8; 32]),
+    /// digest of the summarized receiver baseline and the originating `request_id` (#1467).
+    DeltaRepair([u8; 32], u64),
 }
 
 impl StorageSyncPurpose {
@@ -51,17 +51,17 @@ impl StorageSyncPurpose {
         matches!(self, Self::OwnershipHandoff)
     }
 
-    /// Returns the summarized baseline digest if this sync kind carries an element-level delta.
-    pub const fn delta_baseline_digest(self) -> Option<[u8; 32]> {
+    /// Returns `(baseline_digest, request_id)` if this sync kind carries an element-level delta.
+    pub const fn delta_baseline(self) -> Option<([u8; 32], u64)> {
         match self {
-            Self::DeltaRepair(digest) => Some(digest),
+            Self::DeltaRepair(digest, request_id) => Some((digest, request_id)),
             Self::OwnershipHandoff | Self::AdditiveRepair => None,
         }
     }
 
     /// Returns whether this sync kind carries an element-level delta rather than a full carrier.
     pub const fn is_delta(self) -> bool {
-        matches!(self, Self::DeltaRepair(_))
+        matches!(self, Self::DeltaRepair(_, _))
     }
 }
 
@@ -403,14 +403,15 @@ impl PeerRingAction {
         Self::sync_entries(StorageSyncPurpose::AdditiveRepair, destination, data)
     }
 
-    /// Build a remote element-level delta-repair sync action bound to `baseline_digest` (#1467).
+    /// Build a remote element-level delta-repair sync action bound to `(baseline_digest, request_id)` (#1467).
     pub(crate) fn sync_entries_for_delta_repair(
         destination: StorageSyncDestination,
         baseline_digest: [u8; 32],
+        request_id: u64,
         data: Vec<PlacedEntry>,
     ) -> Self {
         Self::sync_entries(
-            StorageSyncPurpose::DeltaRepair(baseline_digest),
+            StorageSyncPurpose::DeltaRepair(baseline_digest, request_id),
             destination,
             data,
         )

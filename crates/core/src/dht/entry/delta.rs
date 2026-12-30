@@ -159,9 +159,13 @@ pub struct EntryDeltaSummary {
     /// Placement key (`Did`) this summary describes.
     pub key: Did,
     /// Exact 32-byte `ReconcileItem::of_entry` digest of the summarized carrier baseline, echoed
-    /// back in `StorageSyncPurpose::DeltaRepair(baseline_digest)` so the receiver verifies exact
-    /// baseline preservation under one `storage_transition` lock before applying the delta (#1467).
+    /// back in `StorageSyncPurpose::DeltaRepair(baseline_digest, request_id)` so the receiver
+    /// verifies exact baseline preservation under one `storage_transition` lock (#1467).
     pub baseline_digest: [u8; 32],
+    /// Requester-chosen correlation ID (monotonic `SendAdmissionToken::id`, or `0` for reverse
+    /// offers) echoed back in `StorageSyncPurpose::DeltaRepair` so stale delayed delta responses
+    /// never invalidate a newer pull's cooldown even with an identical `baseline_digest` (#1467).
+    pub request_id: u64,
     /// Strictly ascending 32-byte per-element slot digests (`0..=256`).
     pub element_slots: SlotDigestList,
     /// 32-byte Keccak-256 digest of canonical `(register, co_registers, removes, co_removes)`
@@ -420,6 +424,7 @@ impl Entry {
         Ok(Some(EntryDeltaSummary {
             key: placement_key,
             baseline_digest,
+            request_id: 0,
             element_slots,
             meta_digest: buffer_meta_digest(&buffer)?,
             expires_at_ms: self.expires_at_ms.unwrap_or(0),
@@ -539,6 +544,7 @@ impl Entry {
             SlotDigestList::try_from_sorted(local_slots).map(|element_slots| EntryDeltaSummary {
                 key: summary.key,
                 baseline_digest,
+                request_id: 0,
                 element_slots,
                 meta_digest: local_meta_digest,
                 expires_at_ms: local_expires,
@@ -883,6 +889,7 @@ mod tests {
             .map(|i| EntryDeltaSummary {
                 key: Did::from(i as u32),
                 baseline_digest: [0_u8; 32],
+                request_id: 0,
                 element_slots: SlotDigestList::default(),
                 meta_digest: [0_u8; 32],
                 expires_at_ms: 0,
@@ -900,8 +907,9 @@ mod tests {
             rings_codec::serialize(&StorageSyncPurpose::AdditiveRepair).expect("serialize"),
             vec![1]
         );
-        let delta_tag_wire = rings_codec::serialize(&StorageSyncPurpose::DeltaRepair([7_u8; 32]))
-            .expect("serialize");
+        let delta_tag_wire =
+            rings_codec::serialize(&StorageSyncPurpose::DeltaRepair([7_u8; 32], 1))
+                .expect("serialize");
         assert_eq!(delta_tag_wire.first().copied(), Some(2));
 
         let rev_offer_wire =

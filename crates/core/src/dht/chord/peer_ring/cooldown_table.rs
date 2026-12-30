@@ -107,7 +107,7 @@ impl SendAdmissionToken {
     }
 
     /// Return this send's unique identity.
-    pub(super) const fn id(&self) -> u64 {
+    pub(crate) const fn id(&self) -> u64 {
         self.id
     }
 

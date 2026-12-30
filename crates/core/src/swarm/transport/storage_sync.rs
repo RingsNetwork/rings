@@ -444,14 +444,14 @@ impl<'data> StorageSyncBatch<'data> {
             None
         };
 
-        let persist_res = if let Some(baseline_digest) = self.purpose.delta_baseline_digest() {
+        let persist_res = if let Some(baseline) = self.purpose.delta_baseline() {
             transport
                 .dht
                 .join_admitted_delta_entry(
                     self.now_ms,
                     self.sender,
                     key,
-                    baseline_digest,
+                    baseline,
                     admitted,
                     self.introducer,
                 )
@@ -472,8 +472,11 @@ impl<'data> StorageSyncBatch<'data> {
                 self.accepted.remove(self.persist_index);
             }
             Ok(Some(stored)) => {
-                if !self.purpose.is_delta() && self.sender != transport.dht.did {
-                    transport.dht.clear_force_full(self.sender, key)?;
+                if !self.purpose.is_delta()
+                    && stored.kind == crate::dht::entry::EntryKind::Data
+                    && self.sender != transport.dht.did
+                {
+                    transport.dht.clear_force_full(self.sender, stored.did)?;
                 }
                 if let Some(remote_digest) = remote_digest {
                     self.record_post_persist_dominance(transport, key, remote_digest, stored)?;

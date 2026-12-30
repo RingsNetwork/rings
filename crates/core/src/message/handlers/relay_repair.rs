@@ -132,14 +132,6 @@ pub(super) async fn handle_reconcile_sketch(
     else {
         return Ok(());
     };
-    let (reply, summarized_baselines, forced_full_keys) = build_reconcile_reply_message(
-        handler,
-        origin,
-        ingested.request,
-        &ingested.divergent_affine_keys,
-        context.now_ms(),
-    )
-    .await?;
     let (token, relayed_hop) = build_reconcile_reply_token(
         origin,
         peer_connected,
@@ -147,6 +139,15 @@ pub(super) async fn handle_reconcile_sketch(
         ingested.origin_epoch,
         ingested.report_hop_epoch,
     )?;
+    let (reply, summarized_baselines, forced_full_carriers) = build_reconcile_reply_message(
+        handler,
+        origin,
+        ingested.request,
+        &ingested.divergent_affine_keys,
+        token.id(),
+        context.now_ms(),
+    )
+    .await?;
     // Fence stale reconciliation rounds AND reserve provisional divergent-pull cooldowns
     // atomically BEFORE dispatching any network message; keep a drop-safe watch guard until
     // dispatch hands off to the outbound worker so pre-queue errors/drops roll back both.
@@ -178,7 +179,7 @@ pub(super) async fn handle_reconcile_sketch(
         origin,
         ingested.origin_epoch,
         &summarized_baselines,
-        &forced_full_keys,
+        &forced_full_carriers,
         &token,
         context.now_ms(),
     )
@@ -219,12 +220,13 @@ async fn build_reconcile_reply_message(
     peer: Did,
     request: EntryReconcileRequest,
     divergent_affine_keys: &[Did],
+    request_id: u64,
     now_ms: u128,
 ) -> Result<(Message, Vec<(Did, [u8; 32])>, Vec<Did>)> {
     if request.scope == ReconcileScope::AffineStorage && !divergent_affine_keys.is_empty() {
-        let (summaries, forced_full_keys) = handler
+        let (summaries, forced_full_carriers) = handler
             .dht
-            .delta_summaries_for_keys(peer, divergent_affine_keys, now_ms)
+            .delta_summaries_for_keys(peer, divergent_affine_keys, request_id, now_ms)
             .await?;
         if !summaries.is_empty() {
             let baselines: Vec<(Did, [u8; 32])> = summaries
@@ -240,13 +242,13 @@ async fn build_reconcile_reply_message(
                     },
                 )),
                 baselines,
-                forced_full_keys,
+                forced_full_carriers,
             ));
         }
         return Ok((
             Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request)),
             Vec::new(),
-            forced_full_keys,
+            forced_full_carriers,
         ));
     }
     Ok((
@@ -321,10 +323,11 @@ async fn handle_reconcile_request_inner(
             full_copies,
         ));
     }
-    for (placed, baseline_digest) in delta_copies {
+    for (placed, baseline_digest, request_id) in delta_copies {
         actions.push(PeerRingAction::sync_entries_for_delta_repair(
             StorageSyncDestination::PhysicalOwner(requester),
             baseline_digest,
+            request_id,
             vec![placed],
         ));
     }
@@ -361,9 +364,9 @@ async fn handle_reconcile_request_inner(
 /// Partition `copies` into `(full_copies, delta_copies, reverse_summaries)`, yielding between
 /// summarized placements so responder-side delta extraction stays bounded per executor poll (#1467).
 ///
-/// Honors `force_full_next` for `(requester, key)` so rejected reverse deltas on asymmetric edges
-/// fall back to a full `AdditiveRepair` answer, which in turn triggers a full reverse repair from
-/// `requester` without relying on exact baseline matching.
+/// Honors `force_full_next` keyed by `(requester, carrier_did)` so rejected reverse deltas on
+/// asymmetric edges fall back to a full `AdditiveRepair` answer even across distinct affine
+/// placement keys, triggering a full reverse repair from `requester`.
 async fn extract_reconcile_deltas_yielding(
     handler: &MessageHandler,
     requester: Did,
@@ -372,7 +375,7 @@ async fn extract_reconcile_deltas_yielding(
     requester_guard: &crate::dht::PeerTransitionGuard,
 ) -> Result<(
     Vec<PlacedEntry>,
-    Vec<(PlacedEntry, [u8; 32])>,
+    Vec<(PlacedEntry, [u8; 32], u64)>,
     Vec<EntryDeltaSummary>,
 )> {
     let mut full_copies = Vec::new();
@@ -383,7 +386,7 @@ async fn extract_reconcile_deltas_yielding(
             return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         if placed.entry.kind == EntryKind::Data
-            && !handler.dht.is_force_full(requester, placed.key)?
+            && !handler.dht.is_force_full(requester, placed.entry.did)?
         {
             if let Some(summary) = summaries.get(placed.key) {
                 match placed.entry.delta_against(summary)? {
@@ -396,6 +399,7 @@ async fn extract_reconcile_deltas_yielding(
                             delta_copies.push((
                                 PlacedEntry::new(placed.key, *delta_entry),
                                 summary.baseline_digest,
+                                summary.request_id,
                             ));
                         }
                         if let Some(rev) = reverse_summary {
@@ -500,6 +504,7 @@ pub(super) async fn handle_delta_reverse_offer(
         actions.push(PeerRingAction::sync_entries_for_delta_repair(
             StorageSyncDestination::PhysicalOwner(origin),
             baseline_digest,
+            0,
             vec![placed],
         ));
     }
@@ -714,11 +719,11 @@ async fn dispatch_reconcile_answer_copies(
             })
             .transpose()?
             .flatten();
-        let full_data_keys: Vec<Did> = if !push.purpose.is_delta() {
+        let full_data_carriers: Vec<Did> = if !push.purpose.is_delta() {
             push.data
                 .iter()
                 .filter(|placed| placed.entry.kind == EntryKind::Data)
-                .map(|placed| placed.key)
+                .map(|placed| placed.entry.did)
                 .collect()
         } else {
             Vec::new()
@@ -732,10 +737,10 @@ async fn dispatch_reconcile_answer_copies(
             if let Some(guard) = pre_queue_guard.as_mut() {
                 guard.disarm();
             }
-            if !full_data_keys.is_empty() {
+            if !full_data_carriers.is_empty() {
                 handler
                     .dht
-                    .bind_force_full_token(requester, &full_data_keys, &token)?;
+                    .bind_force_full_token(requester, &full_data_carriers, &token)?;
             }
         }
         if has_next {

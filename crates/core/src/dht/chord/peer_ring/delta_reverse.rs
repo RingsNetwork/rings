@@ -141,10 +141,13 @@ pub(super) struct DeltaReverseAuth {
 
 impl DeltaReverseAuth {
     /// Evict expired or cancelled authorizations lazily at `now_ms`.
+    ///
+    /// Entries recorded strictly after `now_ms` (for example by a concurrent handler while an
+    /// older join was awaiting storage I/O) have `now_ms.saturating_sub(recorded_at_ms) == 0`
+    /// and are always preserved.
     fn prune_expired(&mut self, now_ms: u128) {
         self.entries.retain(|_, entry| {
             !entry.token.is_cancelled()
-                && now_ms >= entry.recorded_at_ms
                 && now_ms.saturating_sub(entry.recorded_at_ms) < DELTA_REVERSE_AUTH_TTL_MS
         });
         self.order.retain(|k| self.entries.contains_key(k));
@@ -191,18 +194,24 @@ impl DeltaReverseAuth {
     }
 
     /// Return the originating `send_id` for `(peer, key)` iff the active wire-admitted request
-    /// matches `baseline_digest` and has not yet invalidated its cooldown, preventing stale
-    /// delayed delta responses from clearing newer pull reservations.
+    /// matches both `request_id` (`token.id`) and `baseline_digest` and has not yet invalidated
+    /// its cooldown, preventing stale delayed delta responses (even with an identical baseline)
+    /// from clearing newer pull reservations.
     fn take_matching_cooldown_send_id(
         &mut self,
         peer: Did,
         key: Did,
+        request_id: u64,
         baseline_digest: [u8; 32],
         now_ms: u128,
     ) -> Option<u64> {
+        if request_id == 0 {
+            return None;
+        }
         self.prune_expired(now_ms);
         let entry = self.entries.get_mut(&(peer, key))?;
-        if entry.baseline_digest == baseline_digest
+        if entry.token.id == request_id
+            && entry.baseline_digest == baseline_digest
             && !entry.cooldown_cleared
             && entry.token.is_admitted()
             && !entry.token.is_cancelled()
@@ -289,14 +298,15 @@ impl PeerRing {
     /// Build bounded, clock-fenced [`DeltaSummaries`] for at most
     /// [`MAX_DELTA_SUMMARIES_PER_REQUEST`] candidate `EntryKind::Data` placements in `keys` (#1467).
     ///
-    /// Returns `(summaries, forced_full_keys)`. Keys marked `force_full_next` are omitted from
-    /// `summaries` without clearing their marker; callers bind the outbound [`SendAdmissionToken`]
-    /// via [`Self::bind_force_full_token`] once dispatched so failed or cancelled sends never lose
-    /// the forced full retry.
+    /// Returns `(summaries, forced_full_carriers)`. Carriers marked `force_full_next` (keyed by
+    /// `(peer, carrier_did)` so retries correlate across distinct affine placements) are omitted
+    /// from `summaries` without clearing their marker; callers bind the outbound
+    /// [`SendAdmissionToken`] via [`Self::bind_force_full_token`] once dispatched.
     pub(crate) async fn delta_summaries_for_keys(
         &self,
         peer: Did,
         keys: &[Did],
+        request_id: u64,
         now_ms: u128,
     ) -> Result<(DeltaSummaries, Vec<Did>)> {
         if keys.is_empty() {
@@ -308,18 +318,18 @@ impl PeerRing {
         sorted_keys.dedup();
         sorted_keys.truncate(MAX_DELTA_SUMMARIES_PER_REQUEST);
         let mut out: Vec<EntryDeltaSummary> = Vec::with_capacity(sorted_keys.len());
-        let mut forced_full_keys: Vec<Did> = Vec::new();
+        let mut forced_full_carriers: Vec<Did> = Vec::new();
         for key in sorted_keys {
-            if self.is_force_full(peer, key)? {
-                forced_full_keys.push(key);
-                continue;
-            }
             let slot = StorageKey::new(EntryKind::Data, key);
             let slot_key = slot.to_string();
             let Some(elem) = self.storage.get(&slot_key).await? else {
                 continue;
             };
             if !elem.is_live_at(read_now_ms) {
+                continue;
+            }
+            if self.is_force_full(peer, elem.did)? {
+                forced_full_carriers.push(elem.did);
                 continue;
             }
             let had_elements = !elem.data.is_empty();
@@ -329,14 +339,17 @@ impl PeerRing {
             let Some(complete) = self.live_storage_entry(slot, read_now_ms).await? else {
                 continue;
             };
-            if let Some(summary) = complete.delta_summary(key)? {
+            if let Some(mut summary) = complete.delta_summary(key)? {
+                summary.request_id = request_id;
                 out.push(summary);
             }
             yield_core_actor_step().await;
         }
+        forced_full_carriers.sort_unstable();
+        forced_full_carriers.dedup();
         Ok((
             DeltaSummaries::try_from_sorted(out).unwrap_or_default(),
-            forced_full_keys,
+            forced_full_carriers,
         ))
     }
 
@@ -415,16 +428,18 @@ impl PeerRing {
         now_ms: u128,
         sender: Did,
         key: Did,
-        baseline_digest: [u8; 32],
+        baseline: ([u8; 32], u64),
         admitted: AdmittedEntry,
         introducer: Principal,
     ) -> Result<Option<Entry>> {
+        let (baseline_digest, request_id) = baseline;
         if admitted.kind() != EntryKind::Data {
             return self
                 .join_admitted_storage_entry(now_ms, key, admitted, introducer)
                 .await
                 .map(Some);
         }
+        let carrier_did = admitted.as_entry().did;
         let store = self.carrier_store_for_write(EntryKind::Data)?;
         let slot = StorageKey::new(EntryKind::Data, key);
         let slot_key = slot.to_string();
@@ -439,8 +454,7 @@ impl PeerRing {
             store.get(&slot_key).await?,
         ) {
             (Some(existing_elem), Some(complete))
-                if existing_elem.is_live_at(read_now_ms)
-                    && existing_elem.did == admitted.as_entry().did =>
+                if existing_elem.is_live_at(read_now_ms) && existing_elem.did == carrier_did =>
             {
                 let retired_complete = complete.retired_at(read_now_ms);
                 ReconcileItem::of_entry(key, &retired_complete)?.digest == baseline_digest
@@ -448,14 +462,22 @@ impl PeerRing {
             _ => false,
         };
         if !baseline_matches {
+            // Re-sample the monotonic clock after storage awaits so concurrent authorizations
+            // registered while awaiting are never pruned as future-dated.
+            let prune_now_ms = self.read_epoch_ms_for(now_ms);
             let matching_send_id = {
                 let mut auth = self
                     .delta_reverse_auth
                     .lock()
                     .map_err(|_| Error::LockPoisoned)?;
-                let send_id =
-                    auth.take_matching_cooldown_send_id(sender, key, baseline_digest, read_now_ms);
-                auth.mark_force_full(sender, key);
+                let send_id = auth.take_matching_cooldown_send_id(
+                    sender,
+                    key,
+                    request_id,
+                    baseline_digest,
+                    prune_now_ms,
+                );
+                auth.mark_force_full(sender, carrier_did);
                 send_id
             };
             if let Some(send_id) = matching_send_id {
@@ -609,7 +631,7 @@ mod tests {
         let owner_epoch = ring.peer_topology_epoch(peer_did)?;
         let token = Arc::new(SendAdmissionToken::for_peer_epoch(peer_did, owner_epoch));
         let (summaries, forced) = ring
-            .delta_summaries_for_keys(peer_did, &[key], BASE_MS + 1_000)
+            .delta_summaries_for_keys(peer_did, &[key], token.id, BASE_MS + 1_000)
             .await?;
         assert_eq!(summaries.len(), 1);
         assert!(forced.is_empty());
@@ -698,7 +720,7 @@ mod tests {
         )
         .await?;
         let (summaries, forced) = ring
-            .delta_summaries_for_keys(sender, &[key], BASE_MS + 500)
+            .delta_summaries_for_keys(sender, &[key], 1, BASE_MS + 500)
             .await?;
         assert!(forced.is_empty());
         let exact_digest = summaries.get(key).expect("summary present").baseline_digest;
@@ -727,16 +749,28 @@ mod tests {
             &pending_tok,
             BASE_MS + 500,
         )?;
+        // Also register a newer authorization on `other_key` at a later timestamp to verify
+        // an older `join_admitted_delta_entry` never prunes newer entries.
+        let newer_tok = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
+        newer_tok.mark_admitted();
+        ring.authorize_delta_reverse_keys(
+            sender,
+            &[(other_key, [0xCC; 32])],
+            owner_epoch,
+            &newer_tok,
+            BASE_MS + 2_000,
+        )?;
 
-        // 1. A stale delayed delta response with a DIFFERENT baseline digest (`[0xBB; 32]`)
-        //    must NOT clear `pending_tok`'s cooldown.
+        // 1. A stale delayed delta response with the SAME `advertised_digest` but a DIFFERENT
+        //    `request_id` (`pending_tok.id + 999`) must NOT clear `pending_tok`'s cooldown, and
+        //    must NOT prune `newer_tok` recorded at `BASE_MS + 2_000`.
         let delta_c = signed_data_entry(topic, b"elem-c", BASE_MS + 1_000, 60_000)?;
         assert!(ring
             .join_admitted_delta_entry(
                 BASE_MS + 1_000,
                 sender,
                 key,
-                [0xBB; 32],
+                (advertised_digest, pending_tok.id + 999),
                 delta_c
                     .clone()
                     .validate_admissible_at(BASE_MS + 1_000, TEST_NET)?,
@@ -750,15 +784,21 @@ mod tests {
             None,
             BASE_MS + 1_000
         )?);
+        assert!(ring
+            .delta_reverse_auth
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .is_authorized(sender, other_key, owner_epoch, BASE_MS + 1_000));
 
-        // 2. A mismatched delta response matching `advertised_digest` clears ONLY `pending_tok`'s
-        //    provisional cooldown for `key` (preserving `other_key`) and marks `force_full`.
+        // 2. A mismatched delta response matching BOTH `advertised_digest` and `pending_tok.id`
+        //    clears ONLY `pending_tok`'s provisional cooldown for `key` (preserving `other_key`)
+        //    and marks `force_full` by carrier DID (`delta_c.did`).
         assert!(ring
             .join_admitted_delta_entry(
                 BASE_MS + 1_000,
                 sender,
                 key,
-                advertised_digest,
+                (advertised_digest, pending_tok.id),
                 delta_c
                     .clone()
                     .validate_admissible_at(BASE_MS + 1_000, TEST_NET)?,
@@ -781,21 +821,19 @@ mod tests {
 
         // 3. `force_full` survives failed/cancelled dispatches and clears only once a fulfilling
         //    full-request/full-answer token is wire-admitted.
-        let (empty_summaries, forced_keys) = ring
-            .delta_summaries_for_keys(sender, &[key], BASE_MS + 1_100)
+        let (empty_summaries, forced_carriers) = ring
+            .delta_summaries_for_keys(sender, &[key], 2, BASE_MS + 1_100)
             .await?;
         assert!(empty_summaries.is_empty());
-        assert_eq!(forced_keys, vec![key]);
-        // Simulate a cancelled full-retry dispatch: marker must remain active.
+        assert_eq!(forced_carriers, vec![delta_c.did]);
         let cancelled_tok = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
-        ring.bind_force_full_token(sender, &forced_keys, &cancelled_tok)?;
+        ring.bind_force_full_token(sender, &forced_carriers, &cancelled_tok)?;
         cancelled_tok.mark_cancelled();
-        assert!(ring.is_force_full(sender, key)?);
-        // Simulate a wire-admitted full-retry dispatch: marker clears automatically.
+        assert!(ring.is_force_full(sender, delta_c.did)?);
         let admitted_tok = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
-        ring.bind_force_full_token(sender, &forced_keys, &admitted_tok)?;
+        ring.bind_force_full_token(sender, &forced_carriers, &admitted_tok)?;
         admitted_tok.mark_admitted();
-        assert!(!ring.is_force_full(sender, key)?);
+        assert!(!ring.is_force_full(sender, delta_c.did)?);
 
         // 4. Exact baseline digest succeeds and joins `elem-c` into `elem-a`.
         let joined = ring
@@ -803,7 +841,7 @@ mod tests {
                 BASE_MS + 1_200,
                 sender,
                 key,
-                exact_digest,
+                (exact_digest, pending_tok.id),
                 delta_c.validate_admissible_at(BASE_MS + 1_200, TEST_NET)?,
                 Principal::Local,
             )
