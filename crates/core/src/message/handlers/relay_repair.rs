@@ -328,6 +328,7 @@ async fn handle_reconcile_request_inner(
             StorageSyncDestination::PhysicalOwner(requester),
             baseline_digest,
             request_id,
+            false,
             vec![placed],
         ));
     }
@@ -342,9 +343,9 @@ async fn handle_reconcile_request_inner(
         .await?;
     }
     if peer_connected && !reverse_summaries.is_empty() && !requester_guard.is_invalidated() {
-        let fallback_targets: Vec<(Did, Did, u64)> = reverse_summaries
+        let fallback_targets: Vec<(Did, Did, u64, [u8; 32])> = reverse_summaries
             .iter()
-            .map(|(carrier_did, rev)| (*carrier_did, rev.key, rev.request_id))
+            .map(|(carrier_did, rev)| (*carrier_did, rev.key, rev.request_id, rev.baseline_digest))
             .collect();
         handler
             .dht
@@ -482,7 +483,7 @@ pub(super) async fn handle_delta_reverse_offer(
     let requested: Vec<(Did, u64, bool)> = summaries
         .as_slice()
         .iter()
-        .map(|s| (s.key, s.request_id, s.element_slots.is_empty()))
+        .map(|s| (s.key, s.request_id, s.is_full_fallback))
         .collect();
     let Some((by_placement, effective_snapshot, owner_epoch, authorized_fallbacks)) = handler
         .dht
@@ -535,11 +536,12 @@ pub(super) async fn handle_delta_reverse_offer(
             normal_full,
         ));
     }
-    for (placed, baseline_digest) in delta_copies {
+    for (placed, baseline_digest, request_id) in delta_copies {
         actions.push(PeerRingAction::sync_entries_for_delta_repair(
             StorageSyncDestination::PhysicalOwner(origin),
             baseline_digest,
-            0,
+            request_id,
+            true,
             vec![placed],
         ));
     }
@@ -567,7 +569,7 @@ async fn build_merged_reverse_delta_copies(
     by_placement: &BTreeMap<Did, crate::dht::entry::Entry>,
     effective_snapshot: &crate::dht::StorageTargetSnapshot,
     origin_guard: &crate::dht::PeerTransitionGuard,
-) -> Result<(Vec<PlacedEntry>, Vec<(PlacedEntry, [u8; 32])>)> {
+) -> Result<(Vec<PlacedEntry>, Vec<(PlacedEntry, [u8; 32], u64)>)> {
     let peer_target =
         crate::dht::StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(origin));
     let mut coalesced_by_did: BTreeMap<Did, crate::dht::entry::Entry> = BTreeMap::new();
@@ -582,10 +584,9 @@ async fn build_merged_reverse_delta_copies(
             }
         }
     }
-    // Merge payloads once per carrier DID (`carrier_did -> (Option<baseline_digest>, payload)`):
-    // `None` means full `AdditiveRepair` (fallback or conflicting baseline digests across slots).
-    let mut merged_by_did: BTreeMap<Did, (Option<[u8; 32]>, crate::dht::entry::Entry)> =
-        BTreeMap::new();
+    // Merge payloads once per carrier DID (`carrier_did -> (Option<(baseline_digest, request_id)>, payload)`):
+    // `None` means full `AdditiveRepair` (explicit fallback or conflicting baselines across slots).
+    let mut merged_by_did = BTreeMap::<Did, _>::new();
     for summary in summaries.as_slice() {
         if origin_guard.is_invalidated() {
             return Ok((Vec::new(), Vec::new()));
@@ -596,7 +597,7 @@ async fn build_merged_reverse_delta_copies(
         let Some(local_entry) = coalesced_by_did.get(&local_at_slot.did) else {
             continue;
         };
-        let (baseline_opt, payload) = if summary.element_slots.is_empty() {
+        let (baseline_opt, payload) = if summary.is_full_fallback {
             (None, local_entry.clone())
         } else {
             match local_entry.delta_against(summary)? {
@@ -604,7 +605,10 @@ async fn build_merged_reverse_delta_copies(
                 DeltaComparison::Delta {
                     delta: Some(delta_entry),
                     ..
-                } => (Some(summary.baseline_digest), *delta_entry),
+                } => (
+                    Some((summary.baseline_digest, summary.request_id)),
+                    *delta_entry,
+                ),
                 DeltaComparison::Delta { delta: None, .. } => {
                     yield_core_actor_step().await;
                     continue;
@@ -637,7 +641,7 @@ async fn build_merged_reverse_delta_copies(
             if effective_snapshot.target_for(key) == peer_target {
                 let placed = PlacedEntry::new(key, payload.clone());
                 match baseline_opt {
-                    Some(digest) => delta_copies.push((placed, digest)),
+                    Some((digest, req_id)) => delta_copies.push((placed, digest, req_id)),
                     None => full_copies.push(placed),
                 }
             }

@@ -576,12 +576,12 @@ impl<'data> StorageSyncBatch<'data> {
         if transport.get_connection(self.sender).is_none() {
             return;
         }
-        let summary = crate::dht::entry::EntryDeltaSummary::empty_fallback(
-            target.peer_key,
-            target.request_id,
-        );
-        let Some(summaries) = crate::dht::reconcile::DeltaSummaries::try_from_sorted(vec![summary])
-        else {
+        let items: Vec<_> = target
+            .peer_keys
+            .into_iter()
+            .map(|k| crate::dht::entry::EntryDeltaSummary::empty_fallback(k, target.request_id))
+            .collect();
+        let Some(summaries) = crate::dht::reconcile::DeltaSummaries::try_from_sorted(items) else {
             return;
         };
         let msg = Message::EntrySync(EntrySync::DeltaReverseOffer(summaries));

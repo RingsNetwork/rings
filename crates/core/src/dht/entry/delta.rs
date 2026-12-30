@@ -173,6 +173,9 @@ pub struct EntryDeltaSummary {
     pub meta_digest: [u8; 32],
     /// Requester's local retention bound in Unix epoch milliseconds.
     pub expires_at_ms: u128,
+    /// Explicitly marks a one-shot full-carrier recovery offer, distinguishing emergency recovery
+    /// from a legitimate removal-only summary whose `element_slots` is also empty (#1467).
+    pub is_full_fallback: bool,
 }
 
 impl EntryDeltaSummary {
@@ -185,6 +188,7 @@ impl EntryDeltaSummary {
             element_slots: SlotDigestList(Vec::new()),
             meta_digest: [0_u8; 32],
             expires_at_ms: 0,
+            is_full_fallback: true,
         }
     }
 }
@@ -442,6 +446,7 @@ impl Entry {
             element_slots,
             meta_digest: buffer_meta_digest(&buffer)?,
             expires_at_ms: self.expires_at_ms.unwrap_or(0),
+            is_full_fallback: false,
         }))
     }
 
@@ -562,6 +567,7 @@ impl Entry {
                 element_slots,
                 meta_digest: local_meta_digest,
                 expires_at_ms: local_expires,
+                is_full_fallback: false,
             }),
         )
     }
@@ -907,6 +913,7 @@ mod tests {
                 element_slots: SlotDigestList::default(),
                 meta_digest: [0_u8; 32],
                 expires_at_ms: 0,
+                is_full_fallback: false,
             })
             .collect();
         let too_many_wire = rings_codec::serialize(&too_many).expect("serialize raw vec");
@@ -922,7 +929,7 @@ mod tests {
             vec![1]
         );
         let delta_tag_wire =
-            rings_codec::serialize(&StorageSyncPurpose::DeltaRepair([7_u8; 32], 1))
+            rings_codec::serialize(&StorageSyncPurpose::DeltaRepair([7_u8; 32], 1, false))
                 .expect("serialize");
         assert_eq!(delta_tag_wire.first().copied(), Some(2));
 

@@ -39,9 +39,8 @@ pub enum StorageSyncPurpose {
     OwnershipHandoff,
     /// Additive read-repair or anti-entropy copy.
     AdditiveRepair,
-    /// Element-level additive delta repair carrying the exact 32-byte `ReconcileItem::of_entry`
-    /// digest of the summarized receiver baseline and the originating `request_id` (#1467).
-    DeltaRepair([u8; 32], u64),
+    /// Element-level additive delta repair carrying `(baseline_digest, request_id, is_reverse)` (#1467).
+    DeltaRepair([u8; 32], u64, bool),
 }
 
 impl StorageSyncPurpose {
@@ -51,17 +50,19 @@ impl StorageSyncPurpose {
         matches!(self, Self::OwnershipHandoff)
     }
 
-    /// Returns `(baseline_digest, request_id)` if this sync kind carries an element-level delta.
-    pub const fn delta_baseline(self) -> Option<([u8; 32], u64)> {
+    /// Returns `(baseline_digest, request_id, is_reverse)` if this sync carries an element-level delta.
+    pub const fn delta_baseline(self) -> Option<([u8; 32], u64, bool)> {
         match self {
-            Self::DeltaRepair(digest, request_id) => Some((digest, request_id)),
+            Self::DeltaRepair(digest, request_id, is_reverse) => {
+                Some((digest, request_id, is_reverse))
+            }
             Self::OwnershipHandoff | Self::AdditiveRepair => None,
         }
     }
 
     /// Returns whether this sync kind carries an element-level delta rather than a full carrier.
     pub const fn is_delta(self) -> bool {
-        matches!(self, Self::DeltaRepair(_, _))
+        matches!(self, Self::DeltaRepair(_, _, _))
     }
 }
 
@@ -403,15 +404,16 @@ impl PeerRingAction {
         Self::sync_entries(StorageSyncPurpose::AdditiveRepair, destination, data)
     }
 
-    /// Build a remote element-level delta-repair sync action bound to `(baseline_digest, request_id)` (#1467).
+    /// Build a remote element-level delta-repair sync action bound to `(baseline_digest, request_id, is_reverse)` (#1467).
     pub(crate) fn sync_entries_for_delta_repair(
         destination: StorageSyncDestination,
         baseline_digest: [u8; 32],
         request_id: u64,
+        is_reverse: bool,
         data: Vec<PlacedEntry>,
     ) -> Self {
         Self::sync_entries(
-            StorageSyncPurpose::DeltaRepair(baseline_digest, request_id),
+            StorageSyncPurpose::DeltaRepair(baseline_digest, request_id, is_reverse),
             destination,
             data,
         )
