@@ -483,6 +483,18 @@ impl PeerRing {
         Ok(())
     }
 
+    /// Advance and read the monotonic elapsed cooldown clock (ms) for delta authorization TTL
+    /// recording and pruning, immune to forward wall-clock jumps that affect retention epochs.
+    fn delta_auth_elapsed_ms(&self, now_ms: u128) -> Result<u128> {
+        let sample = self.cooldown_clock_reading(now_ms);
+        Ok(self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .elapsed_clock
+            .advance(sample))
+    }
+
     /// Record that an outbound [`EntrySyncReport::ReconcileDeltaRequest`] carrying
     /// `(key, carrier_did, baseline_digest)` summaries was queued under `token` for `peer` at
     /// `owner_epoch`; eligibility takes effect once `token.is_transmitted()` holds.
@@ -500,11 +512,11 @@ impl PeerRing {
         if self.active_peer_topology_epoch(peer)? != Some(owner_epoch) {
             return Ok(());
         }
-        let mono_ms = self.read_epoch_ms_for(now_ms);
+        let auth_now_ms = self.delta_auth_elapsed_ms(now_ms)?;
         self.delta_reverse_auth
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .authorize(peer, keys, owner_epoch, token, mono_ms);
+            .authorize(peer, keys, owner_epoch, token, auth_now_ms);
         Ok(())
     }
 
@@ -526,11 +538,11 @@ impl PeerRing {
         introducer: Principal,
     ) -> Result<Option<Entry>> {
         let (baseline_digest, request_id) = baseline;
+        // `DeltaRepair` is strictly defined for `EntryKind::Data` carriers; reject malformed
+        // non-Data carriers (e.g. `RelayInbox`) so unchecked `responder_digest` values can never
+        // persist or poison dominance bookkeeping.
         if admitted.kind() != EntryKind::Data {
-            return self
-                .join_admitted_storage_entry(now_ms, key, admitted, introducer)
-                .await
-                .map(Some);
+            return Ok(None);
         }
         let carrier_did = admitted.as_entry().did;
         let store = self.carrier_store_for_write(EntryKind::Data)?;
@@ -556,6 +568,7 @@ impl PeerRing {
         };
         if !baseline_matches {
             let active_epoch = self.active_peer_topology_epoch(sender)?;
+            let auth_now_ms = self.delta_auth_elapsed_ms(now_ms)?;
             let matching_send_id = {
                 let mut auth = self
                     .delta_reverse_auth
@@ -567,7 +580,7 @@ impl PeerRing {
                     carrier_did,
                     (baseline_digest, request_id),
                     active_epoch,
-                    read_now_ms,
+                    auth_now_ms,
                 );
                 if send_id.is_some() {
                     auth.mark_force_full(sender, carrier_did, key);
@@ -617,12 +630,13 @@ impl PeerRing {
             return Ok(None);
         };
         let read_now_ms = self.read_epoch_ms_for(now_ms);
+        let auth_now_ms = self.delta_auth_elapsed_ms(now_ms)?;
         let authorized_keys: Vec<(Did, Did)> = {
             let mut auth = self
                 .delta_reverse_auth
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?;
-            auth.prune_expired(read_now_ms);
+            auth.prune_expired(auth_now_ms);
             requested
                 .iter()
                 .filter_map(|&(key, req_id)| {
@@ -893,14 +907,16 @@ mod tests {
             .await?
             .is_some());
 
-        // 4. Advance monotonic read floor past expiry; auth stays active, storage read returns None.
+        // 4. Advance monotonic read floor past expiry; auth stays active on elapsed clock while
+        //    storage read returns None.
         let past_expiry = expires_at_ms + 1_000;
         let _ = ring.read_epoch_ms_for(past_expiry);
+        let auth_now_ms = ring.delta_auth_elapsed_ms(BASE_MS + 2_500)?;
         assert_eq!(
             ring.delta_reverse_auth
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?
-                .authorize_offer(peer_did, key, token.id, owner_epoch, past_expiry),
+                .authorize_offer(peer_did, key, token.id, owner_epoch, auth_now_ms),
             Some(key)
         );
         let guard3 = ring.watch_peer_transitions(peer_did)?;
@@ -921,7 +937,7 @@ mod tests {
             .delta_reverse_auth
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .authorize_offer(peer_did, key, token.id, owner_epoch, BASE_MS + 2_000)
+            .authorize_offer(peer_did, key, token.id, owner_epoch, auth_now_ms)
             .is_none());
         Ok(())
     }
@@ -1022,17 +1038,12 @@ mod tests {
             BASE_MS + 1_000
         )?);
         assert!(!ring.is_force_full(sender, delta_c.did)?);
+        let auth_now_ms = ring.delta_auth_elapsed_ms(BASE_MS + 1_000)?;
         assert_eq!(
             ring.delta_reverse_auth
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?
-                .authorize_offer(
-                    sender,
-                    other_key,
-                    newer_tok.id,
-                    owner_epoch,
-                    BASE_MS + 1_000
-                ),
+                .authorize_offer(sender, other_key, newer_tok.id, owner_epoch, auth_now_ms),
             Some(other_key)
         );
 

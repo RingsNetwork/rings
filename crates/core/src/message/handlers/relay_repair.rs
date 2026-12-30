@@ -163,6 +163,15 @@ pub(super) async fn handle_reconcile_sketch(
         handler
             .dht
             .detached_send_watch_guard(origin, uuid::Uuid::nil(), Some(Arc::clone(&token)));
+    // Register before dispatch so fast replies correlate; `pre_queue_rollback` cancels on error.
+    record_reconcile_reply_delta_state(
+        handler,
+        origin,
+        ingested.origin_epoch,
+        &delta_state,
+        &token,
+        context.now_ms(),
+    )?;
     if let Some(route) = relayed_hop {
         egress
             .with_admission_token(&token)
@@ -175,14 +184,7 @@ pub(super) async fn handle_reconcile_sketch(
             .await?;
     }
     pre_queue_rollback.disarm();
-    record_reconcile_reply_delta_state(
-        handler,
-        origin,
-        ingested.origin_epoch,
-        &delta_state,
-        &token,
-        context.now_ms(),
-    )
+    Ok(())
 }
 
 /// Post-dispatch delta-sync state captured while building an outbound reconcile reply (#1467).

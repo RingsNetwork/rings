@@ -47,6 +47,24 @@ use crate::error::Result;
 /// full-entry reconciliation.
 pub const MAX_DELTA_SUMMARY_ELEMENTS: usize = 256;
 
+/// Maximum total proof/metadata entries hashed per summarized carrier before falling back to
+/// full `AdditiveRepair`, bounding per-carrier CPU work before the next actor yield (#1467).
+const MAX_DELTA_SUMMARY_PROOFS: usize = 512;
+
+/// Return whether `buffer` exceeds the per-carrier element, proof, or metadata hashing budget.
+fn exceeds_delta_summary_work_budget(buffer: &DataTopicBuffer) -> bool {
+    if buffer.values.len() > MAX_DELTA_SUMMARY_ELEMENTS
+        || buffer.proofs.len() > MAX_DELTA_SUMMARY_PROOFS
+        || buffer.co_registers.len() > MAX_DELTA_SUMMARY_PROOFS
+        || buffer.removes.len() > MAX_DELTA_SUMMARY_PROOFS
+    {
+        return true;
+    }
+    let co_value_entries: usize = buffer.co_values.values().map(BTreeMap::len).sum();
+    let co_remove_entries: usize = buffer.co_removes.values().map(BTreeMap::len).sum();
+    co_value_entries.saturating_add(co_remove_entries) > MAX_DELTA_SUMMARY_PROOFS
+}
+
 /// Domain separation prefix for per-element slot state digests (including author proofs).
 const SLOT_DIGEST_PREFIX: &[u8] = b"rings-core:entry:delta:slot:v2";
 /// Domain separation prefix for carrier metadata (`register`, `co_registers`, `removes`, `co_removes`,
@@ -418,7 +436,7 @@ impl Entry {
             return Ok(None);
         }
         let buffer = self.topic_buffer()?;
-        if buffer.values.len() > MAX_DELTA_SUMMARY_ELEMENTS {
+        if exceeds_delta_summary_work_budget(&buffer) {
             return Ok(None);
         }
         let mut slots = Vec::with_capacity(buffer.values.len());
@@ -459,7 +477,7 @@ impl Entry {
             return Ok(DeltaComparison::FallbackFull);
         }
         let buffer = self.topic_buffer()?;
-        if buffer.values.len() > MAX_DELTA_SUMMARY_ELEMENTS {
+        if exceeds_delta_summary_work_budget(&buffer) {
             return Ok(DeltaComparison::FallbackFull);
         }
         let local_meta_digest = buffer_meta_digest(&buffer)?;
