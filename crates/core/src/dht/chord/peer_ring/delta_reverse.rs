@@ -148,11 +148,13 @@ struct ForceFullEntry {
 /// and tracking per-carrier forced full-pull retries (#1467).
 #[derive(Debug, Default)]
 pub(super) struct DeltaReverseAuth {
-    /// Active `(peer, placement_key)` delta-request authorizations.
-    entries: BTreeMap<(Did, Did), DeltaReverseAuthEntry>,
+    /// Active `(peer, placement_key, request_id)` delta-request authorizations, keyed by
+    /// `request_id` so overlapping retries or cancelled replacement sends never revoke a still-live
+    /// transmitted request's reverse-offer eligibility (#1467).
+    entries: BTreeMap<(Did, Did, u64), DeltaReverseAuthEntry>,
     /// Generation-tagged FIFO eviction queue for `entries`; renewing a slot appends a fresh
     /// `(generation, slot)` so renewed entries are never evicted ahead of older ones.
-    order: VecDeque<(u64, (Did, Did))>,
+    order: VecDeque<(u64, (Did, Did, u64))>,
     /// `(peer, carrier_did)` pairs whose next outbound reconcile request must omit delta
     /// summaries and pull a full `AdditiveRepair`.
     force_full_next: BTreeMap<(Did, Did), ForceFullEntry>,
@@ -177,13 +179,15 @@ impl DeltaReverseAuth {
         if peers.is_empty() {
             return;
         }
-        self.entries.retain(|&(peer, _), _| !peers.contains(&peer));
-        self.order.retain(|&(_, (peer, _))| !peers.contains(&peer));
+        self.entries
+            .retain(|&(peer, _, _), _| !peers.contains(&peer));
+        self.order
+            .retain(|&(_, (peer, _, _))| !peers.contains(&peer));
         self.force_full_next
             .retain(|&(peer, _), _| !peers.contains(&peer));
     }
 
-    /// Authorize `(peer, key)` at `owner_epoch` bound to `(carrier_did, baseline_digest)` and `token`.
+    /// Authorize `(peer, key, token.id)` at `owner_epoch` bound to `(carrier_did, baseline_digest)`.
     fn authorize(
         &mut self,
         peer: Did,
@@ -193,11 +197,11 @@ impl DeltaReverseAuth {
         now_ms: u128,
     ) {
         self.prune_expired(now_ms);
-        if token.is_cancelled() {
+        if token.is_cancelled() || token.id == 0 {
             return;
         }
         for &(key, carrier_did, baseline_digest) in keys {
-            let slot = (peer, key);
+            let slot = (peer, key, token.id);
             self.next_gen = self.next_gen.wrapping_add(1);
             let generation = self.next_gen;
             self.entries.insert(slot, DeltaReverseAuthEntry {
@@ -229,8 +233,37 @@ impl DeltaReverseAuth {
         }
     }
 
-    /// Return the originating `send_id` for `(peer, key)` iff the active transmitted request
-    /// matches `active_epoch`, `carrier_did`, and `baseline = (baseline_digest, request_id)`
+    /// Return whether an unexpired, transmitted request matches `(peer, key, request_id)`,
+    /// `active_epoch`, `carrier_did`, and `baseline_digest` before taking the storage lock.
+    fn has_matching_transmitted_request(
+        &mut self,
+        peer: Did,
+        key: Did,
+        carrier_did: Did,
+        baseline: ([u8; 32], u64),
+        active_epoch: Option<u64>,
+        now_ms: u128,
+    ) -> bool {
+        let (baseline_digest, request_id) = baseline;
+        let Some(active_epoch) = active_epoch else {
+            return false;
+        };
+        if request_id == 0 {
+            return false;
+        }
+        self.prune_expired(now_ms);
+        self.entries
+            .get(&(peer, key, request_id))
+            .is_some_and(|entry| {
+                entry.owner_epoch == active_epoch
+                    && entry.carrier_did == carrier_did
+                    && entry.baseline_digest == baseline_digest
+                    && entry.token.is_transmitted()
+            })
+    }
+
+    /// Return the originating `send_id` for `(peer, key, request_id)` iff the active transmitted
+    /// request matches `active_epoch`, `carrier_did`, and `baseline = (baseline_digest, request_id)`
     /// and has not yet invalidated its cooldown.
     fn take_matching_cooldown_send_id(
         &mut self,
@@ -247,10 +280,9 @@ impl DeltaReverseAuth {
             return None;
         }
         self.prune_expired(now_ms);
-        let entry = self.entries.get_mut(&(peer, key))?;
+        let entry = self.entries.get_mut(&(peer, key, request_id))?;
         if entry.owner_epoch == active_epoch
             && entry.carrier_did == carrier_did
-            && entry.token.id == request_id
             && entry.baseline_digest == baseline_digest
             && !entry.cooldown_cleared
             && entry.token.is_transmitted()
@@ -261,9 +293,9 @@ impl DeltaReverseAuth {
         None
     }
 
-    /// Return the authorized `carrier_did` for `(peer, key)` iff an unexpired, transmitted
-    /// authorization matches `owner_epoch` and `request_id` (`token.id`), assuming
-    /// [`Self::prune_expired`] was already called for the current batch.
+    /// Return the authorized `carrier_did` for `(peer, key, request_id)` iff an unexpired,
+    /// transmitted authorization matches `owner_epoch`, assuming [`Self::prune_expired`] was
+    /// already called for the current batch.
     fn authorize_offer_pruned(
         &self,
         peer: Did,
@@ -274,11 +306,9 @@ impl DeltaReverseAuth {
         if request_id == 0 {
             return None;
         }
-        let entry = self.entries.get(&(peer, key))?;
-        (entry.owner_epoch == owner_epoch
-            && entry.token.id == request_id
-            && entry.token.is_transmitted())
-        .then_some(entry.carrier_did)
+        let entry = self.entries.get(&(peer, key, request_id))?;
+        (entry.owner_epoch == owner_epoch && entry.token.is_transmitted())
+            .then_some(entry.carrier_did)
     }
 
     /// Return the authorized `carrier_did` for `(peer, key)` after pruning expired entries.
@@ -545,6 +575,25 @@ impl PeerRing {
             return Ok(None);
         }
         let carrier_did = admitted.as_entry().did;
+        // Reject unsolicited, stale-epoch, or expired delta replies BEFORE acquiring the global
+        // `storage_transition` lock or reading and hashing large local carriers.
+        let pre_epoch = self.active_peer_topology_epoch(sender)?;
+        let pre_auth_now_ms = self.delta_auth_elapsed_ms(now_ms)?;
+        if !self
+            .delta_reverse_auth
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .has_matching_transmitted_request(
+                sender,
+                key,
+                carrier_did,
+                (baseline_digest, request_id),
+                pre_epoch,
+                pre_auth_now_ms,
+            )
+        {
+            return Ok(None);
+        }
         let store = self.carrier_store_for_write(EntryKind::Data)?;
         let slot = StorageKey::new(EntryKind::Data, key);
         let slot_key = slot.to_string();
@@ -688,6 +737,10 @@ impl PeerRing {
 
     /// Filter `authorized_keys` to carriers that have at least one direct remote placement on
     /// `peer` not currently suppressed by `PEER_ENTRY_PUSH_COOLDOWN_MS` (#1467).
+    ///
+    /// Computes peer-owned placement candidates from the immutable `effective` snapshot OUTSIDE
+    /// the shared `reconcile_cooldowns` mutex so `rotate_affine` and key hashing never block
+    /// unrelated peer-epoch checks or send completions.
     fn filter_uncooled_reverse_carriers(
         &self,
         peer: Did,
@@ -696,8 +749,21 @@ impl PeerRing {
         effective: &StorageTargetSnapshot,
         now_ms: u128,
     ) -> Result<Vec<(Did, Did)>> {
-        let sample = self.cooldown_clock_reading(now_ms);
         let peer_target = StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(peer));
+        let mut carrier_cooldown_keys: BTreeMap<Did, Vec<Did>> = BTreeMap::new();
+        for &(_, expected_carrier_did) in &authorized_keys {
+            if carrier_cooldown_keys.contains_key(&expected_carrier_did) {
+                continue;
+            }
+            let keys: Vec<Did> = expected_carrier_did
+                .rotate_affine(redundancy)?
+                .into_iter()
+                .filter(|&remote_key| effective.target_for(remote_key) == peer_target)
+                .map(|remote_key| carrier_push_cooldown_key(remote_key, expected_carrier_did))
+                .collect();
+            carrier_cooldown_keys.insert(expected_carrier_did, keys);
+        }
+        let sample = self.cooldown_clock_reading(now_ms);
         let mut cooldowns = self
             .reconcile_cooldowns
             .lock()
@@ -705,38 +771,32 @@ impl PeerRing {
         let elapsed_now_ms = cooldowns.elapsed_clock.advance(sample);
         let current_epoch = cooldowns.active_peer_epoch(peer);
         let mut carrier_has_uncooled: BTreeMap<Did, bool> = BTreeMap::new();
-        let mut eligible = Vec::with_capacity(authorized_keys.len());
-        for (key, expected_carrier_did) in authorized_keys {
-            let has_uncooled = match carrier_has_uncooled.get(&expected_carrier_did) {
-                Some(&cached) => cached,
-                None => {
-                    let mut uncooled = false;
-                    for remote_key in expected_carrier_did.rotate_affine(redundancy)? {
-                        let cooled = current_epoch.is_some_and(|epoch| {
-                            let peer_epochs = &cooldowns.peer_epochs;
-                            cooldowns.peer_entry_pushes.is_active(
-                                peer,
-                                carrier_push_cooldown_key(remote_key, expected_carrier_did),
-                                elapsed_now_ms,
-                                epoch,
-                                None,
-                                |p| peer_epochs.get(&p).copied(),
-                            )
-                        });
-                        if effective.target_for(remote_key) == peer_target && !cooled {
-                            uncooled = true;
-                            break;
-                        }
-                    }
-                    carrier_has_uncooled.insert(expected_carrier_did, uncooled);
-                    uncooled
-                }
-            };
-            if has_uncooled {
-                eligible.push((key, expected_carrier_did));
-            }
+        for (carrier_did, cooldown_keys) in &carrier_cooldown_keys {
+            let uncooled = cooldown_keys.iter().any(|&cooldown_key| {
+                !current_epoch.is_some_and(|epoch| {
+                    let peer_epochs = &cooldowns.peer_epochs;
+                    cooldowns.peer_entry_pushes.is_active(
+                        peer,
+                        cooldown_key,
+                        elapsed_now_ms,
+                        epoch,
+                        None,
+                        |p| peer_epochs.get(&p).copied(),
+                    )
+                })
+            });
+            carrier_has_uncooled.insert(*carrier_did, uncooled);
         }
-        Ok(eligible)
+        drop(cooldowns);
+        Ok(authorized_keys
+            .into_iter()
+            .filter(|(_, carrier_did)| {
+                carrier_has_uncooled
+                    .get(carrier_did)
+                    .copied()
+                    .unwrap_or(false)
+            })
+            .collect())
     }
 }
 
@@ -829,8 +889,19 @@ mod tests {
             .await?
             .is_none());
 
-        // 3. Once `FIRST_FRAME_CLAIMED`, wrong request_id is rejected; matching request_id works.
+        // 3. Once `FIRST_FRAME_CLAIMED`, wrong request_id is rejected; matching request_id works
+        //    even after an overlapping retry (untransmitted or cancelled) is authorized for the
+        //    same `(peer, key)`.
         assert_eq!(token.try_claim_first_frame(), Some(true));
+        let retry_tok = Arc::new(SendAdmissionToken::for_peer_epoch(peer_did, owner_epoch));
+        ring.authorize_delta_reverse_keys(
+            peer_did,
+            &baselines,
+            owner_epoch,
+            &retry_tok,
+            BASE_MS + 1_900,
+        )?;
+        retry_tok.mark_cancelled();
         let guard2 = ring.watch_peer_transitions(peer_did)?;
         assert!(ring
             .snapshot_for_delta_reverse_offer(
@@ -1098,13 +1169,23 @@ mod tests {
         admitted_tok.mark_admitted();
         assert!(!ring.is_force_full(sender, delta_c.did)?);
 
-        // 4. Exact baseline digest succeeds and joins `elem-c` into `elem-a`.
+        // 4. Exact baseline digest with a matching transmitted authorization succeeds and joins
+        //    `elem-c` into `elem-a`.
+        let exact_tok = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
+        exact_tok.mark_admitted();
+        ring.authorize_delta_reverse_keys(
+            sender,
+            &[(key, key, exact_digest)],
+            owner_epoch,
+            &exact_tok,
+            BASE_MS + 1_150,
+        )?;
         let joined = ring
             .join_admitted_delta_entry(
                 BASE_MS + 1_200,
                 sender,
                 key,
-                (exact_digest, pending_tok.id),
+                (exact_digest, exact_tok.id),
                 delta_c
                     .clone()
                     .validate_admissible_at(BASE_MS + 1_200, TEST_NET)?,
@@ -1114,10 +1195,19 @@ mod tests {
             .expect("exact baseline digest must persist delta");
         assert_eq!(joined.data.len(), 2);
 
-        // 5. ManualClock regression: recompute exact post-join digest, advance `ManualClock` past
-        //    `joined`'s 60 s expiry while passing a pre-expiry `now_ms`; live clock resample must
-        //    reject the delta solely due to expiry.
+        // 5. ManualClock regression: authorize the exact post-join digest, advance `ManualClock`
+        //    past `joined`'s 60 s expiry while passing a pre-expiry `now_ms`; live clock resample
+        //    must reject the delta solely due to expiry.
         let post_join_digest = ReconcileItem::of_entry(key, &joined)?.digest;
+        let post_tok = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
+        post_tok.mark_admitted();
+        ring.authorize_delta_reverse_keys(
+            sender,
+            &[(key, key, post_join_digest)],
+            owner_epoch,
+            &post_tok,
+            BASE_MS + 1_250,
+        )?;
         clock.set(BASE_MS + 70_000);
         let delta_d = signed_data_entry(topic, b"elem-d", BASE_MS + 1_300, 120_000)?;
         assert!(ring
@@ -1125,7 +1215,7 @@ mod tests {
                 BASE_MS + 1_300,
                 sender,
                 key,
-                (post_join_digest, pending_tok.id),
+                (post_join_digest, post_tok.id),
                 delta_d.validate_admissible_at(BASE_MS + 1_300, TEST_NET)?,
                 Principal::Local,
             )

@@ -51,6 +51,17 @@ pub const MAX_DELTA_SUMMARY_ELEMENTS: usize = 256;
 /// full `AdditiveRepair`, bounding per-carrier CPU work before the next actor yield (#1467).
 const MAX_DELTA_SUMMARY_PROOFS: usize = 512;
 
+/// Return whether `entry` exceeds the raw O(1) element, proof, or CRDT metadata budget before
+/// calling `is_syncable_data_carrier()` or normalizing `topic_buffer()`.
+fn exceeds_raw_delta_summary_budget(entry: &Entry) -> bool {
+    entry.kind != EntryKind::Data
+        || entry.data.len() > MAX_DELTA_SUMMARY_ELEMENTS
+        || entry.crdt.proofs.len() > MAX_DELTA_SUMMARY_PROOFS
+        || entry.crdt.co_dots.len() > MAX_DELTA_SUMMARY_PROOFS
+        || entry.crdt.co_registers.len() > MAX_DELTA_SUMMARY_PROOFS
+        || entry.crdt.tombstones.len() > MAX_DELTA_SUMMARY_PROOFS
+}
+
 /// Return whether `buffer` exceeds the per-carrier element, proof, or metadata hashing budget.
 fn exceeds_delta_summary_work_budget(buffer: &DataTopicBuffer) -> bool {
     if buffer.values.len() > MAX_DELTA_SUMMARY_ELEMENTS
@@ -429,10 +440,7 @@ impl Entry {
     /// this carrier is not a bounded syncable `EntryKind::Data` carrier (caller falls back to a
     /// full-entry pull).
     pub fn delta_summary(&self, placement_key: Did) -> Result<Option<EntryDeltaSummary>> {
-        if self.kind != EntryKind::Data
-            || self.data.len() > MAX_DELTA_SUMMARY_ELEMENTS
-            || !self.is_syncable_data_carrier()
-        {
+        if exceeds_raw_delta_summary_budget(self) || !self.is_syncable_data_carrier() {
             return Ok(None);
         }
         let buffer = self.topic_buffer()?;
@@ -470,10 +478,7 @@ impl Entry {
     /// Guards against oversized responders in `O(1)` (`self.data.len() > MAX_DELTA_SUMMARY_ELEMENTS`)
     /// before normalizing or hashing any payload bytes.
     pub fn delta_against(&self, summary: &EntryDeltaSummary) -> Result<DeltaComparison> {
-        if self.kind != EntryKind::Data
-            || self.data.len() > MAX_DELTA_SUMMARY_ELEMENTS
-            || !self.is_syncable_data_carrier()
-        {
+        if exceeds_raw_delta_summary_budget(self) || !self.is_syncable_data_carrier() {
             return Ok(DeltaComparison::FallbackFull);
         }
         let buffer = self.topic_buffer()?;

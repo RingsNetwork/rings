@@ -933,8 +933,11 @@ async fn test_unsolicited_request_rejected_and_strictly_newer_receiver_converges
     assert!(leaked_copies.is_empty() && leaked_sketch.is_none());
 
     // 2. R2-02: Advance every seeded entry on `node_b` so `entry_b > entry_a` (higher lifetime).
+    let mut expected_expiry_by_key = std::collections::BTreeMap::new();
     for (slot_key, mut entry_b) in node_b.dht().storage.get_all().await? {
-        entry_b.expires_at_ms = Some(now_ms + 120_000);
+        let upgraded = entry_b.expires_at_ms.unwrap_or(now_ms) + 120_000;
+        entry_b.expires_at_ms = Some(upgraded);
+        expected_expiry_by_key.insert(slot_key.clone(), upgraded);
         node_b.dht().storage.put(&slot_key, &entry_b).await?;
     }
     while node_a.try_listen_once().await.is_some() {}
@@ -956,7 +959,21 @@ async fn test_unsolicited_request_rejected_and_strictly_newer_receiver_converges
     while node_b.try_listen_once().await.is_some() {}
     while node_c.try_listen_once().await.is_some() {}
 
-    // Pass 2: must emit ZERO `ReconcileRequest` at A and ZERO `EntrySync::Push` at B!
+    // Verify `node_a` actually converged to `node_b`'s higher retention bound before asserting
+    // pass-2 silence.
+    let mut verified_slots = 0usize;
+    for (slot_key, entry_a) in node_a.dht().storage.get_all().await? {
+        if let Some(&expected) = expected_expiry_by_key.get(&slot_key) {
+            assert_eq!(entry_a.expires_at_ms, Some(expected));
+            verified_slots += 1;
+        }
+    }
+    assert!(verified_slots > 0);
+
+    // Pass 2: `node_a <-> node_b` is already converged, so `node_b` must emit ZERO
+    // `ReconcileRequest`/`ReconcileDeltaRequest` to `node_a` and `node_a` must emit ZERO
+    // `EntrySync::Push`/`DeltaReverseOffer` to `node_b` (`node_c` may still catch up to the
+    // upgraded retention bound that `node_a` just learned from `node_b` in Pass 1).
     node_a.swarm.stabilizer().repair_storage().await?;
     wait_until_result("pass-2 dominance silence quiescent", || {
         Ok(swarms_quiescent([
@@ -967,15 +984,24 @@ async fn test_unsolicited_request_rejected_and_strictly_newer_receiver_converges
     })
     .await?;
     while let Some(payload) = node_a.try_listen_once().await {
-        assert!(!matches!(
-            payload.transaction.data::<Message>()?,
-            Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(_))
-        ));
+        if payload.transaction.origin() == node_b.did() {
+            let msg = payload.transaction.data::<Message>()?;
+            assert!(
+                !matches!(
+                    msg,
+                    Message::EntrySyncReport(
+                        EntrySyncReport::ReconcileRequest(_)
+                            | EntrySyncReport::ReconcileDeltaRequest(_)
+                    )
+                ),
+                "unexpected reconcile request from converged node_b: {msg:?}"
+            );
+        }
     }
     while let Some(payload) = node_b.try_listen_once().await {
         assert!(!matches!(
             payload.transaction.data::<Message>()?,
-            Message::EntrySync(EntrySync::Push(_))
+            Message::EntrySync(EntrySync::Push(_) | EntrySync::DeltaReverseOffer(_))
         ));
     }
 
