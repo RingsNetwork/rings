@@ -20,12 +20,15 @@ use crate::dht::entry::EntryDeltaSummary;
 use crate::dht::entry::EntryKind;
 use crate::dht::reconcile::DeltaSummaries;
 use crate::dht::reconcile::MAX_DELTA_SUMMARIES_PER_REQUEST;
+use crate::dht::storage::StorageSyncDestination;
+use crate::dht::storage::StorageSyncTarget;
 use crate::dht::storage::StorageTargetSnapshot;
 use crate::dht::Did;
 use crate::error::Error;
 use crate::error::Result;
 use crate::fair_admission::Principal;
 use crate::message::yield_core_actor_step;
+use crate::swarm::transport::carrier_push_cooldown_key;
 
 /// Maximum `(peer, placement_key)` reverse-offer authorizations retained simultaneously.
 const MAX_DELTA_REVERSE_AUTH: usize = 512;
@@ -129,6 +132,10 @@ struct DeltaReverseAuthEntry {
 /// `DeltaRepair` missed its exact baseline digest.
 #[derive(Clone, Debug)]
 struct ForceFullEntry {
+    /// Placement key where the baseline mismatch occurred; allows settling this marker when a
+    /// subsequent full `wanted_keys` pull requests `placement_key` without a delta summary
+    /// (e.g. beyond the 32-summary cap or after local eviction).
+    placement_key: Did,
     /// Monotonic insertion generation for bounded FIFO eviction.
     generation: u64,
     /// Outbound full-request admission token fulfilling this retry once `is_admitted() &&
@@ -255,7 +262,27 @@ impl DeltaReverseAuth {
     }
 
     /// Return the authorized `carrier_did` for `(peer, key)` iff an unexpired, transmitted
-    /// authorization matches `owner_epoch` and `request_id` (`token.id`).
+    /// authorization matches `owner_epoch` and `request_id` (`token.id`), assuming
+    /// [`Self::prune_expired`] was already called for the current batch.
+    fn authorize_offer_pruned(
+        &self,
+        peer: Did,
+        key: Did,
+        request_id: u64,
+        owner_epoch: u64,
+    ) -> Option<Did> {
+        if request_id == 0 {
+            return None;
+        }
+        let entry = self.entries.get(&(peer, key))?;
+        (entry.owner_epoch == owner_epoch
+            && entry.token.id == request_id
+            && entry.token.is_transmitted())
+        .then_some(entry.carrier_did)
+    }
+
+    /// Return the authorized `carrier_did` for `(peer, key)` after pruning expired entries.
+    #[cfg(all(test, not(target_family = "wasm")))]
     fn authorize_offer(
         &mut self,
         peer: Did,
@@ -264,25 +291,20 @@ impl DeltaReverseAuth {
         owner_epoch: u64,
         now_ms: u128,
     ) -> Option<Did> {
-        if request_id == 0 {
-            return None;
-        }
         self.prune_expired(now_ms);
-        let entry = self.entries.get(&(peer, key))?;
-        (entry.owner_epoch == owner_epoch
-            && entry.token.id == request_id
-            && entry.token.is_transmitted())
-        .then_some(entry.carrier_did)
+        self.authorize_offer_pruned(peer, key, request_id, owner_epoch)
     }
 
-    /// Mark `(peer, carrier_did)` to omit its delta summary on the next outbound reconcile
-    /// request (forcing a full `AdditiveRepair` pull), bounded strictly to [`MAX_FORCE_FULL_KEYS`].
-    fn mark_force_full(&mut self, peer: Did, carrier_did: Did) {
+    /// Mark `(peer, carrier_did)` (at `placement_key`) to omit its delta summary on the next
+    /// outbound reconcile request (forcing a full `AdditiveRepair` pull), bounded strictly to
+    /// [`MAX_FORCE_FULL_KEYS`].
+    fn mark_force_full(&mut self, peer: Did, carrier_did: Did, placement_key: Did) {
         self.prune_fulfilled_force_full();
         self.next_gen = self.next_gen.wrapping_add(1);
         let generation = self.next_gen;
         self.force_full_next
             .insert((peer, carrier_did), ForceFullEntry {
+                placement_key,
                 generation,
                 fulfilling_token: None,
             });
@@ -315,19 +337,39 @@ impl DeltaReverseAuth {
         self.force_full_next.contains_key(&(peer, carrier_did))
     }
 
-    /// Attach a fulfilling outbound full-request `token` to active `force_full_next` markers.
-    fn bind_force_full_token(
+    /// Attach a fulfilling outbound full-request `token` to active `force_full_next` markers
+    /// whose carrier was skipped from summaries OR whose `placement_key` was requested in full
+    /// via `wanted_keys` without a delta summary (e.g. beyond the 32-summary cap or evicted).
+    fn bind_force_full_for_wanted_keys(
         &mut self,
         peer: Did,
-        carriers: &[Did],
+        forced_carriers: &[Did],
+        wanted_keys: &[Did],
+        summarized_keys: &BTreeSet<Did>,
         token: &Arc<SendAdmissionToken>,
     ) {
-        if token.is_cancelled() {
+        if token.is_cancelled() || self.force_full_next.is_empty() {
             return;
         }
         self.prune_fulfilled_force_full();
-        for &carrier_did in carriers {
+        for &carrier_did in forced_carriers {
             if let Some(entry) = self.force_full_next.get_mut(&(peer, carrier_did)) {
+                entry.fulfilling_token = Some(Arc::clone(token));
+            }
+        }
+        if wanted_keys.is_empty() || self.force_full_next.is_empty() {
+            return;
+        }
+        let unsummarized_wanted: BTreeSet<Did> = wanted_keys
+            .iter()
+            .copied()
+            .filter(|k| !summarized_keys.contains(k))
+            .collect();
+        if unsummarized_wanted.is_empty() {
+            return;
+        }
+        for (&(entry_peer, _), entry) in &mut self.force_full_next {
+            if entry_peer == peer && unsummarized_wanted.contains(&entry.placement_key) {
                 entry.fulfilling_token = Some(Arc::clone(token));
             }
         }
@@ -350,7 +392,7 @@ impl PeerRing {
     ///
     /// Returns `(summaries, baselines, forced_full_carriers)`. Carriers marked `force_full_next`
     /// are omitted from `summaries` without clearing their marker; callers bind the outbound
-    /// [`SendAdmissionToken`] via [`Self::bind_force_full_token`] once dispatched.
+    /// [`SendAdmissionToken`] via [`Self::bind_force_full_for_wanted_keys`] once dispatched.
     pub(crate) async fn delta_summaries_for_keys(
         &self,
         peer: Did,
@@ -415,20 +457,29 @@ impl PeerRing {
     }
 
     /// Bind an outbound full-request `token` to pending `force_full_next` markers for
-    /// `(peer, carriers)` so they clear automatically once `token` is wire-admitted.
-    pub(crate) fn bind_force_full_token(
+    /// `(peer, forced_carriers)` and any marker whose `placement_key` was requested in full via
+    /// `wanted_keys` without a delta summary, so they clear once `token` is wire-admitted (#1467).
+    pub(crate) fn bind_force_full_for_wanted_keys(
         &self,
         peer: Did,
-        carriers: &[Did],
+        forced_carriers: &[Did],
+        wanted_keys: &[Did],
+        summarized_keys: &BTreeSet<Did>,
         token: &Arc<SendAdmissionToken>,
     ) -> Result<()> {
-        if carriers.is_empty() || token.is_cancelled() {
+        if (forced_carriers.is_empty() && wanted_keys.is_empty()) || token.is_cancelled() {
             return Ok(());
         }
         self.delta_reverse_auth
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .bind_force_full_token(peer, carriers, token);
+            .bind_force_full_for_wanted_keys(
+                peer,
+                forced_carriers,
+                wanted_keys,
+                summarized_keys,
+                token,
+            );
         Ok(())
     }
 
@@ -519,7 +570,7 @@ impl PeerRing {
                     read_now_ms,
                 );
                 if send_id.is_some() {
-                    auth.mark_force_full(sender, carrier_did);
+                    auth.mark_force_full(sender, carrier_did, key);
                 }
                 send_id
             };
@@ -571,14 +622,33 @@ impl PeerRing {
                 .delta_reverse_auth
                 .lock()
                 .map_err(|_| Error::LockPoisoned)?;
+            auth.prune_expired(read_now_ms);
             requested
                 .iter()
                 .filter_map(|&(key, req_id)| {
-                    auth.authorize_offer(peer, key, req_id, owner_epoch, read_now_ms)
+                    auth.authorize_offer_pruned(peer, key, req_id, owner_epoch)
                         .map(|carrier_did| (key, carrier_did))
                 })
                 .collect()
         };
+        if authorized_keys.is_empty() || pre_connection_guard.is_invalidated() {
+            return Ok(None);
+        }
+        let snapshot = self.storage_target_snapshot()?;
+        let effective = if !snapshot.knows_vnode_owner(peer) {
+            snapshot.with_vnode_peer(peer)
+        } else {
+            snapshot
+        };
+        // Pre-filter cooled-down carriers under one cooldown lock before reading/cloning large
+        // full carriers from storage; dispatch still reserves push cooldowns atomically.
+        let authorized_keys = self.filter_uncooled_reverse_carriers(
+            peer,
+            authorized_keys,
+            redundancy,
+            &effective,
+            now_ms,
+        )?;
         if authorized_keys.is_empty() || pre_connection_guard.is_invalidated() {
             return Ok(None);
         }
@@ -599,13 +669,60 @@ impl PeerRing {
         if by_placement.is_empty() || pre_connection_guard.is_invalidated() {
             return Ok(None);
         }
-        let snapshot = self.storage_target_snapshot()?;
-        let effective = if !snapshot.knows_vnode_owner(peer) {
-            snapshot.with_vnode_peer(peer)
-        } else {
-            snapshot
-        };
         Ok(Some((by_placement, effective, owner_epoch)))
+    }
+
+    /// Filter `authorized_keys` to carriers that have at least one direct remote placement on
+    /// `peer` not currently suppressed by `PEER_ENTRY_PUSH_COOLDOWN_MS` (#1467).
+    fn filter_uncooled_reverse_carriers(
+        &self,
+        peer: Did,
+        authorized_keys: Vec<(Did, Did)>,
+        redundancy: u16,
+        effective: &StorageTargetSnapshot,
+        now_ms: u128,
+    ) -> Result<Vec<(Did, Did)>> {
+        let sample = self.cooldown_clock_reading(now_ms);
+        let peer_target = StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(peer));
+        let mut cooldowns = self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?;
+        let elapsed_now_ms = cooldowns.elapsed_clock.advance(sample);
+        let current_epoch = cooldowns.active_peer_epoch(peer);
+        let mut carrier_has_uncooled: BTreeMap<Did, bool> = BTreeMap::new();
+        let mut eligible = Vec::with_capacity(authorized_keys.len());
+        for (key, expected_carrier_did) in authorized_keys {
+            let has_uncooled = match carrier_has_uncooled.get(&expected_carrier_did) {
+                Some(&cached) => cached,
+                None => {
+                    let mut uncooled = false;
+                    for remote_key in expected_carrier_did.rotate_affine(redundancy)? {
+                        let cooled = current_epoch.is_some_and(|epoch| {
+                            let peer_epochs = &cooldowns.peer_epochs;
+                            cooldowns.peer_entry_pushes.is_active(
+                                peer,
+                                carrier_push_cooldown_key(remote_key, expected_carrier_did),
+                                elapsed_now_ms,
+                                epoch,
+                                None,
+                                |p| peer_epochs.get(&p).copied(),
+                            )
+                        });
+                        if effective.target_for(remote_key) == peer_target && !cooled {
+                            uncooled = true;
+                            break;
+                        }
+                    }
+                    carrier_has_uncooled.insert(expected_carrier_did, uncooled);
+                    uncooled
+                }
+            };
+            if has_uncooled {
+                eligible.push((key, expected_carrier_did));
+            }
+        }
+        Ok(eligible)
     }
 }
 
@@ -647,11 +764,15 @@ mod tests {
     ) -> Result<()> {
         let local_did = Did::from(0x10_u32);
         let peer_did = Did::from(0x20_u32);
-        let ring = Arc::new(PeerRing::new_with_storage(
-            local_did,
-            3,
-            Box::new(crate::storage::MemStorage::new()),
-        ));
+        let ring = Arc::new(
+            PeerRing::new_with_storage_finger_table_size_and_virtual_nodes(
+                local_did,
+                3,
+                Box::new(crate::storage::MemStorage::new()),
+                crate::dht::DEFAULT_FINGER_TABLE_SIZE,
+                crate::dht::VirtualNodeConfig::new(TEST_NET, 16),
+            ),
+        );
         let entry = signed_data_entry("delta-reverse-auth", b"live-item", BASE_MS, 10_000)?;
         let key = entry.did;
         let expires_at_ms = entry.expires_at_ms.expect("stamped entry has expiry");
@@ -720,6 +841,57 @@ mod tests {
         assert_eq!(snap.0.len(), 1);
         assert!(snap.0.contains_key(&key));
         assert_eq!(snap.2, owner_epoch);
+
+        // 3b. When every remote target placement for `key` is already in push cooldown,
+        //     `snapshot_for_delta_reverse_offer` short-circuits before reading/cloning storage.
+        let peer_target =
+            StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(peer_did));
+        let cooled_keys: Vec<Did> = key
+            .rotate_affine(3)?
+            .into_iter()
+            .filter(|&k| snap.1.target_for(k) == peer_target)
+            .map(|k| carrier_push_cooldown_key(k, key))
+            .collect();
+        assert!(!cooled_keys.is_empty());
+        let push_tok = Arc::new(SendAdmissionToken::for_direct_reverse_push(
+            peer_did,
+            owner_epoch,
+        ));
+        {
+            let _rollback = ring.detached_send_watch_guard(
+                peer_did,
+                uuid::Uuid::nil(),
+                Some(Arc::clone(&push_tok)),
+            );
+            let reserved = ring.filter_and_reserve_peer_entry_pushes(
+                peer_did,
+                &cooled_keys,
+                BASE_MS + 2_000,
+                owner_epoch,
+                &push_tok,
+            )?;
+            assert_eq!(reserved.len(), cooled_keys.len());
+            assert!(ring
+                .snapshot_for_delta_reverse_offer(
+                    peer_did,
+                    &[(key, token.id)],
+                    3,
+                    &guard2,
+                    BASE_MS + 2_100,
+                )
+                .await?
+                .is_none());
+        }
+        assert!(ring
+            .snapshot_for_delta_reverse_offer(
+                peer_did,
+                &[(key, token.id)],
+                3,
+                &guard2,
+                BASE_MS + 2_200,
+            )
+            .await?
+            .is_some());
 
         // 4. Advance monotonic read floor past expiry; auth stays active, storage read returns None.
         let past_expiry = expires_at_ms + 1_000;
@@ -891,18 +1063,27 @@ mod tests {
             BASE_MS + 1_000
         )?);
 
-        // 3. `force_full` survives cancelled dispatches and clears only after wire admission.
+        // 3. `force_full` survives cancelled dispatches and clears only after wire admission,
+        //    including when fulfilled via unsummarized `wanted_keys` (e.g. beyond the 32-key cap).
         let (empty_summaries, _baselines, forced_carriers) = ring
             .delta_summaries_for_keys(sender, &[key], 2, BASE_MS + 1_100)
             .await?;
         assert!(empty_summaries.is_empty());
         assert_eq!(forced_carriers, vec![delta_c.did]);
         let cancelled_tok = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
-        ring.bind_force_full_token(sender, &forced_carriers, &cancelled_tok)?;
+        ring.bind_force_full_for_wanted_keys(
+            sender,
+            &forced_carriers,
+            &[key],
+            &BTreeSet::new(),
+            &cancelled_tok,
+        )?;
         cancelled_tok.mark_cancelled();
         assert!(ring.is_force_full(sender, delta_c.did)?);
         let admitted_tok = Arc::new(SendAdmissionToken::for_peer_epoch(sender, owner_epoch));
-        ring.bind_force_full_token(sender, &forced_carriers, &admitted_tok)?;
+        // Even with empty `forced_carriers` (simulating eviction or >32-key summary cap),
+        // requesting `key` unsummarized in `wanted_keys` binds and settles the marker.
+        ring.bind_force_full_for_wanted_keys(sender, &[], &[key], &BTreeSet::new(), &admitted_tok)?;
         admitted_tok.mark_admitted();
         assert!(!ring.is_force_full(sender, delta_c.did)?);
 

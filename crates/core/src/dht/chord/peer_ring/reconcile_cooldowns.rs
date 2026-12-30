@@ -107,7 +107,7 @@ pub(super) struct ReconcileCooldowns {
         MAX_PROVISIONAL_DIVERGENT_PULL_MS,
     >,
     /// Active additive data-entry push cooldowns (primary + key-specific overflow).
-    peer_entry_pushes: TwoTierCooldownTable<
+    pub(super) peer_entry_pushes: TwoTierCooldownTable<
         MAX_PEER_ENTRY_PUSH_COOLDOWNS,
         MAX_OVERFLOW_ENTRY_PUSH_COOLDOWNS,
         PEER_ENTRY_PUSH_COOLDOWN_MS,

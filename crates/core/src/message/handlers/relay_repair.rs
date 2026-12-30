@@ -6,6 +6,7 @@
 //! [`ReconcileScope::AffineStorage`].
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::algebra::ReconcileItem;
@@ -139,7 +140,7 @@ pub(super) async fn handle_reconcile_sketch(
         ingested.origin_epoch,
         ingested.report_hop_epoch,
     )?;
-    let (reply, summarized_baselines, forced_full_carriers) = build_reconcile_reply_message(
+    let (reply, delta_state) = build_reconcile_reply_message(
         handler,
         origin,
         ingested.request,
@@ -178,11 +179,22 @@ pub(super) async fn handle_reconcile_sketch(
         handler,
         origin,
         ingested.origin_epoch,
-        &summarized_baselines,
-        &forced_full_carriers,
+        &delta_state,
         &token,
         context.now_ms(),
     )
+}
+
+/// Post-dispatch delta-sync state captured while building an outbound reconcile reply (#1467).
+#[derive(Default)]
+struct ReconcileReplyDeltaState {
+    /// Summarized `(placement_key, carrier_did, baseline_digest)` entries for reverse-offer auth.
+    baselines: Vec<(Did, Did, [u8; 32])>,
+    /// Carriers explicitly skipped from delta summaries due to an active `force_full_next` marker.
+    forced_full_carriers: Vec<Did>,
+    /// Full `wanted_keys` list for `AffineStorage` replies so unsummarized full pulls also settle
+    /// `force_full_next` markers (e.g. keys beyond the 32-summary cap or evicted placements).
+    wanted_keys: Vec<Did>,
 }
 
 /// Bind post-dispatch delta reverse-offer authorizations and forced full-retry tokens after a
@@ -191,24 +203,29 @@ fn record_reconcile_reply_delta_state(
     handler: &MessageHandler,
     origin: Did,
     origin_epoch: u64,
-    summarized_baselines: &[(Did, Did, [u8; 32])],
-    forced_full_keys: &[Did],
+    delta_state: &ReconcileReplyDeltaState,
     token: &Arc<crate::dht::SendAdmissionToken>,
     now_ms: u128,
 ) -> Result<()> {
-    if !summarized_baselines.is_empty() {
+    if !delta_state.baselines.is_empty() {
         handler.dht.authorize_delta_reverse_keys(
             origin,
-            summarized_baselines,
+            &delta_state.baselines,
             origin_epoch,
             token,
             now_ms,
         )?;
     }
-    if !forced_full_keys.is_empty() {
-        handler
-            .dht
-            .bind_force_full_token(origin, forced_full_keys, token)?;
+    if !delta_state.forced_full_carriers.is_empty() || !delta_state.wanted_keys.is_empty() {
+        let summarized_keys: BTreeSet<Did> =
+            delta_state.baselines.iter().map(|&(k, _, _)| k).collect();
+        handler.dht.bind_force_full_for_wanted_keys(
+            origin,
+            &delta_state.forced_full_carriers,
+            &delta_state.wanted_keys,
+            &summarized_keys,
+            token,
+        )?;
     }
     Ok(())
 }
@@ -222,34 +239,49 @@ async fn build_reconcile_reply_message(
     divergent_affine_keys: &[Did],
     request_id: u64,
     now_ms: u128,
-) -> Result<(Message, Vec<(Did, Did, [u8; 32])>, Vec<Did>)> {
-    if request.scope == ReconcileScope::AffineStorage && !divergent_affine_keys.is_empty() {
-        let (summaries, baselines, forced_full_carriers) = handler
-            .dht
-            .delta_summaries_for_keys(peer, divergent_affine_keys, request_id, now_ms)
-            .await?;
-        if !summaries.is_empty() {
-            return Ok((
-                Message::EntrySyncReport(EntrySyncReport::ReconcileDeltaRequest(
-                    EntryReconcileDeltaRequest {
-                        base: request,
-                        summaries,
-                    },
-                )),
-                baselines,
-                forced_full_carriers,
-            ));
-        }
+) -> Result<(Message, ReconcileReplyDeltaState)> {
+    if request.scope != ReconcileScope::AffineStorage {
         return Ok((
             Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request)),
-            Vec::new(),
-            forced_full_carriers,
+            ReconcileReplyDeltaState::default(),
+        ));
+    }
+    let wanted_keys = request.wanted_keys.as_slice().to_vec();
+    if divergent_affine_keys.is_empty() {
+        return Ok((
+            Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request)),
+            ReconcileReplyDeltaState {
+                wanted_keys,
+                ..Default::default()
+            },
+        ));
+    }
+    let (summaries, baselines, forced_full_carriers) = handler
+        .dht
+        .delta_summaries_for_keys(peer, divergent_affine_keys, request_id, now_ms)
+        .await?;
+    if !summaries.is_empty() {
+        return Ok((
+            Message::EntrySyncReport(EntrySyncReport::ReconcileDeltaRequest(
+                EntryReconcileDeltaRequest {
+                    base: request,
+                    summaries,
+                },
+            )),
+            ReconcileReplyDeltaState {
+                baselines,
+                forced_full_carriers,
+                wanted_keys,
+            },
         ));
     }
     Ok((
         Message::EntrySyncReport(EntrySyncReport::ReconcileRequest(request)),
-        Vec::new(),
-        Vec::new(),
+        ReconcileReplyDeltaState {
+            baselines: Vec::new(),
+            forced_full_carriers,
+            wanted_keys,
+        },
     ))
 }
 
@@ -300,8 +332,13 @@ async fn handle_reconcile_request_inner(
         .await?;
     let (full_copies, delta_copies, reverse_notices) = match delta_request {
         Some(delta_req) => {
-            extract_reconcile_deltas_yielding(copies, &delta_req.summaries, &requester_guard)
-                .await?
+            extract_reconcile_deltas_yielding(
+                copies,
+                &delta_req.summaries,
+                peer_connected,
+                &requester_guard,
+            )
+            .await?
         }
         None => (copies, Vec::new(), Vec::new()),
     };
@@ -356,6 +393,7 @@ async fn handle_reconcile_request_inner(
 async fn extract_reconcile_deltas_yielding(
     copies: Vec<PlacedEntry>,
     summaries: &DeltaSummaries,
+    peer_connected: bool,
     requester_guard: &crate::dht::PeerTransitionGuard,
 ) -> Result<(
     Vec<PlacedEntry>,
@@ -395,13 +433,19 @@ async fn extract_reconcile_deltas_yielding(
                         delta: None,
                         requester_has_unseen,
                     } => {
-                        // Only emit `DeltaReverseOffer` when `delta` is `None` (so the requester
-                        // strictly dominates this local carrier with zero forward bytes).
+                        // Emit `DeltaReverseOffer` on direct links when the requester strictly
+                        // dominates this local carrier with zero forward bytes. On relayed pulls
+                        // where direct reverse offers are unavailable, send the full local carrier
+                        // so the requester still receives a dominance witness and converges.
                         if requester_has_unseen {
-                            reverse_notices.push(EntryDeltaSummary::reverse_notice(
-                                summary.key,
-                                summary.request_id,
-                            ));
+                            if peer_connected {
+                                reverse_notices.push(EntryDeltaSummary::reverse_notice(
+                                    summary.key,
+                                    summary.request_id,
+                                ));
+                            } else {
+                                full_copies.push(placed);
+                            }
                         }
                     }
                 }
