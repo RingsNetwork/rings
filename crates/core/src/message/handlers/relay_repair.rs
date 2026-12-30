@@ -415,12 +415,15 @@ async fn extract_reconcile_deltas_yielding(
                     DeltaComparison::FallbackFull => full_copies.push(placed),
                     DeltaComparison::Delta {
                         delta: Some(delta_entry),
-                        ..
+                        requester_has_unseen,
                     } => {
-                        // When a delta omits no state (e.g. a single-element carrier whose sole
-                        // slot changed), keep it on the batched full `AdditiveRepair` path so
-                        // multiple small carriers still coalesce into one signed push (#1467).
-                        if *delta_entry == placed.entry {
+                        // Keep the entry on the batched full `AdditiveRepair` path when:
+                        // 1. the delta omits no state (single-element carrier whose sole slot changed), OR
+                        // 2. this is a relayed pull where `requester_has_unseen` is true (so the
+                        //    requester needs a full dominance witness to converge without a direct
+                        //    reverse-repair link) (#1467).
+                        if *delta_entry == placed.entry || (!peer_connected && requester_has_unseen)
+                        {
                             full_copies.push(placed);
                         } else {
                             // Echo our full carrier digest (`responder_digest`) so the requester's

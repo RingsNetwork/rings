@@ -495,18 +495,19 @@ impl<'data> StorageSyncBatch<'data> {
                 self.accepted.remove(self.persist_index);
             }
             Ok(Some(stored)) => {
-                // When a responder answered a summarized pull with a full `AdditiveRepair`
-                // (e.g. `FallbackFull` or a full-sized single-element delta), settle matching
-                // transmitted delta authorizations so expiry/eviction does not schedule a
-                // redundant full retry (excluding `OwnershipHandoff`).
+                // When a responder answered a summarized pull with a full `AdditiveRepair` that
+                // actually advanced local state past a transmitted request's `baseline_digest`,
+                // settle that request so expiry/eviction does not schedule a redundant retry.
                 if self.purpose == StorageSyncPurpose::AdditiveRepair
                     && stored.kind == crate::dht::entry::EntryKind::Data
                     && self.sender != transport.dht.did
                 {
+                    let stored_digest = ReconcileItem::of_entry(key, &stored)?.digest;
                     transport.dht.mark_delta_requests_answered_for_carrier(
                         self.sender,
                         key,
                         stored.did,
+                        stored_digest,
                     )?;
                 }
                 if let Some(remote_digest) = remote_digest {

@@ -299,15 +299,22 @@ impl DeltaReverseAuth {
         }
     }
 
-    /// Settle transmitted delta authorizations for `(peer, key)` matching `carrier_did` after a
-    /// full `AdditiveRepair` carrier from `peer` is persisted (e.g. `FallbackFull` or full-sized
-    /// single-element delta responses), leaving untransmitted replacement requests eligible (#1467).
-    fn mark_answered_for_carrier(&mut self, peer: Did, key: Did, carrier_did: Did) {
+    /// Settle transmitted delta authorizations for `(peer, key)` matching `carrier_did` ONLY when
+    /// the persisted full `AdditiveRepair` advanced local state past `entry.baseline_digest`, so
+    /// a stale older full push that contributed nothing leaves timeout recovery armed (#1467).
+    fn mark_answered_for_carrier(
+        &mut self,
+        peer: Did,
+        key: Did,
+        carrier_did: Did,
+        stored_digest: [u8; 32],
+    ) {
         for (&(entry_peer, entry_key, _), entry) in &mut self.entries {
             if entry_peer == peer
                 && entry_key == key
                 && entry.carrier_did == carrier_did
                 && entry.token.is_transmitted()
+                && entry.baseline_digest != stored_digest
             {
                 entry.answered = true;
             }
@@ -725,16 +732,17 @@ impl PeerRing {
         )
     }
 
-    /// Settle outstanding delta requests for `(peer, key, carrier_did)` after persisting a full
-    /// `AdditiveRepair` carrier from `peer` (#1467).
+    /// Settle transmitted delta requests for `(peer, key, carrier_did)` whose `baseline_digest`
+    /// was superseded by `stored_digest` after persisting a full `AdditiveRepair` from `peer`.
     pub(crate) fn mark_delta_requests_answered_for_carrier(
         &self,
         peer: Did,
         key: Did,
         carrier_did: Did,
+        stored_digest: [u8; 32],
     ) -> Result<()> {
         self.lock_delta_auth()?
-            .mark_answered_for_carrier(peer, key, carrier_did);
+            .mark_answered_for_carrier(peer, key, carrier_did, stored_digest);
         Ok(())
     }
 
@@ -777,13 +785,13 @@ impl PeerRing {
         let read_now_ms = self.read_epoch_ms_for(now_ms.max(self.clock.now_ms()));
         let verified = match (existing_elem, complete) {
             (Some(elem), Some(full)) if elem.is_live_at(read_now_ms) && elem.did == carrier_did => {
-                let retired_complete = full.retired_at(read_now_ms);
-                // Check the O(1) summary element/proof budget BEFORE serializing & hashing the
-                // projected carrier under the global `storage_transition` lock: an over-budget
-                // carrier cannot match the bounded summary baseline and falls back to full pull.
-                if retired_complete.exceeds_delta_summary_budget() {
+                // Check the O(1) summary element/proof budget BEFORE calling `retired_at()` or
+                // hashing under the global `storage_transition` lock: an over-budget carrier
+                // cannot match the bounded summary baseline and falls back to full pull.
+                if full.exceeds_delta_summary_budget() {
                     None
                 } else {
+                    let retired_complete = full.retired_at(read_now_ms);
                     (ReconcileItem::of_entry(key, &retired_complete)?.digest == baseline_digest)
                         .then_some(retired_complete)
                 }
