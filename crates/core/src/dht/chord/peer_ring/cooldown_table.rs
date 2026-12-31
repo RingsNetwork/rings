@@ -61,22 +61,24 @@ pub(super) enum CancelPendingOutcome {
 #[derive(Debug)]
 pub(crate) struct SendAdmissionToken {
     /// Globally unique per-send identity (non-zero, never reused).
-    id: u64,
+    pub(super) id: u64,
     /// Optional peer-epoch fence enforced through async send preparation and frame admission.
     expected_peer_epoch: Option<PeerEpochFence>,
     /// `0` = pending, `1` = admitted (succeeded), `2` = cancelled/failed.
-    state: AtomicU8,
+    pub(super) state: AtomicU8,
+    /// When set, use direct `ChunkSendPermit::PeerEpoch` instead of `StorageSyncRoute` (#1467).
+    pub(super) direct_peer_epoch_only: bool,
 }
 
 impl SendAdmissionToken {
     /// Pending admission state.
     const PENDING: u8 = 0;
     /// Admitted (succeeded) state.
-    const ADMITTED: u8 = 1;
+    pub(super) const ADMITTED: u8 = 1;
     /// Cancelled or failed state.
     const CANCELLED: u8 = 2;
     /// First frame irrevocably claimed for wire admission (mutually exclusive with cancellation).
-    const FIRST_FRAME_CLAIMED: u8 = 3;
+    pub(super) const FIRST_FRAME_CLAIMED: u8 = 3;
 
     /// Allocate a fresh pending admission token for one outbound detached send.
     pub(crate) fn new() -> Self {
@@ -100,11 +102,12 @@ impl SendAdmissionToken {
             id: NEXT_SEND_ADMISSION_ID.fetch_add(1, Ordering::Relaxed),
             expected_peer_epoch,
             state: AtomicU8::new(Self::PENDING),
+            direct_peer_epoch_only: false,
         }
     }
 
     /// Return this send's unique identity.
-    pub(super) const fn id(&self) -> u64 {
+    pub(crate) const fn id(&self) -> u64 {
         self.id
     }
 
@@ -321,7 +324,7 @@ const fn survives_prune(sent_at_ms: u128, now_ms: u128, cooldown_ms: u128) -> bo
 /// bridge). Pending-only detached reservations live exclusively in `pending_index` /
 /// `pending_by_key` until `confirm_send` so unconfirmed sends never occupy or evict confirmed slots.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CooldownEntry {
+pub(super) struct CooldownEntry {
     /// Globally unique peer topology epoch for this confirmed cooldown.
     owner_epoch: u64,
     /// Optional forwarding hop `(hop_did, hop_epoch)` that carried this confirmed stamp.
@@ -329,17 +332,25 @@ struct CooldownEntry {
     /// Latest confirmed (non-revocable) send timestamp (ms).
     confirmed_at_ms: u128,
     /// Monotonic LRU generation for entries in `overflow` (ignored for `primary` entries).
-    overflow_gen: u64,
+    pub(super) overflow_gen: u64,
+    /// Outbound `send_id` that promoted this confirmed stamp, if any (#1467).
+    pub(super) send_id: Option<u64>,
 }
 
 impl CooldownEntry {
     /// Create a new confirmed cooldown entry at `confirmed_at_ms`.
-    const fn new(confirmed_at_ms: u128, owner_epoch: u64, hop_epoch: Option<(Did, u64)>) -> Self {
+    const fn new(
+        confirmed_at_ms: u128,
+        owner_epoch: u64,
+        hop_epoch: Option<(Did, u64)>,
+        send_id: Option<u64>,
+    ) -> Self {
         Self {
             owner_epoch,
             hop_epoch,
             confirmed_at_ms,
             overflow_gen: 0,
+            send_id,
         }
     }
 
@@ -377,13 +388,17 @@ impl CooldownEntry {
         stamp_ms: u128,
         owner_epoch: u64,
         hop_epoch: Option<(Did, u64)>,
+        send_id: Option<u64>,
     ) {
         if self.owner_epoch != owner_epoch || self.hop_epoch != hop_epoch {
             self.owner_epoch = owner_epoch;
             self.hop_epoch = hop_epoch;
             self.confirmed_at_ms = stamp_ms;
-        } else {
-            self.confirmed_at_ms = self.confirmed_at_ms.max(stamp_ms);
+            self.send_id = send_id;
+        } else if stamp_ms >= self.confirmed_at_ms {
+            self.confirmed_at_ms = stamp_ms;
+            // Preserve the newer `send_id` when an older overlapping send confirms later.
+            self.send_id = self.send_id.max(send_id);
         }
     }
 }
@@ -395,7 +410,7 @@ type CooldownKey = (Did, Did, Option<Did>);
 /// Indexed metadata for one pending detached send so `confirm_send` can promote its cooldown
 /// timestamp even if >4 overlapping sends evicted its provisional slot.
 #[derive(Clone, Debug)]
-struct IndexedProvisionalSend {
+pub(super) struct IndexedProvisionalSend {
     /// Immutable monotonic elapsed-clock timestamp (ms) when this send was first recorded.
     started_at_ms: u128,
     /// Monotonic elapsed-clock timestamp (ms) when the send was recorded or refreshed.
@@ -407,7 +422,7 @@ struct IndexedProvisionalSend {
     /// Optional forwarding hop `(hop_did, hop_epoch)` captured before dispatch.
     hop_epoch: Option<(Did, u64)>,
     /// All `(peer, placement_key, hop)` entries armed by this send.
-    keys: Vec<CooldownKey>,
+    pub(super) keys: Vec<CooldownKey>,
 }
 
 impl IndexedProvisionalSend {
@@ -415,7 +430,10 @@ impl IndexedProvisionalSend {
     /// selects the active reservation with the furthest deadline. After final-frame admission,
     /// suppression is strictly capped at `started_at_ms + MAX_PROVISIONAL_MS` independent of
     /// traffic on other lanes, while `pending_index` is retained until terminal settlement.
-    const fn suppress_until_ms<const COOLDOWN_MS: u128, const MAX_PROVISIONAL_MS: u128>(
+    pub(super) const fn suppress_until_ms<
+        const COOLDOWN_MS: u128,
+        const MAX_PROVISIONAL_MS: u128,
+    >(
         &self,
     ) -> u128 {
         if self.final_frame_in_flight {
@@ -439,16 +457,16 @@ pub(super) struct TwoTierCooldownTable<
     const MAX_PROVISIONAL_MS: u128,
 > {
     /// Scan-resistant primary cooldown map.
-    primary: BTreeMap<CooldownKey, CooldownEntry>,
+    pub(super) primary: BTreeMap<CooldownKey, CooldownEntry>,
     /// Lower bound on the earliest `now_ms` at which any `primary` entry can expire (`None` = unknown).
     primary_next_expiry_ms: Option<u128>,
     /// Key-specific FIFO overflow cooldown map used when `primary` is saturated.
-    overflow: BTreeMap<CooldownKey, CooldownEntry>,
+    pub(super) overflow: BTreeMap<CooldownKey, CooldownEntry>,
     /// Lower bound on the earliest `now_ms` at which any `overflow` entry can expire (`None` = unknown).
     overflow_next_expiry_ms: Option<u128>,
     /// Generational LRU queue bounding `overflow` in amortized O(1) while moving refreshed hot
     /// keys to the back so a 512-key batch never evicts its own newly confirmed cooldowns.
-    overflow_order: VecDeque<(u64, CooldownKey)>,
+    pub(super) overflow_order: VecDeque<(u64, CooldownKey)>,
     /// Monotonic generation counter stamped on overflow inserts and refreshes.
     overflow_gen: u64,
     /// Index from pending detached `send_id` to its recorded cooldown keys and timestamp.
@@ -456,10 +474,10 @@ pub(super) struct TwoTierCooldownTable<
     /// Preserved until terminal settlement (`confirm_send`, `revoke_send`, or `clear_peers`),
     /// guaranteed drop-safe by `DetachedSendWatchGuard` so slow multi-frame transfers (>30 s) are
     /// never prematurely evicted before completion.
-    pending_index: BTreeMap<u64, IndexedProvisionalSend>,
+    pub(super) pending_index: BTreeMap<u64, IndexedProvisionalSend>,
     /// Per-key timestamp-ordered set of still-pending `(sent_at_ms, send_id)` tuples so
     /// `is_active` checks only the newest pending witness in O(log P) without linear scans.
-    pending_by_key: BTreeMap<CooldownKey, BTreeSet<(u128, u64)>>,
+    pub(super) pending_by_key: BTreeMap<CooldownKey, BTreeSet<(u128, u64)>>,
 }
 
 impl<
@@ -679,14 +697,15 @@ impl<
         stamp_ms: u128,
         owner_epoch: u64,
         hop_epoch: Option<(Did, u64)>,
+        send_id: Option<u64>,
         now_ms: u128,
     ) {
         if let Some(existing) = self.primary.get_mut(&key) {
-            existing.record_confirmed(stamp_ms, owner_epoch, hop_epoch);
+            existing.record_confirmed(stamp_ms, owner_epoch, hop_epoch, send_id);
             let exp = existing.expiry_ms(COOLDOWN_MS);
             self.primary_next_expiry_ms = self.primary_next_expiry_ms.map(|p| p.min(exp));
         } else if let Some(existing) = self.overflow.get_mut(&key) {
-            existing.record_confirmed(stamp_ms, owner_epoch, hop_epoch);
+            existing.record_confirmed(stamp_ms, owner_epoch, hop_epoch, send_id);
             self.overflow_gen = self.overflow_gen.wrapping_add(1);
             existing.overflow_gen = self.overflow_gen;
             let exp = existing.expiry_ms(COOLDOWN_MS);
@@ -699,7 +718,7 @@ impl<
             }
         } else {
             self.maybe_prune_primary(now_ms);
-            let entry = CooldownEntry::new(stamp_ms, owner_epoch, hop_epoch);
+            let entry = CooldownEntry::new(stamp_ms, owner_epoch, hop_epoch, send_id);
             if self.primary.len() < PRIMARY_CAP {
                 self.note_primary_expiry(&entry);
                 self.primary.insert(key, entry);
@@ -753,13 +772,8 @@ impl<
             return;
         }
         for &placement_key in keys {
-            self.record_confirmed_key(
-                (peer, placement_key, hop),
-                now_ms,
-                owner_epoch,
-                hop_epoch,
-                now_ms,
-            );
+            let k = (peer, placement_key, hop);
+            self.record_confirmed_key(k, now_ms, owner_epoch, hop_epoch, None, now_ms);
         }
     }
 
@@ -848,13 +862,8 @@ impl<
             if active_epoch(key.0) != Some(indexed.owner_epoch) {
                 continue;
             }
-            self.record_confirmed_key(
-                key,
-                stamp_ms,
-                indexed.owner_epoch,
-                indexed.hop_epoch,
-                completed_at_ms,
-            );
+            let (ep, hop) = (indexed.owner_epoch, indexed.hop_epoch);
+            self.record_confirmed_key(key, stamp_ms, ep, hop, Some(send_id), completed_at_ms);
         }
     }
 }

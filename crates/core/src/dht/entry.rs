@@ -16,6 +16,7 @@ use crate::error::Error;
 use crate::error::Result;
 
 mod crdt;
+mod delta;
 pub(crate) mod inbox;
 mod placed;
 mod provenance;
@@ -32,6 +33,10 @@ pub use crdt::EntryCrdt;
 pub use crdt::EntryDot;
 pub use crdt::EntryTombstone;
 pub use crdt::EntryVersion;
+pub use delta::DeltaComparison;
+pub use delta::EntryDeltaSummary;
+pub use delta::SlotDigestList;
+pub use delta::MAX_DELTA_SUMMARY_ELEMENTS;
 pub use placed::EntryLookupEvidence;
 pub use placed::EntryLookupKey;
 pub use placed::PlacedEntry;

@@ -85,8 +85,8 @@ use crate::simulation::SimulationRuntimeGuard;
 /// the rule of `frame` (once per release, relative to the last released version), then set
 /// this pair to the new version and the hash the failure reports, in the same commit.
 const PINNED: (u16, &str) = (
-    8,
-    "141f60a55be97cd73cbece6e33d8fe69728b198e9a6586d29043723a7249db32",
+    9,
+    "993e1d3f141ae2908ed5e65c2bf1e1fc96b3fa58bcb6a62d52bb8f469d6ac040",
 );
 
 /// The overlay every golden is signed in.

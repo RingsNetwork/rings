@@ -88,7 +88,11 @@ impl TransferAdmission {
         requires_storage_route: bool,
     ) -> Result<crate::swarm::transport::delivery::ChunkSendPermit> {
         let (epoch, token) = (self.expected_peer_epoch, self.admission_token());
-        if requires_storage_route {
+        if requires_storage_route
+            && !token
+                .as_ref()
+                .is_some_and(|t| t.is_direct_peer_epoch_only())
+        {
             let msg = payload.transaction.data::<crate::message::Message>()?;
             crate::swarm::transport::delivery::ChunkSendPermit::for_message(
                 dht.clone(),

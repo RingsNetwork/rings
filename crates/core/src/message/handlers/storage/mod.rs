@@ -33,6 +33,8 @@ use crate::message::handlers::relay_holder::handle_fetch_relay_inbox;
 use crate::message::handlers::relay_holder::handle_relay_custody_mutate_report;
 use crate::message::handlers::relay_holder::handle_relay_inbox_report;
 use crate::message::handlers::relay_holder::handle_replicate_relay_hold;
+use crate::message::handlers::relay_repair::handle_delta_reverse_offer;
+use crate::message::handlers::relay_repair::handle_reconcile_delta_request;
 use crate::message::handlers::relay_repair::handle_reconcile_request;
 use crate::message::handlers::relay_repair::handle_reconcile_sketch;
 use crate::message::handlers::relay_replica::replicate_taken_hold;
@@ -838,6 +840,15 @@ impl HandleMsg<EntrySync> for MessageHandler {
                 }
                 handle_reconcile_sketch(self, context, sketch).await
             }
+            EntrySync::DeltaReverseOffer(summaries) => {
+                // `DeltaReverseOffer` is strictly direct-link only; drop nonterminal offers at the
+                // first hop instead of spending relay bandwidth forwarding a message the target
+                // would reject.
+                if ctx.relay.destination != self.dht.did {
+                    return Ok(());
+                }
+                handle_delta_reverse_offer(self, context, summaries).await
+            }
         }
     }
 }
@@ -869,6 +880,9 @@ impl HandleMsg<EntrySyncReport> for MessageHandler {
             }
             EntrySyncReport::ReconcileRequest(request) => {
                 handle_reconcile_request(self, context, request).await
+            }
+            EntrySyncReport::ReconcileDeltaRequest(request) => {
+                handle_reconcile_delta_request(self, context, request).await
             }
         }
     }

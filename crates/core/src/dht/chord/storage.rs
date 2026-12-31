@@ -229,7 +229,7 @@ async fn retire_unless_live(
 /// its tombstone bound is refused with `EntryTombstonesExceedMax`, and one whose raised removes
 /// the removal store's accounting refuses for `introducer` with `RemovalCapacityExhausted`;
 /// either way the slot is unchanged (#920, #921, #907).
-async fn join_live_entry(
+pub(super) async fn join_live_entry(
     store: &CarrierStore<'_>,
     key: &str,
     admitted: AdmittedEntry,

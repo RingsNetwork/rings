@@ -39,7 +39,7 @@ use crate::TURN_TICKET_INVOKE_BACKEND;
 use crate::TURN_TICKET_INVOKE_SHAPE;
 
 const PINNED: (u16, &str) = (
-    8,
+    9,
     "a1fd991352c73a61fb8d498e08d41438be1228e0b584cab4209a5ac4d6f2fa79",
 );
 

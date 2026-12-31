@@ -4,6 +4,7 @@
 use super::super::super::chord::PeerRing;
 use super::super::super::chord::PeerRingAction;
 use super::super::sync::sync_entries_batch_wire_cost;
+use super::super::sync::sync_entries_batch_wire_cost_for;
 use super::super::sync::sync_entries_batches;
 use super::super::sync::SYNC_BATCH_MAX_BYTES;
 use crate::consts::MAX_PAYLOAD_ENVELOPE_OVERHEAD;
@@ -216,7 +217,11 @@ fn test_sync_entries_batching_emits_oversized_single_entry_alone() -> Result<()>
     );
 
     assert!(sync_entries_batch_wire_cost(std::slice::from_ref(&placed))? > 1);
-    let batches = sync_entries_batches(vec![placed.clone()], 1)?;
+    let batches = sync_entries_batches(
+        StorageSyncPurpose::OwnershipHandoff,
+        vec![placed.clone()],
+        1,
+    )?;
 
     assert_eq!(batches, vec![vec![placed]]);
     Ok(())
@@ -240,7 +245,7 @@ fn test_sync_entries_batching_preserves_input_order_across_batches() -> Result<(
     ];
     let expected_order = entries.iter().map(|placed| placed.key).collect::<Vec<_>>();
 
-    let batches = sync_entries_batches(entries, 1)?;
+    let batches = sync_entries_batches(StorageSyncPurpose::OwnershipHandoff, entries, 1)?;
 
     assert_eq!(batches.len(), 3);
     let actual_order = batches
@@ -276,6 +281,16 @@ fn test_sync_entries_batch_wire_cost_matches_serialized_message_cost() -> Result
         .ok_or(Error::MessageSizeOverflow)?;
 
     assert_eq!(sync_entries_batch_wire_cost(&entries)?, expected);
+
+    // Near-boundary `DeltaRepair` batch must account for its extra digests + request_id bytes.
+    let delta_purpose = StorageSyncPurpose::DeltaRepair([0x11; 32], u64::MAX, [0x22; 32]);
+    let delta_cost = sync_entries_batch_wire_cost_for(delta_purpose, &entries)?;
+    assert!(delta_cost > expected);
+    let delta_batches = sync_entries_batches(delta_purpose, entries.clone(), delta_cost - 1)?;
+    assert_eq!(delta_batches.len(), 2);
+    for batch in &delta_batches {
+        assert!(sync_entries_batch_wire_cost_for(delta_purpose, batch)? < delta_cost);
+    }
     Ok(())
 }
 

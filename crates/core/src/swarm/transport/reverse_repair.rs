@@ -186,6 +186,9 @@ impl SwarmTransport {
         sent_tokens_by_did: &BTreeMap<Did, Vec<Arc<SendAdmissionToken>>>,
     ) -> Result<()> {
         for candidate in reverse_repairs {
+            if !candidate.cache_dominance {
+                continue;
+            }
             if !needs_reverse_did.contains(&candidate.entry.did) {
                 self.dht.record_dominated_reconcile_digest(
                     sender,

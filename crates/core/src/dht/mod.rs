@@ -57,8 +57,8 @@ pub(crate) use storage::StorageSyncDeliveryCursor;
 pub use storage::StorageSyncDestination;
 pub use storage::StorageSyncPurpose;
 pub use storage::StorageSyncRoute;
-#[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
 pub(crate) use storage::StorageSyncTarget;
+pub(crate) use storage::StorageTargetSnapshot;
 pub use types::Chord;
 pub use types::ChordStorageCache;
 pub use types::ChordStorageRepair;

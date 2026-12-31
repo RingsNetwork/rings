@@ -39,6 +39,8 @@ pub enum StorageSyncPurpose {
     OwnershipHandoff,
     /// Additive read-repair or anti-entropy copy.
     AdditiveRepair,
+    /// Element-level additive delta repair carrying `(baseline_digest, request_id, responder_digest)` (#1467).
+    DeltaRepair([u8; 32], u64, [u8; 32]),
 }
 
 impl StorageSyncPurpose {
@@ -46,6 +48,21 @@ impl StorageSyncPurpose {
     /// that move ownership.
     pub const fn permits_source_cleanup(self) -> bool {
         matches!(self, Self::OwnershipHandoff)
+    }
+
+    /// Returns `(baseline_digest, request_id, responder_digest)` if this sync carries a delta.
+    pub const fn delta_meta(self) -> Option<([u8; 32], u64, [u8; 32])> {
+        match self {
+            Self::DeltaRepair(baseline, request_id, responder) => {
+                Some((baseline, request_id, responder))
+            }
+            Self::OwnershipHandoff | Self::AdditiveRepair => None,
+        }
+    }
+
+    /// Returns whether this sync kind carries an element-level delta rather than a full carrier.
+    pub const fn is_delta(self) -> bool {
+        matches!(self, Self::DeltaRepair(_, _, _))
     }
 }
 
@@ -387,6 +404,22 @@ impl PeerRingAction {
         Self::sync_entries(StorageSyncPurpose::AdditiveRepair, destination, data)
     }
 
+    /// Build a remote element-level delta-repair sync action bound to
+    /// `(baseline_digest, request_id, responder_digest)` (#1467).
+    pub(crate) fn sync_entries_for_delta_repair(
+        destination: StorageSyncDestination,
+        baseline_digest: [u8; 32],
+        request_id: u64,
+        responder_digest: [u8; 32],
+        data: Vec<PlacedEntry>,
+    ) -> Self {
+        Self::sync_entries(
+            StorageSyncPurpose::DeltaRepair(baseline_digest, request_id, responder_digest),
+            destination,
+            data,
+        )
+    }
+
     /// Build a remote `SyncEntriesWithSuccessor` action with the given `purpose`, `destination`, and `data`.
     fn sync_entries(
         purpose: StorageSyncPurpose,
@@ -432,7 +465,8 @@ impl PeerRingAction {
                 |placed| (placed.key, placed.entry.kind, placed.entry.did),
                 PlacedEntry::join,
             )?;
-            for batch in sync::sync_entries_batches(coalesced, sync::SYNC_BATCH_MAX_BYTES)? {
+            for batch in sync::sync_entries_batches(purpose, coalesced, sync::SYNC_BATCH_MAX_BYTES)?
+            {
                 deliveries.push(StorageSyncDelivery::from_parts(purpose, destination, batch));
             }
         }

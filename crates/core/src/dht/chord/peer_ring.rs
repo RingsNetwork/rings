@@ -91,7 +91,7 @@ pub(crate) use reconcile_cooldowns::PeerTransitionGuard;
 mod reconcile_model;
 mod reconcile_session_commit;
 pub(crate) use reconcile_model::build_initial_reconcile_sketch;
-/// Thin effect shell binding [`reconcile_model`] to [`PeerRing`] storage and locks (#1381).
+pub(super) mod delta_reverse;
 mod relay_repair;
 pub(crate) use relay_repair::is_skippable_local_republish_error;
 mod relay_replicas;
@@ -146,15 +146,13 @@ pub struct PeerRing {
     /// and fetched by its recipient alone), so it must be a `RecordAuthority::Retained` store
     /// (#1021). `None` until [`Self::with_relay_storage`] gives it one.
     pub(crate) relay_storage: Option<EntryStorage>,
-    /// Local fetched-entry cache, bounded at [`LOCAL_CACHE_CAPACITY`] entries: each carrier is
-    /// the join of the replies observed for its key (#864).
+    /// Local fetched-entry cache bounded at [`LOCAL_CACHE_CAPACITY`] (#864).
     pub(crate) cache: EntryStorage,
     /// Virtual ownership layout used by storage placement.
     storage_virtual_node_config: VirtualNodeConfig,
     /// Origin of the monotonic clock behind every finger deadline and retry floor.
     clock_origin: Instant,
-    /// Origin of the platform OS monotonic clock paired with [`SystemClock`] in
-    /// [`Self::read_epoch_ms_for`] (#1332).
+    /// Platform OS monotonic clock paired with [`SystemClock`] in [`Self::read_epoch_ms_for`] (#1332).
     read_clock_origin: OsInstant,
     /// Injectable epoch clock capability used by storage and carrier retention decisions.
     clock: SharedClock,
@@ -172,8 +170,7 @@ pub struct PeerRing {
     pub(super) storage_transition: FuturesMutex<()>,
     /// Monotonic allocator of non-zero local custody incarnation tokens (#1207).
     pub(super) next_storage_custody_incarnation: AtomicU64,
-    /// Round-robin cursor for periodic `TopoInfo` bridge-hint synchronization across connected
-    /// non-head topology peers (#1256).
+    /// Round-robin cursor for periodic `TopoInfo` bridge-hint sync across connected peers (#1256).
     bridge_sync_cursor: std::sync::atomic::AtomicUsize,
     /// Active outgoing hand-off custody incarnation tokens by slot (#1207).
     pub(crate) storage_custody_incarnations: Mutex<BTreeMap<StorageKey, u64>>,
@@ -211,6 +208,8 @@ pub struct PeerRing {
     reconcile_sessions: Mutex<reconcile_model::ReconcileSessions>,
     /// Bounded per-peer reconciliation pull cooldowns and peer topology-epoch counters.
     reconcile_cooldowns: Mutex<reconcile_cooldowns::ReconcileCooldowns>,
+    /// Bounded per-peer authorizations for reverse delta offers correlated to admitted delta requests (#1467).
+    delta_reverse_auth: Mutex<delta_reverse::DeltaReverseAuth>,
 }
 
 /// Construction.
@@ -296,6 +295,7 @@ impl PeerRing {
             relay_chain_losses: Epoch::default(),
             reconcile_sessions: Mutex::new(reconcile_model::ReconcileSessions::default()),
             reconcile_cooldowns: Mutex::new(reconcile_cooldowns::ReconcileCooldowns::default()),
+            delta_reverse_auth: Mutex::new(delta_reverse::DeltaReverseAuth::default()),
         }
     }
 
