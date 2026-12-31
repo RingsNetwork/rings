@@ -7,7 +7,7 @@
 
 [![rings-node](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml/badge.svg)](https://github.com/RingsNetwork/rings/actions/workflows/auto-release.yml)
 [![cargo](https://img.shields.io/crates/v/rings-node.svg)](https://crates.io/crates/rings-node)
-[![docs](https://docs.rs/rings-node/badge.svg?version=1.0.1)](https://docs.rs/rings-node/1.0.1/rings_node/)
+[![docs](https://docs.rs/rings-node/badge.svg?version=1.1.0)](https://docs.rs/rings-node/1.1.0/rings_node/)
 ![GitHub](https://img.shields.io/github/license/RingsNetwork/rings)
 [![Sponsor](https://img.shields.io/badge/Sponsor-RingsNetwork-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/RingsNetwork)
 
@@ -42,8 +42,9 @@ communicate over direct WebRTC datachannels with no application server in the da
 ## Status
 
 Active public overlay at the seed `node.rings.rs`, with deterministic wire-versioned framing
-(`"RINGS\0" ‖ wire_version`, `WIRE_VERSION = 8`) across every frame and handshake. 1.0 stabilizes
-`WIRE_VERSION = 8` and the public runtime contracts across `1.0.x`, while 2.0 extends the overlay
+(`"RINGS\0" ‖ wire_version`, `WIRE_VERSION = 9`) across every frame and handshake. 1.1 cuts over
+to `WIRE_VERSION = 9` for element-level `AffineStorage` RIBLT delta sync and stabilizes the public
+runtime contracts across `1.1.x`, while 2.0 extends the overlay
 with epoch-randomized ring placement ([#780](https://github.com/RingsNetwork/rings/issues/780)) and
 decentralized trust ranking (DRanking). See [UPGRADING.md](./UPGRADING.md),
 [ROADMAP.md](./ROADMAP.md), and [SECURITY.md](./SECURITY.md).
@@ -98,7 +99,7 @@ metadata protection, separate from payload encryption.
 │  encryption)    hybrid PQ E2E streams, group-committed replay windows│
 ├──────────────────────────────────────────────────────────────────────┤
 │  Transport      decoupled `TransportInterface`, 0-8 step handshakes, │  crates/transport
-│                 WebRTC (native/browser), UDP/TCP TURN, LZ4 wire v8   │  crates/codec
+│                 WebRTC (native/browser), UDP/TCP TURN, LZ4 wire v9   │  crates/codec
 ├──────────────────────────────────────────────────────────────────────┤
 │  Identity &     DID + secp256k1 / EIP-191 / BIP-137 / secp256r1 /    │  crates/crypto
 │  Algebra        Ed25519 / BLS12-381 / ML-DSA-44 / SLH-DSA-SHA2-128s, │  crates/algebra
@@ -112,7 +113,7 @@ encryption, while the privacy layer provides guard-closed Sphinx/AEZ v5 onion ci
 `tcp`, `https`, and `udp` exits as well as composable Kleisli `invoke` pipelines
 ([layer contracts](./SECURITY.md#layer-contracts)). Connections run over a decoupled
 `TransportInterface` (`crates/transport`, default WebRTC with 0-8 step binary handshakes,
-1-RTT `Secp256k1MlKem768` link key confirmation, and LZ4 wire compression at `WIRE_VERSION = 8`)
+1-RTT `Secp256k1MlKem768` link key confirmation, and LZ4 wire compression at `WIRE_VERSION = 9`)
 with post-quantum hybrid KEM TURN traversal over both UDP and TCP (`crates/turn` / `rings-turn`),
 plus DHT-discovered TURN service advertisements and multi-hop `onion::udp` TURN circuits
 (`crates/turn-service` / `rings-turn-service`). Supporting workspace crates: `algebra`

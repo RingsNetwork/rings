@@ -1,11 +1,16 @@
-# Upgrading to Rings 1.0
+# Upgrading to Rings 1.1
 
-This document describes the `1.0.0` contracts and the coordinated wire-8 cutover from
-`1.0.0-pre.14` and earlier releases.
-Compatibility with earlier wire protocols, serialized session keys, and persistent store formats
-is not provided. Deploy matching native and browser versions with fresh storage namespaces and
-new hybrid session delegations. Old retained application data must be handled separately; this
-release does not migrate it.
+This document describes the `1.1.0` coordinated wire-9 cutover from `1.0.x` (`WIRE_VERSION = 8`)
+and the `1.0.0` baseline contracts.
+
+## Release 1.1.0
+
+This release cuts over the overlay wire protocol from `WIRE_VERSION = 8` to `WIRE_VERSION = 9` to
+support element-level delta sync (`EntryDeltaSummary`, `EntryReconcileDeltaRequest`,
+`StorageSyncPurpose::DeltaRepair`, and `EntrySync::DeltaReverseOffer`) for `AffineStorage` RIBLT
+anti-entropy (#1467, #1468). Because `PeerWireVersion::ensure_compatible` requires an exact wire
+version match, `1.1.0` (wire 9) nodes do not connect to `1.0.x` (wire 8) peers; upgrade seeds,
+native nodes, and browser clients together. All published Rust crates use version `1.1.0`.
 
 ## Release 1.0.0
 
@@ -17,9 +22,9 @@ use version `1.0.0`.
 
 ## Current Contracts
 
-- **Wire framing (`WIRE_VERSION = 8`).** Every frame and handshake payload opens with the fixed
+- **Wire framing (`WIRE_VERSION = 9`).** Every frame and handshake payload opens with the fixed
   header `"RINGS\0" ‖ wire_version` (`u16` big-endian). Nodes accept only their own `WIRE_VERSION`
-  (`8`) and refuse any other version before body decode with
+  (`9`) and refuse any other version before body decode with
   `Error::IncompatibleWireVersion` (JSON-RPC error `210`). There is no multi-version negotiation:
   any future wire-version bump is a coordinated cutover. Binary `postcard` serialization of
   `Did` (`[u8; 20]`) and `PublicKey<SIZE>`
@@ -76,8 +81,8 @@ use version `1.0.0`.
 
 ## Operator Cutover Checklist
 
-1. **Cut over all overlay peers to `WIRE_VERSION = 8` with fresh stores.** Verify a remote seed's
-   wire version via `nodeDid` (`"wire_version": 8`) before connecting; other wire versions are
+1. **Cut over all overlay peers to `WIRE_VERSION = 9`.** Verify a remote seed's
+   wire version via `nodeDid` (`"wire_version": 9`) before connecting; other wire versions are
    refused with JSON-RPC error `210`. Start native and browser participants with fresh persistent
    storage namespaces, including `transaction-replay`. Sender sequence leases and receiver windows
    from the previous deployment are not preserved across this cutover. Reusing a browser's old
