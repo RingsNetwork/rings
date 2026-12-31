@@ -299,22 +299,21 @@ impl DeltaReverseAuth {
         }
     }
 
-    /// Settle transmitted delta authorizations for `(peer, key)` matching `carrier_did` ONLY when
-    /// the persisted full `AdditiveRepair` advanced local state past `entry.baseline_digest`, so
-    /// a stale older full push that contributed nothing leaves timeout recovery armed (#1467).
+    /// Settle transmitted delta authorizations for `(peer, key, carrier_did)` when a full
+    /// `AdditiveRepair` carries `remote_digest != entry.baseline_digest` (#1467).
     fn mark_answered_for_carrier(
         &mut self,
         peer: Did,
         key: Did,
         carrier_did: Did,
-        stored_digest: [u8; 32],
+        remote_digest: [u8; 32],
     ) {
         for (&(entry_peer, entry_key, _), entry) in &mut self.entries {
             if entry_peer == peer
                 && entry_key == key
                 && entry.carrier_did == carrier_did
                 && entry.token.is_transmitted()
-                && entry.baseline_digest != stored_digest
+                && entry.baseline_digest != remote_digest
             {
                 entry.answered = true;
             }
@@ -522,6 +521,9 @@ impl PeerRing {
             }
             if self.is_force_full(peer, elem.did)? {
                 forced_full_carriers.push(elem.did);
+                continue;
+            }
+            if elem.exceeds_delta_summary_budget() {
                 continue;
             }
             let had_elements = !elem.data.is_empty();
@@ -732,17 +734,17 @@ impl PeerRing {
         )
     }
 
-    /// Settle transmitted delta requests for `(peer, key, carrier_did)` whose `baseline_digest`
-    /// was superseded by `stored_digest` after persisting a full `AdditiveRepair` from `peer`.
+    /// Settle transmitted delta requests for `(peer, key, carrier_did)` when a full
+    /// `AdditiveRepair` from `peer` carries `remote_digest != entry.baseline_digest`.
     pub(crate) fn mark_delta_requests_answered_for_carrier(
         &self,
         peer: Did,
         key: Did,
         carrier_did: Did,
-        stored_digest: [u8; 32],
+        remote_digest: [u8; 32],
     ) -> Result<()> {
         self.lock_delta_auth()?
-            .mark_answered_for_carrier(peer, key, carrier_did, stored_digest);
+            .mark_answered_for_carrier(peer, key, carrier_did, remote_digest);
         Ok(())
     }
 
