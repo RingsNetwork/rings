@@ -495,20 +495,7 @@ impl<'data> StorageSyncBatch<'data> {
                 self.accepted.remove(self.persist_index);
             }
             Ok(Some(stored)) => {
-                // When a responder answered a summarized pull with a full `AdditiveRepair` whose
-                // pushed `remote_digest` differs from a transmitted request's `baseline_digest`,
-                // settle that request without recomputing `stored`'s digest (#1467).
                 if let Some(remote_digest) = remote_digest {
-                    if self.purpose == StorageSyncPurpose::AdditiveRepair
-                        && stored.kind == crate::dht::entry::EntryKind::Data
-                    {
-                        transport.dht.mark_delta_requests_answered_for_carrier(
-                            self.sender,
-                            key,
-                            stored.did,
-                            remote_digest,
-                        )?;
-                    }
                     self.record_post_persist_dominance(transport, key, remote_digest, stored)?;
                 }
                 #[cfg(all(test, feature = "dummy", not(target_family = "wasm")))]
@@ -555,6 +542,19 @@ impl<'data> StorageSyncBatch<'data> {
     ) -> Result<()> {
         let stored_digest = ReconcileItem::of_entry(key, &stored)?.digest;
         if stored_digest == remote_digest {
+            // Only settle transmitted delta authorizations when a full `AdditiveRepair` actually
+            // converged local storage to `remote_digest` (so a stale delayed full push that
+            // contributed nothing never suppresses timeout recovery, #1467).
+            if self.purpose == StorageSyncPurpose::AdditiveRepair
+                && stored.kind == crate::dht::entry::EntryKind::Data
+            {
+                transport.dht.mark_delta_requests_answered_for_carrier(
+                    self.sender,
+                    key,
+                    stored.did,
+                    remote_digest,
+                )?;
+            }
             return Ok(());
         }
         let cache_dominance = self.purpose.delta_meta().is_none();

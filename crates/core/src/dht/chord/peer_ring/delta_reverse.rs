@@ -36,6 +36,10 @@ const MAX_DELTA_REVERSE_AUTH: usize = 512;
 const MAX_FORCE_FULL_KEYS: usize = 256;
 /// Lifetime (60 s) of one delta-request authorization.
 const DELTA_REVERSE_AUTH_TTL_MS: u128 = 60_000;
+/// Authorized `(placement_key, request_id, carrier_did)` tuple for reverse-offer snapshotting.
+type AuthorizedReverseKey = (Did, u64, Did);
+/// Partitioned `(eligible, unserviceable)` reverse-offer carriers.
+struct FilteredReverseCarriers(Vec<AuthorizedReverseKey>, Vec<(Did, Did)>);
 
 impl SendAdmissionToken {
     /// Allocate a token for an authorized direct reverse push to connected `peer`, fenced to
@@ -106,58 +110,44 @@ impl<
     }
 }
 
-/// Single authorized `(peer, placement_key)` slot bound to `owner_epoch`, its summarized
-/// `carrier_did` and `baseline_digest`, and its outbound [`SendAdmissionToken`].
+/// Authorized `(peer, placement_key, request_id)` delta request slot.
 #[derive(Clone, Debug)]
 struct DeltaReverseAuthEntry {
-    /// Topology epoch of `peer` when the originating `ReconcileDeltaRequest` was dispatched.
+    /// Peer topology epoch when the originating `ReconcileDeltaRequest` was dispatched.
     owner_epoch: u64,
-    /// Monotonic clock reading (ms) when this authorization was recorded or renewed.
+    /// Elapsed clock reading (ms) when this authorization was recorded.
     recorded_at_ms: u128,
-    /// Monotonic insertion/renewal generation matching the active entry in `order`.
+    /// Monotonic insertion generation matching the active entry in `order`.
     generation: u64,
-    /// Original carrier DID (`entry.did`) summarized at this placement key; prevents an
-    /// affine-coset sibling occupying the slot later from matching this authorization.
+    /// Summarized carrier DID (`entry.did`), preventing affine-coset siblings from matching.
     carrier_did: Did,
     /// Exact 32-byte baseline digest advertised in the originating `ReconcileDeltaRequest`.
     baseline_digest: [u8; 32],
-    /// Whether this request's pull cooldown has already been invalidated on baseline mismatch
-    /// (distinct from reverse-offer eligibility, which remains valid until TTL/cancellation).
+    /// Whether this request's pull cooldown was already invalidated on baseline mismatch.
     cooldown_cleared: bool,
-    /// Whether this transmitted request was answered (via persisted delta or accepted reverse
-    /// offer); unanswered transmitted requests that expire or are FIFO-evicted schedule a bounded
-    /// `force_full_next` retry so slow links converge via full `AdditiveRepair` (#1467).
+    /// Whether this request was answered (persisted delta or serviceable reverse snapshot).
     answered: bool,
     /// Outbound send admission token: authorization requires `is_transmitted()`.
     token: Arc<SendAdmissionToken>,
 }
 
-/// Bounded forced full-pull retry marker for one `(peer, carrier_did)` whose last forward
-/// `DeltaRepair` missed its exact baseline digest.
+/// Bounded forced full-pull retry marker for one `(peer, carrier_did)`.
 #[derive(Clone, Debug)]
 struct ForceFullEntry {
-    /// Placement key where the baseline mismatch occurred; allows settling this marker when a
-    /// subsequent full `wanted_keys` pull requests `placement_key` without a delta summary
-    /// (e.g. beyond the 32-summary cap or after local eviction).
+    /// Placement key where the mismatch/timeout occurred, used to settle unsummarized full pulls.
     placement_key: Did,
     /// Monotonic insertion generation for bounded FIFO eviction.
     generation: u64,
-    /// Outbound full-request admission token fulfilling this retry once `is_admitted() &&
-    /// !is_cancelled()`, keeping the marker active across failed or cancelled dispatches.
+    /// Outbound full-request token fulfilling this retry once `is_admitted() && !is_cancelled()`.
     fulfilling_token: Option<Arc<SendAdmissionToken>>,
 }
 
-/// Bounded FIFO table correlating inbound [`EntrySync::DeltaReverseOffer`]s and forward
-/// `DeltaRepair` baseline rejections with transmitted [`EntrySyncReport::ReconcileDeltaRequest`]s,
-/// and tracking per-carrier forced full-pull retries (#1467).
+/// Bounded FIFO delta-request authorization and forced full-pull retry table (#1467).
 #[derive(Debug, Default)]
 pub(super) struct DeltaReverseAuth {
-    /// Active `(peer, placement_key, request_id)` delta-request authorizations, keyed by
-    /// `request_id` so overlapping retries or cancelled replacement sends never revoke a still-live
-    /// transmitted request's reverse-offer eligibility (#1467).
+    /// Active `(peer, placement_key, request_id)` delta-request authorizations.
     entries: BTreeMap<(Did, Did, u64), DeltaReverseAuthEntry>,
-    /// Generation-tagged FIFO eviction queue for `entries`; renewing a slot appends a fresh
-    /// `(generation, slot)` so renewed entries are never evicted ahead of older ones.
+    /// Generation-tagged FIFO eviction queue for `entries`.
     order: VecDeque<(u64, (Did, Did, u64))>,
     /// `(peer, carrier_did)` pairs whose next outbound reconcile request must omit delta
     /// summaries and pull a full `AdditiveRepair`.
@@ -287,6 +277,7 @@ impl DeltaReverseAuth {
                 entry.owner_epoch == active_epoch
                     && entry.carrier_did == carrier_did
                     && entry.baseline_digest == baseline_digest
+                    && !entry.answered
                     && entry.token.is_transmitted()
             })
     }
@@ -342,6 +333,7 @@ impl DeltaReverseAuth {
         if entry.owner_epoch == active_epoch
             && entry.carrier_did == carrier_did
             && entry.baseline_digest == baseline_digest
+            && !entry.answered
             && !entry.cooldown_cleared
             && entry.token.is_transmitted()
         {
@@ -352,10 +344,10 @@ impl DeltaReverseAuth {
     }
 
     /// Return the authorized `carrier_did` for `(peer, key, request_id)` iff an unexpired,
-    /// transmitted authorization matches `owner_epoch`, marking it `answered` and assuming
-    /// [`Self::prune_expired`] was already called for the current batch.
+    /// transmitted authorization matches `owner_epoch` (read-only; caller marks `answered` only
+    /// once a serviceable reverse snapshot is built, #1467).
     fn authorize_offer_pruned(
-        &mut self,
+        &self,
         peer: Did,
         key: Did,
         request_id: u64,
@@ -364,12 +356,9 @@ impl DeltaReverseAuth {
         if request_id == 0 {
             return None;
         }
-        let entry = self.entries.get_mut(&(peer, key, request_id))?;
-        if entry.owner_epoch == owner_epoch && entry.token.is_transmitted() {
-            entry.answered = true;
-            return Some(entry.carrier_did);
-        }
-        None
+        let entry = self.entries.get(&(peer, key, request_id))?;
+        (entry.owner_epoch == owner_epoch && entry.token.is_transmitted())
+            .then_some(entry.carrier_did)
     }
 
     /// Return the authorized `carrier_did` for `(peer, key)` after pruning expired entries.
@@ -815,10 +804,7 @@ impl PeerRing {
         auth_now_ms: u128,
     ) -> Result<()> {
         let matching_send_id = {
-            let mut auth = self
-                .delta_reverse_auth
-                .lock()
-                .map_err(|_| Error::LockPoisoned)?;
+            let mut auth = self.lock_delta_auth()?;
             let send_id = auth.take_matching_cooldown_send_id(
                 sender,
                 key,
@@ -889,17 +875,14 @@ impl PeerRing {
         };
         let read_now_ms = self.read_epoch_ms_for(now_ms);
         let auth_now_ms = self.delta_auth_elapsed_ms(now_ms)?;
-        let authorized_keys: Vec<(Did, Did)> = {
-            let mut auth = self
-                .delta_reverse_auth
-                .lock()
-                .map_err(|_| Error::LockPoisoned)?;
+        let authorized_keys: Vec<(Did, u64, Did)> = {
+            let mut auth = self.lock_delta_auth()?;
             auth.prune_expired(auth_now_ms);
             requested
                 .iter()
                 .filter_map(|&(key, req_id)| {
                     auth.authorize_offer_pruned(peer, key, req_id, owner_epoch)
-                        .map(|carrier_did| (key, carrier_did))
+                        .map(|carrier_did| (key, req_id, carrier_did))
                 })
                 .collect()
         };
@@ -912,20 +895,28 @@ impl PeerRing {
         } else {
             snapshot
         };
-        // Pre-filter cooled-down carriers under one cooldown lock before reading/cloning large
-        // full carriers from storage; dispatch still reserves push cooldowns atomically.
-        let authorized_keys = self.filter_uncooled_reverse_carriers(
-            peer,
-            authorized_keys,
-            redundancy,
-            &effective,
-            now_ms,
-        )?;
+        let FilteredReverseCarriers(authorized_keys, unserviceable) = self
+            .filter_uncooled_reverse_carriers(
+                peer,
+                authorized_keys,
+                redundancy,
+                &effective,
+                now_ms,
+            )?;
+        // If ownership views disagree and `effective` assigns zero remote placements to `peer`,
+        // fall back to full `AdditiveRepair` on the next sketch so dominance can be established.
+        if !unserviceable.is_empty() {
+            let mut auth = self.lock_delta_auth()?;
+            for (key, carrier_did) in unserviceable {
+                auth.mark_force_full(peer, carrier_did, key);
+            }
+        }
         if authorized_keys.is_empty() || pre_connection_guard.is_invalidated() {
             return Ok(None);
         }
         let mut by_placement = BTreeMap::new();
-        for (key, expected_carrier_did) in authorized_keys {
+        let mut answered_reqs = Vec::new();
+        for (key, req_id, expected_carrier_did) in authorized_keys {
             if pre_connection_guard.is_invalidated() {
                 return Ok(None);
             }
@@ -935,32 +926,34 @@ impl PeerRing {
             {
                 if entry.did == expected_carrier_did && entry.is_syncable_data_carrier() {
                     by_placement.insert(key, entry);
+                    answered_reqs.push((key, req_id));
                 }
             }
         }
         if by_placement.is_empty() || pre_connection_guard.is_invalidated() {
             return Ok(None);
         }
+        {
+            let mut auth = self.lock_delta_auth()?;
+            for (key, req_id) in answered_reqs {
+                auth.mark_request_answered(peer, key, req_id);
+            }
+        }
         Ok(Some((by_placement, effective, owner_epoch)))
     }
 
-    /// Filter `authorized_keys` to carriers that have at least one direct remote placement on
-    /// `peer` not currently suppressed by `PEER_ENTRY_PUSH_COOLDOWN_MS` (#1467).
-    ///
-    /// Computes peer-owned placement candidates from the immutable `effective` snapshot OUTSIDE
-    /// the shared `reconcile_cooldowns` mutex so `rotate_affine` and key hashing never block
-    /// unrelated peer-epoch checks or send completions.
+    /// Partition `authorized_keys` into uncooled `eligible` vs `unserviceable` (zero remote slots).
     fn filter_uncooled_reverse_carriers(
         &self,
         peer: Did,
-        authorized_keys: Vec<(Did, Did)>,
+        authorized_keys: Vec<AuthorizedReverseKey>,
         redundancy: u16,
         effective: &StorageTargetSnapshot,
         now_ms: u128,
-    ) -> Result<Vec<(Did, Did)>> {
+    ) -> Result<FilteredReverseCarriers> {
         let peer_target = StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(peer));
         let mut carrier_cooldown_keys: BTreeMap<Did, Vec<Did>> = BTreeMap::new();
-        for &(_, expected_carrier_did) in &authorized_keys {
+        for &(_, _, expected_carrier_did) in &authorized_keys {
             if carrier_cooldown_keys.contains_key(&expected_carrier_did) {
                 continue;
             }
@@ -997,15 +990,23 @@ impl PeerRing {
             carrier_has_uncooled.insert(*carrier_did, uncooled);
         }
         drop(cooldowns);
-        Ok(authorized_keys
-            .into_iter()
-            .filter(|(_, carrier_did)| {
-                carrier_has_uncooled
-                    .get(carrier_did)
-                    .copied()
-                    .unwrap_or(false)
-            })
-            .collect())
+        let mut eligible = Vec::new();
+        let mut unserviceable = Vec::new();
+        for (key, req_id, carrier_did) in authorized_keys {
+            if carrier_cooldown_keys
+                .get(&carrier_did)
+                .is_some_and(Vec::is_empty)
+            {
+                unserviceable.push((key, carrier_did));
+            } else if carrier_has_uncooled
+                .get(&carrier_did)
+                .copied()
+                .unwrap_or(false)
+            {
+                eligible.push((key, req_id, carrier_did));
+            }
+        }
+        Ok(FilteredReverseCarriers(eligible, unserviceable))
     }
 }
 
