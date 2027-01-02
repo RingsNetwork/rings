@@ -134,6 +134,34 @@ impl PeerRing {
         let view = self.topology_state()?;
         Ok(delivery::origination(&view, destination, linked))
     }
+
+    /// Return whether a direct additive data-entry push to `peer` for `placement_key` is
+    /// currently suppressed by an active push cooldown under the monotonic cooldown clock.
+    pub(crate) fn is_direct_peer_entry_push_cooled_down(
+        &self,
+        peer: Did,
+        placement_key: Did,
+        now_ms: u128,
+    ) -> Result<bool> {
+        let sample = self.cooldown_clock_reading(now_ms);
+        let mut cooldowns = self
+            .reconcile_cooldowns
+            .lock()
+            .map_err(|_| crate::error::Error::LockPoisoned)?;
+        let elapsed = cooldowns.elapsed_clock.advance(sample);
+        let Some(current_epoch) = cooldowns.active_peer_epoch(peer) else {
+            return Ok(false);
+        };
+        let peer_epochs = &cooldowns.peer_epochs;
+        Ok(cooldowns.peer_entry_pushes.is_active(
+            peer,
+            placement_key,
+            elapsed,
+            current_epoch,
+            None,
+            |hop| peer_epochs.get(&hop).copied(),
+        ))
+    }
 }
 
 #[cfg(test)]

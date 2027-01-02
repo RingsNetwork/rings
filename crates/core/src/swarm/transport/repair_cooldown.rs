@@ -1,6 +1,8 @@
 //! Bounded repair-delivery cooldown table for [`super::SwarmTransport`].
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::SwarmTransport;
@@ -100,6 +102,35 @@ const MAX_REVERSE_SKETCH_SCANS: usize = 512;
 /// Cooldown (30 s) between full-store reverse `ReconcileSketch` scans for the same peer.
 const REVERSE_SKETCH_SCAN_COOLDOWN_MS: i64 = 30_000;
 
+/// Node-wide window (1 s) for reverse `ReconcileSketch` full-store scans across all peers so
+/// simultaneous inbound hints from many peers cannot serialize `storage_transition`.
+const GLOBAL_REVERSE_SKETCH_SCAN_WINDOW_MS: i64 = 1_000;
+
+/// Maximum number of reverse `ReconcileSketch` full-store scans permitted node-wide per window.
+const MAX_GLOBAL_REVERSE_SKETCH_SCANS_PER_WINDOW: usize = 4;
+
+/// Result of attempting to reserve a reverse `ReconcileSketch` store-scan slot for a peer.
+pub(super) enum ReverseSketchScanReservation {
+    /// Scan slot reserved; caller may build/send the sketch and record covered pairs on delivery.
+    Reserved,
+    /// Peer already scanned within 30 s; reuse the `(placement_key, entry_did)` pairs advertised
+    /// by that delivered sketch without polluting `peer_entry_pushes`.
+    Cached(BTreeSet<(Did, Did)>),
+    /// Scan declined (stale epoch, node-wide scan budget hit, or table saturated with active peers).
+    Declined,
+}
+
+/// Per-peer reverse `ReconcileSketch` scan record fenced to `owner_epoch`.
+#[derive(Debug, Default)]
+struct ReverseSketchRecord {
+    /// Peer topology epoch at which the scan was reserved.
+    owner_epoch: u64,
+    /// Monotonic elapsed-clock timestamp (ms) when the scan was reserved.
+    scanned_at_ms: i64,
+    /// Hinted `(placement_key, entry_did)` pairs covered by the delivered sketch (empty on failure).
+    covered_pairs: BTreeSet<(Did, Did)>,
+}
+
 /// Per-epoch cooldown state suppressing redundant unchanged-topology additive repairs.
 #[derive(Debug, Default)]
 pub(super) struct StorageRepairCooldowns {
@@ -111,10 +142,12 @@ pub(super) struct StorageRepairCooldowns {
     monotonic_ms: i64,
     /// Last send stamp keyed by destination/purpose cursor.
     sent: BTreeMap<StorageSyncDeliveryCursor, CooldownStamp>,
-    /// Per-peer `(owner_epoch, monotonic_ms)` timestamp of the last reverse `ReconcileSketch`
-    /// store scan, isolated from `peer_entry_pushes` so carrier cooldown overflow cannot evict
-    /// scan throttling and pre-egress scans never allocate provisional send tokens.
-    reverse_sketch_scans: BTreeMap<Did, (u64, i64)>,
+    /// Per-peer reverse `ReconcileSketch` scan records, isolated from `peer_entry_pushes` so
+    /// carrier cooldown overflow cannot evict scan throttling and sketch offers never suppress
+    /// ordinary `AdditiveRepair` pushes.
+    reverse_sketch_scans: BTreeMap<Did, ReverseSketchRecord>,
+    /// Node-wide timestamps (ms) of recent reverse `ReconcileSketch` store scans.
+    global_reverse_sketch_scans: VecDeque<i64>,
     /// Monotonic revision bumped whenever retained suppression is cleared, evicted, removed, or replaced.
     table_rev: u64,
 }
@@ -294,36 +327,70 @@ impl StorageRepairCooldowns {
     }
 
     /// Try to reserve a per-peer reverse `ReconcileSketch` store-scan slot fenced to
-    /// `owner_epoch`, returning `true` at most once per [`REVERSE_SKETCH_SCAN_COOLDOWN_MS`].
+    /// `owner_epoch`, enforcing both the 30 s per-peer cooldown and the node-wide scan budget.
     pub(super) fn try_reserve_reverse_sketch_scan(
         &mut self,
         peer: Did,
         owner_epoch: u64,
         clock: (i64, bool),
-    ) -> bool {
+    ) -> ReverseSketchScanReservation {
         let (raw_now_ms, allow_rollback_rebase) = clock;
         let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
-        if let Some(&(recorded_epoch, recorded_at_ms)) = self.reverse_sketch_scans.get(&peer) {
-            if recorded_epoch == owner_epoch
-                && now_ms.saturating_sub(recorded_at_ms) < REVERSE_SKETCH_SCAN_COOLDOWN_MS
-            {
-                return false;
+        if let Some(record) = self.reverse_sketch_scans.get(&peer) {
+            if owner_epoch < record.owner_epoch {
+                return ReverseSketchScanReservation::Declined;
             }
+            if owner_epoch == record.owner_epoch
+                && now_ms.saturating_sub(record.scanned_at_ms) < REVERSE_SKETCH_SCAN_COOLDOWN_MS
+            {
+                return ReverseSketchScanReservation::Cached(record.covered_pairs.clone());
+            }
+        }
+        while self
+            .global_reverse_sketch_scans
+            .front()
+            .is_some_and(|&ts| now_ms.saturating_sub(ts) >= GLOBAL_REVERSE_SKETCH_SCAN_WINDOW_MS)
+        {
+            self.global_reverse_sketch_scans.pop_front();
+        }
+        if self.global_reverse_sketch_scans.len() >= MAX_GLOBAL_REVERSE_SKETCH_SCANS_PER_WINDOW {
+            return ReverseSketchScanReservation::Declined;
         }
         if self.reverse_sketch_scans.len() >= MAX_REVERSE_SKETCH_SCANS
             && !self.reverse_sketch_scans.contains_key(&peer)
         {
-            self.reverse_sketch_scans
-                .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) < REVERSE_SKETCH_SCAN_COOLDOWN_MS);
+            self.reverse_sketch_scans.retain(|_, record| {
+                now_ms.saturating_sub(record.scanned_at_ms) < REVERSE_SKETCH_SCAN_COOLDOWN_MS
+            });
             // Preserve unexpired scan reservations under table pressure so >512 peers cannot
             // thrash-evict active throttles; decline the scan and fall back to targeted push.
             if self.reverse_sketch_scans.len() >= MAX_REVERSE_SKETCH_SCANS {
-                return false;
+                return ReverseSketchScanReservation::Declined;
             }
         }
-        self.reverse_sketch_scans
-            .insert(peer, (owner_epoch, now_ms));
-        true
+        self.global_reverse_sketch_scans.push_back(now_ms);
+        self.reverse_sketch_scans.insert(peer, ReverseSketchRecord {
+            owner_epoch,
+            scanned_at_ms: now_ms,
+            covered_pairs: BTreeSet::new(),
+        });
+        ReverseSketchScanReservation::Reserved
+    }
+
+    /// Record the hinted `(placement_key, entry_did)` pairs advertised by a delivered reverse
+    /// `ReconcileSketch` so follow-up delta hints during the 30 s window reuse that coverage
+    /// without stamping `peer_entry_pushes`.
+    pub(super) fn record_reverse_sketch_covered(
+        &mut self,
+        peer: Did,
+        owner_epoch: u64,
+        covered_pairs: &BTreeSet<(Did, Did)>,
+    ) {
+        if let Some(record) = self.reverse_sketch_scans.get_mut(&peer) {
+            if record.owner_epoch == owner_epoch {
+                record.covered_pairs.clone_from(covered_pairs);
+            }
+        }
     }
 
     /// Return the current number of entries tracked in the cooldown map.
@@ -335,15 +402,16 @@ impl StorageRepairCooldowns {
 
 impl SwarmTransport {
     /// Reserve a per-peer reverse `ReconcileSketch` store-scan slot fenced to `owner_epoch`,
-    /// returning `false` if `peer`'s epoch changed or a scan already ran within 30 s.
+    /// returning `Cached` if a recent sketch already ran or `Declined` if the epoch is stale or
+    /// the node-wide scan budget is exhausted.
     pub(super) fn try_reserve_reverse_sketch_scan(
         &self,
         peer: Did,
         owner_epoch: u64,
         now_ms: u128,
-    ) -> Result<bool> {
+    ) -> Result<ReverseSketchScanReservation> {
         if self.dht.active_peer_topology_epoch(peer)? != Some(owner_epoch) {
-            return Ok(false);
+            return Ok(ReverseSketchScanReservation::Declined);
         }
         let sample = self.dht.cooldown_clock_reading(now_ms);
         let raw_now_ms = i64::try_from(sample.now_ms).unwrap_or(i64::MAX);
@@ -356,6 +424,21 @@ impl SwarmTransport {
                 owner_epoch,
                 (raw_now_ms, sample.allow_rollback_rebase),
             ))
+    }
+
+    /// Record the hinted `(placement_key, entry_did)` pairs covered by a delivered reverse
+    /// `ReconcileSketch` for `peer` at `owner_epoch`.
+    pub(super) fn record_reverse_sketch_covered(
+        &self,
+        peer: Did,
+        owner_epoch: u64,
+        covered_pairs: &BTreeSet<(Did, Did)>,
+    ) -> Result<()> {
+        self.storage_repair_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .record_reverse_sketch_covered(peer, owner_epoch, covered_pairs);
+        Ok(())
     }
 
     /// Return `(owner_epoch, next_hop_with_epoch)` bound to `destination` (`(0, None)` for `PlacementKey`).
