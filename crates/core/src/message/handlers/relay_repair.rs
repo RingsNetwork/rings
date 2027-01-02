@@ -545,15 +545,16 @@ pub(super) async fn handle_delta_reverse_offer(
     };
     // On symmetric edges (`knows_vnode_owner(origin)`), send a ~1 KB `ReconcileSketch` back so
     // `origin` pulls element-level `DeltaRepair`s instead of us pushing full `AdditiveRepair`
-    // carriers. Retain the direct full-push fallback only for rare asymmetric edges where `origin`
-    // is not in our vnode ring (#1467).
+    // carriers. Fall back to targeted full push only for carriers the canonical sketch cannot
+    // represent (e.g. coset-colliding noncanonical occupants) or rare asymmetric edges (#1467).
+    let mut by_placement = by_placement;
     if handler
         .dht
         .storage_target_snapshot()?
         .knows_vnode_owner(origin)
     {
         let carrier_dids: Vec<Did> = by_placement.values().map(|entry| entry.did).collect();
-        return handler
+        let covered = handler
             .transport
             .send_reverse_delta_reconcile_sketch(
                 origin,
@@ -562,7 +563,11 @@ pub(super) async fn handle_delta_reverse_offer(
                 &effective_snapshot,
                 context.now_ms(),
             )
-            .await;
+            .await?;
+        by_placement.retain(|_, entry| !covered.contains(&entry.did));
+        if by_placement.is_empty() || origin_guard.is_invalidated() {
+            return Ok(());
+        }
     }
     let full_copies = build_merged_reverse_full_copies(
         origin,

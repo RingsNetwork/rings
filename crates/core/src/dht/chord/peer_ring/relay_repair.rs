@@ -968,18 +968,22 @@ impl PeerRing {
     /// Build a round-0 `AffineStorage` [`EntryReconcileSketch`] for a directly known vnode peer so
     /// symmetric reverse convergence pulls element-level `DeltaRepair`s instead of pushing full
     /// `AdditiveRepair` carriers (#1467).
+    ///
+    /// Also returns the set of canonical carrier DIDs actually represented in the sketch so
+    /// callers retain targeted full-push fallback for any coset-colliding carrier that the
+    /// canonical placement sketch cannot advertise.
     pub(crate) async fn affine_reconcile_sketch_for_known_peer(
         &self,
         peer: Did,
         redundancy: u16,
         now_ms: u128,
-    ) -> Result<Option<EntryReconcileSketch>> {
+    ) -> Result<(Option<EntryReconcileSketch>, BTreeSet<Did>)> {
         if peer == self.did || redundancy <= 1 {
-            return Ok(None);
+            return Ok((None, BTreeSet::new()));
         }
         let snapshot = self.storage_target_snapshot()?;
         if !snapshot.knows_vnode_owner(peer) {
-            return Ok(None);
+            return Ok((None, BTreeSet::new()));
         }
         let read_now_ms = self.read_epoch_ms_for(now_ms);
         let (_, coalesced) = self
@@ -996,9 +1000,21 @@ impl PeerRing {
             &[],
             true,
         )?;
-        Ok(crate::dht::build_initial_reconcile_sketch(
-            ReconcileScope::AffineStorage,
-            items,
+        let covered_keys: BTreeSet<Did> = items.iter().map(|item| item.key).collect();
+        let mut covered_dids = BTreeSet::new();
+        for entry in &coalesced {
+            if entry
+                .did
+                .rotate_affine(redundancy)?
+                .into_iter()
+                .any(|k| covered_keys.contains(&k))
+            {
+                covered_dids.insert(entry.did);
+            }
+        }
+        Ok((
+            crate::dht::build_initial_reconcile_sketch(ReconcileScope::AffineStorage, items),
+            covered_dids,
         ))
     }
 }
