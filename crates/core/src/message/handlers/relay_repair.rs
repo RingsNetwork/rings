@@ -543,21 +543,32 @@ pub(super) async fn handle_delta_reverse_offer(
     else {
         return Ok(());
     };
-    // On symmetric edges (`knows_origin`), reuse `effective_snapshot` (identical to the base
-    // snapshot) and send a ~1 KB `ReconcileSketch` back so `origin` pulls element-level
-    // `DeltaRepair`s instead of us pushing full `AdditiveRepair` carriers. Fall back to targeted
-    // full push only for `(placement_key, entry_did)` copies the canonical sketch did not
-    // advertise (e.g. coset-colliding noncanonical occupants) or rare asymmetric edges (#1467).
-    let covered_pairs = if knows_origin {
-        let Some(hinted_digests) = coalesced_hinted_digests(&by_placement, &origin_guard).await?
-        else {
-            return Ok(());
-        };
+    // On symmetric edges (`knows_origin`), reserve the scan BEFORE joining/hashing carriers so
+    // declined offers take the fallback path with zero extra hashing, and reuse one coalesced
+    // carrier map for both digest matching and any uncovered targeted full-push fallback (#1467).
+    let reservation = if knows_origin {
+        handler
+            .transport
+            .try_reserve_reverse_sketch_scan(origin, owner_epoch, context.now_ms())?
+    } else {
+        crate::swarm::transport::ReverseSketchScanReservation::Declined
+    };
+    let Some(coalesced_by_did) =
+        coalesce_reverse_offer_carriers(&by_placement, &origin_guard).await?
+    else {
+        return Ok(());
+    };
+    let covered_pairs = if !matches!(
+        reservation,
+        crate::swarm::transport::ReverseSketchScanReservation::Declined
+    ) {
+        let hinted_digests = carrier_reconcile_digests(&coalesced_by_did)?;
         let pairs = handler
             .transport
-            .send_reverse_delta_reconcile_sketch(
+            .dispatch_reserved_reverse_delta_sketch(
                 origin,
                 owner_epoch,
+                reservation,
                 &hinted_digests,
                 &effective_snapshot,
                 context.now_ms(),
@@ -570,15 +581,14 @@ pub(super) async fn handle_delta_reverse_offer(
     } else {
         std::collections::BTreeSet::new()
     };
-    let full_copies = build_merged_reverse_full_copies(
+    let full_copies = expand_uncovered_reverse_full_copies(
         origin,
         redundancy,
-        &by_placement,
+        coalesced_by_did,
         &effective_snapshot,
         &covered_pairs,
         &origin_guard,
-    )
-    .await?;
+    )?;
     if full_copies.is_empty() || origin_guard.is_invalidated() {
         return Ok(());
     }
@@ -596,12 +606,26 @@ pub(super) async fn handle_delta_reverse_offer(
     .await
 }
 
-/// Coalesce authorized `by_placement` entries per carrier DID and compute each carrier's canonical
-/// [`crate::algebra::ReconcileItem`] digest for cached reverse-sketch version matching (#1467).
-async fn coalesced_hinted_digests(
+/// Compute each coalesced carrier's canonical [`crate::algebra::ReconcileItem`] digest.
+fn carrier_reconcile_digests(
+    coalesced_by_did: &BTreeMap<Did, crate::dht::entry::Entry>,
+) -> Result<BTreeMap<Did, [u8; 32]>> {
+    let mut hinted_digests = BTreeMap::new();
+    for (carrier_did, entry) in coalesced_by_did {
+        hinted_digests.insert(
+            *carrier_did,
+            crate::algebra::ReconcileItem::of_entry(*carrier_did, entry)?.digest,
+        );
+    }
+    Ok(hinted_digests)
+}
+
+/// Coalesce authorized `by_placement` entries ONCE per carrier DID (yielding between joins) so
+/// both reverse-sketch digest matching and uncovered fallback expansion share one carrier map.
+async fn coalesce_reverse_offer_carriers(
     by_placement: &BTreeMap<Did, crate::dht::entry::Entry>,
     origin_guard: &crate::dht::PeerTransitionGuard,
-) -> Result<Option<BTreeMap<Did, [u8; 32]>>> {
+) -> Result<Option<BTreeMap<Did, crate::dht::entry::Entry>>> {
     let mut coalesced: BTreeMap<Did, crate::dht::entry::Entry> = BTreeMap::new();
     for entry in by_placement.values() {
         if origin_guard.is_invalidated() {
@@ -618,71 +642,30 @@ async fn coalesced_hinted_digests(
             }
         }
     }
-    let mut hinted_digests = BTreeMap::new();
-    for (carrier_did, entry) in &coalesced {
-        hinted_digests.insert(
-            *carrier_did,
-            crate::algebra::ReconcileItem::of_entry(*carrier_did, entry)?.digest,
-        );
-    }
-    Ok(Some(hinted_digests))
+    Ok(Some(coalesced))
 }
 
-/// Coalesce authorized local placements ONCE per carrier DID (yielding between joins) and expand
-/// each full carrier to `origin`'s uncovered remote target placements (#1467), skipping carriers
-/// whose remote target placements are already covered by a delivered reverse `ReconcileSketch`.
-async fn build_merged_reverse_full_copies(
+/// Expand coalesced carriers to `origin`'s uncovered remote target placements (#1467), skipping
+/// any `(placement_key, carrier_did)` already covered by a delivered reverse `ReconcileSketch`.
+fn expand_uncovered_reverse_full_copies(
     origin: Did,
     redundancy: u16,
-    by_placement: &BTreeMap<Did, crate::dht::entry::Entry>,
+    coalesced_by_did: BTreeMap<Did, crate::dht::entry::Entry>,
     effective_snapshot: &crate::dht::StorageTargetSnapshot,
     covered_pairs: &std::collections::BTreeSet<(Did, Did)>,
     origin_guard: &crate::dht::PeerTransitionGuard,
 ) -> Result<Vec<PlacedEntry>> {
     let peer_target =
         crate::dht::StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(origin));
-    let mut target_keys_by_did: BTreeMap<Did, Vec<Did>> = BTreeMap::new();
-    let mut coalesced_by_did: BTreeMap<Did, crate::dht::entry::Entry> = BTreeMap::new();
-    for entry in by_placement.values() {
-        if origin_guard.is_invalidated() {
-            return Ok(Vec::new());
-        }
-        let target_keys = match target_keys_by_did.entry(entry.did) {
-            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                let keys = entry
-                    .did
-                    .rotate_affine(redundancy)?
-                    .into_iter()
-                    .filter(|&key| {
-                        effective_snapshot.target_for(key) == peer_target
-                            && !covered_pairs.contains(&(key, entry.did))
-                    })
-                    .collect();
-                slot.insert(keys)
-            }
-        };
-        if target_keys.is_empty() {
-            continue;
-        }
-        match coalesced_by_did.entry(entry.did) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(entry.clone());
-            }
-            std::collections::btree_map::Entry::Occupied(mut slot) => {
-                let merged = slot.get().join(entry.clone())?;
-                slot.insert(merged);
-                yield_core_actor_step().await;
-            }
-        }
-    }
     let mut full_copies = Vec::new();
     for (carrier_did, payload) in coalesced_by_did {
         if origin_guard.is_invalidated() {
             return Ok(Vec::new());
         }
-        if let Some(keys) = target_keys_by_did.get(&carrier_did) {
-            for &key in keys {
+        for key in carrier_did.rotate_affine(redundancy)? {
+            if effective_snapshot.target_for(key) == peer_target
+                && !covered_pairs.contains(&(key, carrier_did))
+            {
                 full_copies.push(PlacedEntry::new(key, payload.clone()));
             }
         }

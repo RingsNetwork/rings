@@ -1008,6 +1008,12 @@ impl PeerRing {
             &[],
             true,
         )?;
+        // Bound the peer-wide reconciliation work a single reverse hint can trigger; on peers
+        // with large item projections, fall back to the original targeted reverse push instead.
+        const MAX_REVERSE_SKETCH_ITEMS: usize = 64;
+        if items.len() > MAX_REVERSE_SKETCH_ITEMS {
+            return Ok((None, Vec::new()));
+        }
         let covered_digests: Vec<(Did, Did, [u8; 32])> = items
             .iter()
             .filter(|item| hinted_dids.contains(&item.entry_did))

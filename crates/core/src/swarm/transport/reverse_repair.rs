@@ -224,10 +224,20 @@ impl SwarmTransport {
         );
         // Only hint carriers that have at least one target placement on `sender` NOT already
         // suppressed by an active direct push cooldown, matching `snapshot_for_delta_reverse_offer`
-        // so hot-key bounce writes do not trigger redundant sketches and answers.
+        // so hot-key bounce writes do not trigger redundant sketches and answers. If multiple
+        // candidates for the same DID in this batch have distinct `stored_digest`s, exclude that
+        // DID from digest-based sketch suppression so all versions are joined and pushed cleanly.
         let mut hinted_digests: BTreeMap<Did, [u8; 32]> = BTreeMap::new();
+        let mut conflicting_dids: BTreeSet<Did> = BTreeSet::new();
         for candidate in reverse_repairs.iter().filter(|c| !c.cache_dominance) {
-            if hinted_digests.contains_key(&candidate.entry.did) {
+            if conflicting_dids.contains(&candidate.entry.did) {
+                continue;
+            }
+            if let Some(&existing) = hinted_digests.get(&candidate.entry.did) {
+                if existing != candidate.stored_digest {
+                    hinted_digests.remove(&candidate.entry.did);
+                    conflicting_dids.insert(candidate.entry.did);
+                }
                 continue;
             }
             let mut has_uncooled = false;
@@ -250,9 +260,11 @@ impl SwarmTransport {
         if hinted_digests.is_empty() {
             return Ok(BTreeSet::new());
         }
-        self.send_reverse_delta_reconcile_sketch(
+        let reservation = self.try_reserve_reverse_sketch_scan(sender, owner_epoch, now_ms)?;
+        self.dispatch_reserved_reverse_delta_sketch(
             sender,
             owner_epoch,
+            reservation,
             &hinted_digests,
             &snapshot,
             now_ms,
@@ -260,23 +272,19 @@ impl SwarmTransport {
         .await
     }
 
-    /// Trigger reverse element-level delta convergence on a symmetric edge by rate-limiting
-    /// full-store scans to one per 30 s per peer (plus a node-wide scan budget and bounded
-    /// in-flight scan permit), then sending one ~1 KB `AffineStorage` [`EntrySync::ReconcileSketch`]
-    /// covering `peer`-owned placements (#1467).
+    /// Complete a pre-reserved reverse `ReconcileSketch` dispatch on a symmetric edge (#1467).
     ///
-    /// Returns the hinted `(placement_key, entry_did)` pairs advertised by the queued sketch
-    /// (stored in `StorageRepairCooldowns::reverse_sketch_scans`, separate from `peer_entry_pushes`
-    /// and bound to the detached `SendAdmissionToken` + advertised carrier digest):
-    /// - Hinted canonical placements covered by an uncancelled sketch whose advertised digest still
-    ///   matches `hinted_digests` skip full pushes.
-    /// - Newer local writes (digest mismatch), cancelled/failed sketch deliveries, noncanonical
-    ///   coset-colliding placements, or declined scans return empty coverage and fall back to
-    ///   targeted full push.
-    pub(crate) async fn send_reverse_delta_reconcile_sketch(
+    /// Returns only the hinted `(placement_key, entry_did)` pairs whose advertised digest matches
+    /// `hinted_digests` AND whose detached `SendAdmissionToken` has not been cancelled:
+    /// - Matching canonical placements covered by an uncancelled sketch skip full pushes.
+    /// - Digest mismatches (e.g. placement handoff or newer local write), cancelled/failed sketch
+    ///   deliveries, noncanonical occupants, or declined scans return empty coverage for targeted
+    ///   full-push fallback.
+    pub(crate) async fn dispatch_reserved_reverse_delta_sketch(
         &self,
         peer: Did,
         owner_epoch: u64,
+        reservation: ReverseSketchScanReservation,
         hinted_digests: &BTreeMap<Did, [u8; 32]>,
         snapshot: &crate::dht::StorageTargetSnapshot,
         now_ms: u128,
@@ -285,8 +293,11 @@ impl SwarmTransport {
         if redundancy <= 1 || hinted_digests.is_empty() || !snapshot.knows_vnode_owner(peer) {
             return Ok(BTreeSet::new());
         }
-        let scan_permit = match self.try_reserve_reverse_sketch_scan(peer, owner_epoch, now_ms)? {
-            ReverseSketchScanReservation::Reserved(permit) => permit,
+        let (scan_permit, reservation_gen) = match reservation {
+            ReverseSketchScanReservation::Reserved {
+                permit,
+                reservation_gen,
+            } => (permit, reservation_gen),
             ReverseSketchScanReservation::Cached(cached_digests) => {
                 return Ok(cached_digests
                     .into_iter()
@@ -336,6 +347,7 @@ impl SwarmTransport {
             .send_direct_message(Message::EntrySync(EntrySync::ReconcileSketch(sketch)), peer)
             .await
             .is_err()
+            || token.is_cancelled()
         {
             return Ok(BTreeSet::new());
         }
@@ -343,9 +355,22 @@ impl SwarmTransport {
             .iter()
             .map(|&(remote_key, entry_did, digest)| ((remote_key, entry_did), digest))
             .collect();
-        let covered_set: BTreeSet<(Did, Did)> = covered_digests.keys().copied().collect();
-        self.record_reverse_sketch_covered(peer, owner_epoch, token, covered_digests)?;
-        Ok(covered_set)
+        // Exclude a pair from the caller's targeted push ONLY if the freshly scanned sketch
+        // advertised the exact digest the caller captured (avoiding stale suppression if a newer
+        // placement was handed off between the hint and the store scan).
+        let matching_covered: BTreeSet<(Did, Did)> = covered_digests
+            .iter()
+            .filter(|&(&(_, entry_did), digest)| hinted_digests.get(&entry_did) == Some(digest))
+            .map(|(&pair, _)| pair)
+            .collect();
+        self.record_reverse_sketch_covered(
+            peer,
+            owner_epoch,
+            reservation_gen,
+            token,
+            covered_digests,
+        )?;
+        Ok(matching_covered)
     }
 
     /// Record permanent dominance (fenced by `owner_epoch`) for candidates needing no reverse push

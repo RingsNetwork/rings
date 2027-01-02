@@ -115,7 +115,7 @@ const MAX_GLOBAL_REVERSE_SKETCH_SCANS_PER_WINDOW: usize = 4;
 const MAX_IN_FLIGHT_REVERSE_SKETCH_SCANS: usize = 1;
 
 /// RAII permit bounding concurrent in-flight reverse `ReconcileSketch` store scans.
-pub(super) struct ReverseSketchScanPermit {
+pub(crate) struct ReverseSketchScanPermit {
     /// Shared in-flight scan counter decremented automatically on drop.
     in_flight: Arc<AtomicUsize>,
 }
@@ -127,9 +127,14 @@ impl Drop for ReverseSketchScanPermit {
 }
 
 /// Result of attempting to reserve a reverse `ReconcileSketch` store-scan slot for a peer.
-pub(super) enum ReverseSketchScanReservation {
-    /// Scan slot reserved with an in-flight permit; caller drops the permit once scanning ends.
-    Reserved(ReverseSketchScanPermit),
+pub(crate) enum ReverseSketchScanReservation {
+    /// Scan slot reserved with an in-flight permit and monotonic reservation generation.
+    Reserved {
+        /// RAII guard releasing the in-flight scan slot once storage scanning completes.
+        permit: ReverseSketchScanPermit,
+        /// Monotonic generation fencing later coverage updates to this exact reservation.
+        reservation_gen: u64,
+    },
     /// Peer already scanned within 30 s and its detached send token was not cancelled; reuse
     /// `(placement_key, entry_did) -> advertised_digest` only for carriers whose current digest
     /// still matches what the sketch advertised.
@@ -138,11 +143,13 @@ pub(super) enum ReverseSketchScanReservation {
     Declined,
 }
 
-/// Per-peer reverse `ReconcileSketch` scan record fenced to `owner_epoch`.
+/// Per-peer reverse `ReconcileSketch` scan record fenced to `owner_epoch` and `reservation_gen`.
 #[derive(Debug, Default)]
 struct ReverseSketchRecord {
     /// Peer topology epoch at which the scan was reserved.
     owner_epoch: u64,
+    /// Monotonic generation identifying the specific reservation that owns this record.
+    reservation_gen: u64,
     /// Monotonic elapsed-clock timestamp (ms) when the scan was reserved.
     scanned_at_ms: i64,
     /// Admission token of the queued reverse sketch; if cancelled/timed out before first-frame
@@ -171,6 +178,8 @@ pub(super) struct StorageRepairCooldowns {
     global_reverse_sketch_scans: VecDeque<i64>,
     /// Number of currently running reverse `ReconcileSketch` full-store scans.
     in_flight_reverse_scans: Arc<AtomicUsize>,
+    /// Monotonic allocator fencing reverse-sketch coverage updates to their exact reservation.
+    next_reverse_sketch_gen: u64,
     /// Monotonic revision bumped whenever retained suppression is cleared, evicted, removed, or replaced.
     table_rev: u64,
 }
@@ -411,30 +420,37 @@ impl StorageRepairCooldowns {
         {
             return ReverseSketchScanReservation::Declined;
         }
+        self.next_reverse_sketch_gen = self.next_reverse_sketch_gen.wrapping_add(1).max(1);
+        let reservation_gen = self.next_reverse_sketch_gen;
         self.global_reverse_sketch_scans.push_back(now_ms);
         self.reverse_sketch_scans.insert(peer, ReverseSketchRecord {
             owner_epoch,
+            reservation_gen,
             scanned_at_ms: now_ms,
             token: None,
             covered_digests: BTreeMap::new(),
         });
-        ReverseSketchScanReservation::Reserved(ReverseSketchScanPermit {
-            in_flight: Arc::clone(&self.in_flight_reverse_scans),
-        })
+        ReverseSketchScanReservation::Reserved {
+            permit: ReverseSketchScanPermit {
+                in_flight: Arc::clone(&self.in_flight_reverse_scans),
+            },
+            reservation_gen,
+        }
     }
 
     /// Record the hinted `(placement_key, entry_did) -> advertised_digest` pairs and detached
-    /// `token` for a queued reverse `ReconcileSketch` so follow-up delta hints during the 30 s
-    /// window reuse coverage only while the token stays uncancelled and the digest still matches.
+    /// `token` for a queued reverse `ReconcileSketch`, fenced to `(owner_epoch, reservation_gen)`
+    /// so a slow older scan cannot overwrite a newer reservation's record.
     pub(super) fn record_reverse_sketch_covered(
         &mut self,
         peer: Did,
         owner_epoch: u64,
+        reservation_gen: u64,
         token: Arc<crate::dht::SendAdmissionToken>,
         covered_digests: BTreeMap<(Did, Did), [u8; 32]>,
     ) {
         if let Some(record) = self.reverse_sketch_scans.get_mut(&peer) {
-            if record.owner_epoch == owner_epoch {
+            if record.owner_epoch == owner_epoch && record.reservation_gen == reservation_gen {
                 record.token = Some(token);
                 record.covered_digests = covered_digests;
             }
@@ -452,7 +468,7 @@ impl SwarmTransport {
     /// Reserve a per-peer reverse `ReconcileSketch` store-scan slot fenced to `owner_epoch`,
     /// returning `Cached` if a recent sketch already ran or `Declined` if the epoch is stale or
     /// the node-wide scan budget is exhausted.
-    pub(super) fn try_reserve_reverse_sketch_scan(
+    pub(crate) fn try_reserve_reverse_sketch_scan(
         &self,
         peer: Did,
         owner_epoch: u64,
@@ -475,18 +491,25 @@ impl SwarmTransport {
     }
 
     /// Record the hinted `(placement_key, entry_did) -> advertised_digest` pairs and detached
-    /// `token` covered by a queued reverse `ReconcileSketch` for `peer` at `owner_epoch`.
+    /// `token` covered by a queued reverse `ReconcileSketch` for `(peer, owner_epoch, reservation_gen)`.
     pub(super) fn record_reverse_sketch_covered(
         &self,
         peer: Did,
         owner_epoch: u64,
+        reservation_gen: u64,
         token: Arc<crate::dht::SendAdmissionToken>,
         covered_digests: BTreeMap<(Did, Did), [u8; 32]>,
     ) -> Result<()> {
         self.storage_repair_cooldowns
             .lock()
             .map_err(|_| Error::LockPoisoned)?
-            .record_reverse_sketch_covered(peer, owner_epoch, token, covered_digests);
+            .record_reverse_sketch_covered(
+                peer,
+                owner_epoch,
+                reservation_gen,
+                token,
+                covered_digests,
+            );
         Ok(())
     }
 
