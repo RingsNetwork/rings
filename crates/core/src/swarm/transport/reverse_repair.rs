@@ -13,8 +13,6 @@ use super::SwarmTransport;
 use crate::dht::Did;
 use crate::dht::PeerRingAction;
 use crate::dht::SendAdmissionToken;
-use crate::dht::StorageSyncDestination;
-use crate::dht::StorageSyncTarget;
 use crate::error::Result;
 use crate::message::EntrySync;
 use crate::message::EntrySyncPush;
@@ -222,9 +220,11 @@ impl SwarmTransport {
         Ok(knows_sender)
     }
 
-    /// Trigger reverse element-level delta convergence on a symmetric edge by reserving
-    /// `PEER_ENTRY_PUSH_COOLDOWN_MS` for `carrier_dids` and sending one ~1 KB `AffineStorage`
-    /// [`EntrySync::ReconcileSketch`] directly to `peer` instead of pushing full carriers (#1467).
+    /// Trigger reverse element-level delta convergence on a symmetric edge by reserving ONE
+    /// per-peer cooldown slot (`PEER_ENTRY_PUSH_COOLDOWN_MS`) before scanning storage, then
+    /// sending a single ~1 KB `AffineStorage` [`EntrySync::ReconcileSketch`] covering all
+    /// `peer`-owned placements so batches of distinct `DeltaRepair` pushes coalesce into one
+    /// store scan and one sketch (#1467).
     pub(crate) async fn send_reverse_delta_reconcile_sketch(
         &self,
         peer: Did,
@@ -237,22 +237,10 @@ impl SwarmTransport {
         if redundancy <= 1 || carrier_dids.is_empty() || !snapshot.knows_vnode_owner(peer) {
             return Ok(());
         }
-        let peer_target = StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(peer));
-        let mut cooldown_keys = Vec::new();
-        let mut seen_dids = BTreeSet::new();
-        for &carrier_did in carrier_dids {
-            if !seen_dids.insert(carrier_did) {
-                continue;
-            }
-            for remote_key in carrier_did.rotate_affine(redundancy)? {
-                if snapshot.target_for(remote_key) == peer_target {
-                    cooldown_keys.push(carrier_push_cooldown_key(remote_key, carrier_did));
-                }
-            }
-        }
-        if cooldown_keys.is_empty() {
-            return Ok(());
-        }
+        // Coalesce all reverse hints for `peer` behind one per-peer cooldown key BEFORE scanning
+        // storage (`live_data_by_placement_and_coalesced`), since one sketch covers every
+        // `peer`-owned placement.
+        let peer_sketch_key = carrier_push_cooldown_key(peer, peer);
         let token = Arc::new(SendAdmissionToken::for_direct_reverse_push(
             peer,
             owner_epoch,
@@ -262,7 +250,7 @@ impl SwarmTransport {
                 .detached_send_watch_guard(peer, uuid::Uuid::nil(), Some(Arc::clone(&token)));
         let reserved = self.dht.filter_and_reserve_peer_entry_pushes(
             peer,
-            &cooldown_keys,
+            &[peer_sketch_key],
             now_ms,
             owner_epoch,
             &token,

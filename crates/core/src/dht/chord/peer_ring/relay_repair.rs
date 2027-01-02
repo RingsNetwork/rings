@@ -982,15 +982,19 @@ impl PeerRing {
             return Ok(None);
         }
         let read_now_ms = self.read_epoch_ms_for(now_ms);
-        let (by_placement, coalesced) = self
+        let (_, coalesced) = self
             .live_data_by_placement_and_coalesced(read_now_ms)
             .await?;
-        let items = reconcile_model::compute_local_affine_items(
+        // Build outbound items at `peer`-owned placements (the exact same projection used by
+        // `compute_affine_answer`) so `peer`'s `admitted_reconcile_kind` accepts every advertised
+        // key and continuation rounds match round 0 (#1467).
+        let (_, items) = reconcile_model::compute_affine_answer(
             &snapshot,
-            &by_placement,
             &coalesced,
             peer,
             redundancy,
+            &[],
+            true,
         )?;
         Ok(crate::dht::build_initial_reconcile_sketch(
             ReconcileScope::AffineStorage,
