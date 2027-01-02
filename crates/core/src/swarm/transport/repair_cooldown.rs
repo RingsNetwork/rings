@@ -94,6 +94,12 @@ impl CooldownStamp {
     }
 }
 
+/// Maximum number of per-peer reverse `ReconcileSketch` scan timestamps tracked simultaneously.
+const MAX_REVERSE_SKETCH_SCANS: usize = 512;
+
+/// Cooldown (30 s) between full-store reverse `ReconcileSketch` scans for the same peer.
+const REVERSE_SKETCH_SCAN_COOLDOWN_MS: i64 = 30_000;
+
 /// Per-epoch cooldown state suppressing redundant unchanged-topology additive repairs.
 #[derive(Debug, Default)]
 pub(super) struct StorageRepairCooldowns {
@@ -105,6 +111,10 @@ pub(super) struct StorageRepairCooldowns {
     monotonic_ms: i64,
     /// Last send stamp keyed by destination/purpose cursor.
     sent: BTreeMap<StorageSyncDeliveryCursor, CooldownStamp>,
+    /// Per-peer `(owner_epoch, monotonic_ms)` timestamp of the last reverse `ReconcileSketch`
+    /// store scan, isolated from `peer_entry_pushes` so carrier cooldown overflow cannot evict
+    /// scan throttling and pre-egress scans never allocate provisional send tokens.
+    reverse_sketch_scans: BTreeMap<Did, (u64, i64)>,
     /// Monotonic revision bumped whenever retained suppression is cleared, evicted, removed, or replaced.
     table_rev: u64,
 }
@@ -283,6 +293,44 @@ impl StorageRepairCooldowns {
         true
     }
 
+    /// Try to reserve a per-peer reverse `ReconcileSketch` store-scan slot fenced to
+    /// `owner_epoch`, returning `true` at most once per [`REVERSE_SKETCH_SCAN_COOLDOWN_MS`].
+    pub(super) fn try_reserve_reverse_sketch_scan(
+        &mut self,
+        peer: Did,
+        owner_epoch: u64,
+        clock: (i64, bool),
+    ) -> bool {
+        let (raw_now_ms, allow_rollback_rebase) = clock;
+        let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
+        if let Some(&(recorded_epoch, recorded_at_ms)) = self.reverse_sketch_scans.get(&peer) {
+            if recorded_epoch == owner_epoch
+                && now_ms.saturating_sub(recorded_at_ms) < REVERSE_SKETCH_SCAN_COOLDOWN_MS
+            {
+                return false;
+            }
+        }
+        if self.reverse_sketch_scans.len() >= MAX_REVERSE_SKETCH_SCANS
+            && !self.reverse_sketch_scans.contains_key(&peer)
+        {
+            self.reverse_sketch_scans
+                .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) < REVERSE_SKETCH_SCAN_COOLDOWN_MS);
+            if self.reverse_sketch_scans.len() >= MAX_REVERSE_SKETCH_SCANS {
+                if let Some(oldest_peer) = self
+                    .reverse_sketch_scans
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(p, _)| *p)
+                {
+                    self.reverse_sketch_scans.remove(&oldest_peer);
+                }
+            }
+        }
+        self.reverse_sketch_scans
+            .insert(peer, (owner_epoch, now_ms));
+        true
+    }
+
     /// Return the current number of entries tracked in the cooldown map.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
@@ -291,6 +339,30 @@ impl StorageRepairCooldowns {
 }
 
 impl SwarmTransport {
+    /// Reserve a per-peer reverse `ReconcileSketch` store-scan slot fenced to `owner_epoch`,
+    /// returning `false` if `peer`'s epoch changed or a scan already ran within 30 s.
+    pub(super) fn try_reserve_reverse_sketch_scan(
+        &self,
+        peer: Did,
+        owner_epoch: u64,
+        now_ms: u128,
+    ) -> Result<bool> {
+        if self.dht.active_peer_topology_epoch(peer)? != Some(owner_epoch) {
+            return Ok(false);
+        }
+        let sample = self.dht.cooldown_clock_reading(now_ms);
+        let raw_now_ms = i64::try_from(sample.now_ms).unwrap_or(i64::MAX);
+        Ok(self
+            .storage_repair_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .try_reserve_reverse_sketch_scan(
+                peer,
+                owner_epoch,
+                (raw_now_ms, sample.allow_rollback_rebase),
+            ))
+    }
+
     /// Return `(owner_epoch, next_hop_with_epoch)` bound to `destination` (`(0, None)` for `PlacementKey`).
     pub(crate) fn destination_cooldown_route(
         &self,

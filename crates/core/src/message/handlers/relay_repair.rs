@@ -545,13 +545,13 @@ pub(super) async fn handle_delta_reverse_offer(
     };
     // On symmetric edges (`knows_vnode_owner(origin)`), send a ~1 KB `ReconcileSketch` back so
     // `origin` pulls element-level `DeltaRepair`s instead of us pushing full `AdditiveRepair`
-    // carriers. Fall back to targeted full push only for carriers the canonical sketch cannot
-    // represent (e.g. coset-colliding noncanonical occupants) or rare asymmetric edges (#1467).
-    let mut by_placement = by_placement;
+    // carriers. Fall back to targeted full push only for `(placement_key, entry_did)` copies the
+    // canonical sketch did not advertise (e.g. coset-colliding noncanonical occupants) or rare
+    // asymmetric edges (#1467).
     let base_snapshot = handler.dht.storage_target_snapshot()?;
-    if base_snapshot.knows_vnode_owner(origin) {
+    let covered_pairs = if base_snapshot.knows_vnode_owner(origin) {
         let carrier_dids: Vec<Did> = by_placement.values().map(|entry| entry.did).collect();
-        let covered = handler
+        let pairs = handler
             .transport
             .send_reverse_delta_reconcile_sketch(
                 origin,
@@ -561,12 +561,14 @@ pub(super) async fn handle_delta_reverse_offer(
                 context.now_ms(),
             )
             .await?;
-        by_placement.retain(|_, entry| !covered.contains(&entry.did));
-        if by_placement.is_empty() || origin_guard.is_invalidated() {
+        if origin_guard.is_invalidated() {
             return Ok(());
         }
-    }
-    let full_copies = build_merged_reverse_full_copies(
+        pairs
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let mut full_copies = build_merged_reverse_full_copies(
         origin,
         redundancy,
         &by_placement,
@@ -574,6 +576,9 @@ pub(super) async fn handle_delta_reverse_offer(
         &origin_guard,
     )
     .await?;
+    if !covered_pairs.is_empty() {
+        full_copies.retain(|placed| !covered_pairs.contains(&(placed.key, placed.entry.did)));
+    }
     if full_copies.is_empty() || origin_guard.is_invalidated() {
         return Ok(());
     }

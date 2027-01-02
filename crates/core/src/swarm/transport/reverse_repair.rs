@@ -19,17 +19,29 @@ use crate::message::EntrySyncPush;
 use crate::message::Message;
 use crate::message::PayloadSender;
 
-/// Domain-separated cooldown key for peer-wide reverse `ReconcileSketch` rate-limiting so it
-/// never collides with a data carrier whose `(placement_key, entry_did)` equals `(peer, peer)`.
-fn reverse_sketch_cooldown_key(peer: Did) -> Did {
-    use tiny_keccak::Hasher;
-    use tiny_keccak::Keccak;
-    let mut hasher = Keccak::v256();
-    hasher.update(b"rings-core:reverse-delta-sketch:v1");
-    hasher.update(peer.as_bytes());
-    let mut out = [0_u8; 32];
-    hasher.finalize(&mut out);
-    Did::from(ethereum_types::H160::from_slice(&out[12..]))
+/// Drop `(placement_key, entry_did)` copies already advertised by a delivered reverse
+/// `ReconcileSketch`, keeping any uncovered placements (e.g. coset-colliding noncanonical
+/// occupants) on the targeted full-push fallback path.
+fn filter_covered_reverse_action(
+    action: PeerRingAction,
+    covered_pairs: &BTreeSet<(Did, Did)>,
+) -> Result<PeerRingAction> {
+    if covered_pairs.is_empty() || matches!(action, PeerRingAction::None) {
+        return Ok(action);
+    }
+    let mut filtered = Vec::new();
+    for delivery in action.coalesced_storage_sync_deliveries()? {
+        let mut push = EntrySyncPush::from_delivery(delivery);
+        push.data
+            .retain(|placed| !covered_pairs.contains(&(placed.key, placed.entry.did)));
+        if !push.data.is_empty() {
+            filtered.push(PeerRingAction::sync_entries_for_repair(
+                push.destination,
+                push.data,
+            ));
+        }
+    }
+    Ok(PeerRingAction::from(filtered))
 }
 
 impl SwarmTransport {
@@ -58,11 +70,11 @@ impl SwarmTransport {
         if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
             return Ok(());
         }
-        let covered_sketch_dids = self
+        let covered_sketch_pairs = self
             .dispatch_symmetric_delta_reverse_sketches(sender, owner_epoch, reverse_repairs)
             .await?;
         let (reverse_actions, needs_reverse_did) =
-            self.collect_reverse_repair_actions(sender, reverse_repairs, &covered_sketch_dids)?;
+            self.collect_reverse_repair_actions(sender, reverse_repairs, &covered_sketch_pairs)?;
         if reverse_actions.is_empty() && !reverse_repairs.iter().any(|c| c.cache_dominance) {
             return Ok(());
         }
@@ -176,24 +188,25 @@ impl SwarmTransport {
         Ok(eligible)
     }
 
-    /// Build reverse-repair actions for every candidate whose joined entry requires pushing back
-    /// (skipping symmetric `DeltaRepair` hints already covered by a reverse `ReconcileSketch`).
+    /// Build reverse-repair actions for every candidate whose joined entry requires pushing back,
+    /// dropping individual `(placement_key, entry_did)` copies for symmetric `DeltaRepair` hints
+    /// already advertised by a delivered reverse `ReconcileSketch`.
     fn collect_reverse_repair_actions(
         &self,
         sender: Did,
         reverse_repairs: &[ReverseReconcileCandidate],
-        covered_sketch_dids: &BTreeSet<Did>,
+        covered_sketch_pairs: &BTreeSet<(Did, Did)>,
     ) -> Result<(Vec<PeerRingAction>, BTreeSet<Did>)> {
         let redundancy = self.storage_redundancy();
         let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
         let mut needs_reverse_did = BTreeSet::new();
         for candidate in reverse_repairs {
-            if !candidate.cache_dominance && covered_sketch_dids.contains(&candidate.entry.did) {
-                continue;
-            }
-            let action =
+            let mut action =
                 self.dht
                     .reverse_repair_action_for_peer(sender, &candidate.entry, redundancy)?;
+            if !candidate.cache_dominance {
+                action = filter_covered_reverse_action(action, covered_sketch_pairs)?;
+            }
             if !matches!(action, PeerRingAction::None) {
                 needs_reverse_did.insert(candidate.entry.did);
                 reverse_actions.push(action);
@@ -206,15 +219,15 @@ impl SwarmTransport {
     /// `DeltaRepair` reverse hints (`!cache_dominance`) so concurrent hot-key writes converge via
     /// ~10 KB deltas instead of full `AdditiveRepair` pushes.
     ///
-    /// Returns the set of hinted carrier DIDs covered by the sketch (or throttled on a known
-    /// symmetric peer whose 15 s `repair_storage()` loop handles follow-up convergence), leaving
-    /// any non-canonical coset-colliding carrier eligible for targeted full push.
+    /// Returns the exact `(placement_key, entry_did)` pairs advertised by the delivered sketch so
+    /// uncovered placements (such as coset-colliding noncanonical occupants) keep targeted full
+    /// push fallback.
     async fn dispatch_symmetric_delta_reverse_sketches(
         &self,
         sender: Did,
         owner_epoch: u64,
         reverse_repairs: &[ReverseReconcileCandidate],
-    ) -> Result<BTreeSet<Did>> {
+    ) -> Result<BTreeSet<(Did, Did)>> {
         // Avoid building a virtual-node snapshot on ordinary additive or relay-only batches.
         let sketch_dids: Vec<Did> = reverse_repairs
             .iter()
@@ -243,11 +256,11 @@ impl SwarmTransport {
     /// `AffineStorage` [`EntrySync::ReconcileSketch`] covering all `peer`-owned placements (#1467).
     ///
     /// Only when the sketch is actually queued on egress does this stamp per-carrier cooldowns for
-    /// the emitted `(placement_key, entry_did)` pairs and return their `entry_did` set:
-    /// - Canonical carriers covered by the delivered sketch skip full pushes (including during the
-    ///   30 s scan cooldown via their stamped per-carrier push cooldowns).
-    /// - Noncanonical coset-colliding carriers or failed/backpressured sketch dispatches are NOT
-    ///   reported as covered and stay eligible for the existing cooldown-protected full push.
+    /// the emitted `(placement_key, entry_did)` pairs and return them:
+    /// - Canonical placements covered by the delivered sketch skip full pushes (including during
+    ///   the 30 s scan cooldown via their stamped per-carrier push cooldowns).
+    /// - Uncovered placements (coset-colliding noncanonical occupants) or failed/backpressured
+    ///   sketch builds/dispatches return empty coverage and fall back to targeted full push.
     pub(crate) async fn send_reverse_delta_reconcile_sketch(
         &self,
         peer: Did,
@@ -255,50 +268,40 @@ impl SwarmTransport {
         carrier_dids: &[Did],
         snapshot: &crate::dht::StorageTargetSnapshot,
         now_ms: u128,
-    ) -> Result<BTreeSet<Did>> {
+    ) -> Result<BTreeSet<(Did, Did)>> {
         let redundancy = self.storage_redundancy();
         if redundancy <= 1 || carrier_dids.is_empty() || !snapshot.knows_vnode_owner(peer) {
             return Ok(BTreeSet::new());
         }
-        let peer_sketch_key = reverse_sketch_cooldown_key(peer);
-        let token = Arc::new(SendAdmissionToken::for_direct_reverse_push(
-            peer,
-            owner_epoch,
-        ));
-        let reserved = self.dht.filter_and_reserve_peer_entry_pushes(
-            peer,
-            &[peer_sketch_key],
-            now_ms,
-            owner_epoch,
-            &token,
-        )?;
-        if reserved.is_empty() {
+        if !self.try_reserve_reverse_sketch_scan(peer, owner_epoch, now_ms)? {
             // Already scanned `peer` within `PEER_ENTRY_PUSH_COOLDOWN_MS`: return empty coverage
-            // so canonical carriers already stamped by the delivered sketch are suppressed by
-            // their per-carrier push cooldowns while noncanonical/uncovered carriers still fall
-            // back to targeted full push.
+            // so canonical placements already stamped by the delivered sketch are suppressed by
+            // their per-carrier push cooldowns while uncovered placements still fall back cleanly.
             return Ok(BTreeSet::new());
         }
-        // Record a confirmed 30 s scan cooldown so backpressured egress cannot trigger repeated
-        // `get_all()` store scans under `storage_transition`.
-        self.dht.record_peer_entry_pushes_sent(
-            peer,
-            &[peer_sketch_key],
-            now_ms,
-            owner_epoch,
-            None,
-            None,
-        )?;
-        let (Some(sketch), covered_pairs) = self
+        let (sketch, covered_pairs) = match self
             .dht
             .affine_reconcile_sketch_for_known_peer(peer, snapshot, redundancy, now_ms)
-            .await?
-        else {
-            return Ok(BTreeSet::new());
+            .await
+        {
+            Ok((Some(sketch), covered_pairs)) => (sketch, covered_pairs),
+            Ok((None, _)) => return Ok(BTreeSet::new()),
+            Err(err) => {
+                tracing::warn!(
+                    %peer,
+                    error = %err,
+                    "reverse delta reconcile sketch construction failed; falling back to targeted push"
+                );
+                return Ok(BTreeSet::new());
+            }
         };
         if self.dht.active_peer_topology_epoch(peer)? != Some(owner_epoch) {
             return Ok(BTreeSet::new());
         }
+        let token = Arc::new(SendAdmissionToken::for_direct_reverse_push(
+            peer,
+            owner_epoch,
+        ));
         let egress = self.protocol_egress();
         if egress
             .with_admission_token(&token)
@@ -310,7 +313,7 @@ impl SwarmTransport {
         }
         // Stamp per-carrier push cooldowns for every `(placement_key, entry_did)` actually
         // advertised by this delivered sketch so follow-up hints during the 30 s scan cooldown do
-        // not fall back to full-carrier pushes for already-covered canonical carriers.
+        // not fall back to full-carrier pushes for already-covered canonical placements.
         let stamped_keys: Vec<Did> = covered_pairs
             .iter()
             .map(|&(remote_key, entry_did)| carrier_push_cooldown_key(remote_key, entry_did))
@@ -323,7 +326,7 @@ impl SwarmTransport {
             None,
             Some(&token),
         )?;
-        Ok(covered_pairs.into_iter().map(|(_, did)| did).collect())
+        Ok(covered_pairs.into_iter().collect())
     }
 
     /// Record permanent dominance (fenced by `owner_epoch`) for candidates needing no reverse push
