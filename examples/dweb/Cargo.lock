@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "rings-aez"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "aes",
  "subtle",
@@ -2460,11 +2460,11 @@ dependencies = [
 
 [[package]]
 name = "rings-algebra"
-version = "1.1.0"
+version = "1.1.1"
 
 [[package]]
 name = "rings-chunk"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "bytes",
  "rings-codec",
@@ -2478,7 +2478,7 @@ dependencies = [
 
 [[package]]
 name = "rings-codec"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "postcard",
  "serde",
@@ -2486,7 +2486,7 @@ dependencies = [
 
 [[package]]
 name = "rings-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-lock",
  "async-recursion",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "rings-crypto"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",
@@ -2572,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "rings-derive"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2598,7 +2598,7 @@ dependencies = [
 
 [[package]]
 name = "rings-identity"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "base58",
  "base58-monero",
@@ -2625,7 +2625,7 @@ dependencies = [
 
 [[package]]
 name = "rings-measure"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -2633,7 +2633,7 @@ dependencies = [
 
 [[package]]
 name = "rings-network-policy"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "thiserror 1.0.69",
  "url",
@@ -2641,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "rings-node"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arrayref",
  "async-trait",
@@ -2691,7 +2691,7 @@ dependencies = [
 
 [[package]]
 name = "rings-rpc"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "js-sys",
@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "rings-runtime"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "futures",
  "futures-timer",
@@ -2722,7 +2722,7 @@ dependencies = [
 
 [[package]]
 name = "rings-sphinx"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "arrayref",
  "chacha20",
@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "rings-storage"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "rings-test-support"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "futures",
  "rings-core",
@@ -2773,7 +2773,7 @@ dependencies = [
 
 [[package]]
 name = "rings-transport"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2797,7 +2797,7 @@ dependencies = [
 
 [[package]]
 name = "rings-turn"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "base58-monero",
  "chacha20poly1305",
