@@ -135,14 +135,17 @@ impl PeerRing {
         Ok(delivery::origination(&view, destination, linked))
     }
 
-    /// Return whether a direct additive data-entry push to `peer` for `placement_key` is
+    /// Return whether ANY direct additive data-entry push to `peer` in `placement_keys` is
     /// currently suppressed by an active push cooldown under the monotonic cooldown clock.
-    pub(crate) fn is_direct_peer_entry_push_cooled_down(
+    pub(crate) fn any_direct_peer_entry_push_cooled_down(
         &self,
         peer: Did,
-        placement_key: Did,
+        placement_keys: &[Did],
         now_ms: u128,
     ) -> Result<bool> {
+        if placement_keys.is_empty() {
+            return Ok(false);
+        }
         let sample = self.cooldown_clock_reading(now_ms);
         let mut cooldowns = self
             .reconcile_cooldowns
@@ -153,14 +156,16 @@ impl PeerRing {
             return Ok(false);
         };
         let peer_epochs = &cooldowns.peer_epochs;
-        Ok(cooldowns.peer_entry_pushes.is_active(
-            peer,
-            placement_key,
-            elapsed,
-            current_epoch,
-            None,
-            |hop| peer_epochs.get(&hop).copied(),
-        ))
+        Ok(placement_keys.iter().any(|&placement_key| {
+            cooldowns.peer_entry_pushes.is_active(
+                peer,
+                placement_key,
+                elapsed,
+                current_epoch,
+                None,
+                |hop| peer_epochs.get(&hop).copied(),
+            )
+        }))
     }
 }
 

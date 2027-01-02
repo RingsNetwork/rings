@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::repair_cooldown::carrier_push_cooldown_key;
-use super::repair_cooldown::ReverseSketchScanReservation;
+use super::repair_cooldown::ReverseSketchScanPermit;
 use super::storage_sync::ReverseReconcileCandidate;
 use super::storage_sync::StorageSyncOutcome;
 use super::SwarmTransport;
@@ -240,31 +240,34 @@ impl SwarmTransport {
                 }
                 continue;
             }
-            let mut has_uncooled = false;
-            for placement_key in candidate.entry.did.rotate_affine(redundancy)? {
-                if snapshot.target_for(placement_key) == peer_target
-                    && !self.dht.is_direct_peer_entry_push_cooled_down(
-                        sender,
-                        carrier_push_cooldown_key(placement_key, candidate.entry.did),
-                        now_ms,
-                    )?
-                {
-                    has_uncooled = true;
-                    break;
-                }
-            }
-            if has_uncooled {
+            let target_keys: Vec<Did> = candidate
+                .entry
+                .did
+                .rotate_affine(redundancy)?
+                .into_iter()
+                .filter(|&key| snapshot.target_for(key) == peer_target)
+                .map(|key| carrier_push_cooldown_key(key, candidate.entry.did))
+                .collect();
+            if !target_keys.is_empty()
+                && !self
+                    .dht
+                    .any_direct_peer_entry_push_cooled_down(sender, &target_keys, now_ms)?
+            {
                 hinted_digests.insert(candidate.entry.did, candidate.stored_digest);
             }
         }
         if hinted_digests.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let reservation = self.try_reserve_reverse_sketch_scan(sender, owner_epoch, now_ms)?;
+        let Some(scan_permit) =
+            self.try_reserve_reverse_sketch_scan(sender, owner_epoch, now_ms)?
+        else {
+            return Ok(BTreeSet::new());
+        };
         self.dispatch_reserved_reverse_delta_sketch(
             sender,
             owner_epoch,
-            reservation,
+            scan_permit,
             &hinted_digests,
             &snapshot,
             now_ms,
@@ -274,17 +277,17 @@ impl SwarmTransport {
 
     /// Complete a pre-reserved reverse `ReconcileSketch` dispatch on a symmetric edge (#1467).
     ///
-    /// Returns only the hinted `(placement_key, entry_did)` pairs whose advertised digest matches
-    /// `hinted_digests` AND whose detached `SendAdmissionToken` has not been cancelled:
-    /// - Matching canonical placements covered by an uncancelled sketch skip full pushes.
-    /// - Digest mismatches (e.g. placement handoff or newer local write), cancelled/failed sketch
-    ///   deliveries, noncanonical occupants, or declined scans return empty coverage for targeted
-    ///   full-push fallback.
+    /// Returns only the hinted `(placement_key, entry_did)` pairs whose advertised digest matched
+    /// `hinted_digests` AND whose detached `SendAdmissionToken` was not cancelled. Does not cache
+    /// unanswered sketch offers across future hints so a dropped or peer-throttled sketch always
+    /// retains a targeted retry once the 30 s scan throttle is active (while answered sketches are
+    /// already throttled by `peer_entry_pushes` when `dispatch_reconcile_answer_copies` queues the
+    /// `DeltaRepair`).
     pub(crate) async fn dispatch_reserved_reverse_delta_sketch(
         &self,
         peer: Did,
         owner_epoch: u64,
-        reservation: ReverseSketchScanReservation,
+        scan_permit: ReverseSketchScanPermit,
         hinted_digests: &BTreeMap<Did, [u8; 32]>,
         snapshot: &crate::dht::StorageTargetSnapshot,
         now_ms: u128,
@@ -293,37 +296,20 @@ impl SwarmTransport {
         if redundancy <= 1 || hinted_digests.is_empty() || !snapshot.knows_vnode_owner(peer) {
             return Ok(BTreeSet::new());
         }
-        let (scan_permit, reservation_gen) = match reservation {
-            ReverseSketchScanReservation::Reserved {
-                permit,
-                reservation_gen,
-            } => (permit, reservation_gen),
-            ReverseSketchScanReservation::Cached(cached_digests) => {
-                return Ok(cached_digests
-                    .into_iter()
-                    .filter(|&((_, entry_did), digest)| {
-                        hinted_digests.get(&entry_did) == Some(&digest)
-                    })
-                    .map(|(pair, _)| pair)
-                    .collect());
-            }
-            ReverseSketchScanReservation::Declined => return Ok(BTreeSet::new()),
-        };
-        let hinted_dids: BTreeSet<Did> = hinted_digests.keys().copied().collect();
         let sketch_result = self
             .dht
             .affine_reconcile_sketch_for_known_peer(
                 peer,
                 snapshot,
                 redundancy,
-                &hinted_dids,
+                hinted_digests,
                 now_ms,
             )
             .await;
         // Release the in-flight scan permit immediately once the storage scan finishes.
         drop(scan_permit);
-        let (sketch, covered_items) = match sketch_result {
-            Ok((Some(sketch), covered_items)) => (sketch, covered_items),
+        let (sketch, matching_covered) = match sketch_result {
+            Ok((Some(sketch), matching_covered)) => (sketch, matching_covered),
             Ok((None, _)) => return Ok(BTreeSet::new()),
             Err(err) => {
                 tracing::warn!(
@@ -351,26 +337,7 @@ impl SwarmTransport {
         {
             return Ok(BTreeSet::new());
         }
-        let covered_digests: BTreeMap<(Did, Did), [u8; 32]> = covered_items
-            .iter()
-            .map(|&(remote_key, entry_did, digest)| ((remote_key, entry_did), digest))
-            .collect();
-        // Exclude a pair from the caller's targeted push ONLY if the freshly scanned sketch
-        // advertised the exact digest the caller captured (avoiding stale suppression if a newer
-        // placement was handed off between the hint and the store scan).
-        let matching_covered: BTreeSet<(Did, Did)> = covered_digests
-            .iter()
-            .filter(|&(&(_, entry_did), digest)| hinted_digests.get(&entry_did) == Some(digest))
-            .map(|(&pair, _)| pair)
-            .collect();
-        self.record_reverse_sketch_covered(
-            peer,
-            owner_epoch,
-            reservation_gen,
-            token,
-            covered_digests,
-        )?;
-        Ok(matching_covered)
+        Ok(matching_covered.into_iter().collect())
     }
 
     /// Record permanent dominance (fenced by `owner_epoch`) for candidates needing no reverse push

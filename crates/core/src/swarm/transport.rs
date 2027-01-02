@@ -160,7 +160,6 @@ use self::pending::SharedConnectionLifecycles;
 #[cfg(all(test, not(all(feature = "wasm", target_family = "wasm"))))]
 use self::pending::PENDING_CONNECTION_TIMEOUT_MS;
 pub(crate) use self::readiness::TransportReadiness;
-pub(crate) use self::repair_cooldown::ReverseSketchScanReservation;
 pub(crate) use self::rerouting::reroute;
 pub(crate) use self::rerouting::Attempts;
 pub(crate) use self::rerouting::Placement;

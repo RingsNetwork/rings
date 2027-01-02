@@ -971,35 +971,30 @@ impl PeerRing {
     }
 
     /// Build a round-0 `AffineStorage` [`EntryReconcileSketch`] for a directly known vnode peer so
-    /// symmetric reverse convergence pulls element-level `DeltaRepair`s instead of pushing full
-    /// `AdditiveRepair` carriers (#1467).
-    ///
-    /// Reuses the caller's `snapshot` and filters to `hinted_dids` BEFORE encoding the sketch so
-    /// noncanonical hints absent from the canonical peer-owned item set skip encoding entirely.
-    /// Returns `(sketch, covered_digests)` containing `(placement_key, entry_did, digest)` only
-    /// for the hinted canonical items actually advertised by the sketch.
+    /// symmetric reverse convergence pulls `DeltaRepair`s instead of full `AdditiveRepair`s (#1467).
     pub(crate) async fn affine_reconcile_sketch_for_known_peer(
         &self,
         peer: Did,
         snapshot: &StorageTargetSnapshot,
         redundancy: u16,
-        hinted_dids: &BTreeSet<Did>,
+        hinted_digests: &BTreeMap<Did, [u8; 32]>,
         now_ms: u128,
-    ) -> Result<(Option<EntryReconcileSketch>, Vec<(Did, Did, [u8; 32])>)> {
+    ) -> Result<(Option<EntryReconcileSketch>, Vec<(Did, Did)>)> {
+        /// Cheap pre-scan storage key cap so huge stores decline before reading entry payloads.
+        const MAX_REVERSE_SKETCH_STORAGE_KEYS: u32 = 4_096;
+        /// Maximum projected affine items per peer-wide reverse sketch to bound follow-up rounds.
+        const MAX_REVERSE_SKETCH_ITEMS: usize = 64;
         if peer == self.did
             || redundancy <= 1
-            || hinted_dids.is_empty()
+            || hinted_digests.is_empty()
             || !snapshot.knows_vnode_owner(peer)
+            || self.storage.count().await? > MAX_REVERSE_SKETCH_STORAGE_KEYS
         {
             return Ok((None, Vec::new()));
         }
-        let read_now_ms = self.read_epoch_ms_for(now_ms);
         let (_, coalesced) = self
-            .live_data_by_placement_and_coalesced(read_now_ms)
+            .live_data_by_placement_and_coalesced(self.read_epoch_ms_for(now_ms))
             .await?;
-        // Build outbound items at `peer`-owned placements (the exact same projection used by
-        // `compute_affine_answer`) so `peer`'s `admitted_reconcile_kind` accepts every advertised
-        // key and continuation rounds match round 0 (#1467).
         let (_, items) = reconcile_model::compute_affine_answer(
             snapshot,
             &coalesced,
@@ -1008,23 +1003,28 @@ impl PeerRing {
             &[],
             true,
         )?;
-        // Bound the peer-wide reconciliation work a single reverse hint can trigger; on peers
-        // with large item projections, fall back to the original targeted reverse push instead.
-        const MAX_REVERSE_SKETCH_ITEMS: usize = 64;
-        if items.len() > MAX_REVERSE_SKETCH_ITEMS {
+        if items.is_empty() || items.len() > MAX_REVERSE_SKETCH_ITEMS {
             return Ok((None, Vec::new()));
         }
-        let covered_digests: Vec<(Did, Did, [u8; 32])> = items
+        // Preserve per-placement push cooldowns across the entire projected sketch.
+        let projected_keys: Vec<Did> = items
             .iter()
-            .filter(|item| hinted_dids.contains(&item.entry_did))
-            .map(|item| (item.key, item.entry_did, item.digest))
+            .map(|i| crate::swarm::transport::carrier_push_cooldown_key(i.key, i.entry_did))
             .collect();
-        if covered_digests.is_empty() {
+        if self.any_direct_peer_entry_push_cooled_down(peer, &projected_keys, now_ms)? {
+            return Ok((None, Vec::new()));
+        }
+        let matching_covered: Vec<(Did, Did)> = items
+            .iter()
+            .filter(|i| hinted_digests.get(&i.entry_did) == Some(&i.digest))
+            .map(|i| (i.key, i.entry_did))
+            .collect();
+        if matching_covered.is_empty() {
             return Ok((None, Vec::new()));
         }
         Ok((
             crate::dht::build_initial_reconcile_sketch(ReconcileScope::AffineStorage, items),
-            covered_digests,
+            matching_covered,
         ))
     }
 }

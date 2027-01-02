@@ -546,29 +546,26 @@ pub(super) async fn handle_delta_reverse_offer(
     // On symmetric edges (`knows_origin`), reserve the scan BEFORE joining/hashing carriers so
     // declined offers take the fallback path with zero extra hashing, and reuse one coalesced
     // carrier map for both digest matching and any uncovered targeted full-push fallback (#1467).
-    let reservation = if knows_origin {
+    let scan_permit = if knows_origin {
         handler
             .transport
             .try_reserve_reverse_sketch_scan(origin, owner_epoch, context.now_ms())?
     } else {
-        crate::swarm::transport::ReverseSketchScanReservation::Declined
+        None
     };
     let Some(coalesced_by_did) =
         coalesce_reverse_offer_carriers(&by_placement, &origin_guard).await?
     else {
         return Ok(());
     };
-    let covered_pairs = if !matches!(
-        reservation,
-        crate::swarm::transport::ReverseSketchScanReservation::Declined
-    ) {
+    let covered_pairs = if let Some(permit) = scan_permit {
         let hinted_digests = carrier_reconcile_digests(&coalesced_by_did)?;
         let pairs = handler
             .transport
             .dispatch_reserved_reverse_delta_sketch(
                 origin,
                 owner_epoch,
-                reservation,
+                permit,
                 &hinted_digests,
                 &effective_snapshot,
                 context.now_ms(),
