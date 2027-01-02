@@ -548,11 +548,8 @@ pub(super) async fn handle_delta_reverse_offer(
     // carriers. Fall back to targeted full push only for carriers the canonical sketch cannot
     // represent (e.g. coset-colliding noncanonical occupants) or rare asymmetric edges (#1467).
     let mut by_placement = by_placement;
-    if handler
-        .dht
-        .storage_target_snapshot()?
-        .knows_vnode_owner(origin)
-    {
+    let base_snapshot = handler.dht.storage_target_snapshot()?;
+    if base_snapshot.knows_vnode_owner(origin) {
         let carrier_dids: Vec<Did> = by_placement.values().map(|entry| entry.did).collect();
         let covered = handler
             .transport
@@ -560,7 +557,7 @@ pub(super) async fn handle_delta_reverse_offer(
                 origin,
                 owner_epoch,
                 &carrier_dids,
-                &effective_snapshot,
+                &base_snapshot,
                 context.now_ms(),
             )
             .await?;

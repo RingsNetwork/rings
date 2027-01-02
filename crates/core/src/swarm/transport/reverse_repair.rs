@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use super::repair_cooldown::carrier_push_cooldown_key;
 use super::storage_sync::ReverseReconcileCandidate;
 use super::storage_sync::StorageSyncOutcome;
 use super::SwarmTransport;
@@ -241,9 +242,12 @@ impl SwarmTransport {
     /// full-store scans to one per `PEER_ENTRY_PUSH_COOLDOWN_MS` per peer, then sending one ~1 KB
     /// `AffineStorage` [`EntrySync::ReconcileSketch`] covering all `peer`-owned placements (#1467).
     ///
-    /// Returns the set of carrier DIDs from `carrier_dids` covered by this symmetric sketch path
-    /// (all `carrier_dids` when throttled on a symmetric peer whose periodic `repair_storage()`
-    /// handles follow-up convergence; only actually represented canonical DIDs when scanned).
+    /// Only when the sketch is actually queued on egress does this stamp per-carrier cooldowns for
+    /// the emitted `(placement_key, entry_did)` pairs and return their `entry_did` set:
+    /// - Canonical carriers covered by the delivered sketch skip full pushes (including during the
+    ///   30 s scan cooldown via their stamped per-carrier push cooldowns).
+    /// - Noncanonical coset-colliding carriers or failed/backpressured sketch dispatches are NOT
+    ///   reported as covered and stay eligible for the existing cooldown-protected full push.
     pub(crate) async fn send_reverse_delta_reconcile_sketch(
         &self,
         peer: Did,
@@ -269,13 +273,14 @@ impl SwarmTransport {
             &token,
         )?;
         if reserved.is_empty() {
-            // Already scanned/sketched `peer` within `PEER_ENTRY_PUSH_COOLDOWN_MS`; suppress
-            // redundant full pushes and let the symmetric 15 s `repair_storage()` loop pick up
-            // any post-snapshot writes cleanly.
-            return Ok(carrier_dids.iter().copied().collect());
+            // Already scanned `peer` within `PEER_ENTRY_PUSH_COOLDOWN_MS`: return empty coverage
+            // so canonical carriers already stamped by the delivered sketch are suppressed by
+            // their per-carrier push cooldowns while noncanonical/uncovered carriers still fall
+            // back to targeted full push.
+            return Ok(BTreeSet::new());
         }
         // Record a confirmed 30 s scan cooldown so backpressured egress cannot trigger repeated
-        // `get_all()` store scans; `repair_storage()` guarantees convergence on symmetric edges.
+        // `get_all()` store scans under `storage_transition`.
         self.dht.record_peer_entry_pushes_sent(
             peer,
             &[peer_sketch_key],
@@ -284,22 +289,41 @@ impl SwarmTransport {
             None,
             None,
         )?;
-        let (Some(sketch), covered_dids) = self
+        let (Some(sketch), covered_pairs) = self
             .dht
-            .affine_reconcile_sketch_for_known_peer(peer, redundancy, now_ms)
+            .affine_reconcile_sketch_for_known_peer(peer, snapshot, redundancy, now_ms)
             .await?
         else {
             return Ok(BTreeSet::new());
         };
         if self.dht.active_peer_topology_epoch(peer)? != Some(owner_epoch) {
-            return Ok(covered_dids);
+            return Ok(BTreeSet::new());
         }
         let egress = self.protocol_egress();
-        let _ = egress
+        if egress
             .with_admission_token(&token)
             .send_direct_message(Message::EntrySync(EntrySync::ReconcileSketch(sketch)), peer)
-            .await;
-        Ok(covered_dids)
+            .await
+            .is_err()
+        {
+            return Ok(BTreeSet::new());
+        }
+        // Stamp per-carrier push cooldowns for every `(placement_key, entry_did)` actually
+        // advertised by this delivered sketch so follow-up hints during the 30 s scan cooldown do
+        // not fall back to full-carrier pushes for already-covered canonical carriers.
+        let stamped_keys: Vec<Did> = covered_pairs
+            .iter()
+            .map(|&(remote_key, entry_did)| carrier_push_cooldown_key(remote_key, entry_did))
+            .collect();
+        self.dht.record_peer_entry_pushes_sent(
+            peer,
+            &stamped_keys,
+            now_ms,
+            owner_epoch,
+            None,
+            Some(&token),
+        )?;
+        Ok(covered_pairs.into_iter().map(|(_, did)| did).collect())
     }
 
     /// Record permanent dominance (fenced by `owner_epoch`) for candidates needing no reverse push

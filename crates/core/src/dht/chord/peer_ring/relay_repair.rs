@@ -969,21 +969,19 @@ impl PeerRing {
     /// symmetric reverse convergence pulls element-level `DeltaRepair`s instead of pushing full
     /// `AdditiveRepair` carriers (#1467).
     ///
-    /// Also returns the set of canonical carrier DIDs actually represented in the sketch so
-    /// callers retain targeted full-push fallback for any coset-colliding carrier that the
-    /// canonical placement sketch cannot advertise.
+    /// Reuses the caller's `snapshot` and returns `(sketch, covered_pairs)` where each
+    /// `(placement_key, entry_did)` comes directly from the emitted [`ReconcileItem`]s so callers
+    /// stamp per-carrier cooldowns only for actually advertised canonical carriers and retain
+    /// targeted full-push fallback for noncanonical coset-colliding occupants.
     pub(crate) async fn affine_reconcile_sketch_for_known_peer(
         &self,
         peer: Did,
+        snapshot: &StorageTargetSnapshot,
         redundancy: u16,
         now_ms: u128,
-    ) -> Result<(Option<EntryReconcileSketch>, BTreeSet<Did>)> {
-        if peer == self.did || redundancy <= 1 {
-            return Ok((None, BTreeSet::new()));
-        }
-        let snapshot = self.storage_target_snapshot()?;
-        if !snapshot.knows_vnode_owner(peer) {
-            return Ok((None, BTreeSet::new()));
+    ) -> Result<(Option<EntryReconcileSketch>, Vec<(Did, Did)>)> {
+        if peer == self.did || redundancy <= 1 || !snapshot.knows_vnode_owner(peer) {
+            return Ok((None, Vec::new()));
         }
         let read_now_ms = self.read_epoch_ms_for(now_ms);
         let (_, coalesced) = self
@@ -993,28 +991,20 @@ impl PeerRing {
         // `compute_affine_answer`) so `peer`'s `admitted_reconcile_kind` accepts every advertised
         // key and continuation rounds match round 0 (#1467).
         let (_, items) = reconcile_model::compute_affine_answer(
-            &snapshot,
+            snapshot,
             &coalesced,
             peer,
             redundancy,
             &[],
             true,
         )?;
-        let covered_keys: BTreeSet<Did> = items.iter().map(|item| item.key).collect();
-        let mut covered_dids = BTreeSet::new();
-        for entry in &coalesced {
-            if entry
-                .did
-                .rotate_affine(redundancy)?
-                .into_iter()
-                .any(|k| covered_keys.contains(&k))
-            {
-                covered_dids.insert(entry.did);
-            }
-        }
+        let covered_pairs: Vec<(Did, Did)> = items
+            .iter()
+            .map(|item| (item.key, item.entry_did))
+            .collect();
         Ok((
             crate::dht::build_initial_reconcile_sketch(ReconcileScope::AffineStorage, items),
-            covered_dids,
+            covered_pairs,
         ))
     }
 }
