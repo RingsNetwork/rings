@@ -964,4 +964,37 @@ impl PeerRing {
         );
         Ok((copies, next_sketch, owner_epoch))
     }
+
+    /// Build a round-0 `AffineStorage` [`EntryReconcileSketch`] for a directly known vnode peer so
+    /// symmetric reverse convergence pulls element-level `DeltaRepair`s instead of pushing full
+    /// `AdditiveRepair` carriers (#1467).
+    pub(crate) async fn affine_reconcile_sketch_for_known_peer(
+        &self,
+        peer: Did,
+        redundancy: u16,
+        now_ms: u128,
+    ) -> Result<Option<EntryReconcileSketch>> {
+        if peer == self.did || redundancy <= 1 {
+            return Ok(None);
+        }
+        let snapshot = self.storage_target_snapshot()?;
+        if !snapshot.knows_vnode_owner(peer) {
+            return Ok(None);
+        }
+        let read_now_ms = self.read_epoch_ms_for(now_ms);
+        let (by_placement, coalesced) = self
+            .live_data_by_placement_and_coalesced(read_now_ms)
+            .await?;
+        let items = reconcile_model::compute_local_affine_items(
+            &snapshot,
+            &by_placement,
+            &coalesced,
+            peer,
+            redundancy,
+        )?;
+        Ok(crate::dht::build_initial_reconcile_sketch(
+            ReconcileScope::AffineStorage,
+            items,
+        ))
+    }
 }

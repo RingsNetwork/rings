@@ -6,14 +6,20 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use super::repair_cooldown::carrier_push_cooldown_key;
 use super::storage_sync::ReverseReconcileCandidate;
 use super::storage_sync::StorageSyncOutcome;
 use super::SwarmTransport;
 use crate::dht::Did;
 use crate::dht::PeerRingAction;
 use crate::dht::SendAdmissionToken;
+use crate::dht::StorageSyncDestination;
+use crate::dht::StorageSyncTarget;
 use crate::error::Result;
+use crate::message::EntrySync;
 use crate::message::EntrySyncPush;
+use crate::message::Message;
+use crate::message::PayloadSender;
 
 impl SwarmTransport {
     /// Send one-shot reverse `AdditiveRepair` deliveries back to `sender` when local join
@@ -41,8 +47,14 @@ impl SwarmTransport {
         if self.dht.active_peer_topology_epoch(sender)? != Some(owner_epoch) {
             return Ok(());
         }
+        let knows_sender = self
+            .dispatch_symmetric_delta_reverse_sketches(sender, owner_epoch, reverse_repairs)
+            .await?;
         let (reverse_actions, needs_reverse_did) =
-            self.collect_reverse_repair_actions(sender, reverse_repairs)?;
+            self.collect_reverse_repair_actions(sender, reverse_repairs, knows_sender)?;
+        if reverse_actions.is_empty() && !reverse_repairs.iter().any(|c| c.cache_dominance) {
+            return Ok(());
+        }
         let egress = self.protocol_egress();
         let mut incomplete_dids = BTreeSet::new();
         let mut sent_tokens_by_did: BTreeMap<Did, Vec<Arc<SendAdmissionToken>>> = BTreeMap::new();
@@ -153,16 +165,21 @@ impl SwarmTransport {
         Ok(eligible)
     }
 
-    /// Build reverse-repair actions for every candidate whose joined entry requires pushing back.
+    /// Build reverse-repair actions for every candidate whose joined entry requires pushing back
+    /// (skipping symmetric `DeltaRepair` hints already handled by reverse `ReconcileSketch`).
     fn collect_reverse_repair_actions(
         &self,
         sender: Did,
         reverse_repairs: &[ReverseReconcileCandidate],
+        knows_sender: bool,
     ) -> Result<(Vec<PeerRingAction>, BTreeSet<Did>)> {
         let redundancy = self.storage_redundancy();
         let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
         let mut needs_reverse_did = BTreeSet::new();
         for candidate in reverse_repairs {
+            if !candidate.cache_dominance && knows_sender {
+                continue;
+            }
             let action =
                 self.dht
                     .reverse_repair_action_for_peer(sender, &candidate.entry, redundancy)?;
@@ -172,6 +189,107 @@ impl SwarmTransport {
             }
         }
         Ok((reverse_actions, needs_reverse_did))
+    }
+
+    /// On symmetric edges (`knows_vnode_owner(sender)`), dispatch a reverse `ReconcileSketch` for
+    /// `DeltaRepair` reverse hints (`!cache_dominance`) so concurrent hot-key writes converge via
+    /// ~10 KB deltas instead of full `AdditiveRepair` pushes; returns `knows_vnode_owner(sender)`.
+    async fn dispatch_symmetric_delta_reverse_sketches(
+        &self,
+        sender: Did,
+        owner_epoch: u64,
+        reverse_repairs: &[ReverseReconcileCandidate],
+    ) -> Result<bool> {
+        let snapshot = self.dht.storage_target_snapshot()?;
+        let knows_sender = snapshot.knows_vnode_owner(sender);
+        if knows_sender {
+            let sketch_dids: Vec<Did> = reverse_repairs
+                .iter()
+                .filter(|c| !c.cache_dominance)
+                .map(|c| c.entry.did)
+                .collect();
+            if !sketch_dids.is_empty() {
+                self.send_reverse_delta_reconcile_sketch(
+                    sender,
+                    owner_epoch,
+                    &sketch_dids,
+                    &snapshot,
+                    self.now_ms(),
+                )
+                .await?;
+            }
+        }
+        Ok(knows_sender)
+    }
+
+    /// Trigger reverse element-level delta convergence on a symmetric edge by reserving
+    /// `PEER_ENTRY_PUSH_COOLDOWN_MS` for `carrier_dids` and sending one ~1 KB `AffineStorage`
+    /// [`EntrySync::ReconcileSketch`] directly to `peer` instead of pushing full carriers (#1467).
+    pub(crate) async fn send_reverse_delta_reconcile_sketch(
+        &self,
+        peer: Did,
+        owner_epoch: u64,
+        carrier_dids: &[Did],
+        snapshot: &crate::dht::StorageTargetSnapshot,
+        now_ms: u128,
+    ) -> Result<()> {
+        let redundancy = self.storage_redundancy();
+        if redundancy <= 1 || carrier_dids.is_empty() || !snapshot.knows_vnode_owner(peer) {
+            return Ok(());
+        }
+        let peer_target = StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(peer));
+        let mut cooldown_keys = Vec::new();
+        let mut seen_dids = BTreeSet::new();
+        for &carrier_did in carrier_dids {
+            if !seen_dids.insert(carrier_did) {
+                continue;
+            }
+            for remote_key in carrier_did.rotate_affine(redundancy)? {
+                if snapshot.target_for(remote_key) == peer_target {
+                    cooldown_keys.push(carrier_push_cooldown_key(remote_key, carrier_did));
+                }
+            }
+        }
+        if cooldown_keys.is_empty() {
+            return Ok(());
+        }
+        let token = Arc::new(SendAdmissionToken::for_direct_reverse_push(
+            peer,
+            owner_epoch,
+        ));
+        let mut pre_queue_guard =
+            self.dht
+                .detached_send_watch_guard(peer, uuid::Uuid::nil(), Some(Arc::clone(&token)));
+        let reserved = self.dht.filter_and_reserve_peer_entry_pushes(
+            peer,
+            &cooldown_keys,
+            now_ms,
+            owner_epoch,
+            &token,
+        )?;
+        if reserved.is_empty() {
+            return Ok(());
+        }
+        let Some(sketch) = self
+            .dht
+            .affine_reconcile_sketch_for_known_peer(peer, redundancy, now_ms)
+            .await?
+        else {
+            return Ok(());
+        };
+        if self.dht.active_peer_topology_epoch(peer)? != Some(owner_epoch) {
+            return Ok(());
+        }
+        let egress = self.protocol_egress();
+        if egress
+            .with_admission_token(&token)
+            .send_direct_message(Message::EntrySync(EntrySync::ReconcileSketch(sketch)), peer)
+            .await
+            .is_ok()
+        {
+            pre_queue_guard.disarm();
+        }
+        Ok(())
     }
 
     /// Record permanent dominance (fenced by `owner_epoch`) for candidates needing no reverse push
