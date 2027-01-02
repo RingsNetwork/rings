@@ -3,6 +3,14 @@
 This document describes the `1.1.0` coordinated wire-9 cutover from `1.0.x` (`WIRE_VERSION = 8`)
 and the `1.0.0` baseline contracts.
 
+## Release 1.1.1
+
+This patch release is wire-compatible with `1.1.0` (`WIRE_VERSION = 9`) and replaces full-carrier
+reverse `AdditiveRepair` pushes on symmetric edges with a reverse `EntrySync::ReconcileSketch`
+so concurrent writes on hot `AffineStorage` carriers converge via element-level `DeltaRepair`s
+(#1467, #1470). Nodes running `1.1.1` interoperate cleanly with `1.1.0` peers with no coordinated
+cutover required. All published Rust crates use version `1.1.1`.
+
 ## Release 1.1.0
 
 This release cuts over the overlay wire protocol from `WIRE_VERSION = 8` to `WIRE_VERSION = 9` to
