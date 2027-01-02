@@ -19,31 +19,6 @@ use crate::message::EntrySyncPush;
 use crate::message::Message;
 use crate::message::PayloadSender;
 
-/// Drop `(placement_key, entry_did)` copies already advertised by a delivered reverse
-/// `ReconcileSketch`, keeping any uncovered placements (e.g. coset-colliding noncanonical
-/// occupants) on the targeted full-push fallback path.
-fn filter_covered_reverse_action(
-    action: PeerRingAction,
-    covered_pairs: &BTreeSet<(Did, Did)>,
-) -> Result<PeerRingAction> {
-    if covered_pairs.is_empty() || matches!(action, PeerRingAction::None) {
-        return Ok(action);
-    }
-    let mut filtered = Vec::new();
-    for delivery in action.coalesced_storage_sync_deliveries()? {
-        let mut push = EntrySyncPush::from_delivery(delivery);
-        push.data
-            .retain(|placed| !covered_pairs.contains(&(placed.key, placed.entry.did)));
-        if !push.data.is_empty() {
-            filtered.push(PeerRingAction::sync_entries_for_repair(
-                push.destination,
-                push.data,
-            ));
-        }
-    }
-    Ok(PeerRingAction::from(filtered))
-}
-
 impl SwarmTransport {
     /// Send one-shot reverse `AdditiveRepair` deliveries back to `sender` when local join
     /// produced strictly newer carriers than `sender`'s pushed entries.
@@ -201,12 +176,14 @@ impl SwarmTransport {
         let mut reverse_actions = Vec::with_capacity(reverse_repairs.len());
         let mut needs_reverse_did = BTreeSet::new();
         for candidate in reverse_repairs {
-            let mut action =
-                self.dht
-                    .reverse_repair_action_for_peer(sender, &candidate.entry, redundancy)?;
-            if !candidate.cache_dominance {
-                action = filter_covered_reverse_action(action, covered_sketch_pairs)?;
-            }
+            let excluded = (!candidate.cache_dominance && !covered_sketch_pairs.is_empty())
+                .then_some(covered_sketch_pairs);
+            let action = self.dht.reverse_repair_action_for_peer(
+                sender,
+                &candidate.entry,
+                redundancy,
+                excluded,
+            )?;
             if !matches!(action, PeerRingAction::None) {
                 needs_reverse_did.insert(candidate.entry.did);
                 reverse_actions.push(action);
@@ -279,7 +256,7 @@ impl SwarmTransport {
             // their per-carrier push cooldowns while uncovered placements still fall back cleanly.
             return Ok(BTreeSet::new());
         }
-        let (sketch, covered_pairs) = match self
+        let (sketch, mut covered_pairs) = match self
             .dht
             .affine_reconcile_sketch_for_known_peer(peer, snapshot, redundancy, now_ms)
             .await
@@ -295,6 +272,14 @@ impl SwarmTransport {
                 return Ok(BTreeSet::new());
             }
         };
+        // Intersect with the hinted `carrier_dids` so unrelated carriers present in the peer-wide
+        // sketch never get push-cooldown stamped (preventing suppression if they diverge later),
+        // and skip sending the sketch altogether if it covers none of the hinted carriers.
+        let hinted_dids: BTreeSet<Did> = carrier_dids.iter().copied().collect();
+        covered_pairs.retain(|&(_, entry_did)| hinted_dids.contains(&entry_did));
+        if covered_pairs.is_empty() {
+            return Ok(BTreeSet::new());
+        }
         if self.dht.active_peer_topology_epoch(peer)? != Some(owner_epoch) {
             return Ok(BTreeSet::new());
         }

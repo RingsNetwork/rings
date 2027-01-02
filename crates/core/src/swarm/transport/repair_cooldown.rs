@@ -315,15 +315,10 @@ impl StorageRepairCooldowns {
         {
             self.reverse_sketch_scans
                 .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) < REVERSE_SKETCH_SCAN_COOLDOWN_MS);
+            // Preserve unexpired scan reservations under table pressure so >512 peers cannot
+            // thrash-evict active throttles; decline the scan and fall back to targeted push.
             if self.reverse_sketch_scans.len() >= MAX_REVERSE_SKETCH_SCANS {
-                if let Some(oldest_peer) = self
-                    .reverse_sketch_scans
-                    .iter()
-                    .min_by_key(|(_, (_, ts))| *ts)
-                    .map(|(p, _)| *p)
-                {
-                    self.reverse_sketch_scans.remove(&oldest_peer);
-                }
+                return false;
             }
         }
         self.reverse_sketch_scans

@@ -568,17 +568,15 @@ pub(super) async fn handle_delta_reverse_offer(
     } else {
         std::collections::BTreeSet::new()
     };
-    let mut full_copies = build_merged_reverse_full_copies(
+    let full_copies = build_merged_reverse_full_copies(
         origin,
         redundancy,
         &by_placement,
         &effective_snapshot,
+        &covered_pairs,
         &origin_guard,
     )
     .await?;
-    if !covered_pairs.is_empty() {
-        full_copies.retain(|placed| !covered_pairs.contains(&(placed.key, placed.entry.did)));
-    }
     if full_copies.is_empty() || origin_guard.is_invalidated() {
         return Ok(());
     }
@@ -597,20 +595,41 @@ pub(super) async fn handle_delta_reverse_offer(
 }
 
 /// Coalesce authorized local placements ONCE per carrier DID (yielding between joins) and expand
-/// each full carrier to `origin`'s remote target placements (#1467).
+/// each full carrier to `origin`'s uncovered remote target placements (#1467), skipping carriers
+/// whose remote target placements are already covered by a delivered reverse `ReconcileSketch`.
 async fn build_merged_reverse_full_copies(
     origin: Did,
     redundancy: u16,
     by_placement: &BTreeMap<Did, crate::dht::entry::Entry>,
     effective_snapshot: &crate::dht::StorageTargetSnapshot,
+    covered_pairs: &std::collections::BTreeSet<(Did, Did)>,
     origin_guard: &crate::dht::PeerTransitionGuard,
 ) -> Result<Vec<PlacedEntry>> {
     let peer_target =
         crate::dht::StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(origin));
+    let mut target_keys_by_did: BTreeMap<Did, Vec<Did>> = BTreeMap::new();
     let mut coalesced_by_did: BTreeMap<Did, crate::dht::entry::Entry> = BTreeMap::new();
     for entry in by_placement.values() {
         if origin_guard.is_invalidated() {
             return Ok(Vec::new());
+        }
+        let target_keys = match target_keys_by_did.entry(entry.did) {
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let keys = entry
+                    .did
+                    .rotate_affine(redundancy)?
+                    .into_iter()
+                    .filter(|&key| {
+                        effective_snapshot.target_for(key) == peer_target
+                            && !covered_pairs.contains(&(key, entry.did))
+                    })
+                    .collect();
+                slot.insert(keys)
+            }
+        };
+        if target_keys.is_empty() {
+            continue;
         }
         match coalesced_by_did.entry(entry.did) {
             std::collections::btree_map::Entry::Vacant(slot) => {
@@ -628,8 +647,8 @@ async fn build_merged_reverse_full_copies(
         if origin_guard.is_invalidated() {
             return Ok(Vec::new());
         }
-        for key in carrier_did.rotate_affine(redundancy)? {
-            if effective_snapshot.target_for(key) == peer_target {
+        if let Some(keys) = target_keys_by_did.get(&carrier_did) {
+            for &key in keys {
                 full_copies.push(PlacedEntry::new(key, payload.clone()));
             }
         }
