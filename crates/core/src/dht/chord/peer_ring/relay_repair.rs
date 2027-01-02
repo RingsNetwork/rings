@@ -974,18 +974,23 @@ impl PeerRing {
     /// symmetric reverse convergence pulls element-level `DeltaRepair`s instead of pushing full
     /// `AdditiveRepair` carriers (#1467).
     ///
-    /// Reuses the caller's `snapshot` and returns `(sketch, covered_pairs)` where each
-    /// `(placement_key, entry_did)` comes directly from the emitted [`ReconcileItem`]s so callers
-    /// stamp per-carrier cooldowns only for actually advertised canonical carriers and retain
-    /// targeted full-push fallback for noncanonical coset-colliding occupants.
+    /// Reuses the caller's `snapshot` and filters to `hinted_dids` BEFORE encoding the sketch so
+    /// noncanonical hints absent from the canonical peer-owned item set skip encoding entirely.
+    /// Returns `(sketch, covered_digests)` containing `(placement_key, entry_did, digest)` only
+    /// for the hinted canonical items actually advertised by the sketch.
     pub(crate) async fn affine_reconcile_sketch_for_known_peer(
         &self,
         peer: Did,
         snapshot: &StorageTargetSnapshot,
         redundancy: u16,
+        hinted_dids: &BTreeSet<Did>,
         now_ms: u128,
-    ) -> Result<(Option<EntryReconcileSketch>, Vec<(Did, Did)>)> {
-        if peer == self.did || redundancy <= 1 || !snapshot.knows_vnode_owner(peer) {
+    ) -> Result<(Option<EntryReconcileSketch>, Vec<(Did, Did, [u8; 32])>)> {
+        if peer == self.did
+            || redundancy <= 1
+            || hinted_dids.is_empty()
+            || !snapshot.knows_vnode_owner(peer)
+        {
             return Ok((None, Vec::new()));
         }
         let read_now_ms = self.read_epoch_ms_for(now_ms);
@@ -1003,13 +1008,17 @@ impl PeerRing {
             &[],
             true,
         )?;
-        let covered_pairs: Vec<(Did, Did)> = items
+        let covered_digests: Vec<(Did, Did, [u8; 32])> = items
             .iter()
-            .map(|item| (item.key, item.entry_did))
+            .filter(|item| hinted_dids.contains(&item.entry_did))
+            .map(|item| (item.key, item.entry_did, item.digest))
             .collect();
+        if covered_digests.is_empty() {
+            return Ok((None, Vec::new()));
+        }
         Ok((
             crate::dht::build_initial_reconcile_sketch(ReconcileScope::AffineStorage, items),
-            covered_pairs,
+            covered_digests,
         ))
     }
 }

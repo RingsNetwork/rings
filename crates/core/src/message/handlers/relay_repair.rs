@@ -530,7 +530,7 @@ pub(super) async fn handle_delta_reverse_offer(
         .iter()
         .map(|s| (s.key, s.request_id))
         .collect();
-    let Some((by_placement, effective_snapshot, owner_epoch)) = handler
+    let Some((by_placement, effective_snapshot, owner_epoch, knows_origin)) = handler
         .dht
         .snapshot_for_delta_reverse_offer(
             origin,
@@ -543,21 +543,23 @@ pub(super) async fn handle_delta_reverse_offer(
     else {
         return Ok(());
     };
-    // On symmetric edges (`knows_vnode_owner(origin)`), send a ~1 KB `ReconcileSketch` back so
-    // `origin` pulls element-level `DeltaRepair`s instead of us pushing full `AdditiveRepair`
-    // carriers. Fall back to targeted full push only for `(placement_key, entry_did)` copies the
-    // canonical sketch did not advertise (e.g. coset-colliding noncanonical occupants) or rare
-    // asymmetric edges (#1467).
-    let base_snapshot = handler.dht.storage_target_snapshot()?;
-    let covered_pairs = if base_snapshot.knows_vnode_owner(origin) {
-        let carrier_dids: Vec<Did> = by_placement.values().map(|entry| entry.did).collect();
+    // On symmetric edges (`knows_origin`), reuse `effective_snapshot` (identical to the base
+    // snapshot) and send a ~1 KB `ReconcileSketch` back so `origin` pulls element-level
+    // `DeltaRepair`s instead of us pushing full `AdditiveRepair` carriers. Fall back to targeted
+    // full push only for `(placement_key, entry_did)` copies the canonical sketch did not
+    // advertise (e.g. coset-colliding noncanonical occupants) or rare asymmetric edges (#1467).
+    let covered_pairs = if knows_origin {
+        let Some(hinted_digests) = coalesced_hinted_digests(&by_placement, &origin_guard).await?
+        else {
+            return Ok(());
+        };
         let pairs = handler
             .transport
             .send_reverse_delta_reconcile_sketch(
                 origin,
                 owner_epoch,
-                &carrier_dids,
-                &base_snapshot,
+                &hinted_digests,
+                &effective_snapshot,
                 context.now_ms(),
             )
             .await?;
@@ -592,6 +594,38 @@ pub(super) async fn handle_delta_reverse_offer(
         context.now_ms(),
     )
     .await
+}
+
+/// Coalesce authorized `by_placement` entries per carrier DID and compute each carrier's canonical
+/// [`crate::algebra::ReconcileItem`] digest for cached reverse-sketch version matching (#1467).
+async fn coalesced_hinted_digests(
+    by_placement: &BTreeMap<Did, crate::dht::entry::Entry>,
+    origin_guard: &crate::dht::PeerTransitionGuard,
+) -> Result<Option<BTreeMap<Did, [u8; 32]>>> {
+    let mut coalesced: BTreeMap<Did, crate::dht::entry::Entry> = BTreeMap::new();
+    for entry in by_placement.values() {
+        if origin_guard.is_invalidated() {
+            return Ok(None);
+        }
+        match coalesced.entry(entry.did) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(entry.clone());
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let merged = slot.get().join(entry.clone())?;
+                slot.insert(merged);
+                yield_core_actor_step().await;
+            }
+        }
+    }
+    let mut hinted_digests = BTreeMap::new();
+    for (carrier_did, entry) in &coalesced {
+        hinted_digests.insert(
+            *carrier_did,
+            crate::algebra::ReconcileItem::of_entry(*carrier_did, entry)?.digest,
+        );
+    }
+    Ok(Some(hinted_digests))
 }
 
 /// Coalesce authorized local placements ONCE per carrier DID (yielding between joins) and expand

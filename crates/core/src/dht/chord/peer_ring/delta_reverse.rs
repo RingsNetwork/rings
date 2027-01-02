@@ -862,7 +862,7 @@ impl PeerRing {
         redundancy: u16,
         pre_connection_guard: &PeerTransitionGuard,
         now_ms: u128,
-    ) -> Result<Option<(BTreeMap<Did, Entry>, StorageTargetSnapshot, u64)>> {
+    ) -> Result<Option<(BTreeMap<Did, Entry>, StorageTargetSnapshot, u64, bool)>> {
         if peer == self.did
             || redundancy <= 1
             || requested.is_empty()
@@ -890,10 +890,10 @@ impl PeerRing {
             return Ok(None);
         }
         let snapshot = self.storage_target_snapshot()?;
-        let effective = if !snapshot.knows_vnode_owner(peer) {
-            snapshot.with_vnode_peer(peer)
-        } else {
-            snapshot
+        let knows_peer = snapshot.knows_vnode_owner(peer);
+        let effective = match knows_peer {
+            true => snapshot,
+            false => snapshot.with_vnode_peer(peer),
         };
         let FilteredReverseCarriers(authorized_keys, unserviceable) = self
             .filter_uncooled_reverse_carriers(
@@ -939,7 +939,7 @@ impl PeerRing {
                 auth.mark_request_answered(peer, key, req_id);
             }
         }
-        Ok(Some((by_placement, effective, owner_epoch)))
+        Ok(Some((by_placement, effective, owner_epoch, knows_peer)))
     }
 
     /// Partition `authorized_keys` into uncooled `eligible` vs `unserviceable` (zero remote slots).
