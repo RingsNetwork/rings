@@ -559,7 +559,11 @@ pub(super) async fn handle_delta_reverse_offer(
         return Ok(());
     };
     let covered_pairs = if let Some(permit) = scan_permit {
-        let hinted_digests = carrier_reconcile_digests(&coalesced_by_did)?;
+        let Some(hinted_digests) =
+            carrier_reconcile_digests(&coalesced_by_did, &origin_guard).await?
+        else {
+            return Ok(());
+        };
         let pairs = handler
             .transport
             .dispatch_reserved_reverse_delta_sketch(
@@ -603,18 +607,24 @@ pub(super) async fn handle_delta_reverse_offer(
     .await
 }
 
-/// Compute each coalesced carrier's canonical [`crate::algebra::ReconcileItem`] digest.
-fn carrier_reconcile_digests(
+/// Compute each coalesced carrier's canonical [`crate::algebra::ReconcileItem`] digest
+/// cooperatively (yielding and rechecking `origin_guard` between carriers).
+async fn carrier_reconcile_digests(
     coalesced_by_did: &BTreeMap<Did, crate::dht::entry::Entry>,
-) -> Result<BTreeMap<Did, [u8; 32]>> {
+    origin_guard: &crate::dht::PeerTransitionGuard,
+) -> Result<Option<BTreeMap<Did, [u8; 32]>>> {
     let mut hinted_digests = BTreeMap::new();
     for (carrier_did, entry) in coalesced_by_did {
+        if origin_guard.is_invalidated() {
+            return Ok(None);
+        }
         hinted_digests.insert(
             *carrier_did,
             crate::algebra::ReconcileItem::of_entry(*carrier_did, entry)?.digest,
         );
+        yield_core_actor_step().await;
     }
-    Ok(hinted_digests)
+    Ok(Some(hinted_digests))
 }
 
 /// Coalesce authorized `by_placement` entries ONCE per carrier DID (yielding between joins) so

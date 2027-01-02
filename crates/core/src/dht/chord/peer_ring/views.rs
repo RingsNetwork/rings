@@ -167,6 +167,116 @@ impl PeerRing {
             )
         }))
     }
+
+    /// Return whether `coalesced` projects more than `max_items` distinct `peer`-owned affine
+    /// placement keys, stopping at `max_items + 1` BEFORE serializing or hashing any carrier.
+    pub(super) fn exceeds_peer_affine_item_cap(
+        &self,
+        snapshot: &crate::dht::StorageTargetSnapshot,
+        coalesced: &[crate::dht::entry::Entry],
+        peer: Did,
+        redundancy: u16,
+        max_items: usize,
+    ) -> Result<bool> {
+        let peer_target = crate::dht::StorageSyncTarget::Remote(
+            crate::dht::StorageSyncDestination::PhysicalOwner(peer),
+        );
+        let mut distinct_peer_keys = std::collections::BTreeSet::new();
+        for entry in coalesced {
+            if !entry.is_syncable_data_carrier() {
+                continue;
+            }
+            for placement_key in entry.did.rotate_affine(redundancy)? {
+                if snapshot.target_for(placement_key) == peer_target {
+                    distinct_peer_keys.insert(placement_key);
+                    if distinct_peer_keys.len() > max_items {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Build a round-0 `AffineStorage` [`crate::message::EntryReconcileSketch`] for a directly
+    /// known vnode peer so symmetric reverse convergence pulls `DeltaRepair`s instead of pushing
+    /// full `AdditiveRepair` carriers (#1467).
+    pub(crate) async fn affine_reconcile_sketch_for_known_peer(
+        &self,
+        peer: Did,
+        snapshot: &crate::dht::StorageTargetSnapshot,
+        redundancy: u16,
+        hinted_digests: &std::collections::BTreeMap<Did, [u8; 32]>,
+        now_ms: u128,
+    ) -> Result<(
+        Option<crate::message::EntryReconcileSketch>,
+        Vec<(Did, Did)>,
+    )> {
+        /// Cheap pre-scan storage key cap across both element and removal stores so huge stores
+        /// decline before reading entry payloads under `storage_transition`.
+        const MAX_REVERSE_SKETCH_STORAGE_KEYS: u32 = 4_096;
+        /// Maximum projected affine items per peer-wide reverse sketch to bound follow-up rounds.
+        const MAX_REVERSE_SKETCH_ITEMS: usize = 64;
+        if peer == self.did
+            || redundancy <= 1
+            || hinted_digests.is_empty()
+            || !snapshot.knows_vnode_owner(peer)
+            || self
+                .storage
+                .count()
+                .await?
+                .saturating_add(self.removal_storage.count().await?)
+                > MAX_REVERSE_SKETCH_STORAGE_KEYS
+        {
+            return Ok((None, Vec::new()));
+        }
+        let (_, coalesced) = self
+            .live_data_by_placement_and_coalesced(self.read_epoch_ms_for(now_ms))
+            .await?;
+        if self.exceeds_peer_affine_item_cap(
+            snapshot,
+            &coalesced,
+            peer,
+            redundancy,
+            MAX_REVERSE_SKETCH_ITEMS,
+        )? {
+            return Ok((None, Vec::new()));
+        }
+        let (_, items) = super::reconcile_model::compute_affine_answer(
+            snapshot,
+            &coalesced,
+            peer,
+            redundancy,
+            &[],
+            true,
+        )?;
+        if items.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+        // Preserve per-placement push cooldowns across the entire projected sketch.
+        let projected_keys: Vec<Did> = items
+            .iter()
+            .map(|i| crate::swarm::transport::carrier_push_cooldown_key(i.key, i.entry_did))
+            .collect();
+        if self.any_direct_peer_entry_push_cooled_down(peer, &projected_keys, now_ms)? {
+            return Ok((None, Vec::new()));
+        }
+        let matching_covered: Vec<(Did, Did)> = items
+            .iter()
+            .filter(|i| hinted_digests.get(&i.entry_did) == Some(&i.digest))
+            .map(|i| (i.key, i.entry_did))
+            .collect();
+        if matching_covered.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+        Ok((
+            crate::dht::build_initial_reconcile_sketch(
+                crate::dht::reconcile::ReconcileScope::AffineStorage,
+                items,
+            ),
+            matching_covered,
+        ))
+    }
 }
 
 #[cfg(test)]

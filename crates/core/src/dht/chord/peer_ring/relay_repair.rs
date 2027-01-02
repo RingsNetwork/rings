@@ -323,7 +323,7 @@ impl PeerRing {
     }
 
     /// Read all live, sync-admissible `Data` entries both by placement key and coalesced by `(kind, did)`.
-    async fn live_data_by_placement_and_coalesced(
+    pub(super) async fn live_data_by_placement_and_coalesced(
         &self,
         now_ms: u128,
     ) -> Result<(BTreeMap<Did, Entry>, Vec<Entry>)> {
@@ -968,63 +968,5 @@ impl PeerRing {
             items,
         );
         Ok((copies, next_sketch, owner_epoch))
-    }
-
-    /// Build a round-0 `AffineStorage` [`EntryReconcileSketch`] for a directly known vnode peer so
-    /// symmetric reverse convergence pulls `DeltaRepair`s instead of full `AdditiveRepair`s (#1467).
-    pub(crate) async fn affine_reconcile_sketch_for_known_peer(
-        &self,
-        peer: Did,
-        snapshot: &StorageTargetSnapshot,
-        redundancy: u16,
-        hinted_digests: &BTreeMap<Did, [u8; 32]>,
-        now_ms: u128,
-    ) -> Result<(Option<EntryReconcileSketch>, Vec<(Did, Did)>)> {
-        /// Cheap pre-scan storage key cap so huge stores decline before reading entry payloads.
-        const MAX_REVERSE_SKETCH_STORAGE_KEYS: u32 = 4_096;
-        /// Maximum projected affine items per peer-wide reverse sketch to bound follow-up rounds.
-        const MAX_REVERSE_SKETCH_ITEMS: usize = 64;
-        if peer == self.did
-            || redundancy <= 1
-            || hinted_digests.is_empty()
-            || !snapshot.knows_vnode_owner(peer)
-            || self.storage.count().await? > MAX_REVERSE_SKETCH_STORAGE_KEYS
-        {
-            return Ok((None, Vec::new()));
-        }
-        let (_, coalesced) = self
-            .live_data_by_placement_and_coalesced(self.read_epoch_ms_for(now_ms))
-            .await?;
-        let (_, items) = reconcile_model::compute_affine_answer(
-            snapshot,
-            &coalesced,
-            peer,
-            redundancy,
-            &[],
-            true,
-        )?;
-        if items.is_empty() || items.len() > MAX_REVERSE_SKETCH_ITEMS {
-            return Ok((None, Vec::new()));
-        }
-        // Preserve per-placement push cooldowns across the entire projected sketch.
-        let projected_keys: Vec<Did> = items
-            .iter()
-            .map(|i| crate::swarm::transport::carrier_push_cooldown_key(i.key, i.entry_did))
-            .collect();
-        if self.any_direct_peer_entry_push_cooled_down(peer, &projected_keys, now_ms)? {
-            return Ok((None, Vec::new()));
-        }
-        let matching_covered: Vec<(Did, Did)> = items
-            .iter()
-            .filter(|i| hinted_digests.get(&i.entry_did) == Some(&i.digest))
-            .map(|i| (i.key, i.entry_did))
-            .collect();
-        if matching_covered.is_empty() {
-            return Ok((None, Vec::new()));
-        }
-        Ok((
-            crate::dht::build_initial_reconcile_sketch(ReconcileScope::AffineStorage, items),
-            matching_covered,
-        ))
     }
 }
