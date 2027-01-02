@@ -126,12 +126,14 @@ struct InboundReconcileContext<'a> {
 
 impl PeerRing {
     /// Build a one-shot additive-repair action pushing `joined` back to connected `peer`'s
-    /// placements when `joined` strictly dominates the copy `peer` just delivered (#1381, R2-02).
+    /// placements when `joined` strictly dominates the copy `peer` just delivered (#1381, R2-02),
+    /// skipping any `(placement_key, entry_did)` in `excluded_pairs` before cloning `joined`.
     pub(crate) fn reverse_repair_action_for_peer(
         &self,
         peer: Did,
         joined: &Entry,
         redundancy: u16,
+        excluded_pairs: Option<&BTreeSet<(Did, Did)>>,
     ) -> Result<PeerRingAction> {
         if peer == self.did || !joined.is_syncable_data_carrier() {
             return Ok(PeerRingAction::None);
@@ -163,6 +165,9 @@ impl PeerRing {
                     StorageSyncTarget::Remote(StorageSyncDestination::PhysicalOwner(peer));
                 let mut copies = Vec::new();
                 for placement_key in joined.did.rotate_affine(redundancy)? {
+                    if excluded_pairs.is_some_and(|ex| ex.contains(&(placement_key, joined.did))) {
+                        continue;
+                    }
                     if effective.target_for(placement_key) == peer_target {
                         copies.push(PlacedEntry::new(placement_key, joined.clone()));
                     }
@@ -318,7 +323,7 @@ impl PeerRing {
     }
 
     /// Read all live, sync-admissible `Data` entries both by placement key and coalesced by `(kind, did)`.
-    async fn live_data_by_placement_and_coalesced(
+    pub(super) async fn live_data_by_placement_and_coalesced(
         &self,
         now_ms: u128,
     ) -> Result<(BTreeMap<Did, Entry>, Vec<Entry>)> {

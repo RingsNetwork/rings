@@ -1,6 +1,9 @@
 //! Bounded repair-delivery cooldown table for [`super::SwarmTransport`].
 
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::SwarmTransport;
@@ -94,6 +97,35 @@ impl CooldownStamp {
     }
 }
 
+/// Maximum number of per-peer reverse `ReconcileSketch` scan timestamps tracked simultaneously.
+const MAX_REVERSE_SKETCH_SCANS: usize = 512;
+
+/// Cooldown (30 s) between full-store reverse `ReconcileSketch` scans for the same peer.
+const REVERSE_SKETCH_SCAN_COOLDOWN_MS: i64 = 30_000;
+
+/// Node-wide window (1 s) for reverse `ReconcileSketch` full-store scans across all peers so
+/// simultaneous inbound hints from many peers cannot serialize `storage_transition`.
+const GLOBAL_REVERSE_SKETCH_SCAN_WINDOW_MS: i64 = 1_000;
+
+/// Maximum number of reverse `ReconcileSketch` full-store scans permitted node-wide per window.
+const MAX_GLOBAL_REVERSE_SKETCH_SCANS_PER_WINDOW: usize = 4;
+
+/// Maximum number of reverse `ReconcileSketch` full-store scans allowed in flight concurrently
+/// so slow scans holding `storage_transition` never queue up behind each other.
+const MAX_IN_FLIGHT_REVERSE_SKETCH_SCANS: usize = 1;
+
+/// RAII permit bounding concurrent in-flight reverse `ReconcileSketch` store scans.
+pub(crate) struct ReverseSketchScanPermit {
+    /// Shared in-flight scan counter decremented automatically on drop.
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for ReverseSketchScanPermit {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Per-epoch cooldown state suppressing redundant unchanged-topology additive repairs.
 #[derive(Debug, Default)]
 pub(super) struct StorageRepairCooldowns {
@@ -105,6 +137,14 @@ pub(super) struct StorageRepairCooldowns {
     monotonic_ms: i64,
     /// Last send stamp keyed by destination/purpose cursor.
     sent: BTreeMap<StorageSyncDeliveryCursor, CooldownStamp>,
+    /// Per-peer `(owner_epoch, scanned_at_ms)` reverse `ReconcileSketch` scan throttle, isolated
+    /// from `peer_entry_pushes` so carrier cooldown overflow cannot evict scan throttling and
+    /// unanswered sketches never suppress follow-up targeted retries.
+    reverse_sketch_scans: BTreeMap<Did, (u64, i64)>,
+    /// Node-wide timestamps (ms) of recent reverse `ReconcileSketch` store scans.
+    global_reverse_sketch_scans: VecDeque<i64>,
+    /// Number of currently running reverse `ReconcileSketch` full-store scans.
+    in_flight_reverse_scans: Arc<AtomicUsize>,
     /// Monotonic revision bumped whenever retained suppression is cleared, evicted, removed, or replaced.
     table_rev: u64,
 }
@@ -283,6 +323,63 @@ impl StorageRepairCooldowns {
         true
     }
 
+    /// Try to reserve a per-peer reverse `ReconcileSketch` store-scan slot fenced to
+    /// `owner_epoch`, enforcing the 30 s per-peer cooldown, node-wide scan rate budget, and
+    /// bounded concurrent in-flight scan limit.
+    pub(super) fn try_reserve_reverse_sketch_scan(
+        &mut self,
+        peer: Did,
+        owner_epoch: u64,
+        clock: (i64, bool),
+    ) -> Option<ReverseSketchScanPermit> {
+        let (raw_now_ms, allow_rollback_rebase) = clock;
+        let now_ms = self.fence_now_ms(raw_now_ms, allow_rollback_rebase);
+        if let Some(&(recorded_epoch, scanned_at_ms)) = self.reverse_sketch_scans.get(&peer) {
+            if owner_epoch < recorded_epoch
+                || (owner_epoch == recorded_epoch
+                    && now_ms.saturating_sub(scanned_at_ms) < REVERSE_SKETCH_SCAN_COOLDOWN_MS)
+            {
+                return None;
+            }
+        }
+        while self
+            .global_reverse_sketch_scans
+            .front()
+            .is_some_and(|&ts| now_ms.saturating_sub(ts) >= GLOBAL_REVERSE_SKETCH_SCAN_WINDOW_MS)
+        {
+            self.global_reverse_sketch_scans.pop_front();
+        }
+        if self.global_reverse_sketch_scans.len() >= MAX_GLOBAL_REVERSE_SKETCH_SCANS_PER_WINDOW {
+            return None;
+        }
+        if self.reverse_sketch_scans.len() >= MAX_REVERSE_SKETCH_SCANS
+            && !self.reverse_sketch_scans.contains_key(&peer)
+        {
+            self.reverse_sketch_scans
+                .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) < REVERSE_SKETCH_SCAN_COOLDOWN_MS);
+            // Preserve unexpired scan reservations under table pressure so >512 peers cannot
+            // thrash-evict active throttles; decline the scan and fall back to targeted push.
+            if self.reverse_sketch_scans.len() >= MAX_REVERSE_SKETCH_SCANS {
+                return None;
+            }
+        }
+        if self
+            .in_flight_reverse_scans
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_IN_FLIGHT_REVERSE_SKETCH_SCANS).then_some(count + 1)
+            })
+            .is_err()
+        {
+            return None;
+        }
+        self.global_reverse_sketch_scans.push_back(now_ms);
+        self.reverse_sketch_scans
+            .insert(peer, (owner_epoch, now_ms));
+        Some(ReverseSketchScanPermit {
+            in_flight: Arc::clone(&self.in_flight_reverse_scans),
+        })
+    }
+
     /// Return the current number of entries tracked in the cooldown map.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
@@ -291,6 +388,31 @@ impl StorageRepairCooldowns {
 }
 
 impl SwarmTransport {
+    /// Reserve a per-peer reverse `ReconcileSketch` store-scan slot fenced to `owner_epoch`,
+    /// returning `None` if the epoch is stale, the peer was scanned within 30 s, an in-flight
+    /// scan is active, or the node-wide scan budget is exhausted.
+    pub(crate) fn try_reserve_reverse_sketch_scan(
+        &self,
+        peer: Did,
+        owner_epoch: u64,
+        now_ms: u128,
+    ) -> Result<Option<ReverseSketchScanPermit>> {
+        if self.dht.active_peer_topology_epoch(peer)? != Some(owner_epoch) {
+            return Ok(None);
+        }
+        let sample = self.dht.cooldown_clock_reading(now_ms);
+        let raw_now_ms = i64::try_from(sample.now_ms).unwrap_or(i64::MAX);
+        Ok(self
+            .storage_repair_cooldowns
+            .lock()
+            .map_err(|_| Error::LockPoisoned)?
+            .try_reserve_reverse_sketch_scan(
+                peer,
+                owner_epoch,
+                (raw_now_ms, sample.allow_rollback_rebase),
+            ))
+    }
+
     /// Return `(owner_epoch, next_hop_with_epoch)` bound to `destination` (`(0, None)` for `PlacementKey`).
     pub(crate) fn destination_cooldown_route(
         &self,
